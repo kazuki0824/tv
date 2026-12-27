@@ -232,12 +232,23 @@ impl FrontendWorkerReaperTicketGroup {
         }
     }
 
-    fn try_complete(
+    fn try_complete(self) -> Result<Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>, Self> {
+        self.poll_with(FrontendWorkerStopTicket::try_complete)
+    }
+
+    fn try_complete_immediate(
+        self,
+    ) -> Result<Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>, Self> {
+        self.poll_with(FrontendWorkerStopTicket::try_complete_immediate)
+    }
+
+    fn poll_with(
         mut self,
+        poll: impl Fn(FrontendWorkerStopTicket) -> FrontendWorkerStopPoll,
     ) -> Result<Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>, Self> {
         let mut still_pending = Vec::new();
         for (kind, ticket) in self.pending {
-            match ticket.try_complete() {
+            match poll(ticket) {
                 FrontendWorkerStopPoll::Completed(outcome) => self.completed.push((kind, outcome)),
                 FrontendWorkerStopPoll::Pending(ticket) => still_pending.push((kind, ticket)),
             }
@@ -3199,6 +3210,62 @@ fn reconcile_px4_live_pump_consumer(
 }
 
 #[cfg(test)]
+pub(crate) fn take_registry_completed_fixture(
+    registry: &mut maleicacid_tuner_hal2_device::FrontendWorkerRegistry,
+    frontend_id: i32,
+    kind: FrontendWorkerKind,
+) -> Option<FrontendWorkerStopOutcome> {
+    if registry.running_generation(frontend_id, kind).is_some() {
+        return None;
+    }
+    match registry
+        .request_stop_for_join(frontend_id, kind, FrontendWorkerCancelReason::StopRequested)
+        .complete()
+    {
+        FrontendWorkerStopOutcome::NotRunning => None,
+        outcome => Some(outcome),
+    }
+}
+
+#[cfg(test)]
+fn start_registry_worker_fixture<F, R>(
+    registry: &mut maleicacid_tuner_hal2_device::FrontendWorkerRegistry,
+    frontend_id: i32,
+    kind: FrontendWorkerKind,
+    generation: u64,
+    job: F,
+) -> Result<(), FrontendWorkerStartError>
+where
+    F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
+    R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
+{
+    let plan = maleicacid_tuner_hal2_device::FrontendBackendTunePlan::new(
+        frontend_id,
+        generation,
+        FrontendBackendKind::Px4CharDevice,
+        FrontendDevicePath::new("/dev/null"),
+        FrontendTuneRequest {
+            system: FrontendSystem::IsdbT,
+            frequency: 473_142_857,
+            end_frequency: None,
+            stream_id: None,
+            stream_id_kind: None,
+            bandwidth_hz: None,
+            symbol_rate: None,
+            isdbt_layer_settings: Vec::new(),
+            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+        },
+    );
+    let ticket = registry
+        .prepare_backend_submit(kind, plan, None)
+        .map_err(|error| FrontendWorkerStartError::SpawnFailed { error })?;
+    registry.start_with_prepared_submit(ticket, move |ctx, ticket| {
+        assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+        job(ctx)
+    })
+}
+
+#[cfg(test)]
 mod prepared_progress_registration_failure_tests {
     use super::*;
     use maleicacid_tuner_hal2_device::FrontendLivePacketSink;
@@ -3233,8 +3300,12 @@ mod prepared_progress_registration_failure_tests {
         let mut workers = FrontendWorkerRegistry::default();
         let (tx, rx) = mpsc::channel();
         let observed = Arc::clone(&dropped);
-        workers
-            .start(31337, FrontendWorkerKind::Tune, 1, move |ctx| {
+        start_registry_worker_fixture(
+            &mut workers,
+            31337,
+            FrontendWorkerKind::Tune,
+            1,
+            move |ctx| {
                 let result = prepare_frontend_demux_live_pump_from_reader(
                     runtime,
                     31337,
@@ -3254,8 +3325,9 @@ mod prepared_progress_registration_failure_tests {
                 let error = record_live_pump_prepare_failure(failure, &mut pump_cleanup_failure);
                 tx.send(error.clone()).unwrap();
                 frontend_worker_body_completion(Err(error), pump_cleanup_failure, Ok(()))
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         let error = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(dropped.load(Ordering::Acquire));
         let outcome = workers
@@ -3295,8 +3367,12 @@ mod prepared_progress_registration_failure_tests {
         let (tx, rx) = mpsc::channel();
         let observed = Arc::clone(&dropped);
         let runtime_for_worker = Arc::clone(&runtime);
-        workers
-            .start(31337, FrontendWorkerKind::Tune, 1, move |ctx| {
+        start_registry_worker_fixture(
+            &mut workers,
+            31337,
+            FrontendWorkerKind::Tune,
+            1,
+            move |ctx| {
                 let prepared = FrontendLivePumpOwner::prepare(
                     FrontendLiveReaderDescriptor::dvb_dvr_device(
                         31337,
@@ -3322,8 +3398,9 @@ mod prepared_progress_registration_failure_tests {
                 );
                 tx.send(result.err()).unwrap();
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         let failure = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(
             failure.is_some(),
@@ -3334,7 +3411,9 @@ mod prepared_progress_registration_failure_tests {
             "診断失敗から復帰する前にreaderをjoin回収します"
         );
         for _ in 0..100 {
-            if let Some(completed) = workers.take_completed(31337, FrontendWorkerKind::Tune) {
+            if let Some(completed) =
+                take_registry_completed_fixture(&mut workers, 31337, FrontendWorkerKind::Tune)
+            {
                 assert!(matches!(
                     completed,
                     FrontendWorkerStopOutcome::Completed { result: Ok(()), .. }
@@ -3548,41 +3627,40 @@ mod px4_stop_before_join_tests {
                     },
                 );
                 let worker_runtime = Arc::clone(&runtime);
-                workers
-                    .start(
-                        frontend_id,
-                        FrontendWorkerKind::Tune,
-                        generation,
-                        move |ctx| {
-                            INITIAL_LOCK_TEST_BARRIER.with(|slot| {
-                                *slot.borrow_mut() = Some((ready_tx, resume_rx));
-                            });
-                            let notifier: FrontendTuneNotifier =
-                                Arc::new(move |_, _, notification| {
-                                    notify_tx.send(notification).unwrap();
-                                    Ok(())
-                                });
-                            let mut cleanup_proof = None;
-                            let result = run_frontend_backend_tune_session_worker(
-                                Arc::clone(&worker_runtime),
-                                &ctx,
-                                session,
-                                FrontendBackendKind::Px4CharDevice,
-                                Instant::now() + Duration::from_secs(2),
-                                frontend_id,
-                                generation,
-                                notifier,
-                                &mut cleanup_proof,
-                            );
-                            finish_frontend_worker_execution(
-                                &worker_runtime,
-                                &ctx,
-                                result,
-                                cleanup_proof,
-                            )
-                        },
-                    )
-                    .unwrap();
+                start_registry_worker_fixture(
+                    &mut workers,
+                    frontend_id,
+                    FrontendWorkerKind::Tune,
+                    generation,
+                    move |ctx| {
+                        INITIAL_LOCK_TEST_BARRIER.with(|slot| {
+                            *slot.borrow_mut() = Some((ready_tx, resume_rx));
+                        });
+                        let notifier: FrontendTuneNotifier = Arc::new(move |_, _, notification| {
+                            notify_tx.send(notification).unwrap();
+                            Ok(())
+                        });
+                        let mut cleanup_proof = None;
+                        let result = run_frontend_backend_tune_session_worker(
+                            Arc::clone(&worker_runtime),
+                            &ctx,
+                            session,
+                            FrontendBackendKind::Px4CharDevice,
+                            Instant::now() + Duration::from_secs(2),
+                            frontend_id,
+                            generation,
+                            notifier,
+                            &mut cleanup_proof,
+                        );
+                        finish_frontend_worker_execution(
+                            &worker_runtime,
+                            &ctx,
+                            result,
+                            cleanup_proof,
+                        )
+                    },
+                )
+                .unwrap();
 
                 ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 read_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -3618,14 +3696,14 @@ mod px4_stop_before_join_tests {
                         }
                     ));
                     assert!(workers.has_cleanup_obligations());
-                    assert!(workers
-                        .start(
-                            frontend_id,
-                            FrontendWorkerKind::Tune,
-                            generation + 1,
-                            |_| Ok(())
-                        )
-                        .is_err());
+                    assert!(start_registry_worker_fixture(
+                        &mut workers,
+                        frontend_id,
+                        FrontendWorkerKind::Tune,
+                        generation + 1,
+                        |_| Ok(())
+                    )
+                    .is_err());
                 } else {
                     assert_eq!(actual_stops, 1);
                     assert!(released_by_stop);
@@ -3748,37 +3826,32 @@ mod px4_stop_before_join_tests {
             );
             let mut workers = FrontendWorkerRegistry::default();
             let worker_runtime = runtime.clone();
-            workers
-                .start(
-                    frontend_id,
-                    FrontendWorkerKind::Tune,
-                    generation,
-                    move |ctx| {
-                        let notifier: FrontendTuneNotifier = Arc::new(move |_, _, event| {
-                            notify_tx.send(event).unwrap();
-                            Ok(())
-                        });
-                        let mut cleanup_proof = None;
-                        let result = run_frontend_backend_tune_session_worker(
-                            worker_runtime.clone(),
-                            &ctx,
-                            session,
-                            FrontendBackendKind::Px4CharDevice,
-                            Instant::now() + Duration::from_secs(2),
-                            frontend_id,
-                            generation,
-                            notifier,
-                            &mut cleanup_proof,
-                        );
-                        finish_frontend_worker_execution(
-                            &worker_runtime,
-                            &ctx,
-                            result,
-                            cleanup_proof,
-                        )
-                    },
-                )
-                .unwrap();
+            start_registry_worker_fixture(
+                &mut workers,
+                frontend_id,
+                FrontendWorkerKind::Tune,
+                generation,
+                move |ctx| {
+                    let notifier: FrontendTuneNotifier = Arc::new(move |_, _, event| {
+                        notify_tx.send(event).unwrap();
+                        Ok(())
+                    });
+                    let mut cleanup_proof = None;
+                    let result = run_frontend_backend_tune_session_worker(
+                        worker_runtime.clone(),
+                        &ctx,
+                        session,
+                        FrontendBackendKind::Px4CharDevice,
+                        Instant::now() + Duration::from_secs(2),
+                        frontend_id,
+                        generation,
+                        notifier,
+                        &mut cleanup_proof,
+                    );
+                    finish_frontend_worker_execution(&worker_runtime, &ctx, result, cleanup_proof)
+                },
+            )
+            .unwrap();
             assert_eq!(
                 notify_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                 FrontendTuneNotification::Locked
@@ -3851,8 +3924,11 @@ mod px4_stop_before_join_tests {
             resume_tx.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
             let outcome = loop {
-                if let Some(outcome) = workers.take_completed(frontend_id, FrontendWorkerKind::Tune)
-                {
+                if let Some(outcome) = take_registry_completed_fixture(
+                    &mut workers,
+                    frontend_id,
+                    FrontendWorkerKind::Tune,
+                ) {
                     break outcome;
                 }
                 assert!(Instant::now() < deadline);
@@ -5420,7 +5496,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
         (FrontendWorkerKind::Scan, scan_stop_ticket),
         (FrontendWorkerKind::Tune, tune_stop_ticket),
     ]);
-    let tickets = match tickets.try_complete() {
+    let tickets = match tickets.try_complete_immediate() {
         Ok(outcomes) => {
             for (_, outcome) in &outcomes {
                 if let Some(error) = frontend_worker_stop_failure(outcome) {
@@ -6268,7 +6344,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
         (FrontendWorkerKind::Tune, tune_stop_ticket),
         (FrontendWorkerKind::Scan, scan_stop_ticket),
     ]);
-    let tickets = match tickets.try_complete() {
+    let tickets = match tickets.try_complete_immediate() {
         Ok(outcomes) => {
             for (_, outcome) in &outcomes {
                 if let Some(error) = frontend_worker_stop_failure(outcome) {
@@ -6762,7 +6838,7 @@ fn stop_frontend_object_without_join(
         .request_worker_stop_for_join(frontend_id, kind, reason);
     let worker_generation = ticket.worker_generation();
     let tickets = FrontendWorkerReaperTicketGroup::new(vec![(kind, ticket)]);
-    let tickets = match tickets.try_complete() {
+    let tickets = match tickets.try_complete_immediate() {
         Ok(outcomes) => {
             if let Some(error) = outcomes
                 .iter()
@@ -7906,6 +7982,181 @@ mod scan_contract_tests {
     }
 
     #[test]
+    fn replacement_reaps_old_worker_outside_service_lock() {
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use crate::tests::start_frontend_worker_fixture;
+        use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FrontendSettingsRequest};
+        struct Teardown(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for Teardown {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                self.1.recv().unwrap();
+            }
+        }
+        thread_local! {
+            static TEARDOWN: std::cell::RefCell<Option<Teardown>> = const { std::cell::RefCell::new(None) };
+        }
+        for active in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for replacement in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                for before_ticket in [false, true] {
+                    for cleanup_failed in [false, true] {
+                        let frontend_id = 1_000_015;
+                        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                        let (object_id, object_generation) =
+                            open_stop_kind_test_frontend(&runtime, frontend_id);
+                        let (body_tx, body_rx) = mpsc::channel();
+                        let (entered_tx, entered_rx) = mpsc::channel();
+                        let (release_tx, release_rx) = mpsc::channel();
+                        start_frontend_worker_fixture(
+                            &mut runtime.lock().unwrap(),
+                            frontend_id,
+                            active,
+                            0,
+                            move |ctx| {
+                                if before_ticket {
+                                    body_rx.recv().unwrap();
+                                } else {
+                                    while !ctx.cancel_requested() {
+                                        std::thread::yield_now();
+                                    }
+                                }
+                                TEARDOWN.with(|slot| {
+                                    *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx))
+                                });
+                                let mut completion = FrontendWorkerCompletion::from(Ok(()));
+                                if cleanup_failed {
+                                    completion.cleanup_result = Err(HalError::Unsupported(
+                                        "injected replacement cleanup failure",
+                                    ));
+                                }
+                                completion
+                            },
+                        )
+                        .unwrap();
+                        if before_ticket {
+                            body_tx.send(()).unwrap();
+                            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
+                        let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
+                        let begin_runtime = runtime.clone();
+                        let (begin_tx, begin_rx) = mpsc::channel();
+                        let begin = std::thread::spawn(move || {
+                            let request = FrontendTuneRequest {
+                                system: FrontendSystem::IsdbT,
+                                frequency: 473_142_857,
+                                end_frequency: None,
+                                stream_id: None,
+                                stream_id_kind: None,
+                                bandwidth_hz: Some(6_000_000),
+                                symbol_rate: None,
+                                isdbt_layer_settings: Vec::new(),
+                                partial_reception:
+                                    FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                            };
+                            begin_tx
+                                .send(ObjectMethodUseCase::execute_shared_after_live(
+                                    &begin_runtime,
+                                    object_id,
+                                    object_generation,
+                                    AidlObjectKind::Frontend,
+                                    || {
+                                        Ok::<_, HalError>((
+                                            match replacement {
+                                                FrontendWorkerKind::Tune => {
+                                                    AidlMethodCall::FrontendTune(request.clone())
+                                                }
+                                                FrontendWorkerKind::Scan => {
+                                                    AidlMethodCall::FrontendScan(request.clone())
+                                                }
+                                            },
+                                            FrontendSettingsRequest {
+                                                request,
+                                                requested_settings: Vec::new(),
+                                            },
+                                        ))
+                                    },
+                                    |shared, token, request| match replacement {
+                                        FrontendWorkerKind::Tune => {
+                                            FrontendTuneScanTxn::begin_tune(
+                                                shared,
+                                                object_id,
+                                                object_generation,
+                                                request,
+                                                replacement,
+                                                Arc::new(|_, _, _| Ok(())),
+                                                token,
+                                            )
+                                        }
+                                        FrontendWorkerKind::Scan => {
+                                            FrontendTuneScanTxn::begin_scan(
+                                                shared,
+                                                object_id,
+                                                object_generation,
+                                                request,
+                                                FrontendScanMode::Auto,
+                                                Arc::new(|_, _, _| Ok(())),
+                                                token,
+                                            )
+                                        }
+                                    },
+                                ))
+                                .unwrap();
+                        });
+                        if !before_ticket {
+                            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
+                        // 旧workerのTLS破棄待ち中にも、置換予約と新世代を共通ロックで参照できる。
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        let observed = loop {
+                            if let Ok(guard) = runtime.try_lock() {
+                                if reaper.pending_state(frontend_id, replacement).unwrap()
+                                    == FrontendWorkerReaperPendingState::Replacement(replacement)
+                                {
+                                    break Some(
+                                        guard
+                                            .query()
+                                            .frontend_runtime_snapshot(frontend_id)
+                                            .unwrap()
+                                            .generation,
+                                    );
+                                }
+                            }
+                            if Instant::now() >= deadline {
+                                break None;
+                            }
+                            std::thread::yield_now();
+                        };
+                        let returned_before_release = begin_rx.try_recv().is_ok();
+                        release_tx.send(()).unwrap();
+                        begin.join().unwrap();
+                        assert_eq!(observed, Some(1), "{active:?} -> {replacement:?}");
+                        assert!(!returned_before_release);
+                        let result = begin_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        if cleanup_failed {
+                            assert!(matches!(
+                                result,
+                                Err(ObjectMethodUseCaseBuildError::Runtime(
+                                    HalError::Unsupported("injected replacement cleanup failure")
+                                ))
+                            ));
+                        } else {
+                            // /dev/nullのbackendでは要求は成功しない場合がある。旧worker回収の失敗とは区別する。
+                            assert!(!matches!(
+                                result,
+                                Err(ObjectMethodUseCaseBuildError::Runtime(
+                                    HalError::CleanupFailed { .. }
+                                ))
+                            ));
+                        }
+                        assert!(!reaper.has_pending_frontend(frontend_id).unwrap());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pending_replacement_is_cancelled_only_by_matching_stop() {
         for (replacement, other) in [
             (FrontendWorkerKind::Tune, FrontendWorkerKind::Scan),
@@ -8855,8 +9106,12 @@ mod scan_contract_tests {
         let (outcome_tx, outcome_rx) = mpsc::channel();
         let runtime_for_worker = Arc::clone(&runtime);
         let mut worker_registry = FrontendWorkerRegistry::default();
-        worker_registry
-            .start(frontend_id, FrontendWorkerKind::Tune, 1, move |ctx| {
+        start_registry_worker_fixture(
+            &mut worker_registry,
+            frontend_id,
+            FrontendWorkerKind::Tune,
+            1,
+            move |ctx| {
                 let prepared = FrontendLivePumpOwner::prepare(
                     descriptor,
                     Box::new(std::io::Cursor::new(Vec::<u8>::new())),
@@ -8903,8 +9158,9 @@ mod scan_contract_tests {
                         "試験用のSTART結果を返却できませんでした",
                     )
                 })
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
 
         entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(runtime
@@ -8921,9 +9177,11 @@ mod scan_contract_tests {
         );
         let mut worker_completed = false;
         for _ in 0..100 {
-            if let Some(outcome) =
-                worker_registry.take_completed(frontend_id, FrontendWorkerKind::Tune)
-            {
+            if let Some(outcome) = take_registry_completed_fixture(
+                &mut worker_registry,
+                frontend_id,
+                FrontendWorkerKind::Tune,
+            ) {
                 assert!(matches!(
                     outcome,
                     FrontendWorkerStopOutcome::Completed { result: Ok(()), .. }
@@ -9001,8 +9259,12 @@ mod scan_contract_tests {
         let (resume_tx, resume_rx) = mpsc::channel();
         let runtime_for_worker = Arc::clone(&runtime);
         let mut worker_registry = FrontendWorkerRegistry::default();
-        worker_registry
-            .start(frontend_id, FrontendWorkerKind::Tune, 1, move |ctx| {
+        start_registry_worker_fixture(
+            &mut worker_registry,
+            frontend_id,
+            FrontendWorkerKind::Tune,
+            1,
+            move |ctx| {
                 let prepared = FrontendLivePumpOwner::prepare(
                     descriptor,
                     Box::new(std::io::Cursor::new(Vec::<u8>::new())),
@@ -9031,18 +9293,16 @@ mod scan_contract_tests {
                 let mut live_pump = None;
                 finish_started_px4_live_pump(&ctx, prepared, start_guard, &mut live_pump, &mut None)
                     .map(|_| ())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
 
         entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(matches!(
-            worker_registry.request_stop(
-                frontend_id,
-                FrontendWorkerKind::Tune,
-                FrontendWorkerCancelReason::StopRequested,
-            ),
-            FrontendWorkerStopOutcome::CancelRequested { .. }
-        ));
+        let stop_ticket = worker_registry.request_stop_for_join(
+            frontend_id,
+            FrontendWorkerKind::Tune,
+            FrontendWorkerCancelReason::StopRequested,
+        );
         assert!(runtime
             .lock()
             .unwrap()
@@ -9051,25 +9311,17 @@ mod scan_contract_tests {
             .is_some());
 
         resume_tx.send(()).unwrap();
-        for _ in 0..100 {
-            if let Some(outcome) =
-                worker_registry.take_completed(frontend_id, FrontendWorkerKind::Tune)
-            {
-                assert!(matches!(
-                    outcome,
-                    FrontendWorkerStopOutcome::Completed { result: Ok(()), .. }
-                ));
-                assert!(runtime
-                    .lock()
-                    .unwrap()
-                    .registry()
-                    .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
-                    .is_empty());
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        panic!("取消し後のprepared pump cleanupが終了していません");
+        let outcome = stop_ticket.complete();
+        assert!(matches!(
+            outcome,
+            FrontendWorkerStopOutcome::Completed { result: Ok(()), .. }
+        ));
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .registry()
+            .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
+            .is_empty());
     }
 
     #[test]
@@ -9129,8 +9381,12 @@ mod scan_contract_tests {
         let runtime_for_worker = Arc::clone(&runtime);
         let (result_tx, result_rx) = mpsc::channel();
         let mut worker_registry = FrontendWorkerRegistry::default();
-        worker_registry
-            .start(frontend_id, FrontendWorkerKind::Tune, 1, move |ctx| {
+        start_registry_worker_fixture(
+            &mut worker_registry,
+            frontend_id,
+            FrontendWorkerKind::Tune,
+            1,
+            move |ctx| {
                 let prepared = FrontendLivePumpOwner::prepare(
                     descriptor,
                     Box::new(std::io::Cursor::new(Vec::<u8>::new())),
@@ -9164,8 +9420,9 @@ mod scan_contract_tests {
                 );
                 result_tx.send(error).unwrap();
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
 
         entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(runtime
@@ -9181,9 +9438,12 @@ mod scan_contract_tests {
             HalError::Unsupported("forced START failure")
         ));
         for _ in 0..100 {
-            if worker_registry
-                .take_completed(frontend_id, FrontendWorkerKind::Tune)
-                .is_some()
+            if take_registry_completed_fixture(
+                &mut worker_registry,
+                frontend_id,
+                FrontendWorkerKind::Tune,
+            )
+            .is_some()
             {
                 assert!(runtime
                     .lock()
@@ -9462,16 +9722,15 @@ mod scan_contract_tests {
 
         let mut registry = FrontendWorkerRegistry::default();
         let (started_tx, started_rx) = mpsc::channel();
-        registry
-            .start(41, FrontendWorkerKind::Tune, 3, move |ctx| {
-                started_tx.send(()).unwrap();
-                while !ctx.cancel_requested() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-                Ok(())
-            })
-            .unwrap();
+        start_registry_worker_fixture(&mut registry, 41, FrontendWorkerKind::Tune, 3, move |ctx| {
+            started_tx.send(()).unwrap();
+            while !ctx.cancel_requested() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            Ok(())
+        })
+        .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
         let ticket = registry.request_stop_for_join(
@@ -9501,13 +9760,18 @@ mod scan_contract_tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        registry
-            .start(42, FrontendWorkerKind::Tune, 4, move |_ctx| {
+        start_registry_worker_fixture(
+            &mut registry,
+            42,
+            FrontendWorkerKind::Tune,
+            4,
+            move |_ctx| {
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
         let ticket = registry.request_stop_for_join(
@@ -9781,18 +10045,18 @@ mod scan_contract_tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        registry
-            .start(
-                frontend_id,
-                FrontendWorkerKind::Scan,
-                generation,
-                move |_ctx| {
-                    started_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    Ok(())
-                },
-            )
-            .unwrap();
+        start_registry_worker_fixture(
+            &mut registry,
+            frontend_id,
+            FrontendWorkerKind::Scan,
+            generation,
+            move |_ctx| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let scan_ticket = registry.request_stop_for_join(
             frontend_id,
@@ -9925,36 +10189,36 @@ mod scan_contract_tests {
         };
         let mut registry = FrontendWorkerRegistry::default();
         let (tune_started_tx, tune_started_rx) = mpsc::channel();
-        registry
-            .start(
-                frontend_id,
-                FrontendWorkerKind::Tune,
-                generation,
-                move |ctx| {
-                    tune_started_tx.send(()).unwrap();
-                    while !ctx.cancel_requested() {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(HalError::Unsupported(
-                        "terminal failure during partial reaper completion",
-                    ))
-                },
-            )
-            .unwrap();
+        start_registry_worker_fixture(
+            &mut registry,
+            frontend_id,
+            FrontendWorkerKind::Tune,
+            generation,
+            move |ctx| {
+                tune_started_tx.send(()).unwrap();
+                while !ctx.cancel_requested() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(HalError::Unsupported(
+                    "terminal failure during partial reaper completion",
+                ))
+            },
+        )
+        .unwrap();
         let (scan_started_tx, scan_started_rx) = mpsc::channel();
         let (scan_release_tx, scan_release_rx) = mpsc::channel();
-        registry
-            .start(
-                frontend_id,
-                FrontendWorkerKind::Scan,
-                generation,
-                move |_ctx| {
-                    scan_started_tx.send(()).unwrap();
-                    scan_release_rx.recv().unwrap();
-                    Ok(())
-                },
-            )
-            .unwrap();
+        start_registry_worker_fixture(
+            &mut registry,
+            frontend_id,
+            FrontendWorkerKind::Scan,
+            generation,
+            move |_ctx| {
+                scan_started_tx.send(()).unwrap();
+                scan_release_rx.recv().unwrap();
+                Ok(())
+            },
+        )
+        .unwrap();
         tune_started_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
@@ -10085,32 +10349,32 @@ mod scan_contract_tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (tune_started_tx, tune_started_rx) = mpsc::channel();
         let (tune_release_tx, tune_release_rx) = mpsc::channel();
-        registry
-            .start(
-                frontend_id,
-                FrontendWorkerKind::Tune,
-                generation,
-                move |_ctx| {
-                    tune_started_tx.send(()).unwrap();
-                    let _ = tune_release_rx.recv_timeout(Duration::from_secs(4));
-                    Ok(())
-                },
-            )
-            .unwrap();
+        start_registry_worker_fixture(
+            &mut registry,
+            frontend_id,
+            FrontendWorkerKind::Tune,
+            generation,
+            move |_ctx| {
+                tune_started_tx.send(()).unwrap();
+                let _ = tune_release_rx.recv_timeout(Duration::from_secs(4));
+                Ok(())
+            },
+        )
+        .unwrap();
         let (scan_started_tx, scan_started_rx) = mpsc::channel();
         let (scan_release_tx, scan_release_rx) = mpsc::channel();
-        registry
-            .start(
-                frontend_id,
-                FrontendWorkerKind::Scan,
-                generation,
-                move |_ctx| {
-                    scan_started_tx.send(()).unwrap();
-                    let _ = scan_release_rx.recv_timeout(Duration::from_secs(4));
-                    Err(HalError::Unsupported("scan failed after first close poll"))
-                },
-            )
-            .unwrap();
+        start_registry_worker_fixture(
+            &mut registry,
+            frontend_id,
+            FrontendWorkerKind::Scan,
+            generation,
+            move |_ctx| {
+                scan_started_tx.send(()).unwrap();
+                let _ = scan_release_rx.recv_timeout(Duration::from_secs(4));
+                Err(HalError::Unsupported("scan failed after first close poll"))
+            },
+        )
+        .unwrap();
         tune_started_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
@@ -10229,32 +10493,32 @@ mod scan_contract_tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (scan_started_tx, scan_started_rx) = mpsc::channel();
         let (scan_release_tx, scan_release_rx) = mpsc::channel();
-        registry
-            .start(
-                frontend_id,
-                FrontendWorkerKind::Scan,
-                generation,
-                move |_ctx| {
-                    scan_started_tx.send(()).unwrap();
-                    let _ = scan_release_rx.recv_timeout(Duration::from_secs(4));
-                    Ok(())
-                },
-            )
-            .unwrap();
+        start_registry_worker_fixture(
+            &mut registry,
+            frontend_id,
+            FrontendWorkerKind::Scan,
+            generation,
+            move |_ctx| {
+                scan_started_tx.send(()).unwrap();
+                let _ = scan_release_rx.recv_timeout(Duration::from_secs(4));
+                Ok(())
+            },
+        )
+        .unwrap();
         let (tune_started_tx, tune_started_rx) = mpsc::channel();
         let (tune_release_tx, tune_release_rx) = mpsc::channel();
-        registry
-            .start(
-                frontend_id,
-                FrontendWorkerKind::Tune,
-                generation,
-                move |_ctx| {
-                    tune_started_tx.send(()).unwrap();
-                    let _ = tune_release_rx.recv_timeout(Duration::from_secs(4));
-                    Err(HalError::Unsupported("late worker terminal failure"))
-                },
-            )
-            .unwrap();
+        start_registry_worker_fixture(
+            &mut registry,
+            frontend_id,
+            FrontendWorkerKind::Tune,
+            generation,
+            move |_ctx| {
+                tune_started_tx.send(()).unwrap();
+                let _ = tune_release_rx.recv_timeout(Duration::from_secs(4));
+                Err(HalError::Unsupported("late worker terminal failure"))
+            },
+        )
+        .unwrap();
         scan_started_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
@@ -10389,13 +10653,18 @@ mod scan_contract_tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        registry
-            .start(43, FrontendWorkerKind::Tune, 5, move |_ctx| {
+        start_registry_worker_fixture(
+            &mut registry,
+            43,
+            FrontendWorkerKind::Tune,
+            5,
+            move |_ctx| {
                 started_tx.send(()).unwrap();
                 let _ = release_rx.recv();
                 Ok(())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
         let ticket = registry.request_stop_for_join(

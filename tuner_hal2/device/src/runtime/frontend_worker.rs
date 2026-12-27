@@ -600,6 +600,18 @@ impl FrontendWorkerStopTicket {
         }
     }
 
+    /// 保持された回収票には触れず、即時結果だけを取り出す。
+    pub fn try_complete_immediate(self) -> FrontendWorkerStopPoll {
+        match self.kind {
+            FrontendWorkerStopTicketKind::Immediate(outcome) => {
+                FrontendWorkerStopPoll::Completed(outcome)
+            }
+            kind @ FrontendWorkerStopTicketKind::Retained { .. } => {
+                FrontendWorkerStopPoll::Pending(Self { kind })
+            }
+        }
+    }
+
     pub fn try_complete(self) -> FrontendWorkerStopPoll {
         match self.kind {
             FrontendWorkerStopTicketKind::Immediate(outcome) => {
@@ -917,7 +929,7 @@ impl FrontendWorkerRegistry {
     }
 
     pub fn has_frontend_cleanup_obligations(
-        &mut self,
+        &self,
         frontend_id: i32,
         proven_generation: Option<u64>,
     ) -> bool {
@@ -929,18 +941,15 @@ impl FrontendWorkerRegistry {
         {
             return true;
         }
-        self.slots.iter_mut().any(|(key, slot)| {
+        self.slots.iter().any(|(key, slot)| {
             if key.frontend_id != frontend_id {
                 return false;
             }
             if slot.quarantined_live_pump.get().is_some() {
                 return true;
             }
-            if let Some(completed) = slot.completed_result() {
-                let pending = completed.0.cleanup_result.is_err();
-                // 受付・診断は既存の終端経路が引き続き所有する。
-                slot.pending_completed = Some(completed);
-                return pending;
+            if let Some((completion, _)) = slot.pending_completed.as_ref() {
+                return completion.cleanup_result.is_err();
             }
             // 終端通知済みの現世代はworkerが戻る直前でも物理回収証跡を受理済み。
             Some(slot.generation) != proven_generation
@@ -1041,57 +1050,12 @@ impl FrontendWorkerRegistry {
         R: Into<FrontendWorkerCompletion>,
     {
         let key = FrontendWorkerKey { frontend_id, kind };
-        let mut remove_finished_success = false;
-        if let Some(slot) = self.slots.get_mut(&key) {
-            match slot.completed_result() {
-                Some((
-                    FrontendWorkerCompletion {
-                        result: Ok(()),
-                        cleanup_result: Ok(()),
-                        ..
-                    },
-                    _exit,
-                )) => {
-                    // 正常終了済みworkerは置換できる。mutable borrowを解放してから
-                    // 旧slotを削除する。
-                    remove_finished_success = true;
-                }
-                Some((completion, exit)) => {
-                    let generation = slot.generation;
-                    let error = completion
-                        .result
-                        .clone()
-                        .err()
-                        .or_else(|| completion.cleanup_result.clone().err())
-                        .unwrap_or_else(|| {
-                            HalError::internal(
-                                HalInternalKind::InvariantViolation,
-                                "frontend worker completion mismatch",
-                            )
-                        });
-                    let terminal_diagnostic_receipt =
-                        Arc::clone(&completion.terminal_diagnostic_receipt);
-                    slot.pending_completed = Some((completion, exit));
-                    return Err(FrontendWorkerStartError::CompletedFailurePending {
-                        frontend_id,
-                        kind,
-                        generation,
-                        exit,
-                        error,
-                        terminal_diagnostic_receipt,
-                    });
-                }
-                None => {
-                    return Err(FrontendWorkerStartError::AlreadyRunning {
-                        frontend_id,
-                        kind,
-                        generation: slot.generation,
-                    });
-                }
-            }
-        }
-        if remove_finished_success {
-            self.slots.remove(&key);
+        if let Some(slot) = self.slots.get(&key) {
+            return Err(FrontendWorkerStartError::AlreadyRunning {
+                frontend_id,
+                kind,
+                generation: slot.generation,
+            });
         }
 
         let cancel_reason = Arc::new(PoisonTrackedMutex::new(
@@ -1155,6 +1119,7 @@ impl FrontendWorkerRegistry {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn start<F, R>(
         &mut self,
         frontend_id: i32,
@@ -1177,6 +1142,59 @@ impl FrontendWorkerRegistry {
                 generation: *generation,
             });
         }
+        let mut remove_finished_success = false;
+        if let Some(slot) = self.slots.get_mut(&key) {
+            match slot.completed_result() {
+                Some((
+                    FrontendWorkerCompletion {
+                        result: Ok(()),
+                        cleanup_result: Ok(()),
+                        ..
+                    },
+                    _exit,
+                )) => {
+                    // 正常終了済みworkerは置換できる。mutable borrowを解放してから
+                    // 旧slotを削除する。
+                    remove_finished_success = true;
+                }
+                Some((completion, exit)) => {
+                    let generation = slot.generation;
+                    let error = completion
+                        .result
+                        .clone()
+                        .err()
+                        .or_else(|| completion.cleanup_result.clone().err())
+                        .unwrap_or_else(|| {
+                            HalError::internal(
+                                HalInternalKind::InvariantViolation,
+                                "frontend worker completion mismatch",
+                            )
+                        });
+                    let terminal_diagnostic_receipt =
+                        Arc::clone(&completion.terminal_diagnostic_receipt);
+                    slot.pending_completed = Some((completion, exit));
+                    return Err(FrontendWorkerStartError::CompletedFailurePending {
+                        frontend_id,
+                        kind,
+                        generation,
+                        exit,
+                        error,
+                        terminal_diagnostic_receipt,
+                    });
+                }
+                None => {
+                    return Err(FrontendWorkerStartError::AlreadyRunning {
+                        frontend_id,
+                        kind,
+                        generation: slot.generation,
+                    });
+                }
+            }
+        }
+        if remove_finished_success {
+            self.slots.remove(&key);
+        }
+
         self.start_after_cleanup_gate(frontend_id, kind, generation, job)
     }
 
@@ -1280,6 +1298,7 @@ impl FrontendWorkerRegistry {
         self.start_after_cleanup_gate(frontend_id, kind, generation, move |ctx| job(ctx, ticket))
     }
 
+    #[cfg(test)]
     pub fn request_stop(
         &mut self,
         frontend_id: i32,
@@ -1334,7 +1353,7 @@ impl FrontendWorkerRegistry {
     ) -> FrontendWorkerStopTicket {
         let key = FrontendWorkerKey { frontend_id, kind };
         self.cleanup.retain(|(_, _, owner)| owner.is_pending());
-        let Some(mut slot) = self.slots.remove(&key) else {
+        let Some(slot) = self.slots.remove(&key) else {
             if let Some((_, generation, owner)) =
                 self.cleanup.iter().find(|(pending, _, _)| *pending == key)
             {
@@ -1343,12 +1362,8 @@ impl FrontendWorkerRegistry {
             return FrontendWorkerStopTicket::immediate(FrontendWorkerStopOutcome::NotRunning);
         };
 
-        if let Some(completed) = slot.completed_result() {
-            slot.pending_completed = Some(completed);
-        }
-
         let generation = slot.generation;
-        if slot.pending_completed.is_none() {
+        if slot.is_running() {
             let cancel_reason = Arc::clone(&slot.cancel_reason);
             let mut guard = match cancel_reason.lock() {
                 Ok(guard) => guard,
@@ -1393,6 +1408,7 @@ impl FrontendWorkerRegistry {
         ticket
     }
 
+    #[cfg(test)]
     pub fn take_completed(
         &mut self,
         frontend_id: i32,
@@ -1438,6 +1454,7 @@ impl FrontendWorkerRegistry {
         slot.is_running().then_some(slot.generation)
     }
 
+    #[cfg(test)]
     pub fn clear_finished(&mut self) {
         let keys: Vec<_> = self
             .slots

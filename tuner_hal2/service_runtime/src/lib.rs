@@ -1016,9 +1016,15 @@ mod tests {
                 };
                 let outcome = ticket.complete();
                 if cleanup_fail {
-                    assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
-                        generation: owner_generation, cleanup_result: Err(HalError::Unsupported("worker cleanup failure")), ..
-                    } if owner_generation == generation));
+                    // 最初の回収票で失敗が確定したため、再発行時は同じ隔離義務を返す。
+                    assert!(
+                        matches!(outcome, FrontendWorkerStopOutcome::StopRequestFailed {
+                        generation: owner_generation,
+                        error: HalError::WorkerCleanupFailed {
+                            kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Quarantined,
+                        }, ..
+                    } if owner_generation == generation)
+                    );
                     let guard = runtime.lock().unwrap();
                     crate::frontend_worker_txn::record_reaped_frontend_operation_failure(
                         &guard, &outcome,

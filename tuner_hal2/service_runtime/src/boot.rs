@@ -30,11 +30,13 @@ use maleicacid_tuner_hal2_descrambler::{
     DescrambleFailure, DescramblerKeyTokenError, DescramblerPid, DescramblerPidClaim,
     DescramblerPidClaimError,
 };
+#[cfg(test)]
+use maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome;
 use maleicacid_tuner_hal2_device::{
     FrontendLivePacketSink, FrontendLivePumpOwner, FrontendLivePumpProgress,
     FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendRuntimeSnapshot,
     FrontendSignalState, FrontendWorkerCancelReason, FrontendWorkerContext, FrontendWorkerKind,
-    FrontendWorkerRegistry, FrontendWorkerStartError, FrontendWorkerStopOutcome,
+    FrontendWorkerRegistry, FrontendWorkerStartError,
 };
 use maleicacid_tuner_hal2_domain_request::{
     AidlApi, AidlObjectGeneration, AidlObjectId, AidlObjectKind, CommandPlan, DvrConfigureKind,
