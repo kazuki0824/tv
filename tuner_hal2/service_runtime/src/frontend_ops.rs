@@ -460,11 +460,11 @@ impl FrontendTuneScanTxn {
                 // 共有レールではローカルの15Vだけから再適用不要とは証明できない。
                 // 継続中の自frontend leaseは他IDからの電圧変更を排除している。
                 // 新規leaseだけは共有レール上の過去の個別状態を再利用しない。
+                // 物理状態が既知のdrop隔離は、未確定の電圧適用とは区別する。
                 let already_applied = (newly_retained.is_none()
                     || !guard.registry().lnb_rail_is_shared(lnb_id))
-                    && !guard
-                        .registry()
-                        .lnb_rail_has_other_indeterminate_endpoint(lnb_id)
+                    && guard.registry().lnb_committed_rail_voltage(lnb_id)
+                        == Some(maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V)
                     && guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
                         lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
                             && lnb.registry_state().voltage
@@ -1321,12 +1321,12 @@ mod fixed_power_begin_tests {
     }
 
     fn fixed_power_reentry_fixture(
+        profile: LnbRegistryProfile,
         shared: bool,
     ) -> (TunerServiceRuntime, crate::object_table::RuntimeObjectEntry) {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
         use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
 
-        let profile = LnbRegistryProfile::Px4Device15VOnly;
         let mut service = if shared {
             shared_power_profile_runtime(profile)
         } else {
@@ -1365,7 +1365,8 @@ mod fixed_power_begin_tests {
 
     #[test]
     fn completed_lnb_close_releases_assignment_while_peer_applies() {
-        let (mut service, _) = fixed_power_reentry_fixture(true);
+        let (mut service, _) =
+            fixed_power_reentry_fixture(LnbRegistryProfile::Px4Device15VOnly, true);
         let frontend = FrontendRuntimeId(1);
         let own = LnbRuntimeId(10001);
         let peer = LnbRuntimeId(10002);
@@ -1430,16 +1431,45 @@ mod fixed_power_begin_tests {
 
     #[test]
     fn shared_rail_stable_tune_reentry_reuses_existing_fixed_lease() {
-        use crate::object_method_use_case::ObjectMethodUseCase;
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use maleicacid_tuner_hal2_common::{
             FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest,
         };
         use maleicacid_tuner_hal2_device::FrontendSignalState;
-        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FrontendSettingsRequest};
+        use maleicacid_tuner_hal2_domain_request::{
+            AidlApi, AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
+        };
+        use maleicacid_tuner_hal2_lnb::{LnbFailureKind, LnbLifecycleReason};
         use std::sync::{mpsc, Arc, Mutex};
 
-        for shared in [false, true] {
-            let (mut service, object) = fixed_power_reentry_fixture(shared);
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Peer {
+            Unopened,
+            Open,
+            DropWithoutDemand,
+            DropWithDemand,
+            ReleasedDrop,
+            Indeterminate,
+        }
+
+        for (profile, shared, peer) in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ]
+        .into_iter()
+        .flat_map(|profile| {
+            [
+                (false, Peer::Unopened),
+                (true, Peer::Unopened),
+                (true, Peer::Open),
+                (true, Peer::DropWithoutDemand),
+                (true, Peer::DropWithDemand),
+                (true, Peer::ReleasedDrop),
+                (true, Peer::Indeterminate),
+            ]
+            .map(|(shared, peer)| (profile, shared, peer))
+        }) {
+            let (mut service, object) = fixed_power_reentry_fixture(profile, shared);
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let request = FrontendTuneRequest {
@@ -1488,11 +1518,70 @@ mod fixed_power_begin_tests {
                 .frontend_txn()
                 .is_stable_locked_tune_reentry(frontend_id.0, &request)
                 .unwrap());
+            if peer != Peer::Unopened {
+                service
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id(
+                        10002,
+                        AidlMethodCall::PublicApi {
+                            object: AidlObjectKind::Tuner,
+                            api: AidlApi::TunerOpenLnbById,
+                        },
+                    )
+                    .unwrap();
+                if peer != Peer::DropWithoutDemand {
+                    let prepared = service
+                        .lnb_control_txn()
+                        .prepare_voltage(10002, LnbVoltageRequest::Voltage15V)
+                        .unwrap();
+                    if peer == Peer::Indeterminate {
+                        assert!(service
+                            .lnb_control_txn()
+                            .finish(prepared.complete_for_test(
+                                LnbBackendApplyOutcome::Indeterminate(
+                                    LnbFailureKind::BackendApplyFailed
+                                )
+                            ))
+                            .is_err());
+                    } else {
+                        service
+                            .lnb_control_txn()
+                            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                            .unwrap();
+                    }
+                }
+                if matches!(
+                    peer,
+                    Peer::DropWithoutDemand | Peer::DropWithDemand | Peer::ReleasedDrop
+                ) {
+                    service.record_lnb_drop_leak(10002).unwrap();
+                    if peer == Peer::ReleasedDrop {
+                        let prepared = service
+                            .lnb_mutation_context()
+                            .prepare_lnb_lifecycle_close(10002, LnbLifecycleReason::OwnerLoss)
+                            .unwrap();
+                        service
+                            .lnb_mutation_context()
+                            .finish_lnb_lifecycle_close(
+                                prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
+                            )
+                            .unwrap();
+                    }
+                }
+            }
+            assert_eq!(
+                service.registry().lnb_committed_rail_voltage(lnb_id),
+                if peer == Peer::Indeterminate {
+                    None
+                } else {
+                    Some(LnbVoltage::Voltage15V)
+                }
+            );
             let runtime = Arc::new(Mutex::new(service));
             let (locked_tx, locked_rx) = mpsc::channel();
             let object_id = object.object_id();
             let object_generation = object.generation();
-            ObjectMethodUseCase::execute_shared_after_live(
+            let result = ObjectMethodUseCase::execute_shared_after_live(
                 &runtime,
                 object_id,
                 object_generation,
@@ -1521,13 +1610,42 @@ mod fixed_power_begin_tests {
                         token,
                     )
                 },
-            )
-            .unwrap();
-            assert_eq!(locked_rx.recv().unwrap(), 1);
+            );
+            if peer == Peer::Indeterminate {
+                assert!(
+                    matches!(
+                        result,
+                        Err(ObjectMethodUseCaseBuildError::Runtime(
+                            HalError::InvalidState { .. }
+                        ))
+                    ),
+                    "{profile:?} {peer:?}: {result:?}"
+                );
+                assert!(locked_rx.try_recv().is_err());
+            } else {
+                assert!(result.is_ok(), "{profile:?} {peer:?}: {result:?}");
+                assert_eq!(
+                    locked_rx
+                        .recv_timeout(std::time::Duration::from_secs(2))
+                        .unwrap(),
+                    1
+                );
+            }
             let mut guard = runtime.lock().unwrap();
             let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
-            assert_eq!(lnb.state(), LnbRuntimeState::Open);
-            assert_eq!(lnb.generation(), 1);
+            if peer != Peer::Indeterminate {
+                assert_eq!(lnb.state(), LnbRuntimeState::Open);
+                assert_eq!(lnb.generation(), 1);
+            }
+            if peer == Peer::DropWithDemand {
+                let other = guard.registry().lnb_runtime(LnbRuntimeId(10002)).unwrap();
+                assert_eq!(other.state(), LnbRuntimeState::Quarantined);
+                assert_eq!(other.public_voltage_demand(), Some(LnbVoltage::Voltage15V));
+                assert_eq!(
+                    other.last_failure().unwrap().kind,
+                    LnbFailureKind::DropWithoutClose
+                );
+            }
             assert_eq!(
                 guard.registry().frontend_fixed_power_lnb(frontend_id),
                 Some(lnb_id)
@@ -1560,7 +1678,8 @@ mod fixed_power_begin_tests {
             (false, Some(false)),
             (true, Some(true)),
         ] {
-            let (mut service, object) = fixed_power_reentry_fixture(true);
+            let (mut service, object) =
+                fixed_power_reentry_fixture(LnbRegistryProfile::Px4Device15VOnly, true);
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let other_id = LnbRuntimeId(10002);

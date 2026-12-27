@@ -918,12 +918,6 @@ impl RuntimeRegistry {
         self.lnb_registry.rails.rail_requested_voltage(id.0)
     }
 
-    pub(crate) fn lnb_rail_has_other_indeterminate_endpoint(&self, id: LnbRuntimeId) -> bool {
-        self.lnb_registry
-            .rails
-            .rail_has_other_indeterminate_endpoint(id.0)
-    }
-
     pub(crate) fn lnb_rail_is_shared(&self, id: LnbRuntimeId) -> bool {
         self.lnb_registry.rails.rail_is_shared(id.0)
     }
