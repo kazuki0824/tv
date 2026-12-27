@@ -4499,6 +4499,43 @@ mod tests {
         packet
     }
 
+    fn retransmission_demux() -> DemuxRuntime {
+        let mut demux = DemuxRuntime::new(1, 1);
+        for (id, kind) in [
+            (73, FilterOpenType::TsPes),
+            (74, FilterOpenType::TsRaw),
+            (75, FilterOpenType::TsRecord),
+        ] {
+            demux
+                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                .unwrap();
+            demux
+                .configure_filter_runtime(
+                    id,
+                    FilterPipelineConfig {
+                        tpid: Some(0x100),
+                        raw: false,
+                        record_index: None,
+                    },
+                )
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+        }
+        demux
+            .register_dvr(DemuxRuntime::open_dvr_runtime(
+                76,
+                1,
+                DvrKind::Record,
+                8192,
+                true,
+            ))
+            .unwrap();
+        demux.configure_dvr_runtime(76).unwrap();
+        demux.attach_dvr_filter(76, 75).unwrap();
+        demux.start_dvr_runtime(76).unwrap();
+        demux
+    }
+
     #[test]
     fn pcr_update_only_retransmission_preserves_split_pes_and_record_bytes() {
         let origin = TsInputOrigin::frontend(1);
@@ -4510,39 +4547,7 @@ mod tests {
                 if discontinuity && variant >= 4 {
                     continue;
                 }
-                let mut demux = DemuxRuntime::new(1, 1);
-                for (id, kind) in [
-                    (73, FilterOpenType::TsPes),
-                    (74, FilterOpenType::TsRaw),
-                    (75, FilterOpenType::TsRecord),
-                ] {
-                    demux
-                        .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
-                        .unwrap();
-                    demux
-                        .configure_filter_runtime(
-                            id,
-                            FilterPipelineConfig {
-                                tpid: Some(0x100),
-                                raw: false,
-                                record_index: None,
-                            },
-                        )
-                        .unwrap();
-                    demux.start_filter_runtime(id).unwrap();
-                }
-                demux
-                    .register_dvr(DemuxRuntime::open_dvr_runtime(
-                        76,
-                        1,
-                        DvrKind::Record,
-                        8192,
-                        true,
-                    ))
-                    .unwrap();
-                demux.configure_dvr_runtime(76).unwrap();
-                demux.attach_dvr_filter(76, 75).unwrap();
-                demux.start_dvr_runtime(76).unwrap();
+                let mut demux = retransmission_demux();
                 let mut first = pcr_payload_packet(0x100, 5, 90_000);
                 first[1] |= 0x40;
                 if discontinuity {
@@ -5357,39 +5362,7 @@ mod tests {
         let a = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
         let b = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xbb];
         for discontinuity in [false, true] {
-            let mut demux = DemuxRuntime::new(1, 1);
-            for (id, kind) in [
-                (73, FilterOpenType::TsPes),
-                (74, FilterOpenType::TsRaw),
-                (75, FilterOpenType::TsRecord),
-            ] {
-                demux
-                    .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
-                    .unwrap();
-                demux
-                    .configure_filter_runtime(
-                        id,
-                        FilterPipelineConfig {
-                            tpid: Some(0x100),
-                            raw: false,
-                            record_index: None,
-                        },
-                    )
-                    .unwrap();
-                demux.start_filter_runtime(id).unwrap();
-            }
-            demux
-                .register_dvr(DemuxRuntime::open_dvr_runtime(
-                    76,
-                    1,
-                    crate::runtime::DvrKind::Record,
-                    8192,
-                    true,
-                ))
-                .unwrap();
-            demux.configure_dvr_runtime(76).unwrap();
-            demux.attach_dvr_filter(76, 75).unwrap();
-            demux.start_dvr_runtime(76).unwrap();
+            let mut demux = retransmission_demux();
             let first = exact_pes_ts(0x100, 5, true, discontinuity, &a);
             let count = |report: &PipelineReport| {
                 report
