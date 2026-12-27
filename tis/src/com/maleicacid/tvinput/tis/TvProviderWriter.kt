@@ -5,6 +5,7 @@ import android.content.ContentProviderOperation
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.media.tv.TvContentRating
 import android.media.tv.TvContract
 import android.net.Uri
 import android.os.IBinder
@@ -997,9 +998,14 @@ class TvProviderWriter private constructor(
         ): Boolean = blockedByPf(program, existingEntry, pfRows)
     }
 
+    internal data class ScheduleRatingPreview(
+        val targetId: Long?,
+        val ratings: List<TvContentRating>,
+    )
+
     internal data class ScheduleUpdatePreview(
         val targetId: Long?,
-        val successorAccepted: Boolean?,
+        val successors: List<ScheduleRatingPreview?>,
     )
 
     // 視聴制御は対象候補とp/fの行選択だけを行い、番組のContentValues投影を実行しない。
@@ -1008,7 +1014,7 @@ class TvProviderWriter private constructor(
     internal fun previewScheduleUpdate(
         channelId: Long,
         candidate: ProgramRecord,
-        successor: ProgramRecord?,
+        successors: List<ProgramRecord?>,
         programs: List<ProgramRecord>,
         windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
         pfNotBroadcast: Boolean,
@@ -1019,7 +1025,7 @@ class TvProviderWriter private constructor(
         }
         val channels = indexed as ExistingProgramChannelsResult.Success
         if (channels.channelIds[candidate.serviceKey] != channelId || programs.any { validate(it) != null }) {
-            return Result.success(ScheduleUpdatePreview(null, false))
+            return Result.success(ScheduleUpdatePreview(null, successors.map { null }))
         }
         val ranges =
             EpgPublicationPolicy.mergeAdjacentBounds(
@@ -1034,28 +1040,38 @@ class TvProviderWriter private constructor(
                     .mapValues { (_, entries) -> entries.flatten().distinctBy { it.programId } }
             val selection = ProgramWriteSelection(programs, existing, windows, pfNotBroadcast)
             if (programs.distinctBy(selection::keyOf).size != programs.size) {
-                ScheduleUpdatePreview(null, false)
+                ScheduleUpdatePreview(null, successors.map { null })
             } else {
                 val target = selection.matchingExistingEntry(candidate)?.takeUnless { selection.blockedByPf(candidate, it) }
-                val successorEntry = successor?.let(selection::matchingExistingEntry)
-                val successorAccepted =
-                    if (successor == null || selection.blockedByPf(successor, successorEntry)) {
-                        false
-                    } else {
-                        // 未受信ratingを保存側が保持する場合は、受信ratingだけで公開後の許可を確定できない。
-                        val registered = successor.withRegisteredRatingProfile(channels.satelliteServices)
-                        true.takeIf {
-                            registered.contentRatings == successor.contentRatings &&
-                                (
-                                    registered.contentRatings.isNotEmpty() || hasAuthoritativeOptionalColumnSnapshot(registered, windows) ||
-                                        successorEntry?.values?.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING).isNullOrBlank()
-                                )
+                val previews =
+                    successors.map { successor ->
+                        val entry = successor?.let(selection::matchingExistingEntry)
+                        if (successor == null || selection.blockedByPf(successor, entry)) {
+                            null
+                        } else {
+                            val registered = successor.withRegisteredRatingProfile(channels.satelliteServices)
+                            val ratings =
+                                effectiveProgramRatings(registered, entry, windows)
+                            ScheduleRatingPreview(entry?.programId, ratings)
                         }
                     }
-                ScheduleUpdatePreview(target?.programId, successorAccepted)
+                ScheduleUpdatePreview(target?.programId, previews)
             }
         }
     }
+
+    private fun effectiveProgramRatings(
+        program: ProgramRecord,
+        entry: ExistingProgramIndexEntry?,
+        windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
+    ): List<TvContentRating> =
+        if (program.contentRatings.isNotEmpty() || hasAuthoritativeOptionalColumnSnapshot(program, windows)) {
+            program.contentRatings.mapNotNull(AribRatingMapper::parseFlattened)
+        } else {
+            AribRatingMapper.parseFlattenedList(
+                entry?.let { checkNotNull(it.values).getAsString(TvContract.Programs.COLUMN_CONTENT_RATING) },
+            )
+        }
 
     private fun hasAuthoritativeOptionalColumnSnapshot(
         program: ProgramRecord,

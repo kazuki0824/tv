@@ -22,7 +22,7 @@ class CurrentProgramRatingResolver internal constructor(
         (
             Uri,
             AribEvent,
-            AribEvent?,
+            List<AribEvent>,
             ProgramPublishSnapshot,
             AribRatingMapper.BroadcastProfile,
         ) -> Result<TvProviderWriter.ScheduleUpdatePreview>
@@ -30,14 +30,15 @@ class CurrentProgramRatingResolver internal constructor(
     private val queryPrograms: (Uri, Array<String>, String?, Array<String>?, String?) -> android.database.Cursor?,
 ) {
     constructor(context: Context, inputId: String) : this(
-        { uri, event, successor, snapshot, profile ->
+        { uri, event, successors, snapshot, profile ->
+            val candidateIds = successors.mapTo(mutableSetOf(event.eventId)) { it.eventId }
             val records =
                 EventModelMapper().toProgramRecords(
                     events =
                         snapshot.events.filter {
                             it.serviceKey == event.serviceKey &&
                                 (
-                                    it.eventId == event.eventId || it.eventId == successor?.eventId ||
+                                    it.eventId in candidateIds ||
                                         it.source.tableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER
                                 )
                         },
@@ -54,12 +55,12 @@ class CurrentProgramRatingResolver internal constructor(
                 }
             val candidate = recordFor(event)
             if (candidate == null) {
-                Result.success(TvProviderWriter.ScheduleUpdatePreview(null, false))
+                Result.success(TvProviderWriter.ScheduleUpdatePreview(null, successors.map { null }))
             } else {
                 TvProviderWriter(context, inputId).previewScheduleUpdate(
                     ContentUris.parseId(uri),
                     candidate,
-                    recordFor(successor),
+                    successors.map(::recordFor),
                     records,
                     snapshot.updateWindows
                         .filter { it.serviceKey == event.serviceKey }
@@ -121,11 +122,15 @@ class CurrentProgramRatingResolver internal constructor(
         val end: Long,
         val id: Long,
     ) {
-        fun precedes(other: ProviderRowOrder): Boolean =
+        fun precedes(
+            otherStart: Long,
+            otherEnd: Long,
+            otherId: Long?,
+        ): Boolean =
             when {
-                start != other.start -> start > other.start
-                end != other.end -> end < other.end
-                else -> id > other.id
+                start != otherStart -> start > otherStart
+                end != otherEnd -> end < otherEnd
+                else -> otherId != null && id > otherId
             }
     }
 
@@ -155,28 +160,62 @@ class CurrentProgramRatingResolver internal constructor(
             }
         }
 
+        internal fun requiresCandidatePreview(scheduled: CurrentProgramRatingSet): Boolean {
+            val tied =
+                providerTableId?.let(::isBasicSchedule) == true && providerProgramId != null &&
+                    eventId != scheduled.eventId && startTimeMillis == scheduled.startTimeMillis &&
+                    endTimeMillis == scheduled.endTimeMillis
+            val mayRetainRating =
+                scheduled.ratings.isEmpty() && !sameOccurrence(scheduled) && !takesPrecedenceOverSchedule(scheduled)
+            return tied || mayRetainRating
+        }
+
+        internal fun precedesCandidate(
+            scheduled: CurrentProgramRatingSet,
+            targetId: Long?,
+            pfOther: Boolean,
+        ): Boolean {
+            val currentId = providerProgramId ?: return false
+            val currentPriority = providerTableId?.coerceAtMost(EpgSectionPolicy.SCHEDULE_ACTUAL_FIRST)
+            val candidatePriority = if (pfOther) EpgSectionPolicy.PF_OTHER else EpgSectionPolicy.SCHEDULE_ACTUAL_FIRST
+            val oldStart = checkNotNull(startTimeMillis)
+            val oldEnd = checkNotNull(endTimeMillis)
+            val newStart = checkNotNull(scheduled.startTimeMillis)
+            val newEnd = checkNotNull(scheduled.endTimeMillis)
+            return when {
+                targetId == currentId -> false
+                currentPriority != null && currentPriority != candidatePriority -> currentPriority < candidatePriority
+                else -> ProviderRowOrder(oldStart, oldEnd, currentId).precedes(newStart, newEnd, targetId)
+            }
+        }
+
         // 同一番組の時刻・再利用範囲と競合行の順位を一続きに照合する。
         @Suppress("CyclomaticComplexMethod")
         internal fun changesCurrentSelection(
             events: List<AribEvent>,
             nowMillis: Long,
+            allowPf: Boolean = true,
         ): AribEvent? {
             val previousStart = startTimeMillis
             val previousEnd = endTimeMillis
             val storedBasicSchedule =
                 source == Source.TV_PROVIDER_CURRENT_PROGRAM && providerTableId?.let(::isBasicSchedule) == true
-            if (!storedBasicSchedule || previousStart == null || previousEnd == null) return null
+            val storedCurrent = source == Source.TV_PROVIDER_CURRENT_PROGRAM
+            if (!storedCurrent || previousStart == null || previousEnd == null) return null
             return events.firstOrNull { event ->
                 val sameKey = event.serviceKey == serviceKey && event.eventId == eventId
-                if (!sameKey || !isBasicSchedule(event.source.tableId)) {
+                val basicCorrection = storedBasicSchedule && isBasicSchedule(event.source.tableId)
+                val pfCorrection = allowPf && event.source.tableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER
+                if (!sameKey || (!basicCorrection && !pfCorrection)) {
                     return@firstOrNull false
                 }
                 if (event.timingState != EitTimingState.DEFINED || event.durationMillis <= 0L) return@firstOrNull false
                 val end =
                     runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()
                         ?: return@firstOrNull false
-                val revisedOrder = providerProgramId?.let { ProviderRowOrder(event.startTimeMillis, end, it) }
-                val losesPriority = revisedOrder != null && competingProviderRow?.precedes(revisedOrder) == true
+                val losesPriority =
+                    providerProgramId != null &&
+                        competingProviderRow?.precedes(event.startTimeMillis, end, providerProgramId) == true
                 nowMillis in previousStart until previousEnd &&
                     (nowMillis !in event.startTimeMillis until end || losesPriority) &&
                     previousEnd > TvProviderWriter.reuseGuardStart(event.startTimeMillis) &&
@@ -461,74 +500,77 @@ class CurrentProgramRatingResolver internal constructor(
         val nowMillis = System.currentTimeMillis()
         val pfOther =
             if (authority == EitAuthority.Unconfirmed) {
-                latestEitCandidate(current.serviceKey, programs.events, nowMillis) { it == EpgSectionPolicy.PF_OTHER }
+                latestEitCandidates(current.serviceKey, programs.events, nowMillis) { it == EpgSectionPolicy.PF_OTHER }
             } else {
-                null
+                emptyList()
             }
-        val basic = latestEitCandidate(current.serviceKey, programs.events, nowMillis, ::isBasicSchedule)
-        val scheduledEvent = pfOther ?: basic
-        val scheduled = scheduledEvent?.let { ratingFromEvent(it, ratingProfile) }
-        val moved = current.changesCurrentSelection(programs.events, nowMillis)
-        // 同時刻の別番組はWriterの更新先IDが分からないとProviderの順位を決定できない。
-        val tiedSchedule =
-            basic?.takeIf {
-                moved == null && pfOther == null && current.providerProgramId != null &&
-                    current.providerTableId?.let(::isBasicSchedule) == true &&
-                    current.eventId != it.eventId && current.startTimeMillis == it.startTimeMillis &&
-                    current.endTimeMillis == scheduled?.endTimeMillis
-            }
-        val previewEvent = moved ?: pfOther ?: tiedSchedule
+        val basic = latestEitCandidates(current.serviceKey, programs.events, nowMillis, ::isBasicSchedule)
+        val scheduled = (pfOther.ifEmpty { basic }).firstOrNull()?.let { ratingFromEvent(it, ratingProfile) }
+        val moved = current.changesCurrentSelection(programs.events, nowMillis, authority == EitAuthority.Unconfirmed)
+        val previewEvent =
+            moved ?: pfOther.firstOrNull()
+                ?: basic.firstOrNull()?.takeIf {
+                    basic.size > 1 || scheduled?.let(current::requiresCandidatePreview) == true
+                }
         val previewTarget = previewScheduleTarget
+        if (previewEvent == null || channelUri == null || previewTarget == null) {
+            return scheduled
+                ?.takeIf { !current.takesPrecedenceOverSchedule(it) && current.needsSchedulePublication(it) }
+                ?.let { PendingScheduleRating.Known(it) }
+        }
+        val candidates = pfOther + basic
         val result =
-            if (previewEvent != null && channelUri != null && previewTarget != null) {
-                runCatching { previewTarget(channelUri, previewEvent, scheduledEvent, programs, ratingProfile) }
-                    .getOrElse { Result.failure(it) }
-                    .getOrElse {
-                        android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "現在番組の更新先照会に失敗しました", it)
-                        return PendingScheduleRating.AwaitPublication
-                    }
-            } else {
-                null
+            runCatching { previewTarget(channelUri, previewEvent, candidates, programs, ratingProfile) }
+                .getOrElse { Result.failure(it) }
+                .getOrElse {
+                    android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "現在番組の更新先照会に失敗しました", it)
+                    return PendingScheduleRating.AwaitPublication
+                }
+        val accepted = candidates.zip(result.successors).filter { it.second != null }
+        val acceptedPf = accepted.filter { (event, _) -> event in pfOther }
+        val preferred =
+            acceptedPf.ifEmpty { accepted }.map { (event, preview) ->
+                val outcome = checkNotNull(preview)
+                ratingFromEvent(event, ratingProfile).copy(ratings = outcome.ratings) to outcome.targetId
             }
-        if (moved != null && result?.targetId != null && result.targetId == current.providerProgramId) {
-            // 別の保存現在行や複数の受信現在候補がある場合は、書込み後の選択が確定するまで許可しない。
+        val movesCurrent = moved != null && result.targetId != null && result.targetId == current.providerProgramId
+        if (movesCurrent) {
             val multipleIncoming =
                 programs.events.any { event ->
                     val eligible =
                         isBasicSchedule(event.source.tableId) ||
-                            (
-                                authority == EitAuthority.Unconfirmed &&
-                                    event.source.tableId == EpgSectionPolicy.PF_OTHER
-                            )
-                    event != moved && event != scheduledEvent && event.serviceKey == current.serviceKey &&
+                            (authority == EitAuthority.Unconfirmed && event.source.tableId == EpgSectionPolicy.PF_OTHER)
+                    event != moved && event !in candidates && event.serviceKey == current.serviceKey &&
                         eligible && coversTime(event, nowMillis)
                 }
-            if (current.competingProviderRow != null || multipleIncoming || result.successorAccepted == null) {
+            if (current.competingProviderRow != null || multipleIncoming || preferred.size > 1) {
                 return PendingScheduleRating.AwaitPublication
             }
-            val next =
-                scheduled?.takeIf { result.successorAccepted }
-                    ?: unresolvedRatingFallback(current.serviceKey)
+            val next = preferred.singleOrNull()?.first ?: unresolvedRatingFallback(current.serviceKey)
             return PendingScheduleRating.Known(next)
         }
-        if (pfOther != null && result != null) {
-            val accepted = result.successorAccepted ?: return PendingScheduleRating.AwaitPublication
-            if (accepted) {
-                return scheduled?.takeIf(current::needsSchedulePublication)?.let { PendingScheduleRating.Known(it) }
+        val possible =
+            preferred.filter { (rating, targetId) ->
+                val isPf = acceptedPf.isNotEmpty()
+                !current.precedesCandidate(rating, targetId, isPf)
+            }
+        val possibleNew = possible.filter { it.second == null }
+        val highestExisting = possible.filter { it.second != null }.maxByOrNull { checkNotNull(it.second) }
+        val winners = possibleNew.map { it.first } + listOfNotNull(highestExisting?.first)
+        return when {
+            winners.isEmpty() -> {
+                null
+            }
+
+            winners.size == 1 -> {
+                winners.single().takeIf(current::needsSchedulePublication)?.let { PendingScheduleRating.Known(it) }
+            }
+
+            else -> {
+                val ratings = winners.flatMap { it.ratingsForBlocking() }.distinct()
+                PendingScheduleRating.Known(unresolvedRatingFallback(current.serviceKey).copy(ratings = ratings))
             }
         }
-        if (tiedSchedule != null && result != null) {
-            val target = result.targetId
-            val currentId = current.providerProgramId
-            val lowerPriority = target != null && currentId != null && target < currentId
-            if (result.successorAccepted == false || lowerPriority) {
-                return null
-            }
-        }
-        return basic
-            ?.let { ratingFromEvent(it, ratingProfile) }
-            ?.takeIf { !current.takesPrecedenceOverSchedule(it) && current.needsSchedulePublication(it) }
-            ?.let { PendingScheduleRating.Known(it) }
     }
 
     private fun coversTime(
@@ -551,14 +593,21 @@ class CurrentProgramRatingResolver internal constructor(
             if (pfNotBroadcast) isBasicSchedule(it) else it == EIT_PF_ACTUAL
         }?.let { ratingFromEvent(it, ratingProfile) }
 
-    @Suppress("MagicNumber", "MaxLineLength", "ReturnCount")
     private fun latestEitCandidate(
         serviceKey: ServiceKey?,
         latestEvents: List<AribEvent>,
         nowMillis: Long,
         tableAllowed: (Int) -> Boolean,
-    ): AribEvent? {
-        val key = serviceKey ?: return null
+    ): AribEvent? = latestEitCandidates(serviceKey, latestEvents, nowMillis, tableAllowed).firstOrNull()
+
+    @Suppress("MagicNumber", "MaxLineLength", "ReturnCount")
+    private fun latestEitCandidates(
+        serviceKey: ServiceKey?,
+        latestEvents: List<AribEvent>,
+        nowMillis: Long,
+        tableAllowed: (Int) -> Boolean,
+    ): List<AribEvent> {
+        val key = serviceKey ?: return emptyList()
         val selected =
             latestEvents
                 .mapNotNull { event ->
@@ -571,8 +620,11 @@ class CurrentProgramRatingResolver internal constructor(
                     compareByDescending<Pair<AribEvent, Long>> { it.first.startTimeMillis }
                         .thenBy { it.second }
                         .thenByDescending { it.first.eventId },
-                ).firstOrNull() ?: return null
-        return selected.first
+                )
+        val first = selected.firstOrNull() ?: return emptyList()
+        return selected
+            .takeWhile { it.first.startTimeMillis == first.first.startTimeMillis && it.second == first.second }
+            .map { it.first }
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。

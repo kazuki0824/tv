@@ -1093,6 +1093,87 @@ class LiveProgramTuneTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun followingPfMovesOnlyItsOwnStoredCurrentRow() {
+        for (sameId in listOf(true, false)) {
+            verifyCurrentRatingPublication(
+                blockedRating = null,
+                before = if (sameId) "UNKNOWN" else "ALLOWED",
+                after = if (sameId) "BLOCKED" else "ALLOWED",
+                currentRating = if (sameId) "UNRATED" else "ISDB_6",
+            ) { original, now ->
+                val id = if (sameId) original.eventId else original.eventId + 1
+                val following =
+                    ratingEvent(original, id, now + 300_000L, now + 1_500_000L, 3)
+                        .let { it.copy(source = it.source.copy(tableId = 0x4e, sectionNumber = 1)) }
+                listOf(original to "ISDB_6") to listOf(following)
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun movedFutureProgramUsesRetainedProviderRating() {
+        for (currentStored in listOf(true, false)) {
+            for (hasNewRating in listOf(true, false)) {
+                verifyCurrentRatingPublication(
+                    blockedRating = "ISDB_18",
+                    before = if (hasNewRating) "ALLOWED" else "UNKNOWN",
+                    after = if (hasNewRating) "ALLOWED" else "BLOCKED",
+                    currentRating = if (hasNewRating) "ISDB_6" else "ISDB_18",
+                ) { original, now ->
+                    val future = ratingEvent(original, original.eventId + 1, now + 600_000L, now + 1_800_000L, 15)
+                    val moved =
+                        ratingEvent(original, future.eventId, now - 180_000L, now + 1_020_000L, 3).let {
+                            if (hasNewRating) {
+                                it
+                            } else {
+                                it.copy(descriptors = it.descriptors.copy(parentalRatings = emptyList()))
+                            }
+                        }
+                    val stored = listOfNotNull((original to "ISDB_6").takeIf { currentStored }) + (future to "ISDB_18")
+                    stored to listOf(moved)
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun unchangedPfOtherUsesRetainedProviderRatingWithoutWaiting() {
+        for (blocked in listOf("ISDB_18", "ISDB_6")) {
+            val expected = if (blocked == "ISDB_6") "BLOCKED" else "ALLOWED"
+            verifyCurrentRatingPublication(blocked, expected, expected, "ISDB_6") { original, _ ->
+                val saved = original.copy(source = original.source.copy(tableId = 0x4f))
+                val incoming =
+                    saved.copy(
+                        source = saved.source.copy(version = 1),
+                        descriptors = saved.descriptors.copy(parentalRatings = emptyList()),
+                    )
+                listOf(saved to "ISDB_6") to listOf(incoming)
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun equalTimeNewProgramsDoNotGuessFutureProviderRowOrder() {
+        for (blockedLast in listOf(true, false)) {
+            for (bothAllowed in listOf(true, false)) {
+                val blocked = blockedLast && !bothAllowed
+                verifyCurrentRatingPublication(
+                    blockedRating = "ISDB_18",
+                    before = if (bothAllowed) "ALLOWED" else "UNKNOWN",
+                    after = if (blocked) "BLOCKED" else "ALLOWED",
+                    currentRating = if (blocked) "ISDB_18" else "ISDB_6",
+                ) { original, now ->
+                    val allowed = ratingEvent(original, original.eventId + 1, now - 180_000L, now + 1_020_000L, 3)
+                    val rawRating = if (bothAllowed) 3 else 15
+                    val other = ratingEvent(original, original.eventId, now - 180_000L, now + 1_020_000L, rawRating)
+                    val events = if (blockedLast) listOf(allowed, other) else listOf(other, allowed)
+                    emptyList<Pair<AribEvent, String>>() to events
+                }
+            }
+        }
+    }
+
     private fun ratingEvent(
         original: AribEvent,
         eventId: Int,
