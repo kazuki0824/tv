@@ -6,6 +6,7 @@ import android.media.tv.tuner.Tuner
 import android.media.tv.tuner.filter.Filter
 import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.SectionEvent
+import android.media.tv.tuner.filter.TsFilterConfiguration
 import android.net.Uri
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.common.ServiceKey
@@ -712,6 +713,100 @@ class OptionalEitFilterBudgetTest {
     }
 
     @Test
+    fun terrestrialLiveRetriesDeniedMiddleAfterObsoleteHighReturns() {
+        for (stopFails in listOf(false, true)) {
+            withLiveEitLayers { tuner, filters ->
+                val sdk = checkNotNull(NativeTuner.current)
+                var attempts = 0
+                sdk.sectionFilterCapacityReached = {
+                    attempts++
+                    filters.values.sumOf { it.size } >= 8
+                }
+                val sdt = filters.getValue(TsPid.SDT_BAT).single()
+                deliver(tuner, sdt, SDT_ALL)
+                val low = filters.getValue(TsPid.L_EIT).single()
+                val high = Shadow.extract<NativeFilter>(filters.getValue(TsPid.EIT).single())
+                check(TsPid.M_EIT !in filters)
+                val before = attempts
+                deliver(tuner, sdt, SDT_ALL)
+                check(attempts == before)
+                if (stopFails) high.stopResult = Tuner.RESULT_UNKNOWN_ERROR
+                deliver(tuner, sdt, SDT_MIDDLE_AND_LOW)
+                check(high.closes == 1 && TsPid.EIT !in filters)
+                check(attempts == before + 1)
+                val middle = filters.getValue(TsPid.M_EIT).single()
+                deliver(tuner, sdt, SDT_MIDDLE_AND_LOW)
+                check(attempts == before + 1 && filters.getValue(TsPid.M_EIT).single() === middle)
+                check(filters.getValue(TsPid.L_EIT).single() === low)
+            }
+        }
+    }
+
+    @Test
+    fun terrestrialLiveDoesNotRetryMiddleUntilObsoleteHighCloseSucceeds() {
+        withLiveEitLayers { tuner, filters ->
+            val sdk = checkNotNull(NativeTuner.current)
+            var attempts = 0
+            sdk.sectionFilterCapacityReached = {
+                attempts++
+                filters.values.sumOf { it.size } >= 8
+            }
+            val sdt = filters.getValue(TsPid.SDT_BAT).single()
+            deliver(tuner, sdt, SDT_ALL)
+            val high = Shadow.extract<NativeFilter>(filters.getValue(TsPid.EIT).single())
+            val before = attempts
+            check(TsPid.M_EIT !in filters)
+            high.rejectClose = true
+            try {
+                deliver(tuner, sdt, SDT_MIDDLE_AND_LOW)
+                check(high.closes == 1 && attempts == before && TsPid.M_EIT !in filters)
+            } finally {
+                high.rejectClose = false
+            }
+            deliver(tuner, sdt, SDT_MIDDLE_AND_LOW)
+            check(high.closes == 2 && attempts == before + 1 && TsPid.M_EIT in filters)
+        }
+    }
+
+    @Test
+    fun terrestrialLiveDoesNotRetryMiddleStartFailureAfterObsoleteHighReturns() {
+        withLiveEitLayers { tuner, filters ->
+            var starts = 0
+            NativeFilter.onStart = { filter ->
+                val config = Shadow.extract<NativeFilter>(filter).configuration as TsFilterConfiguration
+                if (config.tpid == TsPid.M_EIT.value) {
+                    starts++
+                    error("M-EIT開始失敗")
+                }
+            }
+            try {
+                val sdt = filters.getValue(TsPid.SDT_BAT).single()
+                deliver(tuner, sdt, SDT_ALL)
+                check(starts == 1 && TsPid.M_EIT !in filters)
+                val high = Shadow.extract<NativeFilter>(filters.getValue(TsPid.EIT).single())
+                deliver(tuner, sdt, SDT_MIDDLE_AND_LOW)
+                check(high.closes == 1 && starts == 1 && TsPid.M_EIT !in filters)
+            } finally {
+                NativeFilter.onStart = null
+            }
+        }
+    }
+
+    private fun withLiveEitLayers(block: (TunerController, Map<TsPid, List<Filter>>) -> Unit) {
+        withScanController(ScanPurpose.BOOT_EPG_SYNC) { tuner, _, _ ->
+            val initial = tuner.tuneForScan(terrestrial())
+            check(initial.success)
+            val channel =
+                checkNotNull(initial.channel).copy(
+                    uri = Uri.parse("content://android.media.tv/channel/1"),
+                    serviceKey = ServiceKey(0x22, 0x11, 1),
+                )
+            check(tuneResolved(tuner, channel).success)
+            block(tuner, ReflectionHelpers.getField(tuner, "sectionFilters"))
+        }
+    }
+
+    @Test
     fun satelliteOptionalEitStartFailureDoesNotRetryOnSdt() {
         withScanController(ScanPurpose.SETUP_SCAN) { tuner, engine, _ ->
             var starts = 0
@@ -835,3 +930,5 @@ private fun deliver(
 private const val SDT_HIGH = "42f0110011c100000022ff0001f38000dacd8337"
 private const val SDT_HIGH_AND_LOW = "42f0110011c100000022ff0001f58000de1e6825"
 private const val SDT_ALL = "42f0110011c100000022ff0001ff8000d36a5513"
+
+private const val SDT_MIDDLE_AND_LOW = "42f0110011c300000022ff0001ed80003ac9d606"

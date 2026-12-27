@@ -1,3 +1,7 @@
+# 2026-12-27 地上波EITの不要層返却後にSDK拒否を再評価（#344）
+
+- 完成SDT更新で不要になったEIT層の全Filterがcloseされた場合、引き続き要求されるSDK open拒否の層だけを同じ集合更新で再評価する。stop失敗でもcloseが成功した場合だけ返却扱いとし、close未完了やconfigure/start失敗、SDT再送だけでは追加の再試行を行わない。実SDK境界でHの返却後にMを取得し、Lは維持する対照とstop/close/start失敗を検査。OptionalEitFilterBudgetTestのCI期待件数を4件から7件に変更。製品Soong・実機は未確認。
+
 # 2026-12-27 MPEG Audioの構成探査を入力欠落で区切る（#344）
 
 - 未構成MPEG Audioで実入力欠落前の部分ヘッダを保持せず、既存のcallback受付identityと保持入力返却をMPEG-2 Videoと共用する。欠落あり・なしの実callback試験で44.1kHz/2ch誤構成拒否と独立48kHz/1ch構成、連続分割を照合する。

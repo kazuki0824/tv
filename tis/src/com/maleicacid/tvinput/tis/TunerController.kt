@@ -1308,8 +1308,6 @@ class TunerController(
         return SectionFilterPolicy.openOwnedFilter(pid, sectionFilterHandles) { createSectionFilter(pid, generation) }
     }
 
-    // Android SDKの異なる例外型を既存close境界から受け取り、返却済みかどうかで処理を分ける。
-    @Suppress("TooGenericExceptionCaught")
     private fun releaseLowerPriorityEit(pid: TsPid): Boolean {
         val canReplaceEit =
             pid !in eitLayerPids ||
@@ -1327,16 +1325,22 @@ class TunerController(
                     optionalSatelliteEit && pid !in eitLayerPids && sectionFilterHandles[it]?.isOpen == true
                 }
             }
-        lower?.let {
-            try {
-                closeSectionFilterOnController(it)
-            } catch (error: RuntimeException) {
-                // stop失敗でも全artifactのclose成功で所有は終了する。解放未完了なら従来どおり失敗を伝播する。
-                if (it in sectionFilterHandles) throw error
-                Log.w(LogTags.TIS, "低優先EITのstopに失敗しましたが全Filterを返却しました inputId=$inputId pid=$it", error)
-            }
+        return lower?.let(::closeEitForReturn) == true
+    }
+
+    // Android SDKの異なる例外型を既存close境界から受け取り、返却済みかどうかで処理を分ける。
+    @Suppress("TooGenericExceptionCaught")
+    private fun closeEitForReturn(pid: TsPid): Boolean {
+        val handle = sectionFilterHandles[pid] as? TunerSectionFilterHandle
+        val owned = handle != null && !handle.isClosed
+        try {
+            closeSectionFilterOnController(pid)
+        } catch (error: RuntimeException) {
+            // stop失敗でも全artifactのclose成功なら返却成立。解放未完了の失敗は伝播する。
+            if (pid in sectionFilterHandles) throw error
+            Log.w(LogTags.TIS, "EITのstopに失敗しましたが全Filterを返却しました inputId=$inputId pid=$pid", error)
         }
-        return lower != null
+        return owned && pid !in sectionFilterHandles
     }
 
     private fun openSectionFilterObject(
@@ -1830,7 +1834,15 @@ class TunerController(
         SectionFilterPolicy.replaceDynamicPids(
             current = installed.toMutableSet(),
             next = requestedEitPids.toSet(),
-            close = ::closeSectionFilterOnController,
+            close = { pid ->
+                if (frontendLeaseType == FrontendSettings.TYPE_ISDBT) {
+                    if (closeEitForReturn(pid)) {
+                        failedEitPids.removeAll { it in requestedEitPids && it in sectionPidsDeniedByTuner }
+                    }
+                } else {
+                    closeSectionFilterOnController(pid)
+                }
+            },
             open = { pid ->
                 SectionFilterPolicy
                     .openOwnedFilter(pid, sectionFilterHandles) {
