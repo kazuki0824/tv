@@ -196,9 +196,8 @@ fn object_frontend_status_value(
                 Some(maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V) => {
                     Ok(ObjectFrontendStatusValue::LnbVoltage15V)
                 }
-                None => Err(HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "advertised frontend LNB voltage has no committed state",
+                None => Err(HalError::Unsupported(
+                    "frontend LNB voltage is not currently confirmed",
                 )),
             }
         }

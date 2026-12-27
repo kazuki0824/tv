@@ -4319,10 +4319,11 @@ mod frontend_root_reopen_tests {
         }
     }
 
-    fn register_independent_frontend_on_shared_lnb_rail(
+    fn register_independent_frontend_with_lnb(
         service: &mut TunerServiceRuntime,
         id: i32,
         profile: crate::registry::LnbRegistryProfile,
+        rail_name: &str,
     ) {
         use crate::registry::{FrontendRuntimeId, LnbRegistryEntry, LnbRuntimeId};
         let mut other = service
@@ -4331,7 +4332,7 @@ mod frontend_root_reopen_tests {
             .unwrap()
             .clone();
         other.id = FrontendRuntimeId(id);
-        // 受信資源は別の排他group、給電だけ同一レールとする。
+        // 受信資源は別の排他group、給電レールは登録名で指定する。
         other.capability.exclusive_group_id = 0x1000_0000 + id;
         service
             .registry_mut_for_test()
@@ -4341,7 +4342,7 @@ mod frontend_root_reopen_tests {
             .registry_mut_for_test()
             .register_lnb(LnbRegistryEntry {
                 id: LnbRuntimeId(10000 + id),
-                name: Some("test-lnb".into()),
+                name: Some(rail_name.into()),
                 owner_frontend_id: FrontendRuntimeId(id),
                 profile,
             })
@@ -4370,7 +4371,7 @@ mod frontend_root_reopen_tests {
                 let third = LnbRuntimeId(10003);
                 let mut service = runtime_with_lnb(profile);
                 for id in [2, 3] {
-                    register_independent_frontend_on_shared_lnb_rail(&mut service, id, profile);
+                    register_independent_frontend_with_lnb(&mut service, id, profile, "test-lnb");
                 }
                 let frontends = [1, 2].map(|id| {
                     service
@@ -4595,7 +4596,7 @@ mod frontend_root_reopen_tests {
                     let dropped = drop_after_off.is_some();
                     let peer_off_before_drop = drop_after_off.unwrap_or(false);
                     let mut service = runtime_with_lnb(profile);
-                    register_independent_frontend_on_shared_lnb_rail(&mut service, 2, profile);
+                    register_independent_frontend_with_lnb(&mut service, 2, profile, "test-lnb");
                     let a = LnbRuntimeId(10001);
                     let b = LnbRuntimeId(10002);
                     let frontend = service
@@ -4783,7 +4784,7 @@ mod frontend_root_reopen_tests {
             let b = LnbRuntimeId(10002);
             let peer = FrontendRuntimeId(2);
             let mut service = runtime_with_lnb(profile);
-            register_independent_frontend_on_shared_lnb_rail(&mut service, peer.0, profile);
+            register_independent_frontend_with_lnb(&mut service, peer.0, profile, "test-lnb");
             let prepared = service
                 .lnb_control_txn()
                 .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
@@ -4976,6 +4977,306 @@ mod frontend_root_reopen_tests {
                             state.last_failure().unwrap().kind,
                             LnbFailureKind::DropWithoutClose
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frontend_voltage_query_follows_confirmed_rail_not_endpoint_history() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::object_method_use_case::{
+            ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType,
+            ObjectFrontendStatusValue, ObjectMethodUseCase, ObjectQueryRequest,
+            ObjectQueryResponse,
+        };
+        use crate::registry::LnbRegistryProfile;
+        use maleicacid_tuner_hal2_domain_request::{
+            LnbSetSatellitePositionRequest, LnbToneRequest, LnbVoltageRequest,
+        };
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbFailureKind, LnbLifecycleReason,
+        };
+        use std::sync::Mutex;
+
+        for (profile, initial, initial_status, next, next_status) in [
+            (
+                LnbRegistryProfile::Px4Device15VOnly,
+                LnbVoltageRequest::Voltage15V,
+                ObjectFrontendStatusValue::LnbVoltage15V,
+                LnbVoltageRequest::Voltage15V,
+                ObjectFrontendStatusValue::LnbVoltage15V,
+            ),
+            (
+                LnbRegistryProfile::EarthPt1FixedLnb,
+                LnbVoltageRequest::Voltage11V,
+                ObjectFrontendStatusValue::LnbVoltage11V,
+                LnbVoltageRequest::Voltage15V,
+                ObjectFrontendStatusValue::LnbVoltage15V,
+            ),
+            (
+                LnbRegistryProfile::EarthPt1FixedLnb,
+                LnbVoltageRequest::Voltage15V,
+                ObjectFrontendStatusValue::LnbVoltage15V,
+                LnbVoltageRequest::Voltage11V,
+                ObjectFrontendStatusValue::LnbVoltage11V,
+            ),
+        ] {
+            for same_rail in [true, false] {
+                for operation in 0..4 {
+                    for last_close in [false, true] {
+                        let mut service = runtime_with_lnb(profile);
+                        register_independent_frontend_with_lnb(
+                            &mut service,
+                            2,
+                            profile,
+                            if same_rail {
+                                "test-lnb"
+                            } else {
+                                "independent-lnb"
+                            },
+                        );
+                        let frontend = service
+                            .root_open_txn()
+                            .open_frontend_root_object_for_id(1, open_method())
+                            .unwrap();
+                        let lnb_objects = [10001, 10002].map(|id| {
+                            service
+                                .root_open_txn()
+                                .open_lnb_root_object_for_id(
+                                    id,
+                                    AidlMethodCall::PublicApi {
+                                        object: AidlObjectKind::Tuner,
+                                        api: AidlApi::TunerOpenLnbById,
+                                    },
+                                )
+                                .unwrap()
+                        });
+                        let apply = |service: &mut TunerServiceRuntime, id, voltage| {
+                            let prepared = service
+                                .lnb_control_txn()
+                                .prepare_voltage(id, voltage)
+                                .unwrap();
+                            service
+                                .lnb_control_txn()
+                                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                                .unwrap();
+                        };
+                        let close = |service: &mut TunerServiceRuntime, index: usize| {
+                            let object = &lnb_objects[index];
+                            let mut attempt = close_object_use_case(
+                                service,
+                                object.object_id(),
+                                object.generation(),
+                                AidlObjectKind::Lnb,
+                                AidlMethodCall::LnbClose,
+                            )
+                            .unwrap()
+                            .begin_cleanup_attempt(service)
+                            .unwrap();
+                            let command = attempt.domain_cleanup_commands.pop().unwrap();
+                            let id =
+                            crate::object_lifecycle::aidl_lnb_public_runtime_id_for_close_command(
+                                service, &command,
+                            )
+                            .unwrap();
+                            let prepared = service
+                                .lnb_mutation_context()
+                                .prepare_lnb_lifecycle_close(id, LnbLifecycleReason::PublicClose)
+                                .unwrap();
+                            service
+                                .lnb_mutation_context()
+                                .finish_lnb_lifecycle_close(
+                                    prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
+                                )
+                                .unwrap();
+                            finish_object_close_use_case(service, attempt.completion, Ok(()))
+                                .unwrap();
+                        };
+                        apply(&mut service, 10002, initial);
+                        match operation {
+                            1 | 2 => {
+                                let prepared = if operation == 1 {
+                                    service
+                                        .lnb_control_txn()
+                                        .prepare_tone(10001, LnbToneRequest::None)
+                                } else {
+                                    service.lnb_control_txn().prepare_satellite_position(
+                                        10001,
+                                        LnbSetSatellitePositionRequest { position: 0 },
+                                    )
+                                }
+                                .unwrap();
+                                service
+                                    .lnb_control_txn()
+                                    .finish(
+                                        prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
+                                    )
+                                    .unwrap();
+                            }
+                            3 => {
+                                apply(&mut service, 10001, initial);
+                                close(&mut service, 0);
+                            }
+                            _ => {}
+                        }
+                        let history = service
+                            .registry()
+                            .lnb_runtime(crate::registry::LnbRuntimeId(10001))
+                            .unwrap()
+                            .backend_committed_state();
+                        let shared = Arc::new(Mutex::new(service));
+                        let query = |request| {
+                            ObjectMethodUseCase::execute_query_after_live(
+                                &shared,
+                                frontend.object_id(),
+                                frontend.generation(),
+                                AidlObjectKind::Frontend,
+                                request,
+                            )
+                        };
+                        let assert_voltage = |expected| {
+                            match query(ObjectQueryRequest::FrontendGetStatus {
+                                status_types: vec![ObjectFrontendStatusType::LnbVoltage],
+                            })
+                            .unwrap()
+                            {
+                                ObjectQueryResponse::FrontendStatus(values) => {
+                                    assert_eq!(values, vec![expected])
+                                }
+                                other => panic!("unexpected query: {other:?}"),
+                            }
+                            match query(ObjectQueryRequest::FrontendGetFrontendStatusReadiness {
+                                status_types: vec![ObjectFrontendStatusType::LnbVoltage],
+                            })
+                            .unwrap()
+                            {
+                                ObjectQueryResponse::FrontendStatusReadiness(values) => {
+                                    assert_eq!(
+                                        values,
+                                        vec![ObjectFrontendStatusReadinessValue::Stable]
+                                    )
+                                }
+                                other => panic!("unexpected readiness: {other:?}"),
+                            }
+                        };
+                        assert_voltage(if same_rail {
+                            initial_status.clone()
+                        } else {
+                            ObjectFrontendStatusValue::LnbVoltageNone
+                        });
+                        {
+                            let mut guard = shared.lock().unwrap();
+                            if last_close {
+                                close(&mut guard, 1);
+                                guard
+                                    .root_open_txn()
+                                    .open_lnb_root_object_for_id(
+                                        10002,
+                                        AidlMethodCall::PublicApi {
+                                            object: AidlObjectKind::Tuner,
+                                            api: AidlApi::TunerOpenLnbById,
+                                        },
+                                    )
+                                    .unwrap();
+                            } else {
+                                apply(&mut guard, 10002, LnbVoltageRequest::None);
+                            }
+                        }
+                        assert_voltage(ObjectFrontendStatusValue::LnbVoltageNone);
+                        apply(&mut shared.lock().unwrap(), 10002, next);
+                        assert_voltage(if same_rail {
+                            next_status.clone()
+                        } else {
+                            ObjectFrontendStatusValue::LnbVoltageNone
+                        });
+                        assert_eq!(
+                            shared
+                                .lock()
+                                .unwrap()
+                                .registry()
+                                .lnb_runtime(crate::registry::LnbRuntimeId(10001))
+                                .unwrap()
+                                .backend_committed_state(),
+                            history
+                        );
+                        if operation == 1 && !last_close {
+                            let assert_unconfirmed = || {
+                                if same_rail {
+                                    assert!(matches!(
+                                        query(ObjectQueryRequest::FrontendGetStatus {
+                                            status_types: vec![
+                                                ObjectFrontendStatusType::LnbVoltage
+                                            ]
+                                        }),
+                                        Err(HalError::Unsupported(_))
+                                    ));
+                                    match query(
+                                        ObjectQueryRequest::FrontendGetFrontendStatusReadiness {
+                                            status_types: vec![
+                                                ObjectFrontendStatusType::LnbVoltage,
+                                            ],
+                                        },
+                                    )
+                                    .unwrap()
+                                    {
+                                        ObjectQueryResponse::FrontendStatusReadiness(values) => {
+                                            assert_eq!(
+                                                values,
+                                                vec![
+                                                    ObjectFrontendStatusReadinessValue::Unavailable
+                                                ]
+                                            )
+                                        }
+                                        other => panic!("unexpected readiness: {other:?}"),
+                                    }
+                                } else {
+                                    assert_voltage(ObjectFrontendStatusValue::LnbVoltageNone);
+                                }
+                            };
+                            let prepared = shared
+                                .lock()
+                                .unwrap()
+                                .lnb_control_txn()
+                                .prepare_voltage(10002, LnbVoltageRequest::None)
+                                .unwrap();
+                            assert_unconfirmed();
+                            assert!(shared
+                                .lock()
+                                .unwrap()
+                                .lnb_control_txn()
+                                .finish(prepared.complete_for_test(
+                                    LnbBackendApplyOutcome::Rejected(
+                                        LnbFailureKind::BackendApplyFailed
+                                    )
+                                ))
+                                .is_err());
+                            assert_voltage(if same_rail {
+                                next_status.clone()
+                            } else {
+                                ObjectFrontendStatusValue::LnbVoltageNone
+                            });
+                            let prepared = shared
+                                .lock()
+                                .unwrap()
+                                .lnb_control_txn()
+                                .prepare_voltage(10002, LnbVoltageRequest::None)
+                                .unwrap();
+                            assert!(shared
+                                .lock()
+                                .unwrap()
+                                .lnb_control_txn()
+                                .finish(prepared.complete_for_test(
+                                    LnbBackendApplyOutcome::Indeterminate(
+                                        LnbFailureKind::BackendApplyFailed
+                                    )
+                                ))
+                                .is_err());
+                            assert_unconfirmed();
+                            close(&mut shared.lock().unwrap(), 1);
+                            assert_voltage(ObjectFrontendStatusValue::LnbVoltageNone);
+                        }
                     }
                 }
             }

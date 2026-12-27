@@ -80,6 +80,8 @@ pub struct PreparedLnbDiseqcCompletion {
 pub struct LnbRailRegistry {
     runtimes: BTreeMap<i32, LnbRuntime>,
     physical_keys: BTreeMap<i32, String>,
+    // endpointの適用履歴とは別に、物理レール自身の最後の確定電圧を一つだけ保持する。
+    committed_voltages: BTreeMap<String, Option<crate::LnbVoltage>>,
     fixed_power_leases: BTreeMap<i32, FixedPowerLease>,
 }
 
@@ -87,6 +89,7 @@ impl LnbRailRegistry {
     pub fn clear(&mut self) {
         self.runtimes.clear();
         self.physical_keys.clear();
+        self.committed_voltages.clear();
         self.fixed_power_leases.clear();
     }
 
@@ -113,6 +116,9 @@ impl LnbRailRegistry {
         if self.runtimes.contains_key(&id) {
             return false;
         }
+        self.committed_voltages
+            .entry(physical_key.clone())
+            .or_insert(Some(crate::LnbVoltage::None));
         self.physical_keys.insert(id, physical_key);
         self.runtimes.insert(id, LnbRuntime::new(id));
         true
@@ -177,6 +183,17 @@ impl LnbRailRegistry {
         self.fixed_power_leases
             .values()
             .any(|lease| self.same_rail(id, lease.lnb_id))
+    }
+
+    /// 物理状態が未確定または適用途中なら、要求値も過去の履歴も返さない。
+    pub fn rail_committed_voltage(&self, id: i32) -> Option<crate::LnbVoltage> {
+        if self.rail_has_pending_electrical_change(id) {
+            return None;
+        }
+        self.committed_voltages
+            .get(self.physical_keys.get(&id)?)
+            .copied()
+            .flatten()
     }
 
     pub fn rail_requested_voltage(&self, id: i32) -> crate::LnbVoltage {
@@ -301,7 +318,23 @@ impl LnbRailRegistry {
             .runtimes
             .get_mut(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        finish_lnb_state_apply(runtime, prepared, outcome)
+        let voltage = self
+            .physical_keys
+            .get(&id)
+            .and_then(|key| self.committed_voltages.get_mut(key))
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        let result = finish_lnb_state_apply(runtime, prepared, outcome);
+        match &result {
+            Ok(state) => *voltage = Some(state.voltage),
+            Err(failure)
+                if failure.step != LnbFailureStep::ValidateState
+                    && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_)) =>
+            {
+                *voltage = None
+            }
+            Err(_) => {}
+        }
+        result
     }
 
     fn close_retains_shared_rail(&self, id: i32) -> Result<bool, LnbFailureRecord> {
@@ -369,7 +402,26 @@ impl LnbRailRegistry {
             .runtimes
             .get_mut(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        finish_lnb_close(runtime, prepared, outcome)
+        let voltage = self
+            .physical_keys
+            .get(&id)
+            .and_then(|key| self.committed_voltages.get_mut(key))
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        let physical_close = prepared.requires_backend_io();
+        let result = finish_lnb_close(runtime, prepared, outcome);
+        if physical_close {
+            match &result {
+                Ok(()) => *voltage = Some(crate::LnbVoltage::None),
+                Err(failure)
+                    if failure.step != LnbFailureStep::ValidateState
+                        && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_)) =>
+                {
+                    *voltage = None
+                }
+                Err(_) => {}
+            }
+        }
+        result
     }
 
     pub fn reopen(&mut self, id: i32) -> Result<(), LnbFailureRecord> {
@@ -450,6 +502,12 @@ impl LnbRailRegistry {
                 step: LnbFailureStep::SendDiseqc,
             }),
             LnbBackendApplyOutcome::Indeterminate(kind) => {
+                let voltage = self
+                    .physical_keys
+                    .get(&id)
+                    .and_then(|key| self.committed_voltages.get_mut(key))
+                    .ok_or_else(|| Self::missing_runtime_failure(id))?;
+                *voltage = None;
                 Err(runtime.quarantine_indeterminate_backend(kind, LnbFailureStep::SendDiseqc))
             }
         }
@@ -621,6 +679,93 @@ mod tests {
         registry
             .finish_state_apply(id, prepared, LnbBackendApplyOutcome::Applied)
             .unwrap();
+    }
+
+    #[test]
+    fn committed_voltage_tracks_physical_completion_not_requests_or_endpoint_lifetime() {
+        let mut rails = LnbRailRegistry::default();
+        assert!(rails.register_endpoint(1, "rail".into()));
+        assert!(rails.register_endpoint(2, "rail".into()));
+        assert!(rails.register_endpoint(3, "other".into()));
+        let assert_voltage = |rails: &LnbRailRegistry, voltage| {
+            assert_eq!(rails.rail_committed_voltage(1), voltage);
+            assert_eq!(rails.rail_committed_voltage(2), voltage);
+            assert_eq!(rails.rail_committed_voltage(3), Some(LnbVoltage::None));
+        };
+        assert_voltage(&rails, Some(LnbVoltage::None));
+        assert!(rails.retain_fixed_power_lease(2, 2).unwrap());
+        assert_voltage(&rails, Some(LnbVoltage::None));
+        let target = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let prepared = rails.prepare_state_apply(2, target, false).unwrap();
+        assert_voltage(&rails, None);
+        rails
+            .finish_state_apply(2, prepared, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert_voltage(&rails, Some(LnbVoltage::Voltage15V));
+        assert!(rails.register_endpoint(4, "rail".into()));
+        assert_eq!(
+            rails.rail_committed_voltage(4),
+            Some(LnbVoltage::Voltage15V)
+        );
+        let close = rails
+            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .unwrap();
+        assert!(!close.requires_backend_io());
+        rails
+            .finish_close(1, close, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert_voltage(&rails, Some(LnbVoltage::Voltage15V));
+        rails.reopen(1).unwrap();
+        assert_eq!(rails.release_fixed_power_lease(2).unwrap(), Some((2, 0)));
+        let prepared = rails.prepare_fixed_power_off(2).unwrap();
+        assert_voltage(&rails, None);
+        assert!(rails
+            .finish_state_apply(
+                2,
+                prepared,
+                LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
+            )
+            .is_err());
+        assert_voltage(&rails, Some(LnbVoltage::Voltage15V));
+        let prepared = rails.prepare_fixed_power_off(2).unwrap();
+        assert!(rails
+            .finish_state_apply(
+                2,
+                prepared,
+                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
+            )
+            .is_err());
+        assert_voltage(&rails, None);
+        let recovered = rails.prepare_fixed_power_off(2).unwrap();
+        rails
+            .finish_state_apply(2, recovered, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert_voltage(&rails, Some(LnbVoltage::None));
+        request_15v(&mut rails, 2);
+        let close = rails
+            .prepare_close(2, LnbLifecycleReason::PublicClose)
+            .unwrap();
+        assert!(close.requires_backend_io());
+        assert!(rails
+            .finish_close(
+                2,
+                close,
+                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
+            )
+            .is_err());
+        assert_voltage(&rails, None);
+        let close = rails
+            .prepare_close(2, LnbLifecycleReason::OwnerLoss)
+            .unwrap();
+        rails
+            .finish_close(2, close, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert_voltage(&rails, Some(LnbVoltage::None));
+        rails.clear();
+        assert_eq!(rails.rail_committed_voltage(1), None);
     }
 
     #[test]

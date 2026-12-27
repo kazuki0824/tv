@@ -909,6 +909,13 @@ impl RuntimeRegistry {
             .collect()
     }
 
+    pub(crate) fn lnb_committed_rail_voltage(
+        &self,
+        id: LnbRuntimeId,
+    ) -> Option<maleicacid_tuner_hal2_lnb::LnbVoltage> {
+        self.lnb_registry.rails.rail_committed_voltage(id.0)
+    }
+
     pub(crate) fn lnb_requested_rail_voltage(
         &self,
         id: LnbRuntimeId,
