@@ -60,6 +60,24 @@ internal class LiveProgramPublisher(
                 window.windowStartMillis <= incoming.windowStartMillis &&
                 incoming.windowEndMillis <= window.windowEndMillis
         }
+
+        companion object {
+            fun rangesForWrite(coverage: List<DeletionCoverage>): List<Pair<Long, Long>> {
+                val bounds = coverage.map { it.window.windowStartMillis to it.window.windowEndMillis }
+                // 同じPIDの重複は書込み中に別の提出があった証拠。再試行の個別区間と順序を失わない。
+                val overlappingSubmissions =
+                    coverage.groupBy { it.sources.keys }.values.any { sourceRanges ->
+                        sourceRanges.sortedBy { it.window.windowStartMillis }.zipWithNext().any { (old, next) ->
+                            old.window.windowEndMillis >= next.window.windowStartMillis
+                        }
+                    }
+                return if (overlappingSubmissions) {
+                    bounds.distinct()
+                } else {
+                    EpgPublicationPolicy.mergeAdjacentBounds(bounds)
+                }
+            }
+        }
     }
 
     // 未確定範囲はCoordinatorの失敗履歴と同じ上限。空白を結合せず、超過時は古い提出から破棄する。
@@ -209,8 +227,7 @@ internal class LiveProgramPublisher(
         val windows =
             retained.flatMap { (key, ranges) ->
                 val validKeys = latest.authoritativeProgramKeysByService.getValue(key).sorted()
-                val sourceBounds = ranges.map { it.window.windowStartMillis to it.window.windowEndMillis }
-                EpgPublicationPolicy.mergeAdjacentBounds(sourceBounds).map { (start, end) ->
+                DeletionCoverage.rangesForWrite(ranges).map { (start, end) ->
                     AribEpgUpdateWindow(
                         serviceKey = key,
                         windowStartMillis = start,
