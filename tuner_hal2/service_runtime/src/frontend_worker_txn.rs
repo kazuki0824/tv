@@ -10616,7 +10616,7 @@ mod scan_contract_tests {
     #[test]
     fn matching_stop_during_real_replacement_wait_preserves_cleanup_generation() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
-        use crate::object_method_use_case::ObjectMethodUseCase;
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use crate::tests::start_frontend_worker_fixture;
         use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
@@ -10649,7 +10649,20 @@ mod scan_contract_tests {
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
                 let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
-                service.set_worker_reaper_deadline_for_test(250);
+                service.set_worker_reaper_deadline_for_test(
+                    if complete_before_timeout || complete_before_stop {
+                        5_000
+                    } else {
+                        250
+                    },
+                );
+                let expected_timeout = HalError::cleanup_failed(
+                    match replacement {
+                        FrontendWorkerKind::Tune => "frontend tune replacement worker stop",
+                        FrontendWorkerKind::Scan => "frontend scan replacement worker stop",
+                    },
+                    "old worker did not exit before the replacement deadline",
+                );
                 let object = service
                     .root_open_txn()
                     .open_frontend_root_object_for_id(
@@ -10765,13 +10778,23 @@ mod scan_contract_tests {
                             ),
                         },
                     );
-                    begin_done_tx.send(result).unwrap();
+                    begin_done_tx
+                        .send(result.map_err(|error| match error {
+                            ObjectMethodUseCaseBuildError::Runtime(error) => error,
+                            ObjectMethodUseCaseBuildError::Builder(error) => {
+                                panic!("unexpected request builder failure: {error:?}")
+                            }
+                        }))
+                        .unwrap();
                 });
                 if after_timeout {
-                    assert!(begin_done_rx
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap()
-                        .is_err());
+                    assert_eq!(
+                        begin_done_rx
+                            .recv_timeout(Duration::from_secs(2))
+                            .unwrap()
+                            .err(),
+                        Some(expected_timeout.clone())
+                    );
                     assert_eq!(
                         reaper.pending_state(frontend_id.0, replacement).unwrap(),
                         FrontendWorkerReaperPendingState::CleanupOnly
@@ -10824,7 +10847,7 @@ mod scan_contract_tests {
                     });
                     stop_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                     finish_resume_tx.send(()).unwrap();
-                    // fallback release must not remove the pending group while stop holds the state lock.
+                    // 停止処理が状態ロックを保持している間は、失敗時の解放処理で回収予約を外してはならない。
                     if cleanup_failed {
                         assert!(matches!(
                             begin_done_rx.recv_timeout(Duration::from_millis(40)),
@@ -10838,7 +10861,14 @@ mod scan_contract_tests {
                     stop_resume_tx.send(()).unwrap();
                     stop.join().unwrap().unwrap();
                     let result = begin_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                    assert_eq!(result.is_err(), cleanup_failed);
+                    if cleanup_failed {
+                        assert_eq!(
+                            result.err(),
+                            Some(HalError::Unsupported("injected worker cleanup failure"))
+                        );
+                    } else {
+                        assert!(result.is_ok());
+                    }
                     begin.join().unwrap();
                     reaper
                         .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
@@ -10887,10 +10917,23 @@ mod scan_contract_tests {
                     release_tx.take().unwrap().send(()).unwrap();
                 }
                 if !after_timeout {
-                    assert!(begin_done_rx
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap()
-                        .is_err());
+                    let result = begin_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    if !complete_before_timeout {
+                        assert_eq!(result.err(), Some(expected_timeout));
+                    } else if cleanup_failed {
+                        assert_eq!(
+                            result.err(),
+                            Some(HalError::Unsupported("injected worker cleanup failure"))
+                        );
+                    } else {
+                        assert!(matches!(
+                            result,
+                            Err(HalError::InvalidState {
+                                kind: HalInvalidStateKind::InvalidLifecycle,
+                                ..
+                            })
+                        ));
+                    }
                 }
                 assert!(
                     !runtime
