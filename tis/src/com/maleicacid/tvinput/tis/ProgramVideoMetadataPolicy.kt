@@ -1,8 +1,6 @@
 package com.maleicacid.tvinput.tis
 
 import com.maleicacid.tvinput.aribsi.AribEvent
-import com.maleicacid.tvinput.aribsi.EventModelMapper
-import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
 import com.maleicacid.tvinput.common.ServiceKey
 import com.maleicacid.tvinput.db.ProgramRecord
 
@@ -13,25 +11,6 @@ object ProgramVideoMetadataPolicy {
         val startTimeMillis: Long,
         val format: PlaybackPipeline.VideoFormatInfo,
     )
-
-    // 独立した既存入力を明示し、引数数だけを理由に別の状態保持型を導入しない。
-    @Suppress("LongParameterList")
-    fun currentProgramsWithMetadata(
-        events: List<AribEvent>,
-        profile: Int,
-        serviceKey: ServiceKey,
-        nowMillis: Long,
-        info: PlaybackPipeline.VideoFormatInfo,
-        semanticFactsByServiceKey: Map<ServiceKey, ServiceSemanticFacts>,
-    ): List<ProgramRecord> {
-        val records =
-            EventModelMapper().toProgramRecords(
-                events.filter { event -> eventContainsTime(event, serviceKey, nowMillis) },
-                profile = profile,
-                semanticFactsByServiceKey = semanticFactsByServiceKey,
-            )
-        return merge(records, records.associate { it.stableIdentity to Observation(it.startTimeMillis, info) })
-    }
 
     fun merge(
         records: List<ProgramRecord>,
