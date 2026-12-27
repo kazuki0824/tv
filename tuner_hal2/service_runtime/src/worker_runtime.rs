@@ -1,7 +1,7 @@
 pub use maleicacid_tuner_hal2_control_core::{
-    WorkerContext, WorkerHandle, WorkerRuntime, WorkerRuntimeReaperPending,
-    WorkerRuntimeReaperQueue, WorkerRuntimeReaperReservation, WorkerRuntimeSupervisor,
-    WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
+    WorkerContext, WorkerHandle, WorkerRuntime, WorkerRuntimeReaperGroupUpdate,
+    WorkerRuntimeReaperPending, WorkerRuntimeReaperQueue, WorkerRuntimeReaperReservation,
+    WorkerRuntimeSupervisor, WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
     WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorStartDisposition,
     WorkerRuntimeSupervisorStartOperation, WorkerRuntimeSupervisorStopDisposition,
     WorkerRuntimeWakeHandle, WorkerTerminalResult,

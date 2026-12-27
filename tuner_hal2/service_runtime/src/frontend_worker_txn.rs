@@ -12,7 +12,8 @@ use crate::diagnostics::WorkerFailureCategory;
 use crate::registry::FrontendRegistryEntry;
 use crate::worker_failure_classifier::WorkerFailureClassifier;
 use crate::worker_runtime::{
-    WorkerRuntime, WorkerRuntimeReaperQueue, WorkerRuntimeReaperReservation, WorkerTerminalResult,
+    WorkerRuntime, WorkerRuntimeReaperGroupUpdate, WorkerRuntimeReaperQueue,
+    WorkerRuntimeReaperReservation, WorkerTerminalResult,
 };
 use crate::{
     frontend_ops::{
@@ -665,6 +666,8 @@ fn quarantine_frontend_reaper_failure(
 
 type FrontendWorkerReplacementReservation =
     WorkerRuntimeReaperReservation<(i32, FrontendWorkerKind), Option<FrontendWorkerKind>>;
+type FrontendWorkerReplacementUpdate =
+    WorkerRuntimeReaperGroupUpdate<(i32, FrontendWorkerKind), Option<FrontendWorkerKind>>;
 
 #[derive(Clone)]
 pub(crate) struct FrontendWorkerReaperHandle {
@@ -750,7 +753,7 @@ impl FrontendWorkerReaperHandle {
         &self,
         job: FrontendWorkerReaperJob,
         reservation: FrontendWorkerReplacementReservation,
-    ) -> Result<(), HalError> {
+    ) -> Result<FrontendWorkerReplacementUpdate, HalError> {
         self.runtime.enqueue_with_reservation(job, reservation)
     }
 
@@ -1033,7 +1036,7 @@ fn transfer_frontend_replacement_wait_failure(
 fn wait_for_replacement_on_reaper(
     runtime: &SharedRuntime,
     reaper: &FrontendWorkerReaperHandle,
-    mut reservation: FrontendWorkerReplacementReservation,
+    reservation: FrontendWorkerReplacementReservation,
     target: FrontendWorkerCleanupTarget,
     kind: FrontendWorkerKind,
     generation: u64,
@@ -1059,11 +1062,13 @@ fn wait_for_replacement_on_reaper(
             late_job: Some(late_receiver),
         },
     );
-    let reservation_update = reservation.group_update_authority();
-    if let Err(error) = reaper.enqueue_with_replacement_reservation(job, reservation) {
-        TunerServiceRuntime::mark_shared_service_critical(runtime);
-        return Err(error);
-    }
+    let reservation_update = match reaper.enqueue_with_replacement_reservation(job, reservation) {
+        Ok(update) => update,
+        Err(error) => {
+            TunerServiceRuntime::mark_shared_service_critical(runtime);
+            return Err(error);
+        }
+    };
     match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         Ok((FrontendWorkerStopWaitOutcome::Completed(outcomes), reservation))
             if Instant::now() >= deadline =>

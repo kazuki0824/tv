@@ -806,6 +806,27 @@ where
         Ok(group_id)
     }
 
+    // 再投入では既存予約を維持しつつ、以前の投入用変更票を失効させる。
+    fn renew_group_id(&self, group_id: u64) -> Result<u64, maleicacid_tuner_hal2_common::HalError> {
+        let mut state = self.lock_state()?;
+        let next = state.next_group_id;
+        let following = next.checked_add(1).ok_or_else(|| {
+            maleicacid_tuner_hal2_common::HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                "ワーカー回収予約グループIDを発行できません",
+            )
+        })?;
+        let keys = state.groups.remove(&group_id).ok_or_else(|| {
+            maleicacid_tuner_hal2_common::HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                "ワーカー回収予約グループが見つかりません",
+            )
+        })?;
+        state.next_group_id = following;
+        state.groups.insert(next, keys);
+        Ok(next)
+    }
+
     fn update_group_value_locked(
         state: &mut WorkerRuntimeReaperPendingState<K, V>,
         group_id: u64,
@@ -1179,19 +1200,18 @@ where
     V: Clone,
 {
     /// 未投入の同一予約グループの値だけを変更する。容量と所有者は変えない。
+    /// ```compile_fail
+    /// use maleicacid_tuner_hal2_control_core::WorkerRuntimeReaperReservation;
+    /// fn mint(reservation: &mut WorkerRuntimeReaperReservation<u32, u32>) {
+    ///     let _ = reservation.group_update_authority();
+    /// }
+    /// ```
     pub fn update_group_value(
         &mut self,
         value: V,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
         let mut state = self.pending.lock_state()?;
         WorkerRuntimeReaperPending::update_group_value_locked(&mut state, self.group_id, value)
-    }
-
-    pub fn group_update_authority(&mut self) -> WorkerRuntimeReaperGroupUpdate<K, V> {
-        WorkerRuntimeReaperGroupUpdate {
-            pending: self.pending.clone(),
-            group_id: self.group_id,
-        }
     }
 
     fn release(mut self) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
@@ -1398,8 +1418,8 @@ where
     pub fn enqueue_with_reservation(
         &self,
         job: J,
-        reservation: WorkerRuntimeReaperReservation<K, V>,
-    ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
+        mut reservation: WorkerRuntimeReaperReservation<K, V>,
+    ) -> Result<WorkerRuntimeReaperGroupUpdate<K, V>, maleicacid_tuner_hal2_common::HalError> {
         if !self.pending.same_owner(&reservation.pending) {
             drop(job);
             let mismatch = maleicacid_tuner_hal2_common::HalError::internal(
@@ -1417,7 +1437,23 @@ where
                 ),
             };
         }
-        let group_id = reservation.group_id;
+        let group_id = match self.pending.renew_group_id(reservation.group_id) {
+            Ok(group_id) => group_id,
+            Err(error) => {
+                drop(job);
+                return match reservation.release() {
+                    Ok(()) => Err(error),
+                    Err(release_error) => Err(
+                        maleicacid_tuner_hal2_common::compose_primary_cleanup_failure(
+                            "ワーカー回収投入の更新と元予約解放がともに失敗しました",
+                            error,
+                            release_error,
+                        ),
+                    ),
+                };
+            }
+        };
+        reservation.group_id = group_id;
         // group予約が容量を保証するため、別のキュー満杯エラーは生じない。
         match self
             .sender
@@ -1425,7 +1461,10 @@ where
         {
             Ok(()) => {
                 reservation.transfer();
-                Ok(())
+                Ok(WorkerRuntimeReaperGroupUpdate {
+                    pending: self.pending.clone(),
+                    group_id,
+                })
             }
             Err(std::sync::mpsc::SendError(queued)) => {
                 drop(queued.job);
@@ -1456,7 +1495,7 @@ where
                 return Err(error);
             }
         };
-        self.enqueue_with_reservation(job, reservation)
+        self.enqueue_with_reservation(job, reservation).map(|_| ())
     }
 
     pub fn pending_value(
@@ -2663,88 +2702,41 @@ mod tests {
     }
 
     #[test]
-    fn reaper_group_update_authority_cannot_modify_reused_keys() {
-        use std::sync::Arc;
+    fn reaper_group_update_authority_is_bound_to_successful_submission() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+        let (tx, rx) = mpsc::sync_channel(0);
         let queue = WorkerRuntime::start_reaper_queue_with_reservation(
             1,
-            "test-reaper-update-authority",
-            Arc::new(|_: (), _, _| Ok(None)),
+            "test-reaper-submission-authority",
+            Arc::new(move |_: (), _, reservation| {
+                tx.send(reservation).unwrap();
+                Ok(None)
+            }),
         )
         .unwrap();
-        let mut old = queue.reserve_pending([(7u32, 11u32)]).unwrap();
-        let stale = old.group_update_authority();
-        queue.release_reservation(old).unwrap();
-        let mut current = queue.reserve_pending([(7, 22), (8, 22)]).unwrap();
+        let reservation = queue.reserve_pending([(7u32, 11u32), (8, 11)]).unwrap();
+        let stale = queue.enqueue_with_reservation((), reservation).unwrap();
+        let mut returned = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        returned.update_group_value(22).unwrap();
+        let update = queue.enqueue_with_reservation((), returned).unwrap();
+        let returned = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(stale.update(99).is_err());
         assert_eq!(queue.pending_value(&7).unwrap(), Some(22));
         assert_eq!(queue.pending_value(&8).unwrap(), Some(22));
-        let update = current.group_update_authority();
         update.update(33).unwrap();
         assert_eq!(queue.pending_value(&7).unwrap(), Some(33));
         assert_eq!(queue.pending_value(&8).unwrap(), Some(33));
-        queue.release_reservation(current).unwrap();
-    }
-
-    #[test]
-    fn reservation_runner_retains_only_its_own_group_authority() {
-        use std::sync::{mpsc, Arc, Mutex};
-        use std::time::Duration;
-
-        let (old_tx, old_rx) = mpsc::channel();
-        let (started_tx, started_rx) = mpsc::channel();
-        let (update_tx, update_rx) = mpsc::channel();
-        let (updated_tx, updated_rx) = mpsc::channel();
-        let (finish_tx, finish_rx) = mpsc::channel();
-        let update_rx = Mutex::new(update_rx);
-        let finish_rx = Mutex::new(finish_rx);
-        let runner = Arc::new(
-            move |first: bool, _, mut reservation: WorkerRuntimeReaperReservation<u32, u32>| {
-                if first {
-                    old_tx.send(reservation.group_update_authority()).unwrap();
-                } else {
-                    started_tx.send(()).unwrap();
-                    update_rx
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap();
-                    reservation.update_group_value(44)?;
-                    updated_tx.send(()).unwrap();
-                    finish_rx
-                        .lock()
-                        .unwrap()
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap();
-                }
-                Ok(None)
-            },
-        );
-        let queue = WorkerRuntime::start_reaper_queue_with_reservation(
-            1,
-            "test-reservation-runner-authority",
-            runner,
-        )
-        .unwrap();
-        queue.enqueue_reserved(true, [(7, 11)]).unwrap();
-        let old = old_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        queue
-            .wait_until_released([&7], Duration::from_secs(2))
-            .unwrap();
-        queue.enqueue_reserved(false, [(7, 22), (8, 22)]).unwrap();
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(old.update(33).is_err());
-        assert_eq!(queue.pending_value(&7).unwrap(), Some(22));
-        assert_eq!(queue.pending_value(&8).unwrap(), Some(22));
-        assert_eq!(queue.pending_value(&9).unwrap(), None);
-        update_tx.send(()).unwrap();
-        updated_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(queue.pending_value(&7).unwrap(), Some(44));
-        assert_eq!(queue.pending_value(&8).unwrap(), Some(44));
-        assert_eq!(queue.pending_value(&9).unwrap(), None);
-        finish_tx.send(()).unwrap();
-        queue
-            .wait_until_released([&7, &8], Duration::from_secs(2))
-            .unwrap();
+        queue.release_reservation(returned).unwrap();
+        let next = queue.reserve_pending([(7, 44)]).unwrap();
+        let retired = queue.enqueue_with_reservation((), next).unwrap();
+        let returned = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue.release_reservation(returned).unwrap();
+        let next = queue.reserve_pending([(7, 55)]).unwrap();
+        assert!(retired.update(99).is_err());
+        assert_eq!(queue.pending_value(&7).unwrap(), Some(55));
+        assert_eq!(queue.pending_value(&8).unwrap(), None);
+        queue.release_reservation(next).unwrap();
     }
 
     #[test]
