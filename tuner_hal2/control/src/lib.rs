@@ -93,13 +93,14 @@ fn cleanup_authority_error(
     maleicacid_tuner_hal2_common::HalError::WorkerCleanupFailed { kind }
 }
 
-fn cleanup_lock_error<T>(
-    error: std::sync::TryLockError<T>,
-) -> maleicacid_tuner_hal2_common::HalError {
-    cleanup_authority_error(match error {
-        std::sync::TryLockError::WouldBlock => WorkerCleanupFailureKind::Executing,
-        std::sync::TryLockError::Poisoned(_) => WorkerCleanupFailureKind::StatePoisoned,
-    })
+fn lock_cleanup_state<T>(
+    state: &std::sync::Mutex<WorkerCleanupState<T>>,
+) -> Result<std::sync::MutexGuard<'_, WorkerCleanupState<T>>, maleicacid_tuner_hal2_common::HalError>
+{
+    // 保管状態の短い排他と物理実行中のphaseは別。外部処理・終了待ちはこのロック外で行う。
+    state
+        .lock()
+        .map_err(|_| cleanup_authority_error(WorkerCleanupFailureKind::StatePoisoned))
 }
 
 impl<T> WorkerCleanupState<T> {
@@ -130,7 +131,7 @@ impl<T> WorkerRuntimeCleanup<T> {
     pub fn issue(
         &self,
     ) -> Result<WorkerCleanupAuthority<T>, maleicacid_tuner_hal2_common::HalError> {
-        let mut state = self.state.try_lock().map_err(cleanup_lock_error)?;
+        let mut state = lock_cleanup_state(&self.state)?;
         state.ensure_ready()?;
         state.attempt = state
             .attempt
@@ -153,7 +154,7 @@ impl<T> WorkerRuntimeCleanup<T> {
         if !std::sync::Arc::ptr_eq(&self.state, &authority.state) {
             return Ok(false);
         }
-        let state = self.state.try_lock().map_err(cleanup_lock_error)?;
+        let state = lock_cleanup_state(&self.state)?;
         Ok(state.attempt == authority.attempt
             && matches!(state.phase, WorkerCleanupPhase::Ready(_)))
     }
@@ -165,7 +166,7 @@ impl<T> WorkerCleanupAuthority<T> {
         execute: impl FnOnce(&mut T) -> (R, WorkerCleanupDisposition),
     ) -> Result<R, maleicacid_tuner_hal2_common::HalError> {
         let mut value = {
-            let mut state = self.state.try_lock().map_err(cleanup_lock_error)?;
+            let mut state = lock_cleanup_state(&self.state)?;
             if state.attempt != self.attempt {
                 return Err(cleanup_authority_error(
                     WorkerCleanupFailureKind::Superseded,
@@ -183,10 +184,7 @@ impl<T> WorkerCleanupAuthority<T> {
         // 実行中の義務と試行番号は正本に残す。外部処理・待機中はロックを保持しない。
         let outcome =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&mut value)));
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| cleanup_authority_error(WorkerCleanupFailureKind::StatePoisoned))?;
+        let mut state = lock_cleanup_state(&self.state)?;
         if state.attempt != self.attempt || !matches!(state.phase, WorkerCleanupPhase::Executing) {
             return Err(cleanup_authority_error(
                 WorkerCleanupFailureKind::Superseded,
@@ -2971,6 +2969,62 @@ mod tests {
                 }
             )
         ));
+    }
+
+    #[test]
+    fn ready_cleanup_metadata_contention_is_not_a_terminal_execution_failure() {
+        use std::sync::{mpsc, Arc, Barrier};
+        use std::time::Duration;
+        #[derive(Clone, Copy)]
+        enum Operation {
+            Issue,
+            Owns,
+            Inspect,
+            Execute,
+        }
+        for operation in [
+            Operation::Issue,
+            Operation::Owns,
+            Operation::Inspect,
+            Operation::Execute,
+        ] {
+            let owner = WorkerRuntime::retain_cleanup(7);
+            let authority = owner.issue().unwrap();
+            // Ready状態の短い照会用排他を保ったまま、既存の回収権限操作を開始する。
+            let guard = owner.state.lock().unwrap();
+            assert!(matches!(guard.phase, WorkerCleanupPhase::Ready(7)));
+            let barrier = Arc::new(Barrier::new(2));
+            let worker_barrier = barrier.clone();
+            let (result_tx, result_rx) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let owner_ref = &owner;
+                let worker = scope.spawn(move || {
+                    worker_barrier.wait();
+                    let succeeded = match operation {
+                        Operation::Issue => owner_ref.issue().is_ok(),
+                        Operation::Owns => {
+                            matches!(owner_ref.owns_current_authority(&authority), Ok(true))
+                        }
+                        Operation::Inspect => matches!(authority.inspect(|value| *value), Ok(7)),
+                        Operation::Execute => matches!(
+                            authority.execute(|value| WorkerCleanupProgress::Completed(*value)),
+                            Ok(WorkerCleanupRun::Completed(7))
+                        ),
+                    };
+                    result_tx.send(succeeded).unwrap();
+                });
+                barrier.wait();
+                let before_release = result_rx.recv_timeout(Duration::from_millis(100));
+                drop(guard);
+                worker.join().unwrap();
+                assert!(matches!(
+                    before_release,
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                assert!(result_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+            });
+            assert_eq!(owner.is_pending(), !matches!(operation, Operation::Execute));
+        }
     }
 
     #[test]
