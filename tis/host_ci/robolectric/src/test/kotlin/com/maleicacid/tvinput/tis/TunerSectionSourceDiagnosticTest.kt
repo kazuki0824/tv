@@ -168,7 +168,6 @@ class TunerSectionSourceDiagnosticTest {
             val pid = TsPid(0x123)
             val bridge = DiagnosticCasBridge()
             fixture.configureCasBridge(bridge)
-            ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
             var ecmCalls = 0
             var emmCalls = 0
             for (ecm in listOf(false, true, false, true)) {
@@ -176,12 +175,13 @@ class TunerSectionSourceDiagnosticTest {
                 fixture.clearCasRoles()
                 val source = fixture.updateCasRoles(pid, ecm, emm = !ecm)
                 ShadowLog.clear()
+                ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
                 fixture.sdkEcmDelivery(source)
                 fixture.awaitData()
                 if (ecm) {
                     ecmCalls++
                     val logs = ecmLogs()
-                    check(logs.size == 2)
+                    check(logs.size == 2) { "ECM=$ecm logs=$logs" }
                     val receipt = logs.single { it.startsWith("ECM_FILTER_DELIVERY ") }
                     val processed = logs.single { it.startsWith("ECM_DISPATCH_COMPLETE ") }
                     check("accepted=true readStatus=INGEST" in receipt)
