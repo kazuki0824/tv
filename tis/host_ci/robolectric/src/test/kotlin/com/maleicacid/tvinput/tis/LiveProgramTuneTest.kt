@@ -1325,6 +1325,41 @@ class LiveProgramTuneTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun lowerAcceptedScheduleKeepsSameOccurrenceRatingUntilCurrentSelectionChanges() {
+        for (reverse in listOf(false, true)) {
+            for (other in OtherScheduleSelection.entries) {
+                val currentChanges = other == OtherScheduleSelection.CURRENT
+                val access = if (currentChanges) "ALLOWED" else "UNKNOWN"
+                verifyCurrentRatingPublication(
+                    "ISDB_18",
+                    access,
+                    access,
+                    "ISDB_6",
+                    expectNoWrites = other == OtherScheduleSelection.REJECTED,
+                    expectedCurrentEventId = if (currentChanges) 103 else 102,
+                    expectedStoredEventIds =
+                        if (other == OtherScheduleSelection.REJECTED) setOf(102, 107) else setOf(102, 103, 107),
+                ) { original, now ->
+                    val start = now / 1_000L * 1_000L - 600_000L
+                    val saved = ratingEvent(original, original.eventId, start, start + 1_200_000L, 3)
+                    val future =
+                        ratingEvent(original, original.eventId + 5, start + 1_200_000L, start + 2_400_000L, 3)
+                            .let { it.copy(source = it.source.copy(tableId = 0x4e)) }
+                    val corrected = ratingEvent(original, original.eventId, start, start + 1_620_000L, 15)
+                    val otherStart = if (currentChanges) start + 300_000L else start - 180_000L
+                    val otherEnd = start + if (other == OtherScheduleSelection.REJECTED) 1_620_000L else 900_000L
+                    val candidate = ratingEvent(original, original.eventId + 1, otherStart, otherEnd, 3)
+                    val events = listOf(corrected, candidate)
+                    val incoming = receiveScheduleRatings(if (reverse) events.reversed() else events)
+                    listOf(saved to "ISDB_6", future to "ISDB_6") to incoming
+                }
+            }
+        }
+    }
+
+    private enum class OtherScheduleSelection { LOWER, REJECTED, CURRENT }
+
     private fun encodeScheduleRatingEvent(event: AribEvent): List<Int> {
         fun bcd(value: Int) = (value / 10 shl 4) or (value % 10)
         val local =
@@ -1492,6 +1527,8 @@ class LiveProgramTuneTest {
         after: String,
         currentRating: String,
         expectNoWrites: Boolean = false,
+        expectedCurrentEventId: Int? = null,
+        expectedStoredEventIds: Set<Int>? = null,
         scenario: (AribEvent, Long) -> Pair<List<Pair<AribEvent, String>>, List<AribEvent>>,
     ) {
         val application = RuntimeEnvironment.getApplication()
@@ -1569,6 +1606,14 @@ class LiveProgramTuneTest {
                         TvContentRating.createRating("com.android.tv", "ISDB", currentRating)
                     }
                 check(result.ratingSet.ratingsForBlocking() == listOf(expected))
+                expectedCurrentEventId?.let { check(result.ratingSet.eventId == it) }
+                expectedStoredEventIds?.let { ids ->
+                    check(
+                        provider.programRows.values
+                            .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+                            .toSet() == ids,
+                    )
+                }
                 if (expectNoWrites) {
                     check(mutationCount.get() == 0)
                     check(provider.programRows.size == stored.size)

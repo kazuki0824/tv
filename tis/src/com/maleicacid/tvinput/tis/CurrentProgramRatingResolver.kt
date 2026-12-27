@@ -602,8 +602,7 @@ class CurrentProgramRatingResolver internal constructor(
         val winners = possibleNew.map { it.first } + listOfNotNull(highestExisting?.first)
         return when {
             winners.isEmpty() -> {
-                // 不採用の別放送回を除外しても、同一放送回の受信評価は失効しない。
-                if (accepted.isNotEmpty()) return null
+                // 別放送回の下位行が保存されても、現在行が変わらなければ同一放送回の受信評価は失効しない。
                 basic
                     .map { ratingFromEvent(it, ratingProfile) }
                     .firstOrNull {
