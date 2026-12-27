@@ -88,12 +88,14 @@ class FailureTuner {
         callback: FilterCallback,
     ): Filter? {
         openFilterCalls++
-        nextFilter?.let { Shadow.extract<FailureFilter>(it).callback = callback }
-        return nextFilter
+        val filter = if (openFilterOverride == null) nextFilter else openFilterOverride?.invoke()
+        filter?.let { Shadow.extract<FailureFilter>(it).callback = callback }
+        return filter
     }
 
     companion object {
         var nextFilter: Filter? = null
+        var openFilterOverride: (() -> Filter?)? = null
         var openFilterCalls = 0
         var sectionFilterCount = 16
 

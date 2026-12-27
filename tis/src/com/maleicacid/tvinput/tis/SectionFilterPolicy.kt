@@ -36,8 +36,7 @@ object SectionFilterPolicy {
         return handle
     }
 
-    // 動的な引数列を既存の可変長APIへ渡すため、一時配列のコピーを許容する。
-    @Suppress("SpreadOperator", "LongParameterList", "TooGenericExceptionCaught")
+    @Suppress("LongParameterList")
     fun replaceDynamicPids(
         current: MutableSet<com.maleicacid.tvinput.common.TsPid>,
         next: Set<com.maleicacid.tvinput.common.TsPid>,
@@ -46,34 +45,8 @@ object SectionFilterPolicy {
         isOpen: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
         failedWhileRequested: MutableSet<com.maleicacid.tvinput.common.TsPid> = linkedSetOf(),
     ) {
-        val noLongerRequested = failedWhileRequested - next
-        val cleanupTargets = (current - next) + noLongerRequested
-        failedWhileRequested.removeAll(noLongerRequested)
-        completeCleanup(
-            *cleanupTargets
-                .map { pid ->
-                    {
-                        close(pid)
-                        current.remove(pid)
-                        Unit
-                    }
-                }.toTypedArray(),
-        )
-        next
-            .filter { (it !in current || !isOpen(it)) && it !in failedWhileRequested }
-            .forEach { pid ->
-                try {
-                    if (open(pid)) {
-                        current += pid
-                        failedWhileRequested.remove(pid)
-                    } else {
-                        failedWhileRequested += pid
-                    }
-                } catch (error: RuntimeException) {
-                    failedWhileRequested += pid
-                    throw error
-                }
-            }
+        retireDynamicPids(current, next, close, failedWhileRequested)
+        acquireDynamicPids(current, next, open, isOpen, failedWhileRequested)
     }
 
     /**
@@ -166,5 +139,53 @@ object SectionFilterPolicy {
             dataLength <= 0L -> DataLengthDecision.MALFORMED
             dataLength > MAX_SECTION_EVENT_BYTES -> DataLengthDecision.OVERSIZED
             else -> DataLengthDecision.ACCEPT
+        }
+}
+
+// 動的な引数列を既存の可変長APIへ渡すため、一時配列のコピーを許容する。
+@Suppress("SpreadOperator")
+internal fun retireDynamicPids(
+    current: MutableSet<com.maleicacid.tvinput.common.TsPid>,
+    next: Set<com.maleicacid.tvinput.common.TsPid>,
+    close: (com.maleicacid.tvinput.common.TsPid) -> Unit,
+    failedWhileRequested: MutableSet<com.maleicacid.tvinput.common.TsPid>,
+) {
+    val noLongerRequested = failedWhileRequested - next
+    val cleanupTargets = (current - next) + noLongerRequested
+    failedWhileRequested.removeAll(noLongerRequested)
+    SectionFilterPolicy.completeCleanup(
+        *cleanupTargets
+            .map { pid ->
+                {
+                    close(pid)
+                    current.remove(pid)
+                    Unit
+                }
+            }.toTypedArray(),
+    )
+}
+
+@Suppress("TooGenericExceptionCaught")
+internal fun acquireDynamicPids(
+    current: MutableSet<com.maleicacid.tvinput.common.TsPid>,
+    next: Set<com.maleicacid.tvinput.common.TsPid>,
+    open: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
+    isOpen: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
+    failedWhileRequested: MutableSet<com.maleicacid.tvinput.common.TsPid>,
+) {
+    next
+        .filter { (it !in current || !isOpen(it)) && it !in failedWhileRequested }
+        .forEach { pid ->
+            try {
+                if (open(pid)) {
+                    current += pid
+                    failedWhileRequested.remove(pid)
+                } else {
+                    failedWhileRequested += pid
+                }
+            } catch (error: RuntimeException) {
+                failedWhileRequested += pid
+                throw error
+            }
         }
 }

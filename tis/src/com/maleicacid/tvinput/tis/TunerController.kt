@@ -1730,44 +1730,29 @@ class TunerController(
                 lastCheckedCaptionPmt = CaptionPmt(checked.pid, null, checked.sources)
             }
         }
+        // 全用途で不要になったFilterを先に返却してから、新規PIDを取得する。
         var releasedFilter = false
         SectionFilterPolicy.completeCleanup(
             {
-                if (replaceDynamicPidSet(
-                        dynamicPmtPids,
-                        failedDynamicPmtPids,
-                        pmtPids,
-                        requestedPids,
-                        ::openProgramMapFilter,
-                    )
-                ) {
+                if (retireDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids, requestedPids)) {
                     releasedFilter = true
                 }
             },
             {
-                if (replaceDynamicPidSet(
-                        dynamicEcmPids,
-                        failedDynamicEcmPids,
-                        ecmPids,
-                        requestedPids,
-                        ::openEcmFilter,
-                    )
-                ) {
+                if (retireDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids, requestedPids)) {
                     releasedFilter = true
                 }
             },
             {
-                if (replaceDynamicPidSet(
-                        dynamicEmmPids,
-                        failedDynamicEmmPids,
-                        emmPids,
-                        requestedPids,
-                        ::openEmmFilter,
-                    )
-                ) {
+                if (retireDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids, requestedPids)) {
                     releasedFilter = true
                 }
             },
+        )
+        SectionFilterPolicy.completeCleanup(
+            { acquireDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids, ::openProgramMapFilter) },
+            { acquireDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids, ::openEcmFilter) },
+            { acquireDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids, ::openEmmFilter) },
         )
         // 他用途が取得した同じPIDのFilterを、失敗記録が残る用途にも登録する。
         registerOpenDynamicPids(dynamicPmtPids, failedDynamicPmtPids, pmtPids)
@@ -1948,15 +1933,14 @@ class TunerController(
         }
     }
 
-    private fun replaceDynamicPidSet(
+    private fun retireDynamicPidSet(
         current: MutableSet<TsPid>,
         failedWhileRequested: MutableSet<TsPid>,
         next: Set<TsPid>,
         requestedPids: Set<TsPid>,
-        opener: (TsPid) -> SectionFilterHandle,
     ): Boolean {
         var released = false
-        SectionFilterPolicy.replaceDynamicPids(
+        retireDynamicPids(
             current,
             next,
             close = { pid ->
@@ -1966,12 +1950,23 @@ class TunerController(
                     if (owned && pid !in sectionFilterHandles) released = true
                 }
             },
-            open = { pid -> opener(pid).isOpen },
-            isOpen = { pid -> sectionFilterHandles[pid]?.isOpen == true },
             failedWhileRequested = failedWhileRequested,
         )
         return released
     }
+
+    private fun acquireDynamicPidSet(
+        current: MutableSet<TsPid>,
+        failedWhileRequested: MutableSet<TsPid>,
+        next: Set<TsPid>,
+        opener: (TsPid) -> SectionFilterHandle,
+    ) = acquireDynamicPids(
+        current,
+        next,
+        open = { pid -> opener(pid).isOpen },
+        isOpen = { sectionFilterHandles[it]?.isOpen == true },
+        failedWhileRequested = failedWhileRequested,
+    )
 
     @Suppress("unused")
     internal fun onSection(

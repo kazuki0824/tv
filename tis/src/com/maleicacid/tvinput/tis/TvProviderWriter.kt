@@ -589,6 +589,13 @@ class TvProviderWriter private constructor(
                                 }
                         val extendedSchedule = EpgSectionPolicy.isExtendedSchedule(program.source.tableId)
                         val detailOnly = blocked || extendedSchedule
+                        val invalidDetailTarget =
+                            detailOnly && sameOccurrence == null &&
+                                invalidRowsByOccurrence[program.eventId to program.startTimeMillis].orEmpty().isNotEmpty()
+                        if (invalidDetailTarget) {
+                            allProgramsStored = false
+                            return@mapNotNull null
+                        }
                         if (blocked) allProgramsStored = false
                         val missingDetailTarget = sameOccurrence == null && (blocked || existingEntry != null)
                         val mayRemoveDetails = sameOccurrence != null && (extendedSchedule || program.observedScheduleDetails.isNotEmpty())
