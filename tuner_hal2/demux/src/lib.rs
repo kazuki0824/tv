@@ -4381,6 +4381,133 @@ mod tests {
     }
 
     #[test]
+    fn pcr_update_only_retransmission_preserves_split_pes_and_record_bytes() {
+        let origin = TsInputOrigin::frontend(1);
+        let mut pes = vec![0x55; 360];
+        pes[..9].copy_from_slice(&[0, 0, 1, 0xe0, 1, 0x62, 0x80, 0, 0]);
+        // PCR基値・拡張値の正常な更新と、他の内容が変わる場合を区別する。
+        for discontinuity in [false, true] {
+            for variant in 0..8 {
+                if discontinuity && variant >= 4 {
+                    continue;
+                }
+                let mut demux = DemuxRuntime::new(1, 1);
+                for (id, kind) in [
+                    (73, FilterOpenType::TsPes),
+                    (74, FilterOpenType::TsRaw),
+                    (75, FilterOpenType::TsRecord),
+                ] {
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            id,
+                            FilterPipelineConfig {
+                                tpid: Some(0x100),
+                                raw: false,
+                                record_index: None,
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(id).unwrap();
+                }
+                demux
+                    .register_dvr(DemuxRuntime::open_dvr_runtime(
+                        76,
+                        1,
+                        DvrKind::Record,
+                        8192,
+                        true,
+                    ))
+                    .unwrap();
+                demux.configure_dvr_runtime(76).unwrap();
+                demux.attach_dvr_filter(76, 75).unwrap();
+                demux.start_dvr_runtime(76).unwrap();
+                let mut first = pcr_payload_packet(0x100, 5, 90_000);
+                first[1] |= 0x40;
+                if discontinuity {
+                    first[5] |= 0x80;
+                }
+                first[12..].copy_from_slice(&pes[..176]);
+                let mut repeat = first;
+                match variant {
+                    0 | 1 => {} // 再送なし／完全一致
+                    2 | 3 => {
+                        let mut updated = pcr_payload_packet(
+                            0x100,
+                            5,
+                            if variant == 2 { 90_009 } else { 90_004 },
+                        );
+                        if variant == 3 {
+                            updated[11] = 150;
+                        }
+                        repeat[6..12].copy_from_slice(&updated[6..12]);
+                    }
+                    4 => repeat[100] ^= 1,
+                    5 => repeat[5] ^= 0x40,
+                    6 => repeat[10] &= !0x02,
+                    7 => {
+                        repeat[10] |= 1;
+                        repeat[11] = 44;
+                    } // 拡張値300は有効PCR値ではない。
+                    _ => unreachable!(),
+                }
+                let mut tail = raw_ts_packet(0x100, 6, &pes[176..]);
+                tail[1] &= !0x40;
+                let mut packets = vec![first];
+                if variant != 0 {
+                    packets.push(repeat);
+                }
+                packets.push(tail);
+                let mut delivered = Vec::new();
+                let mut duplicates = 0;
+                let mut collisions = 0;
+                for packet in &packets {
+                    let report = demux.push_ts_packet_from_origin(packet, origin);
+                    duplicates += report
+                        .diagnostics
+                        .iter()
+                        .filter(|entry| {
+                            matches!(
+                                entry,
+                                PipelineDiagnostic::DuplicatePacketAssemblySuppressed { .. }
+                            )
+                        })
+                        .count();
+                    collisions+=report.diagnostics.iter().filter(|entry|matches!(entry,PipelineDiagnostic::ContinuityCounterCollisionAssemblySuppressed{..})).count();
+                    delivered.extend(report.generated_events.into_iter().filter_map(|event| {
+                        match event {
+                            PipelineGeneratedEvent::PesPacketReady {
+                                filter_id: 73,
+                                packet,
+                                ..
+                            } => Some(packet.raw_bytes),
+                            _ => None,
+                        }
+                    }));
+                }
+                let accepted = variant < 4;
+                assert_eq!(delivered, if accepted { vec![pes.clone()] } else { vec![] });
+                assert_eq!(
+                    demux.read_filter_fmq_bytes_for_test(73).unwrap(),
+                    if accepted { pes.clone() } else { vec![] }
+                );
+                assert_eq!(duplicates, usize::from(variant > 0 && accepted));
+                assert_eq!(collisions, usize::from(!accepted));
+                assert_eq!(
+                    demux.read_filter_fmq_bytes_for_test(74).unwrap(),
+                    packets.concat()
+                );
+                assert_eq!(
+                    demux.read_record_dvr_queue_bytes_for_test(76).unwrap(),
+                    packets.concat()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn optional_pes_markers_gate_shared_demux_and_record_index() {
         let origin = TsInputOrigin::frontend(1);
         let payload = [0, 0, 1, 0xb3, 0x55];

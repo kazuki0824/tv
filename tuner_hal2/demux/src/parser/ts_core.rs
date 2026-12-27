@@ -25,6 +25,29 @@ pub struct ContinuityTracker {
     states: BTreeMap<PacketPid, ContinuityState>,
 }
 
+// H.222.0 2.4.3.3: 再送はPCRの有効値だけを更新できる。
+fn duplicate_packet_matches(
+    previous: &[u8; TS_PACKET_SIZE],
+    packet: &[u8; TS_PACKET_SIZE],
+) -> bool {
+    if previous == packet {
+        return true;
+    }
+    // AFC=3、adaptation長とPCR flagを含む先頭6バイトが一致する場合だけ、直後のPCRを比較対象から除く。
+    if previous[..6] != packet[..6]
+        || packet[3] & 0x30 != 0x30
+        || packet[4] < 7
+        || packet[5] & 0x10 == 0
+    {
+        return false;
+    }
+    let valid_pcr = |bytes: &[u8; TS_PACKET_SIZE]| {
+        let extension = (u16::from(bytes[10] & 1) << 8) | u16::from(bytes[11]);
+        bytes[10] & 0x7e == 0x7e && extension < 300
+    };
+    valid_pcr(previous) && valid_pcr(packet) && previous[12..] == packet[12..]
+}
+
 impl ContinuityTracker {
     pub fn observe(
         &mut self,
@@ -43,7 +66,11 @@ impl ContinuityTracker {
             return ContinuityOutcome::FirstPacket;
         };
         if continuity_counter == last_counter {
-            if state.last_packet.as_ref() == Some(packet) {
+            if state
+                .last_packet
+                .as_ref()
+                .is_some_and(|previous| duplicate_packet_matches(previous, packet))
+            {
                 return ContinuityOutcome::Duplicate;
             }
             state.last_packet = Some(*packet);
@@ -63,7 +90,7 @@ impl ContinuityTracker {
         self.states
             .get(&pid)
             .and_then(|state| state.last_packet.as_ref())
-            == Some(packet)
+            .is_some_and(|previous| duplicate_packet_matches(previous, packet))
     }
 
     pub fn reset_pid(&mut self, pid: PacketPid) {
@@ -783,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn continuity_tracker_requires_full_packet_equality_for_duplicate() {
+    fn continuity_tracker_rejects_payload_change_without_pcr() {
         let mut tracker = ContinuityTracker::default();
         let first = make_packet(256, 5);
         let mut changed = first;
@@ -797,6 +824,35 @@ mod tests {
             tracker.observe(packet_pid(256), 5, true, &changed),
             ContinuityOutcome::CounterCollision
         );
+    }
+
+    #[test]
+    fn continuity_tracker_does_not_exempt_opcr_from_duplicate_comparison() {
+        let pid = packet_pid(256);
+        let mut original = make_packet(256, 5);
+        original[3] = 0x35;
+        original[4] = 13;
+        original[5] = 0x18; // PCRとOPCRを両方含む。
+        original[6..18].copy_from_slice(&[0, 0, 0, 1, 0x7e, 0, 0, 0, 0, 2, 0x7e, 0]);
+        let mut pcr_updated = original;
+        pcr_updated[11] = 150;
+        let mut opcr_updated = pcr_updated;
+        opcr_updated[17] = 150;
+        for (candidate, expected) in [
+            (pcr_updated, ContinuityOutcome::Duplicate),
+            (opcr_updated, ContinuityOutcome::CounterCollision),
+        ] {
+            let mut tracker = ContinuityTracker::default();
+            assert_eq!(
+                tracker.observe(pid, 5, true, &original),
+                ContinuityOutcome::FirstPacket
+            );
+            assert_eq!(
+                tracker.is_duplicate(pid, &candidate),
+                expected == ContinuityOutcome::Duplicate
+            );
+            assert_eq!(tracker.observe(pid, 5, true, &candidate), expected);
+        }
     }
 
     #[test]
