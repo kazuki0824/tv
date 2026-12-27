@@ -920,9 +920,9 @@ impl FrontendWorkerRegistry {
         };
         self.cleanup
             .iter()
-            .any(|(key, _, owner)| key.frontend_id == frontend_id && owner.is_pending())
+            .any(|(key, _, owner)| matches(key) && owner.is_pending())
             || self.slots.iter().any(|(key, _slot)| {
-                if key.frontend_id != frontend_id {
+                if !matches(key) {
                     return false;
                 }
                 #[cfg(test)]

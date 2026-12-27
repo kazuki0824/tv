@@ -847,7 +847,17 @@ fn finish_replacement_with_reservation<T>(
     reservation: Option<FrontendWorkerReplacementReservation>,
     result: Result<T, HalError>,
 ) -> Result<T, HalError> {
+    #[cfg(test)]
+    if let Some((ready, proceed)) =
+        REPLACEMENT_BEFORE_FALLBACK_RELEASE.with(|barrier| barrier.borrow_mut().take())
+    {
+        ready.send(()).unwrap();
+        proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+    // 起動成功時は公開確定と同じ状態ロック内で予約を消費済み。
+    // 失敗等で残った予約もstopの種別照合と取消世代確定に対して直列化する。
     let release_result = reservation.map_or(Ok(()), |reservation| {
+        let _guard = lock_runtime(runtime, "frontend replacement reservation release")?;
         reaper.release_replacement_reservation(reservation)
     });
     match (result, release_result) {
@@ -874,7 +884,7 @@ fn mark_frontend_replacement_wait_failure(
     generation: u64,
     mut public_error: HalError,
     update_reservation: impl FnOnce() -> Result<(), HalError>,
-) -> HalError {
+) -> (HalError, u64) {
     let mut cleanup_generation = generation;
     match lock_runtime(
         runtime,
@@ -936,13 +946,14 @@ fn mark_frontend_replacement_wait_failure(
         }
     }
 
-    public_error
+    (public_error, cleanup_generation)
 }
 
 fn frontend_replacement_failure_job(
     target: FrontendWorkerCleanupTarget,
     kind: FrontendWorkerKind,
     generation: u64,
+    cleanup_generation: u64,
     fenced_demux_generations: BoundDemuxGenerationSnapshot,
     tickets: FrontendWorkerReaperTicketGroup,
     cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
@@ -1025,14 +1036,15 @@ fn transfer_frontend_replacement_wait_failure(
     transferred_at: Instant,
     public_error: HalError,
 ) -> HalError {
-    let public_error =
+    let (public_error, cleanup_generation) =
         mark_frontend_replacement_wait_failure(runtime, target, generation, public_error, || {
-            reservation.update_group_value(None)
+            reservation.update_group_value(FrontendWorkerReaperPendingState::CleanupOnly)
         });
     let job = frontend_replacement_failure_job(
         target,
         kind,
         generation,
+        cleanup_generation,
         fenced_demux_generations,
         tickets,
         cleanup_diagnostic_sink,
@@ -1100,17 +1112,18 @@ fn wait_for_replacement_on_reaper(
         Ok(handoff) => Ok(handoff),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             // receiverを保持したまま失敗状態へ移る。laneは同じ予約をまだ解放できない。
-            let error = mark_frontend_replacement_wait_failure(
+            let (error, cleanup_generation) = mark_frontend_replacement_wait_failure(
                 runtime,
                 target,
                 generation,
                 timeout,
-                || reservation_update.update(None),
+                || reservation_update.update(FrontendWorkerReaperPendingState::CleanupOnly),
             );
             let late_job = frontend_replacement_failure_job(
                 target,
                 kind,
                 generation,
+                cleanup_generation,
                 fenced_demux_generations,
                 FrontendWorkerReaperTicketGroup::new(Vec::new()),
                 cleanup_diagnostic_sink,
@@ -3192,6 +3205,14 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
 
     static START_BEFORE_PUBLICATION: std::cell::RefCell<
+        Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+
+    static REPLACEMENT_BEFORE_FALLBACK_RELEASE: std::cell::RefCell<
+        Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+
+    static STOP_AFTER_PENDING_LOOKUP: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
 
@@ -5880,12 +5901,12 @@ pub(crate) fn start_frontend_backend_tune_worker(
     }
 
     let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
-    let reservation = reaper.reserve_replacement(frontend_id, kind)?;
     let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let generation = guard
         .frontend_txn()
         .prepare_frontend_worker_replacement_generation(frontend_id)?;
+    let reservation = reaper.reserve_replacement(frontend_id, kind, generation)?;
     if let Err(error) = guard
         .frontend_txn()
         .fence_frontend_worker_replacement_generation(frontend_id, generation)
@@ -6761,12 +6782,13 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
             session.phase() == FrontendScanPhase::LockedReported
                 && session.scan_request() == &scan_request
         });
-    let reservation = reaper.reserve_replacement(frontend_id, FrontendWorkerKind::Scan)?;
     let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let generation = guard
         .frontend_txn()
         .prepare_frontend_worker_replacement_generation(frontend_id)?;
+    let reservation =
+        reaper.reserve_replacement(frontend_id, FrontendWorkerKind::Scan, generation)?;
     if !is_locked_continuation
         && frontend_snapshot
             .scan_session
@@ -7711,8 +7733,14 @@ fn close_frontend_workers_and_live_data_with_sink(
             Ok(outcomes) => Ok(outcomes),
             Err(tickets) => {
                 let reservation = reaper.runtime.reserve_pending([
-                    ((frontend_id, FrontendWorkerKind::Tune), None),
-                    ((frontend_id, FrontendWorkerKind::Scan), None),
+                    (
+                        (frontend_id, FrontendWorkerKind::Tune),
+                        FrontendWorkerReaperPendingState::CleanupOnly,
+                    ),
+                    (
+                        (frontend_id, FrontendWorkerKind::Scan),
+                        FrontendWorkerReaperPendingState::CleanupOnly,
+                    ),
                 ])?;
                 Err((tickets, reservation))
             }
@@ -8807,7 +8835,7 @@ mod scan_contract_tests {
                         let observed = loop {
                             if let Ok(guard) = runtime.try_lock() {
                                 if reaper.pending_state(frontend_id, replacement).unwrap()
-                                    == FrontendWorkerReaperPendingState::Replacement(replacement)
+                                    == FrontendWorkerReaperPendingState::Replacement(replacement, 1)
                                 {
                                     break Some(
                                         guard

@@ -1691,7 +1691,7 @@ mod fixed_power_begin_tests {
                 registry
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
                     .unwrap();
-                registry.reserve_fixed_power_begin(frontend_id).unwrap();
+                let reservation = registry.reserve_fixed_power_begin(frontend_id).unwrap();
                 let runtime = Arc::new(Mutex::new(service));
                 let worker_runtime = runtime.clone();
                 let (entered_tx, entered_rx) = mpsc::channel();
@@ -1730,8 +1730,7 @@ mod fixed_power_begin_tests {
                         .send(FrontendTuneScanTxn::finish_fixed_power_after_begin(
                             &failure_runtime,
                             FrontendFixedPowerPreparation {
-                                frontend_id,
-                                fixed_power: true,
+                                reservation: Some(reservation),
                             },
                             Err(HalError::Unsupported("injected begin failure")),
                         ))
