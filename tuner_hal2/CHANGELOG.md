@@ -1,3 +1,8 @@
+# 2026-12-27 Sectionと録画索引の未配送境界を是正する（#344）
+
+- 停止中に対象入力の取りこぼしがあるSection Filterの途中組立を破棄する。録画FilterまたはDVRの停止等によりcommitできなかった入力では録画索引の途中解析状態を失効させる。連続配送した他Filter、入力が進まない停止、既commit済みFMQとbyte offsetを維持する。
+- 実Demux入口のホスト回帰試験を追加。製品Soong、実機VTSは未確認。
+
 # 2026-12-27 ライブ入力EOF後のロック監視状態を失効（#344）
 
 - 現行Tune workerの正常終端受理と物理回収成功を条件に既存runtimeをIdle／signal Unknownへ戻す。RF喪失の推定、通知追加、世代・回収責務の変更は行わない。制御したPX4 readerのWouldBlock、EOF、STOP成功/失敗、旧世代の遅延終端を既存公開状態照会まで試験する。製品Soong・実機は未確認。

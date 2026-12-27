@@ -1648,12 +1648,8 @@ impl PacketPipeline {
     }
 
     pub(crate) fn reset_record_index_partial_state(&mut self, filter_id: i32) {
-        if self.record_index_settings.contains_key(&filter_id) {
-            self.record_index_parsers
-                .insert(filter_id, RecordIndexParser::new());
-            self.record_event_states
-                .insert(filter_id, RecordEventState::default());
-        }
+        self.record_index_parsers.remove(&filter_id);
+        self.record_event_states.remove(&filter_id);
     }
 
     pub(crate) fn reset_record_index_state(&mut self, filter_id: i32) {
@@ -1678,12 +1674,15 @@ impl PacketPipeline {
         self.continuity_trackers.remove(&origin);
     }
 
-    pub(crate) fn discard_pes_for_filter(
+    pub(crate) fn discard_assembly_for_filter(
         &mut self,
         origin: crate::TsInputOrigin,
         pid: PacketPid,
         filter_id: i32,
     ) {
+        self.section_assemblers.remove(&(origin, pid, filter_id));
+        self.filter_section_flush_generations
+            .remove(&(origin, filter_id, pid));
         self.pes_assemblers.remove(&(origin, pid, filter_id));
         self.filter_pes_flush_generations
             .remove(&(origin, filter_id, pid));

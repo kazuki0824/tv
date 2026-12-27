@@ -4380,6 +4380,213 @@ mod tests {
     }
 
     #[test]
+    fn stopped_section_filter_discards_only_missed_input() {
+        let origin = TsInputOrigin::frontend(1);
+        let a = [0x70, 0x70, 5, 0xe8, 0x01, 0x10, 0x20, 0x30];
+        let b = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
+        for misses in [false, true] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            for id in [73, 74] {
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        id,
+                        1,
+                        FilterOpenType::TsSection,
+                        None,
+                    ))
+                    .unwrap();
+                demux
+                    .configure_filter_runtime(
+                        id,
+                        FilterPipelineConfig {
+                            tpid: Some(0x14),
+                            raw: false,
+                            record_index: None,
+                        },
+                    )
+                    .unwrap();
+                demux.start_filter_runtime(id).unwrap();
+            }
+            let prefix_a = [&[0], &a[..5]].concat();
+            demux
+                .push_ts_packet_from_origin(&exact_pes_ts(0x14, 0, true, false, &prefix_a), origin);
+            demux.stop_filter_runtime(73).unwrap();
+            demux
+                .push_ts_packet_from_origin(&exact_pes_ts(0x15, 0, true, false, &prefix_a), origin);
+            if misses {
+                demux.push_ts_packet_from_origin(
+                    &exact_pes_ts(0x14, 1, false, false, &a[5..]),
+                    origin,
+                );
+                let prefix_b = [&[0], &b[..5]].concat();
+                demux.push_ts_packet_from_origin(
+                    &exact_pes_ts(0x14, 2, true, false, &prefix_b),
+                    origin,
+                );
+            }
+            demux.start_filter_runtime(73).unwrap();
+            let report = demux.push_ts_packet_from_origin(
+                &exact_pes_ts(
+                    0x14,
+                    if misses { 3 } else { 1 },
+                    false,
+                    false,
+                    if misses { &b[5..] } else { &a[5..] },
+                ),
+                origin,
+            );
+            let delivered = |id| {
+                report
+                    .generated_events
+                    .iter()
+                    .find_map(|event| match event {
+                        PipelineGeneratedEvent::SectionPayloadReady {
+                            filter_id, bytes, ..
+                        } if *filter_id == id => Some(bytes.as_slice()),
+                        _ => None,
+                    })
+            };
+            assert_eq!(
+                delivered(74),
+                Some(if misses { b.as_slice() } else { a.as_slice() })
+            );
+            assert_eq!(
+                delivered(73),
+                if misses { None } else { Some(a.as_slice()) }
+            );
+            assert_eq!(
+                demux.read_filter_fmq_bytes_for_test(73).unwrap(),
+                if misses { vec![] } else { a.to_vec() }
+            );
+            assert_eq!(
+                demux.read_filter_fmq_bytes_for_test(74).unwrap(),
+                if misses { [a, b].concat() } else { a.to_vec() }
+            );
+            let complete = [&[0], b.as_slice()].concat();
+            let report = demux.push_ts_packet_from_origin(
+                &exact_pes_ts(0x14, if misses { 4 } else { 2 }, true, false, &complete),
+                origin,
+            );
+            assert!(report.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::SectionPayloadReady {filter_id:73, bytes, ..} if bytes == &b)));
+        }
+    }
+
+    #[test]
+    fn record_index_gap_is_fenced_for_stopped_filter_or_dvr() {
+        let origin = TsInputOrigin::frontend(1);
+        for stop_dvr in [false, true] {
+            for misses in [false, true] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                for id in [73, 74] {
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(
+                            id,
+                            1,
+                            FilterOpenType::TsRecord,
+                            None,
+                        ))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            id,
+                            FilterPipelineConfig {
+                                tpid: Some(0x100),
+                                raw: false,
+                                record_index: Some(RecordIndexSettings {
+                                    ts_index_mask: 0,
+                                    sc_index_type: RECORD_SC_TYPE_SC,
+                                    sc_index_mask: 1 << 3,
+                                }),
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(id).unwrap();
+                }
+                for id in if stop_dvr { vec![75, 76] } else { vec![75] } {
+                    demux
+                        .register_dvr(DemuxRuntime::open_dvr_runtime(
+                            id,
+                            1,
+                            DvrKind::Record,
+                            8192,
+                            true,
+                        ))
+                        .unwrap();
+                    demux.configure_dvr_runtime(id).unwrap();
+                    demux.start_dvr_runtime(id).unwrap();
+                }
+                demux.attach_dvr_filter(75, 73).unwrap();
+                demux
+                    .attach_dvr_filter(if stop_dvr { 76 } else { 75 }, 74)
+                    .unwrap();
+                let prefix = exact_pes_ts(0x100, 0, false, false, &[0, 0]);
+                demux.push_ts_packet_from_origin(&prefix, origin);
+                if stop_dvr {
+                    demux.stop_dvr_runtime(75).unwrap();
+                } else {
+                    demux.stop_filter_runtime(73).unwrap();
+                }
+                demux.push_ts_packet_from_origin(
+                    &exact_pes_ts(0x101, 0, false, false, &[0x55]),
+                    origin,
+                );
+                let middle = exact_pes_ts(0x100, 1, false, false, &[0x55, 0, 0]);
+                if misses {
+                    demux.push_ts_packet_from_origin(&middle, origin);
+                }
+                if stop_dvr {
+                    demux.start_dvr_runtime(75).unwrap();
+                } else {
+                    demux.start_filter_runtime(73).unwrap();
+                }
+                let suffix =
+                    exact_pes_ts(0x100, if misses { 2 } else { 1 }, false, false, &[1, 0xb3]);
+                let report = demux.push_ts_packet_from_origin(&suffix, origin);
+                let index = |id| {
+                    report
+                        .generated_events
+                        .iter()
+                        .find_map(|event| match event {
+                            PipelineGeneratedEvent::RecordIndex { filter_id, data }
+                                if *filter_id == id && data.sc_index_mask_bits == 1 << 3 =>
+                            {
+                                Some(data.byte_number)
+                            }
+                            _ => None,
+                        })
+                };
+                assert_eq!(index(73), if misses { None } else { Some(188) });
+                assert_eq!(index(74), Some(if misses { 376 } else { 188 }));
+                let own = if misses && !stop_dvr {
+                    [prefix, middle, suffix].concat()
+                } else {
+                    [prefix, suffix].concat()
+                };
+                assert_eq!(demux.read_record_dvr_queue_bytes_for_test(75).unwrap(), own);
+                if stop_dvr {
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(76).unwrap(),
+                        if misses {
+                            [prefix, middle, suffix].concat()
+                        } else {
+                            [prefix, suffix].concat()
+                        }
+                    );
+                }
+                let complete = exact_pes_ts(
+                    0x100,
+                    if misses { 3 } else { 2 },
+                    false,
+                    false,
+                    &[0, 0, 1, 0xb3],
+                );
+                let report = demux.push_ts_packet_from_origin(&complete, origin);
+                assert!(report.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::RecordIndex {filter_id:73,data} if data.sc_index_mask_bits==1<<3 && data.byte_number==376)));
+            }
+        }
+    }
+
+    #[test]
     fn stopped_pes_filter_only_discards_assembly_when_input_is_missed() {
         let origin = TsInputOrigin::frontend(1);
         let a = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];

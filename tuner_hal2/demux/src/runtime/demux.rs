@@ -4402,14 +4402,14 @@ impl DemuxRuntime {
                 if filter.state() == FilterRuntimeState::Stopped
                     && matches!(
                         filter.open_kind(),
-                        PipelineOpenKind::Pes | PipelineOpenKind::Av
+                        PipelineOpenKind::Section | PipelineOpenKind::Pes | PipelineOpenKind::Av
                     )
                     && filter
                         .pipeline_view()
                         .matches_packet_pid_from_origin(validated.pid(), origin)
                 {
                     self.pipeline
-                        .discard_pes_for_filter(origin, validated.pid(), *filter_id);
+                        .discard_assembly_for_filter(origin, validated.pid(), *filter_id);
                     filter.reset_av_timestamp_association_for_origin(origin);
                 }
             }
@@ -4565,6 +4565,7 @@ impl DemuxRuntime {
             validated,
             &report.delivery_actions,
             packet_pid,
+            origin,
             record_index_commit_mode,
         );
         report.diagnostics.extend(mirror_diagnostics);
@@ -4883,6 +4884,7 @@ impl DemuxRuntime {
         packet: &crate::packet_pipeline::ValidatedTsPacket<'_>,
         delivery_actions: &[PipelineDeliveryAction],
         pid: crate::packet_pipeline::PacketPid,
+        origin: TsInputOrigin,
         record_index_commit_mode: RecordIndexCommitMode,
     ) -> (Vec<PipelineDiagnostic>, Vec<PipelineGeneratedEvent>) {
         let mut diagnostics = Vec::new();
@@ -5045,6 +5047,22 @@ impl DemuxRuntime {
                             pid, filter_id, dvr_id, error,
                         ));
                     }
+                }
+            }
+        }
+
+        // 索引は実際に連続してcommitした入力だけを連結する。
+        if (packet.view().payload().is_some() || packet.discontinuity_indicator())
+            && record_index_commit_mode != RecordIndexCommitMode::AdvanceOnly
+        {
+            for (filter_id, filter) in &self.filters {
+                if filter.open_kind() == PipelineOpenKind::Record
+                    && filter
+                        .pipeline_view()
+                        .matches_packet_pid_from_origin(pid, origin)
+                    && !committed_permits.contains_key(filter_id)
+                {
+                    self.pipeline.reset_record_index_partial_state(*filter_id);
                 }
             }
         }
