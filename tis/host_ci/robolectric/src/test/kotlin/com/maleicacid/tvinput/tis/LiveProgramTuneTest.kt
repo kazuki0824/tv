@@ -1105,7 +1105,10 @@ class LiveProgramTuneTest {
                 val id = if (sameId) original.eventId else original.eventId + 1
                 val following =
                     ratingEvent(original, id, now + 300_000L, now + 1_500_000L, 3)
-                        .let { it.copy(source = it.source.copy(tableId = 0x4e, sectionNumber = 1, lastSectionNumber = 1)) }
+                        .let {
+                            val source = it.source.copy(tableId = 0x4e, sectionNumber = 1, lastSectionNumber = 1)
+                            it.copy(source = source)
+                        }
                 listOf(original to "ISDB_6") to listOf(following)
             }
         }
