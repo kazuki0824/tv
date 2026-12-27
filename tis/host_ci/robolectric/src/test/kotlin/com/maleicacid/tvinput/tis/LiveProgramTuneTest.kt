@@ -2584,7 +2584,8 @@ class LiveProgramTuneTest {
                         mapOf(
                             TvContract.Channels._ID to id,
                             TvContract.Channels.COLUMN_INPUT_ID to inputId,
-                            TvContract.Channels.COLUMN_TYPE to TvContract.Channels.TYPE_ISDB_S.takeIf { programRatingSatellite },
+                            TvContract.Channels.COLUMN_TYPE to
+                                TvContract.Channels.TYPE_ISDB_S.takeIf { programRatingSatellite },
                             TvContract.Channels.COLUMN_ORIGINAL_NETWORK_ID to key.originalNetworkId,
                             TvContract.Channels.COLUMN_TRANSPORT_STREAM_ID to key.transportStreamId,
                             TvContract.Channels.COLUMN_SERVICE_ID to id,
