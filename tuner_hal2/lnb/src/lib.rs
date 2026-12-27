@@ -13,8 +13,8 @@ pub use lifecycle_txn::{
     LnbLifecycleOutcomeReason, LnbLifecycleReason, LnbLifecycleStep, PreparedLnbClose,
 };
 pub use rail_registry::{
-    FixedPowerBeginReservation, FixedPowerLeaseRelease, LnbRailRegistry,
-    PreparedLnbDiseqcCompletion,
+    FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseRelease,
+    LnbRailRegistry, PreparedLnbDiseqcCompletion,
 };
 pub use runtime::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbRuntime,

@@ -19,7 +19,9 @@ use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, FrontendSettingsRequest,
 };
 
-use maleicacid_tuner_hal2_lnb::{FixedPowerBeginReservation, FixedPowerLeaseRelease};
+use maleicacid_tuner_hal2_lnb::{
+    FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseRelease,
+};
 
 pub type SharedFrontendRuntime = std::sync::Arc<std::sync::Mutex<TunerServiceRuntime>>;
 
@@ -388,29 +390,17 @@ impl FrontendTuneScanTxn {
 
     fn rollback_new_fixed_power_lease(
         runtime: &mut TunerServiceRuntime,
-        frontend_id: FrontendRuntimeId,
-        newly_retained: bool,
+        acquisition: Option<FixedPowerLeaseAcquisition>,
         primary: HalError,
     ) -> HalError {
-        if !newly_retained {
+        let Some(acquisition) = acquisition else {
             return primary;
-        }
+        };
         match runtime
             .registry_mut()
-            .release_frontend_fixed_power_lease(frontend_id)
+            .rollback_frontend_fixed_power_acquisition(acquisition)
         {
-            // 物理復帰が必要なら元のleaseを後片付け義務として維持する。
-            Ok(FixedPowerLeaseRelease::Released | FixedPowerLeaseRelease::RequiresOff(_)) => {
-                primary
-            }
-            Ok(FixedPowerLeaseRelease::Absent) => compose_primary_cleanup_failure(
-                "fixed LNB power preparation failed after its rail lease disappeared",
-                primary,
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "new fixed-power lease was missing during rollback",
-                ),
-            ),
+            Ok(()) => primary,
             Err(cleanup) => compose_primary_cleanup_failure(
                 "fixed LNB power preparation and rail lease rollback both failed",
                 primary,
@@ -470,7 +460,7 @@ impl FrontendTuneScanTxn {
                 // 共有レールではローカルの15Vだけから再適用不要とは証明できない。
                 // 継続中の自frontend leaseは他IDからの電圧変更を排除している。
                 // 新規leaseだけは共有レール上の過去の個別状態を再利用しない。
-                let already_applied = (!newly_retained
+                let already_applied = (newly_retained.is_none()
                     || !guard.registry().lnb_rail_is_shared(lnb_id))
                     && !guard
                         .registry()
@@ -498,7 +488,6 @@ impl FrontendTuneScanTxn {
                     {
                         return Err(Self::rollback_new_fixed_power_lease(
                             &mut guard,
-                            frontend_id,
                             newly_retained,
                             error,
                         ));
@@ -509,7 +498,6 @@ impl FrontendTuneScanTxn {
                     Err(error) => {
                         return Err(Self::rollback_new_fixed_power_lease(
                             &mut guard,
-                            frontend_id,
                             newly_retained,
                             error,
                         ));
@@ -550,7 +538,6 @@ impl FrontendTuneScanTxn {
                     )?;
                     Err(Self::rollback_new_fixed_power_lease(
                         &mut guard,
-                        frontend_id,
                         newly_retained,
                         error,
                     ))
@@ -1184,6 +1171,152 @@ mod fixed_power_begin_tests {
                 Some(0)
             );
             assert_eq!(lnb.generation(), 1, "no extra backend apply or commit");
+        }
+    }
+
+    #[test]
+    fn failed_fresh_fixed_power_begin_does_not_leave_a_phantom_shared_demand() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use maleicacid_tuner_hal2_common::{
+            FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest,
+        };
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, LnbVoltageRequest};
+        use maleicacid_tuner_hal2_lnb::{LnbFailureKind, LnbLifecycleReason};
+        use std::sync::{Arc, Mutex};
+
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for prior_drop in [false, true] {
+                let mut service = shared_power_profile_runtime(profile);
+                let a = LnbRuntimeId(10001);
+                let b = LnbRuntimeId(10002);
+                let frontend = FrontendRuntimeId(1);
+                let object = service
+                    .root_open_txn()
+                    .open_frontend_root_object_for_id(
+                        frontend.0,
+                        AidlMethodCall::PublicApi {
+                            object: AidlObjectKind::Tuner,
+                            api: AidlApi::TunerOpenFrontendById,
+                        },
+                    )
+                    .unwrap();
+                if prior_drop {
+                    service.record_lnb_drop_leak(a.0).unwrap();
+                } else {
+                    let apply = service
+                        .lnb_control_txn()
+                        .prepare_voltage(b.0, LnbVoltageRequest::Voltage15V)
+                        .unwrap();
+                    assert!(service
+                        .lnb_control_txn()
+                        .finish(
+                            apply.complete_for_test(LnbBackendApplyOutcome::Indeterminate(
+                                LnbFailureKind::BackendApplyFailed
+                            ))
+                        )
+                        .is_err());
+                }
+                let snapshot = |service: &TunerServiceRuntime, id| {
+                    let lnb = service.registry().lnb_runtime(id).unwrap();
+                    (
+                        lnb.state(),
+                        lnb.generation(),
+                        lnb.registry_state(),
+                        lnb.backend_committed_state(),
+                        lnb.last_failure().cloned(),
+                    )
+                };
+                let before_a = snapshot(&service, a);
+                let before_b = snapshot(&service, b);
+                let confirmed = service.registry().lnb_committed_rail_voltage(a);
+                let request = FrontendTuneRequest {
+                    system: FrontendSystem::IsdbS,
+                    frequency: 1_049_480_000,
+                    end_frequency: None,
+                    stream_id: None,
+                    stream_id_kind: None,
+                    bandwidth_hz: None,
+                    symbol_rate: Some(28_860_000),
+                    isdbt_layer_settings: Vec::new(),
+                    partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                };
+                let runtime = Arc::new(Mutex::new(service));
+                let result = ObjectMethodUseCase::execute_shared_after_live(
+                    &runtime,
+                    object.object_id(),
+                    object.generation(),
+                    AidlObjectKind::Frontend,
+                    || {
+                        Ok::<_, HalError>((
+                            AidlMethodCall::FrontendTune(request.clone()),
+                            FrontendSettingsRequest {
+                                request,
+                                requested_settings: Vec::new(),
+                            },
+                        ))
+                    },
+                    |shared, token, converted| {
+                        FrontendTuneScanTxn::begin_tune(
+                            shared,
+                            object.object_id(),
+                            object.generation(),
+                            converted,
+                            FrontendWorkerKind::Tune,
+                            Arc::new(|_, _, _| panic!("適用前拒否でworker通知してはいけません")),
+                            token,
+                        )
+                    },
+                );
+                assert!(matches!(
+                    result,
+                    Err(ObjectMethodUseCaseBuildError::Runtime(
+                        HalError::InvalidState { .. }
+                    ))
+                ));
+                let mut guard = runtime.lock().unwrap();
+                assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend), None);
+                assert_eq!(
+                    guard.registry().lnb_requested_rail_voltage(a),
+                    LnbVoltage::None
+                );
+                assert_eq!(guard.registry().lnb_committed_rail_voltage(a), confirmed);
+                assert_eq!(snapshot(&guard, a), before_a);
+                assert_eq!(snapshot(&guard, b), before_b);
+                if prior_drop {
+                    let apply = guard
+                        .lnb_control_txn()
+                        .prepare_voltage(b.0, LnbVoltageRequest::Voltage15V)
+                        .unwrap();
+                    guard
+                        .lnb_control_txn()
+                        .finish(apply.complete_for_test(LnbBackendApplyOutcome::Applied))
+                        .unwrap();
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(b),
+                        Some(LnbVoltage::Voltage15V)
+                    );
+                    assert_eq!(snapshot(&guard, a), before_a);
+                } else {
+                    let close = guard
+                        .lnb_mutation_context()
+                        .prepare_lnb_lifecycle_close(b.0, LnbLifecycleReason::PublicClose)
+                        .unwrap();
+                    guard
+                        .lnb_mutation_context()
+                        .finish_lnb_lifecycle_close(
+                            close.complete_for_test(LnbBackendApplyOutcome::Applied),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(b),
+                        Some(LnbVoltage::None)
+                    );
+                }
+            }
         }
     }
 

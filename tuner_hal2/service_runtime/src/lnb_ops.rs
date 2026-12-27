@@ -2027,11 +2027,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         assert!(runtime
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap());
-        assert!(!runtime
+            .unwrap()
+            .is_some());
+        assert!(runtime
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap());
+            .unwrap()
+            .is_none());
         assert_eq!(
             runtime
                 .registry()
