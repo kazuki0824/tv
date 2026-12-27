@@ -27,10 +27,7 @@ use maleicacid_arib_si_engine_core::runtime_snapshot_dto::{
     TransportSemanticFactsDto,
 };
 use provider_data as provider_data_api;
-use sections::{
-    parse_section_header, section_crc_valid_with_header, section_has_malformed_descriptor_loop,
-    SectionHeader,
-};
+use sections::{parse_section_header, section_crc_valid_with_header, SectionHeader};
 use service_discovery::{DiscoveryPublishStage, ServiceDiscoveryCollector};
 use std::collections::BTreeMap;
 use std::ptr;
@@ -228,12 +225,6 @@ impl ParserState {
                 self.invalid_section_reason = Some(InvalidSectionReason::Crc);
                 return STATUS_INVALID_SECTION;
             }
-            let malformed_descriptor_loop = section_has_malformed_descriptor_loop(
-                pid,
-                table_id,
-                section,
-                self.collector.is_known_pmt_pid(pid),
-            );
             // 不正descriptor loopは診断付き入力として扱い、意味解析前に
             // section全体を破棄する理由にはしない。復旧不能なsection length / CRC errorは上で拒否する。
             if !self.collector.admits_section_at(
@@ -245,7 +236,9 @@ impl ParserState {
                 self.last_status = STATUS_COLLECTION_LIMIT_EXCEEDED;
                 return self.last_status;
             }
-            let changed = self.collector.push_section_at(pid, section, now);
+            let (changed, malformed_descriptor_loop) = self
+                .collector
+                .push_section_at_with_diagnostics(pid, section, now);
             // 新規sectionで完成した時だけ記録する。同じ版の再送にもSTATUS_OKを返す。
             if changed
                 && matches!(table_id, 0x40 | 0x42)

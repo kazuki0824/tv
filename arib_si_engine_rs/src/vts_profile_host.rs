@@ -54,7 +54,7 @@ fn resolution_json(payloads: &[(u16, Vec<u8>)]) -> Result<Value, String> {
                     header.table_id
                 ));
             }
-            collector.push_section(*pid, section);
+            collector.push_section_at_with_diagnostics(*pid, section, std::time::Instant::now());
             offset = end;
         }
     }

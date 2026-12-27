@@ -82,6 +82,222 @@ class NativeAribSiParserCasDiscoveryTest {
     }
 
     @Test
+    fun earlyStartRejectsMultiplePatTransportsAndSeparatesUnresolvedTypeFromNitLoss() {
+        fun pat(tsid: Int): ByteArray = section(intArrayOf(0, 0xb0, 13, 0x7f, tsid, 0xc1, 0, 0, 0, 1, 0xe1, 0))
+
+        fun nit(
+            tsid: Int,
+            serviceType: Int,
+        ): ByteArray =
+            section(
+                intArrayOf(
+                    0x40,
+                    0xb0,
+                    0x1c,
+                    0x7f,
+                    tsid,
+                    0xc1,
+                    0,
+                    0,
+                    0xf0,
+                    4,
+                    0xfe,
+                    2,
+                    3,
+                    0,
+                    0xf0,
+                    11,
+                    0x7f,
+                    tsid,
+                    0x7f,
+                    tsid,
+                    0xf0,
+                    5,
+                    0x41,
+                    3,
+                    0,
+                    1,
+                    serviceType,
+                ),
+            )
+        val pmt =
+            section(intArrayOf(2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0))
+        val first =
+            com.maleicacid.tvinput.common
+                .ServiceKey(0x7fe0, 0x7fe0, 1)
+        val second =
+            com.maleicacid.tvinput.common
+                .ServiceKey(0x7fe1, 0x7fe1, 1)
+        NativeAribSiParser().use { parser ->
+            parser.setDiscoveryProfile(SiDiscoveryProfile.ISDB_T)
+            check(parser.ingestSection(TsPid.PAT, pat(0xe0)) == SiStatus.OK)
+            check(parser.ingestSection(TsPid.NIT, nit(0xe0, 1)) == SiStatus.OK)
+            check(parser.ingestSection(TsPid(0x100), pmt) == SiStatus.OK)
+            check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+            check(parser.ingestSection(TsPid.PAT, pat(0xe1)) == SiStatus.OK)
+            check(parser.ingestSection(TsPid(0x100), pmt) == SiStatus.OK)
+            check(!ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).liveInputReady)
+            check(parser.ingestSection(TsPid.NIT, nit(0xe1, 1)) == SiStatus.OK)
+            val mixed = parser.livePlaybackSnapshot()
+            check(mixed.semanticFactsByServiceKey.keys.containsAll(listOf(first, second)))
+            check(listOf(first, second).none { ServicePolicyEvaluator.evaluateLive(mixed, it).liveInputReady })
+        }
+        NativeAribSiParser().use { parser ->
+            parser.setDiscoveryProfile(SiDiscoveryProfile.ISDB_T)
+            check(parser.ingestSection(TsPid.PAT, pat(0xe0)) == SiStatus.OK)
+            check(parser.ingestSection(TsPid.NIT, nit(0xe0, 0xff)) == SiStatus.OK)
+            check(parser.ingestSection(TsPid(0x100), pmt) == SiStatus.OK)
+            val snapshot = parser.livePlaybackSnapshot()
+            check(snapshot.semanticFactsByServiceKey.getValue(first).missingComponents == listOf("SDT"))
+            val decision = ServicePolicyEvaluator.evaluateLive(snapshot, first)
+            check(!decision.liveInputReady && "SERVICE_TYPE_UNRESOLVED" in decision.reasons)
+        }
+    }
+
+    @Test
+    fun earlyStartRequiresOneActualOnidAcrossDifferentPatServices() {
+        fun nit(
+            table: Int,
+            onid: Int,
+            version: Int,
+            sids: List<Int>,
+        ): ByteArray {
+            val body =
+                mutableListOf(
+                    table,
+                    0xf0,
+                    0,
+                    0,
+                    onid,
+                    0xc1 or (version shl 1),
+                    0,
+                    0,
+                    0xf0,
+                    4,
+                    0xfe,
+                    2,
+                    4,
+                    0,
+                    0xf0,
+                    6,
+                    0x30,
+                    0x10,
+                    0,
+                    onid,
+                    0xf0,
+                    0,
+                )
+            if (sids.isNotEmpty()) {
+                val size = 3 * sids.size
+                body[15] += size + 2
+                body[21] = size + 2
+                body.addAll(listOf(0x41, size))
+                sids.forEach { body.addAll(listOf(0, it, 1)) }
+            }
+            setSectionLength(body, 0xf0)
+            return section(body.toIntArray())
+        }
+
+        val pat = section(intArrayOf(0, 0xb0, 17, 0x30, 0x10, 0xc1, 0, 0, 0, 1, 0xe1, 1, 0, 2, 0xe1, 2))
+
+        fun pmt(sid: Int): ByteArray {
+            val body = intArrayOf(2, 0xb0, 0x12, 0, sid, 0xc1, 0, 0, 0xe1, sid, 0xf0, 0, 0x1b, 0xe1, sid, 0xf0, 0)
+            return section(body)
+        }
+
+        for (firstOnid in listOf(6, 7)) {
+            val firstSid = firstOnid - 5
+            val secondOnid = 13 - firstOnid
+            val secondSid = 3 - firstSid
+            val first =
+                com.maleicacid.tvinput.common
+                    .ServiceKey(firstOnid, 0x3010, firstSid)
+            val second =
+                com.maleicacid.tvinput.common
+                    .ServiceKey(secondOnid, 0x3010, secondSid)
+            NativeAribSiParser().use { parser ->
+                parser.setDiscoveryProfile(SiDiscoveryProfile.CS110)
+                check(parser.ingestSection(TsPid.PAT, pat) == SiStatus.OK)
+                check(parser.ingestSection(TsPid(0x101), pmt(1)) == SiStatus.OK)
+                check(parser.ingestSection(TsPid(0x102), pmt(2)) == SiStatus.OK)
+                check(parser.ingestSection(TsPid.NIT, nit(0x40, firstOnid, 0, listOf(firstSid))) == SiStatus.OK)
+                check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+                val supplementaryNit = nit(0x41, secondOnid, 0, listOf(firstSid, secondSid))
+                check(parser.ingestSection(TsPid.NIT, supplementaryNit) == SiStatus.OK)
+                verifySupplementarySdtDoesNotChangeEarlyInput(parser, first, secondOnid)
+                check(parser.ingestSection(TsPid.NIT, nit(0x40, secondOnid, 0, listOf(secondSid))) == SiStatus.OK)
+                val ambiguous = parser.livePlaybackSnapshot()
+                check(ambiguous.semanticFactsByServiceKey.keys.containsAll(listOf(first, second)))
+                for (key in listOf(first, second)) {
+                    val decision = ServicePolicyEvaluator.evaluateLive(ambiguous, key)
+                    check(!decision.registrationReady && !decision.liveInputReady && !decision.earlyLiveInputVerified)
+                    check(!decision.clearLivePlaybackStaticallyEligible)
+                }
+                check(parser.ingestSection(TsPid.NIT, nit(0x40, secondOnid, 1, emptyList())) == SiStatus.OK)
+                check(parser.ingestSection(TsPid.NIT, nit(0x40, firstOnid, 1, listOf(1, 2))) == SiStatus.OK)
+                check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+                // other補完が残っていても現局のactual所属が一意なら早期入力できる。
+                check(parser.ingestSection(TsPid.NIT, nit(0x41, secondOnid, 1, emptyList())) == SiStatus.OK)
+                val recovered = parser.livePlaybackSnapshot()
+                for (sid in listOf(1, 2)) {
+                    val key =
+                        com.maleicacid.tvinput.common
+                            .ServiceKey(firstOnid, 0x3010, sid)
+                    check(ServicePolicyEvaluator.evaluateLive(recovered, key).earlyLiveInputVerified)
+                }
+            }
+        }
+    }
+
+    private fun verifySupplementarySdtDoesNotChangeEarlyInput(
+        parser: NativeAribSiParser,
+        first: com.maleicacid.tvinput.common.ServiceKey,
+        secondOnid: Int,
+    ) {
+        check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+        // 同一TSID/SIDの補完SDTもactualの所属判定を上書きしない。
+        val otherSdt =
+            section(
+                intArrayOf(
+                    0x46,
+                    0xf0,
+                    0x18,
+                    0x30,
+                    0x10,
+                    0xc1,
+                    0,
+                    0,
+                    0,
+                    secondOnid,
+                    0xff,
+                    0,
+                    first.serviceId,
+                    0xfc,
+                    0xe0,
+                    7,
+                    0x48,
+                    5,
+                    1,
+                    0,
+                    2,
+                    0x54,
+                    0x31,
+                ),
+            )
+        check(parser.ingestSection(TsPid.SDT_BAT, otherSdt) == SiStatus.OK)
+        val supplemented = parser.livePlaybackSnapshot()
+        val other =
+            com.maleicacid.tvinput.common
+                .ServiceKey(secondOnid, 0x3010, first.serviceId)
+        check(supplemented.semanticFactsByServiceKey.keys.containsAll(listOf(first, other)))
+        check(ServicePolicyEvaluator.evaluateLive(supplemented, first).earlyLiveInputVerified)
+        check(!ServicePolicyEvaluator.evaluateLive(supplemented, other).earlyLiveInputVerified)
+        val retiredSdt = section(intArrayOf(0x46, 0xf0, 0x0c, 0x30, 0x10, 0xc3, 0, 0, 0, secondOnid, 0xff))
+        check(parser.ingestSection(TsPid.SDT_BAT, retiredSdt) == SiStatus.OK)
+        check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+    }
+
+    @Test
     fun snapshotFailureKeepsItsReasonAndDoesNotBecomeEmptyFacts() {
         NativeAribSiParser().use { parser ->
             val method =

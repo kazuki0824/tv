@@ -588,7 +588,7 @@ pub fn section_has_malformed_descriptor_loop(
             false
         }
         (0x0010, 0x40) | (0x0010, 0x41) => {
-            if section.len() < 10 || body_end < 10 {
+            if section.len() < 10 || body_end < 10 || body_end + 4 != section.len() {
                 return true;
             }
             let descriptors_length = (((section[8] & 0x0f) as usize) << 8) | section[9] as usize;

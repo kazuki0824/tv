@@ -103,7 +103,7 @@ pub fn service_key(
 
 pub fn table_requirement(value: &TableRequirementStatus) -> TableRequirementDto {
     TableRequirementDto {
-        component: value.component.to_string(),
+        component: value.component.label().to_string(),
         original_network_id: value.original_network_id.map(i32::from),
         transport_stream_id: value.transport_stream_id.map(i32::from),
         service_id: value.service_id.map(i32::from),
@@ -322,6 +322,7 @@ pub fn service_semantic_facts(value: &ServiceSemanticFacts) -> ServiceSemanticFa
             semantic_state: smd_state(value.system_management.semantic_state),
             diagnostic: value.system_management.diagnostic.map(str::to_string),
         },
+        only_sdt_actual_missing: value.only_sdt_actual_missing,
         missing_components: value
             .missing_components
             .iter()
