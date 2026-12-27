@@ -1258,7 +1258,11 @@ class LiveProgramTuneTest {
                     val higher =
                         ratingEvent(original, original.eventId + 1, now - 120_000L, end, 3)
                             .let {
-                                if (hasRating) it else it.copy(descriptors = it.descriptors.copy(parentalRatings = emptyList()))
+                                if (hasRating) {
+                                    it
+                                } else {
+                                    it.copy(descriptors = it.descriptors.copy(parentalRatings = emptyList()))
+                                }
                             }
                     listOf(future to "ISDB_6") to listOf(lower, higher)
                 }
