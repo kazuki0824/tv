@@ -1536,13 +1536,11 @@ mod fixed_power_begin_tests {
                         .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
                         .unwrap();
                 }
+                let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                // 論理解放で制御候補だけ失効。物理証跡の15Vは保持するので再入の対照は残る。
+                assert_eq!(lnb.registry_state().voltage, LnbVoltage::None);
                 assert_eq!(
-                    guard
-                        .registry()
-                        .lnb_runtime(lnb_id)
-                        .unwrap()
-                        .registry_state()
-                        .voltage,
+                    lnb.backend_committed_state().voltage,
                     LnbVoltage::Voltage15V
                 );
                 assert_eq!(

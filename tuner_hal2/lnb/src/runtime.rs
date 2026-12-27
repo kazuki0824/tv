@@ -193,6 +193,18 @@ impl LnbRuntime {
             && self.registry_state == LnbElectricalState::safe()
     }
 
+    /// 他の需要が残る論理固定給電解放では、物理確定値と公開制御の証跡を保つ。
+    pub(crate) fn release_logical_fixed_power(&mut self) {
+        if self.public_voltage_requested.is_none()
+            && (matches!(
+                self.state,
+                LnbRuntimeState::Open | LnbRuntimeState::Closed | LnbRuntimeState::Failed
+            ) || self.has_only_drop_leak())
+        {
+            self.registry_state.voltage = LnbVoltage::None;
+        }
+    }
+
     pub fn set_callback_registered(&mut self, registered: bool) {
         if matches!(
             self.state,

@@ -590,6 +590,18 @@ impl LnbRailRegistry {
                 )
             })?;
         self.fixed_power_leases.remove(&frontend_id);
+        // 他のレール需要を保つ論理解放だけで、自endpointの固定給電候補を失効させる。
+        // 最後の物理OFFは既存の準備・確定処理に委ねる。
+        if (remaining != 0 || self.rail_has_public_voltage_demand(lnb_id, None))
+            && !self
+                .fixed_power_leases
+                .values()
+                .any(|lease| lease.lnb_id == lnb_id)
+        {
+            if let Some(runtime) = self.runtimes.get_mut(&lnb_id) {
+                runtime.release_logical_fixed_power();
+            }
+        }
         Ok(Some((lnb_id, remaining)))
     }
 }
@@ -608,6 +620,84 @@ mod tests {
         registry
             .finish_state_apply(id, prepared, LnbBackendApplyOutcome::Applied)
             .unwrap();
+    }
+
+    #[test]
+    fn logical_fixed_release_clears_only_known_local_voltage_without_demand() {
+        let target = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        for peer_public in [false, true] {
+            for peer_same_rail in [false, true] {
+                for own_public in [false, true] {
+                    for own_fixed_remains in [false, true] {
+                        for unknown in [false, true] {
+                            let mut rails = LnbRailRegistry::default();
+                            assert!(rails.register_endpoint(1, "rail".into()));
+                            assert!(rails.register_endpoint(
+                                2,
+                                if peer_same_rail { "rail" } else { "other" }.into()
+                            ));
+                            if peer_public {
+                                request_15v(&mut rails, 2);
+                            } else {
+                                assert!(rails.retain_fixed_power_lease(2, 2).unwrap());
+                                let p = rails.prepare_state_apply(2, target, false).unwrap();
+                                rails
+                                    .finish_state_apply(2, p, LnbBackendApplyOutcome::Applied)
+                                    .unwrap();
+                            }
+                            assert!(rails.retain_fixed_power_lease(1, 1).unwrap());
+                            if own_fixed_remains {
+                                assert!(rails.retain_fixed_power_lease(3, 1).unwrap());
+                            }
+                            if own_public {
+                                request_15v(&mut rails, 1);
+                            }
+                            let p = rails.prepare_state_apply(1, target, false).unwrap();
+                            rails
+                                .finish_state_apply(1, p, LnbBackendApplyOutcome::Applied)
+                                .unwrap();
+                            if unknown {
+                                let p = rails.prepare_state_apply(1, target, false).unwrap();
+                                assert!(rails
+                                    .finish_state_apply(
+                                        1,
+                                        p,
+                                        LnbBackendApplyOutcome::Indeterminate(
+                                            LnbFailureKind::BackendApplyFailed
+                                        )
+                                    )
+                                    .is_err());
+                            }
+                            let before = rails.runtime(1).unwrap().backend_committed_state();
+                            let failure = rails.runtime(1).unwrap().last_failure().cloned();
+                            assert!(rails.release_fixed_power_lease(1).unwrap().is_some());
+                            let state = rails.runtime(1).unwrap();
+                            let logical_release =
+                                peer_same_rail && !own_public && !own_fixed_remains && !unknown;
+                            assert_eq!(
+                                state.registry_state().voltage,
+                                if logical_release {
+                                    LnbVoltage::None
+                                } else {
+                                    LnbVoltage::Voltage15V
+                                }
+                            );
+                            assert_eq!(state.backend_committed_state(), before);
+                            assert_eq!(state.last_failure(), failure.as_ref());
+                            assert_eq!(state.has_public_voltage_demand(), own_public);
+                            assert_eq!(rails.fixed_power_lnb(3).is_some(), own_fixed_remains);
+                            assert_eq!(
+                                rails.runtime(2).unwrap().registry_state().voltage,
+                                LnbVoltage::Voltage15V
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
