@@ -1575,7 +1575,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         }
     }
 
-    fn shared_power_profile_runtime(profile: LnbRegistryProfile) -> TunerServiceRuntime {
+    pub(crate) fn shared_power_profile_runtime(profile: LnbRegistryProfile) -> TunerServiceRuntime {
         let mut service = runtime_with_lnb(profile);
         let mut other = service
             .registry()

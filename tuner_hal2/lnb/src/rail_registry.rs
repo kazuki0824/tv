@@ -330,9 +330,10 @@ impl LnbRailRegistry {
         if runtime.state() != crate::LnbRuntimeState::Quarantined {
             return Ok(false);
         }
+        let retain_shared_rail = self.close_retains_shared_rail(id)?;
         Ok(!(reason == LnbLifecycleReason::OwnerLoss
             && runtime.has_only_drop_leak()
-            && (runtime.has_released_drop_leak() || self.close_retains_shared_rail(id)?)))
+            && (runtime.has_released_drop_leak() || retain_shared_rail)))
     }
 
     pub fn prepare_close(

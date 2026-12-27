@@ -186,11 +186,9 @@ impl LnbRuntime {
     }
 
     /// 公開の需要解除が完了済みで、物理結果不明のない漏れ隔離。
-    /// backend確定値は共有レールの過去の証跡であり、論理解除では変更しない。
+    /// backend確定値や制御候補は共有レールの過去の証跡であり、需要の正本ではない。
     pub(crate) fn has_released_drop_leak(&self) -> bool {
-        self.has_only_drop_leak()
-            && self.public_voltage_requested.is_none()
-            && self.registry_state == LnbElectricalState::safe()
+        self.has_only_drop_leak() && self.public_voltage_requested.is_none()
     }
 
     /// 他の需要が残る論理固定給電解放では、物理確定値と公開制御の証跡を保つ。

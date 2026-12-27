@@ -1241,29 +1241,17 @@ mod fixed_power_begin_tests {
     fn fixed_power_reentry_fixture(
         shared: bool,
     ) -> (TunerServiceRuntime, crate::object_table::RuntimeObjectEntry) {
-        use crate::registry::LnbRegistryEntry;
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
         use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
 
-        let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let profile = LnbRegistryProfile::Px4Device15VOnly;
+        let mut service = if shared {
+            shared_power_profile_runtime(profile)
+        } else {
+            runtime_with_lnb(profile)
+        };
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        if shared {
-            let mut other = service.registry().frontend(frontend_id).unwrap().clone();
-            other.id = FrontendRuntimeId(2);
-            service
-                .registry_mut_for_test()
-                .register_frontend(other)
-                .unwrap();
-            service
-                .registry_mut_for_test()
-                .register_lnb(LnbRegistryEntry {
-                    id: LnbRuntimeId(10002),
-                    name: Some("test-lnb".into()),
-                    owner_frontend_id: FrontendRuntimeId(2),
-                    profile: LnbRegistryProfile::Px4Device15VOnly,
-                })
-                .unwrap();
-        }
         let object = service
             .root_open_txn()
             .open_frontend_root_object_for_id(
