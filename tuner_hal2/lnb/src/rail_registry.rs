@@ -41,12 +41,20 @@ pub struct PreparedLnbDiseqcCompletion {
 /// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
 /// LnbRailRegistry::default().clear_references();
 /// ```
+/// 割当参照はservice側の正本にだけ保持し、電気状態ownerから変更しない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
+/// LnbRailRegistry::default().retain_assignment_reference(1);
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
+/// LnbRailRegistry::default().release_assignment_reference(1);
+/// ```
 #[derive(Debug, Default)]
 pub struct LnbRailRegistry {
     runtimes: BTreeMap<i32, LnbRuntime>,
     physical_keys: BTreeMap<i32, String>,
     fixed_power_leases: BTreeMap<i32, FixedPowerLease>,
-    rail_reference_counts: BTreeMap<String, usize>,
 }
 
 impl LnbRailRegistry {
@@ -54,7 +62,6 @@ impl LnbRailRegistry {
         self.runtimes.clear();
         self.physical_keys.clear();
         self.fixed_power_leases.clear();
-        self.rail_reference_counts.clear();
     }
 
     pub fn runtime(&self, id: i32) -> Option<&LnbRuntime> {
@@ -80,9 +87,6 @@ impl LnbRailRegistry {
         if self.runtimes.contains_key(&id) {
             return false;
         }
-        self.rail_reference_counts
-            .entry(physical_key.clone())
-            .or_insert(0);
         self.physical_keys.insert(id, physical_key);
         self.runtimes.insert(id, LnbRuntime::new(id));
         true
@@ -98,9 +102,14 @@ impl LnbRailRegistry {
         self.physical_keys.get(&id).map(String::as_str)
     }
 
-    pub fn rail_reference_count(&self, id: i32) -> Option<usize> {
-        let key = self.physical_keys.get(&id)?;
-        self.rail_reference_counts.get(key).copied()
+    pub fn fixed_power_lease_count(&self, id: i32) -> Option<usize> {
+        self.physical_keys.get(&id)?;
+        Some(
+            self.fixed_power_leases
+                .values()
+                .filter(|lease| self.same_rail(id, lease.lnb_id))
+                .count(),
+        )
     }
 
     pub fn rail_has_public_voltage_demand(&self, id: i32, exclude: Option<i32>) -> bool {
@@ -236,7 +245,6 @@ impl LnbRailRegistry {
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
         if self.rail_has_pending_electrical_change(id)
             || self.rail_has_fixed_power_demand(id)
-            || self.rail_reference_count(id) != Some(0)
             || self.rail_has_public_voltage_demand(id, None)
         {
             return Err(Self::missing_runtime_failure(id));
@@ -394,71 +402,6 @@ impl LnbRailRegistry {
         }
     }
 
-    pub fn retain_assignment_reference(&mut self, id: i32) -> Result<(), HalError> {
-        self.retain_rail_reference(id)
-    }
-
-    fn retain_rail_reference(&mut self, id: i32) -> Result<(), HalError> {
-        self.ensure_rail_demand_change_allowed(id)?;
-        let key = self.physical_keys.get(&id).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "LNB physical rail key is missing while retaining a lease",
-            )
-        })?;
-        let count = self.rail_reference_counts.get_mut(key).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "LNB physical rail reference count is missing",
-            )
-        })?;
-        *count = count.checked_add(1).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "LNB physical rail reference count overflow",
-            )
-        })?;
-        Ok(())
-    }
-
-    pub fn release_assignment_reference(&mut self, id: i32) -> Result<(), HalError> {
-        // 割当参照は電圧需要ではなく、peerの物理適用中にも解放できる。
-        // 割当側の参照解放は、既存固定給電leaseに対応する参照を消費しない。
-        let fixed_references = self
-            .fixed_power_leases
-            .values()
-            .filter(|lease| self.same_rail(id, lease.lnb_id))
-            .count();
-        if self
-            .rail_reference_count(id)
-            .is_some_and(|count| count <= fixed_references)
-        {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "LNB assignment release has no assignment reference",
-            ));
-        }
-        let key = self.physical_keys.get(&id).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "LNB physical rail key is missing while releasing a lease",
-            )
-        })?;
-        let count = self.rail_reference_counts.get_mut(key).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "LNB physical rail reference count is missing",
-            )
-        })?;
-        *count = count.checked_sub(1).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "LNB physical rail reference count underflow",
-            )
-        })?;
-        Ok(())
-    }
-
     pub fn retain_fixed_power_lease(
         &mut self,
         frontend_id: i32,
@@ -479,7 +422,13 @@ impl LnbRailRegistry {
                 "frontend fixed-power lease points at another LNB rail",
             ));
         }
-        self.retain_rail_reference(lnb_id)?;
+        self.ensure_rail_demand_change_allowed(lnb_id)?;
+        if !self.physical_keys.contains_key(&lnb_id) {
+            return Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB physical rail key is missing while retaining a lease",
+            ));
+        }
         self.fixed_power_leases.insert(
             frontend_id,
             FixedPowerLease {
@@ -563,26 +512,16 @@ impl LnbRailRegistry {
         }
         let lnb_id = lease.lnb_id;
         self.ensure_rail_demand_change_allowed(lnb_id)?;
-        let key = self.physical_keys.get(&lnb_id).cloned().ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "fixed-power lease lost its physical LNB rail key",
-            )
-        })?;
-        let count = self.rail_reference_counts.get_mut(&key).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "fixed-power lease lost its rail reference count",
-            )
-        })?;
-        let remaining = count.checked_sub(1).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "fixed-power rail reference count underflow",
-            )
-        })?;
+        let remaining = self
+            .fixed_power_lease_count(lnb_id)
+            .and_then(|count| count.checked_sub(1))
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "fixed-power lease lost its rail",
+                )
+            })?;
         self.fixed_power_leases.remove(&frontend_id);
-        *count = remaining;
         Ok(Some((lnb_id, remaining)))
     }
 }
@@ -822,11 +761,11 @@ mod tests {
             let result = registry.retain_fixed_power_lease(1, 1);
             if voltage == LnbVoltage::Voltage11V {
                 assert!(matches!(result, Err(HalError::InvalidState { .. })));
-                assert_eq!(registry.rail_reference_count(1), Some(0));
+                assert_eq!(registry.fixed_power_lease_count(1), Some(0));
                 assert_eq!(registry.fixed_power_lnb(1), None);
             } else {
                 assert_eq!(result, Ok(true));
-                assert_eq!(registry.rail_reference_count(1), Some(1));
+                assert_eq!(registry.fixed_power_lease_count(1), Some(1));
                 assert_eq!(registry.fixed_power_lnb(1), Some(1));
             }
             assert_eq!(
@@ -882,7 +821,7 @@ mod tests {
         assert!(rails.prepare_close(2).is_err());
         assert!(rails.prepare_fixed_power_off(2).is_err());
         assert!(rails.retain_fixed_power_lease(2, 2).is_err());
-        assert_eq!(rails.rail_reference_count(2), Some(0));
+        assert_eq!(rails.fixed_power_lease_count(2), Some(0));
         assert_eq!(rails.fixed_power_lnb(2), None);
         assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Applying);
         assert!(rails.runtime(1).unwrap().last_failure().is_none());
@@ -905,20 +844,18 @@ mod tests {
     }
 
     #[test]
-    fn assignment_release_cannot_consume_fixed_power_reference() {
+    fn fixed_power_release_counts_only_leases_on_same_rail() {
         let mut rails = LnbRailRegistry::default();
         assert!(rails.register_endpoint(1, "rail".into()));
         assert!(rails.register_endpoint(2, "rail".into()));
+        assert!(rails.register_endpoint(3, "other".into()));
         assert!(rails.retain_fixed_power_lease(1, 1).unwrap());
-        assert!(rails.release_assignment_reference(2).is_err());
-        assert_eq!(rails.rail_reference_count(1), Some(1));
-        assert_eq!(rails.fixed_power_lnb(1), Some(1));
+        assert!(rails.retain_fixed_power_lease(2, 2).unwrap());
+        assert!(rails.retain_fixed_power_lease(3, 3).unwrap());
+        assert_eq!(rails.fixed_power_lease_count(1), Some(2));
+        assert_eq!(rails.release_fixed_power_lease(1).unwrap(), Some((1, 1)));
         assert!(rails.prepare_fixed_power_off(2).is_err());
-        rails.retain_assignment_reference(2).unwrap();
-        assert_eq!(rails.rail_reference_count(2), Some(2));
-        rails.release_assignment_reference(2).unwrap();
-        assert_eq!(rails.rail_reference_count(2), Some(1));
-        assert_eq!(rails.release_fixed_power_lease(1).unwrap(), Some((1, 0)));
+        assert_eq!(rails.release_fixed_power_lease(2).unwrap(), Some((2, 0)));
         let off = rails.prepare_fixed_power_off(2).unwrap();
         rails
             .finish_state_apply(2, off, LnbBackendApplyOutcome::Applied)
@@ -927,6 +864,7 @@ mod tests {
             rails.runtime(2).unwrap().backend_committed_state(),
             LnbElectricalState::safe()
         );
+        assert_eq!(rails.fixed_power_lnb(3), Some(3));
     }
 
     #[test]
@@ -939,7 +877,7 @@ mod tests {
         let close = rails.prepare_close(1).unwrap();
         assert!(!close.requires_backend_io());
         assert!(rails.release_fixed_power_lease(2).is_err());
-        assert_eq!(rails.rail_reference_count(2), Some(1));
+        assert_eq!(rails.fixed_power_lease_count(2), Some(1));
         assert_eq!(rails.fixed_power_lnb(2), Some(2));
         assert!(rails.prepare_close(1).is_err());
         assert!(rails

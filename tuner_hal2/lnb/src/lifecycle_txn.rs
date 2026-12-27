@@ -109,14 +109,8 @@ pub(crate) fn finish_lnb_close(
     prepared: PreparedLnbClose,
     backend_result: LnbBackendApplyOutcome,
 ) -> Result<(), LnbFailureRecord> {
-    if runtime.owner_identity() != &prepared.owner_identity {
-        return Err(LnbFailureRecord {
-            lnb_id: runtime.lnb_id(),
-            kind: LnbFailureKind::InvalidState,
-            step: LnbFailureStep::ValidateState,
-        });
-    }
-    if runtime.lnb_id() != prepared.lnb_id
+    if runtime.owner_identity() != &prepared.owner_identity
+        || runtime.lnb_id() != prepared.lnb_id
         || runtime.generation() != prepared.expected_generation
         || (prepared.already_closed && runtime.state() != LnbRuntimeState::Closed)
         || (!prepared.already_closed && runtime.state() != LnbRuntimeState::Closing)

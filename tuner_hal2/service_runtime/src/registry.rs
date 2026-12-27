@@ -1469,13 +1469,6 @@ impl RuntimeRegistry {
             ));
         }
 
-        if let Err(error) = self
-            .lnb_registry
-            .rails
-            .retain_assignment_reference(prepared.lnb_id.0)
-        {
-            return Err(PreparedLnbAssignmentCommitError::new(error, prepared));
-        }
         self.lnb_registry
             .prepared_assignment_leases
             .remove(&prepared.token);
@@ -1516,9 +1509,6 @@ impl RuntimeRegistry {
             ));
         }
         self.lnb_registry
-            .rails
-            .release_assignment_reference(cleanup.lnb_id.0)?;
-        self.lnb_registry
             .pending_assignment_cleanup
             .remove(&cleanup.token);
         Ok(())
@@ -1539,11 +1529,6 @@ impl RuntimeRegistry {
                 HalInternalKind::InvariantViolation,
                 "frontend/LNB release found inconsistent relation and lease state",
             ));
-        }
-        if let Some(lease) = lease {
-            self.lnb_registry
-                .rails
-                .release_assignment_reference(lease.lnb_id.0)?;
         }
         self.frontend_lnb_bindings.remove(&frontend_id);
         self.lnb_registry.assignment_leases.remove(&frontend_id);
@@ -1577,12 +1562,6 @@ impl RuntimeRegistry {
                 kind: RuntimeRegistryKind::Lnb,
             })?;
         self.lnb_registry.next_assignment_lease_token = token;
-        self.lnb_registry
-            .rails
-            .retain_assignment_reference(lnb_id.0)
-            .map_err(|_| RegistryCommitError::RuntimeIdExhausted {
-                kind: RuntimeRegistryKind::Lnb,
-            })?;
         self.frontend_lnb_bindings.insert(frontend_id, lnb_id);
         self.lnb_registry
             .assignment_leases
@@ -1592,12 +1571,7 @@ impl RuntimeRegistry {
 
     #[cfg(test)]
     fn unbind_lnb_from_frontend(&mut self, frontend_id: FrontendRuntimeId) -> Option<LnbRuntimeId> {
-        if let Some(lease) = self.lnb_registry.assignment_leases.remove(&frontend_id) {
-            let _ = self
-                .lnb_registry
-                .rails
-                .release_assignment_reference(lease.lnb_id.0);
-        }
+        self.lnb_registry.assignment_leases.remove(&frontend_id);
         self.frontend_lnb_bindings.remove(&frontend_id)
     }
 

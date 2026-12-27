@@ -738,7 +738,7 @@ impl FrontendTuneScanTxn {
                 // 公開ILnbの電圧要求は内部固定給電のleaseとは別の由来を持つ。
                 let public_power_is_requested =
                     guard.registry().rail_has_public_voltage_demand(lnb_id);
-                let remaining = match guard
+                let remaining_fixed_leases = match guard
                     .registry_mut()
                     .release_frontend_fixed_power_lease(frontend_id)?
                 {
@@ -751,7 +751,7 @@ impl FrontendTuneScanTxn {
                     }
                     None => return Ok(()),
                 };
-                if remaining != 0 || state_is_safe || public_power_is_requested {
+                if remaining_fixed_leases != 0 || state_is_safe || public_power_is_requested {
                     return Ok(());
                 }
                 match guard.lnb_control_txn().prepare_internal_fixed_off(lnb_id.0) {

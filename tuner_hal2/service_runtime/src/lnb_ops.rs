@@ -1400,6 +1400,264 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         }
     }
 
+    fn shared_power_profile_runtime(profile: LnbRegistryProfile) -> TunerServiceRuntime {
+        let mut service = runtime_with_lnb(profile);
+        let mut other = service
+            .registry()
+            .frontend(FrontendRuntimeId(1))
+            .unwrap()
+            .clone();
+        other.id = FrontendRuntimeId(2);
+        service
+            .registry_mut_for_test()
+            .register_frontend(other)
+            .unwrap();
+        service
+            .registry_mut_for_test()
+            .register_lnb(LnbRegistryEntry {
+                id: LnbRuntimeId(10002),
+                name: Some("test-lnb".into()),
+                owner_frontend_id: FrontendRuntimeId(2),
+                profile,
+            })
+            .unwrap();
+        service
+    }
+
+    #[test]
+    fn assignment_release_is_independent_for_shared_rail_endpoints() {
+        let mut service = shared_power_profile_runtime(LnbRegistryProfile::EarthPt1FixedLnb);
+        let a = LnbRuntimeId(10001);
+        let b = LnbRuntimeId(10002);
+        service.set_frontend_lnb(1, a.0).unwrap();
+        // 未割当のpeerからの解放はAの割当を消費しない。
+        crate::frontend_ops::FrontendLnbRelationTxn::release(&mut service, 2).unwrap();
+        assert_eq!(
+            service
+                .registry()
+                .selected_lnb_for_frontend(FrontendRuntimeId(1)),
+            Some(a)
+        );
+        service.set_frontend_lnb(2, b.0).unwrap();
+        for _ in 0..2 {
+            crate::frontend_ops::FrontendLnbRelationTxn::release(&mut service, 1).unwrap();
+            assert_eq!(
+                service
+                    .registry()
+                    .selected_lnb_for_frontend(FrontendRuntimeId(1)),
+                None
+            );
+            assert_eq!(
+                service
+                    .registry()
+                    .selected_lnb_for_frontend(FrontendRuntimeId(2)),
+                Some(b)
+            );
+            assert_eq!(
+                service.registry().lnb_registry().rail_reference_count(a),
+                Some(1)
+            );
+        }
+        crate::frontend_ops::FrontendLnbRelationTxn::release(&mut service, 2).unwrap();
+        assert_eq!(
+            service.registry().lnb_registry().rail_reference_count(a),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn last_fixed_power_off_is_independent_of_assignment_release_order() {
+        use crate::frontend_ops::{FrontendLnbRelationTxn, FrontendTuneScanTxn};
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbFailureKind, LnbFailureStep, LnbLifecycleReason, LnbVoltage,
+        };
+        use std::sync::{Arc, Mutex};
+
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for assignment_first in [false, true] {
+                let mut service = shared_power_profile_runtime(profile);
+                let a = LnbRuntimeId(10001);
+                let b = LnbRuntimeId(10002);
+                let fixed_frontend = FrontendRuntimeId(2);
+                service.set_frontend_lnb(1, a.0).unwrap();
+                let prepared = service
+                    .lnb_control_txn()
+                    .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                let registry = service.registry_mut_for_test();
+                registry
+                    .retain_frontend_fixed_power_lease(fixed_frontend, b)
+                    .unwrap();
+                let prepared = registry
+                    .prepare_lnb_state_apply(
+                        b,
+                        LnbElectricalState {
+                            voltage: LnbVoltage::Voltage15V,
+                            ..LnbElectricalState::safe()
+                        },
+                    )
+                    .unwrap();
+                registry
+                    .finish_lnb_state_apply(b, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let authority = super::lnb_io_authority_for_runtime_id(&runtime, a.0).unwrap();
+                super::close_lnb_runtime_with_authority(
+                    &runtime,
+                    a.0,
+                    authority,
+                    LnbLifecycleReason::PublicClose,
+                )
+                .unwrap();
+                if assignment_first {
+                    FrontendLnbRelationTxn::release(&mut runtime.lock().unwrap(), 1).unwrap();
+                }
+                // /dev/nullのOFF失敗は順序によらず発生し、固定給電leaseを復元する。
+                assert!(
+                    FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                        &runtime,
+                        fixed_frontend,
+                        0
+                    )
+                    .is_err()
+                );
+                if !assignment_first {
+                    FrontendLnbRelationTxn::release(&mut runtime.lock().unwrap(), 1).unwrap();
+                }
+                let mut service = runtime.lock().unwrap();
+                let registry = service.registry();
+                assert_eq!(
+                    registry.selected_lnb_for_frontend(FrontendRuntimeId(1)),
+                    None
+                );
+                assert_eq!(
+                    registry.lnb_runtime(a).unwrap().state(),
+                    LnbRuntimeState::Closed
+                );
+                assert!(!registry.lnb_runtime(a).unwrap().has_public_voltage_demand());
+                assert_eq!(registry.frontend_fixed_power_lnb(fixed_frontend), Some(b));
+                assert_eq!(registry.lnb_registry().rail_reference_count(a), Some(1));
+                let last = registry.lnb_runtime(b).unwrap();
+                assert_eq!(last.state(), LnbRuntimeState::Quarantined);
+                assert_eq!(
+                    last.backend_committed_state().voltage,
+                    LnbVoltage::Voltage15V
+                );
+                assert_eq!(last.generation(), 1);
+                assert_eq!(
+                    last.last_failure().unwrap().kind,
+                    LnbFailureKind::BackendApplyFailed
+                );
+                assert_eq!(
+                    last.last_failure().unwrap().step,
+                    LnbFailureStep::ApplyBackend
+                );
+
+                // 既存の物理回収transactionに成功結果を注入し、安全な最終状態を確認する。
+                assert_eq!(
+                    service
+                        .registry_mut_for_test()
+                        .release_frontend_fixed_power_lease(fixed_frontend)
+                        .unwrap(),
+                    Some((b, 0))
+                );
+                let prepared = service
+                    .lnb_control_txn()
+                    .prepare_internal_fixed_off(b.0)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                let registry = service.registry();
+                assert_eq!(registry.frontend_fixed_power_lnb(fixed_frontend), None);
+                assert_eq!(registry.lnb_registry().rail_reference_count(b), Some(0));
+                let last = registry.lnb_runtime(b).unwrap();
+                assert_eq!(last.state(), LnbRuntimeState::Open);
+                assert_eq!(last.backend_committed_state(), LnbElectricalState::safe());
+                assert_eq!(last.generation(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn peer_voltage_demand_prevents_fixed_power_off() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use std::sync::{Arc, Mutex};
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for public in [false, true] {
+                let mut service = shared_power_profile_runtime(profile);
+                let a = LnbRuntimeId(10001);
+                let b = LnbRuntimeId(10002);
+                let first_frontend = FrontendRuntimeId(1);
+                let last_frontend = FrontendRuntimeId(2);
+                let target = LnbElectricalState {
+                    voltage: LnbVoltage::Voltage15V,
+                    ..LnbElectricalState::safe()
+                };
+                let registry = service.registry_mut_for_test();
+                let first = if public {
+                    registry
+                        .prepare_public_lnb_voltage_apply(a, target)
+                        .unwrap()
+                } else {
+                    registry
+                        .retain_frontend_fixed_power_lease(first_frontend, a)
+                        .unwrap();
+                    registry.prepare_lnb_state_apply(a, target).unwrap()
+                };
+                registry
+                    .finish_lnb_state_apply(a, first, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                registry
+                    .retain_frontend_fixed_power_lease(last_frontend, b)
+                    .unwrap();
+                let second = registry.prepare_lnb_state_apply(b, target).unwrap();
+                registry
+                    .finish_lnb_state_apply(b, second, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    &runtime,
+                    last_frontend,
+                    0,
+                )
+                .unwrap();
+                let service = runtime.lock().unwrap();
+                let registry = service.registry();
+                assert_eq!(registry.frontend_fixed_power_lnb(last_frontend), None);
+                assert_eq!(
+                    registry.frontend_fixed_power_lnb(first_frontend),
+                    (!public).then_some(a)
+                );
+                assert_eq!(
+                    registry.lnb_runtime(a).unwrap().public_voltage_demand(),
+                    public.then_some(LnbVoltage::Voltage15V)
+                );
+                assert_eq!(
+                    registry.lnb_runtime(b).unwrap().state(),
+                    LnbRuntimeState::Open
+                );
+                assert_eq!(
+                    registry.lnb_runtime(b).unwrap().backend_committed_state(),
+                    target
+                );
+                assert_eq!(registry.lnb_runtime(b).unwrap().generation(), 1);
+            }
+        }
+    }
+
     #[test]
     fn matching_shared_public_voltage_demands_can_close_in_either_order() {
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};

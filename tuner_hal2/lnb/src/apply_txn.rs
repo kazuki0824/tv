@@ -116,14 +116,8 @@ pub fn finish_lnb_state_apply(
     prepared: PreparedLnbStateApply,
     backend_result: LnbBackendApplyOutcome,
 ) -> Result<LnbElectricalState, LnbFailureRecord> {
-    if runtime.owner_identity() != &prepared.owner_identity {
-        return Err(LnbFailureRecord {
-            lnb_id: runtime.lnb_id(),
-            kind: LnbFailureKind::InvalidState,
-            step: LnbFailureStep::ValidateState,
-        });
-    }
-    if runtime.lnb_id() != prepared.lnb_id
+    if runtime.owner_identity() != &prepared.owner_identity
+        || runtime.lnb_id() != prepared.lnb_id
         || runtime.generation() != prepared.expected_generation
         || runtime.state() != LnbRuntimeState::Applying
     {
