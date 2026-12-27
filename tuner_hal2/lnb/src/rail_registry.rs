@@ -1,0 +1,602 @@
+use std::collections::BTreeMap;
+
+use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
+
+use crate::lifecycle_txn::{
+    finish_lnb_close, prepare_lnb_close, prepare_lnb_close_preserving_shared_rail,
+};
+use crate::{
+    finish_lnb_state_apply, prepare_fixed_power_off_recovery, prepare_lnb_state_apply,
+    prepare_public_lnb_voltage_apply, LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind,
+    LnbFailureRecord, LnbFailureStep, LnbRuntime, PreparedLnbClose, PreparedLnbStateApply,
+};
+
+#[derive(Clone, Copy, Debug)]
+struct FixedPowerLease {
+    lnb_id: i32,
+    pending_begins: usize,
+    deferred_release_generation: Option<u64>,
+}
+
+/// LnbRegistryの永続電気状態・レール需要を保持する所有部分。
+///
+/// 単独runtimeの外部呼出元は、レールの給電を残すclose票を作成できない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::{LnbRuntime, prepare_lnb_close_preserving_shared_rail};
+/// let mut runtime = LnbRuntime::new(1);
+/// let _ = prepare_lnb_close_preserving_shared_rail(&mut runtime);
+/// ```
+#[derive(Debug, Default)]
+pub struct LnbRailRegistry {
+    runtimes: BTreeMap<i32, LnbRuntime>,
+    physical_keys: BTreeMap<i32, String>,
+    fixed_power_leases: BTreeMap<i32, FixedPowerLease>,
+    rail_reference_counts: BTreeMap<String, usize>,
+}
+
+impl LnbRailRegistry {
+    pub fn clear(&mut self) {
+        self.runtimes.clear();
+        self.physical_keys.clear();
+        self.clear_references();
+        self.rail_reference_counts.clear();
+    }
+
+    pub fn clear_references(&mut self) {
+        self.fixed_power_leases.clear();
+        for count in self.rail_reference_counts.values_mut() {
+            *count = 0;
+        }
+    }
+
+    pub fn runtime(&self, id: i32) -> Option<&LnbRuntime> {
+        self.runtimes.get(&id)
+    }
+
+    pub fn first_endpoint_on_key(&self, key: &str) -> Option<i32> {
+        self.physical_keys
+            .iter()
+            .find_map(|(id, candidate)| (candidate == key).then_some(*id))
+    }
+
+    pub fn rail_endpoint_ids(&self, id: i32) -> impl Iterator<Item = i32> + '_ {
+        let key = self.physical_keys.get(&id);
+        self.physical_keys
+            .iter()
+            .filter_map(move |(candidate, candidate_key)| {
+                (Some(candidate_key) == key).then_some(*candidate)
+            })
+    }
+
+    pub fn register_endpoint(&mut self, id: i32, physical_key: String) -> bool {
+        if self.runtimes.contains_key(&id) {
+            return false;
+        }
+        self.rail_reference_counts
+            .entry(physical_key.clone())
+            .or_insert(0);
+        self.physical_keys.insert(id, physical_key);
+        self.runtimes.insert(id, LnbRuntime::new(id));
+        true
+    }
+
+    pub fn fixed_power_lnb(&self, frontend_id: i32) -> Option<i32> {
+        self.fixed_power_leases
+            .get(&frontend_id)
+            .map(|lease| lease.lnb_id)
+    }
+
+    pub fn physical_key(&self, id: i32) -> Option<&str> {
+        self.physical_keys.get(&id).map(String::as_str)
+    }
+
+    pub fn rail_reference_count(&self, id: i32) -> Option<usize> {
+        let key = self.physical_keys.get(&id)?;
+        self.rail_reference_counts.get(key).copied()
+    }
+
+    pub fn rail_has_public_voltage_demand(&self, id: i32, exclude: Option<i32>) -> bool {
+        let Some(key) = self.physical_keys.get(&id) else {
+            return false;
+        };
+        self.physical_keys.iter().any(|(candidate, candidate_key)| {
+            candidate_key == key
+                && Some(*candidate) != exclude
+                && self
+                    .runtimes
+                    .get(candidate)
+                    .is_some_and(LnbRuntime::has_public_voltage_demand)
+        })
+    }
+
+    fn same_rail(&self, a: i32, b: i32) -> bool {
+        self.physical_keys
+            .get(&a)
+            .is_some_and(|key| self.physical_keys.get(&b) == Some(key))
+    }
+
+    pub fn rail_has_incompatible_public_voltage(
+        &self,
+        id: i32,
+        exclude: Option<i32>,
+        voltage: crate::LnbVoltage,
+    ) -> bool {
+        self.runtimes.iter().any(|(candidate, runtime)| {
+            Some(*candidate) != exclude
+                && self.same_rail(id, *candidate)
+                && runtime
+                    .public_voltage_demand()
+                    .is_some_and(|requested| requested != voltage)
+        })
+    }
+
+    fn rail_has_fixed_power_demand(&self, id: i32) -> bool {
+        self.fixed_power_leases
+            .values()
+            .any(|lease| self.same_rail(id, lease.lnb_id))
+    }
+
+    pub fn rail_requested_voltage(&self, id: i32) -> crate::LnbVoltage {
+        if self.rail_has_fixed_power_demand(id) {
+            return crate::LnbVoltage::Voltage15V;
+        }
+        self.runtimes
+            .iter()
+            .filter(|(candidate, _)| self.same_rail(id, **candidate))
+            .find_map(|(_, runtime)| runtime.public_voltage_demand())
+            .unwrap_or(crate::LnbVoltage::None)
+    }
+
+    pub fn rail_has_other_indeterminate_endpoint(&self, id: i32) -> bool {
+        self.runtimes.iter().any(|(candidate, runtime)| {
+            *candidate != id
+                && self.same_rail(id, *candidate)
+                && runtime.state() == crate::LnbRuntimeState::Quarantined
+        })
+    }
+
+    pub fn rail_is_shared(&self, id: i32) -> bool {
+        self.physical_keys
+            .keys()
+            .any(|candidate| *candidate != id && self.same_rail(id, *candidate))
+    }
+
+    fn missing_runtime_failure(id: i32) -> LnbFailureRecord {
+        LnbFailureRecord {
+            lnb_id: id,
+            kind: LnbFailureKind::InvalidState,
+            step: LnbFailureStep::ValidateState,
+        }
+    }
+
+    pub fn prepare_state_apply(
+        &mut self,
+        id: i32,
+        target: LnbElectricalState,
+        public_voltage: bool,
+    ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
+        if (target.voltage != crate::LnbVoltage::Voltage15V && self.rail_has_fixed_power_demand(id))
+            || (target.voltage != crate::LnbVoltage::None
+                && self.rail_has_other_indeterminate_endpoint(id))
+            || self.rail_has_incompatible_public_voltage(
+                id,
+                public_voltage.then_some(id),
+                target.voltage,
+            )
+        {
+            return Err(Self::missing_runtime_failure(id));
+        }
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        if public_voltage {
+            prepare_public_lnb_voltage_apply(runtime, target)
+        } else {
+            prepare_lnb_state_apply(runtime, target)
+        }
+    }
+
+    pub fn prepare_fixed_power_off(
+        &mut self,
+        id: i32,
+    ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
+        if self.rail_reference_count(id) != Some(0) || self.rail_has_public_voltage_demand(id, None)
+        {
+            return Err(Self::missing_runtime_failure(id));
+        }
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        if runtime.state() == crate::LnbRuntimeState::Quarantined {
+            prepare_fixed_power_off_recovery(runtime)
+        } else {
+            prepare_lnb_state_apply(runtime, LnbElectricalState::safe())
+        }
+    }
+
+    pub fn finish_state_apply(
+        &mut self,
+        id: i32,
+        prepared: PreparedLnbStateApply,
+        outcome: LnbBackendApplyOutcome,
+    ) -> Result<LnbElectricalState, LnbFailureRecord> {
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        finish_lnb_state_apply(runtime, prepared, outcome)
+    }
+
+    fn close_retains_shared_rail(&self, id: i32) -> Result<bool, LnbFailureRecord> {
+        if !self.physical_keys.contains_key(&id)
+            || self
+                .fixed_power_leases
+                .values()
+                .any(|lease| lease.lnb_id == id)
+        {
+            return Err(Self::missing_runtime_failure(id));
+        }
+        Ok(self.rail_has_fixed_power_demand(id)
+            || self.rail_has_public_voltage_demand(id, Some(id)))
+    }
+
+    pub fn prepare_close(&mut self, id: i32) -> Result<PreparedLnbClose, LnbFailureRecord> {
+        let retain_shared_rail = self.close_retains_shared_rail(id)?;
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        if retain_shared_rail {
+            prepare_lnb_close_preserving_shared_rail(runtime)
+        } else {
+            prepare_lnb_close(runtime)
+        }
+    }
+
+    pub fn finish_close(
+        &mut self,
+        id: i32,
+        prepared: PreparedLnbClose,
+        outcome: LnbBackendApplyOutcome,
+    ) -> Result<(), LnbFailureRecord> {
+        if prepared.retains_shared_rail() && !self.close_retains_shared_rail(id)? {
+            return Err(Self::missing_runtime_failure(id));
+        }
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        finish_lnb_close(runtime, prepared, outcome)
+    }
+
+    pub fn reopen(&mut self, id: i32) -> Result<(), LnbFailureRecord> {
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        runtime.reopen_after_public_open()
+    }
+
+    pub fn set_callback_registered(
+        &mut self,
+        id: i32,
+        registered: bool,
+    ) -> Result<(), LnbFailureRecord> {
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        if runtime.state() != crate::LnbRuntimeState::Open {
+            return Err(LnbFailureRecord {
+                lnb_id: id,
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::ValidateState,
+            });
+        }
+        runtime.set_callback_registered(registered);
+        Ok(())
+    }
+
+    pub fn record_drop_leak(&mut self, id: i32) -> Result<(), LnbFailureRecord> {
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        runtime.record_unclosed_drop();
+        Ok(())
+    }
+
+    pub fn finish_diseqc(
+        &mut self,
+        id: i32,
+        expected_generation: u64,
+        outcome: LnbBackendApplyOutcome,
+    ) -> Result<(), LnbFailureRecord> {
+        let runtime = self
+            .runtimes
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        if runtime.generation() != expected_generation
+            || runtime.state() != crate::LnbRuntimeState::Open
+        {
+            return Err(LnbFailureRecord {
+                lnb_id: id,
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::ValidateState,
+            });
+        }
+        match outcome {
+            LnbBackendApplyOutcome::Applied => Ok(()),
+            LnbBackendApplyOutcome::Rejected(kind) => Err(LnbFailureRecord {
+                lnb_id: id,
+                kind,
+                step: LnbFailureStep::SendDiseqc,
+            }),
+            LnbBackendApplyOutcome::Indeterminate(kind) => {
+                Err(runtime.quarantine_indeterminate_backend(kind, LnbFailureStep::SendDiseqc))
+            }
+        }
+    }
+
+    pub fn retain_rail_reference(&mut self, id: i32) -> Result<(), HalError> {
+        let key = self.physical_keys.get(&id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB physical rail key is missing while retaining a lease",
+            )
+        })?;
+        let count = self.rail_reference_counts.get_mut(key).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB physical rail reference count is missing",
+            )
+        })?;
+        *count = count.checked_add(1).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB physical rail reference count overflow",
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn release_rail_reference(&mut self, id: i32) -> Result<(), HalError> {
+        let key = self.physical_keys.get(&id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB physical rail key is missing while releasing a lease",
+            )
+        })?;
+        let count = self.rail_reference_counts.get_mut(key).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB physical rail reference count is missing",
+            )
+        })?;
+        *count = count.checked_sub(1).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB physical rail reference count underflow",
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn retain_fixed_power_lease(
+        &mut self,
+        frontend_id: i32,
+        lnb_id: i32,
+    ) -> Result<bool, HalError> {
+        if let Some(current) = self.fixed_power_leases.get(&frontend_id).copied() {
+            if current.lnb_id == lnb_id {
+                return Ok(false);
+            }
+            return Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend fixed-power lease points at another LNB rail",
+            ));
+        }
+        self.retain_rail_reference(lnb_id)?;
+        self.fixed_power_leases.insert(
+            frontend_id,
+            FixedPowerLease {
+                lnb_id,
+                pending_begins: 0,
+                deferred_release_generation: None,
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn reserve_fixed_power_begin(&mut self, frontend_id: i32) -> Result<(), HalError> {
+        let lease = self
+            .fixed_power_leases
+            .get_mut(&frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "missing fixed-power lease for begin",
+                )
+            })?;
+        lease.pending_begins = lease.pending_begins.checked_add(1).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "fixed-power begin count overflow",
+            )
+        })?;
+        Ok(())
+    }
+
+    pub fn finish_fixed_power_begin(&mut self, frontend_id: i32) -> Result<Option<u64>, HalError> {
+        let lease = self
+            .fixed_power_leases
+            .get_mut(&frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "missing fixed-power lease for completion",
+                )
+            })?;
+        lease.pending_begins = lease.pending_begins.checked_sub(1).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "fixed-power begin count underflow",
+            )
+        })?;
+        Ok(if lease.pending_begins == 0 {
+            lease.deferred_release_generation.take()
+        } else {
+            None
+        })
+    }
+
+    pub fn defer_fixed_power_release_if_preparing(
+        &mut self,
+        frontend_id: i32,
+        generation: u64,
+    ) -> bool {
+        let Some(lease) = self.fixed_power_leases.get_mut(&frontend_id) else {
+            return false;
+        };
+        if lease.pending_begins == 0 {
+            return false;
+        }
+        lease.deferred_release_generation = Some(generation);
+        true
+    }
+
+    pub fn release_fixed_power_lease(
+        &mut self,
+        frontend_id: i32,
+    ) -> Result<Option<(i32, usize)>, HalError> {
+        let Some(lease) = self.fixed_power_leases.get(&frontend_id).copied() else {
+            return Ok(None);
+        };
+        if lease.pending_begins != 0 {
+            return Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "fixed-power lease has pending begins",
+            ));
+        }
+        let lnb_id = lease.lnb_id;
+        let key = self.physical_keys.get(&lnb_id).cloned().ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "fixed-power lease lost its physical LNB rail key",
+            )
+        })?;
+        let count = self.rail_reference_counts.get_mut(&key).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "fixed-power lease lost its rail reference count",
+            )
+        })?;
+        let remaining = count.checked_sub(1).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "fixed-power rail reference count underflow",
+            )
+        })?;
+        self.fixed_power_leases.remove(&frontend_id);
+        *count = remaining;
+        Ok(Some((lnb_id, remaining)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LnbRuntimeState, LnbVoltage};
+
+    fn request_15v(registry: &mut LnbRailRegistry, id: i32) {
+        let target = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let prepared = registry.prepare_state_apply(id, target, true).unwrap();
+        registry
+            .finish_state_apply(id, prepared, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+    }
+
+    #[test]
+    fn only_rail_owner_with_other_demand_can_finish_logical_close() {
+        let mut sole = LnbRailRegistry::default();
+        assert!(sole.register_endpoint(1, "rail".into()));
+        request_15v(&mut sole, 1);
+        let physical = sole.prepare_close(1).unwrap();
+        assert!(physical.requires_backend_io());
+
+        let mut shared = LnbRailRegistry::default();
+        assert!(shared.register_endpoint(1, "rail".into()));
+        assert!(shared.register_endpoint(2, "rail".into()));
+        request_15v(&mut shared, 1);
+        request_15v(&mut shared, 2);
+        let logical = shared.prepare_close(1).unwrap();
+        assert!(!logical.requires_backend_io());
+
+        // 同一ID・世代の別ownerから得た論理close票も、最後の需要を失効させない。
+        assert!(sole
+            .finish_close(1, logical, LnbBackendApplyOutcome::Applied)
+            .is_err());
+        let runtime = sole.runtime(1).unwrap();
+        assert_eq!(runtime.state(), LnbRuntimeState::Closing);
+        assert_eq!(
+            runtime.public_voltage_demand(),
+            Some(LnbVoltage::Voltage15V)
+        );
+        assert_eq!(
+            runtime.backend_committed_state().voltage,
+            LnbVoltage::Voltage15V
+        );
+        sole.finish_close(1, physical, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert_eq!(
+            sole.runtime(1).unwrap().backend_committed_state(),
+            LnbElectricalState::safe()
+        );
+    }
+
+    #[test]
+    fn shared_close_keeps_peer_demand_and_last_close_requires_safe_apply() {
+        for fixed_power in [false, true] {
+            let mut registry = LnbRailRegistry::default();
+            assert!(registry.register_endpoint(1, "rail".into()));
+            assert!(registry.register_endpoint(2, "rail".into()));
+            request_15v(&mut registry, 1);
+            if fixed_power {
+                registry.retain_fixed_power_lease(2, 2).unwrap();
+            } else {
+                request_15v(&mut registry, 2);
+            }
+            let logical = registry.prepare_close(1).unwrap();
+            assert!(!logical.requires_backend_io());
+            registry
+                .finish_close(1, logical, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            let closed = registry.runtime(1).unwrap();
+            assert_eq!(closed.state(), LnbRuntimeState::Closed);
+            assert_eq!(closed.registry_state(), LnbElectricalState::safe());
+            assert_eq!(
+                closed.backend_committed_state().voltage,
+                LnbVoltage::Voltage15V
+            );
+            assert!(!closed.has_public_voltage_demand());
+            assert_eq!(registry.rail_requested_voltage(2), LnbVoltage::Voltage15V);
+            if fixed_power {
+                registry.release_fixed_power_lease(2).unwrap();
+            }
+            let physical = registry.prepare_close(2).unwrap();
+            assert!(physical.requires_backend_io());
+            registry
+                .finish_close(2, physical, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            assert_eq!(
+                registry.runtime(2).unwrap().backend_committed_state(),
+                LnbElectricalState::safe()
+            );
+        }
+    }
+}

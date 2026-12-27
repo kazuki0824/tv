@@ -58,17 +58,23 @@ impl PreparedLnbClose {
         self.lnb_id
     }
 
+    pub(crate) const fn retains_shared_rail(&self) -> bool {
+        !self.already_closed && self.retain_shared_rail
+    }
+
     pub const fn requires_backend_io(&self) -> bool {
         !self.already_closed && !self.retain_shared_rail
     }
 }
 
-pub fn prepare_lnb_close(runtime: &mut LnbRuntime) -> Result<PreparedLnbClose, LnbFailureRecord> {
+pub(crate) fn prepare_lnb_close(
+    runtime: &mut LnbRuntime,
+) -> Result<PreparedLnbClose, LnbFailureRecord> {
     prepare_lnb_close_with_shared_rail(runtime, false)
 }
 
 /// LNB registryが他endpointの給電需要を確認した場合に限る論理close。
-pub fn prepare_lnb_close_preserving_shared_rail(
+pub(crate) fn prepare_lnb_close_preserving_shared_rail(
     runtime: &mut LnbRuntime,
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
     prepare_lnb_close_with_shared_rail(runtime, true)
@@ -95,7 +101,7 @@ fn prepare_lnb_close_with_shared_rail(
     })
 }
 
-pub fn finish_lnb_close(
+pub(crate) fn finish_lnb_close(
     runtime: &mut LnbRuntime,
     prepared: PreparedLnbClose,
     backend_result: LnbBackendApplyOutcome,

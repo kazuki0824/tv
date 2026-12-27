@@ -1,5 +1,6 @@
 mod apply_txn;
 mod lifecycle_txn;
+mod rail_registry;
 mod runtime;
 
 pub use apply_txn::{
@@ -8,10 +9,10 @@ pub use apply_txn::{
     PreparedLnbStateApply,
 };
 pub use lifecycle_txn::{
-    close_lnb_lifecycle, finish_lnb_close, prepare_lnb_close,
-    prepare_lnb_close_preserving_shared_rail, record_lnb_drop_leak_lifecycle, LnbLifecycleOutcome,
+    close_lnb_lifecycle, record_lnb_drop_leak_lifecycle, LnbLifecycleOutcome,
     LnbLifecycleOutcomeReason, LnbLifecycleReason, LnbLifecycleStep, PreparedLnbClose,
 };
+pub use rail_registry::LnbRailRegistry;
 pub use runtime::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbRuntime,
     LnbRuntimeState, LnbTone, LnbVoltage,
