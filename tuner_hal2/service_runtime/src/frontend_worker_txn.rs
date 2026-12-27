@@ -4143,6 +4143,168 @@ mod px4_stop_before_join_tests {
     }
 
     #[test]
+    fn child_pump_terminal_diagnostics_keep_panic_distinct_from_sink_failure() {
+        struct FailingSink {
+            panic: bool,
+            invoked: mpsc::Sender<()>,
+        }
+        impl FrontendLivePacketSink for FailingSink {
+            fn deliver_ts_packet(
+                &mut self,
+                _: &[u8; maleicacid_tuner_hal2_common::TS_PACKET_SIZE],
+            ) -> Result<(), HalError> {
+                self.invoked.send(()).unwrap();
+                if self.panic {
+                    panic!("試験sink panic");
+                }
+                // panicと同じ診断文字列でも通常の処理障害を区別する。
+                Err(HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "maleicacid-frontend-live-pump: thread panicked",
+                ))
+            }
+        }
+
+        for stop_after_start in [false, true] {
+            for panic in [false, true] {
+                let service = TunerServiceRuntime::new();
+                let mut workers = FrontendWorkerRegistry::default();
+                let (entered_tx, entered_rx) = mpsc::channel();
+                start_registry_worker_fixture(
+                    &mut workers,
+                    1,
+                    FrontendWorkerKind::Tune,
+                    1,
+                    move |ctx| {
+                        let (invoked_tx, invoked_rx) = mpsc::channel();
+                        let mut packet = [0u8; maleicacid_tuner_hal2_common::TS_PACKET_SIZE];
+                        packet[0] = 0x47;
+                        packet[3] = 0x10;
+                        let mut pump = Some(
+                            FrontendLivePumpOwner::start(
+                                FrontendLiveReaderDescriptor::dvb_dvr_device(
+                                    1,
+                                    FrontendDevicePath::new("/dev/test-dvr"),
+                                ),
+                                Box::new(std::io::Cursor::new(packet.repeat(2))),
+                                Box::new(FailingSink {
+                                    panic,
+                                    invoked: invoked_tx,
+                                }),
+                            )
+                            .unwrap(),
+                        );
+                        invoked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        entered_tx.send(()).unwrap();
+                        let mut cleanup = None;
+                        let result = if stop_after_start {
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while !ctx.cancel_requested() && Instant::now() < deadline {
+                                ctx.wait_until(Some(deadline));
+                            }
+                            assert!(ctx.cancel_requested());
+                            let mut result = Ok(());
+                            finish_live_pump_after_worker_body(
+                                &mut pump,
+                                &mut result,
+                                &mut cleanup,
+                                || Ok(()),
+                                |_| panic!("sink失敗時に正常報告はない"),
+                            );
+                            result
+                        } else {
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            loop {
+                                match pump.as_mut().unwrap().collect_if_finished() {
+                                    FrontendLivePumpJoinOutcome::Running => {
+                                        assert!(Instant::now() < deadline);
+                                        std::thread::yield_now();
+                                    }
+                                    FrontendLivePumpJoinOutcome::Completed(joined) => {
+                                        pump = None;
+                                        break record_live_pump_join_result(joined, &mut cleanup)
+                                            .map(|_| ());
+                                    }
+                                }
+                            }
+                        };
+                        assert!(pump.is_none());
+                        frontend_worker_body_completion(result, cleanup, Ok(()))
+                    },
+                )
+                .unwrap();
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+                let outcome = if stop_after_start {
+                    workers
+                        .request_stop_for_join(
+                            1,
+                            FrontendWorkerKind::Tune,
+                            FrontendWorkerCancelReason::StopRequested,
+                        )
+                        .complete()
+                } else {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        if let Some(outcome) = take_registry_completed_fixture(
+                            &mut workers,
+                            1,
+                            FrontendWorkerKind::Tune,
+                        ) {
+                            break outcome;
+                        }
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                };
+                let expected_kind = if panic {
+                    HalInternalKind::WorkerPanicOrJoinFailure
+                } else {
+                    HalInternalKind::InvariantViolation
+                };
+                let expected_error = HalError::internal(
+                    expected_kind,
+                    "maleicacid-frontend-live-pump: thread panicked",
+                );
+                assert!(
+                    matches!(
+                        &outcome,
+                        FrontendWorkerStopOutcome::Completed {
+                            result: Err(error),
+                            cleanup_result,
+                            ..
+                        } if error == &expected_error && cleanup_result == &if panic {
+                            Err(expected_error.clone())
+                        } else {
+                            Ok(())
+                        }
+                    ),
+                    "{outcome:?}"
+                );
+                assert_eq!(workers.has_cleanup_obligations(), panic);
+                record_reaped_frontend_operation_failure(&service, &outcome).unwrap();
+                record_reaped_frontend_operation_failure(&service, &outcome).unwrap();
+                let snapshot = service.frontend_worker_cleanup_diagnostics().unwrap();
+                assert_eq!(snapshot.records().len(), 1);
+                let record = &snapshot.records()[0];
+                let category = if panic {
+                    WorkerFailureCategory::Join
+                } else {
+                    WorkerFailureCategory::Unknown
+                };
+                assert!(matches!(
+                    &record.report().outcomes()[0],
+                    FrontendWorkerCleanupStepOutcome::WorkerTerminal {
+                        category: actual,
+                        result: Err(error),
+                        ..
+                    } if *actual == category && error == &expected_error
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn worker_body_cleanup_without_px4_stop_preserves_report_result() {
         for report_result in [Ok(()), Err(HalError::Unsupported("pump report failure"))] {
             let mut pump = Some(

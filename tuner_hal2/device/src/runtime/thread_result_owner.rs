@@ -10,8 +10,18 @@ use maleicacid_tuner_hal2_control_core::{
 
 fn owner_failure_to_hal(error: WorkerRuntimeOwnerFailure, name: &'static str) -> HalError {
     let detail = match error {
-        WorkerRuntimeOwnerFailure::ThreadPanic => "thread panicked",
-        WorkerRuntimeOwnerFailure::JoinFailure => "thread join failed",
+        WorkerRuntimeOwnerFailure::ThreadPanic => {
+            return HalError::internal(
+                HalInternalKind::WorkerPanicOrJoinFailure,
+                format!("{name}: thread panicked"),
+            );
+        }
+        WorkerRuntimeOwnerFailure::JoinFailure => {
+            return HalError::internal(
+                HalInternalKind::WorkerPanicOrJoinFailure,
+                format!("{name}: thread join failed"),
+            );
+        }
         WorkerRuntimeOwnerFailure::ResultLockPoison => {
             return HalError::WorkerLockPoisoned {
                 owner: name,
@@ -158,6 +168,34 @@ mod tests {
                     lock,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn nested_owner_failure_keeps_join_kind() {
+        for failure in [
+            WorkerRuntimeOwnerFailure::ThreadPanic,
+            WorkerRuntimeOwnerFailure::JoinFailure,
+        ] {
+            assert!(matches!(
+                owner_failure_to_hal(failure, "frontend"),
+                HalError::Internal {
+                    kind: HalInternalKind::WorkerPanicOrJoinFailure,
+                    ..
+                }
+            ));
+        }
+        for failure in [
+            WorkerRuntimeOwnerFailure::MissingReport,
+            WorkerRuntimeOwnerFailure::ResultAlreadyCollected,
+        ] {
+            assert!(matches!(
+                owner_failure_to_hal(failure, "frontend"),
+                HalError::Internal {
+                    kind: HalInternalKind::InvariantViolation,
+                    ..
+                }
+            ));
         }
     }
 
