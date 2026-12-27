@@ -154,10 +154,11 @@ impl FrontendWorkerTerminalEvent {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FrontendWorkerTerminalEventAcceptance {
     Accepted,
     DiscardedStale,
+    AcceptedFixedPowerFailure(HalError),
 }
 
 /// frontend tune/scan orchestrationを所有する唯一のcall-local owner。
@@ -370,17 +371,28 @@ impl FrontendTuneScanTxn {
         let frontend_id = FrontendRuntimeId(event.frontend_id());
         let generation = event.owner_generation();
         let cleanup_succeeded = event.cleanup_succeeded;
-        let acceptance = {
-            let mut guard = TunerServiceRuntime::lock_shared(
-                runtime.as_ref(),
-                "frontendワーカー終端受付中にservice runtimeのロックが汚染されました",
-            )?;
-            FrontendWorkerTerminationUseCase::accept_worker_terminal(&mut guard, event)?
-        };
+        let acceptance = Self::accept_worker_terminal_state(runtime, event)?;
         if cleanup_succeeded && acceptance == FrontendWorkerTerminalEventAcceptance::Accepted {
-            Self::release_frontend_fixed_power_for_generation(runtime, frontend_id, generation)?;
+            if let Err(error) =
+                Self::release_frontend_fixed_power_for_generation(runtime, frontend_id, generation)
+            {
+                // 終端受理と物理worker回収は完了済み。給電の回復義務だけが残る。
+                return Ok(FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(error));
+            }
         }
         Ok(acceptance)
+    }
+
+    /// 回収票の再受理では終端状態だけを確定する。給電解放はstop/close txnが所有する。
+    pub(crate) fn accept_worker_terminal_state(
+        runtime: &SharedFrontendRuntime,
+        event: FrontendWorkerTerminalEvent,
+    ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
+        let mut guard = TunerServiceRuntime::lock_shared(
+            runtime.as_ref(),
+            "frontendワーカー終端受付中にservice runtimeのロックが汚染されました",
+        )?;
+        FrontendWorkerTerminationUseCase::accept_worker_terminal(&mut guard, event)
     }
 
     fn restore_fixed_power_lease_after_failure(

@@ -175,6 +175,10 @@ fn finish_frontend_worker_execution(
             cleanup.clone(),
         )),
     };
+    let acceptance = acceptance.and_then(|accepted| match accepted {
+        FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(error) => Err(error),
+        _ => Ok(accepted),
+    });
     let result = match (result, acceptance) {
         (Ok(()), Ok(_)) => Ok(()),
         (Err(error), Ok(_)) | (Ok(()), Err(error)) => Err(error),
@@ -1033,7 +1037,7 @@ fn transfer_frontend_replacement_wait_failure(
 fn wait_for_replacement_on_reaper(
     runtime: &SharedRuntime,
     reaper: &FrontendWorkerReaperHandle,
-    reservation: FrontendWorkerReplacementReservation,
+    mut reservation: FrontendWorkerReplacementReservation,
     target: FrontendWorkerCleanupTarget,
     kind: FrontendWorkerKind,
     generation: u64,
@@ -1059,6 +1063,7 @@ fn wait_for_replacement_on_reaper(
             late_job: Some(late_receiver),
         },
     );
+    let reservation_update = reservation.group_update_authority();
     if let Err(error) = reaper.enqueue_with_replacement_reservation(job, reservation) {
         TunerServiceRuntime::mark_shared_service_critical(runtime);
         return Err(error);
@@ -1082,11 +1087,7 @@ fn wait_for_replacement_on_reaper(
                 target,
                 generation,
                 timeout,
-                || {
-                    reaper
-                        .runtime
-                        .update_pending_group_value(&(target.frontend_id(), kind), None)
-                },
+                || reservation_update.update(None),
             );
             let late_job = frontend_replacement_failure_job(
                 target,
@@ -4142,6 +4143,144 @@ mod px4_stop_before_join_tests {
         }
     }
 
+    #[cfg(feature = "test-px4-session")]
+    #[test]
+    fn live_eof_fixed_lnb_off_failure_does_not_retain_worker_cleanup() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
+        };
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let registry = service.registry_mut_for_test();
+        registry
+            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+            .unwrap();
+        let original = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let prepared = registry.prepare_lnb_state_apply(lnb_id, original).unwrap();
+        registry
+            .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        service
+            .install_filter_event_dispatcher(Arc::new(crate::tests::NoopFilterEventDispatcher))
+            .unwrap();
+        let demux = service.allocate_demux_runtime().unwrap();
+        service
+            .set_demux_frontend_data_source(demux.id.0, frontend_id.0)
+            .unwrap();
+        let mut txn = service.frontend_txn();
+        let generation = txn
+            .prepare_frontend_worker_replacement_generation(frontend_id.0)
+            .unwrap();
+        txn.fence_frontend_worker_replacement_generation(frontend_id.0, generation)
+            .unwrap();
+        txn.commit_frontend_tune_after_fence(
+            frontend_id.0,
+            generation,
+            FrontendTuneRequest {
+                system: FrontendSystem::IsdbS,
+                frequency: 1_049_480_000,
+                end_frequency: None,
+                stream_id: None,
+                stream_id_kind: None,
+                bandwidth_hz: None,
+                symbol_rate: Some(28_860_000),
+                isdbt_layer_settings: Vec::new(),
+                partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+            },
+        )
+        .unwrap();
+        // TMCC読出しの物理ioctlはこのホストfixtureの対象外。既受理の事実を設定する。
+        txn.record_frontend_signal_state(frontend_id.0, generation, FrontendSignalState::Locked)
+            .unwrap();
+        txn.record_frontend_stream_id_list(frontend_id.0, generation, vec![0x4010])
+            .unwrap();
+        let runtime = Arc::new(Mutex::new(service));
+        let worker_runtime = runtime.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let session = FrontendBackendSession::new_test_px4(
+            std::fs::File::open("/dev/null").unwrap(),
+            || Box::new(std::io::empty()),
+            || Ok(()),
+        );
+        crate::tests::start_frontend_worker_fixture(
+            &mut runtime.lock().unwrap(),
+            frontend_id.0,
+            FrontendWorkerKind::Tune,
+            generation,
+            move |ctx| {
+                let notifier: FrontendTuneNotifier = Arc::new(|_, _, _| Ok(()));
+                let mut cleanup_proof = None;
+                let result = run_frontend_backend_tune_session_worker(
+                    worker_runtime.clone(),
+                    &ctx,
+                    session,
+                    FrontendBackendKind::Px4CharDevice,
+                    Instant::now() + Duration::from_secs(2),
+                    frontend_id.0,
+                    generation,
+                    notifier,
+                    &mut cleanup_proof,
+                );
+                assert_eq!(result, Ok(()));
+                assert_eq!(cleanup_proof, Some(Ok(())));
+                let completion =
+                    finish_frontend_worker_execution(&worker_runtime, &ctx, result, cleanup_proof);
+                done_tx
+                    .send((completion.result.clone(), completion.cleanup_result.clone()))
+                    .unwrap();
+                completion
+            },
+        )
+        .unwrap();
+        let (result, cleanup) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(cleanup, Ok(()));
+        {
+            let guard = runtime.lock().unwrap();
+            let after = guard
+                .query()
+                .frontend_runtime_snapshot(frontend_id.0)
+                .unwrap();
+            assert_eq!(after.state, FrontendRuntimeState::Idle);
+            assert_eq!(after.signal_state, FrontendSignalState::Unknown);
+            assert!(!after.tune_lock_qualified);
+            assert!(after
+                .live_pump_reports
+                .iter()
+                .any(|report| report.reached_eof));
+        }
+        // 実close入口から2回とも給電適用まで到達し、workerの隔離へ誤って昇格しない。
+        for _ in 0..2 {
+            let error = close_frontend_workers_and_live_data(
+                runtime.clone(),
+                frontend_id.0,
+                FrontendWorkerCancelReason::FrontendClosing,
+            )
+            .unwrap_err();
+            assert!(
+                !matches!(error, HalError::WorkerCleanupFailed { .. }),
+                "{error:?}"
+            );
+            let mut guard = runtime.lock().unwrap();
+            assert!(!guard
+                .frontend_txn()
+                .has_frontend_cleanup_obligations(frontend_id.0, None));
+            let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+            assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+            assert_eq!(lnb.registry_state(), original);
+            assert_eq!(
+                guard.registry().frontend_fixed_power_lnb(frontend_id),
+                Some(lnb_id)
+            );
+        }
+    }
+
     #[test]
     fn child_pump_terminal_diagnostics_keep_panic_distinct_from_sink_failure() {
         struct FailingSink {
@@ -5241,7 +5380,7 @@ fn accept_frontend_worker_terminal_outcomes(
             });
         }
         if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(outcome) {
-            let acceptance = FrontendTuneScanTxn::accept_worker_terminal(runtime, event);
+            let acceptance = FrontendTuneScanTxn::accept_worker_terminal_state(runtime, event);
             // 回収票で受領した完了結果は、closeの世代fenceで旧世代になっても操作障害の証跡を残す。
             // 通常の旧世代通知の受理や現世代stateは変更しない。
             if matches!(

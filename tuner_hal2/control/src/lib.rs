@@ -1133,6 +1133,19 @@ pub struct WorkerRuntimeReaperReservation<K: Ord + Clone, V: Clone> {
     retain_on_panic: bool,
 }
 
+/// 予約をlaneへ移した後も、当該groupの分類変更だけを許す一回限りの権限。
+pub struct WorkerRuntimeReaperGroupUpdate<K, V> {
+    pending: WorkerRuntimeReaperPending<K, V>,
+    group_id: u64,
+}
+
+impl<K: Ord + Clone, V: Clone> WorkerRuntimeReaperGroupUpdate<K, V> {
+    pub fn update(self, value: V) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
+        let mut state = self.pending.lock_state()?;
+        WorkerRuntimeReaperPending::update_group_value_locked(&mut state, self.group_id, value)
+    }
+}
+
 impl<K, V> WorkerRuntimeReaperReservation<K, V>
 where
     K: Ord + Clone,
@@ -1145,6 +1158,13 @@ where
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
         let mut state = self.pending.lock_state()?;
         WorkerRuntimeReaperPending::update_group_value_locked(&mut state, self.group_id, value)
+    }
+
+    pub fn group_update_authority(&mut self) -> WorkerRuntimeReaperGroupUpdate<K, V> {
+        WorkerRuntimeReaperGroupUpdate {
+            pending: self.pending.clone(),
+            group_id: self.group_id,
+        }
     }
 
     fn release(mut self) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
@@ -1391,26 +1411,6 @@ where
             }
         };
         self.enqueue_with_reservation(job, reservation)
-    }
-
-    /// 既存グループの所有権と容量を維持したまま全キーの分類を変更する。
-    pub fn update_pending_group_value(
-        &self,
-        key: &K,
-        value: V,
-    ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
-        let mut state = self.pending.lock_state()?;
-        let group_id = state
-            .groups
-            .iter()
-            .find_map(|(id, keys)| keys.contains(key).then_some(*id))
-            .ok_or_else(|| {
-                maleicacid_tuner_hal2_common::HalError::internal(
-                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                    "ワーカー回収予約グループが見つかりません",
-                )
-            })?;
-        WorkerRuntimeReaperPending::update_group_value_locked(&mut state, group_id, value)
     }
 
     pub fn pending_value(
@@ -2554,6 +2554,29 @@ mod tests {
             .wait_until_released([&7], Duration::from_secs(2))
             .unwrap();
         assert_eq!(queue.pending_value(&7).unwrap(), None);
+    }
+
+    #[test]
+    fn reaper_group_update_authority_cannot_modify_reused_keys() {
+        use std::sync::Arc;
+        let queue = WorkerRuntime::start_reaper_queue_with_reservation(
+            1,
+            "test-reaper-update-authority",
+            Arc::new(|_: (), _, _, _| Ok(None)),
+        )
+        .unwrap();
+        let mut old = queue.reserve_pending([(7u32, 11u32)]).unwrap();
+        let stale = old.group_update_authority();
+        queue.release_reservation(old).unwrap();
+        let mut current = queue.reserve_pending([(7, 22), (8, 22)]).unwrap();
+        assert!(stale.update(99).is_err());
+        assert_eq!(queue.pending_value(&7).unwrap(), Some(22));
+        assert_eq!(queue.pending_value(&8).unwrap(), Some(22));
+        let update = current.group_update_authority();
+        update.update(33).unwrap();
+        assert_eq!(queue.pending_value(&7).unwrap(), Some(33));
+        assert_eq!(queue.pending_value(&8).unwrap(), Some(33));
+        queue.release_reservation(current).unwrap();
     }
 
     #[test]

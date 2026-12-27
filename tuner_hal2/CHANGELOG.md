@@ -1,3 +1,8 @@
+# 2026-12-27 EOFの給電復帰と回収予約の変更権限を分離する（#344）
+
+- 正常EOF後の固定給電OFF失敗をworker回収失敗とせず、隔離されたLNBとleaseの再回収を通常closeで行えるようにする。
+- 回収予約を移管する際に当該group専用の変更権限を引き渡し、再利用されたキーで後続予約を変更しない。実EOF・close経路と予約再利用をホスト試験で検査する。製品Soong、実機VTSは未確認。
+
 # 2026-12-27 PES拡張欄の必須構造を検証する（#344）
 
 - PES_extension_field_length内にstream_id_extension_flagと必要なTREFを要求し、マーカーおよび当該拡張欄の予約bitを検査する。宣言長外を参照せず、既存OptionalFields破棄へ接続する。録画索引でも拡張stream_id（0xFD）をPESとして検証する。
