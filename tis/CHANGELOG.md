@@ -110,7 +110,7 @@
 # 2026-12-24 SI lock・JNIとECM受付／処理時間を診断
 
 - 既存SI engine lockの取得待ち・保持とtyped JNI呼出し時間を分け、PAT・PMT照合も含む遅い操作だけをDEBUG時に記録する。ECM用途のFilter配送と現行ECM処理の時刻を、既存の選局世代・PID・セッションで照合できるようにした。枠・処理順・CAS挙動は変更しない。
-- ECMの長さ不正、過大入力（完全drain・不足）、読取例外も既存受付診断から時刻と成否を記録する。SDK callback経由で通常枠・満杯・DEBUG無効の対照を検査し、TunerSectionSourceDiagnosticTestのCI期待件数を6件から7件に更新した。
+- ECMの長さ不正、過大入力（完全drain・不足）、読取例外も既存受付診断から時刻と成否を記録する。SDK callback経由で通常枠・満杯・DEBUG無効の対照を検査し、TunerSectionSourceDiagnosticTestのCI期待件数を8件から9件に更新した。
 - Robolectricで既存lock待ち、try busy、遅延させたJNI境界を通る本番入口の診断有無による結果不変、ECM用途の既存Filter再利用・退役、正常長・短縮・読取失敗時の受付結果と処理回数の不変を検査する。製品ビルドと実機での時系列照合は未確認。実機PESの原因調査は#325に残す。
 
 # PCM配置と字幕終了順序を設計に合わせる
