@@ -164,7 +164,11 @@ class TunerSectionSourceDiagnosticTest {
             } else {
                 controller.closeSectionFilter(pid)
                 val opened =
-                    if (pid == WellKnownSectionPid.SDT_BAT) controller.openSectionFilter(pid) else controller.openEcmFilter(pid)
+                    if (pid == WellKnownSectionPid.SDT_BAT) {
+                        controller.openSectionFilter(pid)
+                    } else {
+                        controller.openEcmFilter(pid)
+                    }
                 check(opened.isOpen)
             }
         }
