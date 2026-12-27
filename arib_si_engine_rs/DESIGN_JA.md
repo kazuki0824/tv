@@ -188,6 +188,8 @@ ARIB descriptor は `descriptor_length`、descriptor 内部 length、loop 単位
 
 ## API 境界の固定
 
+SI snapshotは既存parser state mutex内で必要な事実を同じ状態から所有値として確定し、DTOの生成とJNI変換はmutex解放後に行う。fullとboundedが共有するcollector stateはそれぞれ一回だけ確定する。確定PMTを受理する登録用snapshotでは、PMTの完成・現行性・入力一致の照合と事実取得を同じmutex内で行い、不一致は正常な未取得、parser異常はtyped failureとする。放送時刻だけを要求する入口は現在の放送時刻factを取得し、全量snapshotを組み立てない。取得済み所有値を次のparser状態で再投影しない。
+
 PMT section filterのbootstrapに限り、PATで観測したPMT PID集合を意味objectへ昇格させず取得する狭いcontrol snapshotを例外境界として認める。Rust側の正規入口は `ServiceDiscoveryCollector::pmt_pids_for_section_filters()`、JNI入口は `nativeSnapshotPmtPidsForSectionFilters()` とし、同一collectorの現在状態から重複除去済みPID集合だけを返す。この境界はONID / TSID / SID、公開可能service identity、registration / publishability、CA判断、PMT解析完了を確定せず、PMT filterを開くためだけに使用する。PAT由来PIDをstable service factへ読み替えず、JNI/lock失敗を空集合へ丸めない。service semantic factの意味はRustの`ServiceSemanticFacts`を正本とし、`BulkSnapshotDto`と`SiCollectionSnapshotDto`のいずれから取得しても同じprojection結果でなければならない。
 
 Kotlin/JNI のサービス意味境界は、channel registrationやplayback policyを確定済みのsnapshotではなく、service / transport単位の`ServiceSemanticFacts`を含むtyped snapshotとする。完全参照では`BulkSnapshotDto`、有限collection参照では`SiCollectionSnapshotDto`を使用し、どちらもONID / TSID / SID、ARIB `service_type`、PMT/PCRの存在・構文状態、ES/component一覧とcodec signaling、CA descriptor / free_CA_mode、CA descriptor等から導出した`requiresCas`、SMD意味状態、欠落・不正理由を同じ意味factとして返す。`registration_ready_snapshot()`、`clear_live_playback_supported_snapshot()`、`publishability_by_service`のようにAndroid/TIS/product policyをRust側で確定する公開境界は設計しない。TISは`ServiceSemanticFacts`から`requiresCas`を受け取り、current product capabilityと組み合わせて`channelRegistrationReady`、`epgPublishable`、`clearLivePlaybackSupported`、`unsupportedCas`を算出し、その判断をchannel登録、Programs公開、視聴セッションへ一貫して使用する。
@@ -195,6 +197,8 @@ Kotlin/JNI のサービス意味境界は、channel registrationやplayback poli
 反復参照するSI collection factsには、同じcollector stateから`SiCollectionSnapshotDto`を原子的に構築する狭いtyped JNI境界を使用する。同DTOはdiscovery stage、table requirements、transport semantic facts、EIT instance、service semantic facts、parser diagnosticsだけを含み、Program公開用event本文・event descriptor、CAT詳細、malformed CA詳細を複製しない。これはTISのchannel登録その他のproduct policyをRustへ持ち込む境界ではなく、放送・解析factの有限projectionである。full `BulkSnapshotDto`と共有するfactは同じprojection helperから構築し、意味生成を二重実装しない。EIT完成判定に必要なinstance事実は省略しない。
 
 PAT は ONID を持たないため、`(transport_stream_id, service_id) -> pmt_pid` をそのまま公開可能サービス識別子として扱わない。SDT/NIT/BAT 等で ONID が一意に解決できた場合だけ `(original_network_id, transport_stream_id, service_id, pmt_pid)` へ昇格し、ONID が曖昧な場合は意味objectへの昇格を抑止または欠落診断に留める。
+
+ライブ現局の制御用snapshotでは、同じcollector stateに属する現局の全EITと全局のactual p/fを選び、他局scheduleのeventをJNI変換しない。サービス・transport・CA事実と取得版は全量snapshotと同じ境界で確定する。旧handleを指定した全量snapshotはnative側で保持を取得したparserだけを参照し、破棄済みhandleは既存typed failureとする。
 
 EIT event の stable key は `DEFINED` または `UNDEFINED_TIME` の場合だけ `original_network_id / transport_stream_id / service_id / event_id` とし、開始時刻は表示・更新用フィールドとして別に扱う。`BOTH_TIMING_UNDEFINED` はARIB上の`event_id` field自体を否定せず、誤相関・誤削除を避ける本製品ポリシーとしてpersistent stable keyを割り当てず、bulk snapshot DTO から `ProgramProviderDataV1.programKey` を必要とする公開対象へ昇格させない。TIS/TvProvider は `event_id + start_time` に依存した stable key を作らず、`BOTH_TIMING_UNDEFINED` の raw event_id だけからstable keyを作らない。旧 indexed JNI getterである `nativeGetEventStableIdentity()` は提供しない。
 

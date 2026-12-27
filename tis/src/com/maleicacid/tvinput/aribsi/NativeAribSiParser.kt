@@ -1,6 +1,7 @@
 package com.maleicacid.tvinput.aribsi
 
 import android.util.Log
+import com.maleicacid.tvinput.aribsi.generated.BroadcastClockDto
 import com.maleicacid.tvinput.aribsi.generated.CurrentPatPmtPid
 import com.maleicacid.tvinput.aribsi.generated.SiCollectionSnapshotDto
 import com.maleicacid.tvinput.common.LogTags
@@ -34,6 +35,8 @@ class NativeSiException(
 class NativeAribSiParser : AutoCloseable {
     private var handle: Long = nativeCreate()
     private var discoveryProfile: Int = 0
+
+    @Volatile private var publicationProfileIdentity = Any()
     private val epgPublication = EpgPublicationPolicy()
 
     fun buildChannelProviderData(requestJson: String): String {
@@ -70,6 +73,7 @@ class NativeAribSiParser : AutoCloseable {
     private inline fun <T> observedNativeCall(
         operation: String,
         pid: TsPid? = null,
+        engineIdentity: Int? = null,
         block: () -> T,
     ): T {
         if (!Log.isLoggable(LogTags.TIS, Log.DEBUG)) return block()
@@ -82,7 +86,8 @@ class NativeAribSiParser : AutoCloseable {
                 Log.d(
                     LogTags.TIS,
                     "SI_JNI operation=$operation pid=${pid?.value} startNs=$startNs " +
-                        "endNs=$endNs runNs=${endNs - startNs}",
+                        "endNs=$endNs runNs=${endNs - startNs}" +
+                        (engineIdentity?.let { " engine=$it" } ?: ""),
                 )
             }
         }
@@ -96,24 +101,23 @@ class NativeAribSiParser : AutoCloseable {
         return observedNativeCall("ingest", pid) { nativeIngestSection(handle, pid.value, section) }
     }
 
-    internal fun hasCompletePmtSection(
+    internal fun registrationForCompletePmt(
         pid: TsPid,
         serviceId: Int,
         section: ByteArray,
-    ): Boolean {
+    ): ServiceRegistrationSnapshot? {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
-        val result =
-            observedNativeCall("hasCompletePmtSection", pid) {
-                nativeHasCompletePmtSection(handle, pid.value, serviceId, section)
-            }
-        if (result !in 0..1) throw NativeSiException("JNI_OUTPUT", "PMT sectionの照合結果を受信できませんでした")
-        return result == 1
+        return observedNativeCall("registrationForCompletePmt", pid) {
+            nativeRegistrationForCompletePmt(handle, pid.value, serviceId, section)
+        }?.toDomainServiceRegistrationSnapshot()
     }
 
-    @Synchronized
-    fun broadcastClockSnapshot(): AribBroadcastClockFact? = readNativeTransaction().broadcastClock
+    fun broadcastClockSnapshot(): AribBroadcastClockFact? {
+        check(handle != 0L) { "ネイティブ解析器は終了済みです" }
+        return observedNativeCall("broadcastClockSnapshot", TsPid.TDT) { nativeBroadcastClock(handle) }
+            ?.let { AribBroadcastClockFact(it.tableId, it.mjd, it.millisOfDay) }
+    }
 
-    @Synchronized
     fun pmtPidsForSectionFilters(): Set<TsPid> {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
         val values =
@@ -126,7 +130,6 @@ class NativeAribSiParser : AutoCloseable {
         }
     }
 
-    @Synchronized
     internal fun pmtPidFromCurrentPat(
         key: ServiceKey,
         section: ByteArray,
@@ -139,6 +142,8 @@ class NativeAribSiParser : AutoCloseable {
     }
 
     fun setDiscoveryProfile(profile: Int) {
+        // 旧readerと並走する場合、native側のprofile変更より先に失効させる。
+        if (discoveryProfile != profile) publicationProfileIdentity = Any()
         check(nativeSetDiscoveryProfile(handle, profile) == SiStatus.OK) {
             "SI discovery profileを設定できません profile=$profile"
         }
@@ -150,7 +155,6 @@ class NativeAribSiParser : AutoCloseable {
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
-    @Synchronized
     fun serviceRegistrationSnapshot(): ServiceRegistrationSnapshot {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
         val snapshot =
@@ -159,7 +163,6 @@ class NativeAribSiParser : AutoCloseable {
         return snapshot.toDomainServiceRegistrationSnapshot()
     }
 
-    @Synchronized
     fun tryServiceRegistrationSnapshot(): ServiceRegistrationSnapshot? {
         check(handle != 0L) { "ネイティブ解析器は終了済みです" }
         val snapshot =
@@ -167,7 +170,6 @@ class NativeAribSiParser : AutoCloseable {
         return snapshot.toDomainServiceRegistrationSnapshot()
     }
 
-    @Synchronized
     fun casDiscoverySnapshot(): CasDiscoverySnapshot {
         val snapshot = readNativeTransaction()
         return CasDiscoverySnapshot(
@@ -185,10 +187,34 @@ class NativeAribSiParser : AutoCloseable {
     }
 
     @Synchronized
-    fun livePlaybackSnapshot(): LivePlaybackSnapshot {
-        val snapshot = readNativeTransaction()
-        return LivePlaybackSnapshot(
-            programs = buildProgramPublishSnapshot(snapshot),
+    internal fun liveControlSnapshot(key: ServiceKey): LivePlaybackSnapshot =
+        liveSnapshot(readNativeTransaction(service = key), discoveryProfile, epgPublication)
+
+    // parserの同一handle/profileを取得時に固定する。native側のArc取得後はresetと独立して変換できる。
+    internal fun publicationSnapshotReader(engineIdentity: Int? = null): () -> LivePlaybackSnapshot {
+        val capturedHandle = handle
+        val capturedProfile = discoveryProfile
+        val capturedProfileIdentity = publicationProfileIdentity
+        return {
+            check(capturedProfileIdentity === publicationProfileIdentity) { "公開readerのSI discovery profileが失効しました" }
+            // p/fの版履歴はownerの軽量snapshotと既存publisherの削除範囲が保持する。
+            liveSnapshot(
+                readNativeTransaction(capturedHandle, engineIdentity = engineIdentity),
+                capturedProfile,
+                EpgPublicationPolicy(),
+            ).also {
+                check(capturedProfileIdentity === publicationProfileIdentity) { "公開readerのSI discovery profileが失効しました" }
+            }
+        }
+    }
+
+    private fun liveSnapshot(
+        snapshot: NativeSiSnapshot,
+        profile: Int,
+        publication: EpgPublicationPolicy,
+    ): LivePlaybackSnapshot =
+        LivePlaybackSnapshot(
+            programs = buildProgramPublishSnapshot(snapshot, profile, publication),
             ingestSequence = snapshot.ingestSequence,
             services = snapshot.services,
             caMetadata = snapshot.caMetadata,
@@ -204,15 +230,18 @@ class NativeAribSiParser : AutoCloseable {
             parserDiagnostics = snapshot.parserDiagnostics,
             malformedCaDescriptorDiagnostics = snapshot.malformedCaDescriptorDiagnostics,
         )
-    }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
-    private fun buildProgramPublishSnapshot(snapshot: NativeSiSnapshot): ProgramPublishSnapshot {
+    private fun buildProgramPublishSnapshot(
+        snapshot: NativeSiSnapshot,
+        profile: Int = discoveryProfile,
+        policy: EpgPublicationPolicy = epgPublication,
+    ): ProgramPublishSnapshot {
         val serviceFacts = snapshot.serviceSemanticFacts.associateBy { it.serviceKey }
         val publication =
-            epgPublication.project(
-                discoveryProfile,
+            policy.project(
+                profile,
                 snapshot.events,
                 snapshot.eitInstances,
                 serviceFacts,
@@ -227,7 +256,7 @@ class NativeAribSiParser : AutoCloseable {
                     }
                 }.orEmpty()
         return ProgramPublishSnapshot(
-            discoveryProfile = discoveryProfile,
+            discoveryProfile = profile,
             ingestSequence = snapshot.ingestSequence,
             events = publication.events,
             updateWindows = publication.windows,
@@ -249,12 +278,29 @@ class NativeAribSiParser : AutoCloseable {
             event.descriptors.diagnostics.descriptorDiagnostics
         }
 
-    private fun readNativeTransaction(): NativeSiSnapshot {
-        check(handle != 0L) { "ネイティブ解析器は終了済みです" }
+    private fun readNativeTransaction(
+        snapshotHandle: Long = handle,
+        service: ServiceKey? = null,
+        engineIdentity: Int? = null,
+    ): NativeSiSnapshot {
+        check(snapshotHandle != 0L) { "ネイティブ解析器は終了済みです" }
         val transport =
-            observedNativeCall("nativeSnapshotBulkTyped") { nativeSnapshotBulkTyped(handle) }
-                ?: throw NativeSiException("JNI_OUTPUT", "JNIがtyped SI snapshotを返しませんでした")
-        val snapshot = transport.toDomainSnapshot()
+            if (service == null) {
+                observedNativeCall("nativeSnapshotBulkTyped", engineIdentity = engineIdentity) {
+                    nativeSnapshotBulkTyped(snapshotHandle)
+                }
+            } else {
+                observedNativeCall("nativeLiveControlSnapshotTyped") {
+                    nativeLiveControlSnapshotTyped(
+                        snapshotHandle,
+                        service.originalNetworkId,
+                        service.transportStreamId,
+                        service.serviceId,
+                    )
+                }
+            }
+        val snapshot =
+            (transport ?: throw NativeSiException("JNI_OUTPUT", "JNIがtyped SI snapshotを返しませんでした")).toDomainSnapshot()
         return snapshot.copy(
             events = attachServiceComponentsToEvents(snapshot.events, snapshot.serviceSemanticFacts),
         )
@@ -326,17 +372,26 @@ class NativeAribSiParser : AutoCloseable {
         section: ByteArray,
     ): Int
 
-    private external fun nativeHasCompletePmtSection(
+    private external fun nativeRegistrationForCompletePmt(
         handle: Long,
         pid: Int,
         serviceId: Int,
         section: ByteArray,
-    ): Int
+    ): SiCollectionSnapshotDto?
+
+    private external fun nativeBroadcastClock(handle: Long): BroadcastClockDto?
 
     private external fun nativeSetDiscoveryProfile(
         handle: Long,
         profile: Int,
     ): Int
+
+    private external fun nativeLiveControlSnapshotTyped(
+        handle: Long,
+        onid: Int,
+        tsid: Int,
+        sid: Int,
+    ): com.maleicacid.tvinput.aribsi.generated.BulkSnapshotDto?
 
     private external fun nativeSnapshotBulkTyped(handle: Long): com.maleicacid.tvinput.aribsi.generated.BulkSnapshotDto?
 

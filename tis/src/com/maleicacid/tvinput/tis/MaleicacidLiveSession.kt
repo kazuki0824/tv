@@ -70,7 +70,19 @@ class MaleicacidLiveSession(
     private val programProviderDirty = AtomicBoolean(false)
     private val programRatingRefreshQueued = AtomicBoolean(false)
     private val programPublisher =
-        LiveProgramPublisher(serviceContext, inputId, releaseOnce, programProviderDirty) { input ->
+        LiveProgramPublisher(
+            serviceContext,
+            inputId,
+            releaseOnce,
+            programProviderDirty,
+            onOutdated = { input ->
+                enqueueSessionAction(control = true) {
+                    if (input.tuneGeneration == currentGeneration && currentService == input.service) {
+                        requestSiRefresh(input.tuneGeneration)
+                    }
+                }
+            },
+        ) { input ->
             enqueueSessionAction(control = true) {
                 if (input.tuneGeneration == currentGeneration && currentService == input.service) {
                     reevaluateProviderRating()
@@ -130,7 +142,7 @@ class MaleicacidLiveSession(
     private var latestLiveSnapshot: com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot? = null
     private val latestService: AribService?
         get() = latestLiveSnapshot?.services?.firstOrNull { it.serviceKey == currentService }
-    private val latestVideoMetadataByProgramKey = linkedMapOf<String, PlaybackPipeline.VideoFormatInfo>()
+    private val latestVideoMetadataByProgramKey = linkedMapOf<String, ProgramVideoMetadataPolicy.Observation>()
     private var videoTrackFormat: Pair<Long, PlaybackPipeline.VideoFormatInfo>? = null
     private var preferredAudioTrackId: String? = null
     private var audioFallbackDisabled: Boolean = false
@@ -744,8 +756,14 @@ class MaleicacidLiveSession(
         retry: Boolean = false,
     ): Boolean {
         val outcome =
-            tunerController.tuneForLive(channelUri) {
-                aribSiEngine.reset()
+            tunerController.tuneForLive(channelUri) { channel ->
+                aribSiEngine.reset(
+                    when {
+                        channel.deliverySystem == ChannelRecord.DELIVERY_SYSTEM_ISDB_T -> SiDiscoveryProfile.ISDB_T
+                        channel.satelliteBand == "110CS" -> SiDiscoveryProfile.CS110
+                        else -> SiDiscoveryProfile.BS
+                    },
+                )
                 sectionIngestController.resetForTune()
             }
         if (!outcome.success || outcome.channel == null) {
@@ -755,13 +773,6 @@ class MaleicacidLiveSession(
             return false
         }
         currentService = outcome.channel.serviceKey
-        aribSiEngine.setDiscoveryProfile(
-            when {
-                outcome.channel.deliverySystem == ChannelRecord.DELIVERY_SYSTEM_ISDB_T -> SiDiscoveryProfile.ISDB_T
-                outcome.channel.satelliteBand == "110CS" -> SiDiscoveryProfile.CS110
-                else -> SiDiscoveryProfile.BS
-            },
-        )
         currentRatingProfile = AribRatingMapper.profileForDeliverySystem(outcome.channel.deliverySystem)
         currentGeneration = outcome.generation
         tracePlaybackGate(
@@ -870,7 +881,7 @@ class MaleicacidLiveSession(
     private fun refreshDynamicSiAndCasFiltersOnSessionExecutor() {
         val serviceKey = currentService ?: return
         val previouslyPending = initialLiveSiPending(currentServicePolicy())
-        val transaction = aribSiEngine.livePlaybackSnapshot()
+        val transaction = aribSiEngine.liveControlSnapshot(serviceKey)
         latestLiveSnapshot = transaction
         val service = transaction.services.firstOrNull { it.serviceKey == serviceKey }
         val pmtPids = transaction.pmtPidsFor(serviceKey)
@@ -2229,7 +2240,8 @@ class MaleicacidLiveSession(
                 .mapNotNull { event ->
                     val identity = event.stableIdentity ?: return@mapNotNull null
                     if (!ProgramVideoMetadataPolicy.eventContainsTime(event, key, now)) return@mapNotNull null
-                    latestVideoMetadataByProgramKey[identity] = info
+                    latestVideoMetadataByProgramKey[identity] =
+                        ProgramVideoMetadataPolicy.Observation(event.startTimeMillis, info)
                     identity
                 }.toSet()
         if (updatedKeys.isNotEmpty()) requestProgramPublication(updatedKeys)
@@ -2269,9 +2281,28 @@ class MaleicacidLiveSession(
         }
     }
 
-    private fun publishLiveProgramSnapshot() = requestProgramPublication(null)
+    // JNI/domain snapshotの実行失敗を従来のsession終了経路へ一貫して渡す。
+    @Suppress("TooGenericExceptionCaught")
+    private fun publishLiveProgramSnapshot() {
+        val generation = currentGeneration
+        val reader = aribSiEngine.publicationSnapshotReader()
+        requestProgramPublication(null) {
+            try {
+                reader()
+            } catch (error: RuntimeException) {
+                // 旧parserの終了等は現世代に伝播させない。現行snapshot失敗は従来の終了経路へ渡す。
+                enqueueSessionAction(control = true) {
+                    if (currentGeneration == generation) handleSubmissionFailure(error)
+                }
+                throw error
+            }
+        }
+    }
 
-    private fun requestProgramPublication(videoKeys: Set<String>?) {
+    private fun requestProgramPublication(
+        videoKeys: Set<String>?,
+        readSnapshot: (() -> com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot)? = null,
+    ) {
         programPublisher.submit(
             LiveProgramPublisher.Input(
                 snapshot = latestLiveSnapshot?.programs ?: return,
@@ -2281,6 +2312,7 @@ class MaleicacidLiveSession(
                 video = latestVideoMetadataByProgramKey.toMap(),
                 videoKeys = videoKeys,
                 tuneGeneration = currentGeneration,
+                readSnapshot = readSnapshot,
             ),
         )
     }

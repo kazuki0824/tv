@@ -1,3 +1,7 @@
+# 2026-12-27 全量SI公開JNIのengine識別を保持（#329）
+
+- reader取得時の既存engine識別をロック外の全量JNI時間ログへ伝え、共有公開workerで異なるengineの処理を照合できるようにする。既存ロックの外で変換し、診断閾値・寿命境界は変更しない。共用スレッドでB→A→A→Bの診断識別、DEBUG無効、実行中lockログなしを検査し、JNI時間診断のSDK試験を1→2件に更新。
+
 # 2026-12-27 CAS用途変更をまたぐECM配送診断を対応付ける
 
 - 読取と実配送の間でECM用途が追加された場合も、既存の受付時刻とECM処理を同じreadNsで照合する。DEBUG時だけ時刻を保持し、受付・配送の順序、制限、旧Filterの破棄は変更しない。SDK35試験で更新前・更新中の別thread通知、ECM追加・削除、EMM維持、旧Filter解放を照合する。TunerSectionSourceDiagnosticTestを10→11件に更新した。
@@ -41,6 +45,10 @@
 - 現在p/f未確定時に保存現在行がなく受信候補が全件不採用なら、既存順位・同順位の受信評価を保持し、UNRATEDとの両方許可を維持する。採用可能な候補があれば従来どおりその候補を優先する。
 - LiveProgramTuneTestに全件不採用の入力順・許可・遮断・同順位の対照を追加し、CI期待件数を41→42件に更新した。
 
+# 2026-12-27 映像属性の試験専用変換入口を除去
+
+- 実測時点の番組開始時刻と公開対象の放送回を独立した入力として検証し、試験専用の製品wrapperを削除する。既存のeventContainsTimeとmergeを直接検査し、同一event ID再利用後の別放送回への誤適用を防ぐ。
+
 # 2026-12-27 Section読取り判定と現行Filter照合を分離
 
 - 読取り判定は長さの結果だけを分類し、旧Filter・旧選局世代は既存の配送入口とowner側の現行性照合で拒否する。旧sourceの未到達分岐を削除し、実SDK callbackで読取り済み配送をFilter交換・再選局前に待機させ、現行Filterの対照とともにSI診断・配送喪失が混入しないことを検査する。TunerSectionSourceDiagnosticTestのCI期待件数を4件から6件に更新した。製品Soong・実機は未確認。
@@ -54,6 +62,11 @@
 
 - 保存中の現在番組の時刻訂正と新着現在候補が重なる場合、訂正後の開始・終了と既存Writerの更新先を照合する。保存済みp/f otherの上位行を下位の新着で待たない対照を追加する。
 - 同版の再提出では未成功の保持区間と、覆われていない現版区間を併せて処理し、成功済みの過去版や区間間の空白を再活性化しない。LiveProgramTuneTestに順位・p/f other・削除失敗/成功の4試験を追加（35→39件）。
+
+# 2026-12-27 actual p/f版周回時の公開照合と旧全量入口の整理
+
+- actual p/fの版・版採用順・権威キーに加え現版の削除区間とイベント時刻を照合し、版周回で同じ版番号へ戻った場合も未観測の時刻を公開しない。scheduleだけが進む場合は従来どおり公開できる。実SI JNIによる版周回対照をLiveProgramTuneTestに1件追加（59→60件）。
+- 試験専用となった旧全量snapshotの2入口を削除し、実TS・診断試験を制御snapshotまたは公開readerへ移す。公開readerの診断はparser寿命lockの外で確認する。
 
 # 2026-12-27 公開前の現在番組候補と保存評価の照合を是正
 
@@ -92,6 +105,16 @@
 # 2026-12-26 データ放送用音声の番組Trackへの混入を防ぐ
 
 - モノメディア用タグを音声候補から除き、PMTの両順序・単独・保存選択・モノメディア用タグの両端および番組音声の割当範囲を試験する。PlaybackSurfaceWaitTestのCI期待件数を13件に更新した。実機での聴取は未確認。
+
+# 2026-12-26 ライブ制御と全番組表投影を分離
+
+- 選局世代の制御更新は現局のEITと全局のactual p/f削除根拠、同じ版のサービス・CA事実を使う。未観測のactual p/fは削除範囲を確定し直してから公開する。他局のschedule全量変換・TvProvider投影は既存番組公開workerで行う。全量読出しは旧parserのhandle/profileを固定し、世代失効後に書込・通知しない。
+- 実測映像属性に放送回の開始時刻を持たせ、同じevent IDを再利用した別放送回へ適用しない。選局時には解決済みchannelのprofileで新Filter生成前に初期化し、同一parserのprofile変更でも以前の公開readerを失効させる。規約のcapture入口を本番関数へ修正。実JNIでprofile変更と復帰時の旧reader失効、Robolectricでevent ID再利用とBS/CS110の初期profileを検査する。RobolectricのCI期待件数はLiveProgramTuneTest 50件とLiveDeferredPublicationRetuneTest 1件（全量読出しの旧区間再削除も独立試験）。
+- p/fの取得世代・前版範囲・削除対象の保持と、映像属性だけの更新契約を維持する。同一選局のp/f改版が全量読出し中に提出された場合に旧版固有の行を書かず新版を反映することを、既存Robolectric試験のinsert/update履歴で検査する。ホストJNIで旧parserの読出しを新parserへ転送しないこと、Robolectricで実ControllerのSI受理から全量読出しを待機させ、実onTuneで新選局が成立した後に旧局の書込0件と新局の非空公開を検査する。SI shadowを使う再選局試験は別クラスで実行し、既存のforkEvery設定によりJNIライブラリを異なるsandboxのclassloaderが同一JVM内でロードしないようにする。実機の選局時間と製品Soongは未確認。
+
+# 2026-12-26 SI snapshotの同期範囲と放送時刻取得を縮小する（#336）
+
+- parserの寿命変更だけを排他的にし、同じparserへの取り込み・用途別snapshotを並行可能にする。Program公開履歴の既存順序、PMT照合とsnapshotの一貫性、有限scanのnon-blocking契約を維持する。放送時刻取得で全量snapshotを作らない。実JNIホスト試験を追加。製品Soong・実機は未確認。
 
 # 2026-12-26 早期再生の一時解除とトラック撤回の通知を是正
 

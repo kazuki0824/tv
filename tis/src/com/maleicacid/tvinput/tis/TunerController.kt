@@ -760,7 +760,7 @@ class TunerController(
 
     fun tuneForLive(
         channelUri: Uri,
-        afterOldSectionFiltersClosed: (() -> Unit)? = null,
+        afterOldSectionFiltersClosed: ((ResolvedChannel) -> Unit)? = null,
     ): TuneOutcome =
         callOnController {
             tuneForLiveOnController(
@@ -772,7 +772,7 @@ class TunerController(
     @Suppress("ReturnCount")
     private fun tuneForLiveOnController(
         channelUri: Uri,
-        afterOldSectionFiltersClosed: (() -> Unit)?,
+        afterOldSectionFiltersClosed: ((ResolvedChannel) -> Unit)?,
     ): TuneOutcome {
         if (tunerCloseFailure != null) {
             return TuneOutcome(
@@ -792,7 +792,7 @@ class TunerController(
         return tuneResolvedChannel(
             resolved,
             eitPfActualOnly = false,
-            afterOldSectionFiltersClosed = afterOldSectionFiltersClosed,
+            afterOldSectionFiltersClosed = afterOldSectionFiltersClosed?.let { callback -> { callback(resolved) } },
         )
     }
 

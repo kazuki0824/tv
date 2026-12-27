@@ -4805,7 +4805,11 @@ class PlaybackFilterAdmissionTest {
             ReflectionHelpers.setField(session, "tunerController", controller)
             ReflectionHelpers.setField(session, "currentService", selection.serviceKey)
             ReflectionHelpers.setField(session, "publishedTracks", emptySet<TvTrackInfo>())
-            ReflectionHelpers.setField(session, "latestVideoMetadataByProgramKey", linkedMapOf<String, PlaybackPipeline.VideoFormatInfo>())
+            ReflectionHelpers.setField(
+                session,
+                "latestVideoMetadataByProgramKey",
+                linkedMapOf<String, ProgramVideoMetadataPolicy.Observation>(),
+            )
             ReflectionHelpers.setField(session, "dualMonoPresentation", PlaybackPipeline.DualMonoPresentation.MAIN)
             ReflectionHelpers.setField(session, "preferredAudioTrackId", TunerSelectionPolicy.trackIdForAudio(selection.audio!!))
             ReflectionHelpers.setField(session, "latestLiveSnapshot", registeredAudioSnapshot(selection, next))

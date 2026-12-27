@@ -16,6 +16,14 @@
 - PAT改版で失効した意味factだけを現PATに対応する同一完成PMTの再送から再構築する。PMT trackerの版・同版矛盾の証拠と通常反復の重複抑止は維持する。実CRC付きPAT/PMTで旧版、同一再送、矛盾、新版回復を照合する。同じTSのPAT改版で失効した取得済み対応だけを再送の復元対象とし、別TSへの波及、未取得TSの改版、対応消失後の再追加を対照する。
 - VTS host adapterも製品と同じ診断付きsection受理入口を呼び、診断結果を要求しない単体試験用の短縮入口は試験時だけコンパイルする。
 
+# 2026-12-26 ライブ制御用snapshotのEIT抽出
+
+- 現局のEITと全局のactual p/fを同じ受信版から抽出し、他局scheduleのeventをJNI変換しない。他局scheduleの保持、全量snapshot、サービス・CA意味事実は変更しない。選択範囲をRust試験で検査する。
+
+# 2026-12-26 SI snapshotの同期範囲と放送時刻取得を縮小する
+
+- 既存mutex内で同一時点の所有値を確定後、DTOとJNI objectの構築を同期範囲外で行う。全量snapshot内の重複collector state取得を除去する。完成PMT照合と登録snapshotを同一transactionにし、時計専用入口は既存DTOだけを返す。実JNIの関連試験を追加。製品Soong・実機は未確認。
+
 # 2026-12-26 早期再生のPAT帰属、NIT未完成診断と構造検査を是正
 
 - 現collectionのPATのTSIDが一意の場合だけSDT未完成での早期開始根拠を渡す。完成NITのservice_type未解決をNIT欠落と区別する。NIT構造検査は既存のdescriptor loop検査の結果を診断と版採用で共用する。

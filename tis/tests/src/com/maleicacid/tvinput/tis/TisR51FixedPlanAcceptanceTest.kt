@@ -387,7 +387,7 @@ class TisR51FixedPlanAcceptanceTest {
             }
         val uri = android.net.Uri.parse("content://android.media.tv/channel/1")
         NativeAribSiParser().use { parser ->
-            val baseline = parser.livePlaybackSnapshot().programs
+            val baseline = parser.publicationSnapshotReader().invoke().programs
             for (timing in listOf(0L to event.durationMillis, event.startTimeMillis to 0L)) {
                 val present =
                     event.copy(
@@ -657,7 +657,7 @@ class TisR51FixedPlanAcceptanceTest {
     @Test
     fun livePolicyRejectsUnresolvedCaUnknownServiceAndDeliveryMismatch() {
         NativeAribSiParser().use { parser ->
-            val initial = parser.livePlaybackSnapshot()
+            val initial = parser.publicationSnapshotReader().invoke()
             val clear = semanticFacts().let { it.copy(smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_T)) }
 
             fun snapshot(facts: ServiceSemanticFacts) =
@@ -747,7 +747,7 @@ class TisR51FixedPlanAcceptanceTest {
                 }
             }
         NativeAribSiParser().use { parser ->
-            val unobserved = parser.livePlaybackSnapshot().programs
+            val unobserved = parser.publicationSnapshotReader().invoke().programs
             val following =
                 event.copy(
                     eventId = 2,
@@ -2252,16 +2252,17 @@ class TisR51FixedPlanAcceptanceTest {
 
     @Test fun videoHeaderMetadataIsProjectedIntoCurrentProgramRecord() {
         val info = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1280, 720)
+        val observed = aribEvent()
+        check(ProgramVideoMetadataPolicy.eventContainsTime(observed, key, 1_700_000_000_100L))
+        val identity = checkNotNull(observed.stableIdentity)
+        val observation = mapOf(identity to ProgramVideoMetadataPolicy.Observation(1_700_000_000_000L, info))
         val records =
-            ProgramVideoMetadataPolicy.currentProgramsWithMetadata(
+            EventModelMapper().toProgramRecords(
+                listOf(aribEvent()),
                 profile = SiDiscoveryProfile.ISDB_T,
-                events = listOf(aribEvent()),
-                serviceKey = key,
-                nowMillis = 1_700_000_000_100L,
-                info = info,
                 semanticFactsByServiceKey = mapOf(key to semanticFacts()),
             )
-        val record = records.single()
+        val record = ProgramVideoMetadataPolicy.merge(records, observation).single()
         check(record.videoWidth == 1280)
         check(record.videoHeight == 720)
         check(record.videoFormat == "video/avc")
@@ -2271,16 +2272,25 @@ class TisR51FixedPlanAcceptanceTest {
 
     @Test fun videoHeaderMetadataIgnoresNonCurrentEvent() {
         val info = PlaybackPipeline.VideoFormatInfo(0x1b, "video/avc", 1280, 720)
+        val old = aribEvent().copy(startTimeMillis = 1_600_000_000_000L)
+        check(!ProgramVideoMetadataPolicy.eventContainsTime(old, key, 1_700_000_000_100L))
+        check(ProgramVideoMetadataPolicy.eventContainsTime(old, key, 1_600_000_000_100L))
+        check(!ProgramVideoMetadataPolicy.eventContainsTime(old, otherKey, 1_600_000_000_100L))
+        check(!ProgramVideoMetadataPolicy.eventContainsTime(old, key, 1_600_001_800_000L))
+        val observation =
+            mapOf(checkNotNull(old.stableIdentity) to ProgramVideoMetadataPolicy.Observation(1_600_000_000_000L, info))
+        val current = aribEvent()
+        check(current.stableIdentity == old.stableIdentity)
+        check(ProgramVideoMetadataPolicy.eventContainsTime(current, key, 1_700_000_000_100L))
         val records =
-            ProgramVideoMetadataPolicy.currentProgramsWithMetadata(
+            EventModelMapper().toProgramRecords(
+                listOf(current),
                 profile = SiDiscoveryProfile.ISDB_T,
-                events = listOf(aribEvent().copy(startTimeMillis = 1_600_000_000_000L)),
-                serviceKey = key,
-                nowMillis = 1_700_000_000_100L,
-                info = info,
                 semanticFactsByServiceKey = mapOf(key to semanticFacts()),
             )
-        check(records.isEmpty())
+        val record = records.single()
+        check(record.videoWidth == null && record.videoHeight == null && record.videoFormat == null)
+        check(ProgramVideoMetadataPolicy.merge(records, observation) == records)
     }
 
     @Test fun cs110SelectorNoneRejectsTsidAndRelative() {
