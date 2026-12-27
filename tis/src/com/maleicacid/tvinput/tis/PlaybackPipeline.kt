@@ -1113,7 +1113,10 @@ class PlaybackPipeline(
             val pendingCapacityLoss = AtomicLong(-1L)
             val isHevcVideo = !isAudio && stream.streamType == VideoCodecKind.HEVC.streamType
             val isMpeg2Video = !isAudio && stream.streamType == VideoCodecKind.MPEG2.streamType
-            val fenceOnCapacityLoss = isHevcVideo || isMpeg2Video
+            val isMpegAudio =
+                isAudio && (stream.streamType == AudioCodecKind.MPEG1.streamType || stream.streamType == AudioCodecKind.MPEG2.streamType)
+            val resetHeaderOnLoss = isMpeg2Video || isMpegAudio
+            val fenceOnCapacityLoss = isHevcVideo || resetHeaderOnLoss
             // MediaEventは個別に解放できる。flush実行中は閉じ、成功後だけ次の受付へ進む。
             val inputIdentity = AtomicReference(Any())
             // 同じ入力世代で重複するOVERFLOW通知は、次の有効sampleまで一度のflushへ集約する。
@@ -1127,15 +1130,15 @@ class PlaybackPipeline(
                 acceptedIdentity: Any?,
             ) {
                 val rejectedAt = SystemClock.elapsedRealtime()
-                // HEVCは既存の停止を維持。MPEG-2は旧受付だけを失効させ、ownerの探査リセット完了まで受付を止める。
+                // HEVCは既存の停止を維持。MPEG-2 Video / MPEG Audioは旧受付を失効させ、ownerの探査リセット完了まで受付を止める。
                 if (isHevcVideo) inputIdentity.set(null)
-                if (isMpeg2Video && inputIdentity.get() !== acceptedIdentity) return
+                if (resetHeaderOnLoss && inputIdentity.get() !== acceptedIdentity) return
                 if (!pendingCapacityLoss.compareAndSet(-1L, rejectedAt)) return
-                if (isMpeg2Video) inputIdentity.compareAndSet(acceptedIdentity, Any())
+                if (resetHeaderOnLoss) inputIdentity.compareAndSet(acceptedIdentity, Any())
                 enqueuePlaybackControl {
                     if (isHevcVideo) inputIdentity.set(null)
                     val firstRejectedAt =
-                        if (isMpeg2Video) pendingCapacityLoss.get() else pendingCapacityLoss.getAndSet(-1L)
+                        if (resetHeaderOnLoss) pendingCapacityLoss.get() else pendingCapacityLoss.getAndSet(-1L)
                     try {
                         val current =
                             filterGeneration == playbackGeneration && !released.get() &&
@@ -1145,7 +1148,7 @@ class PlaybackPipeline(
                                 ?.inputAdmissionRejected(firstRejectedAt)
                         }
                     } finally {
-                        if (isMpeg2Video) pendingCapacityLoss.set(-1L)
+                        if (resetHeaderOnLoss) pendingCapacityLoss.set(-1L)
                     }
                 }
             }
@@ -1226,8 +1229,8 @@ class PlaybackPipeline(
                                                         } else if (isHevcVideo) {
                                                             inputIdentity.set(null)
                                                             targetVideoDecoder?.failHevcInputLoss("MEDIA_EVENT_MATERIALIZATION_FAILED")
-                                                        } else if (isMpeg2Video) {
-                                                            targetVideoDecoder?.discardUnconfiguredMpeg2Input()
+                                                        } else if (isMpeg2Video || (isMpegAudio && sample == MediaSampleResult.InputLost)) {
+                                                            target?.discardUnconfiguredHeaderInput()
                                                         }
                                                     }
                                                     continue
@@ -1254,7 +1257,9 @@ class PlaybackPipeline(
                                         }
                                     }
                                 }.onFailure { error ->
-                                    if (isMpeg2Video) targetVideoDecoder?.discardUnconfiguredMpeg2Input()
+                                    if (resetHeaderOnLoss) {
+                                        (if (isAudio) targetAudioDecoder else targetVideoDecoder)?.discardUnconfiguredHeaderInput()
+                                    }
                                     if (isAudio) {
                                         logAudioUnavailable(PlaybackUnavailableReason.AUDIO_UNAVAILABLE, error.message.orEmpty())
                                     } else {
@@ -2245,7 +2250,7 @@ class PlaybackPipeline(
                     } else if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
                         failHevcInputLoss("SAMPLE_TOO_LARGE size=${sample.size}")
                     } else {
-                        discardUnconfiguredMpeg2Input()
+                        discardUnconfiguredHeaderInput()
                     }
                     return
                 }
@@ -2300,7 +2305,7 @@ class PlaybackPipeline(
                 failHevcInputLoss(detail)
                 return
             }
-            discardUnconfiguredMpeg2Input()
+            discardUnconfiguredHeaderInput()
             val nowMs = SystemClock.elapsedRealtime()
             val startedAtMs = backpressureStartedAtMs ?: nowMs.also { backpressureStartedAtMs = it }
             val deadlineMs =
@@ -2910,7 +2915,7 @@ class PlaybackPipeline(
                 failHevcInputLoss("OWNER_INPUT_FULL rejectedAtMs=$rejectedAtMs")
                 return
             }
-            discardUnconfiguredMpeg2Input()
+            discardUnconfiguredHeaderInput()
             val nowMs = SystemClock.elapsedRealtime()
             val startedAtMs = backpressureStartedAtMs ?: rejectedAtMs.also { backpressureStartedAtMs = it }
             val deadlineMs =
@@ -2928,9 +2933,11 @@ class PlaybackPipeline(
 
         fun hasConfiguredCodec(): Boolean = codec != null
 
-        // 実入力を失った時点で未構成MPEG-2の連続末尾は再利用できない。
-        fun discardUnconfiguredMpeg2Input() {
-            if (codec == null && configurationProbeKind == CodecHeaderProbe.Kind.MPEG2_VIDEO) {
+        // 実入力を失った時点で未構成MPEG-2 Video / MPEG Audioの連続末尾は再利用できない。
+        fun discardUnconfiguredHeaderInput() {
+            if (codec == null &&
+                (configurationProbeKind == CodecHeaderProbe.Kind.MPEG2_VIDEO || configurationProbeKind == CodecHeaderProbe.Kind.MPEG_AUDIO)
+            ) {
                 clearPending()
                 configurationProbe.reset()
             }
