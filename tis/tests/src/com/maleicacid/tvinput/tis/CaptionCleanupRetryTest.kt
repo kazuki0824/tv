@@ -55,7 +55,7 @@ class CaptionCleanupRetryTest {
                 shutdown = { order += "停止" },
             )
             check(epoch.get() == -1L)
-            check(order == listOf("解放", "表示消去", "停止"))
+            check(order == listOf("表示消去", "解放", "停止"))
         }
     }
 }
