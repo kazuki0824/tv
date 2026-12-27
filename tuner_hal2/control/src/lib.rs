@@ -808,6 +808,29 @@ where
         Ok(group_id)
     }
 
+    fn update_group_value_locked(
+        state: &mut WorkerRuntimeReaperPendingState<K, V>,
+        group_id: u64,
+        value: V,
+    ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
+        let keys = state.groups.get(&group_id).cloned().ok_or_else(|| {
+            maleicacid_tuner_hal2_common::HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                "ワーカー回収予約グループが見つかりません",
+            )
+        })?;
+        if keys.iter().any(|key| !state.entries.contains_key(key)) {
+            return Err(maleicacid_tuner_hal2_common::HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                "ワーカー回収予約キーが見つかりません",
+            ));
+        }
+        for key in keys {
+            state.entries.insert(key, value.clone());
+        }
+        Ok(())
+    }
+
     fn release_group(&self, group_id: u64) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
         let mut state = self.lock_state()?;
         let keys = state.groups.remove(&group_id).ok_or_else(|| {
@@ -921,6 +944,18 @@ type WorkerReaperRunner<K, V, J> =
     dyn Fn(J, WorkerRuntimeReaperPending<K, V>, WorkerContext) + Send + Sync + 'static;
 type WorkerReaperContinuationRunner<K, V, J> =
     dyn Fn(J, WorkerRuntimeReaperPending<K, V>, WorkerContext) -> Option<J> + Send + Sync + 'static;
+
+type WorkerReaperReservationRunner<K, V, J> = dyn Fn(
+        J,
+        WorkerRuntimeReaperPending<K, V>,
+        WorkerContext,
+        WorkerRuntimeReaperReservation<K, V>,
+    ) -> Result<
+        Option<(J, WorkerRuntimeReaperReservation<K, V>)>,
+        maleicacid_tuner_hal2_common::HalError,
+    > + Send
+    + Sync
+    + 'static;
 
 impl WorkerRuntime<()> {
     pub fn retain_cleanup<T>(value: T) -> WorkerRuntimeCleanup<T> {
@@ -1076,6 +1111,20 @@ impl WorkerRuntime<()> {
         )
     }
 
+    /// 既存lane上で物理回収し、必要なとき同じ予約を呼出元へ返す。
+    pub fn start_reaper_queue_with_reservation<K, V, J>(
+        capacity: usize,
+        thread_prefix: &'static str,
+        runner: std::sync::Arc<WorkerReaperReservationRunner<K, V, J>>,
+    ) -> Result<WorkerRuntimeReaperQueue<K, V, J>, maleicacid_tuner_hal2_common::HalError>
+    where
+        K: Ord + Clone + Send + 'static,
+        V: Clone + Send + 'static,
+        J: Send + 'static,
+    {
+        WorkerRuntimeReaperQueue::start_owned(capacity, capacity.clamp(1, 2), thread_prefix, runner)
+    }
+
     pub fn supervisor<K, A, R>(
         capacity: usize,
         deadline: std::time::Duration,
@@ -1105,6 +1154,7 @@ pub struct WorkerRuntimeReaperReservation<K: Ord + Clone, V: Clone> {
     pending: WorkerRuntimeReaperPending<K, V>,
     group_id: u64,
     transferred: bool,
+    retain_on_panic: bool,
 }
 
 impl<K, V> WorkerRuntimeReaperReservation<K, V>
@@ -1118,22 +1168,7 @@ where
         value: V,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
         let mut state = self.pending.lock_state()?;
-        let keys = state.groups.get(&self.group_id).cloned().ok_or_else(|| {
-            maleicacid_tuner_hal2_common::HalError::internal(
-                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                "ワーカー回収予約グループが見つかりません",
-            )
-        })?;
-        if keys.iter().any(|key| !state.entries.contains_key(key)) {
-            return Err(maleicacid_tuner_hal2_common::HalError::internal(
-                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                "ワーカー回収予約キーが見つかりません",
-            ));
-        }
-        for key in keys {
-            state.entries.insert(key, value.clone());
-        }
-        Ok(())
+        WorkerRuntimeReaperPending::update_group_value_locked(&mut state, self.group_id, value)
     }
 
     fn release(mut self) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
@@ -1150,16 +1185,18 @@ where
 
 impl<K: Ord + Clone, V: Clone> Drop for WorkerRuntimeReaperReservation<K, V> {
     fn drop(&mut self) {
-        if !self.transferred {
-            if let Err(error) = self.pending.release_group(self.group_id) {
-                self.pending.failure.record_failure(
-                    maleicacid_tuner_hal2_common::HalError::composed_failure(
-                        "未投入のワーカー回収予約を返却できません",
-                        maleicacid_tuner_hal2_common::HalError::WorkerReaperUnavailable,
-                        error,
-                    ),
-                );
-            }
+        // laneの異常終端時は既存回収義務を保留したまま、上位の終端診断へ委ねる。
+        if self.transferred || (self.retain_on_panic && std::thread::panicking()) {
+            return;
+        }
+        if let Err(error) = self.pending.release_group(self.group_id) {
+            self.pending.failure.record_failure(
+                maleicacid_tuner_hal2_common::HalError::composed_failure(
+                    "未投入のワーカー回収予約を返却できません",
+                    maleicacid_tuner_hal2_common::HalError::WorkerReaperUnavailable,
+                    error,
+                ),
+            );
         }
     }
 }
@@ -1208,6 +1245,24 @@ where
         thread_prefix: &'static str,
         runner: std::sync::Arc<WorkerReaperContinuationRunner<K, V, J>>,
     ) -> Result<Self, maleicacid_tuner_hal2_common::HalError> {
+        let runner: std::sync::Arc<WorkerReaperReservationRunner<K, V, J>> =
+            std::sync::Arc::new(move |job, pending, context, reservation| {
+                if let Some(continuation) = runner(job, pending, context) {
+                    Ok(Some((continuation, reservation)))
+                } else {
+                    reservation.release()?;
+                    Ok(None)
+                }
+            });
+        Self::start_owned(capacity, lane_count, thread_prefix, runner)
+    }
+
+    fn start_owned(
+        capacity: usize,
+        lane_count: usize,
+        thread_prefix: &'static str,
+        runner: std::sync::Arc<WorkerReaperReservationRunner<K, V, J>>,
+    ) -> Result<Self, maleicacid_tuner_hal2_common::HalError> {
         // 受付数は予約groupが一元管理する。継続時は同じgroupを保持する。
         let (sender, receiver) = std::sync::mpsc::channel();
         let sender = std::sync::Arc::new(sender);
@@ -1235,23 +1290,30 @@ where
                         Ok(queued) => queued,
                         Err(_) => return Ok(()),
                     };
-                    if let Some(continuation) = runner(job, pending.clone(), context.clone()) {
+                    let reservation = WorkerRuntimeReaperReservation {
+                        pending: pending.clone(),
+                        group_id,
+                        transferred: false,
+                        retain_on_panic: true,
+                    };
+                    if let Some((continuation, reservation)) =
+                        runner(job, pending.clone(), context.clone(), reservation)?
+                    {
                         if let Some(sender) = weak_sender.upgrade() {
                             sender
                                 .send(WorkerRuntimeReaperQueuedJob {
                                     job: continuation,
-                                    group_id,
+                                    group_id: reservation.group_id,
                                 })
                                 .map_err(|_| {
                                     maleicacid_tuner_hal2_common::HalError::WorkerReaperUnavailable
                                 })?;
+                            reservation.transfer();
                         } else {
                             // 最後のqueue ownerが消滅した。worker自体を追加せず終了する。
-                            pending.release_group(group_id)?;
+                            reservation.release()?;
                             return Ok(());
                         }
-                    } else {
-                        pending.release_group(group_id)?;
                     }
                 },
                 move |terminal| failure.record_terminal(terminal),
@@ -1281,6 +1343,7 @@ where
             pending: self.pending.clone(),
             group_id,
             transferred: false,
+            retain_on_panic: false,
         })
     }
 
@@ -1369,6 +1432,26 @@ where
             }
         };
         self.enqueue_with_reservation(job, reservation)
+    }
+
+    /// 既存グループの所有権と容量を維持したまま全キーの分類を変更する。
+    pub fn update_pending_group_value(
+        &self,
+        key: &K,
+        value: V,
+    ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
+        let mut state = self.pending.lock_state()?;
+        let group_id = state
+            .groups
+            .iter()
+            .find_map(|(id, keys)| keys.contains(key).then_some(*id))
+            .ok_or_else(|| {
+                maleicacid_tuner_hal2_common::HalError::internal(
+                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                    "ワーカー回収予約グループが見つかりません",
+                )
+            })?;
+        WorkerRuntimeReaperPending::update_group_value_locked(&mut state, group_id, value)
     }
 
     pub fn pending_value(
