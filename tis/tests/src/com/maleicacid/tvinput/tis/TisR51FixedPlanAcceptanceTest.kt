@@ -2216,18 +2216,20 @@ class TisR51FixedPlanAcceptanceTest {
         val store = FakeStore()
         val writer = TvProviderWriter("input.test", store, testOnly = true)
         check(
-            writer.upsertChannels(
-                listOf(
-                    ChannelRecord(
-                        target,
-                        1,
-                        "101",
-                        "試験局",
-                        FrequencyHz(473_142_857L),
-                        casFactsCanonicalJson = testCasFacts(),
+            writer
+                .upsertChannels(
+                    listOf(
+                        ChannelRecord(
+                            target,
+                            1,
+                            "101",
+                            "試験局",
+                            FrequencyHz(473_142_857L),
+                            casFactsCanonicalJson = testCasFacts(),
+                        ),
                     ),
-                ),
-            ).failures.isEmpty(),
+                ).failures
+                .isEmpty(),
         )
         NativeAribSiParser().use { parser ->
             parser.setDiscoveryProfile(SiDiscoveryProfile.ISDB_T)
@@ -2240,6 +2242,7 @@ class TisR51FixedPlanAcceptanceTest {
             val start = initial.events.single().startTimeMillis
             check(initial.updateWindows.map { it.windowStartMillis } == listOf(start))
             publishWindowFixture(coordinator, initial, target)
+            check(storedWindowEventIds(store) == setOf(10))
             val gap =
                 program(target).copy(
                     eventId = 20,
@@ -2249,8 +2252,8 @@ class TisR51FixedPlanAcceptanceTest {
                     source = program(target).source.copy(tableId = 0x50),
                 )
             check(writer.upsertPrograms(listOf(gap)).failures.isEmpty())
-            projectLayerTransition(parser, coordinator, target, start, publishIntermediate)
-            check(store.programs.values.map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }.toSet() == setOf(11, 20))
+            projectLayerTransition(parser, coordinator, start, publishIntermediate, store)
+            check(storedWindowEventIds(store) == setOf(11, 20))
         }
     }
 
@@ -2265,22 +2268,25 @@ class TisR51FixedPlanAcceptanceTest {
     private fun projectLayerTransition(
         parser: NativeAribSiParser,
         coordinator: ProgramPublishCoordinator,
-        target: ServiceKey,
         start: Long,
         publishIntermediate: Boolean,
+        store: FakeStore,
     ) {
         ingestWindowFixture(parser, TsPid.EIT, "4ef01b0001c300017fe07fe0014e000cee001200000030008000c08e9b42")
         ingestWindowFixture(parser, TsPid.EIT, "4ef00f0001c301017fe07fe0014e66133881")
         ingestWindowFixture(parser, TsPid.L_EIT, "4ef00f0001c300017fe07fe0014e3db2e44b")
         val incomplete = parser.takeProgramPublishSnapshot()
+        val target = incomplete.events.single().serviceKey
         check(incomplete.events.single().eventId == 12)
         check(incomplete.updateWindows.isEmpty())
         publishWindowFixture(coordinator, incomplete, target)
+        check(storedWindowEventIds(store) == setOf(10, 12, 20))
         if (publishIntermediate) {
             ingestWindowFixture(parser, TsPid.L_EIT, "4ef00f0001c301017fe07fe0014e66133881")
             val complete = parser.takeProgramPublishSnapshot()
             check(complete.updateWindows.map { it.windowStartMillis } == listOf(start, start + 7_200_000L))
             publishWindowFixture(coordinator, complete, target)
+            check(storedWindowEventIds(store) == setOf(12, 20))
         }
         ingestWindowFixture(parser, TsPid.EIT, "4ef01b0001c500017fe07fe0014e000bee0011000000300080005dbfc63e")
         ingestWindowFixture(parser, TsPid.EIT, "4ef00f0001c501017fe07fe0014e4392febb")
@@ -2292,9 +2298,15 @@ class TisR51FixedPlanAcceptanceTest {
             } else {
                 listOf(start, start + 3_600_000L, start + 7_200_000L)
             }
-        check(final.updateWindows.map { it.windowStartMillis to it.windowEndMillis } == starts.map { it to it + 1_800_000L })
+        val expected = starts.map { it to it + 1_800_000L }
+        check(final.updateWindows.map { it.windowStartMillis to it.windowEndMillis } == expected)
         publishWindowFixture(coordinator, final, target)
     }
+
+    private fun storedWindowEventIds(store: FakeStore): Set<Int> =
+        store.programs.values
+            .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+            .toSet()
 
     private fun ingestWindowFixture(
         parser: NativeAribSiParser,
@@ -2313,11 +2325,12 @@ class TisR51FixedPlanAcceptanceTest {
         val result =
             coordinator.publishWithUpdates(
                 mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
-                allPrograms = EventModelMapper().toProgramRecords(
-                    snapshot.events,
-                    snapshot.discoveryProfile,
-                    snapshot.semanticFactsByServiceKey,
-                ),
+                allPrograms =
+                    EventModelMapper().toProgramRecords(
+                        snapshot.events,
+                        snapshot.discoveryProfile,
+                        snapshot.semanticFactsByServiceKey,
+                    ),
                 updateWindows = snapshot.updateWindows.map(ProgramPublishCoordinator::EpgUpdateWindow),
                 allowedServiceKeys = setOf(target),
             )
