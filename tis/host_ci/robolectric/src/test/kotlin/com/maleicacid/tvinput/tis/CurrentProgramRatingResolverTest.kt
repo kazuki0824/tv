@@ -137,7 +137,7 @@ class CurrentProgramRatingResolverTest {
     }
 
     @Test
-    fun firstCompatibleCurrentRowWinsWithoutReadingLaterMalformedRow() {
+    fun malformedRowsDoNotDisplaceFirstCompatibleCurrentRow() {
         val key = ServiceKey(4, 1, 1)
         val valid = programData(key, 21)
         val storedRating = "com.android.tv/ISDB/ISDB_18"
@@ -149,7 +149,7 @@ class CurrentProgramRatingResolverTest {
                 addRow(arrayOf(4L, null, 900L, 1_100L, null, valid))
                 addRow(arrayOf(3L, 21, 900L, 1_000L, null, valid))
                 addRow(arrayOf(2L, 21, 900L, 1_100L, storedRating, valid))
-                // 先頭の適格行を選んだら後続行は評価しない。
+                // 次順位を照合する際も不正な後続行で現在行の選択を失わない。
                 addRow(arrayOf(1L, "invalid-event-id", 800L, 1_200L, null, valid))
             }
         val channel = TvContract.buildChannelUri(7L)

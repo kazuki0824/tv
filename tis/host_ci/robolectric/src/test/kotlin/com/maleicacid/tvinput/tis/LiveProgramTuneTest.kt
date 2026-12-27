@@ -1218,6 +1218,54 @@ class LiveProgramTuneTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun currentPfMovementRetainsScheduleCompetitorRegardlessOfRowOrder() {
+        for (table in listOf(0x4e, 0x4f)) {
+            for (otherStartMinutes in listOf(-5L, -16L)) {
+                verifyCurrentRatingPublication("ISDB_18", "UNKNOWN", "BLOCKED", "ISDB_18") { original, now ->
+                    val saved = original.copy(source = original.source.copy(tableId = table))
+                    val otherStart = now + otherStartMinutes * 60_000L
+                    val other = ratingEvent(original, original.eventId + 1, otherStart, now + 300_000L, 15)
+                    val moved = ratingEvent(saved, saved.eventId, now - 1_320_000L, now - 120_000L, 3)
+                    listOf(saved to "ISDB_6", other to "ISDB_18") to listOf(moved)
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun rejectedHighestScheduleFallsBackToAcceptedCurrentCandidate() {
+        for (overlapsPf in listOf(true, false)) {
+            for (hasRating in listOf(true, false)) {
+                verifyCurrentRatingPublication(
+                    blockedRating = "ISDB_18",
+                    before = if (overlapsPf) "UNKNOWN" else "ALLOWED",
+                    after = if (overlapsPf) "BLOCKED" else "ALLOWED",
+                    currentRating =
+                        if (overlapsPf) {
+                            "ISDB_18"
+                        } else if (hasRating) {
+                            "ISDB_6"
+                        } else {
+                            "UNRATED"
+                        },
+                ) { original, now ->
+                    val future =
+                        ratingEvent(original, original.eventId + 2, now + 600_000L, now + 1_800_000L, 3)
+                            .let { it.copy(source = it.source.copy(tableId = 0x4e)) }
+                    val lower = ratingEvent(original, original.eventId, now - 240_000L, now + 360_000L, 15)
+                    val end = now + if (overlapsPf) 1_080_000L else 540_000L
+                    val higher =
+                        ratingEvent(original, original.eventId + 1, now - 120_000L, end, 3)
+                            .let {
+                                if (hasRating) it else it.copy(descriptors = it.descriptors.copy(parentalRatings = emptyList()))
+                            }
+                    listOf(future to "ISDB_6") to listOf(lower, higher)
+                }
+            }
+        }
+    }
+
     private fun ratingEvent(
         original: AribEvent,
         eventId: Int,
