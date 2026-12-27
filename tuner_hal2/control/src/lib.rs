@@ -638,9 +638,14 @@ impl<T> WorkerRuntime<T> {
     }
 }
 
+struct WorkerRuntimeReaperGroup<K> {
+    keys: Vec<K>,
+    submission_update_pending: bool,
+}
+
 struct WorkerRuntimeReaperPendingState<K, V> {
     entries: std::collections::BTreeMap<K, V>,
-    groups: std::collections::BTreeMap<u64, Vec<K>>,
+    groups: std::collections::BTreeMap<u64, WorkerRuntimeReaperGroup<K>>,
     next_group_id: u64,
     capacity: usize,
 }
@@ -802,7 +807,13 @@ where
             state.entries.insert(key.clone(), value);
             keys.push(key);
         }
-        state.groups.insert(group_id, keys);
+        state.groups.insert(
+            group_id,
+            WorkerRuntimeReaperGroup {
+                keys,
+                submission_update_pending: false,
+            },
+        );
         Ok(group_id)
     }
 
@@ -816,14 +827,15 @@ where
                 "ワーカー回収予約グループIDを発行できません",
             )
         })?;
-        let keys = state.groups.remove(&group_id).ok_or_else(|| {
+        let mut group = state.groups.remove(&group_id).ok_or_else(|| {
             maleicacid_tuner_hal2_common::HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
                 "ワーカー回収予約グループが見つかりません",
             )
         })?;
         state.next_group_id = following;
-        state.groups.insert(next, keys);
+        group.submission_update_pending = true;
+        state.groups.insert(next, group);
         Ok(next)
     }
 
@@ -831,34 +843,46 @@ where
         state: &mut WorkerRuntimeReaperPendingState<K, V>,
         group_id: u64,
         value: V,
+        from_submission: bool,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
-        let keys = state.groups.get(&group_id).cloned().ok_or_else(|| {
+        let group = state.groups.get_mut(&group_id).ok_or_else(|| {
             maleicacid_tuner_hal2_common::HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
                 "ワーカー回収予約グループが見つかりません",
             )
         })?;
-        if keys.iter().any(|key| !state.entries.contains_key(key)) {
+        if from_submission && !group.submission_update_pending {
+            return Err(maleicacid_tuner_hal2_common::HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                "ワーカー回収の投入用変更票は失効しています",
+            ));
+        }
+        if group
+            .keys
+            .iter()
+            .any(|key| !state.entries.contains_key(key))
+        {
             return Err(maleicacid_tuner_hal2_common::HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
                 "ワーカー回収予約キーが見つかりません",
             ));
         }
-        for key in keys {
-            state.entries.insert(key, value.clone());
+        for key in &group.keys {
+            state.entries.insert(key.clone(), value.clone());
         }
+        group.submission_update_pending = false;
         Ok(())
     }
 
     fn release_group(&self, group_id: u64) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
         let mut state = self.lock_state()?;
-        let keys = state.groups.remove(&group_id).ok_or_else(|| {
+        let group = state.groups.remove(&group_id).ok_or_else(|| {
             maleicacid_tuner_hal2_common::HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
                 "ワーカー回収予約グループは保留中ではありません",
             )
         })?;
-        for key in keys {
+        for key in group.keys {
             state.entries.remove(&key);
         }
         Ok(())
@@ -919,7 +943,7 @@ where
         let group_id = state
             .groups
             .iter()
-            .find_map(|(id, keys)| keys.contains(anchor).then_some(*id))
+            .find_map(|(id, group)| group.keys.contains(anchor).then_some(*id))
             .ok_or_else(|| {
                 maleicacid_tuner_hal2_common::HalError::internal(
                     maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
@@ -932,7 +956,7 @@ where
                 "回収委譲先の予約グループが消失しました",
             )
         })?;
-        group.push(key.clone());
+        group.keys.push(key.clone());
         state.entries.insert(key, value);
         Ok(true)
     }
@@ -1190,7 +1214,12 @@ pub struct WorkerRuntimeReaperGroupUpdate<K, V> {
 impl<K: Ord + Clone, V: Clone> WorkerRuntimeReaperGroupUpdate<K, V> {
     pub fn update(self, value: V) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
         let mut state = self.pending.lock_state()?;
-        WorkerRuntimeReaperPending::update_group_value_locked(&mut state, self.group_id, value)
+        WorkerRuntimeReaperPending::update_group_value_locked(
+            &mut state,
+            self.group_id,
+            value,
+            true,
+        )
     }
 }
 
@@ -1199,7 +1228,7 @@ where
     K: Ord + Clone,
     V: Clone,
 {
-    /// 未投入の同一予約グループの値だけを変更する。容量と所有者は変えない。
+    /// 同一予約グループの値を変更し、以前の投入用変更票を失効させる。容量と所有者は変えない。
     /// ```compile_fail
     /// use maleicacid_tuner_hal2_control_core::WorkerRuntimeReaperReservation;
     /// fn mint(reservation: &mut WorkerRuntimeReaperReservation<u32, u32>) {
@@ -1211,7 +1240,12 @@ where
         value: V,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
         let mut state = self.pending.lock_state()?;
-        WorkerRuntimeReaperPending::update_group_value_locked(&mut state, self.group_id, value)
+        WorkerRuntimeReaperPending::update_group_value_locked(
+            &mut state,
+            self.group_id,
+            value,
+            false,
+        )
     }
 
     fn release(mut self) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
@@ -2611,8 +2645,9 @@ mod tests {
         let runner = Arc::new(
             move |attempt: u32,
                   _context: WorkerContext,
-                  reservation: WorkerRuntimeReaperReservation<u32, u32>| {
+                  mut reservation: WorkerRuntimeReaperReservation<u32, u32>| {
                 if attempt == 0 {
+                    reservation.update_group_value(22)?;
                     first_tx.send(()).unwrap();
                     Ok(Some((1, reservation)))
                 } else {
@@ -2629,9 +2664,11 @@ mod tests {
             runner,
         )
         .unwrap();
-        queue.enqueue_reserved(0, [(7, 7)]).unwrap();
+        let reservation = queue.reserve_pending([(7, 7)]).unwrap();
+        let update = queue.enqueue_with_reservation(0, reservation).unwrap();
         first_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert_eq!(queue.pending_value(&7).unwrap(), Some(7));
+        assert!(update.update(99).is_err());
+        assert_eq!(queue.pending_value(&7).unwrap(), Some(22));
         resume_tx.send(()).unwrap();
         assert!(completed_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         queue
@@ -2715,15 +2752,39 @@ mod tests {
             }),
         )
         .unwrap();
-        let reservation = queue.reserve_pending([(7u32, 11u32), (8, 11)]).unwrap();
+        for before_reenqueue in [false, true] {
+            let reservation = queue.reserve_pending([(7u32, 11u32), (8, 11)]).unwrap();
+            let stale = queue.enqueue_with_reservation((), reservation).unwrap();
+            let mut returned = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            returned.update_group_value(22).unwrap();
+            let stale = if before_reenqueue {
+                assert!(stale.update(99).is_err());
+                assert_eq!(queue.pending_value(&7).unwrap(), Some(22));
+                assert_eq!(queue.pending_value(&8).unwrap(), Some(22));
+                None
+            } else {
+                Some(stale)
+            };
+            let update = queue.enqueue_with_reservation((), returned).unwrap();
+            let returned = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            if let Some(stale) = stale {
+                assert!(stale.update(99).is_err());
+            }
+            assert_eq!(queue.pending_value(&7).unwrap(), Some(22));
+            assert_eq!(queue.pending_value(&8).unwrap(), Some(22));
+            update.update(33).unwrap();
+            assert_eq!(queue.pending_value(&7).unwrap(), Some(33));
+            assert_eq!(queue.pending_value(&8).unwrap(), Some(33));
+            queue.release_reservation(returned).unwrap();
+        }
+        let reservation = queue.reserve_pending([(7, 11), (8, 11)]).unwrap();
         let stale = queue.enqueue_with_reservation((), reservation).unwrap();
-        let mut returned = rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        returned.update_group_value(22).unwrap();
+        let returned = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let update = queue.enqueue_with_reservation((), returned).unwrap();
         let returned = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(stale.update(99).is_err());
-        assert_eq!(queue.pending_value(&7).unwrap(), Some(22));
-        assert_eq!(queue.pending_value(&8).unwrap(), Some(22));
+        assert_eq!(queue.pending_value(&7).unwrap(), Some(11));
+        assert_eq!(queue.pending_value(&8).unwrap(), Some(11));
         update.update(33).unwrap();
         assert_eq!(queue.pending_value(&7).unwrap(), Some(33));
         assert_eq!(queue.pending_value(&8).unwrap(), Some(33));
