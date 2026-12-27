@@ -1021,7 +1021,8 @@ class RealTsHalSiIntegrationTest {
                     section
                 }
             }
-        assertFalse(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(selected), selected).registrationReady)
+        val selectedPolicy = ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(selected), selected)
+        assertFalse(selectedPolicy.registrationReady)
         ReflectionHelpers.callInstanceMethod<Unit>(session, "refreshDynamicSiAndCasFilters")
         awaitLivePublication()
         val channel = TvContract.Programs.COLUMN_CHANNEL_ID

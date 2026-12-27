@@ -225,7 +225,8 @@ class NativeAribSiParserCasDiscoveryTest {
                 check(parser.ingestSection(TsPid(0x101), pmt(1)) == SiStatus.OK)
                 check(parser.ingestSection(TsPid(0x102), pmt(2)) == SiStatus.OK)
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, firstOnid, 0, listOf(firstSid))) == SiStatus.OK)
-                check(ServicePolicyEvaluator.evaluateLive(parser.liveControlSnapshot(first), first).earlyLiveInputVerified)
+                val initialDecision = ServicePolicyEvaluator.evaluateLive(parser.liveControlSnapshot(first), first)
+                check(initialDecision.earlyLiveInputVerified)
                 val supplementaryNit = nit(0x41, secondOnid, 0, listOf(firstSid, secondSid))
                 check(parser.ingestSection(TsPid.NIT, supplementaryNit) == SiStatus.OK)
                 verifySupplementarySdtDoesNotChangeEarlyInput(parser, first, secondOnid)
@@ -239,7 +240,8 @@ class NativeAribSiParserCasDiscoveryTest {
                 }
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, secondOnid, 1, emptyList())) == SiStatus.OK)
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, firstOnid, 1, listOf(1, 2))) == SiStatus.OK)
-                check(ServicePolicyEvaluator.evaluateLive(parser.liveControlSnapshot(first), first).earlyLiveInputVerified)
+                val recoveredDecision = ServicePolicyEvaluator.evaluateLive(parser.liveControlSnapshot(first), first)
+                check(recoveredDecision.earlyLiveInputVerified)
                 // other補完が残っていても現局のactual所属が一意なら早期入力できる。
                 check(parser.ingestSection(TsPid.NIT, nit(0x41, secondOnid, 1, emptyList())) == SiStatus.OK)
                 val recovered = parser.publicationSnapshotReader().invoke()
