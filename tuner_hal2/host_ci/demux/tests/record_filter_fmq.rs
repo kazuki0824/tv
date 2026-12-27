@@ -756,6 +756,47 @@ fn recording_avc_two_real_access_units_use_pts_of_first_image_only() {
 }
 
 #[test]
+fn recording_avc_pts_survives_every_access_unit_split() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    let au = [AVC_AU_PREFIX.as_slice(), AVC_SINGLE_SLICE.as_slice()].concat();
+    assert_eq!(au.len(), 57);
+    for split in 0..=au.len() {
+        let mut demux = record_demux(RecordIndexSettings {
+            ts_index_mask: 0,
+            sc_index_type: RECORD_SC_TYPE_SC_AVC,
+            sc_index_mask: AVC_SC_I_SLICE,
+        });
+        let mut payload = video_pes(0, Some(7));
+        assert_eq!(payload.len(), 14);
+        payload.extend_from_slice(&au[..split]);
+        let first = payload_packet(0, true, &payload);
+        let mut observed = record_events(&mut demux, &first);
+        let mut recorded = first.to_vec();
+        if split < au.len() {
+            let second = payload_packet(1, false, &au[split..]);
+            observed.extend(record_events(&mut demux, &second));
+            recorded.extend_from_slice(&second);
+        }
+        let idr_start = AVC_AU_PREFIX.len();
+        let expected_offset = if split <= idr_start {
+            2 * 188 - (au.len() - idr_start)
+        } else {
+            188 - split + idr_start
+        };
+        assert_eq!(
+            observed
+                .iter()
+                .map(|index| (index.byte_number, index.pts))
+                .collect::<Vec<_>>(),
+            [(expected_offset as i64, 7)],
+            "split={split}"
+        );
+        assert!(demux.take_ready_filter_events().unwrap().is_empty());
+        assert_eq!(host_ci_queue_snapshots()[1], recorded, "split={split}");
+    }
+}
+
+#[test]
 fn recording_pts_anchor_is_consumed_even_if_earlier_picture_is_not_requested() {
     let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
     for (codec, mask, first, second) in [
