@@ -1895,14 +1895,32 @@ mod tests {
     fn si_retention_limit_preserves_current_service_and_allows_repetition() {
         let mut state = populated_live_parser();
         let before = build_bulk_snapshot(&mut state);
-        let incomplete_nit = section_with_crc(vec![
-            0x40, 0xf0, 0x0d, 0x7f, 0xe0, 0xc1, 0, 0, 0xf0, 0, 0xf0, 1,
-        ]);
-        let incomplete_sdt = section_with_crc(vec![0x46, 0xf0, 0x0b, 0x40, 0, 0xc1, 0, 0, 0, 0x22]);
+        let invalid_sections = [
+            (
+                0x10,
+                section_with_crc(vec![
+                    0x40, 0xf0, 0x0d, 0x7f, 0xe0, 0xc1, 0, 0, 0xf0, 0, 0xf0, 1,
+                ]),
+            ),
+            (
+                0x10,
+                section_with_crc(vec![
+                    0x41, 0xf0, 0x0d, 0x7f, 0xe0, 0xc1, 0, 0, 0xf0, 0, 0xf0, 1,
+                ]),
+            ),
+            (
+                0x11,
+                section_with_crc(vec![0x42, 0xf0, 0x0b, 0x40, 0, 0xc1, 0, 0, 0, 0x22]),
+            ),
+            (
+                0x11,
+                section_with_crc(vec![0x46, 0xf0, 0x0b, 0x40, 0, 0xc1, 0, 0, 0, 0x22]),
+            ),
+        ];
         let initial_storage = state.collector.section_storage();
-        for (pid, section) in [(0x10, &incomplete_nit), (0x11, &incomplete_sdt)] {
+        for (pid, section) in &invalid_sections {
             assert_eq!(
-                state.ingest_section(pid, section),
+                state.ingest_section(*pid, section),
                 STATUS_MALFORMED_DESCRIPTOR
             );
             assert_eq!(state.collector.section_storage(), initial_storage);
@@ -1924,9 +1942,9 @@ mod tests {
             .parser_diagnostics
             .iter()
             .any(|d| d.code == "COLLECTION_LIMIT_EXCEEDED"));
-        for (pid, section) in [(0x10, &incomplete_nit), (0x11, &incomplete_sdt)] {
+        for (pid, section) in &invalid_sections {
             assert_eq!(
-                state.ingest_section(pid, section),
+                state.ingest_section(*pid, section),
                 STATUS_MALFORMED_DESCRIPTOR
             );
             assert_eq!(state.collector.section_storage(), storage);

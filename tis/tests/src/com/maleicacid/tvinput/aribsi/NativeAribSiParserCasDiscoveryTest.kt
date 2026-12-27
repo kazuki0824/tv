@@ -994,14 +994,20 @@ class NativeAribSiParserCasDiscoveryTest {
             val good = listOf(0x52, 1, validTag)
             val bad = listOf(0xc4, 9, 0xf2, 2, badTag, 0x0f, 0xff, 0xc1, 0x6a, 0x70, 0x6e)
             for (descriptors in listOf(good + bad, bad + good)) {
-                verifyAudioDescriptorRegistration(descriptors, validTag)
+                verifyAudioDescriptorRegistration(descriptors, validTag, emptyList())
             }
+        }
+        val good = listOf(0x52, 1, 0x10)
+        val complete = listOf(0xc4, 12, 0xf2, 2, 0x10, 0x0f, 0xff, 0xc1, 0x6a, 0x70, 0x6e, 0x65, 0x6e, 0x67)
+        for (descriptors in listOf(good + complete, complete + good)) {
+            verifyAudioDescriptorRegistration(descriptors, 0x10, listOf("jpn", "eng"))
         }
     }
 
     private fun verifyAudioDescriptorRegistration(
         descriptors: List<Int>,
         validTag: Int,
+        languages: List<String>,
     ) {
         val pat =
             PAT_BODY.copyOf().also {
@@ -1035,7 +1041,9 @@ class NativeAribSiParserCasDiscoveryTest {
                     .serviceRegistrationSnapshot()
                     .semanticFactsByServiceKey.values
                     .single()
-            check(facts.elementaryStreams.single().componentTag == validTag)
+            val audio = facts.elementaryStreams.single()
+            check(audio.componentTag == validTag)
+            check(audio.languageCodes == languages)
             val expectedPid = if (validTag == 0x10) TsPid(0x102) else null
             check(TunerSelectionPolicy.selectAudio(facts.elementaryStreams)?.elementaryPid == expectedPid)
             val decision = ServicePolicyEvaluator.evaluate(facts, expectedSmdBroadcastSystem = BroadcastSystem.ISDB_T)
