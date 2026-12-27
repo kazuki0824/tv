@@ -32,6 +32,7 @@ import org.robolectric.shadows.ShadowContentResolver
 class TvProviderVisibilityTransactionTest {
     private lateinit var provider: VisibilityProvider
     private lateinit var writer: TvProviderWriter
+    private var programWriteAllowed = true
 
     @Before
     fun setUp() {
@@ -39,7 +40,7 @@ class TvProviderVisibilityTransactionTest {
         provider = VisibilityProvider()
         provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
-        writer = TvProviderWriter(context, "visibility-test")
+        writer = TvProviderWriter(context, "visibility-test") { programWriteAllowed }
         for (id in 1L..3L) {
             val values =
                 ContentValues().apply {
@@ -216,9 +217,104 @@ class TvProviderVisibilityTransactionTest {
         check(repeated.failures.isEmpty() && repeated.inserted == 0 && repeated.deleted == 0)
     }
 
-    private fun seedInvalidProgramOccurrences(old: ProgramRecord) {
+    @Test
+    fun staleProgramIndexKeepsInvalidOccurrenceUntilCurrentPublication() {
+        val (publication, oldIds) = invalidReplacementFixture(2)
+        provider.afterProgramIndex = { programWriteAllowed = false }
+        val stale = writer.upsertPreparedPrograms(publication)
+        check(stale.inserted == 0 && stale.deleted == 0 && stale.failures.isEmpty()) { stale.toString() }
+        check(stale.succeededServiceKeys.isEmpty() && stale.storedActualScheduleServiceKeys.isEmpty())
+        check(programIds() == oldIds && provider.programDeleteBatches.isEmpty())
+
+        provider.afterProgramIndex = null
+        programWriteAllowed = true
+        val current = writer.upsertPreparedPrograms(publication)
+        check(current.failures.isEmpty() && current.inserted == 1 && current.deleted == oldIds.size) {
+            current.toString()
+        }
+        check(programIds().size == 1 && programIds().none { it in oldIds })
+    }
+
+    @Test
+    fun staleBetweenDeletionBatchesKeepsUnsentInvalidRowsUntilRetry() {
+        val (publication, oldIds) = invalidReplacementFixture(65)
+        provider.afterProgramDeleteBatch = { programWriteAllowed = false }
+        val partial = writer.upsertPreparedPrograms(publication)
+        check(partial.inserted == 1 && partial.failures.single().operation == "program-replace-invalid") {
+            partial.toString()
+        }
+        check(partial.succeededServiceKeys.isEmpty() && partial.storedActualScheduleServiceKeys.isEmpty())
+        val firstBatchSize = provider.programDeleteBatches.single()
+        check(firstBatchSize in 1 until oldIds.size)
+        val remaining = programIds()
+        check(remaining.intersect(oldIds).size == oldIds.size - firstBatchSize)
+        check((remaining - oldIds).size == 1)
+
+        provider.afterProgramDeleteBatch = null
+        programWriteAllowed = true
+        val retry = writer.upsertPreparedPrograms(publication)
+        check(retry.failures.isEmpty() && retry.inserted == 0 && retry.deleted == oldIds.size - firstBatchSize) {
+            retry.toString()
+        }
+        check(programIds() == remaining - oldIds)
+    }
+
+    private fun invalidReplacementFixture(count: Int): Pair<TvProviderWriter.PreparedProgramPublication, Set<Long>> {
+        val key = ServiceKey(4, 16625, 101)
+        val old =
+            ProgramRecord(
+                key,
+                10,
+                ProviderDataBridge.buildProgramKey(key, 10),
+                1_700_000_000_000L,
+                60_000L,
+                "old",
+                "",
+                casFactsCanonicalJson = testCasFacts(false),
+            )
+        val oldIds = (10L until 10L + count).toSet()
+        val invalidData = invalidProgramData(old)
+        for (id in oldIds) {
+            provider.database.insertOrThrow(
+                "programs",
+                null,
+                writer.programValues(1L, old, true).apply {
+                    put(TvContract.Programs._ID, id)
+                    put(TvContract.Programs.COLUMN_PACKAGE_NAME, RuntimeEnvironment.getApplication().packageName)
+                    put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, invalidData)
+                },
+            )
+        }
+        val schedule = old.copy(title = "schedule", source = old.source.copy(tableId = 0x50))
+        val publication =
+            TvProviderWriter.PreparedProgramPublication(
+                listOf(
+                    TvProviderWriter.PreparedServicePrograms(
+                        key,
+                        1L,
+                        listOf(schedule to writer.programValues(1L, schedule, false)),
+                        emptyList(),
+                        verifiedEmptyActualPf = false,
+                        pfNotBroadcast = false,
+                    ),
+                ),
+                emptyList(),
+            )
+        return publication to oldIds
+    }
+
+    private fun programIds(): Set<Long> =
+        provider.database.rawQuery("SELECT _id FROM programs", null).use { cursor ->
+            buildSet { while (cursor.moveToNext()) add(cursor.getLong(0)) }
+        }
+
+    private fun invalidProgramData(old: ProgramRecord): ByteArray {
         val data = (ProviderDataBridge.buildProgramProviderData(old) as ProviderDataBridge.Success).bytes
-        val v1 = JSONObject(data.toString(Charsets.UTF_8)).put("schemaVersion", 1).toString().toByteArray()
+        return JSONObject(data.toString(Charsets.UTF_8)).put("schemaVersion", 1).toString().toByteArray()
+    }
+
+    private fun seedInvalidProgramOccurrences(old: ProgramRecord) {
+        val v1 = invalidProgramData(old)
         val own = RuntimeEnvironment.getApplication().packageName
         val otherStart = old.copy(startTimeMillis = old.startTimeMillis - 1L)
         val rows = listOf(old, old, old.copy(eventId = 11), otherStart, old, old)
@@ -277,6 +373,9 @@ class TvProviderVisibilityTransactionTest {
         lateinit var database: SQLiteDatabase
         val updatedIds = mutableListOf<Long>()
         var committedBatches = 0
+        var afterProgramIndex: (() -> Unit)? = null
+        var afterProgramDeleteBatch: (() -> Unit)? = null
+        val programDeleteBatches = mutableListOf<Int>()
 
         override fun onCreate(): Boolean {
             database = SQLiteDatabase.create(null)
@@ -299,14 +398,20 @@ class TvProviderVisibilityTransactionTest {
 
         override fun applyBatch(operations: ArrayList<ContentProviderOperation>): Array<ContentProviderResult> {
             database.beginTransaction()
-            try {
-                val results = super.applyBatch(operations)
-                database.setTransactionSuccessful()
-                committedBatches++
-                return results
-            } finally {
-                database.endTransaction()
+            val results =
+                try {
+                    val batchResults = super.applyBatch(operations)
+                    database.setTransactionSuccessful()
+                    committedBatches++
+                    batchResults
+                } finally {
+                    database.endTransaction()
+                }
+            if (operations.isNotEmpty() && operations.all { it.isDelete && it.uri.pathSegments.first() == "program" }) {
+                programDeleteBatches += operations.size
+                afterProgramDeleteBatch?.invoke()
             }
+            return results
         }
 
         override fun insert(
@@ -369,15 +474,20 @@ class TvProviderVisibilityTransactionTest {
             restrict("end_time_utc_millis>=?", uri.getQueryParameter("start_time"))
             restrict("start_time_utc_millis<=?", uri.getQueryParameter("end_time"))
             check(selection == null && selectionArgs == null)
-            return database.query(
-                table(uri),
-                projection,
-                predicates.joinToString(" AND ").ifEmpty { null },
-                args.toTypedArray(),
-                null,
-                null,
-                sortOrder,
-            )
+            val result =
+                database.query(
+                    table(uri),
+                    projection,
+                    predicates.joinToString(" AND ").ifEmpty { null },
+                    args.toTypedArray(),
+                    null,
+                    null,
+                    sortOrder,
+                )
+            if (uri.pathSegments.first() == "program" && uri.getQueryParameter("start_time") != null) {
+                afterProgramIndex?.invoke()
+            }
+            return result
         }
 
         fun registeredRows(
