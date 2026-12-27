@@ -389,7 +389,8 @@ internal class LiveProgramPublisher(
             .mapValues { (_, windows) ->
                 EpgPublicationPolicy.mergeAdjacentBounds(
                     windows.flatMap {
-                        it.currentVersionBoundsByPid?.values?.flatten() ?: listOf(it.windowStartMillis to it.windowEndMillis)
+                        it.currentVersionBoundsByPid?.values?.flatten()
+                            ?: listOf(it.windowStartMillis to it.windowEndMillis)
                     },
                 )
             }.filterValues { it.isNotEmpty() }
