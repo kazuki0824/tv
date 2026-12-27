@@ -496,6 +496,125 @@ mod tests {
     }
 
     #[test]
+    fn pcr_updated_duplicate_observes_clock_without_second_payload_delivery() {
+        let pid = 0x100;
+        let origin = TsInputOrigin::frontend(1);
+        for updated in [90_000, 90_009, 89_991] {
+            for cc in [0, 1] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                for (id, kind) in [(73, FilterOpenType::TsPcr), (74, FilterOpenType::TsPes)] {
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            id,
+                            FilterPipelineConfig {
+                                tpid: Some(pid),
+                                raw: false,
+                                record_index: None,
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(id).unwrap();
+                }
+                let make = |cc, base| {
+                    let mut packet = pcr_payload_packet(pid as u16, cc, base);
+                    packet[1] |= 0x40;
+                    packet[12..21].copy_from_slice(&[0, 0, 1, 0xe0, 0, 170, 0x80, 0, 0]);
+                    packet
+                };
+                let first = make(0, 90_000);
+                let second = make(cc, updated);
+                demux.push_ts_packet_from_origin(&first, origin);
+                let initial = demux.pcr_anchor_observation_for_test(73).unwrap();
+                demux.push_ts_packet_from_origin(&second, origin);
+                let observed = demux.pcr_anchor_observation_for_test(73);
+                if updated < 90_000 {
+                    assert_eq!(observed, None);
+                } else if updated == 90_000 && cc == 0 {
+                    assert_eq!(observed, Some(initial));
+                } else {
+                    let observed = observed.unwrap();
+                    assert_eq!(observed.0, updated);
+                    assert!(observed.1 >= initial.1);
+                }
+                assert_eq!(
+                    demux.read_filter_fmq_bytes_for_test(74).unwrap(),
+                    if cc == 0 {
+                        first[12..].to_vec()
+                    } else {
+                        [first[12..].as_ref(), second[12..].as_ref()].concat()
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_candidate_expires_after_same_pid_packet_or_one_repeat() {
+        let origin = TsInputOrigin::frontend(1);
+        for explicit in [false, true] {
+            for between in [0, 1, 2] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        74,
+                        1,
+                        FilterOpenType::TsPes,
+                        None,
+                    ))
+                    .unwrap();
+                demux
+                    .configure_filter_runtime(
+                        74,
+                        FilterPipelineConfig {
+                            tpid: Some(0x100),
+                            raw: false,
+                            record_index: None,
+                        },
+                    )
+                    .unwrap();
+                demux.start_filter_runtime(74).unwrap();
+                let make = |base| {
+                    let mut p = pcr_payload_packet(0x100, 5, base);
+                    p[1] |= 0x40;
+                    if explicit {
+                        p[5] |= 0x80;
+                    }
+                    p[12..21].copy_from_slice(&[0, 0, 1, 0xe0, 0, 170, 0x80, 0, 0]);
+                    p
+                };
+                let first = make(90_000);
+                demux.push_ts_packet_from_origin(&first, origin);
+                match between {
+                    0 => {
+                        demux.push_ts_packet_from_origin(&make(90_009), origin);
+                    }
+                    1 => {
+                        demux.push_ts_packet_from_origin(&pcr_packet(0x100, 5, 90_009), origin);
+                    }
+                    _ => {
+                        demux.push_ts_packet_from_origin(&pcr_packet(0x101, 5, 90_009), origin);
+                    }
+                }
+                let report = demux.push_ts_packet_from_origin(&make(90_018), origin);
+                let is_repeat = report.diagnostics.iter().any(|diagnostic| {
+                    matches!(
+                        diagnostic,
+                        PipelineDiagnostic::DuplicatePacketAssemblySuppressed { .. }
+                    )
+                });
+                assert_eq!(is_repeat, between == 2);
+                assert_eq!(
+                    demux.read_filter_fmq_bytes_for_test(74).unwrap().len(),
+                    if explicit && between != 2 { 352 } else { 176 }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn playback_dvr_configure_preserves_and_flush_invalidates_pcr_clock_anchor() {
         let filter_id = 73;
         let dvr_id = 74;

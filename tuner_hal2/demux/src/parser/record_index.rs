@@ -7,68 +7,6 @@ use crate::packet_pipeline::{PacketPid, ValidatedTsPacket};
 use crate::ts_core::{parse_pes_header_status, PesHeaderParseStatus};
 use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 
-#[derive(Clone, Debug)]
-pub(crate) struct RecordIndexParser {
-    processed_packets: u64,
-}
-
-impl RecordIndexParser {
-    pub(crate) fn new() -> Self {
-        Self {
-            processed_packets: 0,
-        }
-    }
-
-    #[cfg(test)]
-    fn processed_packets(&self) -> u64 {
-        self.processed_packets
-    }
-
-    #[cfg(test)]
-    fn push_ts_packet(
-        &mut self,
-        packet: &[u8],
-        cumulative_bytes: u64,
-        configured_ts_index_mask: i32,
-        sc_index_type: i32,
-        configured_sc_index_mask_bits: i32,
-        record_state: &mut RecordEventState,
-    ) -> Option<TsRecordEventData> {
-        self.processed_packets = self.processed_packets.saturating_add(1);
-        let validated_packet = ValidatedTsPacket::validate(packet).ok()?;
-        build_ts_record_event_data_from_validated(
-            &validated_packet,
-            cumulative_bytes,
-            configured_ts_index_mask,
-            sc_index_type,
-            configured_sc_index_mask_bits,
-            record_state,
-        )
-        .into_iter()
-        .next()
-    }
-
-    pub(crate) fn push_validated_ts_packet(
-        &mut self,
-        packet: &ValidatedTsPacket<'_>,
-        cumulative_bytes: u64,
-        configured_ts_index_mask: i32,
-        sc_index_type: i32,
-        configured_sc_index_mask_bits: i32,
-        record_state: &mut RecordEventState,
-    ) -> Vec<TsRecordEventData> {
-        self.processed_packets = self.processed_packets.saturating_add(1);
-        build_ts_record_event_data_from_validated(
-            packet,
-            cumulative_bytes,
-            configured_ts_index_mask,
-            sc_index_type,
-            configured_sc_index_mask_bits,
-            record_state,
-        )
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RecordStartCodeInfo {
     pub(crate) mask: i32,
@@ -139,8 +77,10 @@ enum PayloadState {
         bytes: Vec<u8>,
         // raw ESと判明するまでの最長3byteの位置だけを保持する。
         first_offsets: [u64; 3],
+        previous_video_stream_id: Option<u8>,
     },
     Pes {
+        stream_id: u8,
         remaining: Option<usize>,
     },
     Rejected,
@@ -148,8 +88,9 @@ enum PayloadState {
 
 #[derive(Clone, Copy, Debug)]
 struct AccessUnitPts {
-    pts: i64,
+    pts: Option<i64>,
     boundary_seen: bool,
+    body_offset: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -162,13 +103,20 @@ pub(crate) struct RecordEventState {
     pending_start_index: Option<TsRecordEventData>,
     // PESの明示時刻は先頭の画像にだけ対応させる。
     sc_pts_anchor: Option<AccessUnitPts>,
+    // 旧AUがPESを跨ぐ間だけ、新しいPESの時刻候補を別に持つ。
+    next_sc_pts_anchor: Option<AccessUnitPts>,
 }
 
 impl RecordEventState {
     pub(crate) fn reset_payload_state(&mut self) {
-        self.sc_prefix_carry.clear();
+        self.reset_sc_state();
         self.payload_state = PayloadState::Raw;
+    }
+
+    fn reset_sc_state(&mut self) {
+        self.sc_prefix_carry.clear();
         self.sc_pts_anchor = None;
+        self.next_sc_pts_anchor = None;
     }
 
     pub(crate) fn reset_partial_state(&mut self) {
@@ -188,11 +136,21 @@ impl RecordEventState {
         index_start_codes: bool,
     ) -> RecordPayload<'a> {
         if payload_unit_start {
-            self.sc_prefix_carry.clear();
-            self.sc_pts_anchor = None;
+            // 完結した同一映像streamのESだけを次の妥当なPESへ連結できる。
+            let previous_video_stream_id = match self.payload_state {
+                PayloadState::Pes {
+                    stream_id,
+                    remaining: None | Some(0),
+                } if (0xe0..=0xef).contains(&stream_id) => Some(stream_id),
+                _ => None,
+            };
+            if previous_video_stream_id.is_none() {
+                self.reset_sc_state();
+            }
             self.payload_state = PayloadState::Header {
                 bytes: Vec::new(),
                 first_offsets: [0; 3],
+                previous_video_stream_id,
             };
         }
         let body = |start, end, pts| RecordPayload {
@@ -207,7 +165,7 @@ impl RecordEventState {
         match &mut self.payload_state {
             PayloadState::Raw => body(0, payload.len(), None),
             PayloadState::Rejected => body(0, 0, None),
-            PayloadState::Pes { remaining } => {
+            PayloadState::Pes { remaining, .. } => {
                 let length = payload.len().min(remaining.unwrap_or(payload.len()));
                 if let Some(remaining) = remaining {
                     *remaining -= length;
@@ -217,6 +175,7 @@ impl RecordEventState {
             PayloadState::Header {
                 bytes,
                 first_offsets,
+                previous_video_stream_id,
             } => {
                 let prior_len = bytes.len();
                 // 通常の単一TSに収まるヘッダーは借用し、分割時だけ一時連結する。
@@ -235,6 +194,10 @@ impl RecordEventState {
                         .get(3)
                         .is_some_and(|id| !looks_like_record_index_pes_stream(*id))
                 {
+                    // 新しいraw ES開始は前のPESと連結しない。
+                    self.sc_prefix_carry.clear();
+                    self.sc_pts_anchor = None;
+                    self.next_sc_pts_anchor = None;
                     if index_start_codes {
                         // 以前の入力をPESと断定していない場合にだけraw prefixを引き継ぐ。
                         self.sc_prefix_carry.extend(
@@ -263,20 +226,56 @@ impl RecordEventState {
                         body(0, 0, None)
                     }
                     PesHeaderParseStatus::Malformed(_) => {
+                        self.reset_sc_state();
                         self.payload_state = PayloadState::Rejected;
                         body(0, 0, None)
                     }
                     PesHeaderParseStatus::Complete(summary) => {
                         let end = summary.expected_len.unwrap_or(input.len()).min(input.len());
+                        let continuous_video = *previous_video_stream_id == Some(summary.stream_id);
                         self.payload_state = PayloadState::Pes {
+                            stream_id: summary.stream_id,
                             remaining: summary.expected_len.map(|length| length - end),
                         };
                         let pts = summary.pts_90khz.map(|pts| pts as i64);
+                        if !continuous_video {
+                            self.reset_sc_state();
+                        }
                         if index_start_codes {
-                            self.sc_pts_anchor = pts.map(|pts| AccessUnitPts {
+                            let anchor = AccessUnitPts {
                                 pts,
                                 boundary_seen: false,
+                                body_offset: payload_offset
+                                    + (summary.payload_offset - prior_len) as u64,
+                            };
+                            // 既にPESのPTSを消費していても、旧本文の未分類prefixに新PTSを流用しない。
+                            if self.sc_pts_anchor.is_none() {
+                                self.sc_pts_anchor =
+                                    self.sc_prefix_carry.first().map(|first| AccessUnitPts {
+                                        pts: None,
+                                        boundary_seen: false,
+                                        body_offset: first.offset,
+                                    });
+                            }
+                            // 未分類prefixが直前PESで始まった場合は、それ以前の未確認時刻を継承しない。
+                            if self.next_sc_pts_anchor.is_some_and(|next| {
+                                self.sc_prefix_carry
+                                    .first()
+                                    .is_some_and(|first| first.offset >= next.body_offset)
+                            }) && !self.sc_pts_anchor.is_some_and(|old| old.boundary_seen)
+                            {
+                                self.sc_pts_anchor = self.next_sc_pts_anchor.take();
+                            }
+                            // 旧AUの開始根拠または未分類のES先頭があるときだけ旧候補を保持する。
+                            let keep_previous = self.sc_pts_anchor.is_some_and(|previous| {
+                                previous.boundary_seen || !self.sc_prefix_carry.is_empty()
                             });
+                            if keep_previous {
+                                self.next_sc_pts_anchor = Some(anchor);
+                            } else {
+                                self.sc_pts_anchor = Some(anchor);
+                                self.next_sc_pts_anchor = None;
+                            }
                         }
                         body(summary.payload_offset - prior_len, end - prior_len, pts)
                     }
@@ -358,14 +357,35 @@ impl RecordEventState {
                     .extend((start..bytes.len()).map(positioned));
                 return result;
             }
+            let start_offset = positioned(start).offset;
+            if self
+                .next_sc_pts_anchor
+                .is_some_and(|next| start_offset >= next.body_offset)
+                && !self.sc_pts_anchor.is_some_and(|old| old.boundary_seen)
+            {
+                self.sc_pts_anchor = self.next_sc_pts_anchor.take();
+            }
+            // PTSを既に消費したPESでも、別AUの開始根拠は次PESで最初のsliceを区別するために必要。
+            if self.sc_pts_anchor.is_none() && is_access_unit_marker(sc_index_type, nal) {
+                self.sc_pts_anchor = Some(AccessUnitPts {
+                    pts: None,
+                    boundary_seen: true,
+                    body_offset: start_offset,
+                });
+            }
+            let mut proven_start = false;
             let pts = self.sc_pts_anchor.as_mut().and_then(|anchor| {
+                // PESを跨いだprefixの開始位置が新しい時刻候補より前なら対応しない。
+                if start_offset < anchor.body_offset {
+                    return None;
+                }
                 if !picture {
                     anchor.boundary_seen |= is_access_unit_marker(sc_index_type, nal);
-                    return anchor.boundary_seen.then_some(anchor.pts);
+                    return anchor.boundary_seen.then_some(anchor.pts).flatten();
                 }
                 // 前画像の継続sliceに新しいPES時刻を付けない。開始を根拠付きで認識する。
-                is_access_unit_start(sc_index_type, nal, info, anchor.boundary_seen)
-                    .then_some(anchor.pts)
+                proven_start = is_access_unit_start(sc_index_type, nal, info, anchor.boundary_seen);
+                proven_start.then_some(anchor.pts).flatten()
             });
             if picture
                 && self.sc_pts_anchor.is_some_and(|anchor| {
@@ -374,13 +394,14 @@ impl RecordEventState {
                     // 要求mask外でも同じ判定を行う。
                     let unproven_avc_start = sc_index_type == RECORD_SC_TYPE_SC_AVC
                         && !info.is_some_and(|info| info.first_mb_in_slice > 0);
-                    pts.is_some()
-                        || anchor.boundary_seen
-                        || sc_index_type == RECORD_SC_TYPE_SC
-                        || unproven_avc_start
+                    start_offset >= anchor.body_offset
+                        && (proven_start
+                            || anchor.boundary_seen
+                            || sc_index_type == RECORD_SC_TYPE_SC
+                            || unproven_avc_start)
                 })
             {
-                self.sc_pts_anchor = None;
+                self.sc_pts_anchor = self.next_sc_pts_anchor.take();
             }
             if let Some(mut info) = info {
                 info.mask &= configured_mask;
@@ -484,7 +505,7 @@ fn build_ts_record_event_data(
     .next()
 }
 
-fn build_ts_record_event_data_from_validated(
+pub(crate) fn build_ts_record_event_data_from_validated(
     validated_packet: &ValidatedTsPacket<'_>,
     cumulative_bytes: u64,
     configured_ts_index_mask: i32,
@@ -794,7 +815,7 @@ fn parse_vvc_sc_index(nal: &[u8]) -> Option<RecordStartCodeInfo> {
 #[cfg(test)]
 mod adaptation_field_contract_tests {
     use super::{
-        RecordEventState, RecordIndexParser, DEMUX_TS_INDEX_ADAPTATION_EXTENSION,
+        build_ts_record_event_data, RecordEventState, DEMUX_TS_INDEX_ADAPTATION_EXTENSION,
         DEMUX_TS_INDEX_OPCR, DEMUX_TS_INDEX_PCR, DEMUX_TS_INDEX_PRIVATE_DATA,
         DEMUX_TS_INDEX_SPLICING_POINT, RECORD_SC_TYPE_NONE,
     };
@@ -813,19 +834,17 @@ mod adaptation_field_contract_tests {
     }
 
     fn event_mask(packet: &[u8; TS_PACKET_SIZE], mask: i32) -> i32 {
-        let mut parser = RecordIndexParser::new();
         let mut state = RecordEventState::default();
-        parser
-            .push_ts_packet(
-                packet,
-                TS_PACKET_SIZE as u64,
-                mask,
-                RECORD_SC_TYPE_NONE,
-                0,
-                &mut state,
-            )
-            .map(|event| event.ts_index_mask)
-            .unwrap_or(0)
+        build_ts_record_event_data(
+            packet,
+            TS_PACKET_SIZE as u64,
+            mask,
+            RECORD_SC_TYPE_NONE,
+            0,
+            &mut state,
+        )
+        .map(|event| event.ts_index_mask)
+        .unwrap_or(0)
     }
 
     #[test]
@@ -897,15 +916,15 @@ mod record_start_code_boundary_tests {
 
     #[test]
     fn start_code_prefix_carry_crosses_ts_payload_boundary() {
-        let mut parser = RecordIndexParser::new();
         let mut state = RecordEventState::default();
         let first = payload_packet(0x0100, 0, &[0x00, 0x00]);
-        assert!(parser
-            .push_ts_packet(&first, 0, 0, RECORD_SC_TYPE_SC, 1 << 3, &mut state)
-            .is_none());
+        assert!(
+            build_ts_record_event_data(&first, 0, 0, RECORD_SC_TYPE_SC, 1 << 3, &mut state)
+                .is_none()
+        );
 
         let second = payload_packet(0x0100, 1, &[0x01, 0xb3]);
-        let event = parser.push_ts_packet(
+        let event = build_ts_record_event_data(
             &second,
             TS_PACKET_SIZE as u64,
             0,
@@ -1173,7 +1192,6 @@ mod scrambled_record_policy_tests {
     #[test]
     fn scrambled_record_packet_emits_only_ts_scrambling_metadata() {
         let mut state = RecordEventState::default();
-        let mut parser = RecordIndexParser::new();
         let packet = payload_packet(
             0x0100,
             2,
@@ -1183,7 +1201,7 @@ mod scrambled_record_policy_tests {
             ],
         );
         let mask = DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED | DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
-        let event = parser.push_ts_packet(
+        let event = build_ts_record_event_data(
             &packet,
             0,
             mask,
@@ -1262,9 +1280,8 @@ mod validated_packet_boundary_tests {
         packet[3] = 0x10;
         let validated = ValidatedTsPacket::validate(&packet).expect("packet validates once");
         let mut state = RecordEventState::default();
-        let mut parser = RecordIndexParser::new();
 
-        let event = parser.push_validated_ts_packet(
+        let event = build_ts_record_event_data_from_validated(
             &validated,
             0,
             DEMUX_TS_INDEX_FIRST_PACKET | DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
@@ -1274,7 +1291,6 @@ mod validated_packet_boundary_tests {
         );
 
         assert_eq!(event.len(), 1);
-        assert_eq!(parser.processed_packets(), 1);
     }
 
     #[test]

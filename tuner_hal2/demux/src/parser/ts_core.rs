@@ -10,6 +10,7 @@ pub enum ContinuityOutcome {
     FirstPacket,
     InOrder,
     Duplicate,
+    DuplicatePcrUpdated,
     CounterCollision,
     Discontinuity,
 }
@@ -57,6 +58,10 @@ impl ContinuityTracker {
         packet: &[u8; TS_PACKET_SIZE],
     ) -> ContinuityOutcome {
         if !has_payload {
+            if let Some(state) = self.states.get_mut(&pid) {
+                // 同じPIDの別packetを挟むと再送候補だけを失効させる。
+                state.last_packet = None;
+            }
             return ContinuityOutcome::InOrder;
         }
         let state = self.states.entry(pid).or_default();
@@ -66,14 +71,16 @@ impl ContinuityTracker {
             return ContinuityOutcome::FirstPacket;
         };
         if continuity_counter == last_counter {
-            if state
-                .last_packet
-                .as_ref()
-                .is_some_and(|previous| duplicate_packet_matches(previous, packet))
-            {
-                return ContinuityOutcome::Duplicate;
+            // 同一PIDで連続する2個まで。認識後の3個目を再送にしない。
+            if let Some(previous) = state.last_packet.take() {
+                if duplicate_packet_matches(&previous, packet) {
+                    return if &previous == packet {
+                        ContinuityOutcome::Duplicate
+                    } else {
+                        ContinuityOutcome::DuplicatePcrUpdated
+                    };
+                }
             }
-            state.last_packet = Some(*packet);
             return ContinuityOutcome::CounterCollision;
         }
         let expected = (last_counter + 1) & 0x0f;
@@ -863,7 +870,7 @@ mod tests {
         let mut opcr_updated = pcr_updated;
         opcr_updated[17] = 150;
         for (candidate, expected) in [
-            (pcr_updated, ContinuityOutcome::Duplicate),
+            (pcr_updated, ContinuityOutcome::DuplicatePcrUpdated),
             (opcr_updated, ContinuityOutcome::CounterCollision),
         ] {
             let mut tracker = ContinuityTracker::default();
@@ -873,7 +880,7 @@ mod tests {
             );
             assert_eq!(
                 tracker.is_duplicate(pid, &candidate),
-                expected == ContinuityOutcome::Duplicate
+                expected == ContinuityOutcome::DuplicatePcrUpdated
             );
             assert_eq!(tracker.observe(pid, 5, true, &candidate), expected);
         }

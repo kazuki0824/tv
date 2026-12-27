@@ -4394,9 +4394,13 @@ impl DemuxRuntime {
         }
         // 停止中に受理した同じ入力のペイロードは再開時に補えない。
         if (validated.view().payload().is_some() || validated.discontinuity_indicator())
-            && !report.assembly_suppression_reasons.contains(
-                &crate::packet_pipeline::PipelineAssemblySuppressionReason::DuplicatePacket,
+            && !report.assembly_suppression_reasons.iter().any(|reason| {
+                matches!(
+                reason,
+                crate::packet_pipeline::PipelineAssemblySuppressionReason::DuplicatePacket |
+                crate::packet_pipeline::PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
             )
+            })
         {
             for (filter_id, filter) in &mut self.filters {
                 if filter.state() == FilterRuntimeState::Stopped
@@ -5135,7 +5139,8 @@ impl DemuxRuntime {
         if reset_and_suppress {
             return RecordIndexCommitMode::ResetAndAdvance;
         }
-        let suppress = has(Suppression::DuplicatePacket);
+        let suppress =
+            has(Suppression::DuplicatePacket) || has(Suppression::DuplicatePacketPcrUpdated);
         if suppress {
             return if continuity_reset {
                 RecordIndexCommitMode::ResetAndAdvance

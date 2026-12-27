@@ -797,6 +797,111 @@ fn recording_avc_pts_survives_every_access_unit_split() {
 }
 
 #[test]
+fn recording_avc_pts_and_prefix_survive_same_video_pes_boundaries() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    let au = [AVC_AU_PREFIX.as_slice(), AVC_SINGLE_SLICE.as_slice()].concat();
+    for split in 1..au.len() {
+        for bounded in [false, true] {
+            for boundary in [0, 1, 2, 3] {
+                // 0:連続 1:CC欠落 2:不正ヘッダー 3:異stream_id
+                let mut demux = record_demux(RecordIndexSettings {
+                    ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                    sc_index_type: RECORD_SC_TYPE_SC_AVC,
+                    sc_index_mask: AVC_SC_I_SLICE,
+                });
+                let mut first = video_pes(if bounded { (8 + split) as u16 } else { 0 }, Some(7));
+                first.extend_from_slice(&au[..split]);
+                let first = payload_packet(0, true, &first);
+                let mut second = video_pes(
+                    if bounded {
+                        (8 + 2 * au.len() - split) as u16
+                    } else {
+                        0
+                    },
+                    Some(9),
+                );
+                second.extend_from_slice(&au[split..]);
+                second.extend_from_slice(&au);
+                if boundary == 2 {
+                    second[9] &= !1;
+                } else if boundary == 3 {
+                    second[3] = 0xe1;
+                }
+                let second = payload_packet(if boundary == 1 { 2 } else { 1 }, true, &second);
+                let mut observed = record_events(&mut demux, &first);
+                observed.extend(record_events(&mut demux, &second));
+                let idr_start = AVC_AU_PREFIX.len();
+                if boundary == 0 {
+                    let expected_first = if split <= idr_start {
+                        2 * 188 - (2 * au.len() - idr_start)
+                    } else {
+                        188 - split + idr_start
+                    };
+                    assert_eq!(
+                        observed
+                            .iter()
+                            .filter(|event| event.sc_index_mask_bits != 0)
+                            .map(|event| (event.byte_number, event.pts))
+                            .collect::<Vec<_>>(),
+                        [
+                            (expected_first as i64, 7),
+                            ((2 * 188 - AVC_SINGLE_SLICE.len()) as i64, 9)
+                        ],
+                        "split={split}, bounded={bounded}"
+                    );
+                    assert_eq!(
+                        observed
+                            .iter()
+                            .filter(|event| event.ts_index_mask != 0)
+                            .map(|event| event.pts)
+                            .collect::<Vec<_>>(),
+                        [7, 9]
+                    );
+                } else if split > idr_start && split <= idr_start + 5 {
+                    // 未分類の前PES開始符号は不連続・不正・異streamへ持ち越さない。
+                    assert!(
+                        !observed
+                            .iter()
+                            .any(|event| event.sc_index_mask_bits != 0 && event.byte_number < 188),
+                        "boundary={boundary}, split={split}"
+                    );
+                }
+                assert_eq!(host_ci_queue_snapshots()[1], [first, second].concat());
+            }
+        }
+    }
+}
+
+#[test]
+fn recording_new_pts_does_not_label_prior_au_without_pts() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    let au = [AVC_AU_PREFIX.as_slice(), AVC_SINGLE_SLICE.as_slice()].concat();
+    for split in 1..au.len() {
+        let mut demux = record_demux(RecordIndexSettings {
+            ts_index_mask: 0,
+            sc_index_type: RECORD_SC_TYPE_SC_AVC,
+            sc_index_mask: AVC_SC_I_SLICE,
+        });
+        let mut first = video_pes(0, Some(7));
+        first.extend_from_slice(&au);
+        first.extend_from_slice(&au[..split]);
+        let first = payload_packet(0, true, &first);
+        let mut second = video_pes(0, Some(9));
+        second.extend_from_slice(&au[split..]);
+        second.extend_from_slice(&au);
+        let second = payload_packet(1, true, &second);
+        let mut observed = record_events(&mut demux, &first);
+        observed.extend(record_events(&mut demux, &second));
+        assert_eq!(
+            observed.iter().map(|event| event.pts).collect::<Vec<_>>(),
+            [7, -1, 9],
+            "split={split}"
+        );
+        assert_eq!(host_ci_queue_snapshots()[1], [first, second].concat());
+    }
+}
+
+#[test]
 fn recording_pts_anchor_is_consumed_even_if_earlier_picture_is_not_requested() {
     let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
     for (codec, mask, first, second) in [

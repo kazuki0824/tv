@@ -4,7 +4,9 @@
 
 use crate::av::AvSharedBackingError;
 use crate::config::{ConfigInputPid, RecordIndexSettings};
-use crate::parser::record_index::{RecordEventState, RecordIndexParser, TsRecordEventData};
+use crate::parser::record_index::{
+    build_ts_record_event_data_from_validated, RecordEventState, TsRecordEventData,
+};
 use crate::runtime::DemuxRuntimeError;
 use crate::ts_core::PesDropReason;
 use maleicacid_tuner_hal2_common::{
@@ -505,7 +507,6 @@ pub struct PacketPipeline {
         BTreeMap<(crate::TsInputOrigin, i32, PacketPid), u64>,
     pub(crate) filter_pes_flush_generations: BTreeMap<(crate::TsInputOrigin, i32, PacketPid), u64>,
     pub(crate) continuity_trackers: BTreeMap<crate::TsInputOrigin, PipelineContinuityState>,
-    pub(crate) record_index_parsers: BTreeMap<i32, RecordIndexParser>,
     pub(crate) record_event_states: BTreeMap<i32, RecordEventState>,
     pub(crate) record_index_settings: BTreeMap<i32, RecordIndexSettings>,
     pub(crate) resync: PipelineResyncState,
@@ -602,6 +603,7 @@ pub enum PipelineDropReason {
 pub enum PipelineAssemblySuppressionReason {
     TransportErrorIndicator,
     DuplicatePacket,
+    DuplicatePacketPcrUpdated,
     ContinuityCounterCollision,
     NoPayload,
     KeylessScrambledWithoutDescrambler,
@@ -1098,11 +1100,19 @@ impl PacketPipeline {
                 validated.packet_bytes(),
             )
         };
-        if matches!(continuity, crate::ts_core::ContinuityOutcome::Duplicate) {
+        if matches!(
+            continuity,
+            crate::ts_core::ContinuityOutcome::Duplicate
+                | crate::ts_core::ContinuityOutcome::DuplicatePcrUpdated
+        ) {
             self.diagnostic_counters.note_duplicate();
-            report
-                .assembly_suppression_reasons
-                .push(PipelineAssemblySuppressionReason::DuplicatePacket);
+            report.assembly_suppression_reasons.push(
+                if continuity == crate::ts_core::ContinuityOutcome::Duplicate {
+                    PipelineAssemblySuppressionReason::DuplicatePacket
+                } else {
+                    PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
+                },
+            );
             report
                 .diagnostics
                 .push(PipelineDiagnostic::DuplicatePacketAssemblySuppressed { pid });
@@ -1321,9 +1331,13 @@ impl PacketPipeline {
                 PipelineAssemblySuppressionReason::TransportErrorIndicator
             )
         });
-        let preflight_duplicate = preflight_suppression_reasons
-            .iter()
-            .any(|reason| matches!(reason, PipelineAssemblySuppressionReason::DuplicatePacket));
+        let preflight_duplicate = preflight_suppression_reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                PipelineAssemblySuppressionReason::DuplicatePacket
+                    | PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
+            )
+        });
         let preflight_counter_collision = preflight_suppression_reasons.iter().any(|reason| {
             matches!(
                 reason,
@@ -1579,13 +1593,10 @@ impl PacketPipeline {
         self.clear_filter_state(filter_id);
         if let Some(settings) = config.record_index {
             self.record_index_settings.insert(filter_id, settings);
-            self.record_index_parsers
-                .insert(filter_id, RecordIndexParser::new());
             self.record_event_states
                 .insert(filter_id, RecordEventState::default());
         } else {
             self.record_index_settings.remove(&filter_id);
-            self.record_index_parsers.remove(&filter_id);
             self.record_event_states.remove(&filter_id);
         }
         Ok(())
@@ -1598,7 +1609,6 @@ impl PacketPipeline {
     }
     pub fn remove_filter(&mut self, filter_id: i32) -> Result<(), PipelineError> {
         self.clear_filter_state(filter_id);
-        self.record_index_parsers.remove(&filter_id);
         self.record_event_states.remove(&filter_id);
         self.record_index_settings.remove(&filter_id);
         Ok(())
@@ -1623,18 +1633,14 @@ impl PacketPipeline {
         let Some(settings) = self.record_index_settings.get(&filter_id) else {
             return Vec::new();
         };
-        let data = self
-            .record_index_parsers
-            .entry(filter_id)
-            .or_insert_with(RecordIndexParser::new)
-            .push_validated_ts_packet(
-                packet,
-                byte_number,
-                settings.ts_index_mask,
-                settings.sc_index_type,
-                settings.sc_index_mask,
-                self.record_event_states.entry(filter_id).or_default(),
-            );
+        let data = build_ts_record_event_data_from_validated(
+            packet,
+            byte_number,
+            settings.ts_index_mask,
+            settings.sc_index_type,
+            settings.sc_index_mask,
+            self.record_event_states.entry(filter_id).or_default(),
+        );
         data.into_iter()
             .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
             .collect()
@@ -1654,14 +1660,12 @@ impl PacketPipeline {
     }
 
     pub(crate) fn reset_record_index_partial_state(&mut self, filter_id: i32) {
-        self.record_index_parsers.remove(&filter_id);
         if let Some(state) = self.record_event_states.get_mut(&filter_id) {
             state.reset_partial_state();
         }
     }
 
     pub(crate) fn reset_record_index_state(&mut self, filter_id: i32) {
-        self.record_index_parsers.remove(&filter_id);
         self.record_event_states.remove(&filter_id);
     }
 
