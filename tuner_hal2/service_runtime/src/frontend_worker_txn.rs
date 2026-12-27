@@ -3573,10 +3573,7 @@ mod px4_stop_before_join_tests {
                     let mut service = runtime.lock().unwrap();
                     let mut txn = service.frontend_txn();
                     let generation = txn
-                        .prepare_frontend_worker_replacement_generation(
-                            frontend_id,
-                            FrontendWorkerKind::Tune,
-                        )
+                        .prepare_frontend_worker_replacement_generation(frontend_id)
                         .unwrap();
                     txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
                         .unwrap();
@@ -3791,10 +3788,7 @@ mod px4_stop_before_join_tests {
             };
             let mut txn = service.frontend_txn();
             let generation = txn
-                .prepare_frontend_worker_replacement_generation(
-                    frontend_id,
-                    FrontendWorkerKind::Tune,
-                )
+                .prepare_frontend_worker_replacement_generation(frontend_id)
                 .unwrap();
             txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
                 .unwrap();
@@ -5429,7 +5423,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let generation = guard
         .frontend_txn()
-        .prepare_frontend_worker_replacement_generation(frontend_id, kind)?;
+        .prepare_frontend_worker_replacement_generation(frontend_id)?;
     if let Err(error) = guard
         .frontend_txn()
         .fence_frontend_worker_replacement_generation(frontend_id, generation)
@@ -6289,7 +6283,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let generation = guard
         .frontend_txn()
-        .prepare_frontend_worker_replacement_generation(frontend_id, FrontendWorkerKind::Scan)?;
+        .prepare_frontend_worker_replacement_generation(frontend_id)?;
     if !is_locked_continuation
         && frontend_snapshot
             .scan_session
@@ -6772,7 +6766,7 @@ fn stop_frontend_object_without_join(
     }
     let generation = guard
         .frontend_txn()
-        .prepare_frontend_worker_replacement_generation(frontend_id, kind)?;
+        .prepare_frontend_worker_replacement_generation(frontend_id)?;
     if kind == FrontendWorkerKind::Scan
         && snapshot
             .scan_session
@@ -7180,10 +7174,7 @@ fn close_frontend_workers_and_live_data_with_sink(
         )?;
         let generation = guard
             .frontend_txn()
-            .prepare_frontend_worker_replacement_generation(
-                frontend_id,
-                FrontendWorkerKind::Tune,
-            )?;
+            .prepare_frontend_worker_replacement_generation(frontend_id)?;
         guard
             .frontend_txn()
             .fence_frontend_worker_replacement_generation(frontend_id, generation)?;
@@ -7474,7 +7465,7 @@ mod scan_contract_tests {
             };
             let mut txn = guard.frontend_txn();
             let generation = txn
-                .prepare_frontend_worker_replacement_generation(frontend_id, active)
+                .prepare_frontend_worker_replacement_generation(frontend_id)
                 .unwrap();
             txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
                 .unwrap();
@@ -8171,7 +8162,7 @@ mod scan_contract_tests {
                 let mut guard = runtime.lock().unwrap();
                 let mut txn = guard.frontend_txn();
                 let generation = txn
-                    .prepare_frontend_worker_replacement_generation(frontend_id, replacement)
+                    .prepare_frontend_worker_replacement_generation(frontend_id)
                     .unwrap();
                 txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
                     .unwrap();
@@ -10868,7 +10859,7 @@ mod scan_contract_tests {
         };
         let generation = service
             .frontend_txn()
-            .prepare_frontend_worker_replacement_generation(frontend_id, FrontendWorkerKind::Scan)
+            .prepare_frontend_worker_replacement_generation(frontend_id)
             .unwrap();
         service
             .frontend_txn()
@@ -10912,10 +10903,7 @@ mod scan_contract_tests {
             let mut guard = runtime.lock().unwrap();
             let mut txn = guard.frontend_txn();
             let newer = txn
-                .prepare_frontend_worker_replacement_generation(
-                    frontend_id,
-                    FrontendWorkerKind::Scan,
-                )
+                .prepare_frontend_worker_replacement_generation(frontend_id)
                 .unwrap();
             txn.fence_frontend_worker_replacement_generation(frontend_id, newer)
                 .unwrap();
@@ -10968,10 +10956,7 @@ mod scan_contract_tests {
 
             let mut txn = guard.frontend_txn();
             let newer = txn
-                .prepare_frontend_worker_replacement_generation(
-                    frontend_id,
-                    FrontendWorkerKind::Tune,
-                )
+                .prepare_frontend_worker_replacement_generation(frontend_id)
                 .unwrap();
             txn.fence_frontend_worker_replacement_generation(frontend_id, newer)
                 .unwrap();

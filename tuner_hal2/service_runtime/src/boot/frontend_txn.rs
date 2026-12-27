@@ -583,19 +583,17 @@ impl<'a> FrontendTxn<'a> {
     }
 
     #[cfg(test)]
-    fn prepare_frontend_worker_generation_with_running_policy(
+    pub(crate) fn prepare_frontend_worker_generation(
         &mut self,
         frontend_id: i32,
         kind: FrontendWorkerKind,
-        allow_running_replacement: bool,
     ) -> Result<u64, HalError> {
-        // 稼働確認で終端結果を取得する場合があるため、取得済みの結果はその後で回収する。
-        if !allow_running_replacement
-            && self
-                .runtime
-                .frontend_workers
-                .running_generation(frontend_id, kind)
-                .is_some()
+        // 試験用の単一ワーカー準備では稼働中の置換を許可しない。
+        if self
+            .runtime
+            .frontend_workers
+            .running_generation(frontend_id, kind)
+            .is_some()
         {
             return Err(HalError::invalid_state(
                 maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
@@ -616,26 +614,7 @@ impl<'a> FrontendTxn<'a> {
                 }
             }
         }
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.checked_next_generation()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_frontend_worker_generation(
-        &mut self,
-        frontend_id: i32,
-        kind: FrontendWorkerKind,
-    ) -> Result<u64, HalError> {
-        self.prepare_frontend_worker_generation_with_running_policy(frontend_id, kind, false)
+        self.prepare_frontend_worker_replacement_generation(frontend_id)
     }
 
     pub(crate) fn is_frontend_worker_running_for_generation(
@@ -653,7 +632,6 @@ impl<'a> FrontendTxn<'a> {
     pub(crate) fn prepare_frontend_worker_replacement_generation(
         &mut self,
         frontend_id: i32,
-        _kind: FrontendWorkerKind,
     ) -> Result<u64, HalError> {
         // 置換前の回収は既存停止票へ移し、共通ロック内では世代だけを計算する。
         self.runtime

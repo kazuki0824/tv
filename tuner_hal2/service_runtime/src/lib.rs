@@ -1100,10 +1100,7 @@ mod tests {
 
         let reserved_generation = runtime
             .frontend_txn()
-            .prepare_frontend_worker_replacement_generation(
-                1_000_000,
-                maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
-            )
+            .prepare_frontend_worker_replacement_generation(1_000_000)
             .unwrap();
         assert_eq!(reserved_generation, generation + 1);
         assert_eq!(
