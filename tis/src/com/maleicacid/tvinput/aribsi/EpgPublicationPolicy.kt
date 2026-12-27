@@ -20,6 +20,7 @@ internal class EpgPublicationPolicy {
         val acquisitionSequence: Long,
         val current: List<Pair<Long, Long>>,
         val previous: List<Pair<Long, Long>>,
+        val emitted: Boolean,
     )
 
     private val observedBounds = linkedMapOf<ServiceKey, Map<TsPid, VersionBounds>>()
@@ -59,6 +60,8 @@ internal class EpgPublicationPolicy {
             val keys = current.map(::identity).toSet()
             authoritative[key] = keys
             val ranges = bySource.values.flatMap { it.current + it.previous }
+            // 全必須PIDの削除根拠を出せた版だけを、次の改版で旧区間を更新できる基点にする。
+            observedBounds[key] = bySource.mapValues { (_, bounds) -> bounds.copy(emitted = true) }
             for ((startMillis, endMillis) in unionBounds(ranges)) {
                 windows +=
                     AribEpgUpdateWindow(
@@ -215,9 +218,23 @@ internal class EpgPublicationPolicy {
                 if (!EpgSectionPolicy.isComplete(profile, table) || !events.all(::preservesIdentity)) {
                     return@mapNotNull prior?.let { table.pid to it }
                 }
-                val previous = prior?.let { if (it.version == table.version) it.previous else it.current }.orEmpty()
+                val sameVersion = prior?.version == table.version
+                val previous =
+                    when {
+                        prior == null -> emptyList()
+                        sameVersion -> prior.previous
+                        prior.emitted -> prior.current
+                        else -> unionBounds(prior.previous + prior.current)
+                    }
                 val bounds = unionBounds(events.mapNotNull { timedInterval(profile, it) })
-                table.pid to VersionBounds(table.version, table.acquisitionSequence, bounds, previous)
+                table.pid to
+                    VersionBounds(
+                        table.version,
+                        table.acquisitionSequence,
+                        bounds,
+                        previous,
+                        sameVersion && prior?.emitted == true,
+                    )
             }.toMap()
     }
 
