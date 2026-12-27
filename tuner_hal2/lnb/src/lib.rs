@@ -12,7 +12,7 @@ pub use lifecycle_txn::{
     close_lnb_lifecycle, record_lnb_drop_leak_lifecycle, LnbLifecycleOutcome,
     LnbLifecycleOutcomeReason, LnbLifecycleReason, LnbLifecycleStep, PreparedLnbClose,
 };
-pub use rail_registry::LnbRailRegistry;
+pub use rail_registry::{LnbRailRegistry, PreparedLnbDiseqcCompletion};
 pub use runtime::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbRuntime,
     LnbRuntimeState, LnbTone, LnbVoltage,

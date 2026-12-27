@@ -9,6 +9,7 @@ use maleicacid_tuner_hal2_lnb::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbFailureKind,
     LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntime, LnbRuntimeState,
     LnbTone as RuntimeLnbTone, LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose,
+    PreparedLnbDiseqcCompletion,
 };
 
 use super::TunerServiceRuntime;
@@ -60,7 +61,7 @@ impl PreparedFrontendLnbAssignment {
 
 pub(crate) struct PreparedLnbDiseqc {
     lnb_key: LnbRuntimeId,
-    expected_generation: u64,
+    completion: PreparedLnbDiseqcCompletion,
     lnb_id: i32,
     message: LnbDiseqcMessage,
     backend: ServiceRuntimeLnbBackendSnapshot,
@@ -70,7 +71,7 @@ pub(crate) struct PreparedLnbDiseqc {
 
 pub(crate) struct ExecutedLnbDiseqc {
     lnb_key: LnbRuntimeId,
-    expected_generation: u64,
+    completion: PreparedLnbDiseqcCompletion,
     outcome: LnbBackendApplyOutcome,
 }
 
@@ -80,7 +81,7 @@ impl PreparedLnbDiseqc {
         let outcome = backend.send_diseqc_message(self.lnb_id, &self.message);
         ExecutedLnbDiseqc {
             lnb_key: self.lnb_key,
-            expected_generation: self.expected_generation,
+            completion: self.completion,
             outcome,
         }
     }
@@ -272,12 +273,11 @@ impl<'a> LnbMutationContext<'a> {
         if self.runtime.registry().lnb(lnb_key).is_none() {
             return Err(missing_lnb_error());
         }
-        let runtime = self
+        let completion = self
             .runtime
             .registry()
-            .lnb_runtime(lnb_key)
-            .ok_or_else(missing_lnb_error)?;
-        ensure_lnb_open(runtime)?;
+            .prepare_lnb_diseqc(lnb_key)
+            .map_err(map_lnb_failure)?;
         if payload.is_empty() {
             return Err(HalError::invalid_argument(
                 HalInvalidArgumentKind::NumericRange,
@@ -300,7 +300,7 @@ impl<'a> LnbMutationContext<'a> {
         let message = LnbDiseqcMessage::new(lnb_id, payload).map_err(map_lnb_failure)?;
         Ok(PreparedLnbDiseqc {
             lnb_key,
-            expected_generation: runtime.generation(),
+            completion,
             lnb_id,
             message,
             backend,
@@ -313,11 +313,7 @@ impl<'a> LnbMutationContext<'a> {
     ) -> Result<(), HalError> {
         self.runtime
             .registry_mut()
-            .finish_lnb_diseqc(
-                executed.lnb_key,
-                executed.expected_generation,
-                executed.outcome,
-            )
+            .finish_lnb_diseqc(executed.lnb_key, executed.completion, executed.outcome)
             .map_err(map_lnb_failure)
     }
 

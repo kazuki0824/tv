@@ -34,7 +34,7 @@ use maleicacid_tuner_hal2_descrambler::{
 use maleicacid_tuner_hal2_device::FrontendRuntime;
 use maleicacid_tuner_hal2_lnb::{
     LnbBackendApplyOutcome, LnbElectricalState, LnbFailureRecord, LnbRailRegistry, LnbRuntime,
-    PreparedLnbClose, PreparedLnbStateApply,
+    PreparedLnbClose, PreparedLnbDiseqcCompletion, PreparedLnbStateApply,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -1218,15 +1218,22 @@ impl RuntimeRegistry {
         self.lnb_registry.rails.record_drop_leak(id.0)
     }
 
+    pub(crate) fn prepare_lnb_diseqc(
+        &self,
+        id: LnbRuntimeId,
+    ) -> Result<PreparedLnbDiseqcCompletion, LnbFailureRecord> {
+        self.lnb_registry.rails.prepare_diseqc(id.0)
+    }
+
     pub(crate) fn finish_lnb_diseqc(
         &mut self,
         id: LnbRuntimeId,
-        expected_generation: u64,
+        prepared: PreparedLnbDiseqcCompletion,
         outcome: LnbBackendApplyOutcome,
     ) -> Result<(), LnbFailureRecord> {
         self.lnb_registry
             .rails
-            .finish_diseqc(id.0, expected_generation, outcome)
+            .finish_diseqc(id.0, prepared, outcome)
     }
 
     pub(crate) fn lnb_physical_io_authority(
