@@ -250,7 +250,11 @@ class CurrentProgramRatingResolverTest {
         val profile = AribRatingMapper.BroadcastProfile.BS_CS
         val unrated = event.copy(descriptors = AribEventDescriptors())
         val replacement = unrated.copy(eventId = event.eventId + 1, startTimeMillis = event.startTimeMillis + 1_000L)
-        val next = resolver.unpublishedScheduleRating(stored, scheduleSnapshot(replacement), profile)
+        val next =
+            (
+                resolver.unpublishedScheduleRating(stored, scheduleSnapshot(replacement), profile)
+                    as? CurrentProgramRatingResolver.PendingScheduleRating.Known
+            )?.ratingSet
         assertEquals(replacement.eventId, next?.eventId)
         assertEquals(listOf(TvContentRating.UNRATED), next?.ratingsForBlocking())
         assertEquals(null, resolver.unpublishedScheduleRating(stored, scheduleSnapshot(unrated), profile))

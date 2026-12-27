@@ -1608,13 +1608,15 @@ class MaleicacidLiveSession(
         }
     }
 
+    // 未確定の入力を発生点で保留し、許可・遮断の分岐に持ち込まない。
+    @Suppress("ReturnCount")
     private fun decideCurrentRating(
         manager: TvInputManager,
         ratingSet: CurrentProgramRatingResolver.CurrentProgramRatingSet,
         authority: CurrentProgramRatingResolver.EitAuthority,
         programs: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot?,
     ): ContentAccessDecision {
-        val pending =
+        val pendingRating =
             programs?.let {
                 currentProgramRatingResolver.unpublishedScheduleRating(
                     ratingSet,
@@ -1624,6 +1626,10 @@ class MaleicacidLiveSession(
                     currentChannelUri,
                 )
             }
+        if (pendingRating == CurrentProgramRatingResolver.PendingScheduleRating.AwaitPublication) {
+            return ContentAccessDecision.AwaitCurrentRating
+        }
+        val pending = (pendingRating as? CurrentProgramRatingResolver.PendingScheduleRating.Known)?.ratingSet
         // 選択行が更新されなくても、両方の根拠が許可なら公開完了を待たない。
         // 異なる放送回では旧回の一時解除を使用しない。
         if (bothRatingsAllowPlayback(manager, ratingSet, pending)) {

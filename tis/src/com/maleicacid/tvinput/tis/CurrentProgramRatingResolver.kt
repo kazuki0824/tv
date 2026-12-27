@@ -15,38 +15,51 @@ import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
 import com.maleicacid.tvinput.common.ServiceKey
 
+// 現在番組の選択・公開前の視聴制限判定を同じownerに保持する。
+@Suppress("TooManyFunctions")
 class CurrentProgramRatingResolver internal constructor(
     private val previewScheduleTarget: (
         (
             Uri,
             AribEvent,
+            AribEvent?,
             ProgramPublishSnapshot,
             AribRatingMapper.BroadcastProfile,
-        ) -> Result<Long?>
+        ) -> Result<TvProviderWriter.ScheduleUpdatePreview>
     )? = null,
     private val queryPrograms: (Uri, Array<String>, String?, Array<String>?, String?) -> android.database.Cursor?,
 ) {
     constructor(context: Context, inputId: String) : this(
-        { uri, event, snapshot, profile ->
+        { uri, event, successor, snapshot, profile ->
             val records =
                 EventModelMapper().toProgramRecords(
-                    events = snapshot.events.filter { it.serviceKey == event.serviceKey },
+                    events =
+                        snapshot.events.filter {
+                            it.serviceKey == event.serviceKey &&
+                                (
+                                    it.eventId == event.eventId || it.eventId == successor?.eventId ||
+                                        it.source.tableId in EIT_PF_ACTUAL..EpgSectionPolicy.PF_OTHER
+                                )
+                        },
                     profile = snapshot.discoveryProfile,
                     semanticFactsByServiceKey = snapshot.semanticFactsByServiceKey,
                     malformedCaDescriptorCountByServiceKey = snapshot.malformedCaDescriptorCountByServiceKey,
                     ratingProfileByServiceKey = mapOf(event.serviceKey to profile),
                 )
-            val candidate =
+
+            fun recordFor(event: AribEvent?) =
                 records.firstOrNull {
-                    it.eventId == event.eventId && it.startTimeMillis == event.startTimeMillis &&
+                    event != null && it.eventId == event.eventId && it.startTimeMillis == event.startTimeMillis &&
                         it.source == event.source
                 }
+            val candidate = recordFor(event)
             if (candidate == null) {
-                Result.success(null)
+                Result.success(TvProviderWriter.ScheduleUpdatePreview(null, false))
             } else {
-                TvProviderWriter(context, inputId).scheduleUpdateTarget(
+                TvProviderWriter(context, inputId).previewScheduleUpdate(
                     ContentUris.parseId(uri),
                     candidate,
+                    recordFor(successor),
                     records,
                     snapshot.updateWindows
                         .filter { it.serviceKey == event.serviceKey }
@@ -302,6 +315,7 @@ class CurrentProgramRatingResolver internal constructor(
         serviceKey: ServiceKey?,
         nowMillis: Long,
         pfNotBroadcast: Boolean,
+        excludedProgramId: Long? = null,
     ): TvProviderLookupResult {
         if (channelUri == null || serviceKey == null) return TvProviderLookupResult.Success(null)
         val projection =
@@ -328,7 +342,7 @@ class CurrentProgramRatingResolver internal constructor(
             } ?: return TvProviderLookupResult.QueryFailed("QUERY_RETURNED_NULL_CURSOR")
         val selected =
             try {
-                preferredMatchingCandidate(cursor, serviceKey, nowMillis, pfNotBroadcast)
+                preferredMatchingCandidate(cursor, serviceKey, nowMillis, pfNotBroadcast, excludedProgramId)
             } catch (e: RuntimeException) {
                 return TvProviderLookupResult.QueryFailed(e.message ?: e.javaClass.name)
             } ?: return TvProviderLookupResult.Success(null)
@@ -353,6 +367,7 @@ class CurrentProgramRatingResolver internal constructor(
         serviceKey: ServiceKey,
         nowMillis: Long,
         pfNotBroadcast: Boolean,
+        excludedProgramId: Long?,
     ): Candidate? {
         cursor.use { current ->
             var preferred: Candidate? = null
@@ -360,7 +375,8 @@ class CurrentProgramRatingResolver internal constructor(
                 val candidate =
                     candidateFromCurrentRow(current, serviceKey, nowMillis)
                         ?.takeUnless {
-                            pfNotBroadcast && it.sourceTableId in 0x4e..EpgSectionPolicy.PF_OTHER
+                            it.programId == excludedProgramId ||
+                                (pfNotBroadcast && it.sourceTableId in 0x4e..EpgSectionPolicy.PF_OTHER)
                         } ?: continue
                 if (candidate.sourceTableId == 0x4e) return candidate
                 val otherPresent = candidate.sourceTableId == EpgSectionPolicy.PF_OTHER
@@ -400,54 +416,97 @@ class CurrentProgramRatingResolver internal constructor(
         )
     }
 
+    internal sealed class PendingScheduleRating {
+        data class Known(
+            val ratingSet: CurrentProgramRatingSet,
+        ) : PendingScheduleRating()
+
+        object AwaitPublication : PendingScheduleRating()
+    }
+
+    // 同じ保存行の時刻訂正と通常の受信候補を一続きに判定する。
+    @Suppress("ReturnCount", "LongMethod", "CyclomaticComplexMethod")
     internal fun unpublishedScheduleRating(
         current: CurrentProgramRatingSet,
         programs: ProgramPublishSnapshot,
         ratingProfile: AribRatingMapper.BroadcastProfile,
         authority: EitAuthority = EitAuthority.Unconfirmed,
         channelUri: Uri? = null,
-    ): CurrentProgramRatingSet? {
+    ): PendingScheduleRating? {
         val mayAwaitSchedule =
             authority == EitAuthority.Unconfirmed ||
                 (authority == EitAuthority.PfNotBroadcast && current.source == Source.TV_PROVIDER_CURRENT_PROGRAM)
         if (!mayAwaitSchedule) return null
         val nowMillis = System.currentTimeMillis()
-        val scheduled =
-            fromLatestEit(current.serviceKey, programs.events, ratingProfile, nowMillis, pfNotBroadcast = true)
+        val scheduledEvent = latestEitCandidate(current.serviceKey, programs.events, nowMillis, pfNotBroadcast = true)
+        val scheduled = scheduledEvent?.let { ratingFromEvent(it, ratingProfile) }
         val moved = current.movedOutsideCurrentTime(programs.events, nowMillis)
-        // 現在行を移動する候補がある場合だけ、Writerと同じ所有行index・行選択を照合する。
-        val target =
-            if (moved != null && channelUri != null) {
-                runCatching { previewScheduleTarget?.invoke(channelUri, moved, programs, ratingProfile) }
+        val previewTarget = previewScheduleTarget
+        if (moved != null && channelUri != null && previewTarget != null) {
+            val preview =
+                runCatching { previewTarget(channelUri, moved, scheduledEvent, programs, ratingProfile) }
                     .getOrElse { Result.failure(it) }
-            } else {
-                null
+            preview.exceptionOrNull()?.let {
+                android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "現在番組の更新先照会に失敗しました", it)
+                return PendingScheduleRating.AwaitPublication
             }
-        target?.exceptionOrNull()?.let {
-            android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "現在番組の更新先照会に失敗しました", it)
-        }
-        val targetId = target?.getOrNull()
-        val currentRowWillMove =
-            target?.isFailure == true || (targetId != null && targetId == current.providerProgramId)
-        return if (currentRowWillMove) {
-            scheduled ?: unresolvedRatingFallback(current.serviceKey)
-        } else {
-            scheduled?.takeIf {
-                !current.takesPrecedenceOverSchedule(it) && current.needsSchedulePublication(it)
+            val result = preview.getOrThrow()
+            if (result.targetId != null && result.targetId == current.providerProgramId) {
+                // 別の保存現在行や複数の受信現在候補がある場合は、書込み後の選択が確定するまで許可しない。
+                val remaining =
+                    fromTvProvider(
+                        channelUri,
+                        current.serviceKey,
+                        nowMillis,
+                        authority == EitAuthority.PfNotBroadcast,
+                        excludedProgramId = result.targetId,
+                    )
+                val multipleIncoming =
+                    programs.events.any { event ->
+                        event != scheduledEvent && event.serviceKey == current.serviceKey &&
+                            isBasicSchedule(event.source.tableId) && coversTime(event, nowMillis)
+                    }
+                val remainingUncertain = remaining !is TvProviderLookupResult.Success || remaining.ratingSet != null
+                if (remainingUncertain || multipleIncoming || result.successorAccepted == null) {
+                    return PendingScheduleRating.AwaitPublication
+                }
+                val next =
+                    scheduled?.takeIf { result.successorAccepted == true }
+                        ?: unresolvedRatingFallback(current.serviceKey)
+                return PendingScheduleRating.Known(next)
             }
         }
+        return scheduled
+            ?.takeIf { !current.takesPrecedenceOverSchedule(it) && current.needsSchedulePublication(it) }
+            ?.let { PendingScheduleRating.Known(it) }
     }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
-    @Suppress("MagicNumber", "MaxLineLength", "ReturnCount")
+    private fun coversTime(
+        event: AribEvent,
+        nowMillis: Long,
+    ): Boolean =
+        event.timingState == EitTimingState.DEFINED &&
+            runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()?.let {
+                nowMillis in event.startTimeMillis until it
+            } == true
+
     private fun fromLatestEit(
         serviceKey: ServiceKey?,
         latestEvents: List<AribEvent>,
         ratingProfile: AribRatingMapper.BroadcastProfile,
         nowMillis: Long,
         pfNotBroadcast: Boolean,
-    ): CurrentProgramRatingSet? {
+    ): CurrentProgramRatingSet? =
+        latestEitCandidate(serviceKey, latestEvents, nowMillis, pfNotBroadcast)
+            ?.let { ratingFromEvent(it, ratingProfile) }
+
+    @Suppress("MagicNumber", "MaxLineLength", "ReturnCount")
+    private fun latestEitCandidate(
+        serviceKey: ServiceKey?,
+        latestEvents: List<AribEvent>,
+        nowMillis: Long,
+        pfNotBroadcast: Boolean,
+    ): AribEvent? {
         val key = serviceKey ?: return null
         val selected =
             latestEvents
@@ -469,7 +528,7 @@ class CurrentProgramRatingResolver internal constructor(
                         .thenBy { it.second }
                         .thenByDescending { it.first.eventId },
                 ).firstOrNull() ?: return null
-        return ratingFromEvent(selected.first, ratingProfile)
+        return selected.first
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。

@@ -614,9 +614,11 @@ class LiveProgramTuneTest {
         }
     }
 
+    @Suppress("MaxLineLength")
     private fun ratingTestContext(
         application: Context,
         blockRated: Boolean,
+        blockedRating: String? = null,
     ): Context {
         val manager =
             TvInputManager(
@@ -628,10 +630,10 @@ class LiveProgramTuneTest {
                     override fun isRatingBlocked(
                         rating: String,
                         userId: Int,
-                    ) = if (blockRated) {
-                        TvContentRating.unflattenFromString(rating)?.mainRating == "ISDB_12"
-                    } else {
-                        rating == TvContentRating.UNRATED.flattenToString()
+                    ) = when {
+                        blockedRating != null -> TvContentRating.unflattenFromString(rating)?.mainRating == blockedRating
+                        blockRated -> TvContentRating.unflattenFromString(rating)?.mainRating == "ISDB_12"
+                        else -> rating == TvContentRating.UNRATED.flattenToString()
                     }
                 },
                 0,
@@ -659,6 +661,9 @@ class LiveProgramTuneTest {
         verifyShortenedSchedule(previouslyAllowed = false, blockUnrated = true, pfBroadcast = false)
         for (move in ScheduleMove.entries.filterNot { it == ScheduleMove.SHORTEN }) {
             verifyShortenedSchedule(previouslyAllowed = false, blockUnrated = true, move = move)
+        }
+        for (successor in ScheduleSuccessor.entries) {
+            verifyScheduleSuccessor(successor)
         }
     }
 
@@ -827,6 +832,159 @@ class LiveProgramTuneTest {
         }
     }
 
+    private enum class ScheduleSuccessor {
+        STORED_EARLIER,
+        STORED_LATER,
+        PF_OVERLAP,
+        PF_DISJOINT,
+        NO_PF,
+    }
+
+    // 選局Sessionから公開workerへ渡した入力を、公開待ち・実保存後の視聴制限で比較する。
+    @Suppress("LongMethod", "CyclomaticComplexMethod", "MaxLineLength")
+    private fun verifyScheduleSuccessor(successor: ScheduleSuccessor) {
+        val application = RuntimeEnvironment.getApplication()
+        val provider = ChannelOnlyProvider("successor-rating").apply { trackProgramRows = true }
+        provider.attachInfo(application, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val storedSuccessor = successor == ScheduleSuccessor.STORED_EARLIER || successor == ScheduleSuccessor.STORED_LATER
+        val blockAfter = storedSuccessor || successor == ScheduleSuccessor.PF_OVERLAP
+        val context = ratingTestContext(application, blockRated = false, blockedRating = "ISDB_18".takeIf { storedSuccessor })
+        val session = MaleicacidLiveSession(context, context, "successor-rating", "successor-rating")
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val resume = CountDownLatch(1)
+        val key = ServiceKey(4, 1, 2)
+        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
+        val now = System.currentTimeMillis()
+        val full = snapshotForBothStations()
+        val original =
+            full.programs.events.single { it.serviceKey == key }.let {
+                it.copy(
+                    startTimeMillis = now - 900_000L,
+                    durationMillis = 1_200_000L,
+                    source = it.source.copy(tableId = 0x50),
+                    descriptors = it.descriptors.copy(parentalRatings = listOf(AribParentalRating("JPN", 3))),
+                )
+            }
+        val corrected =
+            original.copy(
+                startTimeMillis = if (successor == ScheduleSuccessor.STORED_LATER) now + 300_000L else now - 1_380_000L,
+                source = original.source.copy(version = 1),
+            )
+        val next =
+            original.copy(
+                eventId = original.eventId + 1,
+                stableIdentity = ProviderDataBridge.buildProgramKey(key, original.eventId + 1),
+                startTimeMillis = now - 180_000L,
+                source = corrected.source,
+            )
+        val facts =
+            full.semanticFactsByServiceKey.getValue(key).let {
+                it.copy(eitPresentFollowing = true, smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_S_BS))
+            }
+        val snapshot =
+            full.copy(
+                programs =
+                    full.programs.copy(
+                        discoveryProfile = SiDiscoveryProfile.BS,
+                        events = listOf(corrected) + listOfNotNull(next.takeUnless { storedSuccessor }),
+                        semanticFactsByServiceKey = mapOf(key to facts),
+                    ),
+                semanticFactsByServiceKey = mapOf(key to facts),
+            )
+        try {
+            check(session.onTune(TvContract.buildChannelUri(2L)))
+            owner.callControl(5_000L) {
+                ReflectionHelpers.setField(session, "currentRatingProfile", AribRatingMapper.BroadcastProfile.BS_CS)
+                seedScheduleRating(provider, original)
+                if (storedSuccessor) {
+                    seedScheduleRating(
+                        provider,
+                        next.copy(startTimeMillis = now - 1_200_000L, durationMillis = 1_500_000L),
+                        rowId = 1002L,
+                        rating = "ISDB_18",
+                    )
+                } else if (successor != ScheduleSuccessor.NO_PF) {
+                    val futureOffset = if (successor == ScheduleSuccessor.PF_OVERLAP) 600_000L else 2_400_000L
+                    seedScheduleRating(
+                        provider,
+                        next.copy(
+                            eventId = next.eventId + 1,
+                            startTimeMillis = now + futureOffset,
+                            source = next.source.copy(tableId = 0x4f),
+                        ),
+                        rowId = 1002L,
+                    )
+                }
+                reevaluateRating(session)
+                check(ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString() == "ALLOWED")
+                val signature = AvPlaybackSignature(key, null, TsPid(0x101), 0x1b, null, null, true, false)
+                ReflectionHelpers.setField(session, "playbackState", PlaybackStartState.Started(signature, 7L))
+            }
+            awaitLivePublication()
+            pauseProgramPublication(resume)
+            owner.callControl(5_000L) {
+                ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot)
+                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                reevaluateRating(session)
+                val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                check(access == if (blockAfter) "UNKNOWN" else "ALLOWED") { "successor=$successor 公開待ち=$access" }
+                if (blockAfter) {
+                    check(
+                        ReflectionHelpers.getField<PlaybackStartState>(session, "playbackState") == PlaybackStartState.Stopped,
+                    )
+                }
+                val resolver = CurrentProgramRatingResolver(context, "successor-rating")
+                val uri = TvContract.buildChannelUri(2L)
+                val profile = AribRatingMapper.BroadcastProfile.BS_CS
+                val rating = resolver.resolveDetailed(uri, key, emptyList(), profile) as CurrentProgramRatingResolver.ResolveResult.Ratings
+                provider.previewRanges.clear()
+                resolver.unpublishedScheduleRating(rating.ratingSet, snapshot.programs, profile, channelUri = uri)
+                val originalRanges = provider.previewRanges.toList()
+                check(originalRanges.isNotEmpty())
+                val remote =
+                    next.copy(
+                        eventId = next.eventId + 2,
+                        stableIdentity = ProviderDataBridge.buildProgramKey(key, next.eventId + 2),
+                        startTimeMillis = now + TimeUnit.DAYS.toMillis(7),
+                    )
+                provider.previewRanges.clear()
+                resolver.unpublishedScheduleRating(
+                    rating.ratingSet,
+                    snapshot.programs.copy(events = snapshot.programs.events + remote),
+                    profile,
+                    channelUri = uri,
+                )
+                check(provider.previewRanges == originalRanges) { "無関係な7日後の番組で照会範囲が拡大しました" }
+            }
+            resume.countDown()
+            awaitPublicationNotification(owner)
+            owner.callControl(5_000L) {
+                val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
+                check(access == if (blockAfter) "BLOCKED" else "ALLOWED") { "successor=$successor 公開後=$access" }
+                val row = provider.programRows.getValue(1001L)
+                check(row.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS) == corrected.startTimeMillis)
+                val foundNext =
+                    provider.programRows.values.any {
+                        it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == next.eventId
+                    }
+                check(foundNext == (storedSuccessor || successor != ScheduleSuccessor.PF_OVERLAP))
+                if (blockAfter) {
+                    val rating = ReflectionHelpers.getField<TvContentRating>(session, "lastBlockedRating")
+                    if (storedSuccessor) {
+                        check(rating.mainRating == "ISDB_18")
+                    } else {
+                        check(rating == TvContentRating.UNRATED)
+                    }
+                }
+            }
+        } finally {
+            resume.countDown()
+            session.onRelease()
+            check(owner.awaitTermination(5, TimeUnit.SECONDS))
+        }
+    }
+
     private fun reevaluateRating(session: MaleicacidLiveSession) {
         ReflectionHelpers.callInstanceMethod<Unit>(
             session,
@@ -840,6 +998,7 @@ class LiveProgramTuneTest {
         provider: ChannelOnlyProvider,
         event: AribEvent,
         rowId: Long = 1001L,
+        rating: String = "ISDB_6",
     ) {
         val record =
             ProgramRecord(
@@ -860,7 +1019,7 @@ class LiveProgramTuneTest {
                 put(TvContract.Programs.COLUMN_EVENT_ID, event.eventId)
                 put(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS, event.startTimeMillis)
                 put(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS, event.startTimeMillis + event.durationMillis)
-                put(TvContract.Programs.COLUMN_CONTENT_RATING, "com.android.tv/ISDB/ISDB_6")
+                put(TvContract.Programs.COLUMN_CONTENT_RATING, "com.android.tv/ISDB/$rating")
                 put(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA, encoded.bytes)
             }
     }
@@ -2053,6 +2212,7 @@ class LiveProgramTuneTest {
         var trackBatchRows = false
         var trackProgramRows = false
         val programRows = mutableMapOf<Long, ContentValues>()
+        val previewRanges = mutableListOf<Pair<Long, Long>>()
         val batchRows = mutableMapOf<Long, ByteArray>()
         var beforeBatch: (Int) -> Unit = {}
 
@@ -2179,6 +2339,11 @@ class LiveProgramTuneTest {
                 val start = uri.getQueryParameter("start_time")?.toLongOrNull() ?: Long.MIN_VALUE
                 val end = uri.getQueryParameter("end_time")?.toLongOrNull() ?: Long.MAX_VALUE
                 val channelId = uri.getQueryParameter("channel")?.toLongOrNull()
+                if (TvContract.Programs.COLUMN_PACKAGE_NAME in projection &&
+                    TvContract.Programs.COLUMN_CONTENT_RATING in projection
+                ) {
+                    previewRanges += start to end
+                }
                 programRows.forEach { (id, program) ->
                     if (channelId != null && program.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) {
                         return@forEach

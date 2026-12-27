@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.os.Parcel
 import android.util.Log
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
+import com.maleicacid.tvinput.aribsi.EpgPublicationPolicy
 import com.maleicacid.tvinput.aribsi.EpgSectionPolicy
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
 import com.maleicacid.tvinput.aribsi.SiParseStatus
@@ -996,42 +997,62 @@ class TvProviderWriter private constructor(
         ): Boolean = blockedByPf(program, existingEntry, pfRows)
     }
 
-    // 公開前の観測失敗・更新対象外を発生点で区別する。
-    @Suppress("ReturnCount", "MaxLineLength")
-    internal fun scheduleUpdateTarget(
+    internal data class ScheduleUpdatePreview(
+        val targetId: Long?,
+        val successorAccepted: Boolean?,
+    )
+
+    // 視聴制御は対象候補とp/fの行選択だけを行い、番組のContentValues投影を実行しない。
+    // 独立した既存入力を明示し、引数数だけを理由に別の状態保持型を導入しない。
+    @Suppress("ReturnCount", "MaxLineLength", "LongParameterList")
+    internal fun previewScheduleUpdate(
         channelId: Long,
         candidate: ProgramRecord,
+        successor: ProgramRecord?,
         programs: List<ProgramRecord>,
         windows: List<ProgramPublishCoordinator.EpgUpdateWindow>,
         pfNotBroadcast: Boolean,
-    ): Result<Long?> {
+    ): Result<ScheduleUpdatePreview> {
         val indexed = existingProgramChannels(setOf(candidate.serviceKey), programs)
         if (indexed is ExistingProgramChannelsResult.Failure) {
             return Result.failure(IllegalStateException(indexed.diagnostics.toString()))
         }
         val channels = indexed as ExistingProgramChannelsResult.Success
-        if (channels.channelIds[candidate.serviceKey] != channelId) return Result.success(null)
-        val prepared =
-            prepareProgramPublication(
-                programs,
-                windows,
-                indexedChannels = channels,
-                pfNotBroadcast = if (pfNotBroadcast) setOf(candidate.serviceKey) else emptySet(),
-            ).services.singleOrNull() ?: return Result.success(null)
-        val sorted = prepared.programs.map { it.first }.sortedBy { it.startTimeMillis }
-        val program =
-            sorted.firstOrNull {
-                it.eventId == candidate.eventId && it.startTimeMillis == candidate.startTimeMillis &&
-                    it.source == candidate.source
-            } ?: return Result.success(null)
-        val start = sorted.minOf { reuseGuardStart(it.startTimeMillis) }
-        val end = sorted.maxOf { reuseGuardEnd(checkNotNull(checkedProgramEndTimeMillis(it))) }
-        return channelStore.indexExistingProgramEntriesForWindow(channelId, start, end).mapCatching { existing ->
-            val selection = ProgramWriteSelection(sorted, existing, prepared.windows, prepared.pfNotBroadcast)
-            if (sorted.distinctBy(selection::keyOf).size != sorted.size) {
-                null
+        if (channels.channelIds[candidate.serviceKey] != channelId || programs.any { validate(it) != null }) {
+            return Result.success(ScheduleUpdatePreview(null, false))
+        }
+        val ranges =
+            EpgPublicationPolicy.mergeAdjacentBounds(
+                programs.map { reuseGuardStart(it.startTimeMillis) to reuseGuardEnd(checkNotNull(checkedProgramEndTimeMillis(it))) },
+            )
+        return runCatching {
+            val existing =
+                ranges
+                    .flatMap { (start, end) ->
+                        channelStore.indexExistingProgramEntriesForWindow(channelId, start, end).getOrThrow().entries
+                    }.groupBy({ it.key }, { it.value })
+                    .mapValues { (_, entries) -> entries.flatten().distinctBy { it.programId } }
+            val selection = ProgramWriteSelection(programs, existing, windows, pfNotBroadcast)
+            if (programs.distinctBy(selection::keyOf).size != programs.size) {
+                ScheduleUpdatePreview(null, false)
             } else {
-                selection.matchingExistingEntry(program)?.takeUnless { selection.blockedByPf(program, it) }?.programId
+                val target = selection.matchingExistingEntry(candidate)?.takeUnless { selection.blockedByPf(candidate, it) }
+                val successorEntry = successor?.let(selection::matchingExistingEntry)
+                val successorAccepted =
+                    if (successor == null || selection.blockedByPf(successor, successorEntry)) {
+                        false
+                    } else {
+                        // 未受信ratingを保存側が保持する場合は、受信ratingだけで公開後の許可を確定できない。
+                        val registered = successor.withRegisteredRatingProfile(channels.satelliteServices)
+                        true.takeIf {
+                            registered.contentRatings == successor.contentRatings &&
+                                (
+                                    registered.contentRatings.isNotEmpty() || hasAuthoritativeOptionalColumnSnapshot(registered, windows) ||
+                                        successorEntry?.values?.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING).isNullOrBlank()
+                                )
+                        }
+                    }
+                ScheduleUpdatePreview(target?.programId, successorAccepted)
             }
         }
     }
