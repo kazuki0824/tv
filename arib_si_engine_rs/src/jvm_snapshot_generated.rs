@@ -4,6 +4,7 @@ use jni::signature::{Primitive, ReturnType};
 use jni::JNIEnv;
 use maleicacid_arib_si_engine_core::codec_probe_dto::*;
 use maleicacid_arib_si_engine_core::runtime_snapshot_dto::*;
+use maleicacid_arib_si_engine_core::service_discovery::CurrentPatPmtPid;
 
 const PREFIX: &str = "com/maleicacid/tvinput/aribsi/generated/";
 
@@ -87,6 +88,29 @@ fn generated_enum<'local>(
     jni_result(env.get_static_field(&class, "INSTANCE", &signature))?
         .l()
         .map_err(output_failure)
+}
+
+pub(super) fn current_pat_pmt_pid_to_java<'local>(
+    env: &mut JNIEnv<'local>,
+    value: CurrentPatPmtPid,
+) -> Result<JObject<'local>, SiJniFailure> {
+    match value {
+        CurrentPatPmtPid::IgnoredOlderVersion => {
+            generated_enum(env, "CurrentPatPmtPid", "IgnoredOlderVersion")
+        }
+        CurrentPatPmtPid::IgnoredNonConformingPat => {
+            generated_enum(env, "CurrentPatPmtPid", "IgnoredNonConformingPat")
+        }
+        CurrentPatPmtPid::Current { pid } => {
+            let pid = boxed_int(env, pid)?;
+            new_generated(
+                env,
+                "CurrentPatPmtPid$Current",
+                "(Ljava/lang/Integer;)V",
+                &[JValue::Object(&pid)],
+            )
+        }
+    }
 }
 
 fn new_list<'local>(env: &mut JNIEnv<'local>) -> Result<JObject<'local>, SiJniFailure> {

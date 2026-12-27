@@ -786,12 +786,12 @@ impl ServiceDiscoveryEngine {
                         && affected_tsids.contains(&service.transport_stream_id)
                 }) {
                     Self::clear_pmt_state(service);
-                    self.malformed_ca_descriptor_diagnostics.retain(|d| {
-                        !(d.pid == pid
-                            && d.table_id == table_id
-                            && d.service_id == Some(program_number))
-                    });
                 }
+                self.malformed_ca_descriptor_diagnostics.retain(|d| {
+                    !(d.pid == pid
+                        && d.table_id == table_id
+                        && d.service_id == Some(program_number))
+                });
             }
             (0x0010, 0x40 | 0x41) => {
                 if let Some(removed) = self.nit_members.remove(&(table_id, table_extension)) {
@@ -1015,25 +1015,15 @@ impl ServiceDiscoveryEngine {
     }
 
     fn parse_pat(&mut self, section: &[u8]) {
-        if section.len() < 8 {
-            return;
-        }
         let tsid = u16::from_be_bytes([section[3], section[4]]);
-        let body_end = 3 + section_len(section) - 4;
-        let mut cursor = 8usize;
-        while cursor + 4 <= body_end {
-            let program_number = u16::from_be_bytes([section[cursor], section[cursor + 1]]);
-            let pid = (((section[cursor + 2] & 0x1f) as u16) << 8) | section[cursor + 3] as u16;
-            if program_number != 0 {
-                self.pat_programs.insert((tsid, program_number), pid);
-                if let Some(onid) = self.resolved_onid_for_pat_program(tsid, program_number) {
-                    let entry = self.service_entry_mut(tsid, onid, program_number);
-                    entry.pmt_pid = Some(pid);
-                    Self::clear_pmt_state(entry);
-                    self.apply_pmt_to_resolved_service(tsid, onid, program_number);
-                }
+        for (program_number, pid) in pat_program_associations(section) {
+            self.pat_programs.insert((tsid, program_number), pid);
+            if let Some(onid) = self.resolved_onid_for_pat_program(tsid, program_number) {
+                let entry = self.service_entry_mut(tsid, onid, program_number);
+                entry.pmt_pid = Some(pid);
+                Self::clear_pmt_state(entry);
+                self.apply_pmt_to_resolved_service(tsid, onid, program_number);
             }
-            cursor += 4;
         }
     }
 
@@ -1582,6 +1572,49 @@ impl ServiceDiscoveryEngine {
     }
 }
 
+/// 取り込み直後のPATに対する、先行PMT Filterの更新根拠。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub enum CurrentPatPmtPid {
+    IgnoredOlderVersion,
+    IgnoredNonConformingPat,
+    Current { pid: Option<i32> },
+}
+
+pub fn valid_arib_pat(section: &[u8]) -> bool {
+    // PATはlong section形式の0/0の1セクション。program loopは4バイト単位。
+    section.len() >= 12
+        && section[1] & 0x80 != 0
+        && section.len() == 3 + section_len(section)
+        && section[6..8] == [0, 0]
+        && (section.len() - 12) % 4 == 0
+}
+
+fn pat_program_associations(section: &[u8]) -> impl Iterator<Item = (u16, u16)> {
+    let mut programs = BTreeMap::new();
+    let body_end = 3 + section_len(section) - 4;
+    if let Some(loop_bytes) = section.get(8..body_end) {
+        for program in loop_bytes.chunks_exact(4) {
+            let sid = u16::from_be_bytes([program[0], program[1]]);
+            if sid == 0 {
+                continue;
+            }
+            let pid = u16::from_be_bytes([program[2] & 0x1f, program[3]]);
+            let candidate = (0x0010..=0x1ffe).contains(&pid).then_some(pid);
+            programs
+                .entry(sid)
+                .and_modify(|old| {
+                    if *old != candidate {
+                        *old = None;
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
+    programs
+        .into_iter()
+        .filter_map(|(sid, pid)| pid.map(|pid| (sid, pid)))
+}
+
 impl ServiceDiscoveryCollector {
     /// 既存の表trackerから保持量を算出し、同版反復や版の置換で累積課金しない。
     pub fn admits_section_at(
@@ -1597,7 +1630,36 @@ impl ServiceDiscoveryCollector {
             return true;
         }
         let total = self.section_storage();
-        total.0 - old.0 + new.0 <= limits.0 && total.1 - old.1 + new.1 <= limits.1
+        let projected = (total.0 - old.0 + new.0, total.1 - old.1 + new.1);
+        if projected.0 <= limits.0 && projected.1 <= limits.1 {
+            return true;
+        }
+        // 採用するPAT改版で退役するPMTは、置換後の保持量に含めない。
+        let Some(header) = parse_section_header(section) else {
+            return false;
+        };
+        if pid != 0
+            || header.table_id != 0
+            || !valid_arib_pat(section)
+            || !valid_current_section(section)
+            || !self.accepts_section_version(pid, section, now)
+            || !self.section_version_changed(pid, section, now)
+        {
+            return false;
+        }
+        let Some(tsid) = header.table_id_extension else {
+            return false;
+        };
+        let retained = self.retained_pmts_after_pat(tsid, section);
+        let retired = self
+            .section_trackers
+            .iter()
+            .filter(|((pmt_pid, table_id, sid, _), _)| {
+                *table_id == 0x02 && !retained.contains(&(*sid, *pmt_pid))
+            })
+            .map(|(_, tracker)| tracker.storage())
+            .fold((0, 0), |sum, value| (sum.0 + value.0, sum.1 + value.1));
+        projected.0 - retired.0 <= limits.0 && projected.1 - retired.1 <= limits.1
     }
 
     pub fn section_storage(&self) -> (usize, usize) {
@@ -1705,7 +1767,9 @@ impl ServiceDiscoveryCollector {
         now: std::time::Instant,
         malformed: bool,
     ) -> bool {
-        if !valid_current_section(section) {
+        if !valid_current_section(section)
+            || (pid == 0 && section[0] == 0 && !valid_arib_pat(section))
+        {
             return false;
         }
         match (pid, section[0]) {
@@ -1826,6 +1890,45 @@ impl ServiceDiscoveryCollector {
 
     pub fn is_known_pmt_pid(&self, pid: u16) -> bool {
         self.engine.is_known_pmt_pid(pid)
+    }
+
+    pub fn pmt_pid_from_current_pat(
+        &self,
+        tsid: u16,
+        service_id: u16,
+        section: &[u8],
+    ) -> CurrentPatPmtPid {
+        let Some(header) = parse_section_header(section) else {
+            return CurrentPatPmtPid::Current { pid: None };
+        };
+        if header.table_id == 0x00 && (!valid_current_section(section) || !valid_arib_pat(section))
+        {
+            return CurrentPatPmtPid::IgnoredNonConformingPat;
+        }
+        if header.table_id != 0x00 || header.table_id_extension != Some(tsid) {
+            return CurrentPatPmtPid::Current { pid: None };
+        }
+        let (Some(version), Some(number), Some(tracker)) = (
+            header.version,
+            header.section_number,
+            self.section_trackers
+                .get(&(0, 0x00, tsid, TRACKER_GLOBAL_SCOPE)),
+        ) else {
+            return CurrentPatPmtPid::Current { pid: None };
+        };
+        // 取り込みで採用した改版は、不完全でもtrackerの版を更新済み。
+        if tracker.version.is_some_and(|current| current != version) {
+            return CurrentPatPmtPid::IgnoredOlderVersion;
+        }
+        if !tracker.has_complete_payload(version, number, section) {
+            return CurrentPatPmtPid::Current { pid: None };
+        }
+        CurrentPatPmtPid::Current {
+            pid: self
+                .engine
+                .pat_pmt_pid_candidate_for_service(tsid, service_id)
+                .map(i32::from),
+        }
     }
 
     pub fn has_complete_pmt_section(&self, pid: u16, service_id: u16, section: &[u8]) -> bool {
@@ -2354,6 +2457,18 @@ impl ServiceDiscoveryCollector {
         self.sdt_actual_transport_scopes.iter().cloned().collect()
     }
 
+    fn retained_pmts_after_pat(&self, tsid: u16, section: &[u8]) -> BTreeSet<(u16, u16)> {
+        self.engine
+            .pat_programs
+            .iter()
+            .filter_map(|(&(other_tsid, sid), &pid)| (other_tsid != tsid).then_some((sid, pid)))
+            .chain(
+                pat_program_associations(section)
+                    .filter(|(sid, pid)| self.engine.pat_programs.get(&(tsid, *sid)) == Some(pid)),
+            )
+            .collect()
+    }
+
     fn invalidate_changed_table(&mut self, pid: u16, section: &[u8]) {
         let Some(header) = parse_section_header(section) else {
             return;
@@ -2367,6 +2482,21 @@ impl ServiceDiscoveryCollector {
         self.section_trackers
             .remove(&(pid, header.table_id, table_extension, scope_extension));
         match (pid, header.table_id) {
+            (0x0000, 0x00) => {
+                // 別TSの参照と、改版TSで継続するSID・PIDだけがPMTの証拠を所有する。
+                let retained = self.retained_pmts_after_pat(table_extension, section);
+                self.section_trackers.retain(|(pid, table, sid, _), _| {
+                    *table != 0x02 || retained.contains(&(*sid, *pid))
+                });
+                self.engine
+                    .malformed_ca_descriptor_diagnostics
+                    .retain(|diagnostic| {
+                        diagnostic.table_id != 0x02
+                            || diagnostic
+                                .service_id
+                                .is_some_and(|sid| retained.contains(&(sid, diagnostic.pid)))
+                    });
+            }
             (0x0011, 0x42 | 0x46) => {
                 let tsid = table_extension;
                 let onid = scope_extension;
@@ -4459,6 +4589,323 @@ mod tests {
         assert!(facts
             .semantic_diagnostics
             .contains(&"RESERVED_DATA_COMPONENT_TIMING"));
+    }
+
+    #[test]
+    fn pat_version_change_accepts_a_fresh_copy_of_the_same_pmt_version() {
+        let pat = |version, secondary_pid, primary_pid| {
+            section_with_crc(vec![
+                0,
+                0xb0,
+                17,
+                0,
+                0x11,
+                version,
+                0,
+                0,
+                0,
+                1,
+                0xe1,
+                primary_pid,
+                0,
+                2,
+                0xe1,
+                secondary_pid,
+            ])
+        };
+        let make_pmt = |version: u8, pcr| {
+            section_with_crc(vec![
+                2,
+                0xb0,
+                0x12,
+                0,
+                1,
+                0xc1 | (version << 1),
+                0,
+                0,
+                0xe1,
+                pcr,
+                0xf0,
+                0,
+                0x1b,
+                0xe1,
+                pcr,
+                0xf0,
+                0,
+            ])
+        };
+        let pmt = make_pmt(10, 1);
+        let sdt = section_with_crc(vec![
+            0x42, 0xf0, 0x18, 0, 0x11, 0xc1, 0, 0, 0, 4, 0, 0, 1, 0xfc, 0xe0, 7, 0x48, 5, 1, 0, 2,
+            b'T', b'1',
+        ]);
+        let now = std::time::Instant::now();
+        let mut collector = ServiceDiscoveryCollector::default();
+        assert!(collector.push_section_at(0, &pat(0xc1, 3, 0), now));
+        assert!(collector.push_section_at(0x100, &pmt, now));
+        assert!(collector.push_section_at(0, &pat(0xc3, 4, 0), now));
+        assert!(collector.push_section_at(0x11, &sdt, now));
+        assert!(!collector.state().snapshot.services[0].pmt_parsed);
+        for version in [9, 26] {
+            assert!(!collector.push_section_at(0x100, &make_pmt(version, 0x11), now));
+            assert!(!collector.state().snapshot.services[0].pmt_parsed);
+        }
+        assert!(collector.push_section_at(0x100, &pmt, now));
+        assert!(collector.state().snapshot.services[0].pmt_parsed);
+        assert!(!collector.push_section_at(0x100, &pmt, now));
+        assert!(!collector.push_section_at(0x100, &make_pmt(10, 0x11), now));
+        assert!(!collector.state().snapshot.services[0].pmt_parsed);
+        assert!(collector.push_section_at(0x100, &make_pmt(11, 0x12), now));
+        assert_eq!(collector.state().snapshot.services[0].pcr_pid, Some(0x112));
+        assert!(collector.push_section_at(0, &pat(0xc5, 4, 2), now));
+        collector.push_section_at(0x100, &pmt, now);
+        let snapshot = collector.state().snapshot;
+        assert_eq!(snapshot.services[0].pmt_pid, Some(0x102));
+        assert!(!snapshot.services[0].pmt_parsed);
+    }
+
+    #[test]
+    fn pat_replacement_admission_accounts_for_only_retired_pmts() {
+        let initial_pat = section_with_crc(vec![0, 0xb0, 13, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let now = std::time::Instant::now();
+        for (primary_pid, expected) in [(2, (20, 1)), (0, (41, 2))] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            assert!(collector.push_section_at(0, &initial_pat, now));
+            assert!(collector.push_section_at(0x100, &pmt, now));
+            assert_eq!(collector.section_storage(), (37, 2));
+            let replacement = section_with_crc(vec![
+                0,
+                0xb0,
+                17,
+                0,
+                0x11,
+                0xc3,
+                0,
+                0,
+                0,
+                1,
+                0xe1,
+                primary_pid,
+                0,
+                2,
+                0xe1,
+                3,
+            ]);
+            assert_eq!(
+                collector.admits_section_at(0, &replacement, now, (37, 2)),
+                primary_pid == 2,
+            );
+            assert!(collector.admits_section_at(0, &replacement, now, expected));
+            assert!(!collector.admits_section_at(
+                0,
+                &replacement,
+                now,
+                (expected.0 - 1, expected.1),
+            ));
+            assert!(!collector.admits_section_at(
+                0,
+                &replacement,
+                now,
+                (expected.0, expected.1 - 1),
+            ));
+            assert!(collector.push_section_at(0, &replacement, now));
+            assert_eq!(collector.section_storage(), expected);
+        }
+    }
+
+    #[test]
+    fn pat_replacement_keeps_other_transport_pmt_evidence_and_storage() {
+        let now = std::time::Instant::now();
+        let pat = |tsid: u16, version: u8, pairs: &[(u8, u8)]| {
+            let [hi, lo] = tsid.to_be_bytes();
+            let mut data = vec![0, 0xb0, 0, hi, lo, 0xc1 | version << 1, 0, 0];
+            for &(sid, pid) in pairs {
+                data.extend([0, sid, 0xe1, pid]);
+            }
+            data[2] = (data.len() + 1) as u8;
+            section_with_crc(data)
+        };
+        let pmt = |sid: u8, version: u8, malformed_ca: bool| {
+            let mut data = vec![
+                2,
+                0xb0,
+                0x12,
+                0,
+                sid,
+                0xc1 | version << 1,
+                0,
+                0,
+                0xe1,
+                sid,
+                0xf0,
+                0,
+                0x1b,
+                0xe1,
+                sid,
+                0xf0,
+                0,
+            ];
+            if malformed_ca {
+                data[2] += 5;
+                data[11] = 5;
+                data.splice(12..12, [9, 3, 0, 5, 0xe1]);
+            }
+            section_with_crc(data)
+        };
+        let sdt = |tsid: u16, sid| {
+            let [hi, lo] = tsid.to_be_bytes();
+            section_with_crc(vec![
+                0x42, 0xf0, 0x18, hi, lo, 0xc1, 0, 0, hi, lo, 0xff, 0, sid, 0xfc, 0xe0, 7, 0x48, 5,
+                1, 0, 2, b'T', b'1',
+            ])
+        };
+        for (a, b) in [(0x7fe0, 0x7fe1), (0x7fe1, 0x7fe0)] {
+            for malformed_ca in [false, true] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                let a_current = pmt(1, 1, malformed_ca);
+                let b_current = pmt(2, 1, false);
+                assert!(collector.push_section_at(0, &pat(a, 0, &[(1, 1)]), now));
+                assert!(collector.push_section_at(0, &pat(b, 0, &[(2, 2)]), now));
+                assert!(collector.push_section_at(0x11, &sdt(a, 1), now));
+                assert!(collector.push_section_at(0x11, &sdt(b, 2), now));
+                assert!(collector.push_section_at(0x101, &a_current, now));
+                assert!(collector.push_section_at(0x102, &b_current, now));
+                let storage = collector.section_storage();
+                let revised_b = pat(b, 1, &[(2, 2), (3, 3)]);
+                let expected = (storage.0 + 4, storage.1);
+                assert!(collector.admits_section_at(0, &revised_b, now, expected));
+                assert!(!collector.admits_section_at(
+                    0,
+                    &revised_b,
+                    now,
+                    (expected.0 - 1, expected.1)
+                ));
+                assert!(collector.push_section_at(0, &revised_b, now));
+                assert_eq!(collector.section_storage(), expected);
+                assert_eq!(collector.engine.pat_programs.get(&(a, 1)), Some(&0x101));
+                assert!(collector.has_complete_pmt_section(0x101, 1, &a_current));
+                let snapshot = collector.state().snapshot;
+                let unaffected = snapshot
+                    .services
+                    .iter()
+                    .find(|service| service.transport_stream_id == a && service.service_id == 1)
+                    .unwrap();
+                assert_eq!(unaffected.pmt_pid, Some(0x101));
+                assert!(unaffected.pmt_parsed);
+                assert_eq!(unaffected.pcr_pid, Some(0x101));
+                assert_eq!(
+                    collector
+                        .state()
+                        .snapshot
+                        .malformed_ca_descriptor_diagnostics
+                        .len(),
+                    usize::from(malformed_ca)
+                );
+                // AのPATも対応不変で改版した後に旧PMTを受理してはならない。
+                assert!(collector.push_section_at(0, &pat(a, 1, &[(1, 1)]), now));
+                assert!(!collector.push_section_at(0x101, &pmt(1, 0, false), now));
+                assert!(collector.push_section_at(0, &pat(a, 2, &[(1, 4)]), now));
+                assert!(collector
+                    .state()
+                    .snapshot
+                    .malformed_ca_descriptor_diagnostics
+                    .is_empty());
+                assert!(collector.has_complete_pmt_section(0x102, 2, &b_current));
+
+                // trackerはSID/PID共有。片方のPATから外れても他方が所有する証拠・診断を保持する。
+                let mut shared = ServiceDiscoveryCollector::default();
+                assert!(shared.push_section_at(0, &pat(a, 0, &[(1, 1)]), now));
+                assert!(shared.push_section_at(0, &pat(b, 0, &[(1, 1)]), now));
+                assert!(shared.push_section_at(0x101, &a_current, now));
+                assert!(shared.push_section_at(0, &pat(b, 1, &[(1, 2)]), now));
+                assert!(shared.has_complete_pmt_section(0x101, 1, &a_current));
+                assert_eq!(
+                    shared
+                        .state()
+                        .snapshot
+                        .malformed_ca_descriptor_diagnostics
+                        .len(),
+                    usize::from(malformed_ca)
+                );
+                assert!(shared.push_section_at(0, &pat(a, 1, &[(1, 3)]), now));
+                assert!(!shared.has_complete_pmt_section(0x101, 1, &a_current));
+                assert!(shared
+                    .state()
+                    .snapshot
+                    .malformed_ca_descriptor_diagnostics
+                    .is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn complete_pat_rejects_ambiguous_and_null_pmt_pids() {
+        let pat = |version, pids: &[u16]| {
+            let mut bytes = vec![0, 0xb0, 0, 0, 0x11, version, 0, 0, 0, 0, 0xe0, 0x10];
+            for &pid in pids {
+                let [high, low] = pid.to_be_bytes();
+                bytes.extend([0, 1, 0xe0 | high, low]);
+            }
+            bytes[2] = (bytes.len() + 1) as u8;
+            section_with_crc(bytes)
+        };
+        for profile in [
+            DiscoveryProfile::IsdbT,
+            DiscoveryProfile::Bs,
+            DiscoveryProfile::Cs110,
+        ] {
+            for bad in [&[0x100, 0x103][..], &[0x103, 0x100], &[0x1fff]] {
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector.set_discovery_profile(profile);
+                for (version, pids, expected) in [
+                    (0xc1, &[0x120][..], Some(0x120)),
+                    (0xc3, bad, None),
+                    (0xc5, &[0x100][..], Some(0x100)),
+                ] {
+                    let section = pat(version, pids);
+                    assert!(collector.push_section_at(0, &section, std::time::Instant::now()));
+                    assert_eq!(
+                        collector.pmt_pid_from_current_pat(0x11, 1, &section),
+                        super::CurrentPatPmtPid::Current { pid: expected },
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corrected_pmt_retires_malformed_ca_before_sdt_membership() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let clean = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc3, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        for (count_index, insert_at) in [(11, 12), (16, 17)] {
+            let mut broken = clean[..clean.len() - 4].to_vec();
+            broken[5] = 0xc1;
+            broken[2] += 5;
+            broken[count_index] = 5;
+            broken.splice(insert_at..insert_at, [9, 3, 0, 5, 0xe1]);
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.push_section(0, &pat);
+            collector.push_section(0x100, &section_with_crc(broken));
+            assert_eq!(
+                collector
+                    .state()
+                    .snapshot
+                    .malformed_ca_descriptor_diagnostics
+                    .len(),
+                1
+            );
+            collector.push_section(0x100, &clean);
+            assert!(collector
+                .state()
+                .snapshot
+                .malformed_ca_descriptor_diagnostics
+                .is_empty());
+        }
     }
 
     #[test]
@@ -7547,7 +7994,7 @@ mod semantic_facts_coverage_tests {
 
 #[cfg(test)]
 mod current_version_tests {
-    use super::{ServiceDiscoveryCollector, TableComponent};
+    use super::{CurrentPatPmtPid, ServiceDiscoveryCollector, TableComponent};
     use crate::sections::crc32_mpeg;
 
     fn section_with_crc(mut body: Vec<u8>) -> Vec<u8> {
@@ -7610,6 +8057,88 @@ mod current_version_tests {
         assert_eq!(collector.pmt_pids_for_section_filters(), vec![0x0100]);
         assert!(collector.state().snapshot.pmt_pids_by_service.is_empty());
         assert!(collector.state().semantic_facts_by_service.is_empty());
+    }
+
+    #[test]
+    fn complete_pat_identifies_pmt_by_transport_and_service() {
+        let pat = |tsid: u8, version: u8, number: u8, last: u8, sid: u8| {
+            section_with_crc(vec![
+                0x00,
+                0xb0,
+                0x0d,
+                0,
+                tsid,
+                0xc1 | (version << 1),
+                number,
+                last,
+                0,
+                sid,
+                0xe1,
+                0x00,
+            ])
+        };
+        let mut collector = ServiceDiscoveryCollector::default();
+        let reassigned = pat(0x11, 0, 0, 0, 2);
+        collector.push_section(0, &reassigned);
+        assert_eq!(
+            collector.pmt_pid_from_current_pat(0x11, 1, &reassigned),
+            CurrentPatPmtPid::Current { pid: None }
+        );
+        assert_eq!(
+            collector.pmt_pid_from_current_pat(0x11, 2, &reassigned),
+            CurrentPatPmtPid::Current { pid: Some(0x100) }
+        );
+
+        let now = std::time::Instant::now();
+        let first = pat(0x11, 1, 0, 1, 2);
+        let second = pat(0x11, 1, 1, 1, 1);
+        for invalid in [first, second] {
+            assert!(!collector.push_section_at(0, &invalid, now));
+            assert_eq!(
+                collector.pmt_pid_from_current_pat(0x11, 1, &invalid),
+                CurrentPatPmtPid::IgnoredNonConformingPat
+            );
+        }
+        let valid = pat(0x11, 1, 0, 0, 1);
+        let mut invalid_syntax = valid[..valid.len() - 4].to_vec();
+        invalid_syntax[1] &= 0x7f;
+        let invalid_syntax = section_with_crc(invalid_syntax);
+        assert!(!collector.push_section_at(0, &invalid_syntax, now));
+        assert_eq!(
+            collector.pmt_pid_from_current_pat(0x11, 2, &invalid_syntax),
+            CurrentPatPmtPid::IgnoredNonConformingPat
+        );
+        for bytes in 1..=3 {
+            let mut invalid = valid[..valid.len() - 4].to_vec();
+            invalid[2] += bytes;
+            invalid.extend(std::iter::repeat(0).take(usize::from(bytes)));
+            let invalid = section_with_crc(invalid);
+            assert!(!collector.push_section_at(0, &invalid, now));
+            assert_eq!(
+                collector.pmt_pid_from_current_pat(0x11, 2, &invalid),
+                CurrentPatPmtPid::IgnoredNonConformingPat
+            );
+        }
+        assert_eq!(
+            collector.pmt_pid_from_current_pat(0x11, 2, &reassigned),
+            CurrentPatPmtPid::Current { pid: Some(0x100) }
+        );
+        assert!(collector.push_section_at(0, &valid, now));
+        assert!(!collector.push_section_at(0, &reassigned, now));
+        assert_eq!(
+            collector.pmt_pid_from_current_pat(0x11, 1, &reassigned),
+            CurrentPatPmtPid::IgnoredOlderVersion
+        );
+        assert_eq!(
+            collector.pmt_pid_from_current_pat(0x11, 1, &valid),
+            CurrentPatPmtPid::Current { pid: Some(0x100) }
+        );
+        let other = pat(0x12, 1, 0, 0, 1);
+        collector.push_section(0, &other);
+        assert_eq!(
+            collector.pmt_pid_from_current_pat(0x11, 1, &other),
+            CurrentPatPmtPid::Current { pid: None }
+        );
     }
 
     #[test]
@@ -7793,16 +8322,16 @@ mod current_version_tests {
         let pat_v1 = section_with_crc(vec![
             0x00, 0xb0, 0x0d, 0x00, 0x11, 0xc3, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00,
         ]);
-        let pat_v2_sec0 = section_with_crc(vec![
-            0x00, 0xb0, 0x0d, 0x00, 0x11, 0xc5, 0x00, 0x01, 0x00, 0x02, 0xe2, 0x00,
+        let pat_v2 = section_with_crc(vec![
+            0x00, 0xb0, 0x0d, 0x00, 0x11, 0xc5, 0x00, 0x00, 0x00, 0x02, 0xe2, 0x00,
         ]);
         collector.push_section(0x0000, &pat_v1);
         assert!(collector.state().snapshot.pmt_pids_by_service.is_empty());
         assert!(collector.state().component_complete(TableComponent::Pat));
 
-        collector.push_section(0x0000, &pat_v2_sec0);
+        collector.push_section(0x0000, &pat_v2);
         let state = collector.state();
-        assert!(!state.component_complete(TableComponent::Pat));
+        assert!(state.component_complete(TableComponent::Pat));
         assert!(state
             .snapshot
             .pmt_pids_by_service

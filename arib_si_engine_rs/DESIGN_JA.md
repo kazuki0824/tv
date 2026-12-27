@@ -84,7 +84,7 @@ TIS向けJNI parserは選局・明示的reset・closeまで一般SIと放送時�
 地上波のM-EIT（PID 0x0026）・L-EIT（PID 0x0027）はp/f actualを受理する。H-EIT（PID 0x0012）と同じサービス・版でも、受信section、完成判定、安全性と失効時刻はPIDごとに独立する。スナップショットは各表と各番組の入力PIDを保持する。地上波の完全な現SDT actualからH/M/Lの送出フラグ（4/2/1）を投影する。送出種とPIDの対応は[ARIB TR-B14 6.5-E1 第4編 §13.8–13.10](https://www.arib.or.jp/english/html/overview/doc/8-TR-B14v6_5-4p5-E1.pdf#page=107)に従う。
 
 
-JNI parserは、一般SIとEITのそれぞれについて既存trackerが保持するsection証拠byte列を4MiB、section保持枠を8192までとする。未完成・不整合でpayloadが空のtrackerも最低1枠を消費し、空entryだけの増殖で上限を迂回させない。同版反復、不正入力、未知PIDは保持量に加算しない。版置換は旧版を差し引いた置換後の保持量で判定する。上限は入力rateや放送規格上の制限ではなく、異なる識別子を持つ入力によるメモリ増加を有限化する製品防御値であり、実heap使用量そのもの、または対象放送の全表を必ず収容できる実測保証とは表現しない。一般SIとEITは別々に判定し、EIT量だけでPAT/PMT等の更新を拒否しない。保持上限を超えて実保持量を増やす新規入力だけを`COLLECTION_LIMIT_EXCEEDED`で拒否し、無関係な既存の完成・未完成の表と時計を保持する。同版同番号の矛盾や不整合の検出は追加payload保持を要しないため容量拒否で遮断せず、対象表の旧完成根拠を失効させる。保持量予測・版受理・証拠置換は同じ入力時刻で判定する。JNIの容量判定はまず対象表の旧・新保持量を比較し、byte数・枠数のいずれも増えない入力では総量を再走査しない。増加時だけ既存trackerから総量を算出し、別の保持量台帳は作らない。EitInstancesは現在p/f actualの最も早い失効候補時刻を同じowner内に保持し、未到達時の全表走査を省く。この値は早期判定の補助だけとし、期限到達時は各trackerの最終受信時刻で退役を決め、残る表から次の候補時刻を再算出する。次の反復・版置換・EIT退役後の新規入力は通常通り判定し、collection全体を入力拒否状態に固定しない。section証拠を重複保持するEIT trackerを一般SI collectorには作らず、EITの完成判定・寿命・保持量はEitInstancesを唯一の所有者とする。
+JNI parserは、一般SIとEITのそれぞれについて既存trackerが保持するsection証拠byte列を4MiB、section保持枠を8192までとする。未完成・不整合でpayloadが空のtrackerも最低1枠を消費し、空entryだけの増殖で上限を迂回させない。同版反復、不正入力、未知PIDは保持量に加算しない。版置換は旧版を差し引いた置換後の保持量で判定する。採用するPAT改版で上限に達する際は、同じ版採用・失効条件で退役するPMT trackerも差し引く。上限は入力rateや放送規格上の制限ではなく、異なる識別子を持つ入力によるメモリ増加を有限化する製品防御値であり、実heap使用量そのもの、または対象放送の全表を必ず収容できる実測保証とは表現しない。一般SIとEITは別々に判定し、EIT量だけでPAT/PMT等の更新を拒否しない。保持上限を超えて実保持量を増やす新規入力だけを`COLLECTION_LIMIT_EXCEEDED`で拒否し、無関係な既存の完成・未完成の表と時計を保持する。同版同番号の矛盾や不整合の検出は追加payload保持を要しないため容量拒否で遮断せず、対象表の旧完成根拠を失効させる。保持量予測・版受理・証拠置換は同じ入力時刻で判定する。JNIの容量判定はまず対象表の旧・新保持量を比較し、byte数・枠数のいずれも増えない入力では総量を再走査しない。増加時だけ既存trackerから総量を算出し、別の保持量台帳は作らない。EitInstancesは現在p/f actualの最も早い失効候補時刻を同じowner内に保持し、未到達時の全表走査を省く。この値は早期判定の補助だけとし、期限到達時は各trackerの最終受信時刻で退役を決め、残る表から次の候補時刻を再算出する。次の反復・版置換・EIT退役後の新規入力は通常通り判定し、collection全体を入力拒否状態に固定しない。section証拠を重複保持するEIT trackerを一般SI collectorには作らず、EITの完成判定・寿命・保持量はEitInstancesを唯一の所有者とする。
 
 本crateは、製品または個別操作が必要とするinstance集合そのものを決定せず、instance別の完成・更新・寿命状態をTISへ返す。どの集合の完成でfilterを停止するかはTISのruntime責務とする。
 
@@ -160,7 +160,7 @@ eventの`descriptors_loop_length`がsection内の残量を超える場合は、C
 
 MPEG-2 PSI / ARIB SIのlong-form section headerにある`section_length`は12 bit固定として、parser内部の単一`parse_section_header(section)`で`0x0fff` maskを適用する。bit幅を呼び出し側引数にせず、0や別幅をlegacy互換として受理しない。宣言長、buffer境界、CRCの検査は同じheader結果を使う。
 
-PAT/PMT/SDT/NIT/BAT/EIT の version 更新では collector 全体を捨てない。table 単位、section 単位、サービス 単位で差分更新する。 PAT改版でPMTの意味factが失効した後も、PMTの版・同版矛盾のtracker証拠は保存する。同じTSのPAT改版で失効した取得済みのTSID・SID・PID対応に限り、現PATの同一対応と同一完成版・同一sectionの再送から意味factを再構築する。新規TSや完成PATから消えた対応へ旧PMTを展開しない。通常の同版反復、旧版、同版矛盾を再解析の根拠にしない。
+PAT/PMT/SDT/NIT/BAT/EIT の version 更新では collector 全体を捨てない。table 単位、section 単位、サービス 単位で差分更新する。 PAT改版で意味factを失効させるのは改版したTSだけとする。別TSの参照と改版TSで継続するSID・PIDに属するPMTの版・同版矛盾のtracker証拠を保存し、保持上限の計算とCA診断の退役も同じ参照集合で判断する。同じTSのPAT改版で失効した取得済みのTSID・SID・PID対応に限り、現PATの同一対応と同一完成版・同一sectionの再送から意味factを再構築する。新規TSや完成PATから消えた対応へ旧PMTを展開しない。通常の同版反復、旧版、同版矛盾を再解析の根拠にしない。
 
 EIT は同じ表の新版全sectionが完成して消えた event を削除候補として表現する。ただし上位へstable identityとして提供できるのは `DEFINED` または `UNDEFINED_TIME` のeventに限り、`BOTH_TIMING_UNDEFINED` はvalid event identity setへ含めない。完成版のstable event setが空の場合も、サービスキー、空のvalid event identity setと完成instance状態をJNI/TISへ返す。更新・削除区間はTISの`EpgPublicationPolicy`が放送factから算出し、Rust側で時刻や公開区間を捏造しない。どのsnapshotをTvProvider削除へ使用できるかは `../tis/DESIGN_JA.md` のpublication policyを正とする。
 
@@ -508,6 +508,8 @@ TSの伝送構文、`table_id`別のsection長上限、CRCとraw配送条件、�
 ### codec capability・欠損値・CA cross-check・section整合性
 
 MPEG-4音声profileの追加認識値は[ISO/IEC 14496-3:2005 Amd.2 Table 1.12](https://cdn.standards.iteh.ai/samples/43026/aeba7c20bf6840adb0879f6ded05058c/ISO-IEC-14496-3-2005-Amd-2-2006.pdf)、[2009 Amd.4 Table 1.14](https://cdn.standards.iteh.ai/samples/63022/36daade44b0240feade0f9639666ebe5/ISO-IEC-14496-3-2009-Amd-4-2013.pdf)、通常記述子は[H.222.0 (2014) Amd.4 Table 2-72](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-H.222.0-201607-S%21Amd4%21PDF-E&lang=e&type=items)を根拠とする。AAC/HE-AAC/HE-AAC-v2の階層的な複数profile表示は併存でき、最も具体的な認識名と原値列を保持する。ASC共通先頭部AOT=2単独では後続SBR/PSの不存在を証明しないため、外側profile不明時のcodec名はAACとする。ALSとAACの矛盾した同時指定は未解決にする。
+
+PMT Filterの先行取得用照会は、現在collectionで受理した完全PATと照会元sectionの版・番号・内容が一致する場合に限って、指定TSID・SIDに対応するPIDを返す。PID集合への所属では代用しない。別TS・採用版の未完成・対象SIDなしは候補なしとし、同一TSで採用されなかった旧版は採用版の失効とは区別する。SIの登録判定やPMT・CASの事実は変更しない。
 
 SI収集のactual TSは現在collectionで受理したPATのTSIDと、既存のPAT→PMT所属解決と同じactual所属根拠（SDT actual、対象網のNIT actual）が示す一意のONIDを基準にする。補完表だけの所属は現在TSを確定・拡張する根拠にしない。SDT actual / NIT actual / PMTの必須scopeはその組へ限定し、TSIDが同じ別網を含む他TSをSDT actualやPMTの必須対象にしない。同じTSIDの解決結果がないか複数ONIDに分かれる場合は所属未確定として収集完成を保留し、未解決または確定した現在TS以外へ補完されたPAT programについてもPMT未完成を保持する。NIT/SDTの適用範囲も同じ組を使用し、別網は他TSの補完対象として扱う。profileが要求するSDT-otherは、NIT・SDT等から観測した他TS集合について評価する。必要な他TSをまだ観測していない場合も未完成を返す。NIT-otherは他networkの表であるため、現在TSを含むことを要求せず、少なくとも1 instanceを受信し、観測した全instanceが完成・無矛盾であることを要求する。未観測networkを含む全国の表の完全収集を意味しない。collectionの固定対象・期限はTISの操作契約で扱う。
 
