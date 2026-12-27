@@ -1666,11 +1666,13 @@ impl ServiceDiscoveryCollector {
 }
 
 impl ServiceDiscoveryCollector {
-    pub fn push_section(&mut self, pid: u16, section: &[u8]) {
+    #[cfg(test)]
+    fn push_section(&mut self, pid: u16, section: &[u8]) {
         self.push_section_at(pid, section, std::time::Instant::now());
     }
 
-    pub fn push_section_at(&mut self, pid: u16, section: &[u8], now: std::time::Instant) -> bool {
+    #[cfg(test)]
+    fn push_section_at(&mut self, pid: u16, section: &[u8], now: std::time::Instant) -> bool {
         self.push_section_at_with_diagnostics(pid, section, now).0
     }
 
