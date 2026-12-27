@@ -1278,6 +1278,25 @@ where
                     if let Some((continuation, reservation)) =
                         runner(job, pending.clone(), context.clone(), reservation)?
                     {
+                        if !pending.same_owner(&reservation.pending)
+                            || reservation.group_id != group_id
+                        {
+                            drop(continuation);
+                            let mismatch = maleicacid_tuner_hal2_common::HalError::internal(
+                                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                                "ワーカー回収の継続予約が元の予約グループと一致しません",
+                            );
+                            return match reservation.release() {
+                                Ok(()) => Err(mismatch),
+                                Err(release_error) => Err(
+                                    maleicacid_tuner_hal2_common::compose_primary_cleanup_failure(
+                                        "継続予約の不一致と返却がともに失敗しました",
+                                        mismatch,
+                                        release_error,
+                                    ),
+                                ),
+                            };
+                        }
                         if let Some(sender) = weak_sender.upgrade() {
                             sender
                                 .send(WorkerRuntimeReaperQueuedJob {
@@ -2554,6 +2573,67 @@ mod tests {
             .wait_until_released([&7], Duration::from_secs(2))
             .unwrap();
         assert_eq!(queue.pending_value(&7).unwrap(), None);
+    }
+
+    #[test]
+    fn continuing_reaper_rejects_reservation_from_a_different_group() {
+        use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        for same_queue in [false, true] {
+            let (foreign, _receiver) = reaper_queue_for_test(1);
+            let alternate = Arc::new(Mutex::new(None));
+            let alternate_for_runner = Arc::clone(&alternate);
+            let (execution_tx, execution_rx) = mpsc::channel();
+            let queue = WorkerRuntimeReaperQueue::start_owned(
+                3,
+                1,
+                "test-reaper-continuation-owner",
+                Arc::new(move |job: u32, _, _, reservation| {
+                    execution_tx.send(job).unwrap();
+                    drop(reservation);
+                    Ok(alternate_for_runner
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .map(|next| (1, next)))
+                }),
+            )
+            .unwrap();
+            let retained = queue.reserve_pending([(1u32, 11u32)]).unwrap();
+            let other = if same_queue {
+                queue.reserve_pending([(2, 22)]).unwrap()
+            } else {
+                foreign.reserve_pending([(2, 22)]).unwrap()
+            };
+            *alternate.lock().unwrap() = Some(other);
+            queue.enqueue_reserved(0, [(3, 33)]).unwrap();
+            assert_eq!(
+                execution_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                0
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match queue.check_health() {
+                    Ok(()) if std::time::Instant::now() < deadline => std::thread::yield_now(),
+                    Err(HalError::Internal {
+                        kind: HalInternalKind::InvariantViolation,
+                        ..
+                    }) => break,
+                    result => panic!("継続予約不一致の終端がありません: {result:?}"),
+                }
+            }
+            assert!(execution_rx.try_recv().is_err());
+            let state = queue.pending.state.lock().unwrap();
+            assert_eq!(state.entries.get(&1), Some(&11));
+            assert_eq!(state.entries.len(), 1);
+            drop(state);
+            if !same_queue {
+                assert_eq!(foreign.pending_value(&2).unwrap(), None);
+            }
+            drop(retained);
+        }
     }
 
     #[test]
