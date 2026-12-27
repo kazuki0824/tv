@@ -184,7 +184,7 @@ class CurrentProgramRatingResolver internal constructor(
     // 入力拒否・未準備・失敗を発生点で返し、成功経路を深い入れ子にしない。
     @Suppress("CyclomaticComplexMethod", "MagicNumber", "MaxLineLength", "ReturnCount")
     fun eitAuthority(
-        snapshot: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot?,
+        snapshot: ProgramPublishSnapshot?,
         key: ServiceKey?,
     ): EitAuthority {
         if (snapshot == null || key == null) return EitAuthority.Unconfirmed
@@ -213,7 +213,7 @@ class CurrentProgramRatingResolver internal constructor(
     /** 開始時刻が未定義の場合も、受信済みのp/f actualの現在イベントを優先する。 */
     @Suppress("MagicNumber", "MaxLineLength")
     fun currentEvent(
-        snapshot: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot?,
+        snapshot: ProgramPublishSnapshot?,
         key: ServiceKey,
         nowMillis: Long,
     ): AribEvent? =
