@@ -1105,7 +1105,11 @@ class LiveProgramTuneTest {
         scenario: (AribEvent, Long) -> Pair<List<Pair<AribEvent, String>>, List<AribEvent>>,
     ) {
         val application = RuntimeEnvironment.getApplication()
-        val provider = ChannelOnlyProvider("current-rating-publication").apply { trackProgramRows = true }
+        val provider =
+            ChannelOnlyProvider("current-rating-publication").apply {
+                trackProgramRows = true
+                programRatingSatellite = true
+            }
         provider.attachInfo(application, ProviderInfo().apply { authority = TvContract.AUTHORITY })
         ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
         val context = ratingTestContext(application, blockRated = false, blockedRating = blockedRating)
@@ -2472,6 +2476,7 @@ class LiveProgramTuneTest {
         var retainOldProgram = false
         var trackBatchRows = false
         var trackProgramRows = false
+        var programRatingSatellite = false
         val programRows = mutableMapOf<Long, ContentValues>()
         val previewRanges = mutableListOf<Pair<Long, Long>>()
         val batchRows = mutableMapOf<Long, ByteArray>()
@@ -2579,6 +2584,7 @@ class LiveProgramTuneTest {
                         mapOf(
                             TvContract.Channels._ID to id,
                             TvContract.Channels.COLUMN_INPUT_ID to inputId,
+                            TvContract.Channels.COLUMN_TYPE to TvContract.Channels.TYPE_ISDB_S.takeIf { programRatingSatellite },
                             TvContract.Channels.COLUMN_ORIGINAL_NETWORK_ID to key.originalNetworkId,
                             TvContract.Channels.COLUMN_TRANSPORT_STREAM_ID to key.transportStreamId,
                             TvContract.Channels.COLUMN_SERVICE_ID to id,

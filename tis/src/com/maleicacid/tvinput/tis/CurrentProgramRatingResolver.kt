@@ -488,8 +488,10 @@ class CurrentProgramRatingResolver internal constructor(
                 programs.events.any { event ->
                     val eligible =
                         isBasicSchedule(event.source.tableId) ||
-                            (authority == EitAuthority.Unconfirmed &&
-                                event.source.tableId == EpgSectionPolicy.PF_OTHER)
+                            (
+                                authority == EitAuthority.Unconfirmed &&
+                                    event.source.tableId == EpgSectionPolicy.PF_OTHER
+                            )
                     event != moved && event != scheduledEvent && event.serviceKey == current.serviceKey &&
                         eligible && coversTime(event, nowMillis)
                 }
