@@ -444,14 +444,6 @@ impl<'a> LnbMutationContext<'a> {
         if self.runtime.registry().lnb(lnb_key).is_none() {
             return Err(missing_lnb_error());
         }
-        if self
-            .runtime
-            .registry()
-            .lnb_runtime(lnb_key)
-            .is_some_and(|runtime| runtime.state() == LnbRuntimeState::Closed)
-        {
-            return Ok(());
-        }
         self.runtime
             .registry_mut()
             .record_lnb_drop_leak(lnb_key)

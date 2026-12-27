@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use maleicacid_tuner_hal2_common::HalError;
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
 
@@ -35,8 +37,27 @@ impl ObjectDomainCleanupKind {
     }
 }
 
+/// 既存object tableの寿命をcleanup票へ引き継ぐ。
+#[derive(Clone, Debug)]
+pub(crate) struct ObjectDomainCleanupIdentity(Arc<()>);
+
+impl ObjectDomainCleanupIdentity {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(()))
+    }
+}
+
+impl PartialEq for ObjectDomainCleanupIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ObjectDomainCleanupIdentity {}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct ObjectDomainCleanupCommand {
+    owner: ObjectDomainCleanupIdentity,
     object_kind: AidlObjectKind,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
@@ -45,17 +66,23 @@ pub struct ObjectDomainCleanupCommand {
 
 impl ObjectDomainCleanupCommand {
     pub(crate) fn new(
+        table: &crate::object_table::RuntimeObjectTable,
         object_kind: AidlObjectKind,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
         cleanup_kind: ObjectDomainCleanupKind,
     ) -> Self {
         Self {
+            owner: table.domain_cleanup_identity().clone(),
             object_kind,
             object_id,
             generation,
             cleanup_kind,
         }
+    }
+
+    pub(crate) fn is_issued_by(&self, table: &crate::object_table::RuntimeObjectTable) -> bool {
+        &self.owner == table.domain_cleanup_identity()
     }
 
     pub fn object_kind(&self) -> AidlObjectKind {

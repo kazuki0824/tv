@@ -855,11 +855,7 @@ impl<'a> AidlObjectDomainCleanupExecutor<'a> {
     }
 
     fn cleanup_lnb(&self, command: ObjectDomainCleanupCommand) -> Result<(), HalError> {
-        close_lnb_explicit_after_object_close_begin_use_case(
-            self.context.runtime(),
-            command.object_id(),
-            command.generation(),
-        )
+        close_lnb_explicit_after_object_close_begin_use_case(self.context.runtime(), command)
     }
 
     fn record_lnb_drop_leak(&self, command: ObjectDomainCleanupCommand) -> Result<(), HalError> {

@@ -230,7 +230,14 @@ impl LnbRuntime {
             self.public_voltage_requested =
                 (state.voltage != LnbVoltage::None).then_some(state.voltage);
         }
-        self.state = LnbRuntimeState::Open;
+        if self.drop_leak_recorded {
+            self.quarantine(
+                LnbFailureKind::DropWithoutClose,
+                LnbFailureStep::DropLeakRecord,
+            );
+        } else {
+            self.state = LnbRuntimeState::Open;
+        }
     }
 
     pub(crate) fn abort_rejected_apply(
@@ -261,8 +268,16 @@ impl LnbRuntime {
     ) -> Result<LnbFailureRecord, LnbFailureRecord> {
         if self.state == LnbRuntimeState::Quarantined && self.public_voltage_requested.is_none() {
             if let Some(record) = self.last_failure.as_ref().filter(|record| {
-                record.kind == LnbFailureKind::BackendApplyFailed
-                    && record.step == LnbFailureStep::ApplyBackend
+                matches!(
+                    (record.kind, record.step),
+                    (
+                        LnbFailureKind::BackendApplyFailed,
+                        LnbFailureStep::ApplyBackend
+                    ) | (
+                        LnbFailureKind::DropWithoutClose,
+                        LnbFailureStep::DropLeakRecord
+                    )
+                )
             }) {
                 let record = record.clone();
                 self.state = LnbRuntimeState::Applying;
@@ -303,7 +318,8 @@ impl LnbRuntime {
             LnbRuntimeState::Closed => Ok(None),
             LnbRuntimeState::Quarantined => {
                 if let Some(record) = self.last_failure.as_ref().filter(|record| {
-                    record.kind == LnbFailureKind::BackendApplyFailed
+                    !self.drop_leak_recorded
+                        && record.kind == LnbFailureKind::BackendApplyFailed
                         && record.step == LnbFailureStep::ApplyBackend
                 }) {
                     let record = record.clone();
@@ -369,23 +385,33 @@ impl LnbRuntime {
         record
     }
 
-    pub fn record_unclosed_drop(&mut self) -> LnbFailureRecord {
+    pub fn record_unclosed_drop(&mut self) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {
+        if self.state == LnbRuntimeState::Closed {
+            return Ok(None);
+        }
         if matches!(
             self.state,
             LnbRuntimeState::Applying | LnbRuntimeState::Closing
         ) {
-            return LnbFailureRecord {
+            return Err(LnbFailureRecord {
                 lnb_id: self.lnb_id,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
-            };
+            });
         }
         self.drop_leak_recorded = true;
         self.callback_registered = false;
-        self.quarantine(
-            LnbFailureKind::DropWithoutClose,
-            LnbFailureStep::DropLeakRecord,
-        )
+        let record = LnbFailureRecord {
+            lnb_id: self.lnb_id,
+            kind: LnbFailureKind::DropWithoutClose,
+            step: LnbFailureStep::DropLeakRecord,
+        };
+        // 既に隔離された物理失敗は、漏れの記録によって上書きしない。
+        if self.state != LnbRuntimeState::Quarantined {
+            self.state = LnbRuntimeState::Quarantined;
+            self.last_failure = Some(record.clone());
+        }
+        Ok(Some(record))
     }
 }
 
@@ -422,7 +448,7 @@ mod tests {
     #[test]
     fn drop_leak_records_quarantine_without_backend_cleanup() {
         let mut runtime = LnbRuntime::new(7);
-        let record = runtime.record_unclosed_drop();
+        let record = runtime.record_unclosed_drop().unwrap().unwrap();
         assert_eq!(record.kind, LnbFailureKind::DropWithoutClose);
         assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
         assert!(runtime.drop_leak_recorded());

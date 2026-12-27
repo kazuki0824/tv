@@ -19,8 +19,8 @@ use crate::cleanup_execution::{
 use crate::error_mapping::object_table_error_to_hal;
 use crate::method_dispatch::plan_object_method_dispatch;
 use crate::object_domain_cleanup::{
-    ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor, ObjectDomainCleanupKind,
-    ObjectDomainCleanupOutcome,
+    ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor, ObjectDomainCleanupIdentity,
+    ObjectDomainCleanupKind, ObjectDomainCleanupOutcome,
 };
 use crate::object_lifecycle::{aidl_object_closeable, AidlObjectCloseability};
 use crate::{RuntimeObjectEntry, TunerServiceRuntime};
@@ -776,6 +776,7 @@ impl ObjectCloseCleanupAttempt {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct ObjectDropLeakQuarantinePlan {
+    owner: ObjectDomainCleanupIdentity,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     cascade_entries: Vec<RuntimeObjectEntry>,
@@ -785,6 +786,7 @@ pub struct ObjectDropLeakQuarantinePlan {
 
 #[must_use]
 pub struct QuarantineCleanupReport {
+    owner: ObjectDomainCleanupIdentity,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     report: ObjectCleanupExecutionReport,
@@ -797,6 +799,12 @@ impl QuarantineCleanupReport {
 
     /// report受領後もSupervisorのjoin待ちが残る場合だけtrueを返す。
     pub fn finish(self, runtime: &mut TunerServiceRuntime) -> Result<bool, HalError> {
+        if &self.owner != runtime.object_table().domain_cleanup_identity() {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "drop-leak report belongs to another object table",
+            ));
+        }
         let supervised = drop_leak_cleanup_supervised_targets(&self.report);
         let result = if supervised.is_none() {
             self.report
@@ -861,6 +869,7 @@ impl ObjectDropLeakQuarantinePlan {
         A: ObjectArtifactCleanupExecutor,
     {
         let Self {
+            owner,
             object_id,
             generation,
             cascade_entries,
@@ -886,6 +895,7 @@ impl ObjectDropLeakQuarantinePlan {
             .execute_outcome_with(runtime_executor),
         );
         QuarantineCleanupReport {
+            owner,
             object_id,
             generation,
             report,
@@ -1036,10 +1046,12 @@ fn artifact_cleanup_commands_for_close_plan(
 }
 
 fn close_domain_cleanup_command_for_entry(
+    table: &crate::object_table::RuntimeObjectTable,
     entry: &RuntimeObjectEntry,
 ) -> Option<ObjectDomainCleanupCommand> {
     ObjectDomainCleanupKind::close_for_object_kind(entry.object_kind).map(|cleanup_kind| {
         ObjectDomainCleanupCommand::new(
+            table,
             entry.object_kind,
             entry.object_id,
             entry.generation,
@@ -1049,10 +1061,12 @@ fn close_domain_cleanup_command_for_entry(
 }
 
 fn drop_leak_domain_cleanup_command_for_entry(
+    table: &crate::object_table::RuntimeObjectTable,
     entry: &RuntimeObjectEntry,
 ) -> Option<ObjectDomainCleanupCommand> {
     ObjectDomainCleanupKind::drop_leak_for_object_kind(entry.object_kind).map(|cleanup_kind| {
         ObjectDomainCleanupCommand::new(
+            table,
             entry.object_kind,
             entry.object_id,
             entry.generation,
@@ -1617,7 +1631,7 @@ fn begin_object_close_txn(
         artifact_cleanup_commands_for_close_plan(runtime, &target, &cascade_entries);
     let domain_cleanup_commands = cascade_entries
         .iter()
-        .filter_map(close_domain_cleanup_command_for_entry)
+        .filter_map(|entry| close_domain_cleanup_command_for_entry(runtime.object_table(), entry))
         .collect();
 
     Ok(ObjectCloseUseCasePlan {
@@ -1874,9 +1888,12 @@ pub fn quarantine_object_drop_leak_use_case(
         .map_err(object_table_error_to_hal)?;
     let domain_cleanup_commands = cascade_entries
         .iter()
-        .filter_map(drop_leak_domain_cleanup_command_for_entry)
+        .filter_map(|entry| {
+            drop_leak_domain_cleanup_command_for_entry(runtime.object_table(), entry)
+        })
         .collect();
     Ok(Some(ObjectDropLeakQuarantinePlan {
+        owner: runtime.object_table().domain_cleanup_identity().clone(),
         object_id,
         generation,
         cascade_entries,
@@ -3062,6 +3079,7 @@ mod tests {
             )),
         });
         assert!(QuarantineCleanupReport {
+            owner: runtime.object_table().domain_cleanup_identity().clone(),
             object_id,
             generation,
             report
@@ -3562,8 +3580,7 @@ mod frontend_root_reopen_tests {
             } else {
                 crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
                     runtime.clone(),
-                    command.object_id(),
-                    command.generation(),
+                    command,
                 )
             };
             result.unwrap();
@@ -3748,8 +3765,7 @@ mod frontend_root_reopen_tests {
                 } else {
                     crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
                         runtime.clone(),
-                        command.object_id(),
-                        command.generation(),
+                        command,
                     )
                 };
                 let error = outcome.expect_err("/dev/null fails actual OFF ioctl");
@@ -3855,6 +3871,7 @@ mod frontend_root_reopen_tests {
                 .unwrap();
             let rejects = |runtime: &TunerServiceRuntime, kind, generation, cleanup_kind| {
                 let command = ObjectDomainCleanupCommand::new(
+                    runtime.object_table(),
                     kind,
                     first.object_id(),
                     generation,
@@ -3925,6 +3942,7 @@ mod frontend_root_reopen_tests {
             .is_err());
         assert!(!report.finish(&mut guard).unwrap());
         let completed_command = ObjectDomainCleanupCommand::new(
+            guard.object_table(),
             AidlObjectKind::Frontend,
             first.object_id(),
             first.generation(),
@@ -3975,24 +3993,29 @@ mod frontend_root_reopen_tests {
             let authority = guard.registry().lnb_physical_io_authority(lnb_id).unwrap();
             (object, authority)
         };
-        let command = |generation, kind| {
+        let command = |table: &crate::object_table::RuntimeObjectTable, generation, kind| {
             ObjectDomainCleanupCommand::new(
+                table,
                 AidlObjectKind::Lnb,
                 object.object_id(),
                 generation,
                 kind,
             )
         };
-        assert!(
-            crate::object_lifecycle::aidl_lnb_public_runtime_id_for_drop_leak(
-                &runtime.lock().unwrap(),
-                &command(
-                    object.generation(),
-                    ObjectDomainCleanupKind::LnbDropLeakRecord
-                ),
-            )
-            .is_err()
-        );
+        {
+            let guard = runtime.lock().unwrap();
+            assert!(
+                crate::object_lifecycle::aidl_lnb_public_runtime_id_for_drop_leak(
+                    &guard,
+                    &command(
+                        guard.object_table(),
+                        object.generation(),
+                        ObjectDomainCleanupKind::LnbDropLeakRecord
+                    ),
+                )
+                .is_err()
+            );
+        }
 
         let (done_rx, worker) = authority
             .execute(|_permit| {
@@ -4011,10 +4034,15 @@ mod frontend_root_reopen_tests {
                     .unwrap();
                     for invalid in [
                         command(
+                            guard.object_table(),
                             AidlObjectGeneration(object.generation().0 + 1),
                             ObjectDomainCleanupKind::LnbDropLeakRecord,
                         ),
-                        command(object.generation(), ObjectDomainCleanupKind::Lnb),
+                        command(
+                            guard.object_table(),
+                            object.generation(),
+                            ObjectDomainCleanupKind::Lnb,
+                        ),
                     ] {
                         assert!(
                             crate::object_lifecycle::aidl_lnb_public_runtime_id_for_drop_leak(
@@ -4077,6 +4105,7 @@ mod frontend_root_reopen_tests {
             crate::object_lifecycle::aidl_lnb_public_runtime_id_for_drop_leak(
                 &guard,
                 &command(
+                    guard.object_table(),
                     object.generation(),
                     ObjectDomainCleanupKind::LnbDropLeakRecord
                 ),
@@ -4084,6 +4113,330 @@ mod frontend_root_reopen_tests {
             .is_err()
         );
         assert!(!guard.failure_state().snapshot().service_critical);
+    }
+
+    #[test]
+    fn fixed_power_off_recovery_survives_public_lnb_drop_leak_in_both_orders() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
+        use crate::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbFailureStep,
+            LnbRuntimeState, LnbVoltage,
+        };
+        use std::sync::Mutex;
+
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for drop_first in [false, true] {
+                let lnb_id = LnbRuntimeId(10001);
+                let frontend_id = FrontendRuntimeId(1);
+                let mut service = runtime_with_lnb(profile);
+                let object = service
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id(
+                        lnb_id.0,
+                        AidlMethodCall::PublicApi {
+                            object: AidlObjectKind::Tuner,
+                            api: AidlApi::TunerOpenLnbById,
+                        },
+                    )
+                    .unwrap();
+                let registry = service.registry_mut_for_test();
+                registry
+                    .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                    .unwrap();
+                let target = LnbElectricalState {
+                    voltage: LnbVoltage::Voltage15V,
+                    ..LnbElectricalState::safe()
+                };
+                let prepared = registry.prepare_lnb_state_apply(lnb_id, target).unwrap();
+                registry
+                    .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let release = || {
+                    FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(
+                        &runtime,
+                        frontend_id,
+                    )
+                };
+                if !drop_first {
+                    assert!(matches!(release(), Err(HalError::Internal { .. })));
+                }
+                let plan = quarantine_object_drop_leak_use_case(
+                    &mut runtime.lock().unwrap(),
+                    object.object_id(),
+                    object.generation(),
+                )
+                .unwrap()
+                .unwrap();
+                let report = plan.execute_terminalization_report_with_executor(
+                    &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                    &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                    &mut NoDropLeakArtifacts,
+                );
+                assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                {
+                    let guard = runtime.lock().unwrap();
+                    let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                    assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+                    assert!(lnb.drop_leak_recorded());
+                    assert_eq!(
+                        lnb.last_failure().unwrap().kind,
+                        if drop_first {
+                            LnbFailureKind::DropWithoutClose
+                        } else {
+                            LnbFailureKind::BackendApplyFailed
+                        }
+                    );
+                }
+                // 実OFF処理は/dev/nullで失敗する。Drop順序にかかわらずI/O前のInvalidStateにはしない。
+                for _ in 0..2 {
+                    assert!(matches!(release(), Err(HalError::Internal { .. })));
+                    let guard = runtime.lock().unwrap();
+                    let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend_id),
+                        Some(lnb_id)
+                    );
+                    assert_eq!(lnb.backend_committed_state(), target);
+                    assert_eq!(lnb.generation(), 1);
+                    assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+                    assert!(lnb.drop_leak_recorded());
+                    assert_eq!(
+                        lnb.last_failure().unwrap().kind,
+                        LnbFailureKind::BackendApplyFailed
+                    );
+                    assert_eq!(
+                        lnb.last_failure().unwrap().step,
+                        LnbFailureStep::ApplyBackend
+                    );
+                }
+                let mut guard = runtime.lock().unwrap();
+                assert!(guard
+                    .lnb_control_txn()
+                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                    .is_err());
+                // 成功結果だけを通常の固定OFF完了境界へ注入する。物理給電の解除は実機で未検証。
+                assert_eq!(
+                    guard
+                        .registry_mut_for_test()
+                        .release_frontend_fixed_power_lease(frontend_id)
+                        .unwrap(),
+                    Some((lnb_id, 0))
+                );
+                assert!(guard
+                    .registry_mut_for_test()
+                    .prepare_lnb_close(lnb_id)
+                    .is_err());
+                let prepared = guard
+                    .lnb_control_txn()
+                    .prepare_internal_fixed_off(lnb_id.0)
+                    .unwrap();
+                guard
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+                assert_eq!(lnb.backend_committed_state(), LnbElectricalState::safe());
+                assert_eq!(lnb.generation(), 2);
+                assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+                assert!(lnb.drop_leak_recorded());
+                assert_eq!(
+                    lnb.last_failure().unwrap().kind,
+                    LnbFailureKind::DropWithoutClose
+                );
+                assert!(guard.registry_mut_for_test().reopen_lnb(lnb_id).is_err());
+                assert!(guard
+                    .lnb_control_txn()
+                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                    .is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn all_domain_cleanup_command_kinds_require_issuing_object_table() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::object_lifecycle::{
+            aidl_frontend_public_runtime_id_for_domain_cleanup,
+            aidl_lnb_public_runtime_id_for_close_command, aidl_lnb_public_runtime_id_for_drop_leak,
+        };
+        use crate::registry::LnbRegistryProfile;
+        for kind in [
+            ObjectDomainCleanupKind::Frontend,
+            ObjectDomainCleanupKind::FrontendQuarantine,
+            ObjectDomainCleanupKind::Lnb,
+            ObjectDomainCleanupKind::LnbDropLeakRecord,
+        ] {
+            let make = || {
+                let mut runtime = runtime_with_lnb(LnbRegistryProfile::NoPower);
+                let frontend = matches!(
+                    kind,
+                    ObjectDomainCleanupKind::Frontend | ObjectDomainCleanupKind::FrontendQuarantine
+                );
+                let object = if frontend {
+                    runtime
+                        .root_open_txn()
+                        .open_frontend_root_object_for_id(1, open_method())
+                        .unwrap()
+                } else {
+                    runtime
+                        .root_open_txn()
+                        .open_lnb_root_object_for_id(
+                            10001,
+                            AidlMethodCall::PublicApi {
+                                object: AidlObjectKind::Tuner,
+                                api: AidlApi::TunerOpenLnbById,
+                            },
+                        )
+                        .unwrap()
+                };
+                let command = if matches!(
+                    kind,
+                    ObjectDomainCleanupKind::FrontendQuarantine
+                        | ObjectDomainCleanupKind::LnbDropLeakRecord
+                ) {
+                    let mut plan = quarantine_object_drop_leak_use_case(
+                        &mut runtime,
+                        object.object_id(),
+                        object.generation(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    plan.domain_cleanup_commands.pop().unwrap()
+                } else {
+                    let method = if frontend {
+                        AidlMethodCall::FrontendClose
+                    } else {
+                        AidlMethodCall::LnbClose
+                    };
+                    let mut attempt = close_object_use_case(
+                        &mut runtime,
+                        object.object_id(),
+                        object.generation(),
+                        object.object_kind,
+                        method,
+                    )
+                    .unwrap()
+                    .begin_cleanup_attempt(&mut runtime)
+                    .unwrap();
+                    attempt.domain_cleanup_commands.pop().unwrap()
+                };
+                (runtime, command)
+            };
+            let (mut a, a_command) = make();
+            let (b, b_command) = make();
+            assert_eq!(a_command.object_id(), b_command.object_id());
+            assert_eq!(a_command.generation(), b_command.generation());
+            assert_eq!(a_command.cleanup_kind(), kind);
+            let resolve =
+                |runtime: &TunerServiceRuntime, command: &ObjectDomainCleanupCommand| match kind {
+                    ObjectDomainCleanupKind::Frontend
+                    | ObjectDomainCleanupKind::FrontendQuarantine => {
+                        aidl_frontend_public_runtime_id_for_domain_cleanup(runtime, command)
+                    }
+                    ObjectDomainCleanupKind::Lnb => {
+                        aidl_lnb_public_runtime_id_for_close_command(runtime, command)
+                    }
+                    ObjectDomainCleanupKind::LnbDropLeakRecord => {
+                        aidl_lnb_public_runtime_id_for_drop_leak(runtime, command)
+                    }
+                };
+            assert!(resolve(&a, &a_command).is_ok());
+            assert!(resolve(&b, &b_command).is_ok());
+            assert!(resolve(&a, &b_command).is_err());
+            assert!(resolve(&b, &a_command).is_err());
+            a.object_table_mut().clear();
+            assert!(!a_command.is_issued_by(a.object_table()));
+        }
+    }
+
+    #[test]
+    fn lnb_drop_plan_domain_executor_rejects_other_object_table() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
+        use std::sync::Mutex;
+
+        let lnb = LnbRuntimeId(10001);
+        let make = || {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::NoPower);
+            let entry = service
+                .root_open_txn()
+                .open_lnb_root_object_for_id(
+                    lnb.0,
+                    AidlMethodCall::PublicApi {
+                        object: AidlObjectKind::Tuner,
+                        api: AidlApi::TunerOpenLnbById,
+                    },
+                )
+                .unwrap();
+            let plan = quarantine_object_drop_leak_use_case(
+                &mut service,
+                entry.object_id(),
+                entry.generation(),
+            )
+            .unwrap()
+            .unwrap();
+            (Arc::new(Mutex::new(service)), entry, plan)
+        };
+        let (a, a_entry, a_plan) = make();
+        let (b, b_entry, b_plan) = make();
+        assert_eq!(a_entry.object_id(), b_entry.object_id());
+        assert_eq!(a_entry.generation(), b_entry.generation());
+        let report = a_plan.execute_terminalization_report_with_executor(
+            &mut DropLeakTestExecutor(Arc::clone(&a)),
+            &mut DropLeakTestExecutor(Arc::clone(&b)),
+            &mut NoDropLeakArtifacts,
+        );
+        assert!(report.report().clone().into_result().is_err());
+        for runtime in [&a, &b] {
+            let guard = runtime.lock().unwrap();
+            let state = guard.registry().lnb_runtime(lnb).unwrap();
+            assert_eq!(state.state(), LnbRuntimeState::Open);
+            assert!(!state.drop_leak_recorded());
+            assert_eq!(
+                guard
+                    .object_table()
+                    .quarantine_cleanup_is_supervised(a_entry.object_id(), a_entry.generation()),
+                Some(false)
+            );
+        }
+        // 未報告であっても別tableの報告を確定してはいけない。
+        assert!(report.finish(&mut b.lock().unwrap()).is_err());
+        assert!(
+            !b.lock()
+                .unwrap()
+                .failure_state()
+                .snapshot()
+                .service_critical
+        );
+        let report = b_plan.execute_terminalization_report_with_executor(
+            &mut DropLeakTestExecutor(Arc::clone(&b)),
+            &mut DropLeakTestExecutor(Arc::clone(&b)),
+            &mut NoDropLeakArtifacts,
+        );
+        assert!(!report.finish(&mut b.lock().unwrap()).unwrap());
+        assert!(b
+            .lock()
+            .unwrap()
+            .registry()
+            .lnb_runtime(lnb)
+            .unwrap()
+            .drop_leak_recorded());
+        assert!(!a
+            .lock()
+            .unwrap()
+            .registry()
+            .lnb_runtime(lnb)
+            .unwrap()
+            .drop_leak_recorded());
     }
 
     #[test]
@@ -4106,6 +4459,7 @@ mod frontend_root_reopen_tests {
             None
         );
         let command = ObjectDomainCleanupCommand::new(
+            runtime.object_table(),
             AidlObjectKind::Frontend,
             first.object_id(),
             first.generation(),

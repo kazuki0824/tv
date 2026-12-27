@@ -376,12 +376,7 @@ impl LnbRailRegistry {
             .runtimes
             .get_mut(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        let record = runtime.record_unclosed_drop();
-        if record.kind == LnbFailureKind::DropWithoutClose {
-            Ok(())
-        } else {
-            Err(record)
-        }
+        runtime.record_unclosed_drop().map(|_| ())
     }
 
     pub fn prepare_diseqc(&self, id: i32) -> Result<PreparedLnbDiseqcCompletion, LnbFailureRecord> {
@@ -684,6 +679,28 @@ mod tests {
                 LnbElectricalState::safe()
             );
         }
+    }
+
+    #[test]
+    fn late_drop_record_does_not_invalidate_closed_no_io_completion() {
+        let mut rails = LnbRailRegistry::default();
+        assert!(rails.register_endpoint(1, "rail".into()));
+        let first = rails.prepare_close(1).unwrap();
+        rails
+            .finish_close(1, first, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        let repeated = rails.prepare_close(1).unwrap();
+        assert!(!repeated.requires_backend_io());
+        rails.record_drop_leak(1).unwrap();
+        let runtime = rails.runtime(1).unwrap();
+        assert_eq!(runtime.state(), LnbRuntimeState::Closed);
+        assert!(!runtime.drop_leak_recorded());
+        assert!(runtime.last_failure().is_none());
+        rails
+            .finish_close(1, repeated, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        rails.reopen(1).unwrap();
+        assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Open);
     }
 
     #[test]

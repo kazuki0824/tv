@@ -246,6 +246,7 @@ pub enum RuntimeObjectTableError {
 
 #[derive(Debug)]
 pub struct RuntimeObjectTable {
+    domain_cleanup_identity: crate::object_domain_cleanup::ObjectDomainCleanupIdentity,
     entries: BTreeMap<AidlObjectId, RuntimeObjectEntry>,
     object_close_txn: ObjectCloseTxn,
 }
@@ -253,6 +254,8 @@ pub struct RuntimeObjectTable {
 impl Default for RuntimeObjectTable {
     fn default() -> Self {
         Self {
+            domain_cleanup_identity: crate::object_domain_cleanup::ObjectDomainCleanupIdentity::new(
+            ),
             entries: BTreeMap::new(),
             object_close_txn: ObjectCloseTxn::new(),
         }
@@ -260,6 +263,12 @@ impl Default for RuntimeObjectTable {
 }
 
 impl RuntimeObjectTable {
+    pub(crate) fn domain_cleanup_identity(
+        &self,
+    ) -> &crate::object_domain_cleanup::ObjectDomainCleanupIdentity {
+        &self.domain_cleanup_identity
+    }
+
     fn insert_with_lifecycle(
         &mut self,
         mut entry: RuntimeObjectEntry,
@@ -1131,6 +1140,8 @@ impl RuntimeObjectTable {
     }
 
     pub fn clear(&mut self) {
+        self.domain_cleanup_identity =
+            crate::object_domain_cleanup::ObjectDomainCleanupIdentity::new();
         self.entries.clear();
         self.object_close_txn.clear();
     }

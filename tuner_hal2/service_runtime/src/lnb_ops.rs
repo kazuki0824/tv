@@ -3,10 +3,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::lnb_control_txn::{LnbControlTxn, PreparedLnbControlTxn};
 use crate::object_domain_cleanup::ObjectDomainCleanupCommand;
 use crate::object_lifecycle::{
-    aidl_lnb_public_runtime_id_for_drop_leak, aidl_public_runtime_id_for_close_cleanup,
+    aidl_lnb_public_runtime_id_for_close_command, aidl_lnb_public_runtime_id_for_drop_leak,
 };
 use crate::object_method_use_case::ObjectMethodExecutionToken;
-use crate::registry::{LnbPhysicalIoAuthority, LnbRuntimeId};
+use crate::registry::{LnbPhysicalIoAuthority, LnbPhysicalIoPermit, LnbRuntimeId};
 use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
 use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, LnbSetSatellitePositionRequest,
@@ -274,6 +274,17 @@ pub fn record_lnb_drop_leak_after_domain_cleanup_command(
     })
 }
 
+fn finish_lnb_close_with_permit(
+    runtime: &SharedLnbRuntime,
+    prepared: crate::boot::lnb_txn::PreparedLnbLifecycleClose,
+    permit: &LnbPhysicalIoPermit<'_>,
+) -> Result<(), HalError> {
+    let executed = prepared.execute(permit);
+    lock_shared_lnb_runtime(runtime)?
+        .lnb_mutation_context()
+        .finish_lnb_lifecycle_close(executed)
+}
+
 fn close_lnb_runtime_with_authority(
     runtime: &SharedLnbRuntime,
     lnb_id: i32,
@@ -284,39 +295,46 @@ fn close_lnb_runtime_with_authority(
         let prepared = lock_shared_lnb_runtime(runtime)?
             .lnb_mutation_context()
             .prepare_lnb_lifecycle_close(lnb_id, reason)?;
-        let executed = prepared.execute(&permit);
-        lock_shared_lnb_runtime(runtime)?
-            .lnb_mutation_context()
-            .finish_lnb_lifecycle_close(executed)
+        finish_lnb_close_with_permit(runtime, prepared, &permit)
     })
 }
 
 pub fn close_lnb_explicit_after_object_close_begin_use_case(
     runtime: SharedLnbRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
+    command: ObjectDomainCleanupCommand,
 ) -> Result<(), HalError> {
     let (lnb_id, authority) = {
         let guard = lock_shared_lnb_runtime(&runtime)?;
-        let lnb_id = aidl_public_runtime_id_for_close_cleanup(
-            &guard,
-            object_id,
-            generation,
-            AidlObjectKind::Lnb,
-        )?;
+        let lnb_id = aidl_lnb_public_runtime_id_for_close_command(&guard, &command)?;
         let authority = guard
             .registry()
             .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
             .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
         (lnb_id, authority)
     };
-    close_lnb_runtime_with_authority(
-        &runtime,
-        lnb_id,
-        authority,
-        maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
-    )?;
+    authority.execute(|permit| {
+        let prepared = {
+            let mut guard = lock_shared_lnb_runtime(&runtime)?;
+            if aidl_lnb_public_runtime_id_for_close_command(&guard, &command)? != lnb_id {
+                return Err(HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "LNB close object changed runtime id before apply",
+                ));
+            }
+            guard.lnb_mutation_context().prepare_lnb_lifecycle_close(
+                lnb_id,
+                maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
+            )?
+        };
+        finish_lnb_close_with_permit(&runtime, prepared, &permit)
+    })?;
     let mut guard = lock_shared_lnb_runtime(&runtime)?;
+    if aidl_lnb_public_runtime_id_for_close_command(&guard, &command)? != lnb_id {
+        return Err(HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "LNB close object changed runtime id before assignment release",
+        ));
+    }
     for frontend_id in guard
         .registry()
         .selected_frontends_for_lnb(LnbRuntimeId(lnb_id))

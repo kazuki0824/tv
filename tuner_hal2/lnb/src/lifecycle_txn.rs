@@ -231,11 +231,16 @@ pub fn close_lnb_lifecycle<B: LnbBackendOps>(
 pub fn record_lnb_drop_leak_lifecycle(runtime: &mut LnbRuntime) -> LnbLifecycleOutcome {
     let mut txn = LnbLifecycleTxn::new();
     txn.record_step(LnbLifecycleStep::RecordDropLeak);
-    let record = runtime.record_unclosed_drop();
+    let result = runtime
+        .record_unclosed_drop()
+        .and_then(|record| match record {
+            Some(record) => Err(record),
+            None => Ok(()),
+        });
     LnbLifecycleOutcome {
         reason: LnbLifecycleOutcomeReason::DropLeak,
         steps: txn.steps,
-        result: Err(record),
+        result,
     }
 }
 
