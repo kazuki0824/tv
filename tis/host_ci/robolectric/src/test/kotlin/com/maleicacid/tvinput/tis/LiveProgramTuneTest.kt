@@ -3236,28 +3236,28 @@ class LiveProgramTuneTest {
         advancePid: TsPid? = null,
         fullRead: Boolean = false,
     ) = withDeletionPublication(advancePid, fullRead) {
+        submitVersion(2, 15, 20)
+        awaitLivePublication()
+        check(provider.saved == null)
+        // 別セッションが、既に削除を終えたAだけの区間に新しい番組を保存する。
+        publishOtherProgramAfterShortening()
+        check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
+        for (providerChanged in listOf(true, false, true)) {
+            dirty.set(providerChanged)
             submitVersion(2, 15, 20)
-            awaitLivePublication()
-            check(provider.saved == null)
-            // 別セッションが、既に削除を終えたAだけの区間に新しい番組を保存する。
-            publishOtherProgramAfterShortening()
-            check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
-            for (providerChanged in listOf(true, false, true)) {
-                dirty.set(providerChanged)
-                submitVersion(2, 15, 20)
-                awaitLivePublication()
-                check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
-                check(provider.ranges.last() == 20L)
-                check(ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage").isEmpty())
-            }
-            // H/Lの片方だけの改版でも、変更されていない送出元の過去区間を復活させない。
-            val layerChanged = advancePid != null
-            dirty.set(!layerChanged)
-            submitVersion(3, if (layerChanged) 15 else 16, 20)
             awaitLivePublication()
             check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
             check(provider.ranges.last() == 20L)
+            check(ReflectionHelpers.getField<Set<*>>(publisher, "deletionCoverage").isEmpty())
         }
+        // H/Lの片方だけの改版でも、変更されていない送出元の過去区間を復活させない。
+        val layerChanged = advancePid != null
+        dirty.set(!layerChanged)
+        submitVersion(3, if (layerChanged) 15 else 16, 20)
+        awaitLivePublication()
+        check(provider.saved?.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) == 105)
+        check(provider.ranges.last() == 20L)
+    }
 
     private fun publishOtherProgramAfterShortening() {
         val context = RuntimeEnvironment.getApplication()
