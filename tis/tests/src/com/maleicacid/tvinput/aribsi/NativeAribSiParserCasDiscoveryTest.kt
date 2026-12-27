@@ -3,7 +3,11 @@
 
 package com.maleicacid.tvinput.aribsi
 
+import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.TsPid
+import com.maleicacid.tvinput.db.ChannelRecord
+import com.maleicacid.tvinput.tis.ChannelNumberingPolicy
+import com.maleicacid.tvinput.tis.ScanCandidate
 import com.maleicacid.tvinput.tis.TunerSelectionPolicy
 import org.json.JSONArray
 import org.json.JSONObject
@@ -1204,6 +1208,74 @@ class NativeAribSiParserCasDiscoveryTest {
             check(transport.sdtActual)
         } finally {
             parser.close()
+        }
+    }
+
+    @Suppress("LongMethod")
+    @Test
+    fun conflictingNitTransportInformationNeverSelectsArrivalOrderDisplayNumber() {
+        fun nit(
+            version: Int,
+            number: Int,
+            last: Int,
+            remote: Int,
+            name: Char,
+        ): ByteArray {
+            val network = if (number == 0) listOf(0xfe, 2, 3, 0) else emptyList()
+            val descriptors = listOf(0xcd, 8, remote, 9, 0x0e, name.code, 0x0f, 1, 4, 0, 0x41, 3, 4, 0, 1)
+            val transport = listOf(0x7f, 0xe0, 0x7f, 0xe0, 0xf0, descriptors.size) + descriptors
+            val body =
+                (
+                    listOf(0x40, 0xf0, 0, 0x7f, 0xe0, 0xc1 or (version shl 1), number, last, 0xf0, network.size) +
+                        network + listOf(0xf0, transport.size) + transport
+                ).toMutableList()
+            setSectionLength(body, 0xf0)
+            return section(body.toIntArray())
+        }
+
+        val sdt =
+            SDT_SCRAMBLED_SERVICE_BODY.copyOf().also {
+                it[3] = 0x7f
+                it[4] = 0xe0
+                it[8] = 0x7f
+                it[9] = 0xe0
+                it[11] = 4
+                it[12] = 0
+            }
+        val candidate =
+            ScanCandidate(
+                ChannelRecord.DELIVERY_SYSTEM_ISDB_T,
+                FrequencyHz(473_142_857L),
+                displayChannel = "13",
+                physicalChannel = 13,
+            )
+        for ((conflict, reverse) in listOf(false to false, false to true, true to false, true to true)) {
+            val first = nit(0, 0, 1, 1, 'A')
+            val second = nit(0, 1, 1, if (conflict) 2 else 1, if (conflict) 'B' else 'A')
+            val order = if (reverse) listOf(second, first) else listOf(first, second)
+            NativeAribSiParser().use { parser ->
+                parser.setDiscoveryProfile(SiDiscoveryProfile.ISDB_T)
+                check(parser.ingestSection(TsPid.SDT_BAT, section(sdt)) == SiStatus.OK)
+                order.forEach { check(parser.ingestSection(TsPid.NIT, it) == SiStatus.OK) }
+                val completed = parser.serviceRegistrationSnapshot()
+                val transport = completed.actualTransportMetadata.single()
+                check(transport.transportStreamName == if (conflict) null else "A")
+                check(transport.remoteControlKeyId == if (conflict) null else 1)
+                val display =
+                    ChannelNumberingPolicy.displayNumber(completed.services.single(), transport.remoteControlKeyId, candidate)
+                check(display == if (conflict) "1024" else "011")
+                check(parser.ingestSection(TsPid.NIT, nit(1, 0, 0, 3, 'C')) == SiStatus.OK)
+                val recovered = parser.serviceRegistrationSnapshot()
+                val recoveredTransport = recovered.actualTransportMetadata.single()
+                check(recoveredTransport.transportStreamName == "C" && recoveredTransport.remoteControlKeyId == 3)
+                check(
+                    ChannelNumberingPolicy.displayNumber(
+                        recovered.services.single(),
+                        recoveredTransport.remoteControlKeyId,
+                        candidate,
+                    ) == "031",
+                )
+            }
         }
     }
 

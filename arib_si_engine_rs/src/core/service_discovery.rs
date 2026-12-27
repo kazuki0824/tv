@@ -411,20 +411,20 @@ struct NitServices {
     listed_transports: BTreeSet<(u16, u16)>,
     transport_facts: BTreeMap<(u16, u16), NitTransportFacts>,
     satellite_network: bool,
-    network_name: NitNetworkName,
+    network_name: NitNameEvidence,
     system_management: SystemManagementFacts,
 }
 
 #[derive(Clone, Debug, Default)]
-struct NitNetworkName {
+struct NitNameEvidence {
     name: Option<DecodedSiText>,
     conflict: bool,
     diagnostics: Vec<SiTextDiagnostic>,
 }
 
-impl NitNetworkName {
-    fn observe(&mut self, bytes: &[u8]) {
-        let name = decode_si_text_lossy(SiTextField::Network, bytes);
+impl NitNameEvidence {
+    fn observe(&mut self, field: SiTextField, bytes: &[u8]) {
+        let name = decode_si_text_lossy(field, bytes);
         retain_text_decode_diagnostic(&mut self.diagnostics, name.diagnostic.clone());
         if self.conflict {
             return;
@@ -491,8 +491,9 @@ impl NitServices {
 
 #[derive(Clone, Debug, Default)]
 struct NitTransportFacts {
-    metadata: DiscoveredTransport,
-    satellite_network_name: NitNetworkName,
+    ts_name: NitNameEvidence,
+    remote_control_key_id: ObservedByte,
+    satellite_network_name: NitNameEvidence,
     partial_services: BTreeSet<u16>,
     satellite_delivery: bool,
 }
@@ -1270,32 +1271,11 @@ impl ServiceDiscoveryEngine {
                 .or_default()
                 .transport_facts
                 .entry((tsid, onid))
-                .or_insert_with(|| NitTransportFacts {
-                    metadata: DiscoveredTransport {
-                        transport_stream_id: tsid,
-                        original_network_id: onid,
-                        ..DiscoveredTransport::default()
-                    },
-                    ..NitTransportFacts::default()
-                });
+                .or_default();
             let metadata = parse_nit_transport_metadata(
                 &section[desc_start..desc_end],
                 satellite_network || is_satellite_original_network(onid),
-                &mut facts.satellite_network_name,
-            );
-            let transport = &mut facts.metadata;
-            if transport.ts_name.is_none() {
-                transport.ts_name = metadata
-                    .ts_name
-                    .as_ref()
-                    .map(|decoded| decoded.value.clone());
-            }
-            if transport.remote_control_key_id.is_none() {
-                transport.remote_control_key_id = metadata.remote_control_key_id;
-            }
-            retain_text_decode_diagnostic(
-                &mut transport.text_decode_diagnostics,
-                metadata.ts_name.and_then(|decoded| decoded.diagnostic),
+                facts,
             );
             facts.satellite_delivery |= metadata.satellite_delivery;
             let accepts_partial = !satellite_network && !facts.satellite_delivery;
@@ -1788,14 +1768,14 @@ impl ServiceDiscoveryCollector {
                     transport.network_name = nit
                         .transport_network_name(facts, key.1)
                         .map(|name| name.value.clone());
-                    transport.ts_name.clone_from(&facts.metadata.ts_name);
-                    transport.remote_control_key_id = facts.metadata.remote_control_key_id;
+                    transport.ts_name = facts.ts_name.name.as_ref().map(|name| name.value.clone());
+                    transport.remote_control_key_id = facts.remote_control_key_id.resolved();
                     transport
                         .system_management
                         .clone_from(&nit.system_management);
                     transport
                         .text_decode_diagnostics
-                        .clone_from(&facts.metadata.text_decode_diagnostics);
+                        .clone_from(&facts.ts_name.diagnostics);
                     for diagnostic in &nit.network_name.diagnostics {
                         retain_text_decode_diagnostic(
                             &mut transport.text_decode_diagnostics,
@@ -1828,8 +1808,8 @@ impl ServiceDiscoveryCollector {
                 service.network_name = nit
                     .transport_network_name(facts, onid)
                     .map(|name| name.value.clone());
-                service.ts_name.clone_from(&facts.metadata.ts_name);
-                service.remote_control_key_id = facts.metadata.remote_control_key_id;
+                service.ts_name = facts.ts_name.name.as_ref().map(|name| name.value.clone());
+                service.remote_control_key_id = facts.remote_control_key_id.resolved();
                 service.system_management.clone_from(&nit.system_management);
                 service.partial_reception = facts.partial_services.contains(&sid);
             }
@@ -2591,7 +2571,7 @@ fn bat_transport_scopes_from_section(section: &[u8]) -> Option<BTreeSet<(u16, u1
     Some(scopes)
 }
 
-fn parse_network_names(descriptors: &[u8], names: &mut NitNetworkName) {
+fn parse_network_names(descriptors: &[u8], names: &mut NitNameEvidence) {
     let mut cursor = 0usize;
     while cursor + 2 <= descriptors.len() {
         let tag = descriptors[cursor];
@@ -2601,7 +2581,7 @@ fn parse_network_names(descriptors: &[u8], names: &mut NitNetworkName) {
             break;
         };
         if tag == 0x40 {
-            names.observe(&descriptors[body_start..body_end]);
+            names.observe(SiTextField::Network, &descriptors[body_start..body_end]);
         }
         cursor = body_end;
     }
@@ -2675,8 +2655,6 @@ fn parse_system_management_descriptor(descriptors: &[u8]) -> SystemManagementFac
 
 #[derive(Default)]
 struct NitTransportMetadata {
-    ts_name: Option<DecodedSiText>,
-    remote_control_key_id: Option<u8>,
     partial_reception_services: BTreeSet<u16>,
     satellite_delivery: bool,
 }
@@ -2684,7 +2662,7 @@ struct NitTransportMetadata {
 fn parse_nit_transport_metadata(
     descriptors: &[u8],
     satellite: bool,
-    network_name: &mut NitNetworkName,
+    facts: &mut NitTransportFacts,
 ) -> NitTransportMetadata {
     let mut metadata = NitTransportMetadata::default();
     let mut cursor = 0usize;
@@ -2696,7 +2674,9 @@ fn parse_nit_transport_metadata(
             break;
         };
         match tag {
-            0x40 => network_name.observe(&descriptors[body_start..body_end]),
+            0x40 => facts
+                .satellite_network_name
+                .observe(SiTextField::Network, &descriptors[body_start..body_end]),
             0xcd if len >= 2 => {
                 let control = descriptors[body_start + 1];
                 let type_count = control & 0x03;
@@ -2708,11 +2688,11 @@ fn parse_nit_transport_metadata(
                         .get(ts_name_end..body_end)
                         .is_some_and(|entries| ts_information_entries_fit(entries, type_count))
                 {
-                    metadata.remote_control_key_id = Some(descriptors[body_start]);
-                    metadata.ts_name = Some(decode_si_text_lossy(
+                    facts.remote_control_key_id.observe(descriptors[body_start]);
+                    facts.ts_name.observe(
                         SiTextField::TransportStream,
                         &descriptors[ts_name_start..ts_name_end],
-                    ));
+                    );
                 }
             }
             0x43 if len == 11 => metadata.satellite_delivery = true,
@@ -5672,6 +5652,80 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nit_transport_information_conflicts_are_order_independent_and_version_scoped() {
+        let onid = 0x7fe0;
+        let smd = [0xfe, 2, 3, 0];
+        let desc = |key, name| vec![0xcd, 8, key, 9, 0x0e, name, 0x0f, 1, 4, 0];
+        let list = [0x41, 3, 4, 0, 1];
+        for (second_key, second_name, expected_key, expected_name) in [
+            (2, b'B', None, None),
+            (1, b'A', Some(1), Some("A")),
+            (1, b'B', Some(1), None),
+            (2, b'A', None, Some("A")),
+        ] {
+            let a = [desc(1, b'A').as_slice(), &list].concat();
+            let b = [desc(second_key, second_name).as_slice(), &list].concat();
+            let sections = [
+                split_nit_section(onid, 0, 0, 2, &smd, Some(&a)),
+                split_nit_section(onid, 0, 1, 2, &[], Some(&b)),
+                split_nit_section(onid, 0, 2, 2, &[], Some(&a)),
+            ];
+            for known_terrestrial in [false, true] {
+                for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+                    let mut collector = ServiceDiscoveryCollector::default();
+                    if known_terrestrial {
+                        collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+                    }
+                    for index in order {
+                        assert!(collector.push_section_at(
+                            0x10,
+                            &sections[index],
+                            std::time::Instant::now()
+                        ));
+                    }
+                    let state = collector.state();
+                    let transport = &state.snapshot.transports[0];
+                    let service = &state.snapshot.services[0];
+                    assert_eq!(transport.ts_name.as_deref(), expected_name);
+                    assert_eq!(service.ts_name.as_deref(), expected_name);
+                    assert_eq!(transport.remote_control_key_id, expected_key);
+                    assert_eq!(service.remote_control_key_id, expected_key);
+                    assert_eq!(service.service_type, Some(1));
+                    let revised = [desc(3, b'C').as_slice(), &list].concat();
+                    collector.push_section(
+                        0x10,
+                        &split_nit_section(onid, 1, 0, 0, &smd, Some(&revised)),
+                    );
+                    let state = collector.state();
+                    assert_eq!(state.snapshot.transports[0].ts_name.as_deref(), Some("C"));
+                    assert_eq!(state.snapshot.transports[0].remote_control_key_id, Some(3));
+                    assert_eq!(state.snapshot.services[0].ts_name.as_deref(), Some("C"));
+                    assert_eq!(state.snapshot.services[0].remote_control_key_id, Some(3));
+                }
+            }
+            // 同一descriptor loop内の複数受信値も同じ規則で処理する。
+            for descriptors in [
+                [desc(1, b'A'), desc(second_key, second_name)],
+                [desc(second_key, second_name), desc(1, b'A')],
+            ] {
+                let joined = [descriptors[0].as_slice(), descriptors[1].as_slice(), &list].concat();
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector
+                    .push_section(0x10, &split_nit_section(onid, 0, 0, 0, &smd, Some(&joined)));
+                let state = collector.state();
+                assert_eq!(
+                    state.snapshot.transports[0].ts_name.as_deref(),
+                    expected_name
+                );
+                assert_eq!(
+                    state.snapshot.transports[0].remote_control_key_id,
+                    expected_key
+                );
+            }
+        }
+    }
+
     fn bat_with_services(bouquet_id: u8, version: u8, sids: &[u8], name: &[u8]) -> Vec<u8> {
         let mut bytes = vec![
             0x4a,
@@ -7462,13 +7516,13 @@ mod service_scoped_ca_metadata_tests {
 
 #[cfg(test)]
 mod section_tracker_consistency_tests {
-    use super::{parse_nit_transport_metadata, NitNetworkName, SectionTracker};
+    use super::{parse_nit_transport_metadata, NitTransportFacts, SectionTracker};
 
     #[test]
     fn partial_reception_descriptor_exposes_only_listed_service_ids() {
         let descriptors = [0xfb, 4, 0x01, 0x01, 0x01, 0x02];
         let metadata =
-            parse_nit_transport_metadata(&descriptors, false, &mut NitNetworkName::default());
+            parse_nit_transport_metadata(&descriptors, false, &mut NitTransportFacts::default());
         assert_eq!(
             metadata
                 .partial_reception_services
@@ -7479,7 +7533,7 @@ mod section_tracker_consistency_tests {
 
         let malformed = [0xfb, 3, 0x01, 0x01, 0xff];
         assert!(
-            parse_nit_transport_metadata(&malformed, false, &mut NitNetworkName::default())
+            parse_nit_transport_metadata(&malformed, false, &mut NitTransportFacts::default())
                 .partial_reception_services
                 .is_empty()
         );
