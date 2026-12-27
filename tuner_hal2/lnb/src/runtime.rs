@@ -77,7 +77,7 @@ impl LnbElectricalState {
     }
 }
 
-/// 準備票の発行元をruntimeの移動後も識別する。所有者自体は複製しない。
+/// 準備票の発行元とopenの寿命をruntimeの移動後も識別する。所有者自体は複製しない。
 #[derive(Clone, Debug)]
 pub(crate) struct LnbOwnerIdentity(Arc<()>);
 
@@ -182,6 +182,7 @@ impl LnbRuntime {
         match self.state {
             LnbRuntimeState::Open => Ok(()),
             LnbRuntimeState::Closed => {
+                self.owner_identity = LnbOwnerIdentity(Arc::new(()));
                 self.state = LnbRuntimeState::Open;
                 self.callback_registered = false;
                 Ok(())

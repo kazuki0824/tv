@@ -36,6 +36,11 @@ pub struct PreparedLnbDiseqcCompletion {
 /// let mut runtime = LnbRuntime::new(1);
 /// let _ = prepare_lnb_close_preserving_shared_rail(&mut runtime);
 /// ```
+/// 電気状態を残して参照だけを初期化する入口は設けない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
+/// LnbRailRegistry::default().clear_references();
+/// ```
 #[derive(Debug, Default)]
 pub struct LnbRailRegistry {
     runtimes: BTreeMap<i32, LnbRuntime>,
@@ -48,15 +53,8 @@ impl LnbRailRegistry {
     pub fn clear(&mut self) {
         self.runtimes.clear();
         self.physical_keys.clear();
-        self.clear_references();
-        self.rail_reference_counts.clear();
-    }
-
-    pub fn clear_references(&mut self) {
         self.fixed_power_leases.clear();
-        for count in self.rail_reference_counts.values_mut() {
-            *count = 0;
-        }
+        self.rail_reference_counts.clear();
     }
 
     pub fn runtime(&self, id: i32) -> Option<&LnbRuntime> {
@@ -424,7 +422,7 @@ impl LnbRailRegistry {
     }
 
     pub fn release_assignment_reference(&mut self, id: i32) -> Result<(), HalError> {
-        self.ensure_rail_demand_change_allowed(id)?;
+        // 割当参照は電圧需要ではなく、peerの物理適用中にも解放できる。
         // 割当側の参照解放は、既存固定給電leaseに対応する参照を消費しない。
         let fixed_references = self
             .fixed_power_leases
@@ -665,6 +663,64 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn previous_open_lifetime_receipts_do_not_change_reopened_runtime() {
+        let mut rails = LnbRailRegistry::default();
+        assert!(rails.register_endpoint(1, "rail".into()));
+        request_15v(&mut rails, 1);
+        let stale_diseqc = rails.prepare_diseqc(1).unwrap();
+        let close = rails.prepare_close(1).unwrap();
+        rails
+            .finish_close(1, close, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        let stale_close_open = rails.prepare_close(1).unwrap();
+        let stale_close = rails.prepare_close(1).unwrap();
+        assert!(!stale_close.requires_backend_io());
+        rails.reopen(1).unwrap();
+        rails.set_callback_registered(1, true).unwrap();
+        let generation = rails.runtime(1).unwrap().generation();
+        assert!(rails
+            .finish_close(1, stale_close_open, LnbBackendApplyOutcome::Applied)
+            .is_err());
+        assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Open);
+        assert!(rails.runtime(1).unwrap().callback_registered());
+        assert!(rails.runtime(1).unwrap().last_failure().is_none());
+        assert!(rails
+            .finish_diseqc(
+                1,
+                stale_diseqc,
+                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
+            )
+            .is_err());
+        assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Open);
+        assert!(rails.runtime(1).unwrap().last_failure().is_none());
+        let pending = rails
+            .prepare_state_apply(
+                1,
+                LnbElectricalState {
+                    voltage: LnbVoltage::Voltage11V,
+                    ..LnbElectricalState::safe()
+                },
+                true,
+            )
+            .unwrap();
+        assert!(rails
+            .finish_close(1, stale_close, LnbBackendApplyOutcome::Applied)
+            .is_err());
+        let runtime = rails.runtime(1).unwrap();
+        assert_eq!(runtime.state(), LnbRuntimeState::Applying);
+        assert_eq!(runtime.generation(), generation);
+        assert!(runtime.callback_registered());
+        assert!(runtime.last_failure().is_none());
+        rails
+            .finish_state_apply(1, pending, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert_eq!(
+            rails.runtime(1).unwrap().public_voltage_demand(),
+            Some(LnbVoltage::Voltage11V)
+        );
     }
 
     #[test]

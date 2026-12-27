@@ -874,17 +874,12 @@ impl RuntimeRegistry {
         Ok(())
     }
 
-    pub fn clear_frontends(&mut self) {
+    pub(crate) fn clear_frontends_and_lnbs(&mut self) {
         self.frontends.clear();
         self.frontend_runtimes.clear();
         self.frontend_demux_start_in_flight.clear();
         self.frontend_lnb_bindings.clear();
-        self.lnb_registry.clear_assignment_state();
-    }
-
-    pub fn clear_lnbs(&mut self) {
         self.lnb_registry.clear();
-        self.frontend_lnb_bindings.clear();
         self.next_lnb_id = 1;
     }
 

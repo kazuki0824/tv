@@ -3744,8 +3744,7 @@ impl TunerServiceRuntime {
             );
         }
         self.state = ServiceState::Booting;
-        self.registry.clear_frontends();
-        self.registry.clear_lnbs();
+        self.registry.clear_frontends_and_lnbs();
         self.registry.clear_transient_objects();
         self.object_table.clear();
         self.capacity_ledger.clear();

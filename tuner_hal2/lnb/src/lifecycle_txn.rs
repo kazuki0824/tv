@@ -121,9 +121,11 @@ pub(crate) fn finish_lnb_close(
         || (prepared.already_closed && runtime.state() != LnbRuntimeState::Closed)
         || (!prepared.already_closed && runtime.state() != LnbRuntimeState::Closing)
     {
-        return Err(
-            runtime.record_failure(LnbFailureKind::InvalidState, LnbFailureStep::ValidateState)
-        );
+        return Err(LnbFailureRecord {
+            lnb_id: runtime.lnb_id(),
+            kind: LnbFailureKind::InvalidState,
+            step: LnbFailureStep::ValidateState,
+        });
     }
     if prepared.already_closed {
         return Ok(());

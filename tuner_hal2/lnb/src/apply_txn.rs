@@ -127,9 +127,11 @@ pub fn finish_lnb_state_apply(
         || runtime.generation() != prepared.expected_generation
         || runtime.state() != LnbRuntimeState::Applying
     {
-        return Err(
-            runtime.record_failure(LnbFailureKind::InvalidState, LnbFailureStep::ValidateState)
-        );
+        return Err(LnbFailureRecord {
+            lnb_id: runtime.lnb_id(),
+            kind: LnbFailureKind::InvalidState,
+            step: LnbFailureStep::ValidateState,
+        });
     }
     if let Some(original) = prepared.recovery {
         if !matches!(backend_result, LnbBackendApplyOutcome::Applied) {

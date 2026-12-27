@@ -1312,6 +1312,71 @@ mod fixed_power_begin_tests {
     }
 
     #[test]
+    fn completed_lnb_close_releases_assignment_while_peer_applies() {
+        let (mut service, _) = fixed_power_reentry_fixture(true);
+        let frontend = FrontendRuntimeId(1);
+        let own = LnbRuntimeId(10001);
+        let peer = LnbRuntimeId(10002);
+        let target = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let registry = service.registry_mut_for_test();
+        registry
+            .release_frontend_fixed_power_lease(frontend)
+            .unwrap();
+        let assignment = registry
+            .prepare_lnb_assignment_lease(frontend, own)
+            .unwrap()
+            .unwrap();
+        assert!(registry
+            .commit_prepared_lnb_assignment(assignment)
+            .unwrap()
+            .is_none());
+        let peer_demand = registry
+            .prepare_public_lnb_voltage_apply(peer, target)
+            .unwrap();
+        registry
+            .finish_lnb_state_apply(peer, peer_demand, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        // 先にLNB closeを確定し、物理gate解放後にpeerの適用を開始する。
+        let close = service
+            .lnb_mutation_context()
+            .prepare_lnb_lifecycle_close(
+                own.0,
+                maleicacid_tuner_hal2_lnb::LnbLifecycleReason::OwnerLoss,
+            )
+            .unwrap();
+        service
+            .lnb_mutation_context()
+            .finish_lnb_lifecycle_close(close.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+        let apply = service
+            .registry_mut_for_test()
+            .prepare_public_lnb_voltage_apply(peer, target)
+            .unwrap();
+        FrontendLnbRelationTxn::release(&mut service, frontend.0).unwrap();
+        let registry = service.registry_mut_for_test();
+        assert_eq!(registry.selected_lnb_for_frontend(frontend), None);
+        assert_eq!(registry.lnb_registry().rail_reference_count(own), Some(0));
+        assert_eq!(
+            registry.lnb_runtime(own).unwrap().state(),
+            LnbRuntimeState::Closed
+        );
+        assert_eq!(
+            registry.lnb_runtime(peer).unwrap().state(),
+            LnbRuntimeState::Applying
+        );
+        registry
+            .finish_lnb_state_apply(peer, apply, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert_eq!(
+            registry.lnb_runtime(peer).unwrap().public_voltage_demand(),
+            Some(LnbVoltage::Voltage15V)
+        );
+    }
+
+    #[test]
     fn shared_rail_stable_tune_reentry_reuses_existing_fixed_lease() {
         use crate::object_method_use_case::ObjectMethodUseCase;
         use maleicacid_tuner_hal2_common::{
