@@ -1246,7 +1246,7 @@ mod fixed_power_begin_tests {
             assert_eq!(lnb.registry_state().voltage, voltage);
             assert_eq!(lnb.backend_committed_state().voltage, voltage);
             assert_eq!(lnb.public_voltage_demand(), Some(voltage));
-            assert!(lnb.has_confirmed_public_voltage());
+            assert_eq!(lnb.state(), LnbRuntimeState::Open);
             assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
             assert_eq!(
                 guard.registry().lnb_registry().rail_reference_count(lnb_id),

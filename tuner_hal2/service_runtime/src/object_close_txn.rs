@@ -3593,11 +3593,20 @@ mod frontend_root_reopen_tests {
                         .frontend_fixed_power_lnb(FrontendRuntimeId(2)),
                     Some(last)
                 );
-                assert!(guard
-                    .registry()
-                    .lnb_runtime(last)
-                    .unwrap()
-                    .has_confirmed_public_voltage());
+                let last_runtime = guard.registry().lnb_runtime(last).unwrap();
+                assert_eq!(last_runtime.state(), LnbRuntimeState::Open);
+                assert_eq!(
+                    last_runtime.public_voltage_demand(),
+                    Some(LnbVoltage::Voltage15V)
+                );
+                assert_eq!(
+                    last_runtime.registry_state().voltage,
+                    LnbVoltage::Voltage15V
+                );
+                assert_eq!(
+                    last_runtime.backend_committed_state().voltage,
+                    LnbVoltage::Voltage15V
+                );
             }
             FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                 &runtime,

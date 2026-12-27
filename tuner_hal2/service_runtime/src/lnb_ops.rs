@@ -1466,7 +1466,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     first.backend_committed_state().voltage,
                     LnbVoltage::Voltage15V
                 );
-                assert!(last.has_confirmed_public_voltage());
+                assert_eq!(last.state(), LnbRuntimeState::Open);
+                assert_eq!(last.public_voltage_demand(), Some(LnbVoltage::Voltage15V));
+                assert_eq!(last.registry_state().voltage, LnbVoltage::Voltage15V);
+                assert_eq!(
+                    last.backend_committed_state().voltage,
+                    LnbVoltage::Voltage15V
+                );
             }
             let authority = super::lnb_io_authority_for_runtime_id(&runtime, last_id).unwrap();
             assert!(
