@@ -220,7 +220,7 @@ internal class LiveProgramPublisher(
                 val validKeys = latest.authoritativeProgramKeysByService.getValue(key).sorted()
                 ranges.map { it.window.copy(validProgramStableIdentities = validKeys) }
             }
-        // 再提出済みの現版区間は、保持区間で覆われる部分だけ重複を避ける。過去版は再活性化しない。
+        // 再提出済みの現版区間は、保持区間に完全に含まれる区間だけ重複を避ける。過去版は再活性化しない。
         val current =
             latest.updateWindows
                 .flatMap { versionWindows(it) }
