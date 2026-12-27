@@ -166,13 +166,10 @@ class CurrentProgramRatingResolver internal constructor(
         }
 
         internal fun requiresCandidatePreview(scheduled: CurrentProgramRatingSet): Boolean {
-            val tied =
-                providerTableId?.let(::isBasicSchedule) == true && providerProgramId != null &&
-                    eventId != scheduled.eventId && startTimeMillis == scheduled.startTimeMillis &&
-                    endTimeMillis == scheduled.endTimeMillis
-            val mayRetainRating =
-                scheduled.ratings.isEmpty() && !takesPrecedenceOverSchedule(scheduled)
-            return tied || mayRetainRating
+            // 保存現在行を変え得る候補は、評価の有無や候補件数にかかわらずWriterの採否を確認する。
+            val mayChangeStoredRating =
+                source == Source.TV_PROVIDER_CURRENT_PROGRAM && needsSchedulePublication(scheduled)
+            return !takesPrecedenceOverSchedule(scheduled) && (mayChangeStoredRating || scheduled.ratings.isEmpty())
         }
 
         internal fun precedesCandidate(

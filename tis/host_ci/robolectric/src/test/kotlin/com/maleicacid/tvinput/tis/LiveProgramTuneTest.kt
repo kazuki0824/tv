@@ -1274,6 +1274,29 @@ class LiveProgramTuneTest {
     }
 
     @Test(timeout = 60_000)
+    fun rejectedSingleOrMultipleScheduleCandidatesKeepStoredCurrentBlocked() {
+        for (count in 1..2) {
+            verifyCurrentRatingPublication(
+                blockedRating = "ISDB_18",
+                before = "BLOCKED",
+                after = "BLOCKED",
+                currentRating = "ISDB_18",
+                expectNoWrites = true,
+            ) { original, now ->
+                val saved = ratingEvent(original, original.eventId, now - 600_000L, now + 600_000L, 15)
+                val future =
+                    ratingEvent(original, original.eventId + 3, now + 600_000L, now + 1_800_000L, 3)
+                        .let { it.copy(source = it.source.copy(tableId = 0x4e)) }
+                val incoming =
+                    (1..count).map { index ->
+                        ratingEvent(original, original.eventId + index, now - index * 180_000L, now + 1_020_000L, 15)
+                    }
+                listOf(saved to "ISDB_18", future to "ISDB_6") to incoming
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
     fun rejectedScheduleRetainsReceivedRatingsWithoutCurrentRow() {
         for (blocked in listOf("ISDB_18", "ISDB_6", null)) {
             for (reverse in listOf(false, true)) {
@@ -1373,6 +1396,7 @@ class LiveProgramTuneTest {
         before: String,
         after: String,
         currentRating: String,
+        expectNoWrites: Boolean = false,
         scenario: (AribEvent, Long) -> Pair<List<Pair<AribEvent, String>>, List<AribEvent>>,
     ) {
         val application = RuntimeEnvironment.getApplication()
@@ -1422,6 +1446,8 @@ class LiveProgramTuneTest {
                 stored.forEachIndexed { index, (event, rating) -> seedScheduleRating(provider, event, 1001L + index, rating) }
             }
             awaitLivePublication()
+            val mutationCount = AtomicInteger()
+            if (expectNoWrites) provider.beforeBatch = { count -> mutationCount.addAndGet(count) }
             pauseProgramPublication(resume)
             owner.callControl(5_000L) {
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot)
@@ -1448,6 +1474,10 @@ class LiveProgramTuneTest {
                         TvContentRating.createRating("com.android.tv", "ISDB", currentRating)
                     }
                 check(result.ratingSet.ratingsForBlocking() == listOf(expected))
+                if (expectNoWrites) {
+                    check(mutationCount.get() == 0)
+                    check(provider.programRows.size == stored.size)
+                }
             }
         } finally {
             resume.countDown()
