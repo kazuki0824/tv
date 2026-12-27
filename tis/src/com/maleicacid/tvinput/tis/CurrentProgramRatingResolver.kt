@@ -469,7 +469,15 @@ class CurrentProgramRatingResolver internal constructor(
         val scheduledEvent = pfOther ?: basic
         val scheduled = scheduledEvent?.let { ratingFromEvent(it, ratingProfile) }
         val moved = current.changesCurrentSelection(programs.events, nowMillis)
-        val previewEvent = moved ?: pfOther
+        // 同時刻の別番組はWriterの更新先IDが分からないとProviderの順位を決定できない。
+        val tiedSchedule =
+            basic?.takeIf {
+                moved == null && pfOther == null && current.providerProgramId != null &&
+                    current.providerTableId?.let(::isBasicSchedule) == true &&
+                    current.eventId != it.eventId && current.startTimeMillis == it.startTimeMillis &&
+                    current.endTimeMillis == scheduled?.endTimeMillis
+            }
+        val previewEvent = moved ?: pfOther ?: tiedSchedule
         val previewTarget = previewScheduleTarget
         val result =
             if (previewEvent != null && channelUri != null && previewTarget != null) {
@@ -507,6 +515,14 @@ class CurrentProgramRatingResolver internal constructor(
             val accepted = result.successorAccepted ?: return PendingScheduleRating.AwaitPublication
             if (accepted) {
                 return scheduled?.takeIf(current::needsSchedulePublication)?.let { PendingScheduleRating.Known(it) }
+            }
+        }
+        if (tiedSchedule != null && result != null) {
+            val target = result.targetId
+            val currentId = current.providerProgramId
+            val lowerPriority = target != null && currentId != null && target < currentId
+            if (result.successorAccepted == false || lowerPriority) {
+                return null
             }
         }
         return basic

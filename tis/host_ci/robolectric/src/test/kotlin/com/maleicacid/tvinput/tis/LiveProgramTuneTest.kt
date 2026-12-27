@@ -1000,6 +1000,20 @@ class LiveProgramTuneTest {
                 listOf(original to "ISDB_6", other to "ISDB_18") to listOf(corrected)
             }
         }
+        for (alreadyStored in listOf(true, false)) {
+            verifyCurrentRatingPublication(
+                blockedRating = "ISDB_18",
+                before = if (alreadyStored) "ALLOWED" else "UNKNOWN",
+                after = if (alreadyStored) "ALLOWED" else "BLOCKED",
+                currentRating = if (alreadyStored) "ISDB_6" else "ISDB_18",
+            ) { original, now ->
+                val incoming = ratingEvent(original, original.eventId, original.startTimeMillis, now + 300_000L, 15)
+                val selected =
+                    ratingEvent(original, original.eventId + 1, original.startTimeMillis, now + 300_000L, 3)
+                val stored = if (alreadyStored) listOf(incoming to "ISDB_18") else emptyList()
+                (stored + (selected to "ISDB_6")) to listOf(incoming)
+            }
+        }
     }
 
     @Test(timeout = 60_000)
