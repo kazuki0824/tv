@@ -362,6 +362,25 @@ enum FrontendWorkerReaperFailure {
 }
 
 impl FrontendWorkerReaperJob {
+    fn caller_wait(
+        keys: Vec<(i32, FrontendWorkerKind)>,
+        tickets: FrontendWorkerReaperTicketGroup,
+        started_at: Instant,
+        caller: FrontendWorkerReaperCaller,
+    ) -> Self {
+        Self {
+            caller: Some(caller),
+            keys,
+            tickets,
+            accepted_completed: 0,
+            acceptance_failure: None,
+            transferred_at: started_at,
+            deadline_action: None,
+            // closeの再試行または開始失敗時に返された正規jobへ状態変更を委ねる。
+            completion_action: Box::new(|_, _, _| {}),
+        }
+    }
+
     /// 各ticketの終端は一度だけ正規入口へ渡す。期限後の再投入でも既受理分を再送しない。
     fn accept_new_completed(&mut self, runtime: &SharedRuntime) -> Result<(), HalError> {
         let result = accept_frontend_worker_terminal_outcomes(
@@ -1027,21 +1046,19 @@ fn wait_for_replacement_on_reaper(
 ) -> Result<FrontendWorkerReaperHandoff, HalError> {
     let (sender, receiver) = mpsc::sync_channel(0);
     let (late_sender, late_receiver) = mpsc::sync_channel(1);
-    let mut job = frontend_replacement_failure_job(
-        target,
-        kind,
-        generation,
-        fenced_demux_generations.clone(),
+    let job = FrontendWorkerReaperJob::caller_wait(
+        vec![
+            (target.frontend_id(), FrontendWorkerKind::Tune),
+            (target.frontend_id(), FrontendWorkerKind::Scan),
+        ],
         tickets,
-        cleanup_diagnostic_sink.clone(),
         started_at,
-        timeout.clone(),
+        FrontendWorkerReaperCaller {
+            deadline,
+            result: sender,
+            late_job: Some(late_receiver),
+        },
     );
-    job.caller = Some(FrontendWorkerReaperCaller {
-        deadline,
-        result: sender,
-        late_job: Some(late_receiver),
-    });
     if let Err(error) = reaper.enqueue_with_replacement_reservation(job, reservation) {
         TunerServiceRuntime::mark_shared_service_critical(runtime);
         return Err(error);
@@ -7379,24 +7396,19 @@ fn close_frontend_workers_and_live_data_with_sink(
         Ok(outcomes) => outcomes,
         Err((tickets, reservation)) => {
             let (sender, receiver) = mpsc::sync_channel(0);
-            let job = FrontendWorkerReaperJob {
-                caller: Some(FrontendWorkerReaperCaller {
-                    deadline,
-                    result: sender,
-                    late_job: None,
-                }),
-                keys: vec![
+            let job = FrontendWorkerReaperJob::caller_wait(
+                vec![
                     (frontend_id, FrontendWorkerKind::Tune),
                     (frontend_id, FrontendWorkerKind::Scan),
                 ],
                 tickets,
-                accepted_completed: 0,
-                acceptance_failure: None,
-                transferred_at: Instant::now(),
-                deadline_action: None,
-                // 物理回収後のobject closeと給電解放は既存closeの再試行で完了する。
-                completion_action: Box::new(|_, _, _| {}),
-            };
+                Instant::now(),
+                FrontendWorkerReaperCaller {
+                    deadline,
+                    result: sender,
+                    late_job: None,
+                },
+            );
             reaper.enqueue_with_replacement_reservation(job, reservation)?;
             let (outcome, reservation) =
                 match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
