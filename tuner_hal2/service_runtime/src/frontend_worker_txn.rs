@@ -697,10 +697,6 @@ impl FrontendWorkerReaperHandle {
     ) -> Result<Self, HalError> {
         let runner = Arc::new(
             move |job: FrontendWorkerReaperJob,
-                  _pending: crate::worker_runtime::WorkerRuntimeReaperPending<
-                (i32, FrontendWorkerKind),
-                Option<FrontendWorkerKind>,
-            >,
                   _worker: crate::worker_runtime::WorkerContext,
                   reservation: FrontendWorkerReplacementReservation| {
                 Ok(job.run_with_reservation(&runtime, deadline, &diagnostics, reservation))

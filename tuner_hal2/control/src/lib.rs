@@ -942,6 +942,18 @@ type WorkerReaperRunner<K, V, J> =
     dyn Fn(J, WorkerRuntimeReaperPending<K, V>, WorkerContext) + Send + Sync + 'static;
 type WorkerReaperReservationRunner<K, V, J> = dyn Fn(
         J,
+        WorkerContext,
+        WorkerRuntimeReaperReservation<K, V>,
+    ) -> Result<
+        Option<(J, WorkerRuntimeReaperReservation<K, V>)>,
+        maleicacid_tuner_hal2_common::HalError,
+    > + Send
+    + Sync
+    + 'static;
+
+// 旧cleanup runnerへのpending引渡しを内部adapterだけに閉じる。
+type WorkerReaperOwnedRunner<K, V, J> = dyn Fn(
+        J,
         WorkerRuntimeReaperPending<K, V>,
         WorkerContext,
         WorkerRuntimeReaperReservation<K, V>,
@@ -1088,6 +1100,14 @@ impl WorkerRuntime<()> {
     }
 
     /// 既存lane上で物理回収し、必要なとき同じ予約を呼出元へ返す。
+    /// 予約所有者へキュー全体の変更権限を渡さない。
+    /// ```compile_fail
+    /// use maleicacid_tuner_hal2_control_core::{WorkerRuntime, WorkerRuntimeReaperPending};
+    /// use std::sync::Arc;
+    /// let _ = WorkerRuntime::start_reaper_queue_with_reservation(
+    ///     1, "reservation", Arc::new(|_: (), _: WorkerRuntimeReaperPending<u32, u32>, _, _| Ok(None)),
+    /// );
+    /// ```
     pub fn start_reaper_queue_with_reservation<K, V, J>(
         capacity: usize,
         thread_prefix: &'static str,
@@ -1098,7 +1118,14 @@ impl WorkerRuntime<()> {
         V: Clone + Send + 'static,
         J: Send + 'static,
     {
-        WorkerRuntimeReaperQueue::start_owned(capacity, capacity.clamp(1, 2), thread_prefix, runner)
+        WorkerRuntimeReaperQueue::start_owned(
+            capacity,
+            capacity.clamp(1, 2),
+            thread_prefix,
+            std::sync::Arc::new(move |job, _, context, reservation| {
+                runner(job, context, reservation)
+            }),
+        )
     }
 
     pub fn supervisor<K, A, R>(
@@ -1227,7 +1254,7 @@ where
         thread_prefix: &'static str,
         runner: std::sync::Arc<WorkerReaperRunner<K, V, J>>,
     ) -> Result<Self, maleicacid_tuner_hal2_common::HalError> {
-        let runner: std::sync::Arc<WorkerReaperReservationRunner<K, V, J>> =
+        let runner: std::sync::Arc<WorkerReaperOwnedRunner<K, V, J>> =
             std::sync::Arc::new(move |job, pending, context, reservation| {
                 runner(job, pending, context);
                 reservation.release()?;
@@ -1240,7 +1267,7 @@ where
         capacity: usize,
         lane_count: usize,
         thread_prefix: &'static str,
-        runner: std::sync::Arc<WorkerReaperReservationRunner<K, V, J>>,
+        runner: std::sync::Arc<WorkerReaperOwnedRunner<K, V, J>>,
     ) -> Result<Self, maleicacid_tuner_hal2_common::HalError> {
         // 受付数は予約groupが一元管理する。継続時は同じgroupを保持する。
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -2544,7 +2571,6 @@ mod tests {
         let gate = Arc::new(std::sync::Mutex::new(resume_rx));
         let runner = Arc::new(
             move |attempt: u32,
-                  _pending: WorkerRuntimeReaperPending<u32, u32>,
                   _context: WorkerContext,
                   reservation: WorkerRuntimeReaperReservation<u32, u32>| {
                 if attempt == 0 {
@@ -2642,7 +2668,7 @@ mod tests {
         let queue = WorkerRuntime::start_reaper_queue_with_reservation(
             1,
             "test-reaper-update-authority",
-            Arc::new(|_: (), _, _, _| Ok(None)),
+            Arc::new(|_: (), _, _| Ok(None)),
         )
         .unwrap();
         let mut old = queue.reserve_pending([(7u32, 11u32)]).unwrap();
@@ -2660,6 +2686,68 @@ mod tests {
     }
 
     #[test]
+    fn reservation_runner_retains_only_its_own_group_authority() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let (old_tx, old_rx) = mpsc::channel();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let (updated_tx, updated_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let update_rx = Mutex::new(update_rx);
+        let finish_rx = Mutex::new(finish_rx);
+        let runner = Arc::new(
+            move |first: bool, _, mut reservation: WorkerRuntimeReaperReservation<u32, u32>| {
+                if first {
+                    old_tx.send(reservation.group_update_authority()).unwrap();
+                } else {
+                    started_tx.send(()).unwrap();
+                    update_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                    reservation.update_group_value(44)?;
+                    updated_tx.send(()).unwrap();
+                    finish_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap();
+                }
+                Ok(None)
+            },
+        );
+        let queue = WorkerRuntime::start_reaper_queue_with_reservation(
+            1,
+            "test-reservation-runner-authority",
+            runner,
+        )
+        .unwrap();
+        queue.enqueue_reserved(true, [(7, 11)]).unwrap();
+        let old = old_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        queue
+            .wait_until_released([&7], Duration::from_secs(2))
+            .unwrap();
+        queue.enqueue_reserved(false, [(7, 22), (8, 22)]).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(old.update(33).is_err());
+        assert_eq!(queue.pending_value(&7).unwrap(), Some(22));
+        assert_eq!(queue.pending_value(&8).unwrap(), Some(22));
+        assert_eq!(queue.pending_value(&9).unwrap(), None);
+        update_tx.send(()).unwrap();
+        updated_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(queue.pending_value(&7).unwrap(), Some(44));
+        assert_eq!(queue.pending_value(&8).unwrap(), Some(44));
+        assert_eq!(queue.pending_value(&9).unwrap(), None);
+        finish_tx.send(()).unwrap();
+        queue
+            .wait_until_released([&7, &8], Duration::from_secs(2))
+            .unwrap();
+    }
+
+    #[test]
     fn reaper_returns_the_same_reservation_without_releasing_it() {
         use std::sync::{mpsc, Arc};
         use std::time::Duration;
@@ -2667,7 +2755,7 @@ mod tests {
         let queue = WorkerRuntime::start_reaper_queue_with_reservation(
             1,
             "test-reaper-reservation-handoff",
-            Arc::new(move |_: (), _, _, reservation| {
+            Arc::new(move |_: (), _, reservation| {
                 tx.send(reservation).unwrap();
                 Ok(None)
             }),
