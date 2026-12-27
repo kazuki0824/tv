@@ -694,6 +694,63 @@ mod tests {
     }
 
     #[test]
+    fn owner_loss_recovers_drop_only_demand_without_releasing_peer_demand() {
+        let mut rails = LnbRailRegistry::default();
+        assert!(rails.register_endpoint(1, "rail".into()));
+        assert!(rails.register_endpoint(2, "rail".into()));
+        request_15v(&mut rails, 1);
+        request_15v(&mut rails, 2);
+        rails.record_drop_leak(1).unwrap();
+        assert!(rails
+            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .is_err());
+        assert!(rails
+            .prepare_close(1, LnbLifecycleReason::OwnerLoss)
+            .is_err());
+        assert_eq!(
+            rails.runtime(1).unwrap().public_voltage_demand(),
+            Some(LnbVoltage::Voltage15V)
+        );
+        assert_eq!(
+            rails.runtime(2).unwrap().public_voltage_demand(),
+            Some(LnbVoltage::Voltage15V)
+        );
+        let peer = rails
+            .prepare_close(2, LnbLifecycleReason::PublicClose)
+            .unwrap();
+        assert!(!peer.requires_backend_io());
+        rails
+            .finish_close(2, peer, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        let recovery = rails
+            .prepare_close(1, LnbLifecycleReason::OwnerLoss)
+            .unwrap();
+        assert!(recovery.requires_backend_io());
+        assert!(rails
+            .finish_close(
+                1,
+                recovery,
+                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
+            )
+            .is_err());
+        let state = rails.runtime(1).unwrap();
+        assert_eq!(
+            state.last_failure().unwrap().kind,
+            LnbFailureKind::BackendApplyFailed
+        );
+        assert!(state.drop_leak_recorded());
+        assert_eq!(state.public_voltage_demand(), Some(LnbVoltage::Voltage15V));
+        let retry = rails
+            .prepare_close(1, LnbLifecycleReason::OwnerLoss)
+            .unwrap();
+        rails
+            .finish_close(1, retry, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert!(rails.runtime(1).unwrap().has_only_safe_drop_leak());
+        assert!(rails.reopen(1).is_err());
+    }
+
+    #[test]
     fn late_drop_record_does_not_invalidate_closed_no_io_completion() {
         let mut rails = LnbRailRegistry::default();
         assert!(rails.register_endpoint(1, "rail".into()));
