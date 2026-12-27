@@ -1477,7 +1477,7 @@ impl RuntimeRegistry {
         if let Err(error) = self
             .lnb_registry
             .rails
-            .retain_rail_reference(prepared.lnb_id.0)
+            .retain_assignment_reference(prepared.lnb_id.0)
         {
             return Err(PreparedLnbAssignmentCommitError::new(error, prepared));
         }
@@ -1522,7 +1522,7 @@ impl RuntimeRegistry {
         }
         self.lnb_registry
             .rails
-            .release_rail_reference(cleanup.lnb_id.0)?;
+            .release_assignment_reference(cleanup.lnb_id.0)?;
         self.lnb_registry
             .pending_assignment_cleanup
             .remove(&cleanup.token);
@@ -1548,7 +1548,7 @@ impl RuntimeRegistry {
         if let Some(lease) = lease {
             self.lnb_registry
                 .rails
-                .release_rail_reference(lease.lnb_id.0)?;
+                .release_assignment_reference(lease.lnb_id.0)?;
         }
         self.frontend_lnb_bindings.remove(&frontend_id);
         self.lnb_registry.assignment_leases.remove(&frontend_id);
@@ -1584,7 +1584,7 @@ impl RuntimeRegistry {
         self.lnb_registry.next_assignment_lease_token = token;
         self.lnb_registry
             .rails
-            .retain_rail_reference(lnb_id.0)
+            .retain_assignment_reference(lnb_id.0)
             .map_err(|_| RegistryCommitError::RuntimeIdExhausted {
                 kind: RuntimeRegistryKind::Lnb,
             })?;
@@ -1601,7 +1601,7 @@ impl RuntimeRegistry {
             let _ = self
                 .lnb_registry
                 .rails
-                .release_rail_reference(lease.lnb_id.0);
+                .release_assignment_reference(lease.lnb_id.0);
         }
         self.frontend_lnb_bindings.remove(&frontend_id)
     }

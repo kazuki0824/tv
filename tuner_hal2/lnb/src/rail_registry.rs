@@ -237,6 +237,7 @@ impl LnbRailRegistry {
         id: i32,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
         if self.rail_has_pending_electrical_change(id)
+            || self.rail_has_fixed_power_demand(id)
             || self.rail_reference_count(id) != Some(0)
             || self.rail_has_public_voltage_demand(id, None)
         {
@@ -395,7 +396,11 @@ impl LnbRailRegistry {
         }
     }
 
-    pub fn retain_rail_reference(&mut self, id: i32) -> Result<(), HalError> {
+    pub fn retain_assignment_reference(&mut self, id: i32) -> Result<(), HalError> {
+        self.retain_rail_reference(id)
+    }
+
+    fn retain_rail_reference(&mut self, id: i32) -> Result<(), HalError> {
         self.ensure_rail_demand_change_allowed(id)?;
         let key = self.physical_keys.get(&id).ok_or_else(|| {
             HalError::internal(
@@ -418,8 +423,23 @@ impl LnbRailRegistry {
         Ok(())
     }
 
-    pub fn release_rail_reference(&mut self, id: i32) -> Result<(), HalError> {
+    pub fn release_assignment_reference(&mut self, id: i32) -> Result<(), HalError> {
         self.ensure_rail_demand_change_allowed(id)?;
+        // 割当側の参照解放は、既存固定給電leaseに対応する参照を消費しない。
+        let fixed_references = self
+            .fixed_power_leases
+            .values()
+            .filter(|lease| self.same_rail(id, lease.lnb_id))
+            .count();
+        if self
+            .rail_reference_count(id)
+            .is_some_and(|count| count <= fixed_references)
+        {
+            return Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB assignment release has no assignment reference",
+            ));
+        }
         let key = self.physical_keys.get(&id).ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -826,6 +846,31 @@ mod tests {
             .finish_state_apply(2, same, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_eq!(rails.rail_requested_voltage(2), LnbVoltage::Voltage11V);
+    }
+
+    #[test]
+    fn assignment_release_cannot_consume_fixed_power_reference() {
+        let mut rails = LnbRailRegistry::default();
+        assert!(rails.register_endpoint(1, "rail".into()));
+        assert!(rails.register_endpoint(2, "rail".into()));
+        assert!(rails.retain_fixed_power_lease(1, 1).unwrap());
+        assert!(rails.release_assignment_reference(2).is_err());
+        assert_eq!(rails.rail_reference_count(1), Some(1));
+        assert_eq!(rails.fixed_power_lnb(1), Some(1));
+        assert!(rails.prepare_fixed_power_off(2).is_err());
+        rails.retain_assignment_reference(2).unwrap();
+        assert_eq!(rails.rail_reference_count(2), Some(2));
+        rails.release_assignment_reference(2).unwrap();
+        assert_eq!(rails.rail_reference_count(2), Some(1));
+        assert_eq!(rails.release_fixed_power_lease(1).unwrap(), Some((1, 0)));
+        let off = rails.prepare_fixed_power_off(2).unwrap();
+        rails
+            .finish_state_apply(2, off, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert_eq!(
+            rails.runtime(2).unwrap().backend_committed_state(),
+            LnbElectricalState::safe()
+        );
     }
 
     #[test]
