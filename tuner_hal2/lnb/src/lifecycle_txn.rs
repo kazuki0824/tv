@@ -1,5 +1,6 @@
 use crate::runtime::{
-    LnbBackendApplyOutcome, LnbBackendOps, LnbElectricalState, LnbRuntime, LnbRuntimeState,
+    LnbBackendApplyOutcome, LnbBackendOps, LnbElectricalState, LnbOwnerIdentity, LnbRuntime,
+    LnbRuntimeState,
 };
 use crate::{LnbFailureKind, LnbFailureRecord, LnbFailureStep};
 
@@ -46,6 +47,7 @@ pub struct LnbLifecycleOutcome {
 #[must_use = "準備済みLNB closeはbackend結果を正確に1件消費する必要があります"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct PreparedLnbClose {
+    owner_identity: LnbOwnerIdentity,
     lnb_id: i32,
     expected_generation: u64,
     already_closed: bool,
@@ -93,6 +95,7 @@ fn prepare_lnb_close_with_shared_rail(
     }
     let recovery = runtime.begin_close()?;
     Ok(PreparedLnbClose {
+        owner_identity: runtime.owner_identity().clone(),
         lnb_id: runtime.lnb_id(),
         expected_generation: runtime.generation(),
         already_closed: runtime.state() == LnbRuntimeState::Closed,
@@ -106,6 +109,13 @@ pub(crate) fn finish_lnb_close(
     prepared: PreparedLnbClose,
     backend_result: LnbBackendApplyOutcome,
 ) -> Result<(), LnbFailureRecord> {
+    if runtime.owner_identity() != &prepared.owner_identity {
+        return Err(LnbFailureRecord {
+            lnb_id: runtime.lnb_id(),
+            kind: LnbFailureKind::InvalidState,
+            step: LnbFailureStep::ValidateState,
+        });
+    }
     if runtime.lnb_id() != prepared.lnb_id
         || runtime.generation() != prepared.expected_generation
         || (prepared.already_closed && runtime.state() != LnbRuntimeState::Closed)

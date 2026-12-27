@@ -1256,66 +1256,75 @@ mod fixed_power_begin_tests {
         }
     }
 
+    fn fixed_power_reentry_fixture(
+        shared: bool,
+    ) -> (TunerServiceRuntime, crate::object_table::RuntimeObjectEntry) {
+        use crate::registry::LnbRegistryEntry;
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+
+        let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        if shared {
+            let mut other = service.registry().frontend(frontend_id).unwrap().clone();
+            other.id = FrontendRuntimeId(2);
+            service
+                .registry_mut_for_test()
+                .register_frontend(other)
+                .unwrap();
+            service
+                .registry_mut_for_test()
+                .register_lnb(LnbRegistryEntry {
+                    id: LnbRuntimeId(10002),
+                    name: Some("test-lnb".into()),
+                    owner_frontend_id: FrontendRuntimeId(2),
+                    profile: LnbRegistryProfile::Px4Device15VOnly,
+                })
+                .unwrap();
+        }
+        let object = service
+            .root_open_txn()
+            .open_frontend_root_object_for_id(
+                frontend_id.0,
+                AidlMethodCall::PublicApi {
+                    object: AidlObjectKind::Tuner,
+                    api: AidlApi::TunerOpenFrontendById,
+                },
+            )
+            .unwrap();
+        let registry = service.registry_mut_for_test();
+        registry
+            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+            .unwrap();
+        let prepared = registry
+            .prepare_lnb_state_apply(
+                lnb_id,
+                LnbElectricalState {
+                    voltage: LnbVoltage::Voltage15V,
+                    ..LnbElectricalState::safe()
+                },
+            )
+            .unwrap();
+        registry
+            .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        (service, object)
+    }
+
     #[test]
     fn shared_rail_stable_tune_reentry_reuses_existing_fixed_lease() {
         use crate::object_method_use_case::ObjectMethodUseCase;
-        use crate::registry::LnbRegistryEntry;
         use maleicacid_tuner_hal2_common::{
             FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest,
         };
         use maleicacid_tuner_hal2_device::FrontendSignalState;
-        use maleicacid_tuner_hal2_domain_request::{
-            AidlApi, AidlMethodCall, FrontendSettingsRequest,
-        };
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FrontendSettingsRequest};
         use std::sync::{mpsc, Arc, Mutex};
 
         for shared in [false, true] {
-            let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            let (mut service, object) = fixed_power_reentry_fixture(shared);
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
-            if shared {
-                let mut other = service.registry().frontend(frontend_id).unwrap().clone();
-                other.id = FrontendRuntimeId(2);
-                service
-                    .registry_mut_for_test()
-                    .register_frontend(other)
-                    .unwrap();
-                service
-                    .registry_mut_for_test()
-                    .register_lnb(LnbRegistryEntry {
-                        id: LnbRuntimeId(10002),
-                        name: Some("test-lnb".into()),
-                        owner_frontend_id: FrontendRuntimeId(2),
-                        profile: LnbRegistryProfile::Px4Device15VOnly,
-                    })
-                    .unwrap();
-            }
-            let object = service
-                .root_open_txn()
-                .open_frontend_root_object_for_id(
-                    frontend_id.0,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenFrontendById,
-                    },
-                )
-                .unwrap();
-            let registry = service.registry_mut_for_test();
-            registry
-                .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                .unwrap();
-            let prepared = registry
-                .prepare_lnb_state_apply(
-                    lnb_id,
-                    LnbElectricalState {
-                        voltage: LnbVoltage::Voltage15V,
-                        ..LnbElectricalState::safe()
-                    },
-                )
-                .unwrap();
-            registry
-                .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
-                .unwrap();
             let request = FrontendTuneRequest {
                 system: FrontendSystem::IsdbS,
                 frequency: 1_049_480_000,
@@ -1425,8 +1434,7 @@ mod fixed_power_begin_tests {
 
     #[test]
     fn shared_rail_other_id_off_or_close_invalidates_fixed_begin_shortcut() {
-        use crate::registry::LnbRegistryEntry;
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, LnbVoltageRequest};
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use std::sync::{Arc, Mutex};
 
         for (close, non_voltage_operation) in [
@@ -1435,51 +1443,10 @@ mod fixed_power_begin_tests {
             (false, Some(false)),
             (true, Some(true)),
         ] {
-            let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            let (mut service, object) = fixed_power_reentry_fixture(true);
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let other_id = LnbRuntimeId(10002);
-            let mut other = service.registry().frontend(frontend_id).unwrap().clone();
-            other.id = FrontendRuntimeId(2);
-            service
-                .registry_mut_for_test()
-                .register_frontend(other)
-                .unwrap();
-            service
-                .registry_mut_for_test()
-                .register_lnb(LnbRegistryEntry {
-                    id: other_id,
-                    name: Some("test-lnb".into()),
-                    owner_frontend_id: FrontendRuntimeId(2),
-                    profile: LnbRegistryProfile::Px4Device15VOnly,
-                })
-                .unwrap();
-            let object = service
-                .root_open_txn()
-                .open_frontend_root_object_for_id(
-                    frontend_id.0,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenFrontendById,
-                    },
-                )
-                .unwrap();
-            let registry = service.registry_mut_for_test();
-            registry
-                .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                .unwrap();
-            let prepared = registry
-                .prepare_lnb_state_apply(
-                    lnb_id,
-                    LnbElectricalState {
-                        voltage: LnbVoltage::Voltage15V,
-                        ..LnbElectricalState::safe()
-                    },
-                )
-                .unwrap();
-            registry
-                .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
-                .unwrap();
             let prepared = service
                 .lnb_control_txn()
                 .prepare_voltage(other_id.0, LnbVoltageRequest::Voltage15V)

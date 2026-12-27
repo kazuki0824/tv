@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
+use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, HalInvalidStateKind};
 
 use crate::lifecycle_txn::{
     finish_lnb_close, prepare_lnb_close, prepare_lnb_close_preserving_shared_rail,
@@ -115,7 +115,7 @@ impl LnbRailRegistry {
             .is_some_and(|key| self.physical_keys.get(&b) == Some(key))
     }
 
-    pub fn rail_has_incompatible_public_voltage(
+    fn rail_has_incompatible_public_voltage(
         &self,
         id: i32,
         exclude: Option<i32>,
@@ -389,6 +389,12 @@ impl LnbRailRegistry {
         frontend_id: i32,
         lnb_id: i32,
     ) -> Result<bool, HalError> {
+        if self.rail_has_incompatible_public_voltage(lnb_id, None, crate::LnbVoltage::Voltage15V) {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "fixed 15V conflicts with an existing public LNB voltage demand",
+            ));
+        }
         if let Some(current) = self.fixed_power_leases.get(&frontend_id).copied() {
             if current.lnb_id == lnb_id {
                 return Ok(false);
@@ -522,41 +528,179 @@ mod tests {
     }
 
     #[test]
-    fn only_rail_owner_with_other_demand_can_finish_logical_close() {
-        let mut sole = LnbRailRegistry::default();
-        assert!(sole.register_endpoint(1, "rail".into()));
-        request_15v(&mut sole, 1);
-        let physical = sole.prepare_close(1).unwrap();
-        assert!(physical.requires_backend_io());
+    fn close_ticket_is_bound_to_issuing_runtime_in_both_directions() {
+        for foreign_physical in [false, true] {
+            let mut sole = LnbRailRegistry::default();
+            assert!(sole.register_endpoint(1, "rail".into()));
+            request_15v(&mut sole, 1);
+            let physical = sole.prepare_close(1).unwrap();
+            assert!(physical.requires_backend_io());
 
-        let mut shared = LnbRailRegistry::default();
-        assert!(shared.register_endpoint(1, "rail".into()));
-        assert!(shared.register_endpoint(2, "rail".into()));
-        request_15v(&mut shared, 1);
-        request_15v(&mut shared, 2);
-        let logical = shared.prepare_close(1).unwrap();
-        assert!(!logical.requires_backend_io());
+            let mut shared = LnbRailRegistry::default();
+            assert!(shared.register_endpoint(1, "rail".into()));
+            assert!(shared.register_endpoint(2, "rail".into()));
+            request_15v(&mut shared, 1);
+            request_15v(&mut shared, 2);
+            let logical = shared.prepare_close(1).unwrap();
+            assert!(!logical.requires_backend_io());
 
-        // 同一ID・世代の別ownerから得た論理close票も、最後の需要を失効させない。
-        assert!(sole
-            .finish_close(1, logical, LnbBackendApplyOutcome::Applied)
-            .is_err());
-        let runtime = sole.runtime(1).unwrap();
-        assert_eq!(runtime.state(), LnbRuntimeState::Closing);
-        assert_eq!(
-            runtime.public_voltage_demand(),
-            Some(LnbVoltage::Voltage15V)
-        );
-        assert_eq!(
-            runtime.backend_committed_state().voltage,
-            LnbVoltage::Voltage15V
-        );
-        sole.finish_close(1, physical, LnbBackendApplyOutcome::Applied)
-            .unwrap();
-        assert_eq!(
-            sole.runtime(1).unwrap().backend_committed_state(),
-            LnbElectricalState::safe()
-        );
+            let (target, foreign, own) = if foreign_physical {
+                (&mut shared, physical, logical)
+            } else {
+                (&mut sole, logical, physical)
+            };
+            // 同じID・世代で準備済みでも、他ownerの票は状態を変えずに拒否する。
+            let generation = target.runtime(1).unwrap().generation();
+            assert!(target
+                .finish_close(1, foreign, LnbBackendApplyOutcome::Applied)
+                .is_err());
+            let runtime = target.runtime(1).unwrap();
+            assert_eq!(runtime.generation(), generation);
+            assert_eq!(runtime.state(), LnbRuntimeState::Closing);
+            assert_eq!(
+                runtime.public_voltage_demand(),
+                Some(LnbVoltage::Voltage15V)
+            );
+            assert_eq!(
+                runtime.backend_committed_state().voltage,
+                LnbVoltage::Voltage15V
+            );
+            assert!(runtime.last_failure().is_none());
+            target
+                .finish_close(1, own, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            let closed = target.runtime(1).unwrap();
+            assert_eq!(closed.state(), LnbRuntimeState::Closed);
+            assert_eq!(
+                closed.backend_committed_state().voltage,
+                if foreign_physical {
+                    LnbVoltage::Voltage15V
+                } else {
+                    LnbVoltage::None
+                }
+            );
+            assert!(!closed.has_public_voltage_demand());
+            if foreign_physical {
+                assert_eq!(
+                    target.runtime(2).unwrap().public_voltage_demand(),
+                    Some(LnbVoltage::Voltage15V)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apply_ticket_is_bound_to_issuing_runtime_in_both_directions() {
+        for foreign_11v in [false, true] {
+            let mut sole = LnbRailRegistry::default();
+            assert!(sole.register_endpoint(1, "rail".into()));
+            request_15v(&mut sole, 1);
+            let low = sole
+                .prepare_state_apply(
+                    1,
+                    LnbElectricalState {
+                        voltage: LnbVoltage::Voltage11V,
+                        ..LnbElectricalState::safe()
+                    },
+                    true,
+                )
+                .unwrap();
+            let mut shared = LnbRailRegistry::default();
+            assert!(shared.register_endpoint(1, "rail".into()));
+            assert!(shared.register_endpoint(2, "rail".into()));
+            request_15v(&mut shared, 1);
+            request_15v(&mut shared, 2);
+            let high = shared
+                .prepare_state_apply(
+                    1,
+                    LnbElectricalState {
+                        voltage: LnbVoltage::Voltage15V,
+                        ..LnbElectricalState::safe()
+                    },
+                    true,
+                )
+                .unwrap();
+            let (target, foreign, own, expected) = if foreign_11v {
+                (&mut shared, low, high, LnbVoltage::Voltage15V)
+            } else {
+                (&mut sole, high, low, LnbVoltage::Voltage11V)
+            };
+            let generation = target.runtime(1).unwrap().generation();
+            assert!(target
+                .finish_state_apply(1, foreign, LnbBackendApplyOutcome::Applied)
+                .is_err());
+            let runtime = target.runtime(1).unwrap();
+            assert_eq!(runtime.generation(), generation);
+            assert_eq!(runtime.state(), LnbRuntimeState::Applying);
+            assert_eq!(
+                runtime.public_voltage_demand(),
+                Some(LnbVoltage::Voltage15V)
+            );
+            assert_eq!(runtime.registry_state().voltage, LnbVoltage::Voltage15V);
+            assert_eq!(
+                runtime.backend_committed_state().voltage,
+                LnbVoltage::Voltage15V
+            );
+            assert!(runtime.last_failure().is_none());
+            assert_eq!(
+                target
+                    .finish_state_apply(1, own, LnbBackendApplyOutcome::Applied)
+                    .unwrap()
+                    .voltage,
+                expected
+            );
+            assert_eq!(
+                target.runtime(1).unwrap().public_voltage_demand(),
+                Some(expected)
+            );
+            assert_eq!(
+                target.runtime(1).unwrap().backend_committed_state().voltage,
+                expected
+            );
+            if foreign_11v {
+                assert_eq!(
+                    target.runtime(2).unwrap().public_voltage_demand(),
+                    Some(LnbVoltage::Voltage15V)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_15v_admission_checks_other_public_demand_before_retaining_lease() {
+        for voltage in [LnbVoltage::Voltage11V, LnbVoltage::Voltage15V] {
+            let mut registry = LnbRailRegistry::default();
+            assert!(registry.register_endpoint(1, "rail".into()));
+            assert!(registry.register_endpoint(2, "rail".into()));
+            let prepared = registry
+                .prepare_state_apply(
+                    2,
+                    LnbElectricalState {
+                        voltage,
+                        ..LnbElectricalState::safe()
+                    },
+                    true,
+                )
+                .unwrap();
+            registry
+                .finish_state_apply(2, prepared, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            let result = registry.retain_fixed_power_lease(1, 1);
+            if voltage == LnbVoltage::Voltage11V {
+                assert!(matches!(result, Err(HalError::InvalidState { .. })));
+                assert_eq!(registry.rail_reference_count(1), Some(0));
+                assert_eq!(registry.fixed_power_lnb(1), None);
+            } else {
+                assert_eq!(result, Ok(true));
+                assert_eq!(registry.rail_reference_count(1), Some(1));
+                assert_eq!(registry.fixed_power_lnb(1), Some(1));
+            }
+            assert_eq!(
+                registry.runtime(2).unwrap().public_voltage_demand(),
+                Some(voltage)
+            );
+            assert_eq!(registry.rail_requested_voltage(1), voltage);
+        }
     }
 
     #[test]

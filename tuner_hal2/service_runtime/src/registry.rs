@@ -1266,20 +1266,6 @@ impl RuntimeRegistry {
                 "LNB does not belong to the fixed-power frontend",
             ));
         }
-        if self
-            .lnb_registry
-            .rails
-            .rail_has_incompatible_public_voltage(
-                lnb_id.0,
-                None,
-                maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V,
-            )
-        {
-            return Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "fixed 15V conflicts with an existing public LNB voltage demand",
-            ));
-        }
         self.lnb_registry
             .rails
             .retain_fixed_power_lease(frontend_id.0, lnb_id.0)

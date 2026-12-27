@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::{LnbFailureKind, LnbFailureRecord, LnbFailureStep};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,8 +77,27 @@ impl LnbElectricalState {
     }
 }
 
+/// 準備票の発行元をruntimeの移動後も識別する。所有者自体は複製しない。
 #[derive(Clone, Debug)]
+pub(crate) struct LnbOwnerIdentity(Arc<()>);
+
+impl PartialEq for LnbOwnerIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for LnbOwnerIdentity {}
+
+/// LNBの永続状態所有者。準備票を発行したruntimeを複製できない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::LnbRuntime;
+/// let runtime = LnbRuntime::new(1);
+/// let _duplicate = runtime.clone();
+/// ```
+#[derive(Debug)]
 pub struct LnbRuntime {
+    owner_identity: LnbOwnerIdentity,
     lnb_id: i32,
     state: LnbRuntimeState,
     registry_state: LnbElectricalState,
@@ -92,6 +113,7 @@ impl LnbRuntime {
     pub fn new(lnb_id: i32) -> Self {
         let safe = LnbElectricalState::safe();
         Self {
+            owner_identity: LnbOwnerIdentity(Arc::new(())),
             lnb_id,
             state: LnbRuntimeState::Open,
             registry_state: safe,
@@ -102,6 +124,10 @@ impl LnbRuntime {
             last_failure: None,
             drop_leak_recorded: false,
         }
+    }
+
+    pub(crate) fn owner_identity(&self) -> &LnbOwnerIdentity {
+        &self.owner_identity
     }
 
     pub fn lnb_id(&self) -> i32 {
