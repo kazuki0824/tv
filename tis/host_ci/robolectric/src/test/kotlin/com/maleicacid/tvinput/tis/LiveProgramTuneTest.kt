@@ -2131,10 +2131,11 @@ class LiveProgramTuneTest {
         private val layerFlags = if (advancePid == null) 4 else 5
         private val facts =
             mapOf(
-                key to full.semanticFactsByServiceKey.getValue(key).copy(
-                    eitLayerFlags = layerFlags,
-                    eitPresentFollowing = true,
-                ),
+                key to
+                    full.semanticFactsByServiceKey.getValue(key).copy(
+                        eitLayerFlags = layerFlags,
+                        eitPresentFollowing = true,
+                    ),
             )
         private val start = 1_700_000_000_000L
         private val ends = mutableListOf<Long>()
