@@ -305,7 +305,10 @@ class LiveProgramTuneTest {
                 for (version in listOf(15, 30, 0)) ingest(version, 0x12)
                 val read = engine.publicationSnapshotReader()
                 val latest = read()
-                check(observed.programs.eitInstances == latest.programs.eitInstances)
+                val observedInstance = observed.programs.eitInstances.single()
+                val latestInstance = latest.programs.eitInstances.single()
+                check(observedInstance.copy(versionSequence = latestInstance.versionSequence) == latestInstance)
+                check(observedInstance.versionSequence < latestInstance.versionSequence)
                 val observedKeys = observed.programs.authoritativeProgramKeysByService
                 check(observedKeys == latest.programs.authoritativeProgramKeysByService)
                 check(
