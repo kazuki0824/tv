@@ -595,6 +595,8 @@ class TunerFrontendLeaseTransitionTest {
                     check(shared.availablePermits() == 1)
                     // close開始後に新たな読取が発生する場合も枠を消費しない。
                     deliverSection(old, section)
+                    deliverSection(old, section, length = section.size + 1L)
+                    rejectReadFaults(old)
                     check(shared.availablePermits() == 1)
                     deliverSection(current, section)
                     check(shared.availablePermits() == 0)
