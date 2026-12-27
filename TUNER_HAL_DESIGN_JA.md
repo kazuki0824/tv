@@ -925,7 +925,7 @@ Record DVRへ接続中の記録フィルター条件について、caller / data
 
 Record Filterの索引解析状態は対応する入力を実際にcommitできなかった場合に失効させ、停止したFilter、停止したDVRへの未配送区間をまたいで開始符号を連結しない。継続commitできた他Filterと、入力が進まない停止・再開の解析状態は維持する。
 
-Record Filterの`record_output_byte_offset`はFilter output lifetimeごとに`FilterProducerDrainGate`が唯一のmutation ownerとして所有し、次にRecord Filter outputへcommitされるbyteのoffsetを0起点で表す。Record DVRへのoutput commit成功時だけ、実際にcommitしたbyte数だけ単調に進め、commitしなかったdata、cancel、失敗したwriteでは変更しない。`DemuxFilterTsRecordEvent.byteNumber`は当該indexが位置するcommitted Record Filter output上のbyte offsetとし、対応するoutput commitが成功した後にだけ当該Record eventを配送可能にする。TS packet先頭を示すindexではcommit前の`record_output_byte_offset`、packet内のindexではそのoutput内位置を加えた値を使用する。`start()` / `stop()`、configure / reconfigure、Filter / DVR `flush()`、source / stream boundary、Record DVRのattach / detachではresetせず、新しいFilter object / output lifetimeだけ0から開始する。`PacketPipeline`、`RecordDvrFilterRelationTxn`、`QueueEpochProtocol`、`StreamBoundaryTxn`はこのoffsetを直接変更しない。
+Record Filterの`record_output_byte_offset`はFilter output lifetimeごとに`FilterProducerDrainGate`が唯一のmutation ownerとして所有し、次にRecord Filter outputへcommitされるbyteのoffsetを0起点で表す。Record DVRへのoutput commit成功時だけ、実際にcommitしたbyte数だけ単調に進め、commitしなかったdata、cancel、失敗したwriteでは変更しない。`DemuxFilterTsRecordEvent.byteNumber`は当該indexが位置するcommitted Record Filter output上のbyte offsetとし、対応するoutput commitが成功した後にだけ当該Record eventを配送可能にする。TS packet先頭を示すindexではcommit前の`record_output_byte_offset`、packet内のindexではそのoutput内位置を加えた値を使用する。異なる位置の索引は別eventとし、複数packetにまたがる開始符号は種別確定後に実際の開始位置で通知する。Record indexは既存pending event経路からだけ配送し、遅延通知のバイト数は索引を確定した同一commit packetを一度だけ計上する。`start()` / `stop()`、configure / reconfigure、Filter / DVR `flush()`、source / stream boundary、Record DVRのattach / detachではresetせず、新しいFilter object / output lifetimeだけ0から開始する。`PacketPipeline`、`RecordDvrFilterRelationTxn`、`QueueEpochProtocol`、`StreamBoundaryTxn`はこのoffsetを直接変更しない。
 
 Record DVR FMQへ成功commitした188-byte packetは公開済みとして扱い、後続のrecord filter接続・切断、source変更、source generation変更によって遡及変更しない。relation更新前後の個々のpacketを旧新routeの混在条件で評価せず、Record DVR FMQのclient未消費byte列を明示的に破棄するのは`IDvr.flush()`だけとする。個別source/filter境界の代替として共有queue全体をflushしてはならない。
 
@@ -1394,7 +1394,7 @@ AIDLの公開面は、callbackに依存する操作だけがcallback状態の影
 
 ### PES 解析境界
 
-record index は、PES と raw elementary stream を区別する。共有 PES parser が PES 形式として拒否した入力を、元 payload 全体の raw elementary stream として再走査してはならない。raw elementary stream として扱うのは、PES stream id として解釈しない入力だけとする。
+record index は、PES と raw elementary stream を区別する。共有 PES parser が PES 形式として拒否した入力を、元 payload 全体の raw elementary stream として再走査してはならない。raw elementary stream として扱うのは、PES stream id として解釈しない入力だけとする。PUSIで前のPESの途中索引を失効させ、新規PESヘッダーの解析を開始する。PES継続入力は既に開始したヘッダーの補完または本文に限り、新規ヘッダーの開始とは解釈しない。共有parserが未完成と判定したヘッダーは次の連続入力まで保留し、構文上確定したヘッダーから宣言長全体を待たずに時刻と本文開始位置を得る。開始符号の索引は種別判定に必要な未完成部分とその出力上の位置のみを持ち越し、確定後は再通知しない。
 
 ### packet origin
 

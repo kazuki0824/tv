@@ -197,13 +197,13 @@ pub enum PesHeaderError {
     PidChanged,
 }
 
-enum PesHeaderParseStatus {
+pub(crate) enum PesHeaderParseStatus {
     Incomplete,
     Malformed(PesHeaderError),
     Complete(PesHeaderSummary),
 }
 
-fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
+pub(crate) fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
     if bytes.len() < 6 {
         return PesHeaderParseStatus::Incomplete;
     }

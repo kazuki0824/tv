@@ -1614,13 +1614,15 @@ impl PacketPipeline {
             .retain(|(_, id, _), _| *id != filter_id);
     }
 
-    pub(crate) fn record_index_event_after_record_commit(
+    pub(crate) fn record_index_events_after_record_commit(
         &mut self,
         filter_id: i32,
         packet: &ValidatedTsPacket<'_>,
         byte_number: u64,
-    ) -> Option<PipelineGeneratedEvent> {
-        let settings = self.record_index_settings.get(&filter_id)?.clone();
+    ) -> Vec<PipelineGeneratedEvent> {
+        let Some(settings) = self.record_index_settings.get(&filter_id) else {
+            return Vec::new();
+        };
         let data = self
             .record_index_parsers
             .entry(filter_id)
@@ -1633,7 +1635,9 @@ impl PacketPipeline {
                 settings.sc_index_mask,
                 self.record_event_states.entry(filter_id).or_default(),
             );
-        data.map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
+        data.into_iter()
+            .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
+            .collect()
     }
 
     pub(crate) fn reset_record_index_without_parsing(
@@ -3289,7 +3293,10 @@ mod keyless_scrambled_policy_tests {
             .generated_events
             .iter()
             .all(|event| !matches!(event, PipelineGeneratedEvent::RecordIndex { .. })));
-        let event = pipeline.record_index_event_after_record_commit(1, &validated, 0);
+        let event = pipeline
+            .record_index_events_after_record_commit(1, &validated, 0)
+            .into_iter()
+            .next();
         assert!(matches!(
             event,
             Some(PipelineGeneratedEvent::RecordIndex { filter_id: 1, data })

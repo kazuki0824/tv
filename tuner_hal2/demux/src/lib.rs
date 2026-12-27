@@ -4700,8 +4700,8 @@ mod tests {
                             _ => None,
                         })
                 };
-                assert_eq!(index(73), if misses { None } else { Some(188) });
-                assert_eq!(index(74), Some(if misses { 376 } else { 188 }));
+                assert_eq!(index(73), if misses { None } else { Some(186) });
+                assert_eq!(index(74), Some(if misses { 374 } else { 186 }));
                 let own = if misses && !stop_dvr {
                     [prefix, middle, suffix].concat()
                 } else {
@@ -4726,7 +4726,7 @@ mod tests {
                     &[0, 0, 1, 0xb3],
                 );
                 let report = demux.push_ts_packet_from_origin(&complete, origin);
-                assert!(report.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::RecordIndex {filter_id:73,data} if data.sc_index_mask_bits==1<<3 && data.byte_number==376)));
+                assert!(report.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::RecordIndex {filter_id:73,data} if data.sc_index_mask_bits==1<<3 && data.byte_number==560)));
             }
         }
     }

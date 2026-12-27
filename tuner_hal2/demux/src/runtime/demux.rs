@@ -4561,7 +4561,7 @@ impl DemuxRuntime {
         }
         let packet_pid = validated.pid();
         let record_index_commit_mode = Self::record_index_commit_mode(&report);
-        let (mirror_diagnostics, record_index_events) = self.mirror_record_dvr_packets(
+        let mirror_diagnostics = self.mirror_record_dvr_packets(
             validated,
             &report.delivery_actions,
             packet_pid,
@@ -4569,7 +4569,6 @@ impl DemuxRuntime {
             record_index_commit_mode,
         );
         report.diagnostics.extend(mirror_diagnostics);
-        report.generated_events.extend(record_index_events);
         let queue_payload_diagnostics = self.commit_generated_filter_events(
             packet,
             &mut report.generated_events,
@@ -4886,9 +4885,8 @@ impl DemuxRuntime {
         pid: crate::packet_pipeline::PacketPid,
         origin: TsInputOrigin,
         record_index_commit_mode: RecordIndexCommitMode,
-    ) -> (Vec<PipelineDiagnostic>, Vec<PipelineGeneratedEvent>) {
+    ) -> Vec<PipelineDiagnostic> {
         let mut diagnostics = Vec::new();
-        let mut generated_events = Vec::new();
         let mut matched_filter_ids = BTreeSet::new();
         for action in delivery_actions {
             let PipelineDeliveryAction::DvrMirror { dvr_id: filter_id } = *action else {
@@ -5081,27 +5079,27 @@ impl DemuxRuntime {
                     continue;
                 }
             };
-            let event = match record_index_commit_mode {
+            let events = match record_index_commit_mode {
                 RecordIndexCommitMode::Parse => self
                     .pipeline
-                    .record_index_event_after_record_commit(filter_id, packet, byte_number),
+                    .record_index_events_after_record_commit(filter_id, packet, byte_number),
                 RecordIndexCommitMode::ResetThenParse => {
                     self.pipeline.reset_record_index_partial_state(filter_id);
-                    self.pipeline.record_index_event_after_record_commit(
+                    self.pipeline.record_index_events_after_record_commit(
                         filter_id,
                         packet,
                         byte_number,
                     )
                 }
-                RecordIndexCommitMode::AdvanceOnly => None,
+                RecordIndexCommitMode::AdvanceOnly => Vec::new(),
                 RecordIndexCommitMode::ResetAndAdvance => {
                     self.pipeline
                         .reset_record_index_without_parsing(filter_id, true);
-                    None
+                    Vec::new()
                 }
             };
-            let report_event = event.clone();
-            if let Err(error) = permit.commit_record_output(TS_PACKET_SIZE, event) {
+            let has_index = !events.is_empty();
+            if let Err(error) = permit.commit_record_output(TS_PACKET_SIZE, events) {
                 self.quarantine_filter_runtime(filter_id);
                 diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
                     pid,
@@ -5110,14 +5108,13 @@ impl DemuxRuntime {
                 ));
                 continue;
             }
-            if let Some(event) = report_event {
-                generated_events.push(event);
-            }
-            if let Some(filter) = self.filters.get_mut(&filter_id) {
-                filter.note_payload_queued(TS_PACKET_SIZE);
+            if has_index {
+                if let Some(filter) = self.filters.get_mut(&filter_id) {
+                    filter.note_payload_queued(TS_PACKET_SIZE);
+                }
             }
         }
-        (diagnostics, generated_events)
+        diagnostics
     }
 
     fn record_index_commit_mode(report: &PipelineReport) -> RecordIndexCommitMode {

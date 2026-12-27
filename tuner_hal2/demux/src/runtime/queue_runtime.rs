@@ -1150,7 +1150,7 @@ impl FilterProducerPermit {
     pub(crate) fn commit_record_output(
         mut self,
         committed_bytes: usize,
-        event: Option<PipelineGeneratedEvent>,
+        events: Vec<PipelineGeneratedEvent>,
     ) -> Result<(), QueueRuntimeError> {
         self.inner.check_cleanup()?;
         if !self.active || committed_bytes == 0 {
@@ -1166,13 +1166,13 @@ impl FilterProducerPermit {
             .record_output_byte_offset
             .checked_add(committed_bytes)
             .ok_or_else(|| gate_error("録画出力のバイト位置を更新できません"))?;
-        let event_queue_full =
-            event.is_some() && data.pending_events.len() >= data.pending_event_capacity;
+        let event_queue_full = events.len()
+            > data
+                .pending_event_capacity
+                .saturating_sub(data.pending_events.len());
         data.record_output_byte_offset = next_offset;
         if !event_queue_full {
-            if let Some(event) = event {
-                data.pending_events.push_back(event);
-            }
+            data.pending_events.extend(events);
         }
         let gate_state = data.state;
         data.admitted_producer_count = data
