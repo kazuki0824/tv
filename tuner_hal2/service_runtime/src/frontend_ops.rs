@@ -19,6 +19,8 @@ use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, FrontendSettingsRequest,
 };
 
+use maleicacid_tuner_hal2_lnb::FixedPowerBeginReservation;
+
 pub type SharedFrontendRuntime = std::sync::Arc<std::sync::Mutex<TunerServiceRuntime>>;
 
 pub enum FrontendOperationEvent {
@@ -165,21 +167,10 @@ pub enum FrontendWorkerTerminalEventAcceptance {
 /// 以下の6 methodが正規entry-roleの完全な集合である。
 pub struct FrontendTuneScanTxn;
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 #[must_use = "frontend固定電源の準備値は完了またはrollbackで消費する必要があります"]
 struct FrontendFixedPowerPreparation {
-    frontend_id: FrontendRuntimeId,
-    fixed_power: bool,
-}
-
-impl FrontendFixedPowerPreparation {
-    const fn frontend_id(&self) -> FrontendRuntimeId {
-        self.frontend_id
-    }
-
-    const fn fixed_power(&self) -> bool {
-        self.fixed_power
-    }
+    reservation: Option<FixedPowerBeginReservation>,
 }
 
 #[derive(Clone, Copy)]
@@ -457,10 +448,7 @@ impl FrontendTuneScanTxn {
             let frontend = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
             let frontend_id = frontend.id;
             if frontend.satellite_power_topology != SatellitePowerTopology::InternalFixed15V {
-                return Ok(FrontendFixedPowerPreparation {
-                    frontend_id,
-                    fixed_power: false,
-                });
+                return Ok(FrontendFixedPowerPreparation { reservation: None });
             }
             let lnb_id = guard
                 .registry()
@@ -509,12 +497,11 @@ impl FrontendTuneScanTxn {
                                 == maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
                     });
                 if already_applied {
-                    guard
+                    let reservation = guard
                         .registry_mut()
                         .reserve_fixed_power_begin(frontend_id)?;
                     return Ok(FrontendFixedPowerPreparation {
-                        frontend_id,
-                        fixed_power: true,
+                        reservation: Some(reservation),
                     });
                 }
                 if guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
@@ -557,15 +544,14 @@ impl FrontendTuneScanTxn {
             .finish(completed);
             match finish_result {
                 Ok(()) => {
-                    TunerServiceRuntime::lock_shared(
+                    let reservation = TunerServiceRuntime::lock_shared(
                         runtime.as_ref(),
                         "reserve fixed-power begin",
                     )?
                     .registry_mut()
                     .reserve_fixed_power_begin(frontend_id)?;
                     Ok(FrontendFixedPowerPreparation {
-                        frontend_id,
-                        fixed_power: true,
+                        reservation: Some(reservation),
                     })
                 }
                 Err(error)
@@ -826,15 +812,15 @@ impl FrontendTuneScanTxn {
         preparation: FrontendFixedPowerPreparation,
         result: Result<(), HalError>,
     ) -> Result<(), HalError> {
-        if !preparation.fixed_power() {
+        let Some(reservation) = preparation.reservation else {
             return result;
-        }
-        let frontend_id = preparation.frontend_id();
+        };
+        let frontend_id = FrontendRuntimeId(reservation.frontend_id());
         let cleanup = (|| {
             let deferred_generation =
                 TunerServiceRuntime::lock_shared(runtime.as_ref(), "finish fixed-power begin")?
                     .registry_mut()
-                    .finish_fixed_power_begin(frontend_id)?;
+                    .finish_fixed_power_begin(reservation)?;
             match &result {
                 Ok(()) => {
                     if let Some(generation) = deferred_generation {
@@ -1621,7 +1607,7 @@ mod fixed_power_begin_tests {
             registry
                 .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
                 .unwrap();
-            registry.reserve_fixed_power_begin(frontend_id).unwrap();
+            let reservation = registry.reserve_fixed_power_begin(frontend_id).unwrap();
 
             let runtime = Arc::new(Mutex::new(service));
             let worker_runtime = runtime.clone();
@@ -1656,8 +1642,7 @@ mod fixed_power_begin_tests {
                 FrontendTuneScanTxn::finish_fixed_power_after_begin(
                     &runtime,
                     FrontendFixedPowerPreparation {
-                        frontend_id,
-                        fixed_power: true
+                        reservation: Some(reservation)
                     },
                     Err(primary.clone())
                 ),
@@ -1822,7 +1807,7 @@ mod fixed_power_begin_tests {
                 registry
                     .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
                     .unwrap();
-                registry.reserve_fixed_power_begin(frontend_id).unwrap();
+                let reservation = registry.reserve_fixed_power_begin(frontend_id).unwrap();
                 let error = HalError::Unsupported("injected old worker stop failure");
                 let old_error = error.clone();
                 start_frontend_worker_fixture(&mut runtime, frontend_id.0, kind, 0, move |_| {
@@ -1856,8 +1841,7 @@ mod fixed_power_begin_tests {
                 let result = FrontendTuneScanTxn::finish_fixed_power_after_begin(
                     &runtime,
                     FrontendFixedPowerPreparation {
-                        frontend_id,
-                        fixed_power: true,
+                        reservation: Some(reservation),
                     },
                     Err(error.clone()),
                 );

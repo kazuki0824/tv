@@ -12,11 +12,36 @@ use crate::{
     LnbFailureRecord, LnbFailureStep, LnbRuntime, PreparedLnbClose, PreparedLnbStateApply,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct FixedPowerLease {
+    owner_identity: LnbOwnerIdentity,
     lnb_id: i32,
     pending_begins: usize,
     deferred_release_generation: Option<u64>,
+}
+
+/// 固定給電の開始予約を一回の完了で消費する票。発行元のlease以外には使用できない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::FixedPowerBeginReservation;
+/// fn duplicate(reservation: FixedPowerBeginReservation) {
+///     let _ = reservation.clone();
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
+/// let _ = LnbRailRegistry::default().finish_fixed_power_begin(1);
+/// ```
+#[must_use = "固定給電開始予約は対応する完了で消費する必要があります"]
+#[derive(Debug)]
+pub struct FixedPowerBeginReservation {
+    owner_identity: LnbOwnerIdentity,
+    frontend_id: i32,
+}
+
+impl FixedPowerBeginReservation {
+    pub const fn frontend_id(&self) -> i32 {
+        self.frontend_id
+    }
 }
 
 /// DiSEqC完了の照合票。発行元・世代を保持し、別のruntimeへ適用しない。
@@ -351,8 +376,12 @@ impl LnbRailRegistry {
             .runtimes
             .get_mut(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        runtime.record_unclosed_drop();
-        Ok(())
+        let record = runtime.record_unclosed_drop();
+        if record.kind == LnbFailureKind::DropWithoutClose {
+            Ok(())
+        } else {
+            Err(record)
+        }
     }
 
     pub fn prepare_diseqc(&self, id: i32) -> Result<PreparedLnbDiseqcCompletion, LnbFailureRecord> {
@@ -413,7 +442,7 @@ impl LnbRailRegistry {
                 "fixed 15V conflicts with an existing public LNB voltage demand",
             ));
         }
-        if let Some(current) = self.fixed_power_leases.get(&frontend_id).copied() {
+        if let Some(current) = self.fixed_power_leases.get(&frontend_id) {
             if current.lnb_id == lnb_id {
                 return Ok(false);
             }
@@ -432,6 +461,7 @@ impl LnbRailRegistry {
         self.fixed_power_leases.insert(
             frontend_id,
             FixedPowerLease {
+                owner_identity: LnbOwnerIdentity::new(),
                 lnb_id,
                 pending_begins: 0,
                 deferred_release_generation: None,
@@ -440,7 +470,10 @@ impl LnbRailRegistry {
         Ok(true)
     }
 
-    pub fn reserve_fixed_power_begin(&mut self, frontend_id: i32) -> Result<(), HalError> {
+    pub fn reserve_fixed_power_begin(
+        &mut self,
+        frontend_id: i32,
+    ) -> Result<FixedPowerBeginReservation, HalError> {
         let lease = self
             .fixed_power_leases
             .get_mut(&frontend_id)
@@ -456,19 +489,31 @@ impl LnbRailRegistry {
                 "fixed-power begin count overflow",
             )
         })?;
-        Ok(())
+        Ok(FixedPowerBeginReservation {
+            owner_identity: lease.owner_identity.clone(),
+            frontend_id,
+        })
     }
 
-    pub fn finish_fixed_power_begin(&mut self, frontend_id: i32) -> Result<Option<u64>, HalError> {
+    pub fn finish_fixed_power_begin(
+        &mut self,
+        reservation: FixedPowerBeginReservation,
+    ) -> Result<Option<u64>, HalError> {
         let lease = self
             .fixed_power_leases
-            .get_mut(&frontend_id)
+            .get_mut(&reservation.frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "missing fixed-power lease for completion",
                 )
             })?;
+        if lease.owner_identity != reservation.owner_identity {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "fixed-power begin reservation does not belong to the current lease",
+            ));
+        }
         lease.pending_begins = lease.pending_begins.checked_sub(1).ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -501,7 +546,7 @@ impl LnbRailRegistry {
         &mut self,
         frontend_id: i32,
     ) -> Result<Option<(i32, usize)>, HalError> {
-        let Some(lease) = self.fixed_power_leases.get(&frontend_id).copied() else {
+        let Some(lease) = self.fixed_power_leases.get(&frontend_id) else {
             return Ok(None);
         };
         if lease.pending_begins != 0 {
@@ -540,6 +585,105 @@ mod tests {
         registry
             .finish_state_apply(id, prepared, LnbBackendApplyOutcome::Applied)
             .unwrap();
+    }
+
+    #[test]
+    fn fixed_power_begin_reservation_belongs_to_its_lease_lifetime() {
+        let mut rails = LnbRailRegistry::default();
+        let mut other = LnbRailRegistry::default();
+        for owner in [&mut rails, &mut other] {
+            assert!(owner.register_endpoint(1, "rail".into()));
+            assert!(owner.register_endpoint(2, "other".into()));
+        }
+        assert!(rails.retain_fixed_power_lease(9, 1).unwrap());
+        assert!(other.retain_fixed_power_lease(9, 2).unwrap());
+        let first = rails.reserve_fixed_power_begin(9).unwrap();
+        assert!(rails.defer_fixed_power_release_if_preparing(9, 11));
+        assert_eq!(rails.finish_fixed_power_begin(first).unwrap(), Some(11));
+        assert_eq!(rails.release_fixed_power_lease(9).unwrap(), Some((1, 0)));
+
+        let foreign = other.reserve_fixed_power_begin(9).unwrap();
+        assert!(rails.retain_fixed_power_lease(9, 2).unwrap());
+        let stale = rails.reserve_fixed_power_begin(9).unwrap();
+        // 全初期化で旧leaseの寿命を終了させても既存の票は再利用できない。
+        rails.clear();
+        assert!(rails.register_endpoint(2, "other".into()));
+        assert!(rails.retain_fixed_power_lease(9, 2).unwrap());
+        let current = rails.reserve_fixed_power_begin(9).unwrap();
+        assert!(rails.defer_fixed_power_release_if_preparing(9, 13));
+        for invalid in [foreign, stale] {
+            assert!(matches!(
+                rails.finish_fixed_power_begin(invalid),
+                Err(HalError::InvalidState { .. })
+            ));
+            assert!(rails.release_fixed_power_lease(9).is_err());
+            assert_eq!(rails.fixed_power_lnb(9), Some(2));
+        }
+        assert_eq!(rails.finish_fixed_power_begin(current).unwrap(), Some(13));
+        assert_eq!(rails.release_fixed_power_lease(9).unwrap(), Some((2, 0)));
+    }
+
+    #[test]
+    fn drop_leak_does_not_interrupt_prepared_off_or_close() {
+        for closing in [false, true] {
+            let mut rails = LnbRailRegistry::default();
+            assert!(rails.register_endpoint(1, "rail".into()));
+            assert!(rails.retain_fixed_power_lease(1, 1).unwrap());
+            let prepared = rails
+                .prepare_state_apply(
+                    1,
+                    LnbElectricalState {
+                        voltage: LnbVoltage::Voltage15V,
+                        ..LnbElectricalState::safe()
+                    },
+                    false,
+                )
+                .unwrap();
+            rails
+                .finish_state_apply(1, prepared, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            assert_eq!(rails.release_fixed_power_lease(1).unwrap(), Some((1, 0)));
+            rails.set_callback_registered(1, true).unwrap();
+            if closing {
+                let prepared = rails.prepare_close(1).unwrap();
+                let error = rails.record_drop_leak(1).unwrap_err();
+                assert_eq!(error.kind, LnbFailureKind::InvalidState);
+                assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Closing);
+                assert!(rails.runtime(1).unwrap().callback_registered());
+                assert!(!rails.runtime(1).unwrap().drop_leak_recorded());
+                assert!(rails.runtime(1).unwrap().last_failure().is_none());
+                rails
+                    .finish_close(1, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Closed);
+            } else {
+                let prepared = rails.prepare_fixed_power_off(1).unwrap();
+                let error = rails.record_drop_leak(1).unwrap_err();
+                assert_eq!(error.kind, LnbFailureKind::InvalidState);
+                assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Applying);
+                assert!(rails.runtime(1).unwrap().callback_registered());
+                assert!(!rails.runtime(1).unwrap().drop_leak_recorded());
+                assert!(rails.runtime(1).unwrap().last_failure().is_none());
+                rails
+                    .finish_state_apply(1, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Open);
+                rails.record_drop_leak(1).unwrap();
+                assert_eq!(
+                    rails.runtime(1).unwrap().state(),
+                    LnbRuntimeState::Quarantined
+                );
+                assert!(rails.runtime(1).unwrap().drop_leak_recorded());
+                assert_eq!(
+                    rails.runtime(1).unwrap().last_failure().unwrap().kind,
+                    LnbFailureKind::DropWithoutClose
+                );
+            }
+            assert_eq!(
+                rails.runtime(1).unwrap().backend_committed_state(),
+                LnbElectricalState::safe()
+            );
+        }
     }
 
     #[test]

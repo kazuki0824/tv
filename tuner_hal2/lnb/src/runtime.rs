@@ -77,9 +77,15 @@ impl LnbElectricalState {
     }
 }
 
-/// 準備票の発行元とopenの寿命をruntimeの移動後も識別する。所有者自体は複製しない。
+/// 準備票の発行元の寿命をruntimeまたは固定給電leaseの移動後も識別する。所有者自体は複製しない。
 #[derive(Clone, Debug)]
 pub(crate) struct LnbOwnerIdentity(Arc<()>);
+
+impl LnbOwnerIdentity {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(()))
+    }
+}
 
 impl PartialEq for LnbOwnerIdentity {
     fn eq(&self, other: &Self) -> bool {
@@ -113,7 +119,7 @@ impl LnbRuntime {
     pub fn new(lnb_id: i32) -> Self {
         let safe = LnbElectricalState::safe();
         Self {
-            owner_identity: LnbOwnerIdentity(Arc::new(())),
+            owner_identity: LnbOwnerIdentity::new(),
             lnb_id,
             state: LnbRuntimeState::Open,
             registry_state: safe,
@@ -182,7 +188,7 @@ impl LnbRuntime {
         match self.state {
             LnbRuntimeState::Open => Ok(()),
             LnbRuntimeState::Closed => {
-                self.owner_identity = LnbOwnerIdentity(Arc::new(()));
+                self.owner_identity = LnbOwnerIdentity::new();
                 self.state = LnbRuntimeState::Open;
                 self.callback_registered = false;
                 Ok(())
@@ -364,6 +370,16 @@ impl LnbRuntime {
     }
 
     pub fn record_unclosed_drop(&mut self) -> LnbFailureRecord {
+        if matches!(
+            self.state,
+            LnbRuntimeState::Applying | LnbRuntimeState::Closing
+        ) {
+            return LnbFailureRecord {
+                lnb_id: self.lnb_id,
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::ValidateState,
+            };
+        }
         self.drop_leak_recorded = true;
         self.callback_registered = false;
         self.quarantine(

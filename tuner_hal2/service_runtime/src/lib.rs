@@ -100,7 +100,8 @@ pub use frontend_worker_txn::{
 pub use lnb_ops::{
     apply_lnb_satellite_position_object_use_case, apply_lnb_tone_object_use_case,
     apply_lnb_voltage_object_use_case, close_lnb_after_root_open_rollback_use_case,
-    close_lnb_explicit_after_object_close_begin_use_case, send_lnb_diseqc_object_use_case,
+    close_lnb_explicit_after_object_close_begin_use_case,
+    record_lnb_drop_leak_after_domain_cleanup_command, send_lnb_diseqc_object_use_case,
     SharedLnbRuntime,
 };
 pub use object_close_txn::{

@@ -254,20 +254,6 @@ pub fn aidl_object_cleanup_is_terminal(
     ))
 }
 
-pub fn lnb_public_id_for_live_object_result(
-    runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-) -> Result<i32, HalError> {
-    let entry = aidl_object_entry_for_kind(runtime, object_id, generation, AidlObjectKind::Lnb)?;
-    i32::try_from(entry.ledger_id.0).map_err(|_| {
-        HalError::internal(
-            HalInternalKind::InvariantViolation,
-            "LNB runtime id is outside i32 range",
-        )
-    })
-}
-
 fn aidl_object_entry_for_cleanup(
     runtime: &TunerServiceRuntime,
     object_id: AidlObjectId,
@@ -355,6 +341,32 @@ pub(crate) fn aidl_frontend_public_runtime_id_for_domain_cleanup(
             "frontend domain cleanup command mismatch",
         )),
     }
+}
+
+pub(crate) fn aidl_lnb_public_runtime_id_for_drop_leak(
+    runtime: &TunerServiceRuntime,
+    command: &crate::ObjectDomainCleanupCommand,
+) -> Result<i32, HalError> {
+    if command.object_kind() != AidlObjectKind::Lnb
+        || command.cleanup_kind() != crate::ObjectDomainCleanupKind::LnbDropLeakRecord
+    {
+        return Err(HalError::invalid_state(
+            HalInvalidStateKind::InvalidLifecycle,
+            "LNB drop-leak domain cleanup command mismatch",
+        ));
+    }
+    let object_id = command.object_id();
+    let generation = command.generation();
+    let entry = aidl_object_entry_for_cleanup(runtime, object_id, generation, AidlObjectKind::Lnb)?;
+    if entry.lifecycle != RuntimeObjectLifecycle::Quarantined
+        || runtime
+            .object_table()
+            .quarantine_cleanup_is_supervised(object_id, generation)
+            != Some(false)
+    {
+        return Err(invalid_close_lifecycle(entry.lifecycle));
+    }
+    cleanup_public_runtime_id(entry)
 }
 
 pub fn aidl_public_runtime_id_for_close_cleanup(

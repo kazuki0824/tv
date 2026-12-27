@@ -33,8 +33,9 @@ use maleicacid_tuner_hal2_descrambler::{
 };
 use maleicacid_tuner_hal2_device::FrontendRuntime;
 use maleicacid_tuner_hal2_lnb::{
-    LnbBackendApplyOutcome, LnbElectricalState, LnbFailureRecord, LnbRailRegistry, LnbRuntime,
-    PreparedLnbClose, PreparedLnbDiseqcCompletion, PreparedLnbStateApply,
+    FixedPowerBeginReservation, LnbBackendApplyOutcome, LnbElectricalState, LnbFailureRecord,
+    LnbRailRegistry, LnbRuntime, PreparedLnbClose, PreparedLnbDiseqcCompletion,
+    PreparedLnbStateApply,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -1262,7 +1263,7 @@ impl RuntimeRegistry {
     pub(crate) fn reserve_fixed_power_begin(
         &mut self,
         frontend_id: FrontendRuntimeId,
-    ) -> Result<(), HalError> {
+    ) -> Result<FixedPowerBeginReservation, HalError> {
         self.lnb_registry
             .rails
             .reserve_fixed_power_begin(frontend_id.0)
@@ -1270,11 +1271,11 @@ impl RuntimeRegistry {
 
     pub(crate) fn finish_fixed_power_begin(
         &mut self,
-        frontend_id: FrontendRuntimeId,
+        reservation: FixedPowerBeginReservation,
     ) -> Result<Option<u64>, HalError> {
         self.lnb_registry
             .rails
-            .finish_fixed_power_begin(frontend_id.0)
+            .finish_fixed_power_begin(reservation)
     }
 
     pub(crate) fn defer_fixed_power_release_if_preparing(

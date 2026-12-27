@@ -15,16 +15,16 @@ use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
 use maleicacid_tuner_hal2_service_runtime::CallbackRegistrationArtifactOutcome;
 use maleicacid_tuner_hal2_service_runtime::{
     close_lnb_explicit_after_object_close_begin_use_case, close_object_use_case,
-    finish_object_close_use_case, CallbackArtifactCleanupResult,
-    CallbackArtifactRuntimeSplitDiagnosticRecord, CallbackArtifactRuntimeSplitOutcome,
-    CallbackArtifactRuntimeSplitPhase, CloseCleanupAttemptCompletion,
-    FrontendWorkerTerminationUseCase, ObjectArtifactCleanupCommand, ObjectArtifactCleanupExecutor,
-    ObjectCleanupDiagnosticRecord, ObjectCleanupExecutionReport, ObjectCloseCleanupAttempt,
-    ObjectCloseCleanupFailure, ObjectCloseRuntimeExecutor, ObjectCloseTxn,
-    ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor, ObjectMethodExecutionToken,
-    ObjectMethodUseCase, ObjectMethodUseCaseBuildError, ObjectQueryRequest, ObjectQueryResponse,
-    ObjectRuntimeCleanupCommand, OwnerCallbackCleanupArtifactCommand,
-    OwnerCallbackCleanupUseCaseOutcome, TunerServiceRuntime,
+    finish_object_close_use_case, record_lnb_drop_leak_after_domain_cleanup_command,
+    CallbackArtifactCleanupResult, CallbackArtifactRuntimeSplitDiagnosticRecord,
+    CallbackArtifactRuntimeSplitOutcome, CallbackArtifactRuntimeSplitPhase,
+    CloseCleanupAttemptCompletion, FrontendWorkerTerminationUseCase, ObjectArtifactCleanupCommand,
+    ObjectArtifactCleanupExecutor, ObjectCleanupDiagnosticRecord, ObjectCleanupExecutionReport,
+    ObjectCloseCleanupAttempt, ObjectCloseCleanupFailure, ObjectCloseRuntimeExecutor,
+    ObjectCloseTxn, ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor,
+    ObjectMethodExecutionToken, ObjectMethodUseCase, ObjectMethodUseCaseBuildError,
+    ObjectQueryRequest, ObjectQueryResponse, ObjectRuntimeCleanupCommand,
+    OwnerCallbackCleanupArtifactCommand, OwnerCallbackCleanupUseCaseOutcome, TunerServiceRuntime,
 };
 
 use crate::callback_store::PreparedCallbackArtifactToken;
@@ -863,9 +863,7 @@ impl<'a> AidlObjectDomainCleanupExecutor<'a> {
     }
 
     fn record_lnb_drop_leak(&self, command: ObjectDomainCleanupCommand) -> Result<(), HalError> {
-        let runtime = self.context.runtime();
-        let mut guard = lock_runtime(&runtime)?;
-        guard.record_lnb_drop_leak_after_domain_cleanup_command(command)
+        record_lnb_drop_leak_after_domain_cleanup_command(self.context.runtime(), command)
     }
 }
 

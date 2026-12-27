@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::lnb_control_txn::{LnbControlTxn, PreparedLnbControlTxn};
 use crate::object_domain_cleanup::ObjectDomainCleanupCommand;
 use crate::object_lifecycle::{
-    aidl_public_runtime_id_for_close_cleanup, lnb_public_id_for_live_object_result,
+    aidl_lnb_public_runtime_id_for_drop_leak, aidl_public_runtime_id_for_close_cleanup,
 };
 use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::registry::{LnbPhysicalIoAuthority, LnbRuntimeId};
@@ -88,15 +88,6 @@ impl TunerServiceRuntime {
 
     pub(crate) fn record_lnb_drop_leak(&mut self, lnb_id: i32) -> Result<(), HalError> {
         self.lnb_mutation_context().record_lnb_drop_leak(lnb_id)
-    }
-
-    pub fn record_lnb_drop_leak_after_domain_cleanup_command(
-        &mut self,
-        command: ObjectDomainCleanupCommand,
-    ) -> Result<(), HalError> {
-        let lnb_id =
-            lnb_public_id_for_live_object_result(self, command.object_id(), command.generation())?;
-        self.record_lnb_drop_leak(lnb_id)
     }
 
     #[cfg(test)]
@@ -255,6 +246,32 @@ fn lnb_io_authority_for_runtime_id(
         .registry()
         .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
         .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)
+}
+
+pub fn record_lnb_drop_leak_after_domain_cleanup_command(
+    runtime: SharedLnbRuntime,
+    command: ObjectDomainCleanupCommand,
+) -> Result<(), HalError> {
+    let (lnb_id, authority) = {
+        let guard = lock_shared_lnb_runtime(&runtime)?;
+        let lnb_id = aidl_lnb_public_runtime_id_for_drop_leak(&guard, &command)?;
+        let authority = guard
+            .registry()
+            .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
+            .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
+        (lnb_id, authority)
+    };
+    // service lockを解放してから物理gateを待ち、正規の適用・close完了を先に確定させる。
+    authority.execute(|_permit| {
+        let mut guard = lock_shared_lnb_runtime(&runtime)?;
+        if aidl_lnb_public_runtime_id_for_drop_leak(&guard, &command)? != lnb_id {
+            return Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB drop-leak object changed runtime id before record",
+            ));
+        }
+        guard.record_lnb_drop_leak(lnb_id)
+    })
 }
 
 fn close_lnb_runtime_with_authority(
@@ -614,6 +631,62 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn service_lnb_drop_leak_keeps_pending_completion_and_records_afterwards() {
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbFailureKind, LnbLifecycleReason, LnbVoltage,
+        };
+        for closing in [false, true] {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            let lnb_id = LnbRuntimeId(10001);
+            if closing {
+                let prepared = service
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(lnb_id.0, LnbLifecycleReason::PublicClose)
+                    .unwrap();
+                assert!(service.record_lnb_drop_leak(lnb_id.0).is_err());
+                let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
+                assert_eq!(runtime.state(), LnbRuntimeState::Closing);
+                assert!(runtime.last_failure().is_none());
+                service
+                    .lnb_mutation_context()
+                    .finish_lnb_lifecycle_close(
+                        prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
+                    )
+                    .unwrap();
+                service.record_lnb_drop_leak(lnb_id.0).unwrap();
+                let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
+                assert_eq!(runtime.state(), LnbRuntimeState::Closed);
+                assert!(!runtime.drop_leak_recorded());
+            } else {
+                let prepared = service
+                    .lnb_control_txn()
+                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                assert!(service.record_lnb_drop_leak(lnb_id.0).is_err());
+                let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
+                assert_eq!(runtime.state(), LnbRuntimeState::Applying);
+                assert!(runtime.last_failure().is_none());
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                service.record_lnb_drop_leak(lnb_id.0).unwrap();
+                let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
+                assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
+                assert_eq!(
+                    runtime.backend_committed_state().voltage,
+                    LnbVoltage::Voltage15V
+                );
+                assert_eq!(
+                    runtime.last_failure().unwrap().kind,
+                    LnbFailureKind::DropWithoutClose
+                );
+                assert!(runtime.drop_leak_recorded());
+            }
+        }
+    }
+
+    #[test]
     fn fixed_power_lease_is_released_only_after_successful_terminal_cleanup() {
         use crate::frontend_ops::{FrontendTuneScanTxn, FrontendWorkerTerminalEvent};
         use crate::worker_runtime::WorkerTerminalResult;
@@ -663,7 +736,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
             .unwrap();
-        runtime
+        let reservation = runtime
             .registry_mut_for_test()
             .reserve_fixed_power_begin(frontend_id)
             .unwrap();
@@ -683,7 +756,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             assert_eq!(
                 guard
                     .registry_mut_for_test()
-                    .finish_fixed_power_begin(frontend_id)
+                    .finish_fixed_power_begin(reservation)
                     .unwrap(),
                 Some(0)
             );
@@ -720,12 +793,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
             .unwrap();
-        for _ in 0..2 {
-            runtime
-                .registry_mut_for_test()
-                .reserve_fixed_power_begin(frontend_id)
-                .unwrap();
-        }
+        let first_reservation = runtime
+            .registry_mut_for_test()
+            .reserve_fixed_power_begin(frontend_id)
+            .unwrap();
+        let second_reservation = runtime
+            .registry_mut_for_test()
+            .reserve_fixed_power_begin(frontend_id)
+            .unwrap();
         let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
         FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 0)
             .unwrap();
@@ -734,7 +809,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             assert_eq!(
                 guard
                     .registry_mut_for_test()
-                    .finish_fixed_power_begin(frontend_id)
+                    .finish_fixed_power_begin(first_reservation)
                     .unwrap(),
                 None
             );
@@ -745,7 +820,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             assert_eq!(
                 guard
                     .registry_mut_for_test()
-                    .finish_fixed_power_begin(frontend_id)
+                    .finish_fixed_power_begin(second_reservation)
                     .unwrap(),
                 Some(0)
             );
@@ -772,7 +847,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
             .unwrap();
-        runtime
+        let reservation = runtime
             .registry_mut_for_test()
             .reserve_fixed_power_begin(frontend_id)
             .unwrap();
@@ -793,7 +868,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             assert_eq!(
                 guard
                     .registry_mut_for_test()
-                    .finish_fixed_power_begin(frontend_id)
+                    .finish_fixed_power_begin(reservation)
                     .unwrap(),
                 Some(0)
             );

@@ -3778,81 +3778,73 @@ mod frontend_root_reopen_tests {
         }
     }
 
+    struct DropLeakTestExecutor(Arc<std::sync::Mutex<TunerServiceRuntime>>);
+    impl ObjectDomainCleanupExecutor for DropLeakTestExecutor {
+        fn execute_frontend_cleanup(
+            &mut self,
+            command: ObjectDomainCleanupCommand,
+        ) -> Result<(), HalError> {
+            assert_eq!(
+                command.cleanup_kind(),
+                ObjectDomainCleanupKind::FrontendQuarantine
+            );
+            crate::FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                Arc::clone(&self.0),
+                command,
+                maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::FrontendClosing,
+            )?
+            .cleanup_result
+        }
+
+        fn execute_lnb_cleanup(&mut self, _: ObjectDomainCleanupCommand) -> Result<(), HalError> {
+            panic!("fixture has no LNB")
+        }
+
+        fn execute_lnb_drop_leak_record(
+            &mut self,
+            command: ObjectDomainCleanupCommand,
+        ) -> Result<(), HalError> {
+            crate::record_lnb_drop_leak_after_domain_cleanup_command(Arc::clone(&self.0), command)
+        }
+    }
+    impl ObjectCloseRuntimeExecutor for DropLeakTestExecutor {
+        fn execute_runtime_cleanup(
+            &mut self,
+            command: ObjectRuntimeCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            command.execute(&mut self.0.lock().unwrap())
+        }
+    }
+    struct NoDropLeakArtifacts;
+    impl ObjectArtifactCleanupExecutor for NoDropLeakArtifacts {
+        fn execute_owner_callback_cleanup(
+            &mut self,
+            _: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            panic!("fixture has no registered callbacks")
+        }
+        fn execute_descendant_callback_cleanup(
+            &mut self,
+            _: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            panic!("fixture has no descendants")
+        }
+        fn execute_lnb_owner_loss_callback_cleanup(
+            &mut self,
+            _: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            panic!("fixture has no LNB")
+        }
+        fn execute_dvr_status_notifier_cleanup(
+            &mut self,
+            _: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            panic!("fixture has no DVR")
+        }
+    }
     #[test]
     fn frontend_quarantine_plan_reuses_physical_cleanup_and_reopens_only_after_report() {
-        use crate::{
-            FrontendWorkerTerminationUseCase, ObjectDomainCleanupExecutor, ObjectDomainCleanupKind,
-        };
-        use maleicacid_tuner_hal2_device::FrontendWorkerCancelReason;
         use std::sync::{Arc, Mutex};
-
-        struct Executor(Arc<Mutex<TunerServiceRuntime>>);
-        impl ObjectDomainCleanupExecutor for Executor {
-            fn execute_frontend_cleanup(
-                &mut self,
-                command: ObjectDomainCleanupCommand,
-            ) -> Result<(), HalError> {
-                assert_eq!(
-                    command.cleanup_kind(),
-                    ObjectDomainCleanupKind::FrontendQuarantine
-                );
-                FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
-                    Arc::clone(&self.0),
-                    command,
-                    FrontendWorkerCancelReason::FrontendClosing,
-                )?
-                .cleanup_result
-            }
-
-            fn execute_lnb_cleanup(
-                &mut self,
-                _: ObjectDomainCleanupCommand,
-            ) -> Result<(), HalError> {
-                panic!("fixture has no LNB")
-            }
-
-            fn execute_lnb_drop_leak_record(
-                &mut self,
-                _: ObjectDomainCleanupCommand,
-            ) -> Result<(), HalError> {
-                panic!("fixture has no LNB")
-            }
-        }
-        impl ObjectCloseRuntimeExecutor for Executor {
-            fn execute_runtime_cleanup(
-                &mut self,
-                command: ObjectRuntimeCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                command.execute(&mut self.0.lock().unwrap())
-            }
-        }
-        struct NoArtifacts;
-        impl ObjectArtifactCleanupExecutor for NoArtifacts {
-            fn execute_owner_callback_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                panic!("fixture has no registered callbacks")
-            }
-            fn execute_descendant_callback_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                panic!("fixture has no descendants")
-            }
-            fn execute_lnb_owner_loss_callback_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                panic!("fixture has no LNB")
-            }
-            fn execute_dvr_status_notifier_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                panic!("fixture has no DVR")
-            }
-        }
         let frontend_id = 10;
         let runtime = Arc::new(Mutex::new(runtime_with_frontend(frontend_id)));
         let (first, plan) = {
@@ -3922,9 +3914,9 @@ mod frontend_root_reopen_tests {
             (first, plan)
         };
         let report = plan.execute_terminalization_report_with_executor(
-            &mut Executor(Arc::clone(&runtime)),
-            &mut Executor(Arc::clone(&runtime)),
-            &mut NoArtifacts,
+            &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+            &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+            &mut NoDropLeakArtifacts,
         );
         let mut guard = runtime.lock().unwrap();
         assert!(guard
@@ -3950,6 +3942,147 @@ mod frontend_root_reopen_tests {
             .open_frontend_root_object_for_id(frontend_id, open_method())
             .unwrap();
         assert_ne!(reopened.object_id(), first.object_id());
+        assert!(!guard.failure_state().snapshot().service_critical);
+    }
+
+    #[test]
+    fn lnb_drop_leak_plan_waits_for_physical_apply_and_records_quarantine() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbFailureKind, LnbRuntimeState, LnbVoltage,
+        };
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+
+        let lnb_id = LnbRuntimeId(10001);
+        let runtime = Arc::new(Mutex::new(runtime_with_lnb(
+            LnbRegistryProfile::Px4Device15VOnly,
+        )));
+        let (object, authority) = {
+            let mut guard = runtime.lock().unwrap();
+            let object = guard
+                .root_open_txn()
+                .open_lnb_root_object_for_id(
+                    lnb_id.0,
+                    AidlMethodCall::PublicApi {
+                        object: AidlObjectKind::Tuner,
+                        api: AidlApi::TunerOpenLnbById,
+                    },
+                )
+                .unwrap();
+            let authority = guard.registry().lnb_physical_io_authority(lnb_id).unwrap();
+            (object, authority)
+        };
+        let command = |generation, kind| {
+            ObjectDomainCleanupCommand::new(
+                AidlObjectKind::Lnb,
+                object.object_id(),
+                generation,
+                kind,
+            )
+        };
+        assert!(
+            crate::object_lifecycle::aidl_lnb_public_runtime_id_for_drop_leak(
+                &runtime.lock().unwrap(),
+                &command(
+                    object.generation(),
+                    ObjectDomainCleanupKind::LnbDropLeakRecord
+                ),
+            )
+            .is_err()
+        );
+
+        let (done_rx, worker) = authority
+            .execute(|_permit| {
+                let (prepared, plan) = {
+                    let mut guard = runtime.lock().unwrap();
+                    let prepared = guard
+                        .lnb_control_txn()
+                        .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                        .unwrap();
+                    let plan = quarantine_object_drop_leak_use_case(
+                        &mut guard,
+                        object.object_id(),
+                        object.generation(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    for invalid in [
+                        command(
+                            AidlObjectGeneration(object.generation().0 + 1),
+                            ObjectDomainCleanupKind::LnbDropLeakRecord,
+                        ),
+                        command(object.generation(), ObjectDomainCleanupKind::Lnb),
+                    ] {
+                        assert!(
+                            crate::object_lifecycle::aidl_lnb_public_runtime_id_for_drop_leak(
+                                &guard, &invalid
+                            )
+                            .is_err()
+                        );
+                    }
+                    (prepared, plan)
+                };
+                let other = Arc::clone(&runtime);
+                let (started_tx, started_rx) = mpsc::channel();
+                let (done_tx, done_rx) = mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    started_tx.send(()).unwrap();
+                    let report = plan.execute_terminalization_report_with_executor(
+                        &mut DropLeakTestExecutor(Arc::clone(&other)),
+                        &mut DropLeakTestExecutor(Arc::clone(&other)),
+                        &mut NoDropLeakArtifacts,
+                    );
+                    let result = report.report().clone().into_result();
+                    let pending = report.finish(&mut other.lock().unwrap());
+                    done_tx.send((result, pending)).unwrap();
+                });
+                started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                // gate保持中は漏れ記録が完了しない。runtime lockは保持しないため適用を確定できる。
+                assert!(matches!(
+                    done_rx.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ));
+                let mut guard = runtime.lock().unwrap();
+                let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                assert_eq!(lnb.state(), LnbRuntimeState::Applying);
+                assert!(!lnb.drop_leak_recorded());
+                guard
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                Ok((done_rx, worker))
+            })
+            .unwrap();
+        let (result, pending) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        result.unwrap();
+        assert!(!pending.unwrap());
+        worker.join().unwrap();
+        let guard = runtime.lock().unwrap();
+        let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+        assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+        assert_eq!(
+            lnb.backend_committed_state().voltage,
+            LnbVoltage::Voltage15V
+        );
+        assert_eq!(lnb.generation(), 1);
+        assert!(lnb.drop_leak_recorded());
+        assert_eq!(
+            lnb.last_failure().unwrap().kind,
+            LnbFailureKind::DropWithoutClose
+        );
+        assert!(
+            crate::object_lifecycle::aidl_lnb_public_runtime_id_for_drop_leak(
+                &guard,
+                &command(
+                    object.generation(),
+                    ObjectDomainCleanupKind::LnbDropLeakRecord
+                ),
+            )
+            .is_err()
+        );
         assert!(!guard.failure_state().snapshot().service_critical);
     }
 
