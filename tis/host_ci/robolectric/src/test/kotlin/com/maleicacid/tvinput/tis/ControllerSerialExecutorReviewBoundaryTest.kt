@@ -48,7 +48,8 @@ class ControllerSerialExecutorReviewBoundaryTest {
                         check(Thread.currentThread() !== previous.get())
                         check(executor.isOwnerThread())
                         check(controller.currentGeneration() == 0L)
-                        dataCall.invoke(controller, sectionAdmissionHandle(controller, 0L), LiveSection.OTHER, { Unit }, { Unit })
+                        val handle = sectionAdmissionHandle(controller, 0L)
+                        dataCall.invoke(controller, handle, LiveSection.OTHER, { Unit }, { Unit })
                         7
                     }.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(result == 7)
@@ -182,10 +183,11 @@ class ControllerSerialExecutorReviewBoundaryTest {
                 delivered += item
                 if (item >= 0) finished.countDown()
             }
+            val handle = sectionAdmissionHandle(controller, generation)
             ReflectionHelpers.callInstanceMethod<Unit>(
                 controller,
                 "postOnControllerData",
-                ReflectionHelpers.ClassParameter.from(sectionAdmissionHandleClass(), sectionAdmissionHandle(controller, generation)),
+                ReflectionHelpers.ClassParameter.from(sectionAdmissionHandleClass(), handle),
                 ReflectionHelpers.ClassParameter.from(LiveSection::class.java, section),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, rejected),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, consume),
