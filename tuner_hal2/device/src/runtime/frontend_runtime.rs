@@ -239,10 +239,6 @@ pub struct FrontendRuntime {
 }
 
 impl FrontendRuntime {
-    pub fn new(frontend_id: i32, backend_kind: FrontendBackendKind) -> Self {
-        Self::new_with_px4_control_fd(frontend_id, backend_kind, None)
-    }
-
     pub fn new_with_px4_control_fd(
         frontend_id: i32,
         backend_kind: FrontendBackendKind,
@@ -1368,7 +1364,8 @@ mod tests {
 
     #[test]
     fn runtime_owns_backend_kind_generation_and_reader() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         assert_eq!(runtime.backend_kind(), FrontendBackendKind::Px4CharDevice);
         let generation = runtime.next_generation().unwrap();
         runtime.mark_tuning(generation);
@@ -1382,7 +1379,8 @@ mod tests {
 
     #[test]
     fn frontend_generation_overflow_is_error_not_saturated() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.generation = u64::MAX;
         assert!(runtime.next_generation().is_err());
         assert_eq!(runtime.generation(), u64::MAX);
@@ -1391,7 +1389,8 @@ mod tests {
 
     #[test]
     fn checked_next_generation_does_not_commit_state() {
-        let runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         assert_eq!(runtime.checked_next_generation().unwrap(), 1);
         assert_eq!(runtime.generation(), 0);
         assert_eq!(runtime.state(), FrontendRuntimeState::Idle);
@@ -1399,7 +1398,8 @@ mod tests {
 
     #[test]
     fn live_pump_diagnostic_retains_saturation_and_retry_counters() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         let before = runtime.snapshot();
         runtime
             .record_live_pump_report(
@@ -1427,7 +1427,8 @@ mod tests {
 
     #[test]
     fn live_pump_report_is_recorded_as_frontend_diagnostic() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         runtime.mark_tuning(1);
         runtime
@@ -1458,7 +1459,8 @@ mod tests {
 
     #[test]
     fn live_pump_report_records_cancel_reason_and_malformed_count() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(3).unwrap();
         runtime.mark_tuning(3);
         runtime
@@ -1494,7 +1496,8 @@ mod tests {
 
     #[test]
     fn stale_live_pump_report_is_discarded_without_mutating_current_generation() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(2).unwrap();
         runtime.mark_tuning(2);
         let before = runtime.snapshot();
@@ -1521,7 +1524,8 @@ mod tests {
 
     #[test]
     fn future_live_pump_report_write_failure_is_diagnostic_not_silent() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(2).unwrap();
         runtime.mark_tuning(2);
         let result = runtime.record_live_pump_report(
@@ -1558,7 +1562,8 @@ mod tests {
 
     #[test]
     fn frontend_runtime_diagnostic_histories_are_bounded() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         runtime.mark_tuning(1);
         for _ in 0..(FRONTEND_RUNTIME_DIAGNOSTIC_CAPACITY + 3) {
@@ -1590,7 +1595,8 @@ mod tests {
 
     #[test]
     fn backend_failure_diagnostic_is_backend_scoped_and_preserves_error() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         let error = HalError::IoctlFailed {
             backend: "px4",
@@ -1627,7 +1633,8 @@ mod tests {
 
     #[test]
     fn backend_failure_diagnostics_are_bounded() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         for errno in 0..(FRONTEND_RUNTIME_DIAGNOSTIC_CAPACITY + 3) {
             runtime
@@ -1667,7 +1674,7 @@ mod tests {
                 "FE_SET_PROPERTY",
             ),
         ] {
-            let mut runtime = FrontendRuntime::new(frontend_id, backend);
+            let mut runtime = FrontendRuntime::new_with_px4_control_fd(frontend_id, backend, None);
             runtime.commit_generation(1).unwrap();
             let primary_error = HalError::IoctlFailed {
                 backend: if backend == FrontendBackendKind::Px4CharDevice {
@@ -1715,7 +1722,7 @@ mod tests {
             FrontendBackendKind::LinuxDvb,
             FrontendBackendKind::Px4CharDevice,
         ] {
-            let mut runtime = FrontendRuntime::new(7, backend);
+            let mut runtime = FrontendRuntime::new_with_px4_control_fd(7, backend, None);
             runtime.commit_generation(2).unwrap();
             let before = runtime.snapshot();
             let failure = FrontendBackendSubmitFailure {
@@ -1766,7 +1773,8 @@ mod tests {
 
     #[test]
     fn backend_failure_diagnostic_mismatch_does_not_cross_namespaces() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         assert!(runtime
             .record_backend_failure_diagnostic(
@@ -1804,7 +1812,8 @@ mod tests {
 
     #[test]
     fn new_generation_invalidates_old_terminal_events() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         runtime.mark_scanning(1);
         assert!(runtime.should_accept_terminal_event(1));
@@ -1816,7 +1825,8 @@ mod tests {
 
     #[test]
     fn new_generation_rejects_stale_signal_readback() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         runtime.mark_tuning(1);
         runtime.commit_generation(2).unwrap();
@@ -1833,7 +1843,8 @@ mod tests {
 
     #[test]
     fn stream_id_list_is_generation_bound_and_cleared_on_lock_loss() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         runtime.mark_tuning(1);
         assert!(runtime.record_stream_id_list(1, vec![0x4010]).is_err());
@@ -1862,7 +1873,8 @@ mod tests {
 
     #[test]
     fn tune_lock_qualification_is_generation_bound_and_cleared_on_lock_loss() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         let request = FrontendTuneRequest {
             system: maleicacid_tuner_hal2_common::FrontendSystem::IsdbT,
             frequency: 473_142_857,
@@ -1908,7 +1920,8 @@ mod tests {
 
     #[test]
     fn active_scan_cancel_records_terminal_diagnostic() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         runtime.mark_scanning(1);
         runtime
@@ -1926,7 +1939,8 @@ mod tests {
 
     #[test]
     fn stale_scan_cancel_is_rejected() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         runtime.mark_scanning(1);
         runtime.commit_generation(2).unwrap();
@@ -1938,7 +1952,8 @@ mod tests {
 
     #[test]
     fn scan_session_requires_matching_generation() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         let request = maleicacid_tuner_hal2_common::FrontendTuneRequest {
             system: maleicacid_tuner_hal2_common::FrontendSystem::IsdbT,
@@ -1966,7 +1981,8 @@ mod tests {
 
     #[test]
     fn stale_live_pump_registration_does_not_fail_or_replace_new_generation() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         runtime.commit_generation(2).unwrap();
         let old = Arc::new(FrontendLivePumpProgress::default());
@@ -1985,7 +2001,8 @@ mod tests {
 
     #[test]
     fn prepared_progress_reference_does_not_outlive_its_pump_owner() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         let prepared = Arc::new(FrontendLivePumpProgress::default());
         runtime
@@ -2000,7 +2017,8 @@ mod tests {
     fn live_pump_progress_is_visible_only_for_current_generation() {
         use std::sync::Arc;
 
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         let progress = Arc::new(FrontendLivePumpProgress::default());
         runtime
@@ -2018,7 +2036,8 @@ mod tests {
 
     #[test]
     fn active_tune_failure_records_terminal_and_failed_state() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         runtime.mark_tuning(1);
         runtime
@@ -2040,7 +2059,8 @@ mod tests {
 
     #[test]
     fn scan_session_cancel_records_terminal_and_idles() {
-        let mut runtime = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut runtime =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         runtime.commit_generation(1).unwrap();
         let request = maleicacid_tuner_hal2_common::FrontendTuneRequest {
             system: maleicacid_tuner_hal2_common::FrontendSystem::IsdbT,

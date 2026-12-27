@@ -657,7 +657,8 @@ mod tests {
 
         let prepared = prepare_for_test(Cursor::new(packet(9).to_vec()), VecSink::default());
         let progress = prepared.progress();
-        let mut frontend = FrontendRuntime::new(7, FrontendBackendKind::Px4CharDevice);
+        let mut frontend =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::Px4CharDevice, None);
         frontend.commit_generation(1).unwrap();
         frontend
             .record_live_pump_progress(1, Arc::clone(&progress))

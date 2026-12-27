@@ -262,20 +262,6 @@ impl LnbRegistry {
         })
     }
 
-    #[cfg(test)]
-    fn rail_has_confirmed_public_voltage(&self, id: LnbRuntimeId) -> bool {
-        let Some(key) = self.physical_keys.get(&id) else {
-            return false;
-        };
-        self.physical_keys.iter().any(|(candidate, candidate_key)| {
-            candidate_key == key
-                && self
-                    .runtimes
-                    .get(candidate)
-                    .is_some_and(LnbRuntime::has_confirmed_public_voltage)
-        })
-    }
-
     fn missing_runtime_failure(id: LnbRuntimeId) -> LnbFailureRecord {
         LnbFailureRecord {
             lnb_id: id.0,
@@ -1329,11 +1315,6 @@ impl RuntimeRegistry {
 
     pub(crate) fn rail_has_public_voltage_demand(&self, id: LnbRuntimeId) -> bool {
         self.lnb_registry.rail_has_public_voltage_demand(id, None)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rail_has_confirmed_public_voltage(&self, id: LnbRuntimeId) -> bool {
-        self.lnb_registry.rail_has_confirmed_public_voltage(id)
     }
 
     pub(crate) fn prepare_lnb_state_apply(
