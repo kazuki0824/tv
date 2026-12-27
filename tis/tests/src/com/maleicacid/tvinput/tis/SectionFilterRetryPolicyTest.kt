@@ -41,6 +41,40 @@ class SectionFilterRetryPolicyTest {
     }
 
     @Test
+    fun inactiveFilterCleanupFailureDoesNotSuppressNewOpen() {
+        val pid = TsPid(FIRST_DYNAMIC_PID)
+        val current = linkedSetOf(pid)
+        val failed = linkedSetOf<TsPid>()
+        val closeFailures = 2
+        var closeAttempts = 0
+        var openAttempts = 0
+
+        fun apply() =
+            SectionFilterPolicy.replaceDynamicPids(
+                current = current,
+                next = setOf(pid),
+                close = {
+                    closeAttempts++
+                    check(closeAttempts > closeFailures)
+                },
+                open = {
+                    openAttempts++
+                    false
+                },
+                isOpen = { false },
+                failedWhileRequested = failed,
+            )
+        repeat(closeFailures) {
+            check(runCatching { apply() }.isFailure)
+            check(current == setOf(pid) && failed.isEmpty() && openAttempts == 0)
+        }
+        apply()
+        check(current.isEmpty() && failed == setOf(pid) && openAttempts == 1)
+        apply()
+        check(closeAttempts == closeFailures + 1 && openAttempts == 1)
+    }
+
+    @Test
     fun exceptionalOpenRetainsCleanupOwnershipUntilRequestRemoval() {
         val pid = TsPid(EXCEPTIONAL_DYNAMIC_PID)
         val current = linkedSetOf<TsPid>()

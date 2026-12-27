@@ -975,6 +975,72 @@ class PlaybackFailureCallbacksTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun migratingCasCloseFailuresDoNotSuppressFirstNewOpen() {
+        checkMigratingCasCloseFailures(ecmToEmm = true)
+        checkMigratingCasCloseFailures(ecmToEmm = false)
+    }
+
+    private fun checkMigratingCasCloseFailures(ecmToEmm: Boolean) {
+        LiveSiFixture().use { live ->
+            live.ingestInitialTables()
+            live.refresh()
+            val pmt = TsPid(0x100)
+            val shared = TsPid(0x120)
+            val obsolete = TsPid(0x130)
+            val replacement = TsPid(0x140)
+            val candidates = List(5) { live.playback.create(Filter::class.java) }
+            val filters = candidates.map { Shadow.extract<FailureFilter>(it) }
+            val available = ArrayDeque(candidates)
+
+            fun program(pid: TsPid) =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(live.key, 5, pid, null, TsPid(0x101))
+
+            fun cat(pid: TsPid) =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(null, 5, null, pid, null)
+            val (sharedShadow, obsoleteShadow) = if (ecmToEmm) filters[0] to filters[1] else filters[1] to filters[0]
+            val (expectedEcm, expectedEmm) = if (ecmToEmm) replacement to shared else shared to replacement
+            FailureTuner.openFilterOverride = {
+                if (filters.count { it.starts > 0 && !it.closed } >= 2) null else available.removeFirstOrNull()
+            }
+            try {
+                val initial =
+                    if (ecmToEmm) {
+                        listOf(program(shared), cat(obsolete))
+                    } else {
+                        listOf(program(obsolete), cat(shared))
+                    }
+                live.controller.updateCasMetadataAndFilters(initial, setOf(pmt), 7L, true)
+                obsoleteShadow.stopFailure = 1
+                sharedShadow.closeFailuresRemaining = 2
+                val requested = listOf(program(expectedEcm), cat(expectedEmm))
+
+                fun update() = live.controller.updateCasMetadataAndFilters(requested, setOf(pmt), 7L, true)
+                check(runCatching { update() }.isFailure)
+                check(sharedShadow.closes == 1 && !sharedShadow.closed && obsoleteShadow.closed)
+                check(runCatching { update() }.isFailure)
+                check(sharedShadow.closes == 3 && sharedShadow.closed)
+                check(live.dynamicPids("dynamicPmtPids") == setOf(pmt))
+                check(live.dynamicPids("dynamicEcmPids").isEmpty() && live.dynamicPids("dynamicEmmPids").isEmpty())
+                check(Shadow.extract<FailureFilter>(live.filter).closes == 0)
+                repeat(2) {
+                    val result = checkNotNull(update())
+                    check(result.ecmPids == setOf(expectedEcm))
+                    check(result.emmPids == setOf(expectedEmm))
+                    check(live.dynamicPids("dynamicEcmPids") == result.ecmPids)
+                    check(live.dynamicPids("dynamicEmmPids") == result.emmPids)
+                }
+                check(available.isEmpty())
+                live.controller.updateCasMetadataAndFilters(emptyList(), setOf(pmt), 7L, true)
+                check(filters.all { it.closed })
+            } finally {
+                FailureTuner.openFilterOverride = null
+            }
+        }
+    }
+
     // 既存の初回SI試験と失効試験で同じ実JNI・controller fixtureを共用する。
     // Android通知は正規生成したSessionの保留listで観測し、字幕ownerは正常に閉じる。
     private class LiveSiFixture : AutoCloseable {

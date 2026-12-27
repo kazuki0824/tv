@@ -26,14 +26,21 @@ object SectionFilterPolicy {
         handles: MutableMap<com.maleicacid.tvinput.common.TsPid, TunerController.SectionFilterHandle>,
         create: () -> TunerController.SectionFilterHandle,
     ): TunerController.SectionFilterHandle {
-        handles[pid]?.let { existing ->
-            if (existing.isOpen) return existing
-            existing.close()
-            handles.remove(pid)
-        }
+        handles[pid]?.takeIf { it.isOpen }?.let { return it }
+        reclaimInactiveFilter(pid, handles)
         val handle = create()
         if (handle.isOpen) handles[pid] = handle
         return handle
+    }
+
+    internal fun reclaimInactiveFilter(
+        pid: com.maleicacid.tvinput.common.TsPid,
+        handles: MutableMap<com.maleicacid.tvinput.common.TsPid, TunerController.SectionFilterHandle>,
+    ) {
+        handles[pid]?.takeUnless { it.isOpen }?.let { existing ->
+            existing.close()
+            handles.remove(pid)
+        }
     }
 
     @Suppress("LongParameterList")
@@ -44,9 +51,10 @@ object SectionFilterPolicy {
         open: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
         isOpen: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
         failedWhileRequested: MutableSet<com.maleicacid.tvinput.common.TsPid> = linkedSetOf(),
+        reclaim: (com.maleicacid.tvinput.common.TsPid) -> Unit = close,
     ) {
         retireDynamicPids(current, next, close, failedWhileRequested)
-        acquireDynamicPids(current, next, open, isOpen, failedWhileRequested)
+        acquireDynamicPids(current, next, reclaim, open, isOpen, failedWhileRequested)
     }
 
     /**
@@ -165,10 +173,12 @@ internal fun retireDynamicPids(
     )
 }
 
-@Suppress("TooGenericExceptionCaught")
+// 回収と開始の境界を別引数で明示し、失敗記録を開始側だけに限定する。
+@Suppress("TooGenericExceptionCaught", "LongParameterList")
 internal fun acquireDynamicPids(
     current: MutableSet<com.maleicacid.tvinput.common.TsPid>,
     next: Set<com.maleicacid.tvinput.common.TsPid>,
+    reclaim: (com.maleicacid.tvinput.common.TsPid) -> Unit,
     open: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
     isOpen: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
     failedWhileRequested: MutableSet<com.maleicacid.tvinput.common.TsPid>,
@@ -176,6 +186,11 @@ internal fun acquireDynamicPids(
     next
         .filter { (it !in current || !isOpen(it)) && it !in failedWhileRequested }
         .forEach { pid ->
+            // 既存handleの回収失敗は新規開始失敗ではない。回収できるまで所有を維持する。
+            if (pid in current && !isOpen(pid)) {
+                reclaim(pid)
+                current.remove(pid)
+            }
             try {
                 if (open(pid)) {
                     current += pid

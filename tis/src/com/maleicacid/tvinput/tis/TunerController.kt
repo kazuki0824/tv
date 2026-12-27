@@ -1845,6 +1845,7 @@ class TunerController(
             },
             isOpen = { sectionFilterHandles[it]?.isOpen == true },
             failedWhileRequested = failedEitPids,
+            reclaim = { pid -> SectionFilterPolicy.reclaimInactiveFilter(pid, sectionFilterHandles) },
         )
     }
 
@@ -1967,6 +1968,7 @@ class TunerController(
     ) = acquireDynamicPids(
         current,
         next,
+        reclaim = { pid -> SectionFilterPolicy.reclaimInactiveFilter(pid, sectionFilterHandles) },
         open = { pid -> opener(pid).isOpen },
         isOpen = { sectionFilterHandles[it]?.isOpen == true },
         failedWhileRequested = failedWhileRequested,

@@ -117,6 +117,10 @@ class FailureFilter {
 
     @JvmField var rejectClose = false
 
+    @JvmField var closeFailuresRemaining = 0
+
+    @JvmField var closed = false
+
     @JvmField var configurations = 0
 
     @JvmField var starts = 0
@@ -167,6 +171,11 @@ class FailureFilter {
         callback = null
         closes++
         check(!rejectClose) { "注入したフィルター閉鎖失敗" }
+        if (closeFailuresRemaining > 0) {
+            closeFailuresRemaining--
+            error("注入したフィルター閉鎖失敗")
+        }
+        closed = true
     }
 }
 
