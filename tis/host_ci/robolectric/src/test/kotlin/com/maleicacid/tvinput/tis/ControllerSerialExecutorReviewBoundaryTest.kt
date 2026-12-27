@@ -35,6 +35,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                     sectionAdmissionHandleClass(),
                     LiveSection::class.java,
                     Function0::class.java,
+                    sectionAdmissionTimingClass(),
                     Function0::class.java,
                 ).apply { isAccessible = true }
         try {
@@ -49,7 +50,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                         check(executor.isOwnerThread())
                         check(controller.currentGeneration() == 0L)
                         val handle = sectionAdmissionHandle(controller, 0L)
-                        dataCall.invoke(controller, handle, LiveSection.OTHER, { Unit }, { Unit })
+                        dataCall.invoke(controller, handle, LiveSection.OTHER, { Unit }, null, { Unit })
                         7
                     }.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(result == 7)
@@ -190,6 +191,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                 ReflectionHelpers.ClassParameter.from(sectionAdmissionHandleClass(), handle),
                 ReflectionHelpers.ClassParameter.from(LiveSection::class.java, section),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, rejected),
+                ReflectionHelpers.ClassParameter.from(sectionAdmissionTimingClass(), null),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, consume),
             )
         }
@@ -557,6 +559,12 @@ class ControllerSerialExecutorReviewBoundaryTest {
     }
 }
 
+internal fun sectionAdmissionTimingClass(): Class<Any> =
+    Class.forName("com.maleicacid.tvinput.tis.TunerController\$EcmDeliveryTiming").let {
+        @Suppress("UNCHECKED_CAST")
+        it as Class<Any>
+    }
+
 internal fun sectionAdmissionHandleClass(): Class<Any> =
     Class.forName("com.maleicacid.tvinput.tis.TunerController\$TunerSectionFilterHandle").let {
         @Suppress("UNCHECKED_CAST")
@@ -569,6 +577,6 @@ internal fun sectionAdmissionHandle(
 ): Any =
     sectionAdmissionHandleClass()
         .declaredConstructors
-        .single { it.parameterCount == 4 }
+        .single { it.parameterCount == 5 }
         .apply { isAccessible = true }
-        .newInstance(controller, TsPid.PAT.value, mutableListOf<Any>(), generation)
+        .newInstance(controller, TsPid.PAT.value, mutableListOf<Any>(), generation, false)
