@@ -913,9 +913,84 @@ fn recording_avc_without_delimiter_keeps_explicit_pts_at_pusi_and_marks_unproven
         0, 0, 1, 0x65, 0x88, 0x82, 0x02, 0x28, 0x98, 0xa0, 0, 0x27, 0xbf, 0x27, 0x5d, 0x75, 0xd7,
         0x80,
     ]);
+    second.extend(AVC_AU_PREFIX);
+    second.extend(AVC_SINGLE_SLICE);
     let indexes = record_events(&mut demux, &payload_packet(1, true, &second));
     assert_eq!(
-        indexes.iter().map(|index| index.pts).collect::<Vec<_>>(),
-        [9, -1]
+        indexes
+            .iter()
+            .map(|index| (index.byte_number, index.pts))
+            .collect::<Vec<_>>(),
+        [(188, 9), (301, -1), (358, -1)]
     );
+}
+
+#[test]
+fn recording_avc_pts_preserves_real_continuing_slices_until_next_picture() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    let mut demux = record_demux(RecordIndexSettings {
+        ts_index_mask: 0,
+        sc_index_type: RECORD_SC_TYPE_SC_AVC,
+        sc_index_mask: AVC_SC_I_SLICE,
+    });
+    let mut first = video_pes(0, Some(7));
+    first.extend(AVC_AU_PREFIX);
+    first.extend_from_slice(&AVC_THREE_SLICES[..14]);
+    let first = payload_packet(0, true, &first);
+    let indexes = record_events(&mut demux, &first);
+    assert_eq!(
+        indexes
+            .iter()
+            .map(|index| (index.byte_number, index.pts))
+            .collect::<Vec<_>>(),
+        [(174, 7)]
+    );
+
+    let mut second = video_pes(0, Some(9));
+    second.extend_from_slice(&AVC_THREE_SLICES[14..]);
+    second.extend(AVC_AU_PREFIX);
+    second.extend(AVC_SINGLE_SLICE);
+    let second = payload_packet(1, true, &second);
+    let indexes = record_events(&mut demux, &second);
+    assert_eq!(
+        indexes
+            .iter()
+            .map(|index| (index.byte_number, index.pts))
+            .collect::<Vec<_>>(),
+        [(291, -1), (305, -1), (358, 9)]
+    );
+    assert_eq!(host_ci_queue_snapshots()[1], [first, second].concat());
+}
+
+#[test]
+fn recording_avc_unproven_start_discards_pts_even_without_a_requested_index() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    for first in [
+        &[0, 0, 1, 0x41, 0xc0][..], // first_mb=0の要求mask外P slice
+        &[0, 0, 1, 0x65, 0x00][..], // 分類不能で継続と断定できないVCL
+    ] {
+        let mut demux = record_demux(RecordIndexSettings {
+            ts_index_mask: 0,
+            sc_index_type: RECORD_SC_TYPE_SC_AVC,
+            sc_index_mask: AVC_SC_I_SLICE,
+        });
+        let mut payload = video_pes(0, Some(7));
+        payload.extend_from_slice(first);
+        let first = payload_packet(0, true, &payload);
+        assert!(record_events(&mut demux, &first).is_empty());
+        let second = payload_packet(
+            1,
+            false,
+            &[AVC_AU_PREFIX.as_slice(), AVC_SINGLE_SLICE.as_slice()].concat(),
+        );
+        let indexes = record_events(&mut demux, &second);
+        assert_eq!(
+            indexes
+                .iter()
+                .map(|index| (index.byte_number, index.pts))
+                .collect::<Vec<_>>(),
+            [(358, -1)]
+        );
+        assert_eq!(host_ci_queue_snapshots()[1], [first, second].concat());
+    }
 }

@@ -369,9 +369,15 @@ impl RecordEventState {
             });
             if picture
                 && self.sc_pts_anchor.is_some_and(|anchor| {
-                    // 要求mask外でも先頭画像の到達を認識する。境界marker後の不正sliceでは
-                    // 時刻を未確定として捨て、別画像へ流用しない。
-                    pts.is_some() || anchor.boundary_seen || sc_index_type == RECORD_SC_TYPE_SC
+                    // AVCのfirst_mb=0はAU開始の候補であり、開始を証明できなくても
+                    // 後続AUへ時刻を転用しない。分類不能のsliceも継続と断定しない。
+                    // 要求mask外でも同じ判定を行う。
+                    let unproven_avc_start = sc_index_type == RECORD_SC_TYPE_SC_AVC
+                        && !info.is_some_and(|info| info.first_mb_in_slice > 0);
+                    pts.is_some()
+                        || anchor.boundary_seen
+                        || sc_index_type == RECORD_SC_TYPE_SC
+                        || unproven_avc_start
                 })
             {
                 self.sc_pts_anchor = None;
