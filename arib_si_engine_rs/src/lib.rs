@@ -1389,7 +1389,7 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
     _this: JObject<'_>,
     handle: jlong,
 ) -> jobject {
-    let captured = (|| -> Result<Option<BroadcastClockDto>, SiJniFailure> {
+    let captured = (|| -> Result<Option<BroadcastClockFact>, SiJniFailure> {
         let parser = snapshot_parser(handle)?;
         let state = lock_snapshot_parser(&parser)?;
         if state.identity_exhausted {
@@ -1397,10 +1397,13 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
                 SiJniFailureReason::IdentityExhausted.failure("SI runtime identityが枯渇しました")
             );
         }
-        Ok(state.latest_broadcast_clock.map(broadcast_clock_dto))
+        Ok(state.latest_broadcast_clock)
     })();
     match captured {
-        Ok(Some(clock)) => match jvm_snapshot_generated::build_broadcast_clock(&mut env, &clock) {
+        Ok(Some(clock)) => match jvm_snapshot_generated::build_broadcast_clock(
+            &mut env,
+            &broadcast_clock_dto(clock),
+        ) {
             Ok(value) => value.into_raw(),
             Err(failure) => throw_si_failure(&mut env, failure) as jobject,
         },
