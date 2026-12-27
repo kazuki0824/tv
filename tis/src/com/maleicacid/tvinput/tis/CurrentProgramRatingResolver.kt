@@ -155,6 +155,8 @@ class CurrentProgramRatingResolver internal constructor(
             }
         }
 
+        // 同一番組の時刻・再利用範囲と競合行の順位を一続きに照合する。
+        @Suppress("CyclomaticComplexMethod")
         internal fun changesCurrentSelection(
             events: List<AribEvent>,
             nowMillis: Long,
@@ -469,38 +471,40 @@ class CurrentProgramRatingResolver internal constructor(
         val moved = current.changesCurrentSelection(programs.events, nowMillis)
         val previewEvent = moved ?: pfOther
         val previewTarget = previewScheduleTarget
-        if (previewEvent != null && channelUri != null && previewTarget != null) {
-            val preview =
+        val result =
+            if (previewEvent != null && channelUri != null && previewTarget != null) {
                 runCatching { previewTarget(channelUri, previewEvent, scheduledEvent, programs, ratingProfile) }
                     .getOrElse { Result.failure(it) }
-            preview.exceptionOrNull()?.let {
-                android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "現在番組の更新先照会に失敗しました", it)
+                    .getOrElse {
+                        android.util.Log.w(com.maleicacid.tvinput.common.LogTags.TIS, "現在番組の更新先照会に失敗しました", it)
+                        return PendingScheduleRating.AwaitPublication
+                    }
+            } else {
+                null
+            }
+        if (moved != null && result?.targetId != null && result.targetId == current.providerProgramId) {
+            // 別の保存現在行や複数の受信現在候補がある場合は、書込み後の選択が確定するまで許可しない。
+            val multipleIncoming =
+                programs.events.any { event ->
+                    val eligible =
+                        isBasicSchedule(event.source.tableId) ||
+                            (authority == EitAuthority.Unconfirmed &&
+                                event.source.tableId == EpgSectionPolicy.PF_OTHER)
+                    event != moved && event != scheduledEvent && event.serviceKey == current.serviceKey &&
+                        eligible && coversTime(event, nowMillis)
+                }
+            if (current.competingProviderRow != null || multipleIncoming || result.successorAccepted == null) {
                 return PendingScheduleRating.AwaitPublication
             }
-            val result = preview.getOrThrow()
-            if (moved != null && result.targetId != null && result.targetId == current.providerProgramId) {
-                // 別の保存現在行や複数の受信現在候補がある場合は、書込み後の選択が確定するまで許可しない。
-                val multipleIncoming =
-                    programs.events.any { event ->
-                        val eligible =
-                            isBasicSchedule(event.source.tableId) ||
-                                (authority == EitAuthority.Unconfirmed && event.source.tableId == EpgSectionPolicy.PF_OTHER)
-                        event != moved && event != scheduledEvent && event.serviceKey == current.serviceKey &&
-                            eligible && coversTime(event, nowMillis)
-                    }
-                if (current.competingProviderRow != null || multipleIncoming || result.successorAccepted == null) {
-                    return PendingScheduleRating.AwaitPublication
-                }
-                val next =
-                    scheduled?.takeIf { result.successorAccepted }
-                        ?: unresolvedRatingFallback(current.serviceKey)
-                return PendingScheduleRating.Known(next)
-            }
-            if (pfOther != null) {
-                val accepted = result.successorAccepted ?: return PendingScheduleRating.AwaitPublication
-                if (accepted) {
-                    return scheduled?.takeIf(current::needsSchedulePublication)?.let { PendingScheduleRating.Known(it) }
-                }
+            val next =
+                scheduled?.takeIf { result.successorAccepted }
+                    ?: unresolvedRatingFallback(current.serviceKey)
+            return PendingScheduleRating.Known(next)
+        }
+        if (pfOther != null && result != null) {
+            val accepted = result.successorAccepted ?: return PendingScheduleRating.AwaitPublication
+            if (accepted) {
+                return scheduled?.takeIf(current::needsSchedulePublication)?.let { PendingScheduleRating.Known(it) }
             }
         }
         return basic

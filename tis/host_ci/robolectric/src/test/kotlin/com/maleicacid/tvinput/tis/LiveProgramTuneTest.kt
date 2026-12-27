@@ -1013,7 +1013,8 @@ class LiveProgramTuneTest {
                 currentRating = if (losesPriority) "ISDB_18" else "ISDB_6",
             ) { original, now ->
                 val other = ratingEvent(original, original.eventId + 1, original.startTimeMillis, now + 480_000L, 15)
-                val corrected = ratingEvent(original, original.eventId, original.startTimeMillis, now + endMinutes * 60_000L, 3)
+                val corrected =
+                    ratingEvent(original, original.eventId, original.startTimeMillis, now + endMinutes * 60_000L, 3)
                 listOf(original to "ISDB_6", other to "ISDB_18") to listOf(corrected)
             }
         }
