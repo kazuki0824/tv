@@ -1643,25 +1643,26 @@ impl PacketPipeline {
     pub(crate) fn reset_record_index_without_parsing(
         &mut self,
         filter_id: i32,
-        reset_partial_state: bool,
-    ) {
-        if !self.record_index_settings.contains_key(&filter_id) {
-            return;
-        }
-        if reset_partial_state {
-            self.reset_record_index_partial_state(filter_id);
-        }
+    ) -> Vec<PipelineGeneratedEvent> {
+        self.reset_record_index_partial_state(filter_id);
+        self.record_event_states
+            .get_mut(&filter_id)
+            .and_then(RecordEventState::take_pending_start_index)
+            .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
+            .into_iter()
+            .collect()
     }
 
     pub(crate) fn reset_record_index_partial_state(&mut self, filter_id: i32) {
         self.record_index_parsers.remove(&filter_id);
-        self.record_event_states.remove(&filter_id);
+        if let Some(state) = self.record_event_states.get_mut(&filter_id) {
+            state.reset_partial_state();
+        }
     }
 
     pub(crate) fn reset_record_index_state(&mut self, filter_id: i32) {
-        if self.record_index_settings.contains_key(&filter_id) {
-            self.reset_record_index_partial_state(filter_id);
-        }
+        self.record_index_parsers.remove(&filter_id);
+        self.record_event_states.remove(&filter_id);
     }
 
     pub(crate) fn reset_origin(&mut self, origin: crate::TsInputOrigin) {
@@ -1932,7 +1933,7 @@ impl PacketPipeline {
             .copied()
             .collect::<Vec<_>>();
         for filter_id in record_filter_ids {
-            self.reset_record_index_partial_state(filter_id);
+            self.reset_record_index_state(filter_id);
         }
         self.resync = PipelineResyncState::default();
         PipelineResetReport {

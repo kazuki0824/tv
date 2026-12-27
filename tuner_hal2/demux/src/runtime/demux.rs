@@ -5093,9 +5093,7 @@ impl DemuxRuntime {
                 }
                 RecordIndexCommitMode::AdvanceOnly => Vec::new(),
                 RecordIndexCommitMode::ResetAndAdvance => {
-                    self.pipeline
-                        .reset_record_index_without_parsing(filter_id, true);
-                    Vec::new()
+                    self.pipeline.reset_record_index_without_parsing(filter_id)
                 }
             };
             let has_index = !events.is_empty();

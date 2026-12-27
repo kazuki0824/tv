@@ -122,7 +122,6 @@ pub const DEMUX_TS_INDEX_ADAPTATION_EXTENSION: i32 = 1 << 12;
 struct PositionedByte {
     value: u8,
     offset: u64,
-    pts: Option<i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -147,18 +146,38 @@ enum PayloadState {
     Rejected,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AccessUnitPts {
+    pts: i64,
+    boundary_seen: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RecordEventState {
     last_transport_scrambling_control: Option<u8>,
     // 未判定の開始符号またはprefix末尾だけを保持する。
     sc_prefix_carry: Vec<PositionedByte>,
     payload_state: PayloadState,
+    // PES先頭のTS索引はヘッダーの成否が判明するまで一件だけ確定を保留する。
+    pending_start_index: Option<TsRecordEventData>,
+    // PESの明示時刻は先頭の画像にだけ対応させる。
+    sc_pts_anchor: Option<AccessUnitPts>,
 }
 
 impl RecordEventState {
     pub(crate) fn reset_payload_state(&mut self) {
         self.sc_prefix_carry.clear();
         self.payload_state = PayloadState::Raw;
+        self.sc_pts_anchor = None;
+    }
+
+    pub(crate) fn reset_partial_state(&mut self) {
+        self.last_transport_scrambling_control = None;
+        self.reset_payload_state();
+    }
+
+    pub(crate) fn take_pending_start_index(&mut self) -> Option<TsRecordEventData> {
+        self.pending_start_index.take()
     }
 
     fn observe_payload<'a>(
@@ -170,6 +189,7 @@ impl RecordEventState {
     ) -> RecordPayload<'a> {
         if payload_unit_start {
             self.sc_prefix_carry.clear();
+            self.sc_pts_anchor = None;
             self.payload_state = PayloadState::Header {
                 bytes: Vec::new(),
                 first_offsets: [0; 3],
@@ -218,13 +238,10 @@ impl RecordEventState {
                     if index_start_codes {
                         // 以前の入力をPESと断定していない場合にだけraw prefixを引き継ぐ。
                         self.sc_prefix_carry.extend(
-                            bytes[..prior_len].iter().zip(first_offsets).map(
-                                |(&value, &mut offset)| PositionedByte {
-                                    value,
-                                    offset,
-                                    pts: None,
-                                },
-                            ),
+                            bytes[..prior_len]
+                                .iter()
+                                .zip(first_offsets)
+                                .map(|(&value, &mut offset)| PositionedByte { value, offset }),
                         );
                     }
                     self.payload_state = PayloadState::Raw;
@@ -254,11 +271,14 @@ impl RecordEventState {
                         self.payload_state = PayloadState::Pes {
                             remaining: summary.expected_len.map(|length| length - end),
                         };
-                        body(
-                            summary.payload_offset - prior_len,
-                            end - prior_len,
-                            summary.pts_90khz.map(|pts| pts as i64),
-                        )
+                        let pts = summary.pts_90khz.map(|pts| pts as i64);
+                        if index_start_codes {
+                            self.sc_pts_anchor = pts.map(|pts| AccessUnitPts {
+                                pts,
+                                boundary_seen: false,
+                            });
+                        }
+                        body(summary.payload_offset - prior_len, end - prior_len, pts)
                     }
                 }
             }
@@ -270,7 +290,7 @@ impl RecordEventState {
         payload: RecordPayload<'_>,
         sc_index_type: i32,
         configured_mask: i32,
-    ) -> Vec<(PositionedByte, RecordStartCodeInfo)> {
+    ) -> Vec<(u64, Option<i64>, RecordStartCodeInfo)> {
         if sc_index_type == RECORD_SC_TYPE_NONE || configured_mask == 0 || payload.bytes.is_empty()
         {
             return Vec::new();
@@ -294,7 +314,6 @@ impl RecordEventState {
                 PositionedByte {
                     value: bytes[index],
                     offset: payload.offset + (index - carry.len()) as u64,
-                    pts: payload.pts,
                 }
             }
         };
@@ -306,7 +325,8 @@ impl RecordEventState {
         let rbsp_bytes = (2 * ue_bits).div_ceil(8);
         let max_nal_header = match sc_index_type {
             RECORD_SC_TYPE_SC_AVC => 1 + rbsp_bytes + rbsp_bytes / 2,
-            RECORD_SC_TYPE_SC_HEVC | RECORD_SC_TYPE_SC_VVC => 2,
+            // VCLでは時刻を付ける場合だけslice開始flagまで必要となる。
+            RECORD_SC_TYPE_SC_HEVC | RECORD_SC_TYPE_SC_VVC => 3,
             _ => 3,
         };
         let annex_b = sc_index_type != RECORD_SC_TYPE_SC;
@@ -324,15 +344,43 @@ impl RecordEventState {
                 RECORD_SC_TYPE_SC_VVC => parse_vvc_sc_index(nal),
                 _ => None,
             };
-            if let Some(mut info) = info {
-                info.mask &= configured_mask;
-                if info.mask != 0 {
-                    result.push((positioned(start), info));
-                }
-            } else if next.is_none() && nal.len() < max_nal_header {
+            let picture = is_picture_code(sc_index_type, nal);
+            let needs_slice_flag = self.sc_pts_anchor.is_some()
+                && picture
+                && matches!(
+                    sc_index_type,
+                    RECORD_SC_TYPE_SC_HEVC | RECORD_SC_TYPE_SC_VVC
+                )
+                && nal.len() < 3;
+            if next.is_none() && nal.len() < max_nal_header && (info.is_none() || needs_slice_flag)
+            {
                 self.sc_prefix_carry
                     .extend((start..bytes.len()).map(positioned));
                 return result;
+            }
+            let pts = self.sc_pts_anchor.as_mut().and_then(|anchor| {
+                if !picture {
+                    anchor.boundary_seen |= is_access_unit_marker(sc_index_type, nal);
+                    return anchor.boundary_seen.then_some(anchor.pts);
+                }
+                // 前画像の継続sliceに新しいPES時刻を付けない。開始を根拠付きで認識する。
+                is_access_unit_start(sc_index_type, nal, info, anchor.boundary_seen)
+                    .then_some(anchor.pts)
+            });
+            if picture
+                && self.sc_pts_anchor.is_some_and(|anchor| {
+                    // 要求mask外でも先頭画像の到達を認識する。境界marker後の不正sliceでは
+                    // 時刻を未確定として捨て、別画像へ流用しない。
+                    pts.is_some() || anchor.boundary_seen || sc_index_type == RECORD_SC_TYPE_SC
+                })
+            {
+                self.sc_pts_anchor = None;
+            }
+            if let Some(mut info) = info {
+                info.mask &= configured_mask;
+                if info.mask != 0 {
+                    result.push((positioned(start).offset, pts, info));
+                }
             }
             offset = nal_end;
             if offset == bytes.len() {
@@ -448,6 +496,14 @@ fn build_ts_record_event_data_from_validated(
         return Vec::new();
     }
     let packet_payload = packet_view.payload().unwrap_or(&[]);
+    let mut events = Vec::new();
+    if packet_view.payload_unit_start()
+        || packet_view.discontinuity_indicator()
+        || packet_view.scrambling_control() != 0
+        || !matches!(record_state.payload_state, PayloadState::Header { .. })
+    {
+        events.extend(record_state.take_pending_start_index());
+    }
     let mut observed_ts_index = 0i32;
     if cumulative_bytes == 0 {
         observed_ts_index |= DEMUX_TS_INDEX_FIRST_PACKET;
@@ -517,38 +573,53 @@ fn build_ts_record_event_data_from_validated(
         record_state.reset_payload_state();
         (RECORD_INDEX_PTS_ABSENT, Vec::new())
     };
-    let mut events = Vec::new();
-    let mut push = |position, ts_index_mask, sc_index_mask_bits, first_mb_in_slice, pts| {
-        if let Ok(byte_number) = i64::try_from(position) {
-            events.push(TsRecordEventData {
-                pid: packet_view.packet_pid(),
-                ts_index_mask,
-                sc_index_type,
-                sc_index_mask_bits,
-                byte_number,
-                pts,
-                first_mb_in_slice,
-            });
+    // ヘッダーの確定PTSは開始TSの索引に戻し、現在の継続TSには付けない。
+    let header_pending = matches!(record_state.payload_state, PayloadState::Header { .. });
+    if !header_pending {
+        if let Some(mut pending) = record_state.take_pending_start_index() {
+            pending.pts = pts;
+            events.push(pending);
         }
+    }
+    let make_event = |position, ts_index_mask, sc_index_mask_bits, first_mb_in_slice, pts| {
+        Some(TsRecordEventData {
+            pid: packet_view.packet_pid(),
+            ts_index_mask,
+            sc_index_type,
+            sc_index_mask_bits,
+            byte_number: i64::try_from(position).ok()?,
+            pts,
+            first_mb_in_slice,
+        })
     };
-    for (position, info) in sc_indexes {
-        push(
-            position.offset,
+    for (position, sc_pts, info) in sc_indexes {
+        events.extend(make_event(
+            position,
             0,
             info.mask,
             info.first_mb_in_slice,
-            position.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
-        );
+            sc_pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
+        ));
     }
     let ts_index_mask = observed_ts_index & configured_ts_index_mask;
     if ts_index_mask != 0 {
-        push(
+        let ts_pts = if packet_view.payload_unit_start() {
+            pts
+        } else {
+            RECORD_INDEX_PTS_ABSENT
+        };
+        let event = make_event(
             cumulative_bytes,
             ts_index_mask,
             SC_INDEX_MASK_ABSENT,
             INVALID_FIRST_MB_IN_SLICE,
-            pts,
+            ts_pts,
         );
+        if packet_view.payload_unit_start() && header_pending {
+            record_state.pending_start_index = event;
+        } else {
+            events.extend(event);
+        }
     }
     events.sort_unstable_by_key(|event| event.byte_number);
     events
@@ -575,6 +646,53 @@ fn find_sc_prefix(bytes: &[u8], annex_b: bool) -> Option<(usize, usize)> {
         i += 1;
     }
     None
+}
+
+fn is_picture_code(sc_index_type: i32, nal: &[u8]) -> bool {
+    match sc_index_type {
+        RECORD_SC_TYPE_SC => nal.first() == Some(&0x00),
+        RECORD_SC_TYPE_SC_AVC => nal
+            .first()
+            .is_some_and(|header| matches!(header & 0x1f, 1 | 2 | 5)),
+        RECORD_SC_TYPE_SC_HEVC => nal.len() >= 2 && (nal[0] >> 1) & 0x3f <= 31,
+        RECORD_SC_TYPE_SC_VVC => nal.get(1).is_some_and(|header| (header >> 3) & 0x1f <= 11),
+        _ => false,
+    }
+}
+
+fn is_access_unit_marker(sc_index_type: i32, nal: &[u8]) -> bool {
+    match sc_index_type {
+        RECORD_SC_TYPE_SC => nal.first() == Some(&0xb3),
+        // AUD/SPS/PPSが先行する製品AVCのVCL境界。first_mb単独は境界と認定しない。
+        RECORD_SC_TYPE_SC_AVC => nal
+            .first()
+            .is_some_and(|header| matches!(header & 0x1f, 7..=9)),
+        RECORD_SC_TYPE_SC_HEVC => nal.len() >= 2 && matches!((nal[0] >> 1) & 0x3f, 32..=35),
+        // 独立picture header、AUDは後続pictureの開始を示す。
+        RECORD_SC_TYPE_SC_VVC => nal
+            .get(1)
+            .is_some_and(|header| matches!((header >> 3) & 0x1f, 19 | 20)),
+        _ => false,
+    }
+}
+
+fn is_access_unit_start(
+    sc_index_type: i32,
+    nal: &[u8],
+    info: Option<RecordStartCodeInfo>,
+    boundary_seen: bool,
+) -> bool {
+    match sc_index_type {
+        RECORD_SC_TYPE_SC => info.is_some(),
+        RECORD_SC_TYPE_SC_AVC => {
+            boundary_seen && info.is_some_and(|info| info.first_mb_in_slice == 0)
+        }
+        // H.265 first_slice_segment_in_pic_flag。
+        RECORD_SC_TYPE_SC_HEVC => nal.get(2).is_some_and(|flags| flags & 0x80 != 0),
+        // VVCのslice内PH flagだけでは単slice画像の証拠にならない。独立PH/AUDを使う。
+        RECORD_SC_TYPE_SC_VVC => boundary_seen && nal.len() >= 3,
+        _ => false,
+    }
 }
 
 fn parse_generic_sc_index(nal: &[u8]) -> Option<RecordStartCodeInfo> {
@@ -809,7 +927,7 @@ mod record_start_code_boundary_tests {
         let indexes = state.scan_start_codes(payload, RECORD_SC_TYPE_SC, 1 << 3);
         assert!(matches!(
             indexes.as_slice(),
-            [(PositionedByte { offset: 187, .. }, RecordStartCodeInfo { mask, .. })] if *mask == (1 << 3)
+            [(187, None, RecordStartCodeInfo { mask, .. })] if *mask == (1 << 3)
         ));
     }
 }
@@ -929,7 +1047,8 @@ mod record_pes_payload_tests {
         assert!(matches!(
             info.as_slice(),
             [(
-                PositionedByte { offset: 0, .. },
+                0,
+                None,
                 RecordStartCodeInfo {
                     mask: AVC_SC_I_SLICE,
                     ..
@@ -957,7 +1076,8 @@ mod record_start_code_mask_tests {
         assert!(matches!(
             info.as_slice(),
             [(
-                PositionedByte { offset: 5, .. },
+                5,
+                None,
                 RecordStartCodeInfo {
                     first_mb_in_slice: 5,
                     mask: AVC_SC_I_SLICE

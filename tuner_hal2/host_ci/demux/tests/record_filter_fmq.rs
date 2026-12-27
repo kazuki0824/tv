@@ -2,11 +2,12 @@ use maleicacid_tuner_hal2_demux::{
     DemuxRuntime, DvrFilterLinkRequest, DvrKind, DvrRuntimeConfigureRequest,
     DvrRuntimeOperationRequest, DvrRuntimeRegistrationRequest, FilterConfig, FilterConfigKind,
     FilterDelayHint, FilterDelayHintRuntimeRequest, FilterOpenType, FilterRuntimeConfigureRequest,
-    FilterRuntimeOperationRequest, FilterRuntimeRegistrationRequest, OpenFilterRequest,
-    PipelineGeneratedEvent, QueueDescriptorQueryError, RecordIndexSettings, TsInputOrigin,
-    TsRecordEventData, ValidatedPacketIngressRequest, ValidatedTsPacket, AVC_SC_I_SLICE,
-    DEMUX_TS_INDEX_PAYLOAD_UNIT_START, DEMUX_TS_INDEX_PRIORITY, HEVC_SC_SPS, RECORD_SC_TYPE_NONE,
-    RECORD_SC_TYPE_SC, RECORD_SC_TYPE_SC_AVC, RECORD_SC_TYPE_SC_HEVC, RECORD_SC_TYPE_SC_VVC,
+    FilterRuntimeOperationRequest, FilterRuntimeRegistrationRequest, FilterRuntimeState,
+    OpenFilterRequest, PipelineGeneratedEvent, QueueDescriptorQueryError, RecordIndexSettings,
+    TsInputOrigin, TsRecordEventData, ValidatedPacketIngressRequest, ValidatedTsPacket,
+    AVC_SC_I_SLICE, DEMUX_TS_INDEX_PAYLOAD_UNIT_START, DEMUX_TS_INDEX_PRIORITY, HEVC_SC_IDR_W_RADL,
+    HEVC_SC_SPS, RECORD_SC_TYPE_NONE, RECORD_SC_TYPE_SC, RECORD_SC_TYPE_SC_AVC,
+    RECORD_SC_TYPE_SC_HEVC, RECORD_SC_TYPE_SC_VVC, VVC_SC_IDR_W_RADL,
 };
 use maleicacid_tuner_hal2_fmq::{host_ci_queue_snapshots, host_ci_reset_queue_registry};
 
@@ -541,4 +542,339 @@ fn recording_distinguishes_split_raw_prefix_from_new_pusi() {
         assert_eq!(indexes.len(), 1);
         assert_eq!(indexes[0].byte_number, 560);
     }
+}
+
+// 32×48黒画像をlibx264で符号化し、任意SEIだけを除いたAUD/SPS/PPS/IDR。
+// 独立単slice画像とmacroblock rowごとの3slice画像をデコーダで確認した。
+const AVC_AU_PREFIX: [u8; 39] = [
+    0x00, 0x00, 0x00, 0x01, 0x09, 0x10, 0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xdc, 0x9e,
+    0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xca, 0x3c, 0x48, 0x9e, 0x00,
+    0x00, 0x00, 0x01, 0x68, 0xce, 0x0f, 0xc8,
+];
+const AVC_SINGLE_SLICE: [u8; 18] = [
+    0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3a, 0x26, 0x28, 0x00, 0x09, 0x02, 0xc9, 0xd7, 0x5d,
+    0x75, 0xe0,
+];
+const AVC_THREE_SLICES: [u8; 42] = [
+    0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x3a, 0x26, 0x28, 0x00, 0x09, 0x02, 0xc9, 0xe0, 0x00, 0x00,
+    0x01, 0x65, 0x62, 0x21, 0x0e, 0x89, 0x8a, 0x00, 0x02, 0x40, 0xb2, 0x78, 0x00, 0x00, 0x01, 0x65,
+    0x28, 0x88, 0x43, 0xa2, 0x62, 0x80, 0x00, 0x90, 0x2c, 0x9e,
+];
+
+fn finish_record_delay(demux: &mut DemuxRuntime) -> Vec<TsRecordEventData> {
+    demux
+        .set_filter_delay_hint_from_typed_request(FilterDelayHintRuntimeRequest::new(
+            1,
+            FilterDelayHint::DataSizeDelayBytes(0),
+        ))
+        .unwrap();
+    demux
+        .set_filter_delay_hint_from_typed_request(FilterDelayHintRuntimeRequest::new(
+            1,
+            FilterDelayHint::TimeDelayMs(1),
+        ))
+        .unwrap();
+    if let Some(deadline) = demux.next_filter_delivery_deadline() {
+        std::thread::sleep(
+            deadline.saturating_duration_since(std::time::Instant::now())
+                + std::time::Duration::from_millis(1),
+        );
+    }
+    demux
+        .take_ready_filter_events()
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| match event {
+            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data } => Some(data),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn recording_delay_capacity_counts_packet_batches_not_slice_count() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    for threshold in [3008, 3196, 0] {
+        let mut demux = record_demux(RecordIndexSettings {
+            ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+            sc_index_type: RECORD_SC_TYPE_SC_AVC,
+            sc_index_mask: AVC_SC_I_SLICE,
+        });
+        demux
+            .set_filter_delay_hint_from_typed_request(FilterDelayHintRuntimeRequest::new(
+                1,
+                FilterDelayHint::DataSizeDelayBytes(threshold),
+            ))
+            .unwrap();
+        demux
+            .set_filter_delay_hint_from_typed_request(FilterDelayHintRuntimeRequest::new(
+                1,
+                FilterDelayHint::TimeDelayMs(60_000),
+            ))
+            .unwrap();
+        let mut payload = video_pes(0, None);
+        payload.extend(AVC_AU_PREFIX);
+        payload.extend(AVC_THREE_SLICES);
+        let mut recorded = Vec::new();
+        let mut observed = Vec::new();
+        let mut expected = Vec::new();
+        for cc in 0..18 {
+            let packet = payload_packet(cc, true, &payload);
+            let events = record_events(&mut demux, &packet);
+            let expected_batch = if threshold != 0 && (usize::from(cc) + 1) * 188 == threshold {
+                (usize::from(cc) + 1) * 4
+            } else {
+                0
+            };
+            assert_eq!(
+                events.len(),
+                expected_batch,
+                "threshold={threshold} cc={cc}"
+            );
+            observed.extend(events.into_iter().map(|index| index.byte_number));
+            let base = i64::from(cc) * 188;
+            expected.extend([base, base + 146, base + 160, base + 174]);
+            recorded.extend_from_slice(&packet);
+            assert_eq!(
+                demux.filter_snapshot(1).unwrap().state,
+                FilterRuntimeState::Started
+            );
+        }
+        observed.extend(
+            finish_record_delay(&mut demux)
+                .into_iter()
+                .map(|index| index.byte_number),
+        );
+        assert_eq!(observed, expected);
+        assert!(demux.take_ready_filter_events().unwrap().is_empty());
+        assert_eq!(host_ci_queue_snapshots()[1], recorded);
+        assert_eq!(recorded.len(), 3384);
+    }
+}
+
+#[test]
+fn recording_split_pts_header_retains_original_pusi_index_position() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    for priority in [false, true] {
+        for split in [9, 12, 14, 17] {
+            let mut demux = record_demux(RecordIndexSettings {
+                ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START
+                    | if priority { DEMUX_TS_INDEX_PRIORITY } else { 0 },
+                sc_index_type: RECORD_SC_TYPE_NONE,
+                sc_index_mask: 0,
+            });
+            let mut payload = video_pes(0, Some(7));
+            payload.extend([0xff; 20]);
+            let first = payload_packet(0, true, &payload[..split]);
+            let second = payload_packet(1, false, &payload[split..]);
+            let mut observed = record_events(&mut demux, &first);
+            assert_eq!(observed.len(), usize::from(split >= 14));
+            observed.extend(record_events(&mut demux, &second));
+            let expected = if priority {
+                vec![(0, 7), (188, -1)]
+            } else {
+                vec![(0, 7)]
+            };
+            assert_eq!(
+                observed
+                    .iter()
+                    .map(|event| (event.byte_number, event.pts))
+                    .collect::<Vec<_>>(),
+                expected,
+                "split={split}"
+            );
+            assert_eq!(host_ci_queue_snapshots()[1], [first, second].concat());
+        }
+    }
+}
+
+#[test]
+fn recording_incomplete_pts_header_is_invalidated_before_new_pusi_or_gap() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    for cc in [1, 2] {
+        let mut demux = configured_record_demux();
+        let first = payload_packet(0, true, &video_pes(0, Some(7))[..9]);
+        assert!(record_events(&mut demux, &first).is_empty());
+        let second = payload_packet(cc, true, &video_pes(0, Some(9)));
+        let indexes = record_events(&mut demux, &second);
+        assert_eq!(
+            indexes
+                .iter()
+                .map(|index| (index.byte_number, index.pts))
+                .collect::<Vec<_>>(),
+            [(0, -1), (188, 9)]
+        );
+        assert_eq!(host_ci_queue_snapshots()[1], [first, second].concat());
+    }
+}
+
+#[test]
+fn recording_avc_two_real_access_units_use_pts_of_first_image_only() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    let au = [AVC_AU_PREFIX.as_slice(), AVC_SINGLE_SLICE.as_slice()].concat();
+    assert_eq!(au.len(), 57);
+    for split in [false, true] {
+        let mut demux = record_demux(RecordIndexSettings {
+            ts_index_mask: 0,
+            sc_index_type: RECORD_SC_TYPE_SC_AVC,
+            sc_index_mask: AVC_SC_I_SLICE,
+        });
+        let mut first = video_pes(0, Some(7));
+        first.extend_from_slice(&au);
+        let mut observed;
+        if split {
+            let first = payload_packet(0, true, &first);
+            let second = payload_packet(1, false, &au);
+            observed = record_events(&mut demux, &first);
+            observed.extend(record_events(&mut demux, &second));
+            assert_eq!(host_ci_queue_snapshots()[1], [first, second].concat());
+            assert_eq!(
+                observed
+                    .iter()
+                    .map(|index| index.byte_number)
+                    .collect::<Vec<_>>(),
+                [170, 358]
+            );
+        } else {
+            first.extend_from_slice(&au);
+            let packet = payload_packet(0, true, &first);
+            observed = record_events(&mut demux, &packet);
+            assert_eq!(host_ci_queue_snapshots()[1], packet);
+            assert_eq!(
+                observed
+                    .iter()
+                    .map(|index| index.byte_number)
+                    .collect::<Vec<_>>(),
+                [113, 170]
+            );
+        }
+        assert_eq!(
+            observed.iter().map(|index| index.pts).collect::<Vec<_>>(),
+            [7, -1]
+        );
+    }
+}
+
+#[test]
+fn recording_pts_anchor_is_consumed_even_if_earlier_picture_is_not_requested() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    for (codec, mask, first, second) in [
+        (
+            RECORD_SC_TYPE_SC,
+            1,
+            &[0, 0, 1, 0, 0, 16][..],
+            &[0, 0, 1, 0, 0, 8][..],
+        ),
+        (
+            RECORD_SC_TYPE_SC_AVC,
+            AVC_SC_I_SLICE,
+            &[0, 0, 1, 9, 0x10, 0, 0, 1, 0x41, 0xc0][..],
+            &[0, 0, 1, 9, 0x10, 0, 0, 1, 0x65, 0xb0][..],
+        ),
+        (
+            RECORD_SC_TYPE_SC_HEVC,
+            HEVC_SC_IDR_W_RADL,
+            &[0, 0, 1, 0x02, 1, 0x80][..],
+            &[0, 0, 1, 0x26, 1, 0x80][..],
+        ),
+        (
+            RECORD_SC_TYPE_SC_VVC,
+            VVC_SC_IDR_W_RADL,
+            &[0, 0, 1, 0, 153, 0x80, 0, 0, 1, 0, 1, 0x40][..],
+            &[0, 0, 1, 0, 153, 0x80, 0, 0, 1, 0, 57, 0x40][..],
+        ),
+    ] {
+        for include_first in [false, true] {
+            let mut demux = record_demux(RecordIndexSettings {
+                ts_index_mask: 0,
+                sc_index_type: codec,
+                sc_index_mask: mask,
+            });
+            let mut payload = video_pes(0, Some(7));
+            payload.extend_from_slice(if include_first { first } else { second });
+            payload.extend_from_slice(second);
+            let indexes = record_events(&mut demux, &payload_packet(0, true, &payload));
+            let expected = if include_first { vec![-1] } else { vec![7, -1] };
+            assert_eq!(
+                indexes.iter().map(|event| event.pts).collect::<Vec<_>>(),
+                expected,
+                "codec={codec}"
+            );
+        }
+    }
+}
+
+#[test]
+fn recording_pts_is_not_attached_to_continuing_slices_before_proven_au_start() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    for (codec, mask, continuation, picture) in [
+        (
+            RECORD_SC_TYPE_SC_AVC,
+            AVC_SC_I_SLICE,
+            &[0, 0, 1, 0x65, 0x33][..],
+            &[0, 0, 1, 9, 0x10, 0, 0, 1, 0x65, 0xb0][..],
+        ),
+        (
+            RECORD_SC_TYPE_SC_HEVC,
+            HEVC_SC_IDR_W_RADL,
+            &[0, 0, 1, 0x26, 1, 0x40][..],
+            &[0, 0, 1, 0x26, 1, 0x80][..],
+        ),
+        (
+            RECORD_SC_TYPE_SC_VVC,
+            VVC_SC_IDR_W_RADL,
+            // slice内PHのflagだけでは独立画像と確定できない。
+            &[0, 0, 1, 0, 57, 0x80][..],
+            &[0, 0, 1, 0, 153, 0x80, 0, 0, 1, 0, 57, 0x40][..],
+        ),
+    ] {
+        let mut demux = record_demux(RecordIndexSettings {
+            ts_index_mask: 0,
+            sc_index_type: codec,
+            sc_index_mask: mask,
+        });
+        let mut payload = video_pes(0, Some(7));
+        payload.extend_from_slice(continuation);
+        payload.extend_from_slice(picture);
+        payload.extend_from_slice(picture);
+        let indexes = record_events(&mut demux, &payload_packet(0, true, &payload));
+        assert_eq!(
+            indexes.iter().map(|event| event.pts).collect::<Vec<_>>(),
+            [-1, 7, -1],
+            "codec={codec}"
+        );
+    }
+}
+
+#[test]
+fn recording_avc_without_delimiter_keeps_explicit_pts_at_pusi_and_marks_unproven_slice() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    let mut demux = record_demux(RecordIndexSettings {
+        ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+        sc_index_type: RECORD_SC_TYPE_SC_AVC,
+        sc_index_mask: AVC_SC_I_SLICE,
+    });
+    // AUDなしでもSPS/PPSを受信した画像は根拠のある先頭slice。
+    let mut first = video_pes(0, Some(7));
+    first.extend_from_slice(&AVC_AU_PREFIX[6..]);
+    first.extend(AVC_SINGLE_SLICE);
+    let indexes = record_events(&mut demux, &payload_packet(0, true, &first));
+    assert_eq!(
+        indexes.iter().map(|index| index.pts).collect::<Vec<_>>(),
+        [7, 7]
+    );
+
+    // 同じSPS/PPSで独立復号できる次のIDR画像。AUD/SPS/PPSの再送を省いた場合、
+    // first_mb=0だけではH.264のpicture boundaryの全条件を検証できない。
+    // PUSIに明示された時刻は維持し、SC索引の時刻だけを無効とする。
+    let mut second = video_pes(0, Some(9));
+    second.extend([
+        0, 0, 1, 0x65, 0x88, 0x82, 0x02, 0x28, 0x98, 0xa0, 0, 0x27, 0xbf, 0x27, 0x5d, 0x75, 0xd7,
+        0x80,
+    ]);
+    let indexes = record_events(&mut demux, &payload_packet(1, true, &second));
+    assert_eq!(
+        indexes.iter().map(|index| index.pts).collect::<Vec<_>>(),
+        [9, -1]
+    );
 }
