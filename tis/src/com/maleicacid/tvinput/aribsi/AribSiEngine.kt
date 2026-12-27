@@ -148,7 +148,7 @@ class AribSiEngine(
 
     fun publicationSnapshotReader(): () -> LivePlaybackSnapshot =
         withObservedLock("publicationSnapshotReader") {
-            nativeParser.publicationSnapshotReader()
+            nativeParser.publicationSnapshotReader(System.identityHashCode(this))
         }
 
     fun broadcastClockSnapshot(): AribBroadcastClockFact? =

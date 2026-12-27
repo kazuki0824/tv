@@ -176,7 +176,7 @@ jobs:
           assert timing.get("failures") == "0" and timing.get("errors") == "0", timing.attrib
           assert timing.get("skipped", "0") == "0", timing.attrib
           native_timing = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.SiNativeTimingDiagnosticTest.xml")).getroot()
-          assert native_timing.get("tests") == "1", native_timing.attrib
+          assert native_timing.get("tests") == "2", native_timing.attrib
           assert native_timing.get("failures") == "0" and native_timing.get("errors") == "0", native_timing.attrib
           assert native_timing.get("skipped", "0") == "0", native_timing.attrib
           startup = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.PlaybackStartupCleanupTest.xml")).getroot()

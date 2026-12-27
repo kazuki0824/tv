@@ -73,6 +73,7 @@ class NativeAribSiParser : AutoCloseable {
     private inline fun <T> observedNativeCall(
         operation: String,
         pid: TsPid? = null,
+        engineIdentity: Int? = null,
         block: () -> T,
     ): T {
         if (!Log.isLoggable(LogTags.TIS, Log.DEBUG)) return block()
@@ -85,7 +86,8 @@ class NativeAribSiParser : AutoCloseable {
                 Log.d(
                     LogTags.TIS,
                     "SI_JNI operation=$operation pid=${pid?.value} startNs=$startNs " +
-                        "endNs=$endNs runNs=${endNs - startNs}",
+                        "endNs=$endNs runNs=${endNs - startNs}" +
+                        (engineIdentity?.let { " engine=$it" } ?: ""),
                 )
             }
         }
@@ -189,14 +191,18 @@ class NativeAribSiParser : AutoCloseable {
         liveSnapshot(readNativeTransaction(service = key), discoveryProfile, epgPublication)
 
     // parserの同一handle/profileを取得時に固定する。native側のArc取得後はresetと独立して変換できる。
-    internal fun publicationSnapshotReader(): () -> LivePlaybackSnapshot {
+    internal fun publicationSnapshotReader(engineIdentity: Int? = null): () -> LivePlaybackSnapshot {
         val capturedHandle = handle
         val capturedProfile = discoveryProfile
         val capturedProfileIdentity = publicationProfileIdentity
         return {
             check(capturedProfileIdentity === publicationProfileIdentity) { "公開readerのSI discovery profileが失効しました" }
             // p/fの版履歴はownerの軽量snapshotと既存publisherの削除範囲が保持する。
-            liveSnapshot(readNativeTransaction(capturedHandle), capturedProfile, EpgPublicationPolicy()).also {
+            liveSnapshot(
+                readNativeTransaction(capturedHandle, engineIdentity = engineIdentity),
+                capturedProfile,
+                EpgPublicationPolicy(),
+            ).also {
                 check(capturedProfileIdentity === publicationProfileIdentity) { "公開readerのSI discovery profileが失効しました" }
             }
         }
@@ -275,11 +281,14 @@ class NativeAribSiParser : AutoCloseable {
     private fun readNativeTransaction(
         snapshotHandle: Long = handle,
         service: ServiceKey? = null,
+        engineIdentity: Int? = null,
     ): NativeSiSnapshot {
         check(snapshotHandle != 0L) { "ネイティブ解析器は終了済みです" }
         val transport =
             if (service == null) {
-                observedNativeCall("nativeSnapshotBulkTyped") { nativeSnapshotBulkTyped(snapshotHandle) }
+                observedNativeCall("nativeSnapshotBulkTyped", engineIdentity = engineIdentity) {
+                    nativeSnapshotBulkTyped(snapshotHandle)
+                }
             } else {
                 observedNativeCall("nativeLiveControlSnapshotTyped") {
                     nativeLiveControlSnapshotTyped(

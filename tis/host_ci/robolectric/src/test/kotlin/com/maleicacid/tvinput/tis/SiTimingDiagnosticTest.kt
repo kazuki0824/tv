@@ -209,6 +209,37 @@ class SiNativeTimingDiagnosticTest {
         }
     }
 
+    @Test
+    fun deferredBulkTimingKeepsTheReaderEngineWithoutHoldingLifetimeLock() {
+        val context = RuntimeEnvironment.getApplication()
+        AribSiEngine(context).use { first ->
+            AribSiEngine(context).use { second ->
+                val firstRead = first.publicationSnapshotReader()
+                val secondRead = second.publicationSnapshotReader()
+                val firstId = System.identityHashCode(first)
+                val secondId = System.identityHashCode(second)
+                check(firstId != secondId)
+                val readers = listOf(secondRead, firstRead, firstRead, secondRead)
+                ShadowLog.clear()
+                ShadowLog.setLoggable(LogTags.TIS, Log.INFO)
+                val expected = readers.map { it() }
+                check(timingLogs("SI_JNI").isEmpty())
+                check(timingLogs("SI_LOCK").isEmpty())
+                ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
+                check(readers.map { it() } == expected)
+                val logs = timingLogs("SI_JNI")
+                check(logs.size == 4)
+                check(logs.all { "operation=nativeSnapshotBulkTyped pid=null " in it })
+                check(
+                    logs.map { it.substringAfter(" engine=") } ==
+                        listOf(secondId, firstId, firstId, secondId).map(Int::toString),
+                )
+                check(logs.all { value(it, "runNs") >= TimeUnit.MILLISECONDS.toNanos(1) })
+                check(timingLogs("SI_LOCK").isEmpty())
+            }
+        }
+    }
+
     // 実JNIの回帰は既存host CIに委ね、ここでは呼出し時間と結果を制御する。
     @Implements(NativeAribSiParser::class, isInAndroidSdk = false)
     @Suppress("UNUSED_PARAMETER")

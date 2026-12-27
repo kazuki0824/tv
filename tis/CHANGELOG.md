@@ -1,3 +1,7 @@
+# 2026-12-27 全量SI公開JNIのengine識別を保持（#329）
+
+- reader取得時の既存engine識別をロック外の全量JNI時間ログへ伝え、共有公開workerで異なるengineの処理を照合できるようにする。既存ロックの外で変換し、診断閾値・寿命境界は変更しない。共用スレッドでB→A→A→Bの診断識別、DEBUG無効、実行中lockログなしを検査し、JNI時間診断のSDK試験を1→2件に更新。
+
 # 2026-12-27 CAS用途変更をまたぐECM配送診断を対応付ける
 
 - 読取と実配送の間でECM用途が追加された場合も、既存の受付時刻とECM処理を同じreadNsで照合する。DEBUG時だけ時刻を保持し、受付・配送の順序、制限、旧Filterの破棄は変更しない。SDK35試験で更新前・更新中の別thread通知、ECM追加・削除、EMM維持、旧Filter解放を照合する。TunerSectionSourceDiagnosticTestを10→11件に更新した。
