@@ -122,13 +122,25 @@ pub const DEMUX_TS_INDEX_ADAPTATION_EXTENSION: i32 = 1 << 12;
 struct PositionedByte {
     value: u8,
     offset: u64,
+    pts: Option<i64>,
+}
+
+#[derive(Clone, Copy)]
+struct RecordPayload<'a> {
+    bytes: &'a [u8],
+    offset: u64,
+    pts: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
 enum PayloadState {
     #[default]
     Raw,
-    Header(Vec<PositionedByte>),
+    Header {
+        bytes: Vec<u8>,
+        // raw ESと判明するまでの最長3byteの位置だけを保持する。
+        first_offsets: [u64; 3],
+    },
     Pes {
         remaining: Option<usize>,
     },
@@ -149,49 +161,53 @@ impl RecordEventState {
         self.payload_state = PayloadState::Raw;
     }
 
-    fn observe_payload(
+    fn observe_payload<'a>(
         &mut self,
-        payload: &[u8],
+        payload: &'a [u8],
         payload_unit_start: bool,
         payload_offset: u64,
         index_start_codes: bool,
-    ) -> (Option<i64>, Vec<PositionedByte>) {
+    ) -> RecordPayload<'a> {
         if payload_unit_start {
             self.sc_prefix_carry.clear();
-            self.payload_state = PayloadState::Header(Vec::new());
+            self.payload_state = PayloadState::Header {
+                bytes: Vec::new(),
+                first_offsets: [0; 3],
+            };
         }
-        let positioned = |length| {
-            payload[..length]
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &value)| {
-                    Some(PositionedByte {
-                        value,
-                        offset: payload_offset.checked_add(i as u64)?,
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-        let body = |length| {
-            if index_start_codes {
-                positioned(length)
+        let body = |start, end, pts| RecordPayload {
+            bytes: if index_start_codes {
+                &payload[start..end]
             } else {
-                Vec::new()
-            }
+                &[]
+            },
+            offset: payload_offset + start as u64,
+            pts,
         };
         match &mut self.payload_state {
-            PayloadState::Raw => (None, body(payload.len())),
-            PayloadState::Rejected => (None, Vec::new()),
+            PayloadState::Raw => body(0, payload.len(), None),
+            PayloadState::Rejected => body(0, 0, None),
             PayloadState::Pes { remaining } => {
                 let length = payload.len().min(remaining.unwrap_or(payload.len()));
                 if let Some(remaining) = remaining {
                     *remaining -= length;
                 }
-                (None, body(length))
+                body(0, length, None)
             }
-            PayloadState::Header(header) => {
-                header.extend(positioned(payload.len()));
-                let input: Vec<_> = header.iter().map(|byte| byte.value).collect();
+            PayloadState::Header {
+                bytes,
+                first_offsets,
+            } => {
+                let prior_len = bytes.len();
+                // 通常の単一TSに収まるヘッダーは借用し、分割時だけ一時連結する。
+                if prior_len > 0 {
+                    bytes.extend_from_slice(payload);
+                }
+                let input = if prior_len == 0 {
+                    payload
+                } else {
+                    bytes.as_slice()
+                };
                 let prefix = [0, 0, 1];
                 let prefix_len = input.len().min(prefix.len());
                 if input[..prefix_len] != prefix[..prefix_len]
@@ -199,32 +215,50 @@ impl RecordEventState {
                         .get(3)
                         .is_some_and(|id| !looks_like_record_index_pes_stream(*id))
                 {
-                    let raw = std::mem::take(header);
+                    if index_start_codes {
+                        // 以前の入力をPESと断定していない場合にだけraw prefixを引き継ぐ。
+                        self.sc_prefix_carry.extend(
+                            bytes[..prior_len].iter().zip(first_offsets).map(
+                                |(&value, &mut offset)| PositionedByte {
+                                    value,
+                                    offset,
+                                    pts: None,
+                                },
+                            ),
+                        );
+                    }
                     self.payload_state = PayloadState::Raw;
-                    return (None, if index_start_codes { raw } else { Vec::new() });
+                    return body(0, payload.len(), None);
                 }
-                match parse_pes_header_status(&input) {
-                    PesHeaderParseStatus::Incomplete => (None, Vec::new()),
+                match parse_pes_header_status(input) {
+                    PesHeaderParseStatus::Incomplete => {
+                        for (index, position) in first_offsets
+                            .iter_mut()
+                            .enumerate()
+                            .skip(prior_len)
+                            .take(payload.len())
+                        {
+                            *position = payload_offset + (index - prior_len) as u64;
+                        }
+                        if prior_len == 0 {
+                            bytes.extend_from_slice(payload);
+                        }
+                        body(0, 0, None)
+                    }
                     PesHeaderParseStatus::Malformed(_) => {
                         self.payload_state = PayloadState::Rejected;
-                        (None, Vec::new())
+                        body(0, 0, None)
                     }
                     PesHeaderParseStatus::Complete(summary) => {
-                        let end = summary
-                            .expected_len
-                            .unwrap_or(header.len())
-                            .min(header.len());
-                        let mut body = std::mem::take(header);
-                        if index_start_codes {
-                            body.truncate(end);
-                            body.drain(..summary.payload_offset);
-                        } else {
-                            body.clear();
-                        }
+                        let end = summary.expected_len.unwrap_or(input.len()).min(input.len());
                         self.payload_state = PayloadState::Pes {
                             remaining: summary.expected_len.map(|length| length - end),
                         };
-                        (summary.pts_90khz.map(|pts| pts as i64), body)
+                        body(
+                            summary.payload_offset - prior_len,
+                            end - prior_len,
+                            summary.pts_90khz.map(|pts| pts as i64),
+                        )
                     }
                 }
             }
@@ -233,16 +267,37 @@ impl RecordEventState {
 
     fn scan_start_codes(
         &mut self,
-        mut payload: Vec<PositionedByte>,
+        payload: RecordPayload<'_>,
         sc_index_type: i32,
         configured_mask: i32,
-    ) -> Vec<(u64, RecordStartCodeInfo)> {
-        if sc_index_type == RECORD_SC_TYPE_NONE || configured_mask == 0 || payload.is_empty() {
+    ) -> Vec<(PositionedByte, RecordStartCodeInfo)> {
+        if sc_index_type == RECORD_SC_TYPE_NONE || configured_mask == 0 || payload.bytes.is_empty()
+        {
             return Vec::new();
         }
-        let mut bytes_with_offsets = std::mem::take(&mut self.sc_prefix_carry);
-        bytes_with_offsets.append(&mut payload);
-        let bytes: Vec<_> = bytes_with_offsets.iter().map(|byte| byte.value).collect();
+        let carry = std::mem::take(&mut self.sc_prefix_carry);
+        let combined;
+        let bytes = if carry.is_empty() {
+            payload.bytes
+        } else {
+            combined = carry
+                .iter()
+                .map(|byte| byte.value)
+                .chain(payload.bytes.iter().copied())
+                .collect::<Vec<_>>();
+            combined.as_slice()
+        };
+        let positioned = |index| {
+            if index < carry.len() {
+                carry[index]
+            } else {
+                PositionedByte {
+                    value: bytes[index],
+                    offset: payload.offset + (index - carry.len()) as u64,
+                    pts: payload.pts,
+                }
+            }
+        };
         let mut result = Vec::new();
         let mut offset = 0;
         // prefixに続く分類用フィールドが揃わない最後の候補だけを再評価する。
@@ -272,11 +327,11 @@ impl RecordEventState {
             if let Some(mut info) = info {
                 info.mask &= configured_mask;
                 if info.mask != 0 {
-                    result.push((bytes_with_offsets[start].offset, info));
+                    result.push((positioned(start), info));
                 }
             } else if next.is_none() && nal.len() < max_nal_header {
                 self.sc_prefix_carry
-                    .extend_from_slice(&bytes_with_offsets[start..]);
+                    .extend((start..bytes.len()).map(positioned));
                 return result;
             }
             offset = nal_end;
@@ -291,7 +346,7 @@ impl RecordEventState {
             .take_while(|&&byte| byte == 0)
             .count();
         self.sc_prefix_carry
-            .extend_from_slice(&bytes_with_offsets[bytes.len() - trailing_zeros..]);
+            .extend((bytes.len() - trailing_zeros..bytes.len()).map(positioned));
         result
     }
 }
@@ -447,14 +502,14 @@ fn build_ts_record_event_data_from_validated(
         else {
             return Vec::new();
         };
-        let (pts, es_payload) = record_state.observe_payload(
+        let es_payload = record_state.observe_payload(
             packet_payload,
             packet_view.payload_unit_start(),
             payload_offset,
             sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0,
         );
         (
-            pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
+            es_payload.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
             record_state.scan_start_codes(es_payload, sc_index_type, configured_sc_index_mask_bits),
         )
     } else {
@@ -462,7 +517,7 @@ fn build_ts_record_event_data_from_validated(
         (RECORD_INDEX_PTS_ABSENT, Vec::new())
     };
     let mut events = Vec::new();
-    let mut push = |position, ts_index_mask, sc_index_mask_bits, first_mb_in_slice| {
+    let mut push = |position, ts_index_mask, sc_index_mask_bits, first_mb_in_slice, pts| {
         if let Ok(byte_number) = i64::try_from(position) {
             events.push(TsRecordEventData {
                 pid: packet_view.packet_pid(),
@@ -476,7 +531,13 @@ fn build_ts_record_event_data_from_validated(
         }
     };
     for (position, info) in sc_indexes {
-        push(position, 0, info.mask, info.first_mb_in_slice);
+        push(
+            position.offset,
+            0,
+            info.mask,
+            info.first_mb_in_slice,
+            position.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
+        );
     }
     let ts_index_mask = observed_ts_index & configured_ts_index_mask;
     if ts_index_mask != 0 {
@@ -485,6 +546,7 @@ fn build_ts_record_event_data_from_validated(
             ts_index_mask,
             SC_INDEX_MASK_ABSENT,
             INVALID_FIRST_MB_IN_SLICE,
+            pts,
         );
     }
     events.sort_unstable_by_key(|event| event.byte_number);
@@ -737,16 +799,16 @@ mod record_start_code_boundary_tests {
     fn start_code_prefix_carry_survives_three_payload_fragments() {
         let mut state = RecordEventState::default();
         for (offset, payload) in [(187, &[0][..]), (375, &[0][..])] {
-            let (_, payload) = state.observe_payload(payload, false, offset, true);
+            let payload = state.observe_payload(payload, false, offset, true);
             assert!(state
                 .scan_start_codes(payload, RECORD_SC_TYPE_SC, 1 << 3)
                 .is_empty());
         }
-        let (_, payload) = state.observe_payload(&[1, 0xb3], false, 562, true);
+        let payload = state.observe_payload(&[1, 0xb3], false, 562, true);
         let indexes = state.scan_start_codes(payload, RECORD_SC_TYPE_SC, 1 << 3);
         assert!(matches!(
             indexes.as_slice(),
-            [(187, RecordStartCodeInfo { mask, .. })] if *mask == (1 << 3)
+            [(PositionedByte { offset: 187, .. }, RecordStartCodeInfo { mask, .. })] if *mask == (1 << 3)
         ));
     }
 }
@@ -761,8 +823,11 @@ mod record_pts_boundary_tests {
         let first = [0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80];
         let second = [0x05, 0x21, 0x00, 0x01, 0x00, 0x01];
 
-        assert_eq!(state.observe_payload(&first, true, 0, true).0, None);
-        assert_eq!(state.observe_payload(&second, false, 188, true).0, Some(0));
+        assert_eq!(state.observe_payload(&first, true, 0, true).pts, None);
+        assert_eq!(
+            state.observe_payload(&second, false, 188, true).pts,
+            Some(0)
+        );
     }
 
     #[test]
@@ -773,18 +838,24 @@ mod record_pts_boundary_tests {
             0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x00, 0x01,
         ];
 
-        assert_eq!(state.observe_payload(&first, true, 0, true).0, None);
-        assert_eq!(state.observe_payload(&second, false, 188, true).0, Some(0));
+        assert_eq!(state.observe_payload(&first, true, 0, true).pts, None);
+        assert_eq!(
+            state.observe_payload(&second, false, 188, true).pts,
+            Some(0)
+        );
     }
 
     #[test]
     fn malformed_prefix_fragment_is_cleared_without_pts() {
         let mut state = RecordEventState::default();
-        assert_eq!(state.observe_payload(&[0x00, 0x00], true, 0, true).0, None);
+        assert_eq!(
+            state.observe_payload(&[0x00, 0x00], true, 0, true).pts,
+            None
+        );
         assert_eq!(
             state
                 .observe_payload(&[0x02, 0xe0, 0x00, 0x00], false, 188, true)
-                .0,
+                .pts,
             None
         );
         assert_eq!(
@@ -795,7 +866,7 @@ mod record_pts_boundary_tests {
                     376,
                     true,
                 )
-                .0,
+                .pts,
             None
         );
     }
@@ -811,30 +882,27 @@ mod record_pes_payload_tests {
         let optional_header_missing = [0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80];
         assert!(state
             .observe_payload(&optional_header_missing, true, 0, true)
-            .1
+            .bytes
             .is_empty());
-        assert!(matches!(state.payload_state, PayloadState::Header(_)));
+        assert!(matches!(state.payload_state, PayloadState::Header { .. }));
 
         let malformed_flags = [0x00, 0x00, 0x01, 0xe0, 0x00, 0x03, 0x00, 0x80, 0x00];
         assert!(state
             .observe_payload(&malformed_flags, true, 188, true)
-            .1
+            .bytes
             .is_empty());
         assert!(matches!(state.payload_state, PayloadState::Rejected));
 
         let optional_header_too_large = [0x00, 0x00, 0x01, 0xe0, 0x00, 0x03, 0x80, 0x80, 0x10];
         assert!(state
             .observe_payload(&optional_header_too_large, true, 376, true)
-            .1
+            .bytes
             .is_empty());
         assert!(matches!(state.payload_state, PayloadState::Rejected));
 
         let private_stream_2 = [0x00, 0x00, 0x01, 0xbf, 0x00, 0x02, 0xaa, 0xbb];
-        let (_, body) = state.observe_payload(&private_stream_2, true, 564, true);
-        assert_eq!(
-            body.iter().map(|byte| byte.value).collect::<Vec<_>>(),
-            private_stream_2[6..]
-        );
+        let body = state.observe_payload(&private_stream_2, true, 564, true);
+        assert_eq!(body.bytes, &private_stream_2[6..]);
     }
 
     #[test]
@@ -843,8 +911,7 @@ mod record_pes_payload_tests {
             0x00, 0x00, 0x01, 0xe0, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x33,
         ];
         let mut state = RecordEventState::default();
-        let (_, body) =
-            state.observe_payload(&malformed_pes_with_embedded_avc_slice, true, 0, true);
+        let body = state.observe_payload(&malformed_pes_with_embedded_avc_slice, true, 0, true);
         assert!(matches!(state.payload_state, PayloadState::Rejected));
         assert!(state
             .scan_start_codes(body, RECORD_SC_TYPE_SC_AVC, AVC_SC_I_SLICE)
@@ -855,13 +922,13 @@ mod record_pes_payload_tests {
     fn raw_elementary_stream_start_code_is_still_scanned() {
         let raw_avc_slice = [0x00, 0x00, 0x01, 0x65, 0x33];
         let mut state = RecordEventState::default();
-        let (_, body) = state.observe_payload(&raw_avc_slice, true, 0, true);
+        let body = state.observe_payload(&raw_avc_slice, true, 0, true);
         assert!(matches!(state.payload_state, PayloadState::Raw));
         let info = state.scan_start_codes(body, RECORD_SC_TYPE_SC_AVC, AVC_SC_I_SLICE);
         assert!(matches!(
             info.as_slice(),
             [(
-                0,
+                PositionedByte { offset: 0, .. },
                 RecordStartCodeInfo {
                     mask: AVC_SC_I_SLICE,
                     ..
@@ -884,12 +951,12 @@ mod record_start_code_mask_tests {
         payload.extend_from_slice(&matched_i_slice);
 
         let mut state = RecordEventState::default();
-        let (_, body) = state.observe_payload(&payload, true, 0, true);
+        let body = state.observe_payload(&payload, true, 0, true);
         let info = state.scan_start_codes(body, RECORD_SC_TYPE_SC_AVC, AVC_SC_I_SLICE);
         assert!(matches!(
             info.as_slice(),
             [(
-                5,
+                PositionedByte { offset: 5, .. },
                 RecordStartCodeInfo {
                     first_mb_in_slice: 5,
                     mask: AVC_SC_I_SLICE

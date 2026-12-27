@@ -483,3 +483,62 @@ fn recording_multiple_start_codes_keep_each_physical_location() {
     );
     assert_eq!(host_ci_queue_snapshots()[1], packet);
 }
+
+#[test]
+fn recording_retains_only_same_pes_timestamp_for_split_code() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    for split in 1..6 {
+        let mut demux = record_demux(RecordIndexSettings {
+            ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+            sc_index_type: RECORD_SC_TYPE_SC,
+            sc_index_mask: 1,
+        });
+        let code = [0, 0, 1, 0, 0, 8];
+        let mut first = video_pes(0, Some(7));
+        first.resize(184 - split, 0xff);
+        first.extend_from_slice(&code[..split]);
+        assert_eq!(
+            record_events(&mut demux, &payload_packet(0, true, &first))[0].pts,
+            7
+        );
+        let indexes = record_events(&mut demux, &payload_packet(1, false, &code[split..]));
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(
+            (indexes[0].byte_number, indexes[0].pts),
+            ((188 - split) as i64, 7)
+        );
+        // 同じPESでも先頭ヘッダーと無関係な後続開始符号にPTSを流用しない。
+        let indexes = record_events(&mut demux, &payload_packet(2, false, &code));
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].pts, -1);
+        // 新しいPESでは独立して時刻を取得する。
+        let mut next = video_pes(0, Some(9));
+        next.extend_from_slice(&code);
+        let indexes = record_events(&mut demux, &payload_packet(3, true, &next));
+        assert_eq!(indexes.len(), 2);
+        assert!(indexes.iter().all(|index| index.pts == 9));
+    }
+}
+
+#[test]
+fn recording_distinguishes_split_raw_prefix_from_new_pusi() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    for pusi in [false, true] {
+        let mut demux = record_demux(RecordIndexSettings {
+            ts_index_mask: 0,
+            sc_index_type: RECORD_SC_TYPE_SC,
+            sc_index_mask: 8,
+        });
+        assert!(record_events(&mut demux, &payload_packet(0, true, &[0, 0])).is_empty());
+        let indexes = record_events(&mut demux, &payload_packet(1, pusi, &[1, 0xb3]));
+        if pusi {
+            assert!(indexes.is_empty());
+        } else {
+            assert_eq!(indexes.len(), 1);
+            assert_eq!(indexes[0].byte_number, 186);
+        }
+        let indexes = record_events(&mut demux, &payload_packet(2, true, &[0, 0, 1, 0xb3]));
+        assert_eq!(indexes.len(), 1);
+        assert_eq!(indexes[0].byte_number, 560);
+    }
+}
