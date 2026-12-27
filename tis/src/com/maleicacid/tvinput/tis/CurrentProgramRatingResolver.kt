@@ -491,7 +491,9 @@ class CurrentProgramRatingResolver internal constructor(
         // 独立した拡張schedule行は番組詳細だけを補い、視聴制限の根拠には使わない。
         if (EpgSectionPolicy.isExtendedSchedule(key.tableId)) return null
         val numericEventId = cursor.getType(EVENT_ID_COLUMN) == android.database.Cursor.FIELD_TYPE_INTEGER
-        if (key.serviceKey != serviceKey || !numericEventId || cursor.getLong(EVENT_ID_COLUMN) != key.eventId.toLong()) {
+        if (key.serviceKey != serviceKey || !numericEventId ||
+            cursor.getLong(EVENT_ID_COLUMN) != key.eventId.toLong()
+        ) {
             return null
         }
         if (cursor.isNull(START_TIME_COLUMN) || cursor.isNull(END_TIME_COLUMN)) return null
