@@ -1270,6 +1270,38 @@ class LiveProgramTuneTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun rejectedScheduleRetainsReceivedRatingsWithoutCurrentRow() {
+        for (blocked in listOf("ISDB_18", "ISDB_6", null)) {
+            for (reverse in listOf(false, true)) {
+                val access =
+                    when (blocked) {
+                        "ISDB_18" -> "UNKNOWN"
+                        "ISDB_6" -> "ALLOWED"
+                        else -> "BLOCKED"
+                    }
+                verifyCurrentRatingPublication(blocked, access, access, "UNRATED") { original, now ->
+                    val future =
+                        ratingEvent(original, original.eventId + 2, now + 600_000L, now + 1_800_000L, 3)
+                            .let { it.copy(source = it.source.copy(tableId = 0x4f)) }
+                    val first = ratingEvent(original, original.eventId, now - 180_000L, now + 1_020_000L, 15)
+                    val second = ratingEvent(original, original.eventId + 1, now - 240_000L, now + 960_000L, 15)
+                    val incoming = listOf(first, second)
+                    listOf(future to "ISDB_6") to if (reverse) incoming.reversed() else incoming
+                }
+            }
+        }
+        // 保存先がなく同順位なら、受信した一方の評価だけで許可しない。
+        verifyCurrentRatingPublication("ISDB_18", "UNKNOWN", "UNKNOWN", "UNRATED") { original, now ->
+            val future =
+                ratingEvent(original, original.eventId + 2, now + 600_000L, now + 1_800_000L, 3)
+                    .let { it.copy(source = it.source.copy(tableId = 0x4f)) }
+            val first = ratingEvent(original, original.eventId, now - 180_000L, now + 1_020_000L, 15)
+            val second = ratingEvent(original, original.eventId + 1, now - 180_000L, now + 1_020_000L, 3)
+            listOf(future to "ISDB_6") to listOf(first, second)
+        }
+    }
+
     private fun ratingEvent(
         original: AribEvent,
         eventId: Int,

@@ -569,7 +569,11 @@ class CurrentProgramRatingResolver internal constructor(
                 }
         val accepted = candidates.zip(result.successors).filter { it.second != null }
         val acceptedPf = accepted.filter { (event, _) -> event in pfOther }
-        val ranked = acceptedPf.ifEmpty { accepted }
+        val ranked =
+            acceptedPf.ifEmpty { accepted }.ifEmpty {
+                // 保存現在行も公開可能な候補もない場合は、受信した現在評価をUNRATEDだけに置き換えない。
+                if (current.hasCurrentRowSelection()) emptyList() else pfOther.ifEmpty { basic }.map { it to null }
+            }
         val highest = ranked.firstOrNull()?.first
         val preferred =
             ranked
@@ -577,8 +581,8 @@ class CurrentProgramRatingResolver internal constructor(
                     highest != null && event.startTimeMillis == highest.startTimeMillis &&
                         event.durationMillis == highest.durationMillis
                 }.map { (event, preview) ->
-                    val outcome = checkNotNull(preview)
-                    ratingFromEvent(event, ratingProfile).copy(ratings = outcome.ratings) to outcome.targetId
+                    val rating = ratingFromEvent(event, ratingProfile)
+                    (preview?.let { rating.copy(ratings = it.ratings) } ?: rating) to preview?.targetId
                 }
         val movesCurrent = moved != null && result.targetId != null && result.targetId == current.providerProgramId
         if (movesCurrent) {
