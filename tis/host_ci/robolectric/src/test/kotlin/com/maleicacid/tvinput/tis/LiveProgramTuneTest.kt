@@ -1840,7 +1840,7 @@ class LiveProgramTuneTest {
             pauseProgramPublication(resume)
             owner.callControl(5_000L) {
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", snapshot)
-                ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
+                publishFixtureSnapshot(session)
                 reevaluateRating(session)
                 val access = ReflectionHelpers.getField<Any>(session, "lastParentalAccessState").toString()
                 check(access == before) { "公開前 expected=$before actual=$access incoming=$incoming blocked=$blockedRating" }
