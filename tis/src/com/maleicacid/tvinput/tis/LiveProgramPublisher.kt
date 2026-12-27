@@ -362,9 +362,8 @@ internal class LiveProgramPublisher(
                 val services = input.snapshot.authoritativeProgramKeysByService.keys
                 val sources = pfSources(input.snapshot)
                 deletionCoverage.filter {
-                    it.window.serviceKey in services &&
-                        it.sources.mapValues { entry -> entry.value.acquisitionSequence } ==
-                        sources[it.window.serviceKey]?.mapValues { entry -> entry.value.acquisitionSequence }
+                    it.window.serviceKey in services && it.profile == input.snapshot.discoveryProfile &&
+                        it.hasContinuousSources(sources[it.window.serviceKey])
                 }
             }
         writingDeletionCoverage = coverage.toSet()
@@ -389,7 +388,9 @@ internal class LiveProgramPublisher(
             .groupBy { it.serviceKey }
             .mapValues { (_, windows) ->
                 EpgPublicationPolicy.mergeAdjacentBounds(
-                    windows.flatMap { it.currentVersionBounds ?: listOf(it.windowStartMillis to it.windowEndMillis) },
+                    windows.flatMap {
+                        it.currentVersionBoundsByPid?.values?.flatten() ?: listOf(it.windowStartMillis to it.windowEndMillis)
+                    },
                 )
             }.filterValues { it.isNotEmpty() }
 
