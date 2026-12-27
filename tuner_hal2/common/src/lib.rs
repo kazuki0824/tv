@@ -10,6 +10,12 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct FrontendRuntimeId(pub i32);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct LnbRuntimeId(pub i32);
+
 pub const TUNER_SERVICE_NAME: &str = "android.hardware.tv.tuner.ITuner/default";
 /// LineageOS 22.1 / Android 15のTRM資源handleでは、資源IDの下位8ビットを保持する。
 pub const ANDROID15_TRM_RESOURCE_ID_MAX: i32 = 0xff;

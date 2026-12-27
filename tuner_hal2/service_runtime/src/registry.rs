@@ -20,6 +20,7 @@ use maleicacid_tuner_hal2_common::{
     FrontendBackendKind, FrontendSystem, HalError, HalInternalKind, HalInvalidArgumentKind,
     HalInvalidStateKind,
 };
+pub use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbRuntimeId};
 use maleicacid_tuner_hal2_demux::{
     AvDataIdAllocator, DemuxRuntime, DvrKind, FilterOpenType, FilterRuntimeState,
 };
@@ -39,13 +40,7 @@ use maleicacid_tuner_hal2_lnb::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct FrontendRuntimeId(pub i32);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct DemuxRuntimeId(pub i32);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct LnbRuntimeId(pub i32);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct FilterRuntimeId(pub i32);
@@ -1084,7 +1079,7 @@ impl RuntimeRegistry {
         }
         self.lnb_registry
             .rails
-            .retain_fixed_power_lease(frontend_id.0, lnb_id.0)
+            .retain_fixed_power_lease(frontend_id, lnb_id)
     }
 
     pub(crate) fn reserve_fixed_power_begin(
@@ -1093,7 +1088,7 @@ impl RuntimeRegistry {
     ) -> Result<FixedPowerBeginReservation, HalError> {
         self.lnb_registry
             .rails
-            .reserve_fixed_power_begin(frontend_id.0)
+            .reserve_fixed_power_begin(frontend_id)
     }
 
     pub(crate) fn finish_fixed_power_begin(
@@ -1112,7 +1107,7 @@ impl RuntimeRegistry {
     ) -> bool {
         self.lnb_registry
             .rails
-            .defer_fixed_power_release_if_preparing(frontend_id.0, generation)
+            .defer_fixed_power_release_if_preparing(frontend_id, generation)
     }
 
     pub(crate) fn release_frontend_fixed_power_lease(
@@ -1121,18 +1116,14 @@ impl RuntimeRegistry {
     ) -> Result<Option<(LnbRuntimeId, usize)>, HalError> {
         self.lnb_registry
             .rails
-            .release_fixed_power_lease(frontend_id.0)
-            .map(|released| released.map(|(id, count)| (LnbRuntimeId(id), count)))
+            .release_fixed_power_lease(frontend_id)
     }
 
     pub(crate) fn frontend_fixed_power_lnb(
         &self,
         frontend_id: FrontendRuntimeId,
     ) -> Option<LnbRuntimeId> {
-        self.lnb_registry
-            .rails
-            .fixed_power_lnb(frontend_id.0)
-            .map(LnbRuntimeId)
+        self.lnb_registry.rails.fixed_power_lnb(frontend_id)
     }
 
     pub fn selected_lnb_for_frontend(

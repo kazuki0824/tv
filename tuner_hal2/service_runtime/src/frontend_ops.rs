@@ -815,7 +815,7 @@ impl FrontendTuneScanTxn {
         let Some(reservation) = preparation.reservation else {
             return result;
         };
-        let frontend_id = FrontendRuntimeId(reservation.frontend_id());
+        let frontend_id = reservation.frontend_id();
         let cleanup = (|| {
             let deferred_generation =
                 TunerServiceRuntime::lock_shared(runtime.as_ref(), "finish fixed-power begin")?
