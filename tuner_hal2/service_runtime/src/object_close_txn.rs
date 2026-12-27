@@ -4959,14 +4959,45 @@ mod frontend_root_reopen_tests {
         }
     }
 
+    fn assert_stable_lnb_voltage(
+        runtime: &crate::object_method_use_case::SharedObjectMethodRuntime,
+        frontend: &RuntimeObjectEntry,
+        expected: crate::object_method_use_case::ObjectFrontendStatusValue,
+    ) {
+        use crate::object_method_use_case::{
+            ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType, ObjectMethodUseCase,
+            ObjectQueryRequest, ObjectQueryResponse,
+        };
+        let query = |request| {
+            ObjectMethodUseCase::execute_query_after_live(
+                runtime,
+                frontend.object_id(),
+                frontend.generation(),
+                AidlObjectKind::Frontend,
+                request,
+            )
+            .unwrap()
+        };
+        match query(ObjectQueryRequest::FrontendGetStatus {
+            status_types: vec![ObjectFrontendStatusType::LnbVoltage],
+        }) {
+            ObjectQueryResponse::FrontendStatus(values) => assert_eq!(values, vec![expected]),
+            other => panic!("unexpected query: {other:?}"),
+        }
+        match query(ObjectQueryRequest::FrontendGetFrontendStatusReadiness {
+            status_types: vec![ObjectFrontendStatusType::LnbVoltage],
+        }) {
+            ObjectQueryResponse::FrontendStatusReadiness(values) => {
+                assert_eq!(values, vec![ObjectFrontendStatusReadinessValue::Stable])
+            }
+            other => panic!("unexpected readiness: {other:?}"),
+        }
+    }
+
     #[test]
     fn frontend_voltage_stays_confirmed_during_peer_logical_close() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
-        use crate::object_method_use_case::{
-            ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType,
-            ObjectFrontendStatusValue, ObjectMethodUseCase, ObjectQueryRequest,
-            ObjectQueryResponse,
-        };
+        use crate::object_method_use_case::ObjectFrontendStatusValue;
         use crate::registry::LnbRegistryProfile;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason};
@@ -5002,33 +5033,12 @@ mod frontend_root_reopen_tests {
                     .unwrap();
             }
             let runtime = Arc::new(Mutex::new(service));
-            let query = |request| {
-                ObjectMethodUseCase::execute_query_after_live(
-                    &runtime,
-                    frontend.object_id(),
-                    frontend.generation(),
-                    AidlObjectKind::Frontend,
-                    request,
-                )
-                .unwrap()
-            };
             let check = || {
-                match query(ObjectQueryRequest::FrontendGetStatus {
-                    status_types: vec![ObjectFrontendStatusType::LnbVoltage],
-                }) {
-                    ObjectQueryResponse::FrontendStatus(values) => {
-                        assert_eq!(values, vec![ObjectFrontendStatusValue::LnbVoltage15V])
-                    }
-                    other => panic!("unexpected query: {other:?}"),
-                }
-                match query(ObjectQueryRequest::FrontendGetFrontendStatusReadiness {
-                    status_types: vec![ObjectFrontendStatusType::LnbVoltage],
-                }) {
-                    ObjectQueryResponse::FrontendStatusReadiness(values) => {
-                        assert_eq!(values, vec![ObjectFrontendStatusReadinessValue::Stable])
-                    }
-                    other => panic!("unexpected readiness: {other:?}"),
-                }
+                assert_stable_lnb_voltage(
+                    &runtime,
+                    &frontend,
+                    ObjectFrontendStatusValue::LnbVoltage15V,
+                )
             };
             check();
             let prepared = runtime
@@ -5203,31 +5213,8 @@ mod frontend_root_reopen_tests {
                                 request,
                             )
                         };
-                        let assert_voltage = |expected| {
-                            match query(ObjectQueryRequest::FrontendGetStatus {
-                                status_types: vec![ObjectFrontendStatusType::LnbVoltage],
-                            })
-                            .unwrap()
-                            {
-                                ObjectQueryResponse::FrontendStatus(values) => {
-                                    assert_eq!(values, vec![expected])
-                                }
-                                other => panic!("unexpected query: {other:?}"),
-                            }
-                            match query(ObjectQueryRequest::FrontendGetFrontendStatusReadiness {
-                                status_types: vec![ObjectFrontendStatusType::LnbVoltage],
-                            })
-                            .unwrap()
-                            {
-                                ObjectQueryResponse::FrontendStatusReadiness(values) => {
-                                    assert_eq!(
-                                        values,
-                                        vec![ObjectFrontendStatusReadinessValue::Stable]
-                                    )
-                                }
-                                other => panic!("unexpected readiness: {other:?}"),
-                            }
-                        };
+                        let assert_voltage =
+                            |expected| assert_stable_lnb_voltage(&shared, &frontend, expected);
                         assert_voltage(if same_rail {
                             initial_status.clone()
                         } else {
