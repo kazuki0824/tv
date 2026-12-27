@@ -2419,58 +2419,60 @@ class PlaybackFilterAdmissionTest {
     @Config(shadows = [AvailableDecoder::class])
     fun mpegAudioStartupHeaderMustNotCrossCallbackCapacityLoss() {
         registerTestDecoder(MediaFormat.MIMETYPE_AUDIO_MPEG, true, PlaybackPipeline.VideoCodecKind.MPEG2)
-        for (lost in listOf(false, true)) {
-            Fixture().use { fixture ->
-                fixture.decoder(audio = true)
-                val filter = fixture.avFilter(true)
-                val prefix = mappedMediaEvent(byteArrayOf(0xff.toByte(), 0xfb.toByte()))
-                deliver(filter, prefix)
+        for (lost in listOf(false, true)) verifyMpegAudioStartupHeader(lost)
+    }
+
+    private fun verifyMpegAudioStartupHeader(lost: Boolean) {
+        Fixture().use { fixture ->
+            fixture.decoder(audio = true)
+            val filter = fixture.avFilter(true)
+            val prefix = mappedMediaEvent(byteArrayOf(0xff.toByte(), 0xfb.toByte()))
+            deliver(filter, prefix)
+            fixture.drain()
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
+            if (lost) {
+                val queued = mappedMediaEvent(byteArrayOf(0xff.toByte(), 0xfb.toByte()))
+                val rejected = mappedMediaEvent(byteArrayOf(0x55))
+                fixture.whileOwnerBlocked {
+                    deliver(filter, queued)
+                    // 次のcallbackに必要な3枠は残さず、試験のdrain marker用1枠だけを残す。
+                    fixture.executor.executeCallback(
+                        isReleased = { false },
+                        onFailure = { throw it },
+                        dataSlots = 16 * 1024 - 4,
+                    ) {}
+                    deliver(filter, rejected)
+                }
+                fixture.executor.callControl(5_000L) { Unit }
                 fixture.drain()
-                val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+                assertStartupEventReturned(prefix)
+                listOf(queued, rejected).forEach {
+                    val native = Shadow.extract<NativeMediaEvent>(it)
+                    assertEquals(1, native.releases)
+                    assertEquals(0, native.blockReads)
+                }
+            }
+            val suffix = mappedMediaEvent(byteArrayOf(0x90.toByte(), 0x64))
+            deliver(filter, suffix)
+            fixture.drain()
+            if (lost) {
                 assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
-                if (lost) {
-                    val queued = mappedMediaEvent(byteArrayOf(0xff.toByte(), 0xfb.toByte()))
-                    val rejected = mappedMediaEvent(byteArrayOf(0x55))
-                    fixture.whileOwnerBlocked {
-                        deliver(filter, queued)
-                        // 次のcallbackに必要な3枠は残さず、試験のdrain marker用1枠だけを残す。
-                        fixture.executor.executeCallback(
-                            isReleased = { false },
-                            onFailure = { throw it },
-                            dataSlots = 16 * 1024 - 4,
-                        ) {}
-                        deliver(filter, rejected)
-                    }
-                    fixture.executor.callControl(5_000L) { Unit }
-                    fixture.drain()
-                    assertStartupEventReturned(prefix)
-                    listOf(queued, rejected).forEach {
-                        val native = Shadow.extract<NativeMediaEvent>(it)
-                        assertEquals(1, native.releases)
-                        assertEquals(0, native.blockReads)
-                    }
-                }
-                val suffix = mappedMediaEvent(byteArrayOf(0x90.toByte(), 0x64))
-                deliver(filter, suffix)
+                assertEquals(listOf(suffix), fixture.pendingEvents(true))
+                val fresh = mappedMediaEvent(byteArrayOf(0xff.toByte(), 0xfb.toByte(), 0x94.toByte(), 0xc4.toByte()))
+                deliver(filter, fresh)
                 fixture.drain()
-                if (lost) {
-                    assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
-                    assertEquals(listOf(suffix), fixture.pendingEvents(true))
-                    val fresh = mappedMediaEvent(byteArrayOf(0xff.toByte(), 0xfb.toByte(), 0x94.toByte(), 0xc4.toByte()))
-                    deliver(filter, fresh)
-                    fixture.drain()
-                    assertTrue(ReflectionHelpers.getField<Any?>(decoder, "codec") is MediaCodec)
-                    assertEquals(48_000, ReflectionHelpers.getField<Int>(decoder, "outputSampleRate"))
-                    assertEquals(1, ReflectionHelpers.getField<Int>(decoder, "outputChannels"))
-                    fixture.pipeline.stop()
-                    listOf(suffix, fresh).forEach(::assertStartupEventReturned)
-                } else {
-                    assertTrue(ReflectionHelpers.getField<Any?>(decoder, "codec") is MediaCodec)
-                    assertEquals(44_100, ReflectionHelpers.getField<Int>(decoder, "outputSampleRate"))
-                    assertEquals(2, ReflectionHelpers.getField<Int>(decoder, "outputChannels"))
-                    fixture.pipeline.stop()
-                    listOf(prefix, suffix).forEach(::assertStartupEventReturned)
-                }
+                assertTrue(ReflectionHelpers.getField<Any?>(decoder, "codec") is MediaCodec)
+                assertEquals(48_000, ReflectionHelpers.getField<Int>(decoder, "outputSampleRate"))
+                assertEquals(1, ReflectionHelpers.getField<Int>(decoder, "outputChannels"))
+                fixture.pipeline.stop()
+                listOf(suffix, fresh).forEach(::assertStartupEventReturned)
+            } else {
+                assertTrue(ReflectionHelpers.getField<Any?>(decoder, "codec") is MediaCodec)
+                assertEquals(44_100, ReflectionHelpers.getField<Int>(decoder, "outputSampleRate"))
+                assertEquals(2, ReflectionHelpers.getField<Int>(decoder, "outputChannels"))
+                fixture.pipeline.stop()
+                listOf(prefix, suffix).forEach(::assertStartupEventReturned)
             }
         }
     }

@@ -1262,7 +1262,11 @@ class NativeAribSiParserCasDiscoveryTest {
                 check(transport.transportStreamName == if (conflict) null else "A")
                 check(transport.remoteControlKeyId == if (conflict) null else 1)
                 val display =
-                    ChannelNumberingPolicy.displayNumber(completed.services.single(), transport.remoteControlKeyId, candidate)
+                    ChannelNumberingPolicy.displayNumber(
+                        completed.services.single(),
+                        transport.remoteControlKeyId,
+                        candidate,
+                    )
                 check(display == if (conflict) "1024" else "011")
                 check(parser.ingestSection(TsPid.NIT, nit(1, 0, 0, 3, 'C')) == SiStatus.OK)
                 val recovered = parser.serviceRegistrationSnapshot()
