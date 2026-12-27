@@ -439,7 +439,12 @@ fn build_ts_record_event_data_from_validated(
     record_state: &mut RecordEventState,
 ) -> Vec<TsRecordEventData> {
     let packet_view = validated_packet.view();
-    if packet_view.transport_error_indicator() {
+    // 出力末尾まで表現可能な場合だけpacket内の位置を導出する。
+    if packet_view.transport_error_indicator()
+        || cumulative_bytes
+            .checked_add(TS_PACKET_SIZE as u64)
+            .is_none()
+    {
         return Vec::new();
     }
     let packet_payload = packet_view.payload().unwrap_or(&[]);
@@ -497,11 +502,7 @@ fn build_ts_record_event_data_from_validated(
         _ => {}
     }
     let (pts, sc_indexes) = if packet_view.scrambling_control() == 0 {
-        let Some(payload_offset) =
-            cumulative_bytes.checked_add((TS_PACKET_SIZE - packet_payload.len()) as u64)
-        else {
-            return Vec::new();
-        };
+        let payload_offset = cumulative_bytes + (TS_PACKET_SIZE - packet_payload.len()) as u64;
         let es_payload = record_state.observe_payload(
             packet_payload,
             packet_view.payload_unit_start(),
@@ -1014,15 +1015,17 @@ mod record_start_code_mask_tests {
         packet[2] = 0x20;
         packet[3] = 0x10;
         packet[4..13].copy_from_slice(&[0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x00, 0x00]);
-        assert!(build_ts_record_event_data(
-            &packet,
-            (i64::MAX as u64).saturating_add(1),
-            DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
-            RECORD_SC_TYPE_NONE,
-            0,
-            &mut state,
-        )
-        .is_none());
+        for offset in [(i64::MAX as u64) + 1, u64::MAX - 187, u64::MAX] {
+            assert!(build_ts_record_event_data(
+                &packet,
+                offset,
+                DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                RECORD_SC_TYPE_NONE,
+                0,
+                &mut state,
+            )
+            .is_none());
+        }
     }
 }
 
