@@ -478,6 +478,138 @@ class TunerFrontendLeaseTransitionTest {
     }
 
     @Test
+    fun sameGenerationClosedEcmCannotTakeLastSharedAdmissionSlot() {
+        val controller = controller()
+        val engine = AribSiEngine(RuntimeEnvironment.getApplication())
+        val ingest = SectionIngestController(engine)
+        controller.setSectionIngestController(ingest)
+        NativeTuner.successfulTunes = true
+        val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(controller, "sectionExecutor")
+        try {
+            val tune = controller.tuneForScan(terrestrial())
+            check(tune.success)
+            owner
+                .submitControl {
+                    ReflectionHelpers.callInstanceMethod<Unit>(
+                        controller,
+                        "beginTuneSectionAdmission",
+                        ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, tune.generation),
+                        ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+                    )
+                    assertEcmAdmissionAfterCloseStarts(controller, owner)
+                }.get(10, TimeUnit.SECONDS)
+            check(controller.currentGeneration() == tune.generation)
+            check(ingest.inputDeliveryLossCount == 0)
+        } finally {
+            controller.release()
+            engine.close()
+        }
+    }
+
+    @Test
+    fun closingAllFiltersRetiresLaterSourcesBeforeFirstSdkStop() {
+        val controller = controller()
+        NativeTuner.successfulTunes = true
+        val owner = ReflectionHelpers.getField<ControllerSerialExecutor>(controller, "sectionExecutor")
+        try {
+            check(controller.tuneForScan(terrestrial()).success)
+            owner
+                .submitControl {
+                    val sources = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
+                    val first = sources.values.first().first()
+                    val later = sources.values.last().last()
+                    check(first !== later)
+                    val firstSdk = Shadow.extract<NativeFilter>(first)
+                    val slots = ReflectionHelpers.getField<java.util.concurrent.Semaphore>(owner, "pendingDataSlots")
+                    val permits = slots.availablePermits()
+                    val admissionLock = ReflectionHelpers.getField<Any>(controller, "sectionAdmissionLock")
+                    firstSdk.onStop = {
+                        check(!Thread.holdsLock(admissionLock))
+                        deliverSection(later)
+                        check(slots.availablePermits() == permits)
+                    }
+                    try {
+                        controller.closeSectionFilters()
+                    } finally {
+                        firstSdk.onStop = null
+                    }
+                    check(sources.isEmpty())
+                }.get(5, TimeUnit.SECONDS)
+        } finally {
+            controller.release()
+        }
+    }
+
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN", "LongMethod")
+    private fun assertEcmAdmissionAfterCloseStarts(
+        controller: TunerController,
+        owner: ControllerSerialExecutor,
+    ) {
+        val oldPid = TsPid(4416)
+        val currentPid = TsPid(4417)
+        check(controller.openSectionFilter(oldPid).isOpen)
+        check(controller.openSectionFilter(currentPid).isOpen)
+        val sources = ReflectionHelpers.getField<Map<TsPid, List<Filter>>>(controller, "sectionFilters")
+        val old = sources.getValue(oldPid).single()
+        val current = sources.getValue(currentPid).single()
+        val oldSdk = Shadow.extract<NativeFilter>(old)
+        val lock = ReflectionHelpers.getField<Any>(controller, "sectionAdmissionLock") as java.lang.Object
+        val shared = ReflectionHelpers.getField<java.util.concurrent.Semaphore>(owner, "sharedSlots")
+        val afterRead = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val failure = AtomicReference<Throwable>()
+        val section = byteArrayOf(0x82.toByte(), 0, 0)
+        oldSdk.afterRead = { _, _ -> afterRead.countDown() }
+        val producer =
+            Thread {
+                try {
+                    deliverSection(old, section)
+                } catch (error: Throwable) {
+                    failure.set(error)
+                } finally {
+                    synchronized(lock) {
+                        finished.countDown()
+                        lock.notifyAll()
+                    }
+                }
+            }
+        repeat(13) { owner.executeData(ControllerSerialExecutor.LiveSection.OTHER) {} }
+        check(shared.availablePermits() == 1)
+        try {
+            synchronized(lock) {
+                producer.start()
+                check(afterRead.await(5, TimeUnit.SECONDS))
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L)
+                while (producer.state != Thread.State.BLOCKED) {
+                    check(System.nanoTime() < deadline)
+                    Thread.yield()
+                }
+                // 停止開始を確定した後、試験が保持したmonitorを一時的に解放する。
+                // native stopを完了させず、読取済み旧callbackの受付が先に実行されることを保証する。
+                oldSdk.onStop = {
+                    while (finished.count != 0L) {
+                        check(System.nanoTime() < deadline)
+                        lock.wait(100L)
+                    }
+                    check(failure.get() == null)
+                    check(shared.availablePermits() == 1)
+                    // close開始後に新たな読取が発生する場合も枠を消費しない。
+                    deliverSection(old, section)
+                    check(shared.availablePermits() == 1)
+                    deliverSection(current, section)
+                    check(shared.availablePermits() == 0)
+                }
+                controller.closeSectionFilter(oldPid)
+            }
+        } finally {
+            oldSdk.onStop = null
+            oldSdk.afterRead = null
+            producer.join(5_000L)
+            check(!producer.isAlive)
+        }
+    }
+
+    @Test
     fun successfulRetunesOpenFreshFiltersAndDeliverSections() {
         val controller = controller()
         val received = LinkedBlockingQueue<TsPid>()
@@ -986,6 +1118,7 @@ class TunerFrontendLeaseTransitionTest {
         var startFailures = 0
             private set
         var onClose: (() -> Unit)? = null
+        var onStop: (() -> Unit)? = null
         private val pending = ArrayDeque<Byte>()
 
         lateinit var configuration: FilterConfiguration
@@ -1014,6 +1147,7 @@ class TunerFrontendLeaseTransitionTest {
 
         @Implementation
         fun nativeStopFilter(): Int {
+            onStop?.invoke()
             if (!rejectStop) return Tuner.RESULT_SUCCESS
             stopFailures++
             return Tuner.RESULT_UNKNOWN_ERROR

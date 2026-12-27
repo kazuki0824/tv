@@ -29,7 +29,7 @@ class FrameworkFilterCallbackLockTest {
             TunerController::class.java
                 .getDeclaredMethod(
                     "postOnControllerData",
-                    Long::class.javaPrimitiveType,
+                    sectionAdmissionHandleClass(),
                     ControllerSerialExecutor.LiveSection::class.java,
                     Function0::class.java,
                     Function0::class.java,
@@ -46,7 +46,13 @@ class FrameworkFilterCallbackLockTest {
                         events: Array<FilterEvent>,
                     ) {
                         callbackStarted.countDown()
-                        post.invoke(controller, 0L, ControllerSerialExecutor.LiveSection.OTHER, { Unit }, { Unit })
+                        post.invoke(
+                            controller,
+                            sectionAdmissionHandle(controller, 0L),
+                            ControllerSerialExecutor.LiveSection.OTHER,
+                            { Unit },
+                            { Unit },
+                        )
                     }
 
                     override fun onFilterStatusChanged(

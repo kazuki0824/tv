@@ -227,9 +227,13 @@ class TunerController(
             }
         }
 
+        fun beginClose() {
+            synchronized(sectionAdmissionLock) { closing = true }
+        }
+
         override fun close(): Unit =
             callOnController {
-                closing = true
+                beginClose()
                 val remainingSources = sectionFilters[pid].orEmpty().filterNot { source -> artifacts.any { it.filter === source } }
                 if (remainingSources.isEmpty()) sectionFilters.remove(pid) else sectionFilters[pid] = remainingSources
                 var failure: RuntimeException? = null
@@ -354,7 +358,7 @@ class TunerController(
     }
 
     private fun postOnControllerData(
-        generation: Long,
+        handle: TunerSectionFilterHandle,
         section: ControllerSerialExecutor.LiveSection = ControllerSerialExecutor.LiveSection.OTHER,
         onRejected: () -> Unit,
         block: () -> Unit,
@@ -362,7 +366,7 @@ class TunerController(
         if (released) return
         runCatching {
             synchronized(sectionAdmissionLock) {
-                if (generation != tuneGeneration) return
+                if (handle.isStale) return
                 sectionExecutor.executeData(live = if (reserveActualSlots) section else null) {
                     if (!released) {
                         runCatching(block).onFailure { error ->
@@ -1732,7 +1736,7 @@ class TunerController(
             SectionFilterPolicy.DataLengthDecision.MALFORMED -> {
                 runCatching {
                     postOnControllerData(
-                        generation,
+                        handle,
                         onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = SectionReadFault.MALFORMED) },
                     ) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
@@ -1746,7 +1750,7 @@ class TunerController(
                 runCatching {
                     val fault = if (drained == length) SectionReadFault.OVERSIZED else SectionReadFault.INCOMPLETE_DRAIN
                     postOnControllerData(
-                        generation,
+                        handle,
                         onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = fault) },
                     ) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
@@ -1779,7 +1783,7 @@ class TunerController(
         if (readResult.isFailure) {
             runCatching {
                 postOnControllerData(
-                    generation,
+                    handle,
                     onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = SectionReadFault.READ_ERROR) },
                 ) {
                     if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
@@ -1817,7 +1821,6 @@ class TunerController(
     ) {
         val pid = handle.pid
         val generation = handle.generation
-        if (handle.isStale) return
         val ingest = sectionIngestController
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
         val input = liveSection(pid, tableId)
@@ -1826,7 +1829,7 @@ class TunerController(
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
         runCatching {
             postOnControllerData(
-                generation = generation,
+                handle = handle,
                 section = input,
                 onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual, sectionReadFault(decision)) },
             ) {
@@ -1978,8 +1981,9 @@ class TunerController(
         lastCheckedCaptionPmt?.let { checked ->
             if (checked.pid == pid) lastCheckedCaptionPmt = CaptionPmt(pid, null, checked.sources)
         }
-        sectionFilters.remove(pid)
-        val handle = sectionFilterHandles[pid] ?: return
+        val handle = sectionFilterHandles[pid]
+        if (handle !is TunerSectionFilterHandle) sectionFilters.remove(pid)
+        if (handle == null) return
         try {
             handle.close()
         } finally {
@@ -1992,7 +1996,10 @@ class TunerController(
     // 同一例外の再throw時に addSuppressed(self) が失敗しないよう同一性を検査する。
     @Suppress("KotlinConstantConditions", "TooGenericExceptionCaught")
     private fun closeSectionFiltersOnController(stopFailureIsDiagnostic: Boolean = false) {
-        sectionFilters.clear()
+        synchronized(sectionAdmissionLock) {
+            sectionFilterHandles.values.filterIsInstance<TunerSectionFilterHandle>().forEach { it.beginClose() }
+            sectionFilters.clear()
+        }
         var failure: RuntimeException? = null
         for (pid in sectionFilterHandles.keys.toList()) {
             try {

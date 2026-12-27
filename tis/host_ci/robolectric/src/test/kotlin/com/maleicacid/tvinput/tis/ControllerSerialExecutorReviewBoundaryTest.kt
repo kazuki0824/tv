@@ -32,7 +32,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
             TunerController::class.java
                 .getDeclaredMethod(
                     "postOnControllerData",
-                    Long::class.javaPrimitiveType,
+                    sectionAdmissionHandleClass(),
                     LiveSection::class.java,
                     Function0::class.java,
                     Function0::class.java,
@@ -48,7 +48,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                         check(Thread.currentThread() !== previous.get())
                         check(executor.isOwnerThread())
                         check(controller.currentGeneration() == 0L)
-                        dataCall.invoke(controller, 0L, LiveSection.OTHER, { Unit }, { Unit })
+                        dataCall.invoke(controller, sectionAdmissionHandle(controller, 0L), LiveSection.OTHER, { Unit }, { Unit })
                         7
                     }.get(WAIT_SECONDS, TimeUnit.SECONDS)
             check(result == 7)
@@ -185,7 +185,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
             ReflectionHelpers.callInstanceMethod<Unit>(
                 controller,
                 "postOnControllerData",
-                ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, generation),
+                ReflectionHelpers.ClassParameter.from(sectionAdmissionHandleClass(), sectionAdmissionHandle(controller, generation)),
                 ReflectionHelpers.ClassParameter.from(LiveSection::class.java, section),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, rejected),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, consume),
@@ -554,3 +554,19 @@ class ControllerSerialExecutorReviewBoundaryTest {
         const val JOIN_WAIT_MS = 1_000L
     }
 }
+
+internal fun sectionAdmissionHandleClass(): Class<Any> =
+    Class.forName("com.maleicacid.tvinput.tis.TunerController\$TunerSectionFilterHandle").let {
+        @Suppress("UNCHECKED_CAST")
+        it as Class<Any>
+    }
+
+internal fun sectionAdmissionHandle(
+    controller: TunerController,
+    generation: Long,
+): Any =
+    sectionAdmissionHandleClass()
+        .declaredConstructors
+        .single { it.parameterCount == 4 }
+        .apply { isAccessible = true }
+        .newInstance(controller, TsPid.PAT.value, mutableListOf<Any>(), generation)
