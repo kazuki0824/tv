@@ -171,8 +171,10 @@ class TunerSectionSourceDiagnosticTest {
             ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
             var ecmCalls = 0
             var emmCalls = 0
-            for ((ecm, emm) in listOf(false to true, true to true, true to false, false to true, true to true)) {
-                val source = fixture.updateCasRoles(pid, ecm, emm)
+            for (ecm in listOf(false, true, false, true)) {
+                // 単独PRでは共有PIDの所有寿命を変更しない。役割変更を通常解放で区切る。
+                fixture.clearCasRoles()
+                val source = fixture.updateCasRoles(pid, ecm, emm = !ecm)
                 ShadowLog.clear()
                 fixture.sdkEcmDelivery(source)
                 fixture.awaitData()
@@ -187,7 +189,7 @@ class TunerSectionSourceDiagnosticTest {
                 } else {
                     check(ecmLogs().isEmpty())
                 }
-                if (emm) emmCalls++
+                if (!ecm) emmCalls++
                 check(bridge.calls == ecmCalls && bridge.emmCalls == emmCalls)
             }
         }
@@ -504,7 +506,7 @@ class TunerSectionSourceDiagnosticTest {
             return source(pid)
         }
 
-        fun retireEcmAndOpen(pid: TsPid): Source {
+        fun clearCasRoles() {
             val result =
                 controller.updateCasMetadataAndFilters(
                     emptyList(),
@@ -513,6 +515,10 @@ class TunerSectionSourceDiagnosticTest {
                     casDecisionReady = true,
                 )
             check(result?.ecmPids?.isEmpty() == true)
+        }
+
+        fun retireEcmAndOpen(pid: TsPid): Source {
+            clearCasRoles()
             return open(pid)
         }
 
