@@ -471,7 +471,7 @@ class CurrentProgramRatingResolver internal constructor(
                     return PendingScheduleRating.AwaitPublication
                 }
                 val next =
-                    scheduled?.takeIf { result.successorAccepted == true }
+                    scheduled?.takeIf { result.successorAccepted }
                         ?: unresolvedRatingFallback(current.serviceKey)
                 return PendingScheduleRating.Known(next)
             }
