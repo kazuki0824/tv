@@ -81,6 +81,13 @@ import java.util.concurrent.atomic.AtomicInteger
 // 選局・番組公開の同一fixtureと時系列対照を保持する。
 @Suppress("LargeClass")
 class LiveProgramTuneTest {
+    private companion object {
+        const val CAS_RETRY_PMT = "02b0220002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000746410bc"
+        const val CAS_RETRY_CAPTION_PMT =
+            "02b02f0002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000" +
+                "06e114f008520131fd030008010c88513d"
+    }
+
     @Suppress("LongMethod")
     @Test(timeout = 60_000)
     fun bothTunesReachFrontendAndPublishOnlyCurrentService() {
@@ -3408,60 +3415,283 @@ class LiveProgramTuneTest {
     }
 
     @Test(timeout = 60_000)
-    fun dynamicPmtDenialRetriesOnlyAfterReturningLiveTuner() {
-        for (returning in listOf(false, true)) verifyDynamicDenial(returning, encrypted = false)
-        verifyDynamicDenial(returning = true, encrypted = false, denyAgain = true)
+    fun dynamicPmtDenialWithoutReturningLiveTunerDoesNotRetry() {
+        DynamicDenialFixture().use { fixture ->
+            fixture.tune()
+            fixture.denyWhileOldTunerHeld()
+            fixture.ingestClearPmtFacts()
+            fixture.drainRefresh()
+            check(fixture.retryWait(expectedDenials = 1) == null)
+            check(TsPid(0x101) in ReflectionHelpers.getField<Set<TsPid>>(fixture.controller, "failedDynamicPmtPids"))
+            fixture.releaseOldTuner()
+            fixture.owner.callControl(5_000L) { check(fixture.sdk.requested.size == 1) }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun dynamicPmtDenialRetriesAfterReturningLiveTuner() {
+        DynamicDenialFixture().use { fixture ->
+            fixture.tune()
+            val wait = startReturningPmtDenial(fixture)
+            fixture.awaitRetry(wait)
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun dynamicPmtDenialAfterRetryTerminatesWithoutThirdTune() {
+        DynamicDenialFixture().use { fixture ->
+            fixture.tune()
+            val wait = startReturningPmtDenial(fixture)
+            fixture.awaitRetry(wait)
+            val unknown = countUnknownNotifications(fixture.session)
+            val before = fixture.denials.get()
+            val pmtPid = TsPid(0x101)
+            fixture.owner.callControl(5_000L) {
+                check(pmtPid in ReflectionHelpers.getField<Set<TsPid>>(fixture.session, "retryPendingPids"))
+            }
+            fixture.sdk.sectionFilterCapacityReached = {
+                fixture.denials.incrementAndGet()
+                true
+            }
+            val retryStartedAt = System.nanoTime()
+            // 再選局でSIは初期化済み。PATだけでなくONIDを解決するSDT actualも再受信する。
+            fixture.ingestClearPmtFacts()
+            check(fixture.owner.awaitTermination(5, TimeUnit.SECONDS))
+            shadowOf(Looper.getMainLooper()).idle()
+            check(unknown.get() == 1)
+            check(fixture.denials.get() > before && fixture.sdk.requested.size == 2)
+            val rejectedAgain =
+                ShadowLog.getLogsForTag(LogTags.TIS).mapNotNull {
+                    it.throwable as? TunerController.SectionOpenDenied
+                }
+            check(rejectedAgain.any { it.pid == pmtPid && it.attemptStartedAtNanos - retryStartedAt >= 0 })
+            fixture.assertFiltersClosed()
+            check(fixture.sdk.fullClosed == 1)
+        }
+    }
+
+    private fun startReturningPmtDenial(fixture: DynamicDenialFixture): CompletableFuture<*> {
+        fixture.old.onRelease()
+        fixture.denyWhileOldTunerHeld()
+        fixture.ingestClearPmtFacts()
+        fixture.drainRefresh()
+        val wait = checkNotNull(fixture.retryWait(expectedDenials = 1))
+        fixture.assertFiltersClosed()
+        return wait
     }
 
     @Test(timeout = 60_000)
     @Config(shadows = [FailureMediaCas::class, FailureCasSession::class])
     fun dynamicEcmDenialRollsBackCasBeforeRetry() {
+        withCasDenialFixture { fixture ->
+            fixture.tune()
+            fixture.ingestEncryptedPmtFacts()
+            prepareCasDenial(fixture, CAS_RETRY_PMT)
+            check(fixture.session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, "audio:${TsPid(0x104)}"))
+            fixture.session.onSetCaptionEnabled(true)
+            selectRetrySubtitle(fixture, null, audioDisabled = false)
+            processCasDenial(fixture)
+            assertDeniedCasPids(listOf(TsPid(0x120)))
+            val wait = checkNotNull(fixture.retryWait(expectedDenials = 1))
+            finishSuccessfulCasRetry(fixture, wait, audioDisabled = false, subtitleDisabled = true)
+        }
+    }
+
+    @Test(timeout = 60_000)
+    @Config(shadows = [FailureMediaCas::class, FailureCasSession::class])
+    fun dynamicEcmAndEmmDenialsRetractTracksAndKeepSelectionAfterRetry() {
+        withCasDenialFixture { fixture ->
+            val tracks = RetryTrackNotifications(fixture.session)
+            fixture.tune()
+            fixture.ingestEncryptedPmtFacts()
+            fixture.ingest(TsPid.CAT, "01b00f0001c1000009040005e130dd2f07f6")
+            prepareCasDenial(fixture, CAS_RETRY_CAPTION_PMT)
+            check(fixture.session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, "audio:${TsPid(0x104)}"))
+            fixture.session.onSetCaptionEnabled(true)
+            val subtitleId = publishRetryCaption(fixture.session, fixture.controller)
+            fixture.drainRefresh()
+            selectRetrySubtitle(fixture, subtitleId, audioDisabled = true)
+            processCasDenial(fixture)
+            assertDeniedCasPids(listOf(TsPid(0x120), TsPid(0x130)))
+            val wait = checkNotNull(fixture.retryWait(expectedDenials = 2))
+            // 旧Sessionの返却前、同じ選局の公開だけ撤回されていることを実通知で検査する。
+            shadowOf(Looper.getMainLooper()).idle()
+            tracks.assertRetracted(subtitleId)
+            fixture.owner.callControl(5_000L) {
+                val wanted =
+                    checkNotNull(
+                        ReflectionHelpers.getField<TunerController.SubtitleIntent?>(
+                            fixture.session,
+                            "selectedSubtitleIntent",
+                        ),
+                    )
+                check(wanted.input == null)
+                val wantedId = TunerSelectionPolicy.trackIdForSubtitle(wanted.stream, wanted.languageId)
+                check(wantedId == subtitleId)
+            }
+            finishSuccessfulCasRetry(fixture, wait, audioDisabled = true, subtitleDisabled = false)
+            // 新PMTに字幕がない場合も旧字幕選択は復活せず、新一覧には映像・音声だけを公開する。
+            shadowOf(Looper.getMainLooper()).idle()
+            tracks.assertRepublishedWithoutSubtitle()
+        }
+    }
+
+    @Test(timeout = 60_000)
+    @Config(shadows = [FailureMediaCas::class, FailureCasSession::class])
+    fun dynamicCasCleanupFailureDoesNotRetry() {
+        withCasDenialFixture { fixture ->
+            fixture.tune()
+            fixture.ingestEncryptedPmtFacts()
+            fixture.ingest(TsPid.CAT, "01b00f0001c1000009040005e130dd2f07f6")
+            prepareCasDenial(fixture, CAS_RETRY_PMT)
+            FailureMediaCas.Faults.pluginFailure = true
+            processCasDenial(fixture)
+            assertDeniedCasPids(listOf(TsPid(0x120), TsPid(0x130)))
+            check(fixture.denials.get() >= 2)
+            check(FailureMediaCas.Faults.pluginCloses >= 1)
+            check(ReflectionHelpers.getField<CompletableFuture<*>?>(fixture.session, "filterRetry") == null)
+            fixture.releaseOldTuner()
+            check(fixture.sdk.requested.size == 1)
+        }
+    }
+
+    @Test(timeout = 60_000)
+    @Config(shadows = [FailureMediaCas::class, FailureCasSession::class])
+    fun dynamicEmmDenialAfterReturnDuringEcmDenialTerminates() {
+        withCasDenialFixture { fixture ->
+            fixture.tune()
+            fixture.ingestEncryptedPmtFacts()
+            fixture.ingest(TsPid.CAT, "01b00f0001c1000009040005e130dd2f07f6")
+            prepareCasDenial(fixture, CAS_RETRY_PMT)
+            val eitPids = ReflectionHelpers.getField<List<TsPid>>(fixture.controller, "requestedEitPids").toSet()
+            // 最初のECMの最終SDK open中に旧Sessionが返却を完了する。後続EMMはそれでも拒否する。
+            val lastEcmAttempt = if (fixture.controller.unopenedSectionPids(eitPids) == eitPids) 1 else 2
+            val unknown = countUnknownNotifications(fixture.session)
+            fixture.sdk.sectionFilterCapacityReached = {
+                if (fixture.denials.incrementAndGet() == lastEcmAttempt) fixture.releaseOldTuner()
+                true
+            }
+            shadowOf(Looper.getMainLooper()).idle()
+            check(fixture.owner.awaitTermination(5, TimeUnit.SECONDS))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertDeniedCasPids(listOf(TsPid(0x120), TsPid(0x130)))
+            check(fixture.denials.get() > lastEcmAttempt && fixture.oldSdk.fullClosed == 1)
+            check(unknown.get() == 1 && fixture.sdk.requested.size == 1 && fixture.sdk.fullClosed == 1)
+        }
+    }
+
+    private fun withCasDenialFixture(action: (DynamicDenialFixture) -> Unit) {
         FailureMediaCas.Faults.reset()
         try {
-            verifyDynamicDenial(returning = true, encrypted = true)
-            FailureMediaCas.Faults.reset()
-            verifyDynamicDenial(returning = true, encrypted = true, emm = true)
-            FailureMediaCas.Faults.reset()
-            verifyDynamicDenial(returning = true, encrypted = true, emm = true, failCleanup = true)
-            FailureMediaCas.Faults.reset()
-            verifyDynamicDenial(returning = true, encrypted = true, emm = true, returnBetweenDenials = true)
+            DynamicDenialFixture().use { fixture ->
+                shadowOf(RuntimeEnvironment.getApplication()).setSystemService(
+                    Context.TV_TUNER_RESOURCE_MGR_SERVICE,
+                    fixture.sdk.resourceManager(),
+                )
+                try {
+                    action(fixture)
+                } finally {
+                    FailureMediaCas.Faults.pluginFailure = false
+                }
+            }
         } finally {
             FailureMediaCas.Faults.reset()
         }
     }
 
-    // 同一の選局fixtureでPMT拒否とCAS拒否・清掃失敗の対照を維持する。
-    @Suppress("LongMethod", "CyclomaticComplexMethod", "LongParameterList")
-    private fun verifyDynamicDenial(
-        returning: Boolean,
-        encrypted: Boolean,
-        emm: Boolean = false,
-        failCleanup: Boolean = false,
-        denyAgain: Boolean = false,
-        returnBetweenDenials: Boolean = false,
+    private fun prepareCasDenial(
+        fixture: DynamicDenialFixture,
+        pmt: String,
     ) {
-        val context = RuntimeEnvironment.getApplication()
-        val provider = ChannelOnlyProvider("dynamic-overlap", ServiceKey(0x7fe0, 0x7fe0, 2))
-        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
-        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        fixture.drainRefresh()
+        check(TsPid(0x101) in ReflectionHelpers.getField<Set<TsPid>>(fixture.controller, "dynamicPmtPids"))
+        check(FailureMediaCas.Faults.creates == 0)
+        fixture.old.onRelease()
+        fixture.denyWhileOldTunerHeld()
+        // program CA descriptorのECM PID 0x120、映像と二つの音声ESの準備済みPMTを更新する。
+        fixture.ingest(TsPid(0x101), pmt)
+        fixture.drainRefresh()
+        // 管理MediaCasのconstructor、同じinstanceの初期容量、Controller通知、Session再評価の順に進める。
+        check(fixture.denials.get() == 0)
+    }
+
+    private fun selectRetrySubtitle(
+        fixture: DynamicDenialFixture,
+        subtitleId: String?,
+        audioDisabled: Boolean,
+    ) {
+        check(fixture.session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, subtitleId))
+        fixture.owner.callControl(5_000L) {
+            // 縮退済みの状態も別の対照で維持する。
+            ReflectionHelpers.setField(fixture.session, "audioFallbackDisabled", audioDisabled)
+            ReflectionHelpers.setField(
+                fixture.session,
+                "dualMonoPresentation",
+                PlaybackPipeline.DualMonoPresentation.SUB,
+            )
+        }
+    }
+
+    private fun processCasDenial(fixture: DynamicDenialFixture) {
+        shadowOf(Looper.getMainLooper()).idle()
+        fixture.controller.currentGeneration()
+        fixture.drainRefresh()
+    }
+
+    private fun finishSuccessfulCasRetry(
+        fixture: DynamicDenialFixture,
+        wait: CompletableFuture<*>,
+        audioDisabled: Boolean,
+        subtitleDisabled: Boolean,
+    ) {
+        check(FailureMediaCas.Faults.creates == 1)
+        check(FailureMediaCas.Faults.pluginCloses == 1)
+        check(FailureMediaCas.Faults.typedRequests.size == 1)
+        check(FailureMediaCas.Faults.sessionCloses == 1)
+        fixture.assertFiltersClosed()
+        fixture.awaitRetry(wait)
+        fixture.owner.callControl(5_000L) {
+            assertRetrySelection(fixture.session, audioDisabled, subtitleDisabled)
+            val presentation =
+                ReflectionHelpers.getField<PlaybackPipeline.DualMonoPresentation>(
+                    fixture.session,
+                    "dualMonoPresentation",
+                )
+            check(presentation == PlaybackPipeline.DualMonoPresentation.SUB)
+        }
+        fixture.ingestEncryptedPmtFacts()
+        fixture.drainRefresh()
+        fixture.ingest(TsPid(0x101), CAS_RETRY_PMT)
+        fixture.drainRefresh()
+        fixture.owner.callControl(5_000L) {
+            assertRetrySelection(fixture.session, audioDisabled, subtitleDisabled)
+        }
+    }
+
+    // 2 Sessionの寿命、SI投入、SDK拒否の注入だけを対照間で共用する。
+    private class DynamicDenialFixture : AutoCloseable {
+        private val context = RuntimeEnvironment.getApplication()
+
+        init {
+            val provider = ChannelOnlyProvider("dynamic-overlap", ServiceKey(0x7fe0, 0x7fe0, 2))
+            provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+            ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        }
+
         val old = MaleicacidLiveSession(context, context, "dynamic-overlap", "old")
         val oldSdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
         val session = MaleicacidLiveSession(context, context, "dynamic-overlap", "new")
         val sdk = checkNotNull(TunerFrontendLeaseTransitionTest.NativeTuner.current)
-        if (encrypted) {
-            shadowOf(context).setSystemService(Context.TV_TUNER_RESOURCE_MGR_SERVICE, sdk.resourceManager())
-        }
-        val oldOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(old, "sessionExecutor")
+        private val oldOwner = ReflectionHelpers.getField<LifecycleSerialExecutor>(old, "sessionExecutor")
         val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
         val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
-        val exerciseCaption = emm && !failCleanup && !returnBetweenDenials
-        val tracks = if (encrypted && exerciseCaption) RetryTrackNotifications(session) else null
-        var selectedCaptionId: String? = null
-        val entered = CountDownLatch(1)
-        val resume = CountDownLatch(1)
+        private val entered = CountDownLatch(1)
+        private val resume = CountDownLatch(1)
         val denials = AtomicInteger()
-        TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
-        try {
+        private var generation = 0L
+
+        fun tune() {
+            TunerFrontendLeaseTransitionTest.NativeTuner.successfulTunes = true
             check(old.onTune(TvContract.buildChannelUri(1L)))
             oldOwner.executeControl {
                 entered.countDown()
@@ -3470,224 +3700,72 @@ class LiveProgramTuneTest {
             check(entered.await(5, TimeUnit.SECONDS))
             check(session.onTune(TvContract.buildChannelUri(2L)))
             owner.callControl(5_000L) { check(sdk.requested.size == 1) }
-            var generation = controller.currentGeneration()
+            generation = controller.currentGeneration()
+        }
 
-            // 対象局のCRC付きPSI/SIを実JNIに投入し、通常のSI更新callbackから必須Filterを要求する。
-            fun ingest(
-                pid: TsPid,
-                hex: String,
-            ) {
-                controller.onSection(pid, hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), generation)
-            }
+        // 対象局のCRC付きPSI/SIを実JNIに投入し、通常のSI更新callbackから必須Filterを要求する。
+        fun ingest(
+            pid: TsPid,
+            hex: String,
+        ) {
+            controller.onSection(pid, hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray(), generation)
+        }
 
-            fun drainRefresh() {
-                repeat(2) {
-                    val drained = CountDownLatch(1)
-                    owner.executeData { drained.countDown() }
-                    check(drained.await(5, TimeUnit.SECONDS))
-                }
-            }
+        fun ingestClearPmtFacts() {
+            ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
+            ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc8007480501000254328edf93e2")
+        }
 
-            fun prepareUserSelection() {
-                check(session.onSelectTrack(TvTrackInfo.TYPE_AUDIO, "audio:${TsPid(0x104)}"))
-                session.onSetCaptionEnabled(true)
-                if (tracks != null) {
-                    selectedCaptionId = publishRetryCaption(session, controller)
-                    drainRefresh()
-                }
-                check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, selectedCaptionId))
-                owner.callControl(5_000L) {
-                    // 縮退済みの状態も別の対照で維持する。
-                    ReflectionHelpers.setField(session, "audioFallbackDisabled", emm)
-                    ReflectionHelpers.setField(
-                        session,
-                        "dualMonoPresentation",
-                        PlaybackPipeline.DualMonoPresentation.SUB,
-                    )
-                }
-            }
+        fun ingestEncryptedPmtFacts() {
+            ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
+            ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc900748050100025432969a883f")
+            ingest(TsPid.NIT, "40b01c7fe0c10000f004fe020300f00b7fe07fe0f0054103000201000231c5")
+        }
 
-            fun verifyReturnBetweenDenials() {
-                val eitPids = ReflectionHelpers.getField<List<TsPid>>(controller, "requestedEitPids").toSet()
-                // 最初のECMの最終SDK open中に旧Sessionが返却を完了する。後続EMMはそれでも拒否する。
-                val lastEcmAttempt = if (controller.unopenedSectionPids(eitPids) == eitPids) 1 else 2
-                val unknown = countUnknownNotifications(session)
-                sdk.sectionFilterCapacityReached = {
-                    if (denials.incrementAndGet() == lastEcmAttempt) {
-                        resume.countDown()
-                        old.releaseAndAwait()
-                    }
-                    true
-                }
-                shadowOf(Looper.getMainLooper()).idle()
-                check(owner.awaitTermination(5, TimeUnit.SECONDS))
-                shadowOf(Looper.getMainLooper()).idle()
-                assertDeniedCasPids(emm)
-                check(denials.get() > lastEcmAttempt && oldSdk.fullClosed == 1)
-                check(unknown.get() == 1 && sdk.requested.size == 1 && sdk.fullClosed == 1)
+        fun drainRefresh() {
+            repeat(2) {
+                val drained = CountDownLatch(1)
+                owner.executeData { drained.countDown() }
+                check(drained.await(5, TimeUnit.SECONDS))
             }
-            if (encrypted) {
-                ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
-                ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc900748050100025432969a883f")
-                ingest(TsPid.NIT, "40b01c7fe0c10000f004fe020300f00b7fe07fe0f0054103000201000231c5")
-                if (emm) ingest(TsPid.CAT, "01b00f0001c1000009040005e130dd2f07f6")
-                drainRefresh()
-                check(TsPid(0x101) in ReflectionHelpers.getField<Set<TsPid>>(controller, "dynamicPmtPids"))
-                check(FailureMediaCas.Faults.creates == 0)
-            }
-            if (returning) old.onRelease()
+        }
+
+        fun denyWhileOldTunerHeld() {
             ShadowLog.clear()
             sdk.sectionFilterCapacityReached = {
                 (oldSdk.fullClosed == 0).also { if (it) denials.incrementAndGet() }
             }
-            if (encrypted) {
-                // program CA descriptorのECM PID 0x120、映像と二つの音声ESの準備済みPMTを更新する。
-                val pmt =
-                    if (tracks == null) {
-                        "02b0220002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000746410bc"
-                    } else {
-                        "02b02f0002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000" +
-                            "06e114f008520131fd030008010c88513d"
-                    }
-                ingest(TsPid(0x101), pmt)
-            } else {
-                ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
-                ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc8007480501000254328edf93e2")
-            }
-            drainRefresh()
-            if (encrypted) {
-                // 管理MediaCasのconstructor、同じinstanceの初期容量、Controller通知、Session再評価の順に進める。
-                check(denials.get() == 0)
-                if (!failCleanup && !returnBetweenDenials) {
-                    prepareUserSelection()
-                }
-                FailureMediaCas.Faults.pluginFailure = failCleanup
-                if (returnBetweenDenials) {
-                    verifyReturnBetweenDenials()
-                    return
-                }
-                shadowOf(Looper.getMainLooper()).idle()
-                controller.currentGeneration()
-                drainRefresh()
-                assertDeniedCasPids(emm)
-            }
-            if (failCleanup) {
-                check(denials.get() >= 2)
-                check(FailureMediaCas.Faults.pluginCloses >= 1)
-                check(ReflectionHelpers.getField<CompletableFuture<*>?>(session, "filterRetry") == null)
-                resume.countDown()
-                old.releaseAndAwait()
+        }
+
+        fun retryWait(expectedDenials: Int): CompletableFuture<*>? =
+            owner.callControl(5_000L) {
+                check(denials.get() >= expectedDenials)
                 check(sdk.requested.size == 1)
-                return
+                ReflectionHelpers.getField<CompletableFuture<*>?>(session, "filterRetry")
             }
-            val wait =
-                owner.callControl(5_000L) {
-                    check(denials.get() >= if (emm) 2 else 1)
-                    check(sdk.requested.size == 1)
-                    ReflectionHelpers.getField<CompletableFuture<*>?>(session, "filterRetry")
-                }
-            check((wait != null) == returning)
-            if (tracks != null) {
-                // 旧Sessionの返却前、同じ選局の公開だけ撤回されていることを実通知で検査する。
-                shadowOf(Looper.getMainLooper()).idle()
-                tracks.assertRetracted(checkNotNull(selectedCaptionId))
-                owner.callControl(5_000L) {
-                    val wanted =
-                        checkNotNull(
-                            ReflectionHelpers.getField<TunerController.SubtitleIntent?>(
-                                session,
-                                "selectedSubtitleIntent",
-                            ),
-                        )
-                    check(wanted.input == null)
-                    val wantedId = TunerSelectionPolicy.trackIdForSubtitle(wanted.stream, wanted.languageId)
-                    check(wantedId == selectedCaptionId)
-                }
-            }
-            if (encrypted) {
-                check(FailureMediaCas.Faults.creates == 1)
-                check(FailureMediaCas.Faults.pluginCloses == 1)
-                check(FailureMediaCas.Faults.typedRequests.size == 1)
-                check(FailureMediaCas.Faults.sessionCloses == 1)
-            } else if (!returning) {
-                check(TsPid(0x101) in ReflectionHelpers.getField<Set<TsPid>>(controller, "failedDynamicPmtPids"))
-            }
-            if (returning) {
-                check(sdk.filters.all { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1 })
-            }
+
+        fun assertFiltersClosed() {
+            check(sdk.filters.all { Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1 })
+        }
+
+        fun releaseOldTuner() {
             resume.countDown()
             old.releaseAndAwait()
-            if (returning) {
-                check(checkNotNull(wait).get(1, TimeUnit.SECONDS) == true)
-                owner.callControl(5_000L) {
-                    check(sdk.requested.size == 2)
-                    check(controller.currentGeneration() != generation)
-                    if (encrypted) {
-                        assertRetrySelection(session, emm, subtitleDisabled = tracks == null)
-                        val presentation =
-                            ReflectionHelpers.getField<PlaybackPipeline.DualMonoPresentation>(
-                                session,
-                                "dualMonoPresentation",
-                            )
-                        check(presentation == PlaybackPipeline.DualMonoPresentation.SUB)
-                    }
-                }
-                if (encrypted) {
-                    generation = controller.currentGeneration()
-                    ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
-                    ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc900748050100025432969a883f")
-                    ingest(TsPid.NIT, "40b01c7fe0c10000f004fe020300f00b7fe07fe0f0054103000201000231c5")
-                    drainRefresh()
-                    ingest(TsPid(0x101), "02b0220002c10000e102f00609040005e1201be102f0000fe103f0000fe104f000746410bc")
-                    drainRefresh()
-                    owner.callControl(5_000L) {
-                        assertRetrySelection(session, emm, subtitleDisabled = tracks == null)
-                    }
-                }
-                if (denyAgain) {
-                    generation = controller.currentGeneration()
-                    val unknown = countUnknownNotifications(session)
-                    val before = denials.get()
-                    val pmtPid = TsPid(0x101)
-                    owner.callControl(5_000L) {
-                        check(pmtPid in ReflectionHelpers.getField<Set<TsPid>>(session, "retryPendingPids"))
-                    }
-                    sdk.sectionFilterCapacityReached = {
-                        denials.incrementAndGet()
-                        true
-                    }
-                    val retryStartedAt = System.nanoTime()
-                    // 再選局でSIは初期化済み。PATだけでなくONIDを解決するSDT actualも再受信する。
-                    ingest(TsPid.PAT, "00b00d7fe0c100000002e1013d78e5a3")
-                    ingest(TsPid.SDT_BAT, "42f0187fe0c100007fe0000002fc8007480501000254328edf93e2")
-                    check(owner.awaitTermination(5, TimeUnit.SECONDS))
-                    shadowOf(Looper.getMainLooper()).idle()
-                    check(unknown.get() == 1)
-                    check(denials.get() > before && sdk.requested.size == 2)
-                    val rejectedAgain =
-                        ShadowLog.getLogsForTag(LogTags.TIS).mapNotNull {
-                            it.throwable as? TunerController.SectionOpenDenied
-                        }
-                    check(rejectedAgain.any { it.pid == pmtPid && it.attemptStartedAtNanos - retryStartedAt >= 0 })
-                    check(
-                        sdk.filters.all {
-                            Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(it).closes == 1
-                        },
-                    )
-                    check(sdk.fullClosed == 1)
-                }
-            } else {
-                owner.callControl(5_000L) { check(sdk.requested.size == 1) }
+        }
+
+        fun awaitRetry(wait: CompletableFuture<*>) {
+            releaseOldTuner()
+            check(wait.get(1, TimeUnit.SECONDS) == true)
+            owner.callControl(5_000L) {
+                check(sdk.requested.size == 2)
+                val nextGeneration = controller.currentGeneration()
+                check(nextGeneration != generation)
+                generation = nextGeneration
             }
-            if (tracks != null) {
-                // 新PMTに字幕がない場合も旧字幕選択は復活せず、新一覧には映像・音声だけを公開する。
-                shadowOf(Looper.getMainLooper()).idle()
-                tracks.assertRepublishedWithoutSubtitle()
-            }
-        } finally {
-            FailureMediaCas.Faults.pluginFailure = false
-            resume.countDown()
-            old.releaseAndAwait()
+        }
+
+        override fun close() {
+            releaseOldTuner()
             session.releaseAndAwait()
         }
     }
@@ -3771,12 +3849,12 @@ class LiveProgramTuneTest {
         check(ReflectionHelpers.getField<Boolean>(session, "subtitleExplicitlyDisabled") == subtitleDisabled)
     }
 
-    private fun assertDeniedCasPids(emm: Boolean) {
+    private fun assertDeniedCasPids(pids: List<TsPid>) {
         val denied =
             ShadowLog
                 .getLogsForTag(LogTags.TIS)
                 .mapNotNull { it.throwable as? TunerController.SectionOpenDenied }
-        for (pid in if (emm) listOf(TsPid(0x120), TsPid(0x130)) else listOf(TsPid(0x120))) {
+        for (pid in pids) {
             check(denied.any { it.message?.endsWith("pid=$pid") == true })
         }
     }
