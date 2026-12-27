@@ -240,13 +240,19 @@ fn recording_dispatches_each_index_once_and_delay_starts_with_first_index() {
     }
 }
 
-fn video_pes(packet_length: u16, pts: Option<u8>) -> Vec<u8> {
+fn video_pes(packet_length: u16, pts: Option<u64>) -> Vec<u8> {
     let [hi, lo] = packet_length.to_be_bytes();
     let mut header = vec![0, 0, 1, 0xe0, hi, lo, 0x80, 0, 0];
     if let Some(pts) = pts {
         header[7] = 0x80;
         header[8] = 5;
-        header.extend([0x21, 0, 1, 0, 1 | (pts << 1)]);
+        header.extend([
+            0x21 | (((pts >> 30) as u8 & 7) << 1),
+            (pts >> 22) as u8,
+            1 | (((pts >> 15) as u8 & 0x7f) << 1),
+            (pts >> 7) as u8,
+            1 | ((pts as u8 & 0x7f) << 1),
+        ]);
     }
     header
 }
@@ -793,6 +799,98 @@ fn recording_avc_pts_survives_every_access_unit_split() {
         );
         assert!(demux.take_ready_filter_events().unwrap().is_empty());
         assert_eq!(host_ci_queue_snapshots()[1], recorded, "split={split}");
+    }
+}
+
+// FFmpeg mpeg2video (-g 1 -bf 0), 32×32黒画像25fpsのI picture。
+// sequence extension / GOP / picture extension / 2 slicesを含み、4画像を復号確認した。
+const MPEG2_I_FRAME: [u8; 75] = [
+    0, 0, 1, 0xb3, 2, 0, 0x20, 0x13, 0xff, 0xff, 0xe0, 0x18, 0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1, 0, 0,
+    0, 0, 1, 0xb8, 0, 8, 0, 0x40, 0, 0, 1, 0, 0, 0x0f, 0xff, 0xf8, 0, 0, 1, 0xb5, 0x8f, 0xff, 0xf3,
+    0x41, 0x80, 0, 0, 1, 1, 0x13, 0xf8, 0x7d, 0x29, 0x48, 0x8b, 0x94, 0xa5, 0x22, 0x20, 0, 0, 1, 2,
+    0x13, 0xf8, 0x7d, 0x29, 0x48, 0x8b, 0x94, 0xa5, 0x22, 0x20,
+];
+
+#[test]
+fn recording_mpeg2_pts_uses_picture_start_across_pes_boundaries() {
+    let _guard = QUEUE_REGISTRY_TEST_LOCK.lock().unwrap();
+    let mut es = Vec::new();
+    for frame in 0..4 {
+        let mut data = MPEG2_I_FRAME;
+        // GOP time_codeのpicture countを進める。
+        data[28] = frame / 2;
+        data[29] = 0x40 | ((frame & 1) << 7);
+        es.extend(data);
+    }
+    let frame_len = MPEG2_I_FRAME.len();
+    let picture_start = 30;
+    // 2枚目のsequence/GOPを前PESへ移動する全条件、および1枚目のpicture startを
+    // PES境界で分割する条件。PTSはpicture startの先頭があるPESに置く。
+    for split in
+        (frame_len..=frame_len + picture_start).chain(picture_start + 1..=picture_start + 5)
+    {
+        for bounded in [false, true] {
+            let mut demux = record_demux(RecordIndexSettings {
+                ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                sc_index_type: RECORD_SC_TYPE_SC,
+                sc_index_mask: 1 | 8,
+            });
+            let bounds = [0, split, frame_len * 2, frame_len * 3, es.len()];
+            let pts = [129_600, 133_200, 136_800, 140_400];
+            let mut observed = Vec::new();
+            let mut recorded = Vec::new();
+            for (cc, range) in bounds.windows(2).enumerate() {
+                let body = &es[range[0]..range[1]];
+                let mut pes = video_pes(
+                    if bounded { (8 + body.len()) as u16 } else { 0 },
+                    Some(pts[cc]),
+                );
+                pes.extend_from_slice(body);
+                let packet = payload_packet(cc as u8, true, &pes);
+                observed.extend(record_events(&mut demux, &packet));
+                recorded.extend(packet);
+            }
+            // 各picture startのES位置を、その先頭バイトがある録画TSの物理位置へ独立に写す。
+            let image_offset = |frame: usize, start: usize| {
+                let absolute = frame * frame_len + start;
+                let packet = bounds
+                    .windows(2)
+                    .position(|range| (range[0]..range[1]).contains(&absolute))
+                    .unwrap();
+                ((packet + 1) * 188 - (bounds[packet + 1] - absolute)) as i64
+            };
+            assert_eq!(
+                observed
+                    .iter()
+                    .filter(|event| event.sc_index_mask_bits == 1)
+                    .map(|event| (event.byte_number, event.pts))
+                    .collect::<Vec<_>>(),
+                (0..4)
+                    .map(|frame| (image_offset(frame, picture_start), pts[frame] as i64))
+                    .collect::<Vec<_>>(),
+                "split={split}, bounded={bounded}"
+            );
+            assert_eq!(
+                observed
+                    .iter()
+                    .filter(|event| event.sc_index_mask_bits == 8)
+                    .map(|event| event.byte_number)
+                    .collect::<Vec<_>>(),
+                (0..4)
+                    .map(|frame| image_offset(frame, 0))
+                    .collect::<Vec<_>>(),
+                "sequence index split={split}, bounded={bounded}"
+            );
+            assert_eq!(
+                observed
+                    .iter()
+                    .filter(|event| event.ts_index_mask != 0)
+                    .map(|event| event.pts)
+                    .collect::<Vec<_>>(),
+                pts.map(|value| value as i64)
+            );
+            assert_eq!(host_ci_queue_snapshots()[1], recorded);
+        }
     }
 }
 

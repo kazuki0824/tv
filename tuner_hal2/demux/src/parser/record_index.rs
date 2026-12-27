@@ -380,6 +380,11 @@ impl RecordEventState {
                     return None;
                 }
                 if !picture {
+                    // H.222.0 2.4.3.7: H.262の時刻対応はpicture startで決まる。
+                    // sequence索引は同じPESの明示PTSを参照できるが、旧AU開始とはみなさない。
+                    if sc_index_type == RECORD_SC_TYPE_SC {
+                        return (nal.first() == Some(&0xb3)).then_some(anchor.pts).flatten();
+                    }
                     anchor.boundary_seen |= is_access_unit_marker(sc_index_type, nal);
                     return anchor.boundary_seen.then_some(anchor.pts).flatten();
                 }
@@ -687,7 +692,6 @@ fn is_picture_code(sc_index_type: i32, nal: &[u8]) -> bool {
 
 fn is_access_unit_marker(sc_index_type: i32, nal: &[u8]) -> bool {
     match sc_index_type {
-        RECORD_SC_TYPE_SC => nal.first() == Some(&0xb3),
         // AUD/SPS/PPSが先行する製品AVCのVCL境界。first_mb単独は境界と認定しない。
         RECORD_SC_TYPE_SC_AVC => nal
             .first()

@@ -1,3 +1,8 @@
+# 2026-12-27 MPEG-2 picture startのPES時刻対応を是正する（#344）
+
+- H.222.0 §2.4.3.7に従いH.262のsequence headerを前PES内のAU開始根拠としない。sequence索引と同一PES内での明示PTSの参照は維持し、picture start code先頭位置で画像PTSを対応させる。
+- 復号確認済みMPEG-2 I画像のsequence/GOP移動とpicture start分割、実録画FMQ、既存AVC等の索引をホスト試験で検査する。製品Soong、実機VTSは未確認。
+
 # 2026-12-27 TS再送と録画ESの境界を是正する（#344）
 
 - 同一PIDの別packetと一回の再送認識で再送候補を消し、次期待CCは維持する。有効PCRだけが更新された再送は組立を抑止したまま時計観測に通す。
