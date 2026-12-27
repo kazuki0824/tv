@@ -4,6 +4,7 @@
 package com.maleicacid.tvinput.tis
 
 import android.media.tv.tuner.filter.Filter
+import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.SectionEvent
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.SectionIngestController
@@ -18,6 +19,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
@@ -46,6 +48,24 @@ class TunerSectionSourceDiagnosticTest {
 
     @Test
     fun oldGenerationCannotIncrementInputDeliveryLoss() = checkDeliveryLoss(retune = true)
+
+    @Test
+    fun queuedSdkDeliveryFromReplacedFilterCannotReachSi() = checkQueuedSdkDelivery(retune = false)
+
+    @Test
+    fun queuedSdkDeliveryFromOldGenerationCannotReachSi() = checkQueuedSdkDelivery(retune = true)
+
+    private fun checkQueuedSdkDelivery(retune: Boolean) {
+        Fixture(retune).use { fixture ->
+            fixture.replaceAfterQueuedSdkDelivery(retune)
+            fixture.awaitData()
+            check("sdtActualRead=0" in fixture.ingest.sdtDeliveryDiagnostic())
+            check(fixture.ingest.inputDeliveryLossCount == 0)
+            fixture.sdkCurrentDelivery()
+            fixture.awaitData()
+            check("sdtActualRead=1" in fixture.ingest.sdtDeliveryDiagnostic())
+        }
+    }
 
     private fun checkEvents(retune: Boolean) {
         Fixture(retune).use { fixture ->
@@ -127,6 +147,47 @@ class TunerSectionSourceDiagnosticTest {
             current = source()
             check(stale.filter !== current.filter)
             check((stale.generation != current.generation) == retune)
+        }
+
+        fun replaceAfterQueuedSdkDelivery(retune: Boolean) {
+            executor
+                .submitControl {
+                    val queuedBefore = executor.queue.size
+                    sdkDelivery(source())
+                    check(executor.queue.size == queuedBefore + 1)
+                    if (retune) {
+                        val candidate =
+                            ScanCandidate(
+                                ChannelRecord.DELIVERY_SYSTEM_ISDB_T,
+                                FrequencyHz(473_142_857L),
+                                displayChannel = "13",
+                            )
+                        check(controller.tuneForScan(candidate).success)
+                    } else {
+                        controller.closeSectionFilter(pid)
+                        check(controller.openSectionFilter(pid).isOpen)
+                    }
+                }.get(5, TimeUnit.SECONDS)
+        }
+
+        fun sdkCurrentDelivery() = sdkDelivery(source())
+
+        private fun sdkDelivery(source: Source) {
+            val bytes = byteArrayOf(0x42, 0, 0)
+            Shadow.extract<TunerFrontendLeaseTransitionTest.NativeFilter>(source.filter).offer(bytes)
+            val event =
+                ReflectionHelpers.callConstructor(
+                    SectionEvent::class.java,
+                    ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                    ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                    ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, bytes.size.toLong()),
+                )
+            ReflectionHelpers.callInstanceMethod<Unit>(
+                source.filter,
+                "onFilterEvent",
+                ReflectionHelpers.ClassParameter.from(Array<FilterEvent>::class.java, arrayOf<FilterEvent>(event)),
+            )
         }
 
         private fun source(): Source {

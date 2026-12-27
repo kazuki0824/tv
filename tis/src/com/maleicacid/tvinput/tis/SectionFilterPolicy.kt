@@ -144,17 +144,15 @@ object SectionFilterPolicy {
 
     const val MAX_SECTION_EVENT_BYTES = 4096L
 
-    enum class ReadDecision { INGEST, SHORT_READ, READ_ERROR, STALE_SOURCE }
+    enum class ReadDecision { INGEST, SHORT_READ, READ_ERROR }
 
     enum class DataLengthDecision { ACCEPT, MALFORMED, OVERSIZED }
 
     fun readDecision(
         expected: Int,
         actual: Int,
-        sourceIsCurrent: Boolean,
     ): ReadDecision =
         when {
-            !sourceIsCurrent -> ReadDecision.STALE_SOURCE
             expected <= 0 -> ReadDecision.READ_ERROR
             actual == expected -> ReadDecision.INGEST
             actual > 0 -> ReadDecision.SHORT_READ
