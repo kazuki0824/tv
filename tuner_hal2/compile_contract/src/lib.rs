@@ -45,4 +45,6 @@ fn worker_reaper_reservation_is_opaque_single_use_contract() {
 
     let _: fn(&Queue, Reservation) -> Result<(), HalError> = release_by_value;
     let _: fn(&Queue, Reservation) -> Result<Update, HalError> = transfer_by_value;
+    let _: fn(&Queue, &u32) -> Result<Option<u32>, HalError> = Queue::pending_value;
+    let _: fn(&mut Reservation, u32) -> Result<(), HalError> = Reservation::update_group_value;
 }

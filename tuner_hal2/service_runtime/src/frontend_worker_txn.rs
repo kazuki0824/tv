@@ -682,8 +682,7 @@ pub(crate) struct FrontendWorkerReaperHandle {
 enum FrontendWorkerReaperPendingState {
     NotPending,
     CleanupOnly,
-    Replacement(FrontendWorkerKind),
-    CancelledReplacement(u64),
+    Replacement(FrontendWorkerKind, u64),
 }
 
 impl core::fmt::Debug for FrontendWorkerReaperHandle {
@@ -730,15 +729,16 @@ impl FrontendWorkerReaperHandle {
         &self,
         frontend_id: i32,
         replacement_kind: FrontendWorkerKind,
+        generation: u64,
     ) -> Result<FrontendWorkerReplacementReservation, HalError> {
         self.runtime.reserve_pending([
             (
                 (frontend_id, FrontendWorkerKind::Tune),
-                FrontendWorkerReaperPendingState::Replacement(replacement_kind),
+                FrontendWorkerReaperPendingState::Replacement(replacement_kind, generation),
             ),
             (
                 (frontend_id, FrontendWorkerKind::Scan),
-                FrontendWorkerReaperPendingState::Replacement(replacement_kind),
+                FrontendWorkerReaperPendingState::Replacement(replacement_kind, generation),
             ),
         ])
     }
@@ -891,32 +891,32 @@ fn mark_frontend_replacement_wait_failure(
                     error,
                 );
             }
-            let mark = if cleanup_generation == generation {
-                guard
-                    .frontend_txn()
-                    .mark_frontend_worker_stop_pending_failure(
-                        target.frontend_id(),
-                        generation,
-                        public_error.clone(),
-                    )
-            } else {
-                // 同種stopが確定した世代を回収専用予約へ承継する。
-                guard
-                    .query()
-                    .frontend_runtime_snapshot(target.frontend_id())
-                    .and_then(|snapshot| {
-                        if snapshot.generation == cleanup_generation
-                            && snapshot.live_reader_descriptor.is_none()
-                        {
-                            Ok(())
-                        } else {
-                            Err(HalError::internal(
-                                HalInternalKind::InvariantViolation,
-                                "cancelled frontend replacement fence changed before transfer",
-                            ))
-                        }
-                    })
-            };
+            // 予約所有者が保持する開始世代と正規stopで確定したFrontend世代を照合する。
+            // 予約は開始・closeを遮断しているため、次のfenceだけが一致する取消世代。
+            let mark = guard
+                .query()
+                .frontend_runtime_snapshot(target.frontend_id())
+                .and_then(|snapshot| {
+                    if snapshot.generation == generation {
+                        guard
+                            .frontend_txn()
+                            .mark_frontend_worker_stop_pending_failure(
+                                target.frontend_id(),
+                                generation,
+                                public_error.clone(),
+                            )
+                    } else if generation.checked_add(1) == Some(snapshot.generation)
+                        && snapshot.live_reader_descriptor.is_none()
+                    {
+                        cleanup_generation = snapshot.generation;
+                        Ok(())
+                    } else {
+                        Err(HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "cancelled frontend replacement fence changed before transfer",
+                        ))
+                    }
+                });
             if let Err(mark_error) = mark {
                 guard.mark_service_critical();
                 public_error = compose_frontend_cleanup_error(
@@ -7221,12 +7221,16 @@ fn stop_frontend_object_without_join(
     )?;
     let (frontend_id, _) =
         resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
-    let pending_group = reaper.runtime.observe_group(&(frontend_id, kind))?;
-    if let Some(observed) = &pending_group {
-        if *observed.value() != FrontendWorkerReaperPendingState::Replacement(kind) {
-            return Ok(());
+    let replacement_generation = match reaper.pending_state(frontend_id, kind)? {
+        FrontendWorkerReaperPendingState::NotPending => None,
+        FrontendWorkerReaperPendingState::CleanupOnly => return Ok(()),
+        FrontendWorkerReaperPendingState::Replacement(replacement_kind, generation)
+            if replacement_kind == kind =>
+        {
+            Some(generation)
         }
-    }
+        FrontendWorkerReaperPendingState::Replacement(_, _) => return Ok(()),
+    };
     #[cfg(test)]
     if let Some((ready, proceed)) =
         STOP_AFTER_PENDING_LOOKUP.with(|barrier| barrier.borrow_mut().take())
@@ -7237,7 +7241,12 @@ fn stop_frontend_object_without_join(
     let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
     // Idleに移った直後も現世代の別種ワーカーは終端通知・後片付けを行い得る。
     // 種別・世代の照合から停止対象の世代遮断まで同じ状態ロックで確定する。
-    if pending_group.is_none() {
+    if let Some(generation) = replacement_generation {
+        // 既に取り消した開始世代を再びfenceしない。予約には変更権限を取得しない。
+        if snapshot.generation != generation {
+            return Ok(());
+        }
+    } else {
         let other_kind = match kind {
             FrontendWorkerKind::Tune => FrontendWorkerKind::Scan,
             FrontendWorkerKind::Scan => FrontendWorkerKind::Tune,
@@ -7285,14 +7294,8 @@ fn stop_frontend_object_without_join(
     guard
         .frontend_txn()
         .fence_frontend_worker_replacement_generation(frontend_id, generation)?;
-    if let Some(observed) = pending_group {
-        // 同じ状態ロック内で照合した予約だけに取消世代を確定する。
-        if let Err(error) = observed.compare_and_update(
-            FrontendWorkerReaperPendingState::CancelledReplacement(generation),
-        ) {
-            guard.mark_service_critical();
-            return Err(error);
-        }
+    if replacement_generation.is_some() {
+        // 取消はFrontendの世代遮断だけで確定する。旧workerの予約は所有者に残す。
         let boundary_result = match kind {
             FrontendWorkerKind::Tune => guard
                 .frontend_txn()
@@ -8884,7 +8887,7 @@ mod scan_contract_tests {
                         .frontend_runtime_snapshot(frontend_id)
                         .unwrap(),
                     reaper
-                        .reserve_replacement(frontend_id, replacement)
+                        .reserve_replacement(frontend_id, replacement, generation)
                         .unwrap(),
                 )
             };
@@ -8908,6 +8911,20 @@ mod scan_contract_tests {
             assert!(after.generation > before.generation);
             assert!(after.live_reader_descriptor.is_none());
             assert!(reaper.has_pending_frontend(frontend_id).unwrap());
+            assert_eq!(
+                reaper.pending_state(frontend_id, replacement).unwrap(),
+                FrontendWorkerReaperPendingState::Replacement(replacement, before.generation)
+            );
+            stop_operation_for_test(&runtime, object_id, object_generation, replacement).unwrap();
+            assert_eq!(
+                runtime
+                    .lock()
+                    .unwrap()
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id)
+                    .unwrap(),
+                after
+            );
             reaper.release_replacement_reservation(reservation).unwrap();
         }
     }
@@ -9292,7 +9309,7 @@ mod scan_contract_tests {
         ));
         let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
         for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
-            let reservation = reaper.reserve_replacement(7, kind).unwrap();
+            let reservation = reaper.reserve_replacement(7, kind, 0).unwrap();
             let budget = Duration::from_millis(
                 runtime
                     .lock()
@@ -9307,7 +9324,7 @@ mod scan_contract_tests {
             ));
             assert!(started.elapsed() < Duration::from_secs(1));
             assert!(reaper.has_pending_frontend(7).unwrap());
-            assert!(reaper.reserve_replacement(7, kind).is_err());
+            assert!(reaper.reserve_replacement(7, kind, 0).is_err());
             reaper.release_replacement_reservation(reservation).unwrap();
             assert!(reaper
                 .wait_until_frontend_released(7, Duration::ZERO)
@@ -10805,7 +10822,8 @@ mod scan_contract_tests {
                             let _guard = runtime.lock().unwrap();
                             reaper.pending_state(frontend_id.0, replacement).unwrap()
                         };
-                        if pending == FrontendWorkerReaperPendingState::Replacement(replacement) {
+                        if pending == FrontendWorkerReaperPendingState::Replacement(replacement, 1)
+                        {
                             break;
                         }
                         assert!(
@@ -10823,7 +10841,7 @@ mod scan_contract_tests {
                     assert_eq!(
                         reaper.pending_state(frontend_id.0, replacement).unwrap(),
                         if cleanup_failed {
-                            FrontendWorkerReaperPendingState::Replacement(replacement)
+                            FrontendWorkerReaperPendingState::Replacement(replacement, 1)
                         } else {
                             FrontendWorkerReaperPendingState::NotPending
                         }
@@ -10852,7 +10870,7 @@ mod scan_contract_tests {
                         ));
                         assert_eq!(
                             reaper.pending_state(frontend_id.0, replacement).unwrap(),
-                            FrontendWorkerReaperPendingState::Replacement(replacement)
+                            FrontendWorkerReaperPendingState::Replacement(replacement, 1)
                         );
                     }
                     stop_resume_tx.send(()).unwrap();
@@ -11099,7 +11117,7 @@ mod scan_contract_tests {
                     .frontend_worker_cleanup_diagnostic_sink();
                 let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
                 let reservation = reaper
-                    .reserve_replacement(frontend_id.0, replacement_kind)
+                    .reserve_replacement(frontend_id.0, replacement_kind, 1)
                     .unwrap();
                 transfer_frontend_replacement_wait_failure(
                     &runtime,
@@ -11275,7 +11293,7 @@ mod scan_contract_tests {
         )
         .unwrap();
         let reservation = reaper
-            .reserve_replacement(frontend_id, FrontendWorkerKind::Tune)
+            .reserve_replacement(frontend_id, FrontendWorkerKind::Tune, generation)
             .unwrap();
         let replacement_error = HalError::Unsupported("replacement was already rejected");
         let result = transfer_frontend_replacement_wait_failure(
