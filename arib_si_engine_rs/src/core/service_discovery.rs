@@ -610,6 +610,7 @@ pub struct ServiceDiscoveryEngine {
     transports: BTreeMap<(u16, u16), DiscoveredTransport>,
     services: BTreeMap<ServiceKey, DiscoveredService>,
     unresolved_pmts_by_pat: BTreeMap<(u16, u16, u16), PendingPmtInfo>,
+    pmts_invalidated_by_pat: BTreeSet<(u16, u16, u16)>,
     pending_pmts: BTreeMap<(u16, u16, u16, u16), PendingPmtInfo>,
     cat_ca: CatCaMetadata,
     malformed_ca_descriptor_diagnostics: Vec<MalformedCaDescriptorDiagnostic>,
@@ -625,7 +626,7 @@ impl ServiceDiscoveryEngine {
         match section.first().copied() {
             Some(0x00) if pid == 0x0000 => self.parse_pat(section),
             Some(0x02) if self.pat_programs.values().any(|p| *p == pid) => {
-                self.parse_pmt(pid, section)
+                self.parse_pmt(pid, section, false)
             }
             Some(0x01) if pid == 0x0001 => self.parse_cat(section),
             Some(0x40 | 0x41) if pid == 0x0010 => self.parse_nit(section, false),
@@ -736,20 +737,30 @@ impl ServiceDiscoveryEngine {
                 });
             }
             (0x0000, 0x00) => {
-                self.pat_programs.clear();
-                self.unresolved_pmts_by_pat.clear();
-                self.pending_pmts.clear();
-                for service in self.services.values_mut() {
+                self.retain_current_pmt_recovery_targets(table_extension);
+                self.pmts_invalidated_by_pat
+                    .extend(self.unresolved_pmts_by_pat.iter().filter_map(|(key, pmt)| {
+                        (key.0 == table_extension && pmt.pmt_parsed).then_some(*key)
+                    }));
+                self.pat_programs
+                    .retain(|(tsid, _), _| *tsid != table_extension);
+                self.unresolved_pmts_by_pat
+                    .retain(|(tsid, _, _), _| *tsid != table_extension);
+                self.pending_pmts
+                    .retain(|(_, tsid, _, _), _| *tsid != table_extension);
+                for service in self
+                    .services
+                    .values_mut()
+                    .filter(|service| service.transport_stream_id == table_extension)
+                {
                     service.pmt_pid = None;
-                    service.pmt_parsed = false;
-                    service.pcr_pid = None;
-                    service.streams.clear();
-                    service.program_ca_descriptors.clear();
-                    service.es_ca_descriptors.clear();
+                    Self::clear_pmt_state(service);
                 }
             }
             (_, 0x02) => {
                 let program_number = table_extension;
+                self.pmts_invalidated_by_pat
+                    .retain(|(_, sid, pmt_pid)| *sid != program_number || *pmt_pid != pid);
                 let affected_tsids: BTreeSet<u16> = self
                     .pat_programs
                     .iter()
@@ -1053,7 +1064,24 @@ impl ServiceDiscoveryEngine {
         dedup_malformed_ca_diagnostics(&mut self.malformed_ca_descriptor_diagnostics);
     }
 
-    fn parse_pmt(&mut self, pid: u16, section: &[u8]) {
+    fn retain_current_pmt_recovery_targets(&mut self, tsid: u16) {
+        self.pmts_invalidated_by_pat
+            .retain(|&(target_tsid, sid, pid)| {
+                target_tsid != tsid || self.pat_programs.get(&(tsid, sid)) == Some(&pid)
+            });
+    }
+
+    fn has_pmt_recovery_target(&self, pid: u16, sid: u16) -> bool {
+        self.pmts_invalidated_by_pat
+            .iter()
+            .any(|&(tsid, target_sid, target_pid)| {
+                target_sid == sid
+                    && target_pid == pid
+                    && self.pat_programs.get(&(tsid, sid)) == Some(&pid)
+            })
+    }
+
+    fn parse_pmt(&mut self, pid: u16, section: &[u8], reacquire_only: bool) {
         if section.len() < 12 {
             return;
         }
@@ -1156,10 +1184,18 @@ impl ServiceDiscoveryEngine {
             .pat_programs
             .iter()
             .filter_map(|((tsid, pat_service_id), pmt_pid)| {
-                (*pat_service_id == service_id && *pmt_pid == pid).then_some(*tsid)
+                (*pat_service_id == service_id
+                    && *pmt_pid == pid
+                    && (!reacquire_only
+                        || self
+                            .pmts_invalidated_by_pat
+                            .contains(&(*tsid, service_id, pid))))
+                .then_some(*tsid)
             })
             .collect();
         for tsid in &candidate_tsids {
+            self.pmts_invalidated_by_pat
+                .remove(&(*tsid, service_id, pid));
             self.unresolved_pmts_by_pat
                 .insert((*tsid, service_id, pid), pending.clone());
         }
@@ -1693,23 +1729,12 @@ impl ServiceDiscoveryCollector {
                         {
                             self.engine.invalidate_table(pid, 0x02, extension);
                         } else if !malformed
-                            && self
-                                .engine
-                                .pat_programs
-                                .iter()
-                                .any(|(&(tsid, sid), &mapped_pid)| {
-                                    sid == extension
-                                        && mapped_pid == pid
-                                        && !self
-                                            .engine
-                                            .unresolved_pmts_by_pat
-                                            .contains_key(&(tsid, sid, pid))
-                                })
+                            && self.engine.has_pmt_recovery_target(pid, extension)
                             && self.has_complete_pmt_section(pid, extension, section)
                         {
                             // PAT改版でPMTの意味factだけが失効した場合は、現PATで対応する
                             // 同一完成版の再送から再構築する。版・同版矛盾のtracker証拠は保持する。
-                            self.engine.push_section(pid, section);
+                            self.engine.parse_pmt(pid, section, true);
                             return true;
                         }
                     }
@@ -1743,6 +1768,12 @@ impl ServiceDiscoveryCollector {
             }
         } else {
             self.engine.push_section(pid, section);
+            if pid == 0 && section[0] == 0 {
+                let tsid = u16::from_be_bytes([section[3], section[4]]);
+                if self.table_complete_for_extension(0, 0, tsid) {
+                    self.engine.retain_current_pmt_recovery_targets(tsid);
+                }
+            }
         }
         true
     }
@@ -7687,6 +7718,71 @@ mod current_version_tests {
         assert!(!parsed(&collector));
         collector.push_section(0x101, &pmt(0xc5, 0x15));
         assert!(parsed(&collector));
+    }
+
+    #[test]
+    fn identical_pmt_recovery_is_limited_to_previously_parsed_pat_correspondence() {
+        let pat = |tsid: u16, version, pid| {
+            let [hi, lo] = tsid.to_be_bytes();
+            section_with_crc(vec![0, 0xb0, 13, hi, lo, version, 0, 0, 0, 1, 0xe1, pid])
+        };
+        let sdt = |tsid: u16| {
+            let [hi, lo] = tsid.to_be_bytes();
+            section_with_crc(vec![
+                0x42, 0xf0, 0x18, hi, lo, 0xc1, 0, 0, hi, lo, 0, 0, 1, 0xfc, 0x80, 7, 0x48, 5, 2,
+                0, 2, b'T', b'1',
+            ])
+        };
+        let pmt = |pcr| section_with_crc(vec![2, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0xe1, pcr, 0xf0, 0]);
+        let pcr = |collector: &ServiceDiscoveryCollector, tsid| {
+            let state = collector.state();
+            let service = state
+                .snapshot
+                .services
+                .iter()
+                .find(|service| service.transport_stream_id == tsid)
+                .unwrap();
+            assert_eq!(service.pmt_parsed, service.pcr_pid.is_some());
+            service.pcr_pid
+        };
+        for (a, b) in [(0x7fe0, 0x7fe1), (0x7fe1, 0x7fe0)] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.push_section(0, &pat(a, 0xc1, 1));
+            collector.push_section(0x11, &sdt(a));
+            collector.push_section(0x101, &pmt(2));
+            assert_eq!(pcr(&collector, a), Some(0x102));
+            collector.push_section(0, &pat(b, 0xc1, 1));
+            collector.push_section(0x11, &sdt(b));
+            assert_eq!(pcr(&collector, b), None);
+            assert!(!collector.push_section_at(0x101, &pmt(2), std::time::Instant::now()));
+            assert_eq!(pcr(&collector, b), None);
+
+            collector.push_section(0, &pat(a, 0xc3, 1));
+            assert_eq!(pcr(&collector, a), None);
+            assert!(collector.push_section_at(0x101, &pmt(2), std::time::Instant::now()));
+            assert_eq!(pcr(&collector, a), Some(0x102));
+            assert_eq!(pcr(&collector, b), None);
+
+            // 未取得のBを改版しても、Aの同版再送はBの根拠にならない。
+            collector.push_section(0, &pat(b, 0xc3, 1));
+            assert!(!collector.push_section_at(0x101, &pmt(2), std::time::Instant::now()));
+            assert_eq!(pcr(&collector, a), Some(0x102));
+            assert_eq!(pcr(&collector, b), None);
+
+            // Bが旧PMT trackerを参照し続ける場合も、Aの対応が完成PATから
+            // 消えた後に戻ったら、旧同版の再送を復元しない。
+            collector.push_section(0, &pat(a, 0xc5, 5));
+            collector.push_section(0, &pat(a, 0xc7, 1));
+            assert!(!collector.push_section_at(0x101, &pmt(2), std::time::Instant::now()));
+            assert_eq!(pcr(&collector, a), None);
+            assert_eq!(pcr(&collector, b), None);
+
+            // BのPIDが異なればB自身のPMTを採用できる。
+            collector.push_section(0, &pat(b, 0xc5, 3));
+            collector.push_section(0x103, &pmt(4));
+            assert_eq!(pcr(&collector, a), None);
+            assert_eq!(pcr(&collector, b), Some(0x104));
+        }
     }
 
     #[test]

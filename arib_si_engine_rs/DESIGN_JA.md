@@ -160,7 +160,7 @@ eventの`descriptors_loop_length`がsection内の残量を超える場合は、C
 
 MPEG-2 PSI / ARIB SIのlong-form section headerにある`section_length`は12 bit固定として、parser内部の単一`parse_section_header(section)`で`0x0fff` maskを適用する。bit幅を呼び出し側引数にせず、0や別幅をlegacy互換として受理しない。宣言長、buffer境界、CRCの検査は同じheader結果を使う。
 
-PAT/PMT/SDT/NIT/BAT/EIT の version 更新では collector 全体を捨てない。table 単位、section 単位、サービス 単位で差分更新する。 PAT改版でPMTの意味factが失効した後も、PMTの版・同版矛盾のtracker証拠は保存する。現PATに対応し、意味factを未再取得のPMTについては、同一完成版・同一sectionの再送から意味factを再構築する。通常の同版反復、旧版、同版矛盾を再解析の根拠にしない。
+PAT/PMT/SDT/NIT/BAT/EIT の version 更新では collector 全体を捨てない。table 単位、section 単位、サービス 単位で差分更新する。 PAT改版でPMTの意味factが失効した後も、PMTの版・同版矛盾のtracker証拠は保存する。同じTSのPAT改版で失効した取得済みのTSID・SID・PID対応に限り、現PATの同一対応と同一完成版・同一sectionの再送から意味factを再構築する。新規TSや完成PATから消えた対応へ旧PMTを展開しない。通常の同版反復、旧版、同版矛盾を再解析の根拠にしない。
 
 EIT は同じ表の新版全sectionが完成して消えた event を削除候補として表現する。ただし上位へstable identityとして提供できるのは `DEFINED` または `UNDEFINED_TIME` のeventに限り、`BOTH_TIMING_UNDEFINED` はvalid event identity setへ含めない。完成版のstable event setが空の場合も、サービスキー、空のvalid event identity setと完成instance状態をJNI/TISへ返す。更新・削除区間はTISの`EpgPublicationPolicy`が放送factから算出し、Rust側で時刻や公開区間を捏造しない。どのsnapshotをTvProvider削除へ使用できるかは `../tis/DESIGN_JA.md` のpublication policyを正とする。
 
