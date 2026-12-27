@@ -973,8 +973,9 @@ impl RuntimeRegistry {
     pub(crate) fn prepare_lnb_close(
         &mut self,
         id: LnbRuntimeId,
+        reason: maleicacid_tuner_hal2_lnb::LnbLifecycleReason,
     ) -> Result<PreparedLnbClose, LnbFailureRecord> {
-        self.lnb_registry.rails.prepare_close(id.0)
+        self.lnb_registry.rails.prepare_close(id.0, reason)
     }
 
     pub(crate) fn finish_lnb_close(

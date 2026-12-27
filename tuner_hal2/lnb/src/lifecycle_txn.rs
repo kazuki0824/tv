@@ -50,7 +50,7 @@ pub struct PreparedLnbClose {
     owner_identity: LnbOwnerIdentity,
     lnb_id: i32,
     expected_generation: u64,
-    already_closed: bool,
+    already_released: bool,
     recovery: Option<LnbFailureRecord>,
     retain_shared_rail: bool,
 }
@@ -61,44 +61,49 @@ impl PreparedLnbClose {
     }
 
     pub(crate) const fn retains_shared_rail(&self) -> bool {
-        !self.already_closed && self.retain_shared_rail
+        !self.already_released && self.retain_shared_rail
     }
 
     pub const fn requires_backend_io(&self) -> bool {
-        !self.already_closed && !self.retain_shared_rail
+        !self.already_released && !self.retain_shared_rail
     }
 }
 
 pub(crate) fn prepare_lnb_close(
     runtime: &mut LnbRuntime,
+    reason: LnbLifecycleReason,
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
-    prepare_lnb_close_with_shared_rail(runtime, false)
+    prepare_lnb_close_with_shared_rail(runtime, reason, false)
 }
 
 /// LNB registryが他endpointの給電需要を確認した場合に限る論理close。
 pub(crate) fn prepare_lnb_close_preserving_shared_rail(
     runtime: &mut LnbRuntime,
+    reason: LnbLifecycleReason,
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
-    prepare_lnb_close_with_shared_rail(runtime, true)
+    prepare_lnb_close_with_shared_rail(runtime, reason, true)
 }
 
 fn prepare_lnb_close_with_shared_rail(
     runtime: &mut LnbRuntime,
+    reason: LnbLifecycleReason,
     retain_shared_rail: bool,
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
-    if retain_shared_rail && runtime.state() == LnbRuntimeState::Quarantined {
+    let safe_drop_cleanup =
+        reason == LnbLifecycleReason::OwnerLoss && runtime.has_only_safe_drop_leak();
+    if retain_shared_rail && runtime.state() == LnbRuntimeState::Quarantined && !safe_drop_cleanup {
         return Err(LnbFailureRecord {
             lnb_id: runtime.lnb_id(),
             kind: LnbFailureKind::InvalidState,
             step: LnbFailureStep::ValidateState,
         });
     }
-    let recovery = runtime.begin_close()?;
+    let recovery = runtime.begin_close(reason)?;
     Ok(PreparedLnbClose {
         owner_identity: runtime.owner_identity().clone(),
         lnb_id: runtime.lnb_id(),
         expected_generation: runtime.generation(),
-        already_closed: runtime.state() == LnbRuntimeState::Closed,
+        already_released: runtime.state() == LnbRuntimeState::Closed || safe_drop_cleanup,
         recovery,
         retain_shared_rail,
     })
@@ -112,8 +117,10 @@ pub(crate) fn finish_lnb_close(
     if runtime.owner_identity() != &prepared.owner_identity
         || runtime.lnb_id() != prepared.lnb_id
         || runtime.generation() != prepared.expected_generation
-        || (prepared.already_closed && runtime.state() != LnbRuntimeState::Closed)
-        || (!prepared.already_closed && runtime.state() != LnbRuntimeState::Closing)
+        || (prepared.already_released
+            && runtime.state() != LnbRuntimeState::Closed
+            && !runtime.has_only_safe_drop_leak())
+        || (!prepared.already_released && runtime.state() != LnbRuntimeState::Closing)
     {
         return Err(LnbFailureRecord {
             lnb_id: runtime.lnb_id(),
@@ -121,12 +128,14 @@ pub(crate) fn finish_lnb_close(
             step: LnbFailureStep::ValidateState,
         });
     }
-    if prepared.already_closed {
+    if prepared.already_released {
         return Ok(());
     }
     if let Some(original) = prepared.recovery {
-        if !matches!(backend_result, LnbBackendApplyOutcome::Applied) {
-            return Err(runtime.quarantine(original.kind, original.step));
+        if let LnbBackendApplyOutcome::Rejected(kind)
+        | LnbBackendApplyOutcome::Indeterminate(kind) = backend_result
+        {
+            return Err(runtime.quarantine_recovery_failure(original, kind));
         }
     }
     match backend_result {
@@ -170,7 +179,7 @@ impl LnbLifecycleTxn {
         let outcome_reason = LnbLifecycleOutcomeReason::from(reason);
 
         self.record_step(LnbLifecycleStep::MarkClosing);
-        let prepared = match prepare_lnb_close(runtime) {
+        let prepared = match prepare_lnb_close(runtime, reason) {
             Ok(prepared) => prepared,
             Err(record) => {
                 return LnbLifecycleOutcome {

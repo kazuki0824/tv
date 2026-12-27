@@ -1015,7 +1015,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .is_err());
         assert!(guard
             .registry_mut_for_test()
-            .prepare_lnb_close(lnb_id)
+            .prepare_lnb_close(
+                lnb_id,
+                maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose
+            )
             .is_err());
         assert_eq!(
             guard.registry().lnb_runtime(lnb_id).unwrap().state(),
@@ -1391,7 +1394,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .unwrap();
             let rejected_close = guard
                 .registry_mut_for_test()
-                .prepare_lnb_close(lnb_id)
+                .prepare_lnb_close(
+                    lnb_id,
+                    maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
+                )
                 .unwrap();
             assert!(guard
                 .registry_mut_for_test()
@@ -1417,7 +1423,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             assert!(guard.registry_mut_for_test().reopen_lnb(lnb_id).is_err());
             let prepared = guard
                 .registry_mut_for_test()
-                .prepare_lnb_close(lnb_id)
+                .prepare_lnb_close(
+                    lnb_id,
+                    maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
+                )
                 .unwrap();
             guard
                 .registry_mut_for_test()

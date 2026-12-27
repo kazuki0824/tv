@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::{LnbFailureKind, LnbFailureRecord, LnbFailureStep};
+use crate::{LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbLifecycleReason};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LnbRuntimeState {
@@ -175,6 +175,19 @@ impl LnbRuntime {
         self.drop_leak_recorded
     }
 
+    /// このendpointの公開寿命だけが隔離され、最後の確定状態はsafeである。他endpointの物理電圧は断定しない。
+    pub fn has_only_safe_drop_leak(&self) -> bool {
+        self.state == LnbRuntimeState::Quarantined
+            && self.drop_leak_recorded
+            && self.public_voltage_requested.is_none()
+            && self.registry_state == LnbElectricalState::safe()
+            && self.backend_committed_state == LnbElectricalState::safe()
+            && self.last_failure.as_ref().is_some_and(|record| {
+                record.kind == LnbFailureKind::DropWithoutClose
+                    && record.step == LnbFailureStep::DropLeakRecord
+            })
+    }
+
     pub fn set_callback_registered(&mut self, registered: bool) {
         if matches!(
             self.state,
@@ -309,7 +322,10 @@ impl LnbRuntime {
         }
     }
 
-    pub(crate) fn begin_close(&mut self) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {
+    pub(crate) fn begin_close(
+        &mut self,
+        reason: LnbLifecycleReason,
+    ) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {
         match self.state {
             LnbRuntimeState::Open | LnbRuntimeState::Failed => {
                 self.state = LnbRuntimeState::Closing;
@@ -317,10 +333,19 @@ impl LnbRuntime {
             }
             LnbRuntimeState::Closed => Ok(None),
             LnbRuntimeState::Quarantined => {
+                if reason == LnbLifecycleReason::OwnerLoss && self.has_only_safe_drop_leak() {
+                    return Ok(None);
+                }
                 if let Some(record) = self.last_failure.as_ref().filter(|record| {
-                    !self.drop_leak_recorded
-                        && record.kind == LnbFailureKind::BackendApplyFailed
-                        && record.step == LnbFailureStep::ApplyBackend
+                    let backend_failure = record.kind == LnbFailureKind::BackendApplyFailed
+                        && record.step == LnbFailureStep::ApplyBackend;
+                    let drop_only = record.kind == LnbFailureKind::DropWithoutClose
+                        && record.step == LnbFailureStep::DropLeakRecord;
+                    if self.drop_leak_recorded {
+                        reason == LnbLifecycleReason::OwnerLoss && (backend_failure || drop_only)
+                    } else {
+                        backend_failure
+                    }
                 }) {
                     let record = record.clone();
                     self.state = LnbRuntimeState::Closing;
@@ -350,9 +375,16 @@ impl LnbRuntime {
     pub(crate) fn commit_logical_close(&mut self) {
         // endpointの制御候補は安全値に戻す。物理レールの最後の実適用証跡は別に残す。
         self.registry_state = LnbElectricalState::safe();
-        self.state = LnbRuntimeState::Closed;
         self.public_voltage_requested = None;
         self.callback_registered = false;
+        if self.drop_leak_recorded {
+            self.quarantine(
+                LnbFailureKind::DropWithoutClose,
+                LnbFailureStep::DropLeakRecord,
+            );
+        } else {
+            self.state = LnbRuntimeState::Closed;
+        }
     }
 
     pub(crate) fn record_failure(
@@ -383,6 +415,20 @@ impl LnbRuntime {
         };
         self.last_failure = Some(record.clone());
         record
+    }
+
+    /// 漏れだけの隔離から始めた物理回収で初めてbackendが失敗した場合は、その事実を保持する。
+    /// 既に実結果不明なら再失敗で元の原因を上書きしない。
+    pub(crate) fn quarantine_recovery_failure(
+        &mut self,
+        original: LnbFailureRecord,
+        kind: LnbFailureKind,
+    ) -> LnbFailureRecord {
+        if original.kind == LnbFailureKind::DropWithoutClose {
+            self.quarantine(kind, LnbFailureStep::ApplyBackend)
+        } else {
+            self.quarantine(original.kind, original.step)
+        }
     }
 
     pub fn record_unclosed_drop(&mut self) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {

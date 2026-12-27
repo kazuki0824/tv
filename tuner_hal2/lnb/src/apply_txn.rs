@@ -131,13 +131,7 @@ pub fn finish_lnb_state_apply(
         if let LnbBackendApplyOutcome::Rejected(kind)
         | LnbBackendApplyOutcome::Indeterminate(kind) = backend_result
         {
-            // Dropに続く最初の物理OFF失敗は実際のbackend失敗を保持する。
-            // 既に物理失敗が記録済みなら従来どおり元の原因を保存する。
-            return Err(if original.kind == LnbFailureKind::DropWithoutClose {
-                runtime.quarantine(kind, LnbFailureStep::ApplyBackend)
-            } else {
-                runtime.quarantine(original.kind, original.step)
-            });
+            return Err(runtime.quarantine_recovery_failure(original, kind));
         }
     }
     match backend_result {

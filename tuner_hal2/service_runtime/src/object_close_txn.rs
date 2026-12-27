@@ -3546,7 +3546,10 @@ mod frontend_root_reopen_tests {
                 .unwrap();
             assert!(service
                 .registry_mut_for_test()
-                .prepare_lnb_close(last)
+                .prepare_lnb_close(
+                    last,
+                    maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose
+                )
                 .is_err());
             let runtime = Arc::new(Mutex::new(service));
             let mut attempt = {
@@ -3640,7 +3643,10 @@ mod frontend_root_reopen_tests {
             );
             let prepared = guard
                 .registry_mut_for_test()
-                .prepare_lnb_close(last)
+                .prepare_lnb_close(
+                    last,
+                    maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
+                )
                 .unwrap();
             assert!(prepared.requires_backend_io());
             guard
@@ -4116,6 +4122,384 @@ mod frontend_root_reopen_tests {
     }
 
     #[test]
+    fn owner_loss_recovers_indeterminate_public_off_after_lnb_drop() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use crate::FrontendWorkerTerminationUseCase;
+        use maleicacid_tuner_hal2_device::FrontendWorkerCancelReason;
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbLifecycleReason,
+            LnbRuntimeState, LnbVoltage,
+        };
+        use std::sync::Mutex;
+
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            let lnb_id = LnbRuntimeId(10001);
+            let mut service = runtime_with_lnb(profile);
+            let frontend = service
+                .root_open_txn()
+                .open_frontend_root_object_for_id(1, open_method())
+                .unwrap();
+            let lnb_object = service
+                .root_open_txn()
+                .open_lnb_root_object_for_id(
+                    lnb_id.0,
+                    AidlMethodCall::PublicApi {
+                        object: AidlObjectKind::Tuner,
+                        api: AidlApi::TunerOpenLnbById,
+                    },
+                )
+                .unwrap();
+            let prepared = service
+                .lnb_control_txn()
+                .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                .unwrap();
+            service
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            let authority = service
+                .registry()
+                .lnb_physical_io_authority(lnb_id)
+                .unwrap();
+            let off = authority.execute(|permit| {
+                let prepared = service
+                    .lnb_control_txn()
+                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)?;
+                service.lnb_control_txn().finish(prepared.execute(&permit))
+            });
+            assert!(matches!(off, Err(HalError::Internal { .. })));
+            let original = service
+                .registry()
+                .lnb_runtime(lnb_id)
+                .unwrap()
+                .last_failure()
+                .unwrap()
+                .clone();
+            assert_eq!(original.kind, LnbFailureKind::BackendApplyFailed);
+            let plan = quarantine_object_drop_leak_use_case(
+                &mut service,
+                lnb_object.object_id(),
+                lnb_object.generation(),
+            )
+            .unwrap()
+            .unwrap();
+            let runtime = Arc::new(Mutex::new(service));
+            let report = plan.execute_terminalization_report_with_executor(
+                &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                &mut NoDropLeakArtifacts,
+            );
+            assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+            // 既存Drop報告完了で公開objectはClosedへ終端化し、物理runtime隔離は残る。
+            assert_eq!(
+                runtime
+                    .lock()
+                    .unwrap()
+                    .object_table()
+                    .entry(lnb_object.object_id())
+                    .unwrap()
+                    .lifecycle,
+                crate::RuntimeObjectLifecycle::Closed
+            );
+            let begin = || {
+                let mut guard = runtime.lock().unwrap();
+                close_object_use_case(
+                    &mut guard,
+                    frontend.object_id(),
+                    frontend.generation(),
+                    AidlObjectKind::Frontend,
+                    AidlMethodCall::FrontendClose,
+                )
+                .unwrap()
+                .begin_cleanup_attempt(&mut guard)
+                .unwrap()
+            };
+            for _ in 0..2 {
+                let mut attempt = begin();
+                let command = attempt.domain_cleanup_commands.pop().unwrap();
+                assert!(attempt.domain_cleanup_commands.is_empty());
+                let result = FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                    Arc::clone(&runtime),
+                    command,
+                    FrontendWorkerCancelReason::FrontendClosing,
+                )
+                .unwrap()
+                .cleanup_result;
+                assert!(
+                    matches!(result, Err(HalError::Internal { .. })),
+                    "owner loss must reach /dev/null OFF, not reject before I/O"
+                );
+                let mut guard = runtime.lock().unwrap();
+                assert!(finish_object_close_use_case(
+                    &mut guard,
+                    attempt.completion,
+                    Err(ObjectCloseCleanupFailure::new(
+                        CleanupStep::ReleaseBackend,
+                        result.unwrap_err()
+                    ))
+                )
+                .is_err());
+                let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+                assert!(lnb.drop_leak_recorded());
+                assert_eq!(lnb.last_failure(), Some(&original));
+                assert_eq!(lnb.public_voltage_demand(), Some(LnbVoltage::Voltage15V));
+                assert_eq!(
+                    lnb.backend_committed_state().voltage,
+                    LnbVoltage::Voltage15V
+                );
+                assert!(matches!(
+                    guard
+                        .object_table()
+                        .entry(frontend.object_id())
+                        .unwrap()
+                        .lifecycle,
+                    crate::RuntimeObjectLifecycle::CleanupPending {
+                        step: CleanupStep::ReleaseBackend
+                    }
+                ));
+                assert!(guard
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(lnb_id.0, LnbLifecycleReason::PublicClose)
+                    .is_err());
+            }
+            // 正規OwnerLoss回収のbackend成功境界まで確認し、成功後のFrontend closeを再実行する。
+            {
+                let mut guard = runtime.lock().unwrap();
+                let prepared = guard
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(lnb_id.0, LnbLifecycleReason::OwnerLoss)
+                    .unwrap();
+                guard
+                    .lnb_mutation_context()
+                    .finish_lnb_lifecycle_close(
+                        prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
+                    )
+                    .unwrap();
+                let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                assert!(lnb.has_only_safe_drop_leak());
+                assert_eq!(lnb.backend_committed_state(), LnbElectricalState::safe());
+                assert!(guard.registry_mut_for_test().reopen_lnb(lnb_id).is_err());
+                let no_io = guard
+                    .registry_mut_for_test()
+                    .prepare_lnb_close(lnb_id, LnbLifecycleReason::OwnerLoss)
+                    .unwrap();
+                assert!(!no_io.requires_backend_io());
+                guard
+                    .registry_mut_for_test()
+                    .finish_lnb_close(lnb_id, no_io, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+            }
+            let mut attempt = begin();
+            let command = attempt.domain_cleanup_commands.pop().unwrap();
+            FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                Arc::clone(&runtime),
+                command,
+                FrontendWorkerCancelReason::FrontendClosing,
+            )
+            .unwrap()
+            .cleanup_result
+            .unwrap();
+            let mut guard = runtime.lock().unwrap();
+            finish_object_close_use_case(&mut guard, attempt.completion, Ok(())).unwrap();
+            assert_eq!(
+                guard
+                    .object_table()
+                    .entry(frontend.object_id())
+                    .unwrap()
+                    .lifecycle,
+                crate::RuntimeObjectLifecycle::Closed
+            );
+            assert_eq!(
+                guard
+                    .object_table()
+                    .entry(lnb_object.object_id())
+                    .unwrap()
+                    .lifecycle,
+                crate::RuntimeObjectLifecycle::Closed
+            );
+            assert!(guard
+                .registry()
+                .lnb_runtime(lnb_id)
+                .unwrap()
+                .has_only_safe_drop_leak());
+        }
+    }
+
+    #[test]
+    fn safe_recovered_drop_does_not_block_other_lnb_voltage() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{
+            FrontendRuntimeId, LnbRegistryEntry, LnbRegistryProfile, LnbRuntimeId,
+        };
+        use crate::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbLifecycleReason,
+            LnbRuntimeState, LnbVoltage,
+        };
+        use std::sync::Mutex;
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for same_rail in [false, true] {
+                let mut service = runtime_with_lnb(profile);
+                let a = LnbRuntimeId(10001);
+                let b = LnbRuntimeId(10002);
+                let frontend = FrontendRuntimeId(1);
+                let mut other = service.registry().frontend(frontend).unwrap().clone();
+                other.id = FrontendRuntimeId(2);
+                service
+                    .registry_mut_for_test()
+                    .register_frontend(other)
+                    .unwrap();
+                service
+                    .registry_mut_for_test()
+                    .register_lnb(LnbRegistryEntry {
+                        id: b,
+                        name: Some(if same_rail { "test-lnb" } else { "other-lnb" }.into()),
+                        owner_frontend_id: FrontendRuntimeId(2),
+                        profile,
+                    })
+                    .unwrap();
+                let object = service
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id(
+                        a.0,
+                        AidlMethodCall::PublicApi {
+                            object: AidlObjectKind::Tuner,
+                            api: AidlApi::TunerOpenLnbById,
+                        },
+                    )
+                    .unwrap();
+                let registry = service.registry_mut_for_test();
+                registry
+                    .retain_frontend_fixed_power_lease(frontend, a)
+                    .unwrap();
+                let prepared = registry
+                    .prepare_lnb_state_apply(
+                        a,
+                        LnbElectricalState {
+                            voltage: LnbVoltage::Voltage15V,
+                            ..LnbElectricalState::safe()
+                        },
+                    )
+                    .unwrap();
+                registry
+                    .finish_lnb_state_apply(a, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                let plan = quarantine_object_drop_leak_use_case(
+                    &mut service,
+                    object.object_id(),
+                    object.generation(),
+                )
+                .unwrap()
+                .unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let report = plan.execute_terminalization_report_with_executor(
+                    &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                    &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                    &mut NoDropLeakArtifacts,
+                );
+                assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                assert!(
+                    FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(
+                        &runtime, frontend
+                    )
+                    .is_err()
+                );
+                let mut guard = runtime.lock().unwrap();
+                let lnb = guard.registry().lnb_runtime(a).unwrap();
+                assert_eq!(
+                    lnb.last_failure().unwrap().kind,
+                    LnbFailureKind::BackendApplyFailed
+                );
+                assert!(!lnb.has_only_safe_drop_leak());
+                let before = guard
+                    .lnb_control_txn()
+                    .prepare_voltage(b.0, LnbVoltageRequest::Voltage15V);
+                assert_eq!(before.is_err(), same_rail);
+                if let Ok(prepared) = before {
+                    guard
+                        .lnb_control_txn()
+                        .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                        .unwrap();
+                }
+                assert_eq!(
+                    guard
+                        .registry_mut_for_test()
+                        .release_frontend_fixed_power_lease(frontend)
+                        .unwrap(),
+                    Some((a, 0))
+                );
+                let prepared = guard
+                    .lnb_control_txn()
+                    .prepare_internal_fixed_off(a.0)
+                    .unwrap();
+                guard
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                assert!(guard
+                    .registry()
+                    .lnb_runtime(a)
+                    .unwrap()
+                    .has_only_safe_drop_leak());
+                assert_eq!(
+                    guard.registry().lnb_runtime(a).unwrap().state(),
+                    LnbRuntimeState::Quarantined
+                );
+                assert!(guard
+                    .lnb_control_txn()
+                    .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
+                    .is_err());
+                assert!(guard.registry_mut_for_test().reopen_lnb(a).is_err());
+                let prepared = guard
+                    .lnb_control_txn()
+                    .prepare_voltage(b.0, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                guard
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                assert_eq!(
+                    guard
+                        .registry()
+                        .lnb_runtime(b)
+                        .unwrap()
+                        .public_voltage_demand(),
+                    Some(LnbVoltage::Voltage15V)
+                );
+                // peerに給電需要がある場合でも、物理回収済みのAのowner lossにI/Oは不要。
+                let prepared = guard
+                    .registry_mut_for_test()
+                    .prepare_lnb_close(a, LnbLifecycleReason::OwnerLoss)
+                    .unwrap();
+                assert!(!prepared.requires_backend_io());
+                guard
+                    .registry_mut_for_test()
+                    .finish_lnb_close(a, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                assert_eq!(
+                    guard
+                        .registry()
+                        .lnb_runtime(b)
+                        .unwrap()
+                        .backend_committed_state()
+                        .voltage,
+                    LnbVoltage::Voltage15V
+                );
+            }
+        }
+    }
+
+    #[test]
     fn fixed_power_off_recovery_survives_public_lnb_drop_leak_in_both_orders() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
         use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
@@ -4231,7 +4615,10 @@ mod frontend_root_reopen_tests {
                 );
                 assert!(guard
                     .registry_mut_for_test()
-                    .prepare_lnb_close(lnb_id)
+                    .prepare_lnb_close(
+                        lnb_id,
+                        maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose
+                    )
                     .is_err());
                 let prepared = guard
                     .lnb_control_txn()

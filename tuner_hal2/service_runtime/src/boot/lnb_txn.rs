@@ -364,7 +364,7 @@ impl<'a> LnbMutationContext<'a> {
     pub(crate) fn prepare_lnb_lifecycle_close(
         &mut self,
         lnb_id: i32,
-        _reason: LnbLifecycleReason,
+        reason: LnbLifecycleReason,
     ) -> Result<PreparedLnbLifecycleClose, HalError> {
         let lnb_key = LnbRuntimeId(lnb_id);
         if self.runtime.registry().lnb(lnb_key).is_none() {
@@ -374,7 +374,10 @@ impl<'a> LnbMutationContext<'a> {
             .runtime
             .registry()
             .lnb_runtime(lnb_key)
-            .is_some_and(|lnb| lnb.state() == LnbRuntimeState::Quarantined)
+            .is_some_and(|lnb| {
+                lnb.state() == LnbRuntimeState::Quarantined
+                    && !(reason == LnbLifecycleReason::OwnerLoss && lnb.has_only_safe_drop_leak())
+            })
         {
             for frontend_id in self.runtime.registry().lnb_rail_frontend_ids(lnb_key) {
                 let control_fd = self
@@ -413,7 +416,7 @@ impl<'a> LnbMutationContext<'a> {
         let runtime_close = self
             .runtime
             .registry_mut()
-            .prepare_lnb_close(lnb_key)
+            .prepare_lnb_close(lnb_key, reason)
             .map_err(map_lnb_failure)?;
         Ok(PreparedLnbLifecycleClose {
             lnb_key,

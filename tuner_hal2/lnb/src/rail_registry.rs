@@ -9,7 +9,8 @@ use crate::runtime::LnbOwnerIdentity;
 use crate::{
     finish_lnb_state_apply, prepare_fixed_power_off_recovery, prepare_lnb_state_apply,
     prepare_public_lnb_voltage_apply, LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind,
-    LnbFailureRecord, LnbFailureStep, LnbRuntime, PreparedLnbClose, PreparedLnbStateApply,
+    LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntime, PreparedLnbClose,
+    PreparedLnbStateApply,
 };
 
 #[derive(Debug)]
@@ -57,9 +58,9 @@ pub struct PreparedLnbDiseqcCompletion {
 ///
 /// 単独runtimeの外部呼出元は、レールの給電を残すclose票を作成できない。
 /// ```compile_fail
-/// use maleicacid_tuner_hal2_lnb::{LnbRuntime, prepare_lnb_close_preserving_shared_rail};
+/// use maleicacid_tuner_hal2_lnb::{LnbRuntime, LnbLifecycleReason, prepare_lnb_close_preserving_shared_rail};
 /// let mut runtime = LnbRuntime::new(1);
-/// let _ = prepare_lnb_close_preserving_shared_rail(&mut runtime);
+/// let _ = prepare_lnb_close_preserving_shared_rail(&mut runtime, LnbLifecycleReason::PublicClose);
 /// ```
 /// 電気状態を残して参照だけを初期化する入口は設けない。
 /// ```compile_fail
@@ -194,6 +195,11 @@ impl LnbRailRegistry {
             *candidate != id
                 && self.same_rail(id, *candidate)
                 && runtime.state() == crate::LnbRuntimeState::Quarantined
+                && (!runtime.has_only_safe_drop_leak()
+                    || self
+                        .fixed_power_leases
+                        .values()
+                        .any(|lease| lease.lnb_id == *candidate))
         })
     }
 
@@ -311,7 +317,11 @@ impl LnbRailRegistry {
             || self.rail_has_public_voltage_demand(id, Some(id)))
     }
 
-    pub fn prepare_close(&mut self, id: i32) -> Result<PreparedLnbClose, LnbFailureRecord> {
+    pub fn prepare_close(
+        &mut self,
+        id: i32,
+        reason: LnbLifecycleReason,
+    ) -> Result<PreparedLnbClose, LnbFailureRecord> {
         if self.rail_has_pending_electrical_change(id) {
             return Err(Self::missing_runtime_failure(id));
         }
@@ -321,9 +331,9 @@ impl LnbRailRegistry {
             .get_mut(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         if retain_shared_rail {
-            prepare_lnb_close_preserving_shared_rail(runtime)
+            prepare_lnb_close_preserving_shared_rail(runtime, reason)
         } else {
-            prepare_lnb_close(runtime)
+            prepare_lnb_close(runtime, reason)
         }
     }
 
@@ -640,7 +650,9 @@ mod tests {
             assert_eq!(rails.release_fixed_power_lease(1).unwrap(), Some((1, 0)));
             rails.set_callback_registered(1, true).unwrap();
             if closing {
-                let prepared = rails.prepare_close(1).unwrap();
+                let prepared = rails
+                    .prepare_close(1, LnbLifecycleReason::PublicClose)
+                    .unwrap();
                 let error = rails.record_drop_leak(1).unwrap_err();
                 assert_eq!(error.kind, LnbFailureKind::InvalidState);
                 assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Closing);
@@ -685,11 +697,15 @@ mod tests {
     fn late_drop_record_does_not_invalidate_closed_no_io_completion() {
         let mut rails = LnbRailRegistry::default();
         assert!(rails.register_endpoint(1, "rail".into()));
-        let first = rails.prepare_close(1).unwrap();
+        let first = rails
+            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .unwrap();
         rails
             .finish_close(1, first, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        let repeated = rails.prepare_close(1).unwrap();
+        let repeated = rails
+            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .unwrap();
         assert!(!repeated.requires_backend_io());
         rails.record_drop_leak(1).unwrap();
         let runtime = rails.runtime(1).unwrap();
@@ -709,7 +725,9 @@ mod tests {
             let mut sole = LnbRailRegistry::default();
             assert!(sole.register_endpoint(1, "rail".into()));
             request_15v(&mut sole, 1);
-            let physical = sole.prepare_close(1).unwrap();
+            let physical = sole
+                .prepare_close(1, LnbLifecycleReason::PublicClose)
+                .unwrap();
             assert!(physical.requires_backend_io());
 
             let mut shared = LnbRailRegistry::default();
@@ -717,7 +735,9 @@ mod tests {
             assert!(shared.register_endpoint(2, "rail".into()));
             request_15v(&mut shared, 1);
             request_15v(&mut shared, 2);
-            let logical = shared.prepare_close(1).unwrap();
+            let logical = shared
+                .prepare_close(1, LnbLifecycleReason::PublicClose)
+                .unwrap();
             assert!(!logical.requires_backend_io());
 
             let (target, foreign, own) = if foreign_physical {
@@ -771,12 +791,18 @@ mod tests {
         assert!(rails.register_endpoint(1, "rail".into()));
         request_15v(&mut rails, 1);
         let stale_diseqc = rails.prepare_diseqc(1).unwrap();
-        let close = rails.prepare_close(1).unwrap();
+        let close = rails
+            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .unwrap();
         rails
             .finish_close(1, close, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        let stale_close_open = rails.prepare_close(1).unwrap();
-        let stale_close = rails.prepare_close(1).unwrap();
+        let stale_close_open = rails
+            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .unwrap();
+        let stale_close = rails
+            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .unwrap();
         assert!(!stale_close.requires_backend_io());
         rails.reopen(1).unwrap();
         rails.set_callback_registered(1, true).unwrap();
@@ -979,7 +1005,9 @@ mod tests {
         let pending = rails.prepare_state_apply(1, low, true).unwrap();
         assert!(rails.prepare_state_apply(1, high, true).is_err());
         assert!(rails.prepare_state_apply(2, high, true).is_err());
-        assert!(rails.prepare_close(2).is_err());
+        assert!(rails
+            .prepare_close(2, LnbLifecycleReason::PublicClose)
+            .is_err());
         assert!(rails.prepare_fixed_power_off(2).is_err());
         assert!(rails.retain_fixed_power_lease(2, 2).is_err());
         assert_eq!(rails.fixed_power_lease_count(2), Some(0));
@@ -1035,12 +1063,16 @@ mod tests {
         assert!(rails.register_endpoint(2, "rail".into()));
         request_15v(&mut rails, 1);
         assert!(rails.retain_fixed_power_lease(2, 2).unwrap());
-        let close = rails.prepare_close(1).unwrap();
+        let close = rails
+            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .unwrap();
         assert!(!close.requires_backend_io());
         assert!(rails.release_fixed_power_lease(2).is_err());
         assert_eq!(rails.fixed_power_lease_count(2), Some(1));
         assert_eq!(rails.fixed_power_lnb(2), Some(2));
-        assert!(rails.prepare_close(1).is_err());
+        assert!(rails
+            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .is_err());
         assert!(rails
             .prepare_state_apply(2, LnbElectricalState::safe(), true)
             .is_err());
@@ -1063,7 +1095,9 @@ mod tests {
             } else {
                 request_15v(&mut registry, 2);
             }
-            let logical = registry.prepare_close(1).unwrap();
+            let logical = registry
+                .prepare_close(1, LnbLifecycleReason::PublicClose)
+                .unwrap();
             assert!(!logical.requires_backend_io());
             registry
                 .finish_close(1, logical, LnbBackendApplyOutcome::Applied)
@@ -1080,7 +1114,9 @@ mod tests {
             if fixed_power {
                 registry.release_fixed_power_lease(2).unwrap();
             }
-            let physical = registry.prepare_close(2).unwrap();
+            let physical = registry
+                .prepare_close(2, LnbLifecycleReason::PublicClose)
+                .unwrap();
             assert!(physical.requires_backend_io());
             registry
                 .finish_close(2, physical, LnbBackendApplyOutcome::Applied)

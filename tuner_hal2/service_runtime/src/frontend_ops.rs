@@ -1517,7 +1517,10 @@ mod fixed_power_begin_tests {
                 if close {
                     let prepared = guard
                         .registry_mut_for_test()
-                        .prepare_lnb_close(other_id)
+                        .prepare_lnb_close(
+                            other_id,
+                            maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
+                        )
                         .unwrap();
                     guard
                         .registry_mut_for_test()
