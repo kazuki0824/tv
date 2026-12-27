@@ -1730,6 +1730,10 @@ class TunerController(
                 lastCheckedCaptionPmt = CaptionPmt(checked.pid, null, checked.sources)
             }
         }
+        // 用途移管先へ既存handleの回収責任を先に登録する。別PIDの返却失敗でも所有を失わない。
+        dynamicPmtPids += pmtPids.intersect(sectionFilterHandles.keys)
+        dynamicEcmPids += ecmPids.intersect(sectionFilterHandles.keys)
+        dynamicEmmPids += emmPids.intersect(sectionFilterHandles.keys)
         // 全用途で不要になったFilterを先に返却してから、新規PIDを取得する。
         var releasedFilter = false
         SectionFilterPolicy.completeCleanup(

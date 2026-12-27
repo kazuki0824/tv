@@ -113,6 +113,8 @@ class FailureFilter {
 
     @JvmField var startFailure = 0
 
+    @JvmField var stopFailure = 0
+
     @JvmField var rejectClose = false
 
     @JvmField var configurations = 0
@@ -158,7 +160,7 @@ class FailureFilter {
     }
 
     @Implementation
-    fun stop(): Int = 0
+    fun stop(): Int = stopFailure
 
     @Implementation
     fun close() {
