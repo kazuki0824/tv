@@ -1,8 +1,11 @@
 package com.maleicacid.tvinput.tis
 
 import android.database.MatrixCursor
+import android.media.tv.TvContentRating
 import android.media.tv.TvContract
 import com.maleicacid.tvinput.aribsi.AribEvent
+import com.maleicacid.tvinput.aribsi.AribEventDescriptors
+import com.maleicacid.tvinput.aribsi.AribParentalRating
 import com.maleicacid.tvinput.aribsi.AribProgramSource
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.EitInstanceState
@@ -134,7 +137,7 @@ class CurrentProgramRatingResolverTest {
     }
 
     @Test
-    fun firstCompatibleCurrentRowWinsWithoutReadingLaterMalformedRow() {
+    fun malformedRowsDoNotDisplaceFirstCompatibleCurrentRow() {
         val key = ServiceKey(4, 1, 1)
         val valid = programData(key, 21)
         val storedRating = "com.android.tv/ISDB/ISDB_18"
@@ -146,7 +149,7 @@ class CurrentProgramRatingResolverTest {
                 addRow(arrayOf(4L, null, 900L, 1_100L, null, valid))
                 addRow(arrayOf(3L, 21, 900L, 1_000L, null, valid))
                 addRow(arrayOf(2L, 21, 900L, 1_100L, storedRating, valid))
-                // 先頭の適格行を選んだら後続行は評価しない。
+                // 次順位を照合する際も不正な後続行で現在行の選択を失わない。
                 addRow(arrayOf(1L, "invalid-event-id", 800L, 1_200L, null, valid))
             }
         val channel = TvContract.buildChannelUri(7L)
@@ -188,6 +191,73 @@ class CurrentProgramRatingResolverTest {
         assertEquals(21, ratings.eventId)
         assertEquals(1_100L, ratings.endTimeMillis)
         assertTrue(cursor.isClosed)
+        verifyPendingScheduleRating()
+    }
+
+    private fun verifyPendingScheduleRating() {
+        val now = System.currentTimeMillis()
+        val key = ServiceKey(4, 1, 1)
+        val event =
+            AribEvent(
+                serviceKey = key,
+                stableIdentity = null,
+                eventId = 21,
+                startTimeMillis = now - 60_000L,
+                durationMillis = 120_000L,
+                title = "",
+                description = "",
+                descriptors = AribEventDescriptors(parentalRatings = listOf(AribParentalRating("JPN", 9))),
+                source = AribProgramSource(tableId = 0x50),
+            )
+        val bytes = programData(key, event.eventId, event.source.tableId)
+        val profile = AribRatingMapper.BroadcastProfile.BS_CS
+        for ((storedRating, pending) in listOf(null to true, "ISDB_6" to true, "ISDB_12" to false)) {
+            val resolver =
+                CurrentProgramRatingResolver { _, _, _, _, _ ->
+                    candidateCursor().apply {
+                        val rating = storedRating?.let { "com.android.tv/ISDB/$it" }
+                        addRow(arrayOf(1L, event.eventId, event.startTimeMillis, now + 60_000L, rating, bytes))
+                    }
+                }
+            val result =
+                resolver.resolveDetailed(TvContract.buildChannelUri(7L), key, listOf(event), profile, now) as
+                    CurrentProgramRatingResolver.ResolveResult.Ratings
+            assertEquals(CurrentProgramRatingResolver.Source.TV_PROVIDER_CURRENT_PROGRAM, result.ratingSet.source)
+            val pendingRating = resolver.unpublishedScheduleRating(result.ratingSet, scheduleSnapshot(event), profile)
+            assertEquals(pending, pendingRating != null)
+            val savedPresent = result.ratingSet.copy(providerTableId = 0x4e)
+            assertEquals(null, resolver.unpublishedScheduleRating(savedPresent, scheduleSnapshot(event), profile))
+            if (storedRating == "ISDB_6") verifyUnratedReplacement(resolver, result.ratingSet, event)
+        }
+    }
+
+    private fun scheduleSnapshot(event: AribEvent): ProgramPublishSnapshot =
+        ProgramPublishSnapshot(
+            discoveryProfile = SiDiscoveryProfile.BS,
+            ingestSequence = 1L,
+            events = listOf(event),
+            updateWindows = emptyList(),
+            semanticFactsByServiceKey = emptyMap(),
+            descriptorDiagnostics = emptyList(),
+            parserDiagnostics = emptyList(),
+        )
+
+    private fun verifyUnratedReplacement(
+        resolver: CurrentProgramRatingResolver,
+        stored: CurrentProgramRatingResolver.CurrentProgramRatingSet,
+        event: AribEvent,
+    ) {
+        val profile = AribRatingMapper.BroadcastProfile.BS_CS
+        val unrated = event.copy(descriptors = AribEventDescriptors())
+        val replacement = unrated.copy(eventId = event.eventId + 1, startTimeMillis = event.startTimeMillis + 1_000L)
+        val next =
+            (
+                resolver.unpublishedScheduleRating(stored, scheduleSnapshot(replacement), profile)
+                    as? CurrentProgramRatingResolver.PendingScheduleRating.Known
+            )?.ratingSet
+        assertEquals(replacement.eventId, next?.eventId)
+        assertEquals(listOf(TvContentRating.UNRATED), next?.ratingsForBlocking())
+        assertEquals(null, resolver.unpublishedScheduleRating(stored, scheduleSnapshot(unrated), profile))
     }
 
     @Test

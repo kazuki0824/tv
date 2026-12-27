@@ -413,6 +413,10 @@ data class AribEpgUpdateWindow(
     val windowEndMillis: Long,
     val validProgramStableIdentities: List<String>,
     val deletionAuthoritative: Boolean = false,
+    // 送出元別の現行版区間。nullは版別内訳を持たない区間、空mapは旧版だけに由来する区間。
+    val currentVersionBoundsByPid: Map<TsPid, List<Pair<Long, Long>>>? = null,
+    // 送出元の改版時だけ追加可能な前版区間。現行版との重なりも送出元の事実として残す。
+    val previousVersionBoundsByPid: Map<TsPid, List<Pair<Long, Long>>> = emptyMap(),
 )
 
 typealias EpgUpdateWindow = AribEpgUpdateWindow
@@ -670,6 +674,7 @@ data class EitInstanceState(
     val inconsistent: Boolean,
     val pid: TsPid = TsPid.EIT,
     val acquisitionSequence: Long = 0,
+    val versionSequence: Long = 0,
 ) {
     internal fun isCompleteAndSafe(): Boolean =
         currentNextIndicator && complete && !inconsistent && safeSections.containsAll(receivedSections)

@@ -18,6 +18,7 @@ internal class EpgPublicationPolicy {
     private data class VersionBounds(
         val version: Int,
         val acquisitionSequence: Long,
+        val versionSequence: Long,
         val current: Pair<Long, Long>?,
         val previous: Pair<Long, Long>?,
     )
@@ -58,18 +59,7 @@ internal class EpgPublicationPolicy {
             if (!complete || !current.all(::preservesIdentity)) return@forEach
             val keys = current.map(::identity).toSet()
             authoritative[key] = keys
-            val ranges = bySource.values.flatMap { listOfNotNull(it.current, it.previous) }
-            val bounds = unionBounds(ranges)
-            if (bounds != null) {
-                windows +=
-                    AribEpgUpdateWindow(
-                        serviceKey = key,
-                        windowStartMillis = bounds.first,
-                        windowEndMillis = bounds.second,
-                        validProgramStableIdentities = keys.toList().sorted(),
-                        deletionAuthoritative = true,
-                    )
-            }
+            windows += deletionWindows(key, keys, bySource)
         }
         val accepted = presentFollowing + supplementalEvents(profile, selected, presentFollowing)
         // 記述子の補完前に、元のeventを採否の判定に使う。
@@ -81,6 +71,35 @@ internal class EpgPublicationPolicy {
             events.filterNot(acceptedSources::contains),
             currentInstances,
         )
+    }
+
+    private fun deletionWindows(
+        key: ServiceKey,
+        keys: Set<String>,
+        bySource: Map<TsPid, VersionBounds>,
+    ): List<AribEpgUpdateWindow> {
+        val ranges = bySource.values.flatMap { listOfNotNull(it.current, it.previous) }
+        return mergeAdjacentBounds(ranges).map { (startMillis, endMillis) ->
+            val currentByPid =
+                bySource
+                    .mapValues { (_, source) ->
+                        listOfNotNull(source.current).filter { it.first >= startMillis && it.second <= endMillis }
+                    }.filterValues { it.isNotEmpty() }
+            val previousByPid =
+                bySource
+                    .mapValues { (_, source) ->
+                        listOfNotNull(source.previous).filter { it.first >= startMillis && it.second <= endMillis }
+                    }.filterValues { it.isNotEmpty() }
+            AribEpgUpdateWindow(
+                serviceKey = key,
+                windowStartMillis = startMillis,
+                windowEndMillis = endMillis,
+                validProgramStableIdentities = keys.toList().sorted(),
+                deletionAuthoritative = true,
+                currentVersionBoundsByPid = currentByPid,
+                previousVersionBoundsByPid = previousByPid,
+            )
+        }
     }
 
     private fun supplementalEvents(
@@ -216,9 +235,17 @@ internal class EpgPublicationPolicy {
                 if (!EpgSectionPolicy.isComplete(profile, table) || !events.all(::preservesIdentity)) {
                     return@mapNotNull prior?.let { table.pid to it }
                 }
-                val previous = prior?.let { if (it.version == table.version) it.previous else it.current }
+                val previous =
+                    prior?.let {
+                        if (it.version == table.version && it.versionSequence == table.versionSequence) {
+                            it.previous
+                        } else {
+                            it.current
+                        }
+                    }
                 val bounds = unionBounds(events.mapNotNull { timedInterval(profile, it) })
-                table.pid to VersionBounds(table.version, table.acquisitionSequence, bounds, previous)
+                table.pid to
+                    VersionBounds(table.version, table.acquisitionSequence, table.versionSequence, bounds, previous)
             }.toMap()
     }
 
@@ -229,6 +256,20 @@ internal class EpgPublicationPolicy {
 
     companion object {
         private const val EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID = 0x4e
+
+        // 版ごとの確定区間は、重なりまたは隣接するときだけ結合する。
+        internal fun mergeAdjacentBounds(ranges: List<Pair<Long, Long>>): List<Pair<Long, Long>> {
+            val merged = mutableListOf<Pair<Long, Long>>()
+            for (range in ranges.sortedBy { it.first }) {
+                val prior = merged.lastOrNull()
+                if (prior != null && range.first <= prior.second) {
+                    merged[merged.lastIndex] = prior.first to maxOf(prior.second, range.second)
+                } else {
+                    merged += range
+                }
+            }
+            return merged
+        }
 
         private fun isActualPresentFollowing(instance: EitInstanceState): Boolean =
             instance.tableId == EIT_PRESENT_FOLLOWING_ACTUAL_TABLE_ID && instance.currentNextIndicator

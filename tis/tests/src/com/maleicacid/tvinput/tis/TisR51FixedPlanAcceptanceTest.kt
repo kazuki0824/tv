@@ -1892,7 +1892,7 @@ class TisR51FixedPlanAcceptanceTest {
                     error("provider unavailable")
                 }
             }
-        val resolver = CurrentProgramRatingResolver(context)
+        val resolver = CurrentProgramRatingResolver(context, "rating-query")
         val uri = android.net.Uri.parse("content://android.media.tv/channel/1")
         val event = aribEvent(parentalRatings = listOf(AribParentalRating("JPN", 12)))
         val current = resolver.resolveDetailed(uri, key, listOf(event), AribRatingMapper.BroadcastProfile.BS_CS, event.startTimeMillis + 1)
@@ -2011,8 +2011,13 @@ class TisR51FixedPlanAcceptanceTest {
                 listOf(high.copy(version = revised.source.version)),
                 mapOf(key to semanticFacts().copy(eitLayerFlags = 4)),
             )
-        check(after.windows.single().windowStartMillis == prior.startTimeMillis)
-        check(after.windows.single().windowEndMillis == revised.startTimeMillis + revised.durationMillis)
+        check(
+            after.windows.map { it.windowStartMillis to it.windowEndMillis } ==
+                listOf(
+                    prior.startTimeMillis to (prior.startTimeMillis + prior.durationMillis),
+                    revised.startTimeMillis to (revised.startTimeMillis + revised.durationMillis),
+                ),
+        )
         check(after.authoritativeProgramKeysByService.keys == setOf(key))
     }
 
@@ -2188,13 +2193,16 @@ class TisR51FixedPlanAcceptanceTest {
                 listOf(complete.copy(version = version)),
                 mapOf(key to semanticFacts().copy(eitLayerFlags = 4)),
             ).windows
-            .single()
-        check(publish(1, 1000).windowStartMillis == 1000L)
-        check(publish(2, 2000).windowStartMillis == 1000L)
-        check(publish(2, 2000).windowStartMillis == 1000L)
-        val third = publish(3, 3000)
-        check(third.windowStartMillis == 2000L && third.windowEndMillis == 3100L)
+            .map { it.windowStartMillis to it.windowEndMillis }
+        check(publish(1, 1000) == listOf(1000L to 1100L))
+        val second = listOf(1000L to 1100L, 2000L to 2100L)
+        check(publish(2, 2000) == second)
+        check(publish(2, 2000) == second)
+        val third = listOf(2000L to 2100L, 3000L to 3100L)
         check(publish(3, 3000) == third)
+        check(publish(3, 3000) == third)
+        check(publish(4, 3100) == listOf(3000L to 3200L))
+        check(publish(5, 3150) == listOf(3100L to 3250L))
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
