@@ -1,3 +1,8 @@
+# 2026-12-27 PES拡張欄の必須構造を検証する（#344）
+
+- PES_extension_field_length内にstream_id_extension_flagと必要なTREFを要求し、マーカーおよび当該拡張欄の予約bitを検査する。宣言長外を参照せず、既存OptionalFields破棄へ接続する。録画索引でも拡張stream_id（0xFD）をPESとして検証する。
+- 実Demuxと録画索引の既存回帰に、単一・分割TS、先行長さ未指定PES、正常選択欄、TREF必須欄の欠落を追加する。生TS録画は維持する。製品Soong、実機VTSは未確認。
+
 # 2026-12-27 従属workerの回収失敗の診断分類を維持する（#344）
 
 - 子worker回収時のpanic/join失敗は型付き内部エラーとして親workerへ伝え、既存終端診断でJoinに分類する。通常の処理障害・物理回収義務・公開Binderエラーは変更しない。

@@ -225,11 +225,35 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
             return None;
         }
         cursor = cursor.checked_add(1)?;
+        let start = cursor;
         advance_optional_field(
             &mut cursor,
             usize::from(extension_length & 0x7f),
             optional_header.len(),
         )?;
+        // H.222.0 表2-21の拡張欄は宣言長内で必須項目を検証する。予約bitは2.1.111に従う。
+        let extension = &optional_header[start..cursor];
+        let selector = *extension.first()?;
+        let mut used = 1;
+        if selector & 0x80 != 0 {
+            if selector & 0x7e != 0x7e {
+                return None;
+            }
+            if selector & 0x01 == 0 {
+                let tref = extension.get(1..6)?;
+                if tref[0] & 0xf0 != 0xf0
+                    || tref[0] & 1 == 0
+                    || tref[2] & 1 == 0
+                    || tref[4] & 1 == 0
+                {
+                    return None;
+                }
+                used += tref.len();
+            }
+        }
+        if extension[used..].iter().any(|&byte| byte != 0xff) {
+            return None;
+        }
     }
     Some(is_private_data)
 }

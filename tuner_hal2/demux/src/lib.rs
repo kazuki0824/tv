@@ -4512,20 +4512,57 @@ mod tests {
         let origin = TsInputOrigin::frontend(1);
         let payload = [0, 0, 1, 0xb3, 0x55];
         let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
-        type MarkerCase = (u8, &'static [u8], &'static [(usize, u8)]);
-        let cases: [MarkerCase; 5] = [
+        type MarkerCase = (u8, u8, &'static [u8], &'static [(usize, u8)], bool);
+        let cases: [MarkerCase; 14] = [
             (
+                0xe0,
                 0x20,
                 &[0x04, 0, 0x04, 0, 0x04, 1],
                 &[(0, 4), (2, 4), (4, 4), (5, 1)],
+                false,
             ),
-            (0x10, &[0x81, 0, 1], &[(0, 0x80), (2, 1)]),
-            (0x04, &[0x80], &[(0, 0x80)]),
-            (0x01, &[0x2e, 0x80, 0x80], &[(1, 0x80), (2, 0x80)]),
-            (0x01, &[0x1e, 0x40, 0], &[(1, 0x40), (1, 0x80)]),
+            (0xe0, 0x10, &[0x81, 0, 1], &[(0, 0x80), (2, 1)], false),
+            (0xe0, 0x04, &[0x80], &[(0, 0x80)], false),
+            (
+                0xe0,
+                0x01,
+                &[0x2e, 0x80, 0x80],
+                &[(1, 0x80), (2, 0x80)],
+                false,
+            ),
+            (0xe0, 0x01, &[0x1e, 0x40, 0], &[(1, 0x40), (1, 0x80)], false),
+            (
+                0xe0,
+                0x01,
+                &[0x0f, 0x86, 0xfe, 0xf1, 0, 1, 0, 1],
+                &[(1, 0x80), (2, 2), (3, 0x10), (3, 1), (5, 1), (7, 1)],
+                false,
+            ),
+            (0xe0, 0x01, &[0x0f, 0x81, 0xff], &[(2, 2)], false),
+            (0xfd, 0x01, &[0x0f, 0x81, 0x7f], &[(1, 0x80)], false),
+            (
+                0xe0,
+                0x01,
+                &[0x0f, 0x87, 0xfe, 0xf1, 0, 1, 0, 1, 0xff],
+                &[(8, 1)],
+                false,
+            ),
+            (
+                0xfd,
+                0x01,
+                &[0x0f, 0x86, 0xfe, 0xf1, 0, 1, 0, 1],
+                &[(3, 1)],
+                false,
+            ),
+            (0xe0, 0x01, &[0x0f, 0x80], &[], true),
+            (0xe0, 0x01, &[0x0f, 0x81, 0xfe], &[], true),
+            // 宣言長の外にTREFがあっても補完しない。
+            (0xe0, 0x01, &[0x0f, 0x81, 0xfe, 0xf1, 0, 1, 0, 1], &[], true),
+            (0xe0, 0x01, &[0x0f, 0x85, 0xfe, 0xf1, 0, 1, 0], &[], true),
         ];
-        for (flag, valid, mutations) in cases {
+        for (stream_id, flag, valid, mutations, malformed) in cases {
             for mutation in std::iter::once(None).chain(mutations.iter().copied().map(Some)) {
+                let invalid = malformed || mutation.is_some();
                 let mut optional = pts_field(90_000).to_vec();
                 optional.extend_from_slice(valid);
                 if let Some((byte, bit)) = mutation {
@@ -4535,7 +4572,7 @@ mod tests {
                     0,
                     0,
                     1,
-                    0xe0,
+                    stream_id,
                     0,
                     (3 + optional.len() + payload.len()) as u8,
                     0x80,
@@ -4628,7 +4665,7 @@ mod tests {
                                 )
                             });
                         }
-                        let expected = if mutation.is_some() {
+                        let expected = if invalid {
                             vec![]
                         } else if prior {
                             vec![previous.to_vec(), pes.clone()]
@@ -4637,14 +4674,14 @@ mod tests {
                         };
                         assert_eq!(
                             packets, expected,
-                            "flag={flag:#x}, mutation={mutation:?}, split={split}, prior={prior}"
+                            "stream_id={stream_id:#x}, flag={flag:#x}, field={valid:?}, mutation={mutation:?}, split={split}, prior={prior}"
                         );
                         assert_eq!(
                             demux.read_filter_fmq_bytes_for_test(73).unwrap(),
                             expected.concat()
                         );
-                        assert_eq!(optional_error, mutation.is_some());
-                        assert_eq!(indices.len(), usize::from(mutation.is_none()));
+                        assert_eq!(optional_error, invalid);
+                        assert_eq!(indices.len(), usize::from(!invalid));
                         if let Some(index) = indices.first() {
                             assert_eq!(index.pts, 90_000);
                             assert_eq!(index.sc_index_mask_bits, 1 << 3);
