@@ -902,8 +902,8 @@ impl FrontendLnbRelationTxn {
     ) -> Result<(), HalError> {
         runtime
             .registry_mut()
-            .release_lnb_assignment(crate::registry::FrontendRuntimeId(frontend_id))
-            .map(|_| ())
+            .release_lnb_assignment(crate::registry::FrontendRuntimeId(frontend_id));
+        Ok(())
     }
 }
 

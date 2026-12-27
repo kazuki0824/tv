@@ -563,6 +563,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             Some(first)
         );
         assert_eq!(
+            runtime.registry().selected_frontends_for_lnb(first),
+            vec![frontend]
+        );
+        assert!(runtime
+            .registry()
+            .selected_frontends_for_lnb(replacement)
+            .is_empty());
+        assert_eq!(
             runtime
                 .registry()
                 .lnb_registry()
@@ -581,12 +589,21 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             registry.selected_lnb_for_frontend(frontend),
             Some(replacement)
         );
+        assert!(registry.selected_frontends_for_lnb(first).is_empty());
+        assert_eq!(
+            registry.selected_frontends_for_lnb(replacement),
+            vec![frontend]
+        );
         assert_eq!(registry.lnb_registry().rail_reference_count(first), Some(0));
         assert_eq!(
             registry.lnb_registry().rail_reference_count(replacement),
             Some(1)
         );
         crate::frontend_ops::FrontendLnbRelationTxn::release(&mut runtime, frontend.0).unwrap();
+        assert!(runtime
+            .registry()
+            .selected_frontends_for_lnb(replacement)
+            .is_empty());
         assert_eq!(
             runtime
                 .registry()
@@ -1720,26 +1737,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         use std::sync::{Arc, Mutex};
 
         for (first_id, last_id) in [(10001, 10002), (10002, 10001)] {
-            let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
-            let mut other = service
-                .registry()
-                .frontend(FrontendRuntimeId(1))
-                .unwrap()
-                .clone();
-            other.id = FrontendRuntimeId(2);
-            service
-                .registry_mut_for_test()
-                .register_frontend(other)
-                .unwrap();
-            service
-                .registry_mut_for_test()
-                .register_lnb(LnbRegistryEntry {
-                    id: LnbRuntimeId(10002),
-                    name: Some("test-lnb".into()),
-                    owner_frontend_id: FrontendRuntimeId(2),
-                    profile: LnbRegistryProfile::EarthPt1FixedLnb,
-                })
-                .unwrap();
+            let mut service = shared_power_profile_runtime(LnbRegistryProfile::EarthPt1FixedLnb);
             for id in [10001, 10002] {
                 let prepared = service
                     .lnb_control_txn()

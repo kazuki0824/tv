@@ -438,7 +438,6 @@ pub(crate) struct PreparedLnbAssignmentLease {
     frontend_id: FrontendRuntimeId,
     lnb_id: LnbRuntimeId,
     token: u64,
-    expected_relation: Option<LnbRuntimeId>,
     expected_lease: Option<LnbAssignmentLease>,
 }
 
@@ -794,7 +793,6 @@ pub struct RuntimeRegistry {
     demux_runtimes: BTreeMap<DemuxRuntimeId, DemuxRuntime>,
     demux_frontend_bindings: BTreeMap<DemuxRuntimeId, FrontendRuntimeId>,
     lnb_registry: LnbRegistry,
-    frontend_lnb_bindings: BTreeMap<FrontendRuntimeId, LnbRuntimeId>,
     filters: BTreeMap<FilterRuntimeId, FilterRegistryEntry>,
     dvrs: BTreeMap<DvrRuntimeId, DvrRegistryEntry>,
     descramblers: BTreeMap<DescramblerRuntimeId, DescramblerRegistryEntry>,
@@ -819,7 +817,6 @@ impl Default for RuntimeRegistry {
             demux_runtimes: BTreeMap::new(),
             demux_frontend_bindings: BTreeMap::new(),
             lnb_registry: LnbRegistry::default(),
-            frontend_lnb_bindings: BTreeMap::new(),
             filters: BTreeMap::new(),
             dvrs: BTreeMap::new(),
             descramblers: BTreeMap::new(),
@@ -868,7 +865,6 @@ impl RuntimeRegistry {
         self.frontends.clear();
         self.frontend_runtimes.clear();
         self.frontend_demux_start_in_flight.clear();
-        self.frontend_lnb_bindings.clear();
         self.lnb_registry.clear();
         self.next_lnb_id = 1;
     }
@@ -1315,15 +1311,17 @@ impl RuntimeRegistry {
         &self,
         frontend_id: FrontendRuntimeId,
     ) -> Option<LnbRuntimeId> {
-        self.frontend_lnb_bindings.get(&frontend_id).copied()
+        self.lnb_registry
+            .assignment_leases
+            .get(&frontend_id)
+            .map(|lease| lease.lnb_id)
     }
 
     pub fn selected_frontends_for_lnb(&self, lnb_id: LnbRuntimeId) -> Vec<FrontendRuntimeId> {
-        self.frontend_lnb_bindings
+        self.lnb_registry
+            .assignment_leases
             .iter()
-            .filter_map(|(frontend_id, selected_lnb)| {
-                (*selected_lnb == lnb_id).then_some(*frontend_id)
-            })
+            .filter_map(|(frontend_id, lease)| (lease.lnb_id == lnb_id).then_some(*frontend_id))
             .collect()
     }
 
@@ -1359,19 +1357,12 @@ impl RuntimeRegistry {
         lnb_id: LnbRuntimeId,
     ) -> Result<Option<PreparedLnbAssignmentLease>, HalError> {
         self.validate_lnb_assignment_target(frontend_id, lnb_id)?;
-        let current_relation = self.frontend_lnb_bindings.get(&frontend_id).copied();
         let current_lease = self
             .lnb_registry
             .assignment_leases
             .get(&frontend_id)
             .copied();
-        if current_relation != current_lease.map(|current| current.lnb_id) {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend/LNB relation and assignment lease are inconsistent",
-            ));
-        }
-        if current_relation == Some(lnb_id) {
+        if current_lease.is_some_and(|lease| lease.lnb_id == lnb_id) {
             return Ok(None);
         }
         if self
@@ -1404,7 +1395,6 @@ impl RuntimeRegistry {
             frontend_id,
             lnb_id,
             token,
-            expected_relation: current_relation,
             expected_lease: current_lease,
         }))
     }
@@ -1438,11 +1428,6 @@ impl RuntimeRegistry {
             .get(&prepared.token)
             != Some(&(prepared.frontend_id, prepared.lnb_id))
             || self
-                .frontend_lnb_bindings
-                .get(&prepared.frontend_id)
-                .copied()
-                != prepared.expected_relation
-            || self
                 .lnb_registry
                 .assignment_leases
                 .get(&prepared.frontend_id)
@@ -1462,8 +1447,6 @@ impl RuntimeRegistry {
         self.lnb_registry
             .prepared_assignment_leases
             .remove(&prepared.token);
-        self.frontend_lnb_bindings
-            .insert(prepared.frontend_id, prepared.lnb_id);
         self.lnb_registry.assignment_leases.insert(
             prepared.frontend_id,
             LnbAssignmentLease {
@@ -1474,25 +1457,8 @@ impl RuntimeRegistry {
         Ok(())
     }
 
-    pub(crate) fn release_lnb_assignment(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-    ) -> Result<Option<LnbRuntimeId>, HalError> {
-        let relation = self.frontend_lnb_bindings.get(&frontend_id).copied();
-        let lease = self
-            .lnb_registry
-            .assignment_leases
-            .get(&frontend_id)
-            .copied();
-        if relation != lease.map(|lease| lease.lnb_id) {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend/LNB release found inconsistent relation and lease state",
-            ));
-        }
-        self.frontend_lnb_bindings.remove(&frontend_id);
+    pub(crate) fn release_lnb_assignment(&mut self, frontend_id: FrontendRuntimeId) {
         self.lnb_registry.assignment_leases.remove(&frontend_id);
-        Ok(relation)
     }
 
     #[cfg(test)]
@@ -1522,17 +1488,10 @@ impl RuntimeRegistry {
                 kind: RuntimeRegistryKind::Lnb,
             })?;
         self.lnb_registry.next_assignment_lease_token = token;
-        self.frontend_lnb_bindings.insert(frontend_id, lnb_id);
         self.lnb_registry
             .assignment_leases
             .insert(frontend_id, LnbAssignmentLease { lnb_id, token });
         Ok(())
-    }
-
-    #[cfg(test)]
-    fn unbind_lnb_from_frontend(&mut self, frontend_id: FrontendRuntimeId) -> Option<LnbRuntimeId> {
-        self.lnb_registry.assignment_leases.remove(&frontend_id);
-        self.frontend_lnb_bindings.remove(&frontend_id)
     }
 
     pub fn register_lnb(&mut self, entry: LnbRegistryEntry) -> Result<(), RegistryCommitError> {
