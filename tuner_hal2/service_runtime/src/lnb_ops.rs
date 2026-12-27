@@ -556,7 +556,26 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             })
             .unwrap();
         runtime.set_frontend_lnb(frontend.0, first.0).unwrap();
-        runtime.set_frontend_lnb(frontend.0, replacement.0).unwrap();
+        // 公開backendの接続条件では既選択IDから別IDへの切替を拒否する。
+        assert!(runtime.set_frontend_lnb(frontend.0, replacement.0).is_err());
+        assert_eq!(
+            runtime.registry().selected_lnb_for_frontend(frontend),
+            Some(first)
+        );
+        assert_eq!(
+            runtime
+                .registry()
+                .lnb_registry()
+                .rail_reference_count(first),
+            Some(1)
+        );
+        // 割当owner自身の更新確定を検査する。製品の接続条件は変更しない。
+        let registry = runtime.registry_mut_for_test();
+        let prepared = registry
+            .prepare_lnb_assignment_lease(frontend, replacement)
+            .unwrap()
+            .unwrap();
+        registry.commit_prepared_lnb_assignment(prepared).unwrap();
         let registry = runtime.registry();
         assert_eq!(
             registry.selected_lnb_for_frontend(frontend),
