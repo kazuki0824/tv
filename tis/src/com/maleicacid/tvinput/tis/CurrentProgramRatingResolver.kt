@@ -89,20 +89,18 @@ class CurrentProgramRatingResolver internal constructor(
             nowMillis: Long,
         ): Boolean {
             val previousEnd = endTimeMillis
-            if (source != Source.TV_PROVIDER_CURRENT_PROGRAM ||
-                providerTableId?.let(::isBasicSchedule) != true || previousEnd == null
-            ) {
-                return false
-            }
-            return events.any { event ->
-                val sameOccurrence =
-                    event.serviceKey == serviceKey && event.eventId == eventId &&
-                        event.startTimeMillis == startTimeMillis
-                if (!sameOccurrence || !isBasicSchedule(event.source.tableId)) return@any false
-                if (event.timingState != EitTimingState.DEFINED || event.durationMillis <= 0L) return@any false
-                val end = runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()
-                end != null && end < previousEnd && end <= nowMillis
-            }
+            val storedBasicSchedule =
+                source == Source.TV_PROVIDER_CURRENT_PROGRAM && providerTableId?.let(::isBasicSchedule) == true
+            return storedBasicSchedule && previousEnd != null &&
+                events.any { event ->
+                    val sameOccurrence =
+                        event.serviceKey == serviceKey && event.eventId == eventId &&
+                            event.startTimeMillis == startTimeMillis
+                    if (!sameOccurrence || !isBasicSchedule(event.source.tableId)) return@any false
+                    if (event.timingState != EitTimingState.DEFINED || event.durationMillis <= 0L) return@any false
+                    val end = runCatching { Math.addExact(event.startTimeMillis, event.durationMillis) }.getOrNull()
+                    end != null && end < previousEnd && end <= nowMillis
+                }
         }
 
         internal fun needsSchedulePublication(scheduled: CurrentProgramRatingSet): Boolean {
