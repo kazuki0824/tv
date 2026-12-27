@@ -35,7 +35,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                     sectionAdmissionHandleClass(),
                     LiveSection::class.java,
                     Function0::class.java,
-                    Function3::class.java,
+                    sectionAdmissionTimingClass(),
                     Function0::class.java,
                 ).apply { isAccessible = true }
         try {
@@ -191,7 +191,7 @@ class ControllerSerialExecutorReviewBoundaryTest {
                 ReflectionHelpers.ClassParameter.from(sectionAdmissionHandleClass(), handle),
                 ReflectionHelpers.ClassParameter.from(LiveSection::class.java, section),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, rejected),
-                ReflectionHelpers.ClassParameter.from(Function3::class.java, null),
+                ReflectionHelpers.ClassParameter.from(sectionAdmissionTimingClass(), null),
                 ReflectionHelpers.ClassParameter.from(Function0::class.java, consume),
             )
         }
@@ -558,6 +558,12 @@ class ControllerSerialExecutorReviewBoundaryTest {
         const val JOIN_WAIT_MS = 1_000L
     }
 }
+
+internal fun sectionAdmissionTimingClass(): Class<Any> =
+    Class.forName("com.maleicacid.tvinput.tis.TunerController\$EcmDeliveryTiming").let {
+        @Suppress("UNCHECKED_CAST")
+        it as Class<Any>
+    }
 
 internal fun sectionAdmissionHandleClass(): Class<Any> =
     Class.forName("com.maleicacid.tvinput.tis.TunerController\$TunerSectionFilterHandle").let {

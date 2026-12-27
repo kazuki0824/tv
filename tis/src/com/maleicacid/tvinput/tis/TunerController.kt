@@ -359,30 +359,68 @@ class TunerController(
         }
     }
 
+    private inner class EcmDeliveryTiming(
+        private val pid: TsPid,
+        private val generation: Long,
+        val readNs: Long,
+        private val readStatus: String,
+        private val roleAtRead: Boolean,
+    ) {
+        var enqueueNs = 0L
+        var decisionNs = 0L
+
+        fun logAdmissionAtRead(accepted: Boolean) {
+            if (roleAtRead) logAdmission(accepted, enqueueNs, decisionNs)
+        }
+
+        fun logMissingAdmissionAtDispatch() {
+            if (roleAtRead) return
+            // 読取時は別用途でも、実配送がECMなら受付成功を同じreadNsで対応付ける。
+            val (enqueued, decided) = synchronized(sectionAdmissionLock) { enqueueNs to decisionNs }
+            logAdmission(true, enqueued, decided)
+        }
+
+        private fun logAdmission(
+            accepted: Boolean,
+            enqueued: Long,
+            decided: Long,
+        ) {
+            Log.d(
+                LogTags.TIS,
+                "ECM_FILTER_DELIVERY sessionId=$tvInputSessionId tuneGeneration=$generation " +
+                    "pid=${pid.value} readNs=$readNs enqueueNs=$enqueued decisionNs=$decided " +
+                    "accepted=$accepted readStatus=$readStatus",
+            )
+        }
+    }
+
     private fun postOnControllerData(
         handle: TunerSectionFilterHandle,
         section: ControllerSerialExecutor.LiveSection = ControllerSerialExecutor.LiveSection.OTHER,
         onRejected: () -> Unit,
-        onAdmission: ((Boolean, Long, Long) -> Unit)? = null,
+        ecmTiming: EcmDeliveryTiming? = null,
         block: () -> Unit,
     ) {
         if (released) return
-        var enqueueNs = 0L
         val result =
             runCatching {
                 synchronized(sectionAdmissionLock) {
                     if (handle.isStale) return
-                    if (onAdmission != null) enqueueNs = System.nanoTime()
-                    sectionExecutor.executeData(live = if (reserveActualSlots) section else null) {
-                        if (!released) {
-                            runCatching(block).onFailure { error ->
-                                Log.w(LogTags.TIS, "section data処理に失敗しました inputId=$inputId", error)
+                    if (ecmTiming != null) ecmTiming.enqueueNs = System.nanoTime()
+                    try {
+                        sectionExecutor.executeData(live = if (reserveActualSlots) section else null) {
+                            if (!released) {
+                                runCatching(block).onFailure { error ->
+                                    Log.w(LogTags.TIS, "section data処理に失敗しました inputId=$inputId", error)
+                                }
                             }
                         }
+                    } finally {
+                        // ownerの先行実行時も、受付時刻は既存の受付lockを解放する前に確定する。
+                        if (ecmTiming != null) ecmTiming.decisionNs = System.nanoTime()
                     }
                 }
             }
-        val decisionNs = if (onAdmission != null) System.nanoTime() else 0L
         result.onFailure { error ->
             onRejected()
             if (!released && error !is DataCapacityExceededException) {
@@ -390,7 +428,7 @@ class TunerController(
             }
         }
         // 受付結果のログはadmission lockを持たず、既存の拒否集計後に出す。
-        onAdmission?.invoke(result.isSuccess, enqueueNs, decisionNs)
+        ecmTiming?.logAdmissionAtRead(result.isSuccess)
     }
 
     private fun propagateControllerBlockingFailure(error: Exception): Nothing {
@@ -1755,13 +1793,7 @@ class TunerController(
                     postOnControllerData(
                         handle,
                         onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = SectionReadFault.MALFORMED) },
-                        onAdmission =
-                            ecmAdmissionDiagnostic(
-                                pid,
-                                generation,
-                                ecmReadTimestamp(handle),
-                                SectionReadFault.MALFORMED.name,
-                            ),
+                        ecmTiming = ecmDeliveryTiming(handle, SectionReadFault.MALFORMED.name),
                     ) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                         recordSectionMalformedDrop(pid, "dataLength=$length")
@@ -1776,7 +1808,7 @@ class TunerController(
                     postOnControllerData(
                         handle,
                         onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = fault) },
-                        onAdmission = ecmAdmissionDiagnostic(pid, generation, ecmReadTimestamp(handle), fault.name),
+                        ecmTiming = ecmDeliveryTiming(handle, fault.name),
                     ) {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                         recordSectionOversizedDrop(pid, length)
@@ -1810,13 +1842,7 @@ class TunerController(
                 postOnControllerData(
                     handle,
                     onRejected = { handle.enqueueInputDeliveryLoss(filter, fault = SectionReadFault.READ_ERROR) },
-                    onAdmission =
-                        ecmAdmissionDiagnostic(
-                            pid,
-                            generation,
-                            ecmReadTimestamp(handle),
-                            SectionReadFault.READ_ERROR.name,
-                        ),
+                    ecmTiming = ecmDeliveryTiming(handle, SectionReadFault.READ_ERROR.name),
                 ) {
                     if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                     recordSectionReadError(
@@ -1845,29 +1871,18 @@ class TunerController(
             else -> ControllerSerialExecutor.LiveSection.OTHER
         }
 
-    private fun ecmReadTimestamp(handle: TunerSectionFilterHandle): Long? =
-        if (handle.ecmDiagnosticRole && tvInputSessionId != null && Log.isLoggable(LogTags.TIS, Log.DEBUG)) {
-            System.nanoTime()
-        } else {
-            null
-        }
-
-    private fun ecmAdmissionDiagnostic(
-        pid: TsPid,
-        generation: Long,
-        readNs: Long?,
+    // controlは既存dataを追い越せるので、読取時点の用途だけで受理済みECMの計測時刻を失わない。
+    private fun ecmDeliveryTiming(
+        handle: TunerSectionFilterHandle,
         readStatus: String,
-    ): ((Boolean, Long, Long) -> Unit)? =
-        readNs?.let { receivedNs ->
-            { accepted, enqueueNs, decisionNs ->
-                Log.d(
-                    LogTags.TIS,
-                    "ECM_FILTER_DELIVERY sessionId=$tvInputSessionId tuneGeneration=$generation " +
-                        "pid=${pid.value} readNs=$receivedNs enqueueNs=$enqueueNs decisionNs=$decisionNs " +
-                        "accepted=$accepted readStatus=$readStatus",
-                )
-            }
-        }
+        canDispatch: Boolean = false,
+        readNs: Long? = null,
+    ): EcmDeliveryTiming? {
+        val roleAtRead = handle.ecmDiagnosticRole
+        val eligible = roleAtRead || canDispatch
+        if (!eligible || tvInputSessionId == null || !Log.isLoggable(LogTags.TIS, Log.DEBUG)) return null
+        return EcmDeliveryTiming(handle.pid, handle.generation, readNs ?: System.nanoTime(), readStatus, roleAtRead)
+    }
 
     private fun deliverSectionRead(
         filter: Filter,
@@ -1883,19 +1898,25 @@ class TunerController(
         val actual = input != ControllerSerialExecutor.LiveSection.OTHER
         val decision = SectionFilterPolicy.readDecision(expected = section.size, actual = read)
         val readNs = if (actual && Log.isLoggable(LogTags.TIS, Log.DEBUG)) System.nanoTime() else null
-        val ecmReadNs = ecmReadTimestamp(handle)
+        val ecmTiming =
+            ecmDeliveryTiming(
+                handle,
+                decision.name,
+                canDispatch = decision == SectionFilterPolicy.ReadDecision.INGEST,
+                readNs = readNs,
+            )
         runCatching {
             postOnControllerData(
                 handle = handle,
                 section = input,
                 onRejected = { handle.enqueueInputDeliveryLoss(filter, tableId, actual, sectionReadFault(decision)) },
-                onAdmission = ecmAdmissionDiagnostic(pid, generation, ecmReadNs, decision.name),
+                ecmTiming = ecmTiming,
             ) {
                 if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
                 when (decision) {
                     SectionFilterPolicy.ReadDecision.INGEST -> {
                         if (tableId != null) ingest?.recordSdtRead(pid, tableId)
-                        onSectionFromFilter(pid, section, generation, filter, readNs, ecmReadNs)
+                        onSectionFromFilter(pid, section, generation, filter, readNs, ecmTiming)
                     }
 
                     SectionFilterPolicy.ReadDecision.SHORT_READ -> {
@@ -2375,10 +2396,10 @@ class TunerController(
         generation: Long,
         filter: Filter,
         readNs: Long?,
-        ecmReadNs: Long?,
+        ecmTiming: EcmDeliveryTiming?,
     ) {
         if (!isCurrentSectionFilter(pid, generation, filter)) return
-        onSectionOnController(pid, section, generation, readNs, ecmReadNs)
+        onSectionOnController(pid, section, generation, readNs, ecmTiming)
     }
 
     private fun ingestSiSection(
@@ -2407,7 +2428,7 @@ class TunerController(
         section: ByteArray,
         generation: Long = tuneGeneration,
         readNs: Long? = null,
-        ecmReadNs: Long? = null,
+        ecmTiming: EcmDeliveryTiming? = null,
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
         SectionFilterPolicy.dispatchSection(
@@ -2452,7 +2473,10 @@ class TunerController(
                 onSectionIngestedCallback?.invoke(pid, registrationSnapshot, generation)
                 startPlaybackIfStreamsKnown()
             },
-            onEcm = { handleEcmSectionOnController(pid, section, generation, ecmReadNs) },
+            onEcm = {
+                ecmTiming?.logMissingAdmissionAtDispatch()
+                handleEcmSectionOnController(pid, section, generation, ecmTiming?.readNs)
+            },
             onEmm = {
                 val diagnostics = casController?.onEmmSection(pid, section).orEmpty()
                 logCasSectionDiagnostics("EMM", pid, diagnostics)

@@ -195,6 +195,62 @@ class TunerSectionSourceDiagnosticTest {
         }
     }
 
+    @Test
+    fun sdkEcmDiagnosticsFollowDeliveryRoleAcrossQueuedControl() {
+        for (duringUpdate in listOf(true, false)) {
+            for (change in CasRoleChange.entries) {
+                verifyQueuedRoleChange(change, duringUpdate)
+            }
+        }
+    }
+
+    private enum class CasRoleChange { ADD_ECM, KEEP_EMM, REMOVE_ECM, CLOSE_ECM }
+
+    private fun verifyQueuedRoleChange(
+        change: CasRoleChange,
+        duringUpdate: Boolean,
+    ) {
+        Fixture(retune = false, sessionId = "ecm-diagnostic").use { fixture ->
+            val pid = TsPid(0x120)
+            val bridge = DiagnosticCasBridge()
+            val hadEcm = change == CasRoleChange.REMOVE_ECM || change == CasRoleChange.CLOSE_ECM
+            val hasEcm = change == CasRoleChange.ADD_ECM
+            val hasEmm = change != CasRoleChange.CLOSE_ECM
+            fixture.configureCasBridge(bridge)
+            val source = fixture.updateCasRoles(pid, ecm = hadEcm, emm = true)
+            ShadowLog.clear()
+            ShadowLog.setLoggable(LogTags.TIS, Log.DEBUG)
+            val updated = fixture.changeRolesWithQueuedDelivery(pid, hasEcm, hasEmm, source, duringUpdate)
+            fixture.awaitData()
+            val logs = ecmLogs()
+            if (hasEcm) {
+                check(updated?.filter === source.filter)
+                check(bridge.calls == 1 && bridge.emmCalls == 1)
+                check(logs.size == 2) { "ECM追加 duringUpdate=$duringUpdate logs=$logs" }
+                val receipt = logs.single { it.startsWith("ECM_FILTER_DELIVERY ") }
+                val processed = logs.single { it.startsWith("ECM_DISPATCH_COMPLETE ") }
+                check("accepted=true readStatus=INGEST" in receipt)
+                check(timestamp(receipt, "readNs") == timestamp(processed, "readNs"))
+                check(timestamp(receipt, "readNs") <= timestamp(receipt, "enqueueNs"))
+                check(timestamp(receipt, "enqueueNs") <= timestamp(receipt, "decisionNs"))
+                check(timestamp(receipt, "enqueueNs") <= timestamp(processed, "startNs"))
+                check(timestamp(processed, "startNs") <= timestamp(processed, "completeNs"))
+            } else {
+                check(bridge.calls == 0)
+                // 共有PIDの寿命は別契約。現行FilterのままならEMMだけ、退役済みsourceなら配送しない。
+                check(bridge.emmCalls == if (updated?.filter === source.filter) 1 else 0)
+                if (hadEcm) {
+                    val receipt = logs.single()
+                    check(receipt.startsWith("ECM_FILTER_DELIVERY "))
+                    check("accepted=true readStatus=INGEST" in receipt)
+                } else {
+                    check(updated?.filter === source.filter)
+                    check(logs.isEmpty())
+                }
+            }
+        }
+    }
+
     private fun verifyEcmLogs(generation: Long) {
         val logs = ecmLogs()
         check(logs.size == 7)
@@ -492,6 +548,16 @@ class TunerSectionSourceDiagnosticTest {
             ecm: Boolean,
             emm: Boolean,
         ): Source {
+            requestCasRoles(pid, ecm, emm)
+            return source(pid)
+        }
+
+        private fun requestCasRoles(
+            pid: TsPid,
+            ecm: Boolean,
+            emm: Boolean,
+            pmtPids: Set<TsPid> = emptySet(),
+        ) {
             val service = ServiceKey(4, 16625, 101)
             val metadata =
                 buildList {
@@ -501,15 +567,51 @@ class TunerSectionSourceDiagnosticTest {
             val result =
                 controller.updateCasMetadataAndFilters(
                     metadata,
-                    emptySet(),
+                    pmtPids,
                     controller.currentGeneration(),
                     casDecisionReady = true,
                 )
             check(checkNotNull(result).ecmPids == if (ecm) setOf(pid) else emptySet())
             check(result.emmPids == if (emm) setOf(pid) else emptySet())
             check(result.diagnostics.isEmpty())
-            return source(pid)
         }
+
+        private fun deliverFromCallbackThread(source: Source) {
+            val callback = java.util.concurrent.FutureTask { sdkEcmDelivery(source) }
+            Thread(callback, "sdk-section-callback-test").start()
+            callback.get(5, TimeUnit.SECONDS)
+        }
+
+        fun changeRolesWithQueuedDelivery(
+            pid: TsPid,
+            ecm: Boolean,
+            emm: Boolean,
+            source: Source,
+            duringUpdate: Boolean,
+        ): Source? =
+            executor
+                .submitControl {
+                    val sdk = checkNotNull(NativeTuner.current)
+                    val previous = sdk.onSectionFilterOpened
+                    var delivered = false
+                    if (duringUpdate) {
+                        sdk.onSectionFilterOpened = {
+                            sdk.onSectionFilterOpened = previous
+                            deliverFromCallbackThread(source)
+                            delivered = true
+                        }
+                    } else {
+                        deliverFromCallbackThread(source)
+                        delivered = true
+                    }
+                    try {
+                        requestCasRoles(pid, ecm, emm, pmtPids = setOf(TsPid(0x101)))
+                        check(delivered)
+                        if (ecm || emm) this.source(pid) else null
+                    } finally {
+                        sdk.onSectionFilterOpened = previous
+                    }
+                }.get(10, TimeUnit.SECONDS)
 
         fun clearCasRoles() {
             val result =

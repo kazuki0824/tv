@@ -1,3 +1,7 @@
+# 2026-12-27 CAS用途変更をまたぐECM配送診断を対応付ける
+
+- 読取と実配送の間でECM用途が追加された場合も、既存の受付時刻とECM処理を同じreadNsで照合する。DEBUG時だけ時刻を保持し、受付・配送の順序、制限、旧Filterの破棄は変更しない。SDK35試験で更新前・更新中の別thread通知、ECM追加・削除、EMM維持、旧Filter解放を照合する。TunerSectionSourceDiagnosticTestを10→11件に更新した。
+
 # 2026-12-27 ECM診断の用途を現行PID登録へ同期
 
 - 既存FilterのECM診断用途を動的PID登録の更新結果から同期し、用途の追加・解除と受付／処理完了の照合を維持する。受付容量・CAS配送・Filter寿命は変更しない。SDK callbackでECM/EMMの用途遷移を照合する。

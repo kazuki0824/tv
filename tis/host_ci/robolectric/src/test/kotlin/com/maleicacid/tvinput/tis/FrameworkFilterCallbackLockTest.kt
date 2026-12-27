@@ -32,7 +32,7 @@ class FrameworkFilterCallbackLockTest {
                     sectionAdmissionHandleClass(),
                     ControllerSerialExecutor.LiveSection::class.java,
                     Function0::class.java,
-                    Function3::class.java,
+                    sectionAdmissionTimingClass(),
                     Function0::class.java,
                 ).apply { isAccessible = true }
         val ownerStarted = CountDownLatch(1)
