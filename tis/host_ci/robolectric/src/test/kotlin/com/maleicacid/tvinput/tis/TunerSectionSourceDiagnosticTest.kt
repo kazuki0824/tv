@@ -487,12 +487,17 @@ class TunerSectionSourceDiagnosticTest {
             return updateCasRoles(pid, ecm = true, emm = false)
         }
 
-        fun updateCasRoles(pid: TsPid, ecm: Boolean, emm: Boolean): Source {
+        fun updateCasRoles(
+            pid: TsPid,
+            ecm: Boolean,
+            emm: Boolean,
+        ): Source {
             val service = ServiceKey(4, 16625, 101)
-            val metadata = buildList {
-                if (ecm) add(CaMetadata(service, 5, pid, null, null, byteArrayOf(), CaMetadataSource.PROGRAM))
-                if (emm) add(CaMetadata(null, 5, null, pid, null, byteArrayOf(), CaMetadataSource.CAT))
-            }
+            val metadata =
+                buildList {
+                    if (ecm) add(CaMetadata(service, 5, pid, null, null, byteArrayOf(), CaMetadataSource.PROGRAM))
+                    if (emm) add(CaMetadata(null, 5, null, pid, null, byteArrayOf(), CaMetadataSource.CAT))
+                }
             val result =
                 controller.updateCasMetadataAndFilters(
                     metadata,

@@ -2144,14 +2144,18 @@ class TunerController(
             otherDenials.forEach(failure::addSuppressed)
             throw failure
         } finally {
-            // 更新完了時（途中失敗も含む）の実配送集合を、既存handleの診断用途へ反映する。
-            sectionFilterHandles.values.filterIsInstance<TunerSectionFilterHandle>().forEach { handle ->
-                handle.ecmDiagnosticRole = handle.pid in dynamicEcmPids && handle.isOpen
-            }
+            syncEcmDiagnosticRoles()
         }
         if (frontendLeaseType == FrontendSettings.TYPE_ISDBT || optionalSatelliteEit) {
             if (releasedFilter) failedEitPids.removeAll(sectionPidsDeniedByTuner)
             updateEitFilters(generation)
+        }
+    }
+
+    // 更新完了時（途中失敗も含む）の実配送集合を、既存handleの診断用途へ反映する。
+    private fun syncEcmDiagnosticRoles() {
+        sectionFilterHandles.values.filterIsInstance<TunerSectionFilterHandle>().forEach { handle ->
+            handle.ecmDiagnosticRole = handle.pid in dynamicEcmPids && handle.isOpen
         }
     }
 
