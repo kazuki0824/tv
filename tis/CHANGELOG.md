@@ -1,3 +1,7 @@
+# 2026-12-27 失効済みSection読取結果の受付枠消費を抑止（#344）
+
+- 結果配送前に既存handleのclose開始と選局世代を照合し、旧Filterの読取例外、読取成功・短縮・失敗、不正長・過大長の診断投入を行わない。過大入力の既存drainとownerでの現行Filter実体照合は維持する。実SDK read直後にFilter交換／再選局して例外を返し、最後のdata枠を現行Filterの読取診断が取得できることを確認する。TunerSectionSourceDiagnosticTestのCI件数を4から6へ変更。製品Soong／実機は未確認。
+
 # 2026-12-27 地上波EITの不要層返却後にSDK拒否を再評価（#344）
 
 - 完成SDT更新で不要になったEIT層の全Filterがcloseされた場合、引き続き要求されるSDK open拒否の層だけを同じ集合更新で再評価する。stop失敗でもcloseが成功した場合だけ返却扱いとし、close未完了やconfigure/start失敗、SDT再送だけでは追加の再試行を行わない。実SDK境界でHの返却後にMを取得し、Lは維持する対照とstop/close/start失敗を検査。OptionalEitFilterBudgetTestのCI期待件数を4件から7件に変更。製品Soong・実機は未確認。

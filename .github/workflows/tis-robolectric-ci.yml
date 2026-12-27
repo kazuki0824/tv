@@ -165,7 +165,7 @@ jobs:
           for case in suite.findall("testcase"):
               print(f"Android 15実SDK境界試験: {case.get('name')} success")
           source = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.TunerSectionSourceDiagnosticTest.xml")).getroot()
-          assert source.get("tests") == "4", source.attrib
+          assert source.get("tests") == "6", source.attrib
           assert source.get("failures") == "0" and source.get("errors") == "0", source.attrib
           assert source.get("skipped", "0") == "0", source.attrib
           startup = ET.parse(report.with_name("TEST-com.maleicacid.tvinput.tis.PlaybackStartupCleanupTest.xml")).getroot()

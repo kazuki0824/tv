@@ -163,6 +163,7 @@ class TunerController(
         val generation: Long,
     ) : SectionFilterHandle {
         @Volatile private var closing = false
+        val isStale: Boolean get() = closing || generation != tuneGeneration
         val isClosed: Boolean get() = artifacts.isEmpty()
         override val isOpen: Boolean get() = !closing && artifacts.isNotEmpty() && artifacts.all { it.started }
 
@@ -1478,6 +1479,7 @@ class TunerController(
         val length = event.dataLength.toLong()
         when (SectionFilterPolicy.dataLengthDecision(length)) {
             SectionFilterPolicy.DataLengthDecision.MALFORMED -> {
+                if (handle.isStale) return
                 runCatching {
                     postOnControllerData {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
@@ -1488,6 +1490,7 @@ class TunerController(
 
             SectionFilterPolicy.DataLengthDecision.OVERSIZED -> {
                 val drained = drainSectionEventPayload(filter, length)
+                if (handle.isStale) return
                 runCatching {
                     postOnControllerData {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
@@ -1518,6 +1521,7 @@ class TunerController(
         val section = ByteArray(length.toInt())
         val readResult = runCatching { filter.read(section, 0, section.size.toLong()) }
         if (readResult.isFailure) {
+            if (handle.isStale) return
             runCatching {
                 postOnControllerData {
                     if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
@@ -1545,6 +1549,7 @@ class TunerController(
     ) {
         val pid = handle.pid
         val generation = handle.generation
+        if (handle.isStale) return
         val ingest = sectionIngestController
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
         val actual =
