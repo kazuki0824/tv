@@ -196,6 +196,7 @@ private fun EitInstanceDto.toDomain(): EitInstanceState =
         tableId = tableId,
         version = version,
         acquisitionSequence = acquisitionSequence,
+        versionSequence = versionSequence,
         currentNextIndicator = currentNextIndicator,
         lastSectionNumber = lastSectionNumber,
         receivedSections = receivedSections,

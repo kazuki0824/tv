@@ -9,6 +9,7 @@ data class EitInstanceDto(
     val tableId: Int,
     val version: Int,
     val acquisitionSequence: Long,
+    val versionSequence: Long,
     val currentNextIndicator: Boolean,
     val lastSectionNumber: Int,
     val receivedSections: List<Int>,

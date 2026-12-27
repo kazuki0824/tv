@@ -171,7 +171,7 @@ class CurrentProgramRatingResolver internal constructor(
                     eventId != scheduled.eventId && startTimeMillis == scheduled.startTimeMillis &&
                     endTimeMillis == scheduled.endTimeMillis
             val mayRetainRating =
-                scheduled.ratings.isEmpty() && !sameOccurrence(scheduled) && !takesPrecedenceOverSchedule(scheduled)
+                scheduled.ratings.isEmpty() && !takesPrecedenceOverSchedule(scheduled)
             return tied || mayRetainRating
         }
 
@@ -257,10 +257,13 @@ class CurrentProgramRatingResolver internal constructor(
             }
         }
 
-        internal fun needsSchedulePublication(scheduled: CurrentProgramRatingSet): Boolean {
+        internal fun needsSchedulePublication(
+            scheduled: CurrentProgramRatingSet,
+            previewed: Boolean = false,
+        ): Boolean {
             val changedRating = scheduled.ratingsForBlocking().toSet() != ratingsForBlocking().toSet()
             if (!sameOccurrence(scheduled)) return hasCurrentRowSelection() || changedRating
-            return changedRating && scheduled.ratings.isNotEmpty()
+            return changedRating && (previewed || scheduled.ratings.isNotEmpty())
         }
 
         fun ratingsForBlocking(): List<TvContentRating> = ratings.ifEmpty { listOf(AribRatingMapper.unrated()) }
@@ -606,7 +609,10 @@ class CurrentProgramRatingResolver internal constructor(
             }
 
             winners.size == 1 -> {
-                winners.single().takeIf(current::needsSchedulePublication)?.let { PendingScheduleRating.Known(it) }
+                winners
+                    .single()
+                    .takeIf { current.needsSchedulePublication(it, previewed = accepted.isNotEmpty()) }
+                    ?.let { PendingScheduleRating.Known(it) }
             }
 
             else -> {

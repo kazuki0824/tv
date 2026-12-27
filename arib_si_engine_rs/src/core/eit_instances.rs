@@ -22,6 +22,7 @@ fn sdt_eit_mask(table_id: u8, pid: u16) -> u8 {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Instance {
     acquisition_sequence: i64,
+    version_sequence: i64,
     tracker: SectionTracker,
     sections: BTreeMap<u8, Vec<EitEvent>>,
     safe: BTreeSet<u8>,
@@ -38,6 +39,7 @@ pub struct EitInstanceState {
     pub service_id: u16,
     pub version: u8,
     pub acquisition_sequence: i64,
+    pub version_sequence: i64,
     pub current_next_indicator: bool,
     pub last_section_number: u8,
     pub received_sections: Vec<u8>,
@@ -238,6 +240,7 @@ impl EitInstances {
                 .tracker
                 .needs_reacquisition_at(version, number, section, now)
         {
+            instance.version_sequence = sequence;
             instance.sections.clear();
             instance.safe.clear();
             instance.segment_ends.clear();
@@ -308,6 +311,7 @@ impl EitInstances {
                     service_id: key.3,
                     version: value.tracker.version.unwrap_or(0),
                     acquisition_sequence: value.acquisition_sequence,
+                    version_sequence: value.version_sequence,
                     current_next_indicator: key.4,
                     last_section_number: value.tracker.last_section_number.unwrap_or(0),
                     complete: !value.tracker.inconsistent && missing.is_empty(),
@@ -437,18 +441,26 @@ mod tests {
     #[test]
     fn repeated_conflicting_payload_and_version_rollover_are_not_mixed() {
         let mut store = EitInstances::default();
-        store.ingest(&section(31, true, 0, 0));
-        store.ingest(&section(0, true, 0, 1));
-        store.ingest(&section(31, true, 0, 0));
-        store.ingest(&section(16, true, 0, 0));
+        let now = Instant::now();
+        let pid = crate::eit::H_EIT_PID;
+        store.ingest_at(pid, &section(31, true, 0, 0), now, 10);
+        store.ingest_at(pid, &section(0, true, 0, 1), now, 11);
+        store.ingest_at(pid, &section(31, true, 0, 0), now, 12);
+        store.ingest_at(pid, &section(16, true, 0, 0), now, 13);
         assert_eq!(store.states()[0].version, 0);
+        assert_eq!(store.states()[0].acquisition_sequence, 10);
+        assert_eq!(store.states()[0].version_sequence, 11);
         assert_eq!(store.states()[0].missing_sections, vec![1]);
+        store.ingest_at(pid, &section(0, true, 0, 1), now, 14);
+        store.ingest_at(pid, &section(0, true, 1, 1), now, 15);
+        assert_eq!(store.states()[0].version_sequence, 11);
         let mut conflict = section(0, true, 0, 1);
         conflict.truncate(conflict.len() - 4);
         conflict[12] = 0;
         conflict.extend_from_slice(&crc32_mpeg(&conflict).to_be_bytes());
-        store.ingest(&conflict);
+        store.ingest_at(pid, &conflict, now, 16);
         assert!(store.states()[0].inconsistent);
+        assert_eq!(store.states()[0].version_sequence, 11);
     }
 
     #[test]

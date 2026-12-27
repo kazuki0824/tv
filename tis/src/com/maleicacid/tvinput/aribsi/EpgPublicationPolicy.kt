@@ -18,6 +18,7 @@ internal class EpgPublicationPolicy {
     private data class VersionBounds(
         val version: Int,
         val acquisitionSequence: Long,
+        val versionSequence: Long,
         val current: Pair<Long, Long>?,
         val previous: Pair<Long, Long>?,
     )
@@ -231,9 +232,17 @@ internal class EpgPublicationPolicy {
                 if (!EpgSectionPolicy.isComplete(profile, table) || !events.all(::preservesIdentity)) {
                     return@mapNotNull prior?.let { table.pid to it }
                 }
-                val previous = prior?.let { if (it.version == table.version) it.previous else it.current }
+                val previous =
+                    prior?.let {
+                        if (it.version == table.version && it.versionSequence == table.versionSequence) {
+                            it.previous
+                        } else {
+                            it.current
+                        }
+                    }
                 val bounds = unionBounds(events.mapNotNull { timedInterval(profile, it) })
-                table.pid to VersionBounds(table.version, table.acquisitionSequence, bounds, previous)
+                table.pid to
+                    VersionBounds(table.version, table.acquisitionSequence, table.versionSequence, bounds, previous)
             }.toMap()
     }
 

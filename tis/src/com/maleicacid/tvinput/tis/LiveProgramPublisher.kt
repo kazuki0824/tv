@@ -184,7 +184,8 @@ internal class LiveProgramPublisher(
             sources.keys.filterTo(mutableSetOf()) { pid ->
                 val before = prior[pid]
                 val now = sources.getValue(pid)
-                before == null || before.acquisitionSequence != now.acquisitionSequence || before.version != now.version
+                before == null || before.acquisitionSequence != now.acquisitionSequence ||
+                    before.version != now.version || before.versionSequence != now.versionSequence
             }
         }
     }

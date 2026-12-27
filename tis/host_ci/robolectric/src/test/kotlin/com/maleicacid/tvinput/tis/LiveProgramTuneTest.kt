@@ -25,12 +25,15 @@ import com.maleicacid.tvinput.aribsi.AribParentalRating
 import com.maleicacid.tvinput.aribsi.AribProgramSource
 import com.maleicacid.tvinput.aribsi.AribRatingMapper
 import com.maleicacid.tvinput.aribsi.AribService
+import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.BroadcastSystem
 import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
 import com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot
 import com.maleicacid.tvinput.aribsi.ProviderDataBridge
+import com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
 import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
 import com.maleicacid.tvinput.aribsi.SiDiscoveryProfile
+import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
 import com.maleicacid.tvinput.aribsi.SmdSemanticState
 import com.maleicacid.tvinput.common.FrequencyHz
@@ -1302,6 +1305,51 @@ class LiveProgramTuneTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun missingRatingUsesWriterSelectedRowEvenAtSameStartTime() {
+        for (endMinutes in listOf(3L, 6L, 10L)) {
+            val changesCurrent = endMinutes <= 6L
+            verifyCurrentRatingPublication(
+                "ISDB_18",
+                if (changesCurrent) "UNKNOWN" else "ALLOWED",
+                if (changesCurrent) "BLOCKED" else "ALLOWED",
+                if (changesCurrent) "ISDB_18" else "ISDB_6",
+            ) { original, now ->
+                val current = ratingEvent(original, original.eventId, now - 300_000L, now + 360_000L, 3)
+                val future = ratingEvent(original, original.eventId, now + 5_400_000L, now + 6_600_000L, 15)
+                val incoming =
+                    ratingEvent(original, original.eventId, current.startTimeMillis, now + endMinutes * 60_000L, 3)
+                        .let { it.copy(descriptors = it.descriptors.copy(parentalRatings = emptyList())) }
+                listOf(current to "ISDB_6", future to "ISDB_18") to listOf(incoming)
+            }
+        }
+        for (alternateRow in listOf(false, true)) {
+            for (explicitRating in listOf(false, true)) {
+                if (alternateRow && !explicitRating) continue
+                verifyCurrentRatingPublication("ISDB_18", "ALLOWED", "ALLOWED", "ISDB_6") { original, now ->
+                    val current = ratingEvent(original, original.eventId, now - 300_000L, now + 360_000L, 3)
+                    val future = ratingEvent(original, original.eventId, now + 5_400_000L, now + 6_600_000L, 15)
+                    val incoming =
+                        ratingEvent(original, original.eventId, current.startTimeMillis, now + 180_000L, 3)
+                            .let {
+                                if (explicitRating) {
+                                    it
+                                } else {
+                                    it.copy(descriptors = it.descriptors.copy(parentalRatings = emptyList()))
+                                }
+                            }
+                    val rows =
+                        if (alternateRow) {
+                            listOf(current to "ISDB_6", future to "ISDB_18")
+                        } else {
+                            listOf(current to "ISDB_6")
+                        }
+                    rows to listOf(incoming)
+                }
+            }
+        }
+    }
+
     private fun ratingEvent(
         original: AribEvent,
         eventId: Int,
@@ -2150,6 +2198,118 @@ class LiveProgramTuneTest {
 
     @Test(timeout = 30_000)
     fun inFlightDisjointRepeatDoesNotReviveCommittedOldWindow() = verifyDisjointRepeat(failOld = false)
+
+    @Suppress("LongMethod")
+    @Test(timeout = 30_000)
+    fun wrappedActualPfVersionDeletesPriorObservedIntervalOnlyOnce() {
+        val context = RuntimeEnvironment.getApplication()
+        val inputId = "wrapped-deletion"
+        val provider = ChannelOnlyProvider(inputId).apply { trackProgramRows = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val publisher = LiveProgramPublisher(context, inputId, AtomicBoolean(), AtomicBoolean())
+        val full = snapshotForBothStations()
+        val key = ServiceKey(4, 1, 2)
+        val decision = ServicePolicyEvaluator.evaluateLive(full, key)
+        try {
+            AribSiEngine(context).use { engine ->
+                engine.setDiscoveryProfile(SiDiscoveryProfile.BS)
+
+                fun ingest(
+                    version: Int,
+                    eventId: Int,
+                    hour: Int,
+                ) {
+                    val bytes =
+                        intArrayOf(
+                            0x4e,
+                            0xf0,
+                            27,
+                            0,
+                            2,
+                            0xc1 or (version shl 1),
+                            0,
+                            0,
+                            0,
+                            1,
+                            0,
+                            4,
+                            0,
+                            0x4e,
+                            0,
+                            eventId,
+                            0xee,
+                            0,
+                            hour,
+                            0,
+                            0,
+                            0,
+                            0x20,
+                            0,
+                            0x80,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ).map(Int::toByte).toByteArray()
+                    writeSectionCrc(bytes)
+                    check(engine.ingestSection(TsPid.EIT, bytes).status == SiStatus.OK)
+                }
+
+                fun submit(snapshot: ProgramPublishSnapshot) {
+                    publisher.submit(
+                        LiveProgramPublisher.Input(
+                            snapshot.copy(semanticFactsByServiceKey = full.semanticFactsByServiceKey),
+                            key,
+                            AribRatingMapper.BroadcastProfile.BS_CS,
+                            decision,
+                            emptyMap(),
+                        ),
+                    )
+                    awaitLivePublication()
+                }
+
+                fun ids() =
+                    provider.programRows.values
+                        .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+                        .toSet()
+
+                ingest(0, 17, 0x10)
+                val first = engine.takeProgramPublishSnapshot()
+                val firstEvent = first.events.single()
+                submit(first)
+                check(ids() == setOf(17))
+                for (version in 1..31) ingest(version, 18, 0x12)
+                ingest(0, 18, 0x12)
+                val wrapped = engine.takeProgramPublishSnapshot()
+                val firstInstance = first.eitInstances.single()
+                val wrappedInstance = wrapped.eitInstances.single()
+                check(firstInstance.acquisitionSequence == wrappedInstance.acquisitionSequence)
+                check(firstInstance.version == wrappedInstance.version)
+                check(firstInstance.versionSequence < wrappedInstance.versionSequence)
+                check(
+                    wrapped.updateWindows.any {
+                        it.windowStartMillis == firstEvent.startTimeMillis &&
+                            it.currentVersionBounds == emptyList<Pair<Long, Long>>()
+                    },
+                )
+                submit(wrapped)
+                check(ids() == setOf(18))
+                seedScheduleRating(provider, firstEvent.copy(eventId = 20), 1202L)
+                ingest(0, 18, 0x12)
+                val repeat = engine.takeProgramPublishSnapshot()
+                check(repeat.eitInstances == wrapped.eitInstances)
+                submit(repeat)
+                check(ids() == setOf(18, 20))
+                ingest(1, 19, 0x11)
+                submit(engine.takeProgramPublishSnapshot())
+                check(ids() == setOf(19, 20))
+            }
+        } finally {
+            publisher.reset()
+        }
+    }
 
     // 同版再提出の旧・現版区間と各Provider行を一続きで比較する。
     @Suppress("LongMethod")
