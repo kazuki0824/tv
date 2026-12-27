@@ -1240,6 +1240,39 @@ impl<K: Ord + Clone, V: Clone> WorkerRuntimeReaperGroupUpdate<K, V> {
     }
 }
 
+/// 操作が観測した既存groupに限り、同じ分類から一度だけ変更できる。
+pub struct WorkerRuntimeReaperObservedGroup<K, V> {
+    pending: WorkerRuntimeReaperPending<K, V>,
+    group_id: u64,
+    key: K,
+    value: V,
+}
+
+impl<K: Ord + Clone, V: Clone + PartialEq> WorkerRuntimeReaperObservedGroup<K, V> {
+    pub fn value(&self) -> &V {
+        &self.value
+    }
+
+    pub fn compare_and_update(
+        self,
+        value: V,
+    ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
+        let mut state = self.pending.lock_state()?;
+        if !state
+            .groups
+            .get(&self.group_id)
+            .is_some_and(|keys| keys.contains(&self.key))
+            || state.entries.get(&self.key) != Some(&self.value)
+        {
+            return Err(maleicacid_tuner_hal2_common::HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                "観測したワーカー回収予約グループの分類または同一性が失効しました",
+            ));
+        }
+        WorkerRuntimeReaperPending::update_group_value_locked(&mut state, self.group_id, value)
+    }
+}
+
 impl<K, V> WorkerRuntimeReaperReservation<K, V>
 where
     K: Ord + Clone,
@@ -1552,13 +1585,18 @@ where
         self.enqueue_with_reservation(job, reservation).map(|_| ())
     }
 
-    /// 既存グループの所有権と容量を維持したまま全キーの分類を変更する。
-    pub fn update_pending_group_value(
+    /// 別の操作から既存予約を取り消す際に、現在の分類とgroupの同一性を観測する。
+    pub fn observe_group(
         &self,
         key: &K,
-        value: V,
-    ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
-        let mut state = self.pending.lock_state()?;
+    ) -> Result<
+        Option<WorkerRuntimeReaperObservedGroup<K, V>>,
+        maleicacid_tuner_hal2_common::HalError,
+    > {
+        let state = self.pending.lock_state()?;
+        let Some(value) = state.entries.get(key).cloned() else {
+            return Ok(None);
+        };
         let group_id = state
             .groups
             .iter()
@@ -1569,7 +1607,12 @@ where
                     "ワーカー回収予約グループが見つかりません",
                 )
             })?;
-        WorkerRuntimeReaperPending::update_group_value_locked(&mut state, group_id, value)
+        Ok(Some(WorkerRuntimeReaperObservedGroup {
+            pending: self.pending.clone(),
+            group_id,
+            key: key.clone(),
+            value,
+        }))
     }
 
     pub fn pending_value(
@@ -2283,6 +2326,32 @@ mod tests {
         }
 
         fn supervisor_deadline_target(&self) -> Self::DeadlineTarget {}
+    }
+
+    #[test]
+    fn observed_reaper_group_cannot_update_reused_key_or_changed_value() {
+        use std::sync::Arc;
+        let queue =
+            WorkerRuntime::start_reaper_queue(1, "test-observed-group", Arc::new(|_: (), _, _| ()))
+                .unwrap();
+        let old = queue.reserve_pending([(7u32, 11u32), (8, 11)]).unwrap();
+        let stale = queue.observe_group(&7).unwrap().unwrap();
+        assert_eq!(stale.value(), &11);
+        queue.release_reservation(old).unwrap();
+
+        let current = queue.reserve_pending([(7, 11), (8, 11)]).unwrap();
+        assert!(stale.compare_and_update(99).is_err());
+        assert_eq!(queue.pending_value(&7).unwrap(), Some(11));
+        assert_eq!(queue.pending_value(&8).unwrap(), Some(11));
+
+        let superseded = queue.observe_group(&7).unwrap().unwrap();
+        let current_observation = queue.observe_group(&8).unwrap().unwrap();
+        current_observation.compare_and_update(22).unwrap();
+        assert!(superseded.compare_and_update(33).is_err());
+        assert_eq!(queue.pending_value(&7).unwrap(), Some(22));
+        assert_eq!(queue.pending_value(&8).unwrap(), Some(22));
+        queue.release_reservation(current).unwrap();
+        assert!(queue.observe_group(&7).unwrap().is_none());
     }
 
     #[test]

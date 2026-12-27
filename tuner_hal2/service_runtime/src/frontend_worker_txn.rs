@@ -7221,17 +7221,12 @@ fn stop_frontend_object_without_join(
     )?;
     let (frontend_id, _) =
         resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
-    let replacement_pending_for_kind = match reaper.pending_state(frontend_id, kind)? {
-        FrontendWorkerReaperPendingState::NotPending => false,
-        FrontendWorkerReaperPendingState::CleanupOnly
-        | FrontendWorkerReaperPendingState::CancelledReplacement(_) => return Ok(()),
-        FrontendWorkerReaperPendingState::Replacement(replacement_kind)
-            if replacement_kind != kind =>
-        {
-            return Ok(())
+    let pending_group = reaper.runtime.observe_group(&(frontend_id, kind))?;
+    if let Some(observed) = &pending_group {
+        if *observed.value() != FrontendWorkerReaperPendingState::Replacement(kind) {
+            return Ok(());
         }
-        FrontendWorkerReaperPendingState::Replacement(_) => true,
-    };
+    }
     #[cfg(test)]
     if let Some((ready, proceed)) =
         STOP_AFTER_PENDING_LOOKUP.with(|barrier| barrier.borrow_mut().take())
@@ -7242,7 +7237,7 @@ fn stop_frontend_object_without_join(
     let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
     // Idleに移った直後も現世代の別種ワーカーは終端通知・後片付けを行い得る。
     // 種別・世代の照合から停止対象の世代遮断まで同じ状態ロックで確定する。
-    if !replacement_pending_for_kind {
+    if pending_group.is_none() {
         let other_kind = match kind {
             FrontendWorkerKind::Tune => FrontendWorkerKind::Scan,
             FrontendWorkerKind::Scan => FrontendWorkerKind::Tune,
@@ -7290,10 +7285,9 @@ fn stop_frontend_object_without_join(
     guard
         .frontend_txn()
         .fence_frontend_worker_replacement_generation(frontend_id, generation)?;
-    if replacement_pending_for_kind {
-        // 既存の予約を取り消した世代で保持し、回収完了まで次の開始を遮断する。
-        if let Err(error) = reaper.runtime.update_pending_group_value(
-            &(frontend_id, kind),
+    if let Some(observed) = pending_group {
+        // 同じ状態ロック内で照合した予約だけに取消世代を確定する。
+        if let Err(error) = observed.compare_and_update(
             FrontendWorkerReaperPendingState::CancelledReplacement(generation),
         ) {
             guard.mark_service_critical();
