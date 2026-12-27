@@ -632,10 +632,8 @@ fn build_ts_record_event_data_from_validated(
 }
 
 fn looks_like_record_index_pes_stream(stream_id: u8) -> bool {
-    matches!(
-        stream_id,
-        0xbc | 0xbd | 0xbe | 0xbf | 0xf0 | 0xf1 | 0xf2 | 0xf8 | 0xfd | 0xff | 0xc0..=0xdf | 0xe0..=0xef
-    )
+    // H.222.0 表2-22のPES stream_id範囲。映像・音声以外も共用ヘッダー判定へ渡す。
+    (0xbc..=0xff).contains(&stream_id)
 }
 
 fn find_sc_prefix(bytes: &[u8], annex_b: bool) -> Option<(usize, usize)> {

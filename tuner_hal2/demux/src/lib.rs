@@ -4775,6 +4775,100 @@ mod tests {
     }
 
     #[test]
+    fn record_pusi_index_uses_pts_from_non_av_pes_headers() {
+        let origin = TsInputOrigin::frontend(1);
+        // H.222.0表2-22の既存判定から抜けていた割当済みstream_id。
+        for stream_id in [0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf9, 0xfa, 0xfb, 0xfc] {
+            for split in [false, true] {
+                for invalid in [false, true] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(
+                            74,
+                            1,
+                            FilterOpenType::TsRecord,
+                            None,
+                        ))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            74,
+                            FilterPipelineConfig {
+                                tpid: Some(0x100),
+                                raw: false,
+                                record_index: Some(RecordIndexSettings {
+                                    ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                                    sc_index_type: RECORD_SC_TYPE_NONE,
+                                    sc_index_mask: 0,
+                                }),
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(74).unwrap();
+                    demux
+                        .register_dvr(DemuxRuntime::open_dvr_runtime(
+                            75,
+                            1,
+                            DvrKind::Record,
+                            8192,
+                            true,
+                        ))
+                        .unwrap();
+                    demux.configure_dvr_runtime(75).unwrap();
+                    demux.attach_dvr_filter(75, 74).unwrap();
+                    demux.start_dvr_runtime(75).unwrap();
+
+                    let mut pes = vec![0, 0, 1, stream_id, 0, 9, 0x80, 0x80, 5];
+                    pes.extend_from_slice(&pts_field(90_000));
+                    if invalid {
+                        pes[11] &= !1;
+                    }
+                    pes.push(0x55);
+                    let input = if split {
+                        vec![
+                            exact_pes_ts(0x100, 0, true, false, &pes[..10]),
+                            exact_pes_ts(0x100, 1, false, false, &pes[10..]),
+                        ]
+                    } else {
+                        vec![exact_pes_ts(0x100, 0, true, false, &pes)]
+                    };
+                    let mut indices = Vec::new();
+                    for (packet_index, packet) in input.iter().enumerate() {
+                        let report = demux.push_ts_packet_from_origin(packet, origin);
+                        let events: Vec<_> = report
+                            .generated_events
+                            .into_iter()
+                            .filter_map(|event| match event {
+                                PipelineGeneratedEvent::RecordIndex {
+                                    filter_id: 74,
+                                    data,
+                                } => Some(data),
+                                _ => None,
+                            })
+                            .collect();
+                        if split && packet_index == 0 {
+                            assert!(events.is_empty());
+                        }
+                        indices.extend(events);
+                    }
+                    assert_eq!(indices.len(), 1);
+                    assert_eq!(indices[0].byte_number, 0);
+                    assert_eq!(indices[0].ts_index_mask, DEMUX_TS_INDEX_PAYLOAD_UNIT_START);
+                    assert_eq!(
+                        indices[0].pts,
+                        if invalid { -1 } else { 90_000 },
+                        "stream_id={stream_id:#x}, split={split}, invalid={invalid}"
+                    );
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                        input.concat()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn invalid_adaptation_length_is_not_committed_to_record_or_raw_output() {
         let origin = TsInputOrigin::frontend(1);
         let mut demux = DemuxRuntime::new(1, 1);
