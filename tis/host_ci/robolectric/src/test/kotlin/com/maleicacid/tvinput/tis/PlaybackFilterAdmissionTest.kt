@@ -1593,11 +1593,11 @@ class PlaybackFilterAdmissionTest {
             val rejected = mappedMediaEvent()
             fixture.whileOwnerBlocked {
                 deliver(video, accepted)
-                // 1-byte eventの3 slot以外を既存permitで予約し、本番callbackの拒否を起こす。
+                // 次のcallbackに必要な3枠は残さず、試験のdrain marker用1枠だけを残す。
                 fixture.executor.executeCallback(
                     isReleased = { false },
                     onFailure = { throw it },
-                    dataSlots = 16 * 1024 - 3,
+                    dataSlots = 16 * 1024 - 4,
                 ) {}
                 deliver(video, rejected)
             }
@@ -2232,11 +2232,11 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
             fixture.whileOwnerBlocked {
                 deliver(filter, queued)
-                // 4byteのcallbackが使う3 slot以外を予約し、次のcallbackを実際の入口で拒否する。
+                // 次のcallbackに必要な3枠は残さず、試験のdrain marker用1枠だけを残す。
                 fixture.executor.executeCallback(
                     isReleased = { false },
                     onFailure = { throw it },
-                    dataSlots = 16 * 1024 - 3,
+                    dataSlots = 16 * 1024 - 4,
                 ) {}
                 deliver(filter, rejected)
             }
