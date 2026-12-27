@@ -743,14 +743,12 @@ mod tests {
         wait_entered_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
-        assert!(matches!(
-            registry.request_stop(
-                frontend_id,
-                FrontendWorkerKind::Tune,
-                FrontendWorkerCancelReason::StopRequested,
-            ),
-            FrontendWorkerStopOutcome::CancelRequested { .. }
-        ));
+        let stop_ticket = registry.request_stop_for_join(
+            frontend_id,
+            FrontendWorkerKind::Tune,
+            FrontendWorkerCancelReason::StopRequested,
+        );
+        assert_eq!(stop_ticket.worker_generation(), Some(1));
         cancel_branch_rx
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
@@ -771,17 +769,14 @@ mod tests {
             assert_eq!(result, Ok(true));
         }
 
-        for _ in 0..100 {
-            if let Some(outcome) = registry.take_completed(frontend_id, FrontendWorkerKind::Tune) {
-                assert!(matches!(
-                    outcome,
-                    FrontendWorkerStopOutcome::Completed { result: Ok(()), .. }
-                ));
-                return;
+        assert!(matches!(
+            stop_ticket.complete(),
+            FrontendWorkerStopOutcome::Completed {
+                result: Ok(()),
+                exit: maleicacid_tuner_hal2_control_core::WorkerExit::StopRequested(_),
+                ..
             }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        panic!("取消し済み準備ワーカーが終了していません");
+        ));
     }
 
     #[test]

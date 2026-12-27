@@ -116,18 +116,6 @@ impl FrontendWorkerTerminalEvent {
                 },
                 failure.cleanup_result().is_ok(),
             )),
-            FrontendWorkerStopOutcome::CancelRequested {
-                frontend_id,
-                kind,
-                generation,
-                ..
-            } => Some(Self::new(
-                *frontend_id,
-                *generation,
-                *kind,
-                WorkerTerminalResult::StopRequested,
-                false,
-            )),
             FrontendWorkerStopOutcome::StopRequestFailed {
                 frontend_id,
                 kind,

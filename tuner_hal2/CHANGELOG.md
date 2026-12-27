@@ -3,6 +3,11 @@
 - 共用PES構文判定でH.222.0表2-21に従いESCR、ES_rate、additional_copy_info、program_packet_sequence_counterのマーカーとP-STD_bufferの固定欄を検査する。不正な次開始による旧未完PESの完成を抑止する。
 - 実Demux入口の単一・分割TSと先行長さ未指定PES有無、録画索引の回帰試験を追加。製品Soong、実機VTSは未確認。
 
+# 2026-12-27 Frontend停止結果を既存回収票に集約する（#344）
+
+- 製品経路に存在しない開始時の保留済み失敗結果と取消し要求結果への分岐を除く。試験専用回収状態は試験に限定し、停止試験を実際の停止回収票の受理へ移行する。
+- 実回収票で操作障害の型と再受理時の診断一回性をホスト検査する。物理終了待ち・deadlineの処理は変更しない。製品Soong、実機VTSは未確認。
+
 # 2026-12-27 Section継続領域とTS adaptation長を検証する（#344）
 
 - 旧Sectionの継続領域は1個の完成に限り、pointer指定位置以外の残余から新規Sectionを作らない。AFCとadaptation長の一致を検証し、構造不正TSを配送しない。

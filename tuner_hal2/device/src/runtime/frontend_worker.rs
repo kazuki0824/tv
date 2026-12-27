@@ -48,6 +48,7 @@ pub enum FrontendWorkerStartError {
         kind: FrontendWorkerKind,
         generation: u64,
     },
+    #[cfg(test)]
     CompletedFailurePending {
         frontend_id: i32,
         kind: FrontendWorkerKind,
@@ -95,12 +96,6 @@ pub enum FrontendWorkerStopOutcome {
         failure: FrontendBackendSubmitFailure,
     },
     NotRunning,
-    CancelRequested {
-        frontend_id: i32,
-        kind: FrontendWorkerKind,
-        generation: u64,
-        reason: FrontendWorkerCancelReason,
-    },
     StopRequestFailed {
         frontend_id: i32,
         kind: FrontendWorkerKind,
@@ -182,6 +177,7 @@ impl FrontendWorkerDetachedJoin {
     }
 
     fn wait_until_finished(&self, deadline: Option<std::time::Instant>) -> Result<bool, HalError> {
+        #[cfg(test)]
         if self.slot.pending_completed.is_some() {
             return Ok(true);
         }
@@ -567,8 +563,7 @@ impl FrontendWorkerStopTicket {
         match &self.kind {
             FrontendWorkerStopTicketKind::Immediate(FrontendWorkerStopOutcome::NotRunning) => None,
             FrontendWorkerStopTicketKind::Immediate(
-                FrontendWorkerStopOutcome::CancelRequested { generation, .. }
-                | FrontendWorkerStopOutcome::Completed { generation, .. }
+                FrontendWorkerStopOutcome::Completed { generation, .. }
                 | FrontendWorkerStopOutcome::BackendSubmitFailed { generation, .. }
                 | FrontendWorkerStopOutcome::StopRequestFailed { generation, .. },
             )
@@ -791,6 +786,7 @@ struct FrontendWorkerSlot {
     stop_phase: Arc<AtomicU8>,
     quarantined_live_pump: Arc<OnceLock<(FrontendBackendSession, FrontendLivePumpOwner)>>,
     thread_result: Option<ThreadResultOwner<(FrontendWorkerCompletion, WorkerExit)>>,
+    #[cfg(test)]
     pending_completed: Option<(FrontendWorkerCompletion, WorkerExit)>,
 }
 
@@ -809,14 +805,13 @@ impl FrontendWorkerSlot {
     }
 
     fn is_running(&self) -> bool {
-        self.pending_completed.is_none()
-            && self
-                .thread_result
-                .as_ref()
-                .is_some_and(|owner| !owner.is_thread_finished())
+        self.thread_result
+            .as_ref()
+            .is_some_and(|owner| !owner.is_thread_finished())
     }
 
     fn completed_result(&mut self) -> Option<(FrontendWorkerCompletion, WorkerExit)> {
+        #[cfg(test)]
         if let Some(completed) = self.pending_completed.take() {
             return Some(completed);
         }
@@ -844,6 +839,7 @@ impl FrontendWorkerSlot {
     }
 
     fn join_after_cancel(&mut self) -> (FrontendWorkerCompletion, WorkerExit) {
+        #[cfg(test)]
         if let Some(completed) = self.pending_completed.take() {
             return completed;
         }
@@ -918,13 +914,16 @@ impl FrontendWorkerRegistry {
         self.cleanup
             .iter()
             .any(|(key, _, owner)| key.frontend_id == frontend_id && owner.is_pending())
-            || self.slots.iter().any(|(key, slot)| {
-                key.frontend_id == frontend_id
-                    && (slot.quarantined_live_pump.get().is_some()
-                        || !slot
-                            .pending_completed
-                            .as_ref()
-                            .is_some_and(|(completion, _)| completion.cleanup_result.is_ok()))
+            || self.slots.iter().any(|(key, _slot)| {
+                if key.frontend_id != frontend_id {
+                    return false;
+                }
+                #[cfg(test)]
+                if let Some((completion, _)) = _slot.pending_completed.as_ref() {
+                    return _slot.quarantined_live_pump.get().is_some()
+                        || completion.cleanup_result.is_err();
+                }
+                true
             })
     }
 
@@ -948,6 +947,7 @@ impl FrontendWorkerRegistry {
             if slot.quarantined_live_pump.get().is_some() {
                 return true;
             }
+            #[cfg(test)]
             if let Some((completion, _)) = slot.pending_completed.as_ref() {
                 return completion.cleanup_result.is_err();
             }
@@ -1113,6 +1113,7 @@ impl FrontendWorkerRegistry {
                 stop_phase,
                 quarantined_live_pump,
                 thread_result: Some(thread_result),
+                #[cfg(test)]
                 pending_completed: None,
             },
         );
@@ -1222,12 +1223,6 @@ impl FrontendWorkerRegistry {
                         generation,
                         ..
                     }
-                    | FrontendWorkerStopOutcome::CancelRequested {
-                        frontend_id,
-                        kind,
-                        generation,
-                        ..
-                    }
                     | FrontendWorkerStopOutcome::Completed {
                         frontend_id,
                         kind,
@@ -1296,53 +1291,6 @@ impl FrontendWorkerRegistry {
         }
 
         self.start_after_cleanup_gate(frontend_id, kind, generation, move |ctx| job(ctx, ticket))
-    }
-
-    #[cfg(test)]
-    pub fn request_stop(
-        &mut self,
-        frontend_id: i32,
-        kind: FrontendWorkerKind,
-        reason: FrontendWorkerCancelReason,
-    ) -> FrontendWorkerStopOutcome {
-        let key = FrontendWorkerKey { frontend_id, kind };
-        if let Some(outcome) = self.take_completed(frontend_id, kind) {
-            return outcome;
-        }
-        let Some(slot) = self.slots.get_mut(&key) else {
-            return FrontendWorkerStopOutcome::NotRunning;
-        };
-        let generation = slot.generation;
-        let cancel_reason = Arc::clone(&slot.cancel_reason);
-        let mut guard = match cancel_reason.lock() {
-            Ok(guard) => guard,
-            Err(poison) => {
-                return FrontendWorkerStopOutcome::StopRequestFailed {
-                    frontend_id,
-                    kind,
-                    generation,
-                    reason,
-                    error: HalError::LockPoisoned(poison),
-                };
-            }
-        };
-        *guard = Some(reason);
-        drop(guard);
-        if let Err(error) = slot.request_stop_and_wake() {
-            return FrontendWorkerStopOutcome::StopRequestFailed {
-                frontend_id,
-                kind,
-                generation,
-                reason,
-                error,
-            };
-        }
-        FrontendWorkerStopOutcome::CancelRequested {
-            frontend_id,
-            kind,
-            generation: slot.generation,
-            reason,
-        }
     }
 
     pub fn request_stop_for_join(
@@ -1628,20 +1576,14 @@ mod tests {
             let _guard = reason.lock().unwrap();
             panic!("汚染を注入");
         });
-        for outcome in [
-            registry.request_stop(
-                7,
-                FrontendWorkerKind::Tune,
-                FrontendWorkerCancelReason::StopRequested,
-            ),
-            registry
+        for _ in 0..2 {
+            let outcome = registry
                 .request_stop_for_join(
                     7,
                     FrontendWorkerKind::Tune,
                     FrontendWorkerCancelReason::StopRequested,
                 )
-                .complete(),
-        ] {
+                .complete();
             assert!(
                 matches!(outcome, FrontendWorkerStopOutcome::StopRequestFailed { error: HalError::LockPoisoned(p), .. } if p.lock == RuntimeLockKind::FrontendCancelReason)
             );
@@ -2072,28 +2014,21 @@ mod tests {
             registry.start(7, FrontendWorkerKind::Tune, 2, |_| Ok(())),
             Err(FrontendWorkerStartError::AlreadyRunning { generation: 1, .. })
         ));
+        let ticket = registry.request_stop_for_join(
+            7,
+            FrontendWorkerKind::Tune,
+            FrontendWorkerCancelReason::StopRequested,
+        );
+        assert_eq!(ticket.worker_generation(), Some(1));
         assert!(matches!(
-            registry.request_stop(
-                7,
-                FrontendWorkerKind::Tune,
-                FrontendWorkerCancelReason::StopRequested
-            ),
-            FrontendWorkerStopOutcome::CancelRequested {
+            ticket.complete(),
+            FrontendWorkerStopOutcome::Completed {
                 generation: 1,
-                reason: FrontendWorkerCancelReason::StopRequested,
+                result: Ok(()),
+                exit: WorkerExit::StopRequested(_),
                 ..
             }
         ));
-        for _ in 0..100 {
-            if registry
-                .take_completed(7, FrontendWorkerKind::Tune)
-                .is_some()
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        panic!("取消し済みワーカーが完了しませんでした");
     }
 
     #[test]
@@ -2112,31 +2047,25 @@ mod tests {
             })
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(matches!(
-            registry.request_stop(
-                10,
-                FrontendWorkerKind::Scan,
-                FrontendWorkerCancelReason::SupersededByNewRequest
-            ),
-            FrontendWorkerStopOutcome::CancelRequested {
-                reason: FrontendWorkerCancelReason::SupersededByNewRequest,
-                ..
-            }
-        ));
+        let ticket = registry.request_stop_for_join(
+            10,
+            FrontendWorkerKind::Scan,
+            FrontendWorkerCancelReason::SupersededByNewRequest,
+        );
+        assert_eq!(ticket.worker_generation(), Some(5));
         assert_eq!(
             reason_rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             Some(FrontendWorkerCancelReason::SupersededByNewRequest)
         );
-        for _ in 0..100 {
-            if registry
-                .take_completed(10, FrontendWorkerKind::Scan)
-                .is_some()
-            {
-                return;
+        assert!(matches!(
+            ticket.complete(),
+            FrontendWorkerStopOutcome::Completed {
+                generation: 5,
+                result: Ok(()),
+                exit: WorkerExit::StopRequested(_),
+                ..
             }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        panic!("取消し済みワーカーが完了しませんでした");
+        ));
     }
 
     #[test]

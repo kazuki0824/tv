@@ -1606,8 +1606,7 @@ fn ensure_frontend_ticket_still_targets_object(
 fn frontend_worker_stop_outcome_generation(outcome: &FrontendWorkerStopOutcome) -> Option<u64> {
     match outcome {
         FrontendWorkerStopOutcome::NotRunning => None,
-        FrontendWorkerStopOutcome::CancelRequested { generation, .. }
-        | FrontendWorkerStopOutcome::Completed { generation, .. }
+        FrontendWorkerStopOutcome::Completed { generation, .. }
         | FrontendWorkerStopOutcome::BackendSubmitFailed { generation, .. }
         | FrontendWorkerStopOutcome::StopRequestFailed { generation, .. } => Some(*generation),
     }
@@ -1757,10 +1756,7 @@ fn complete_frontend_worker_replacement_ticket<'a>(
     }
     if !matches!(stop_outcome, FrontendWorkerStopOutcome::NotRunning) {
         match &stop_outcome {
-            FrontendWorkerStopOutcome::CancelRequested {
-                kind: outcome_kind, ..
-            }
-            | FrontendWorkerStopOutcome::Completed {
+            FrontendWorkerStopOutcome::Completed {
                 kind: outcome_kind, ..
             } => {
                 if *outcome_kind != kind {
@@ -1911,10 +1907,7 @@ fn complete_frontend_worker_stop_object_ticket<'a>(
     }
     if !matches!(stop_outcome, FrontendWorkerStopOutcome::NotRunning) {
         match &stop_outcome {
-            FrontendWorkerStopOutcome::CancelRequested {
-                kind: outcome_kind, ..
-            }
-            | FrontendWorkerStopOutcome::Completed {
+            FrontendWorkerStopOutcome::Completed {
                 kind: outcome_kind, ..
             } => {
                 if *outcome_kind != kind {
@@ -1949,60 +1942,12 @@ fn lock_runtime<'a>(
     TunerServiceRuntime::lock_shared(runtime, context)
 }
 
-fn map_frontend_worker_start_error(
-    runtime: &TunerServiceRuntime,
-    error: FrontendWorkerStartError,
-) -> HalError {
+fn map_frontend_worker_start_error(error: FrontendWorkerStartError) -> HalError {
     match error {
         FrontendWorkerStartError::AlreadyRunning { .. } => HalError::invalid_state(
             HalInvalidStateKind::InvalidLifecycle,
             "frontend worker is already running",
         ),
-        FrontendWorkerStartError::CompletedFailurePending {
-            frontend_id,
-            kind,
-            generation,
-            exit,
-            error,
-            terminal_diagnostic_receipt,
-        } => {
-            let outcome = FrontendWorkerStopOutcome::Completed {
-                frontend_id,
-                kind,
-                generation,
-                exit,
-                result: Err(error.clone()),
-                cleanup_result: Err(error.clone()),
-                terminal_diagnostic_receipt,
-            };
-            if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome) {
-                if !event.claim_terminal_diagnostic() {
-                    return error;
-                }
-                if let Some((category, _)) = WorkerFailureClassifier::classify_terminal(
-                    event.into_terminal_result(),
-                    "frontend worker previous failure is pending",
-                )
-                .into_failure()
-                {
-                    if let Err(record_error) = record_frontend_worker_terminal_failure(
-                        runtime,
-                        frontend_id,
-                        kind,
-                        generation,
-                        category,
-                        error.clone(),
-                    ) {
-                        return compose_primary_cleanup_failure(
-                            "frontend worker pending failure diagnostic",
-                            error,
-                            record_error,
-                        );
-                    }
-                }
-            }
-            error
-        }
         FrontendWorkerStartError::SpawnFailed { error } => error,
         FrontendWorkerStartError::PreparedSubmitUnavailable { .. } => HalError::invalid_state(
             HalInvalidStateKind::InvalidLifecycle,
@@ -2343,8 +2288,7 @@ fn record_scan_cancelled_from_stop_outcome_locked(
             session.generation()
         }
         FrontendWorkerStopOutcome::StopRequestFailed { error, .. } => return Err(error.clone()),
-        FrontendWorkerStopOutcome::CancelRequested { generation, .. }
-        | FrontendWorkerStopOutcome::Completed { generation, .. }
+        FrontendWorkerStopOutcome::Completed { generation, .. }
         | FrontendWorkerStopOutcome::BackendSubmitFailed { generation, .. } => *generation,
     };
     runtime
@@ -5247,7 +5191,7 @@ fn finish_committed_tune_replacement(
             .frontend_txn()
             .start_worker_with_prepared_submit(ticket, worker_job)
         {
-            let error = map_frontend_worker_start_error(&guard, start_error);
+            let error = map_frontend_worker_start_error(start_error);
             let cleanup = guard.frontend_txn().request_worker_stop_for_join(
                 frontend_id,
                 replacement_kind,
@@ -6123,7 +6067,7 @@ fn finish_committed_scan_replacement(
             .frontend_txn()
             .start_worker_with_prepared_submit(ticket, worker_job)
         {
-            let error = map_frontend_worker_start_error(&guard, start_error);
+            let error = map_frontend_worker_start_error(start_error);
             let cleanup = guard.frontend_txn().request_worker_stop_for_join(
                 frontend_id,
                 FrontendWorkerKind::Scan,
@@ -9635,7 +9579,6 @@ mod scan_contract_tests {
 
     #[test]
     fn spawn_failure_keeps_io_error_and_errno_at_service_boundary() {
-        let service = TunerServiceRuntime::new();
         let error = HalError::Io {
             backend: "maleicacid-frontend-worker",
             operation: "thread spawn",
@@ -9644,12 +9587,9 @@ mod scan_contract_tests {
             detail: maleicacid_tuner_hal2_common::HalErrorDetail::new("resource unavailable"),
         };
         assert_eq!(
-            map_frontend_worker_start_error(
-                &service,
-                FrontendWorkerStartError::SpawnFailed {
-                    error: error.clone()
-                },
-            ),
+            map_frontend_worker_start_error(FrontendWorkerStartError::SpawnFailed {
+                error: error.clone()
+            },),
             error,
         );
     }
@@ -9661,21 +9601,42 @@ mod scan_contract_tests {
             owner: "frontend",
             lock: maleicacid_tuner_hal2_common::WorkerLockKind::Result,
         };
-        let exit = maleicacid_tuner_hal2_control_core::WorkerExit::RuntimeFailure(
-            maleicacid_tuner_hal2_control_core::WorkerFailureDomain::Signal.runtime_failure_kind(),
+        let mut registry = maleicacid_tuner_hal2_device::FrontendWorkerRegistry::default();
+        let worker_error = error.clone();
+        start_registry_worker_fixture(&mut registry, 16, FrontendWorkerKind::Tune, 12, move |_| {
+            Err(worker_error)
+        })
+        .unwrap();
+        let ticket = registry.request_stop_for_join(
+            16,
+            FrontendWorkerKind::Tune,
+            FrontendWorkerCancelReason::StopRequested,
         );
-        let mapped = map_frontend_worker_start_error(
-            &service,
-            FrontendWorkerStartError::CompletedFailurePending {
-                frontend_id: 16,
-                kind: FrontendWorkerKind::Tune,
+        assert_eq!(ticket.worker_generation(), Some(12));
+        let outcome = ticket.complete();
+        assert!(
+            matches!(&outcome, FrontendWorkerStopOutcome::Completed {generation:12,result:Err(recorded),..} if recorded==&error)
+        );
+        record_reaped_frontend_operation_failure(&service, &outcome).unwrap();
+        let repeated = registry
+            .request_stop_for_join(
+                16,
+                FrontendWorkerKind::Tune,
+                FrontendWorkerCancelReason::StopRequested,
+            )
+            .complete();
+        assert!(matches!(
+            repeated,
+            FrontendWorkerStopOutcome::StopRequestFailed {
                 generation: 12,
-                exit,
-                error: error.clone(),
-                terminal_diagnostic_receipt: Arc::default(),
-            },
-        );
-        assert_eq!(mapped, error);
+                error: HalError::WorkerCleanupFailed {
+                    kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Quarantined
+                },
+                ..
+            }
+        ));
+        record_reaped_frontend_operation_failure(&service, &repeated).unwrap();
+        record_reaped_frontend_operation_failure(&service, &outcome.clone()).unwrap();
         let snapshot = service.frontend_worker_cleanup_diagnostics().unwrap();
         assert_eq!(snapshot.records().len(), 1);
         assert_eq!(snapshot.dropped_count(), 0);
