@@ -197,7 +197,6 @@ pub struct LnbRegistry {
     physical_io: BTreeMap<String, LnbPhysicalIoAuthority>,
     assignment_leases: BTreeMap<FrontendRuntimeId, LnbAssignmentLease>,
     prepared_assignment_leases: BTreeMap<u64, (FrontendRuntimeId, LnbRuntimeId)>,
-    pending_assignment_cleanup: BTreeMap<u64, (FrontendRuntimeId, LnbRuntimeId)>,
     next_assignment_lease_token: u64,
 }
 
@@ -212,7 +211,6 @@ impl LnbRegistry {
     fn clear_assignment_state(&mut self) {
         self.assignment_leases.clear();
         self.prepared_assignment_leases.clear();
-        self.pending_assignment_cleanup.clear();
         self.next_assignment_lease_token = 0;
         for count in self.rail_reference_counts.values_mut() {
             *count = 0;
@@ -458,14 +456,6 @@ impl PreparedLnbAssignmentCommitError {
     pub(crate) fn into_parts(self) -> (HalError, PreparedLnbAssignmentLease) {
         (self.error, self.prepared)
     }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-#[must_use = "LNB割当cleanup権限は値として完了する必要があります"]
-pub(crate) struct LnbAssignmentCleanupRecord {
-    frontend_id: FrontendRuntimeId,
-    lnb_id: LnbRuntimeId,
-    token: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1441,7 +1431,7 @@ impl RuntimeRegistry {
     pub(crate) fn commit_prepared_lnb_assignment(
         &mut self,
         prepared: PreparedLnbAssignmentLease,
-    ) -> Result<Option<LnbAssignmentCleanupRecord>, PreparedLnbAssignmentCommitError> {
+    ) -> Result<(), PreparedLnbAssignmentCommitError> {
         if self
             .lnb_registry
             .prepared_assignment_leases
@@ -1474,43 +1464,13 @@ impl RuntimeRegistry {
             .remove(&prepared.token);
         self.frontend_lnb_bindings
             .insert(prepared.frontend_id, prepared.lnb_id);
-        let old_lease = self.lnb_registry.assignment_leases.insert(
+        self.lnb_registry.assignment_leases.insert(
             prepared.frontend_id,
             LnbAssignmentLease {
                 lnb_id: prepared.lnb_id,
                 token: prepared.token,
             },
         );
-        Ok(old_lease.map(|lease| {
-            self.lnb_registry
-                .pending_assignment_cleanup
-                .insert(lease.token, (prepared.frontend_id, lease.lnb_id));
-            LnbAssignmentCleanupRecord {
-                frontend_id: prepared.frontend_id,
-                lnb_id: lease.lnb_id,
-                token: lease.token,
-            }
-        }))
-    }
-
-    pub(crate) fn complete_lnb_assignment_cleanup(
-        &mut self,
-        cleanup: LnbAssignmentCleanupRecord,
-    ) -> Result<(), HalError> {
-        if self
-            .lnb_registry
-            .pending_assignment_cleanup
-            .get(&cleanup.token)
-            != Some(&(cleanup.frontend_id, cleanup.lnb_id))
-        {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "old frontend/LNB assignment cleanup record is missing",
-            ));
-        }
-        self.lnb_registry
-            .pending_assignment_cleanup
-            .remove(&cleanup.token);
         Ok(())
     }
 

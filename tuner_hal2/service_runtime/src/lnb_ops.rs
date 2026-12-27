@@ -541,6 +541,43 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn replacing_assignment_releases_old_lease_in_same_commit() {
+        let mut runtime = runtime_with_lnb(LnbRegistryProfile::NoPower);
+        let first = LnbRuntimeId(10001);
+        let replacement = LnbRuntimeId(10002);
+        let frontend = FrontendRuntimeId(1);
+        runtime
+            .registry_mut_for_test()
+            .register_lnb(LnbRegistryEntry {
+                id: replacement,
+                name: Some("other-lnb".into()),
+                owner_frontend_id: frontend,
+                profile: LnbRegistryProfile::NoPower,
+            })
+            .unwrap();
+        runtime.set_frontend_lnb(frontend.0, first.0).unwrap();
+        runtime.set_frontend_lnb(frontend.0, replacement.0).unwrap();
+        let registry = runtime.registry();
+        assert_eq!(
+            registry.selected_lnb_for_frontend(frontend),
+            Some(replacement)
+        );
+        assert_eq!(registry.lnb_registry().rail_reference_count(first), Some(0));
+        assert_eq!(
+            registry.lnb_registry().rail_reference_count(replacement),
+            Some(1)
+        );
+        crate::frontend_ops::FrontendLnbRelationTxn::release(&mut runtime, frontend.0).unwrap();
+        assert_eq!(
+            runtime
+                .registry()
+                .lnb_registry()
+                .rail_reference_count(replacement),
+            Some(0)
+        );
+    }
+
+    #[test]
     fn fixed_power_lease_is_released_only_after_successful_terminal_cleanup() {
         use crate::frontend_ops::{FrontendTuneScanTxn, FrontendWorkerTerminalEvent};
         use crate::worker_runtime::WorkerTerminalResult;

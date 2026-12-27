@@ -1329,10 +1329,7 @@ mod fixed_power_begin_tests {
             .prepare_lnb_assignment_lease(frontend, own)
             .unwrap()
             .unwrap();
-        assert!(registry
-            .commit_prepared_lnb_assignment(assignment)
-            .unwrap()
-            .is_none());
+        registry.commit_prepared_lnb_assignment(assignment).unwrap();
         let peer_demand = registry
             .prepare_public_lnb_voltage_apply(peer, target)
             .unwrap();

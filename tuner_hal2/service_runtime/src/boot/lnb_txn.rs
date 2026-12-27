@@ -231,12 +231,12 @@ impl<'a> LnbMutationContext<'a> {
         let ExecutedFrontendLnbAssignment::Apply { prepared_lease } = executed else {
             return Ok(());
         };
-        let cleanup = match self
+        match self
             .runtime
             .registry_mut()
             .commit_prepared_lnb_assignment(prepared_lease)
         {
-            Ok(cleanup) => cleanup,
+            Ok(()) => Ok(()),
             Err(commit_error) => {
                 let (error, prepared_lease) = commit_error.into_parts();
                 if self
@@ -246,22 +246,16 @@ impl<'a> LnbMutationContext<'a> {
                 {
                     return Err(error);
                 }
-                return Err(compose_primary_cleanup_failure(
+                Err(compose_primary_cleanup_failure(
                     "LNB assignment composite commit failed and prepared lease abort failed",
                     error,
                     HalError::internal(
                         HalInternalKind::InvariantViolation,
                         "prepared LNB assignment lease disappeared after commit failure",
                     ),
-                ));
+                ))
             }
-        };
-        if let Some(cleanup) = cleanup {
-            self.runtime
-                .registry_mut()
-                .complete_lnb_assignment_cleanup(cleanup)?;
         }
-        Ok(())
     }
 
     pub(crate) fn prepare_lnb_diseqc(
