@@ -988,6 +988,127 @@ class NativeAribSiParserCasDiscoveryTest {
         }
     }
 
+    @Test
+    fun incompleteMultilingualAudioDescriptorDoesNotOverrideValidComponentTag() {
+        for ((validTag, badTag) in listOf(0x10 to 0x40, 0x40 to 0x10)) {
+            val good = listOf(0x52, 1, validTag)
+            val bad = listOf(0xc4, 9, 0xf2, 2, badTag, 0x0f, 0xff, 0xc1, 0x6a, 0x70, 0x6e)
+            for (descriptors in listOf(good + bad, bad + good)) {
+                verifyAudioDescriptorRegistration(descriptors, validTag)
+            }
+        }
+    }
+
+    private fun verifyAudioDescriptorRegistration(
+        descriptors: List<Int>,
+        validTag: Int,
+    ) {
+        val pat =
+            PAT_BODY.copyOf().also {
+                it[3] = 0x7f
+                it[4] = 0xe0
+            }
+        val sdt =
+            SDT_SCRAMBLED_SERVICE_BODY.copyOf().also {
+                it[3] = 0x7f
+                it[4] = 0xe0
+                it[8] = 0x7f
+                it[9] = 0xe0
+                it[14] = 0xe0
+                it[18] = 2
+            }
+        val nit = audioDescriptorNitBody()
+        val pmt =
+            (
+                listOf(2, 0xb0, 0, 0, 1, 0xc1, 0, 0, 0xe1, 2, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, descriptors.size) +
+                    descriptors
+            ).toMutableList()
+        setSectionLength(pmt, 0xb0)
+        NativeAribSiParser().use { parser ->
+            parser.setDiscoveryProfile(SiDiscoveryProfile.ISDB_T)
+            val sections = listOf(PID_PAT to pat, PID_SDT to sdt, 0x10 to nit, PID_PMT to pmt.toIntArray())
+            for ((pid, body) in sections) {
+                check(parser.ingestSection(TsPid(pid), section(body)) == SiStatus.OK)
+            }
+            val facts =
+                parser
+                    .serviceRegistrationSnapshot()
+                    .semanticFactsByServiceKey.values
+                    .single()
+            check(facts.elementaryStreams.single().componentTag == validTag)
+            val expectedPid = if (validTag == 0x10) TsPid(0x102) else null
+            check(TunerSelectionPolicy.selectAudio(facts.elementaryStreams)?.elementaryPid == expectedPid)
+            val decision = ServicePolicyEvaluator.evaluate(facts, expectedSmdBroadcastSystem = BroadcastSystem.ISDB_T)
+            check(decision.registrationReady == (validTag == 0x10)) { decision.reasons.toString() }
+        }
+    }
+
+    private fun audioDescriptorNitBody(): IntArray {
+        val nit =
+            mutableListOf(
+                0x40,
+                0xf0,
+                0,
+                0x7f,
+                0xe0,
+                0xc1,
+                0,
+                0,
+                0xf0,
+                4,
+                0xfe,
+                2,
+                3,
+                0,
+                0xf0,
+                11,
+                0x7f,
+                0xe0,
+                0x7f,
+                0xe0,
+                0xf0,
+                5,
+                0x41,
+                3,
+                0,
+                1,
+                2,
+            )
+        setSectionLength(nit, 0xf0)
+        return nit.toIntArray()
+    }
+
+    @Test
+    fun inconsistentCatRetiresEmmPidFromBothSnapshotsInEitherOrder() {
+        for ((first, second) in listOf(0x23 to 0x24, 0x24 to 0x23)) {
+            NativeAribSiParser().use { parser ->
+                fun ingestCat(
+                    version: Int,
+                    pidLow: Int,
+                ) {
+                    val body =
+                        CAT_BODY.copyOf().also {
+                            it[5] = version
+                            it[13] = pidLow
+                        }
+                    check(parser.ingestSection(TsPid(PID_CAT), section(body)) == SiStatus.OK)
+                }
+                ingestCat(0xc3, first)
+                check(parser.casDiscoverySnapshot().catEmmPids == listOf(TsPid(0x100 or first)))
+                check(parser.livePlaybackSnapshot().catEmmPids == listOf(TsPid(0x100 or first)))
+                for (pid in listOf(second, first, second)) {
+                    ingestCat(0xc3, pid)
+                    check(parser.casDiscoverySnapshot().catEmmPids.isEmpty())
+                    check(parser.livePlaybackSnapshot().catEmmPids.isEmpty())
+                    check(parser.casDiscoverySnapshot().caMetadata.none { it.source == CaMetadataSource.CAT })
+                }
+                ingestCat(0xc5, 0x25)
+                check(parser.casDiscoverySnapshot().catEmmPids == listOf(TsPid(0x125)))
+                check(parser.livePlaybackSnapshot().catEmmPids == listOf(TsPid(0x125)))
+            }
+        }
+    }
+
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
     @Suppress("MaxLineLength")
     @Test

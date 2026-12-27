@@ -1895,6 +1895,18 @@ mod tests {
     fn si_retention_limit_preserves_current_service_and_allows_repetition() {
         let mut state = populated_live_parser();
         let before = build_bulk_snapshot(&mut state);
+        let incomplete_nit = section_with_crc(vec![
+            0x40, 0xf0, 0x0d, 0x7f, 0xe0, 0xc1, 0, 0, 0xf0, 0, 0xf0, 1,
+        ]);
+        let incomplete_sdt = section_with_crc(vec![0x46, 0xf0, 0x0b, 0x40, 0, 0xc1, 0, 0, 0, 0x22]);
+        let initial_storage = state.collector.section_storage();
+        for (pid, section) in [(0x10, &incomplete_nit), (0x11, &incomplete_sdt)] {
+            assert_eq!(
+                state.ingest_section(pid, section),
+                STATUS_MALFORMED_DESCRIPTOR
+            );
+            assert_eq!(state.collector.section_storage(), initial_storage);
+        }
         let mut rejected = false;
         for transport_id in 100u16..=8291 {
             let status = state.ingest_section(0x11, &empty_other_sdt(transport_id, 0));
@@ -1912,6 +1924,17 @@ mod tests {
             .parser_diagnostics
             .iter()
             .any(|d| d.code == "COLLECTION_LIMIT_EXCEEDED"));
+        for (pid, section) in [(0x10, &incomplete_nit), (0x11, &incomplete_sdt)] {
+            assert_eq!(
+                state.ingest_section(pid, section),
+                STATUS_MALFORMED_DESCRIPTOR
+            );
+            assert_eq!(state.collector.section_storage(), storage);
+        }
+        assert_eq!(
+            state.ingest_section(0x11, &empty_other_sdt(0x4000, 0)),
+            STATUS_COLLECTION_LIMIT_EXCEEDED
+        );
         for version in [0, 1] {
             assert_eq!(
                 state.ingest_section(0x11, &empty_other_sdt(100, version)),

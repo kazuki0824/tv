@@ -1367,6 +1367,12 @@ fn parse_component_descriptor(
     ))
 }
 
+pub(crate) fn audio_component_fixed_length(body: &[u8]) -> Option<usize> {
+    let flags = *body.get(5)?;
+    let length = if flags & 0x80 != 0 { 12 } else { 9 };
+    (body.len() >= length).then_some(length)
+}
+
 fn parse_audio_component_descriptor(
     body: &[u8],
     out: &mut EventDescriptors,
@@ -1374,22 +1380,16 @@ fn parse_audio_component_descriptor(
     offset: usize,
     declared_length: usize,
 ) -> Result<AudioComponentDescriptor, DescriptorParseStatus> {
-    if body.len() < 9 {
-        return Err(DescriptorParseStatus::MalformedLength);
-    }
+    let cursor =
+        audio_component_fixed_length(body).ok_or(DescriptorParseStatus::MalformedLength)?;
     let flags = body[5];
     let second_language = (flags & 0x80) != 0;
-    let mut cursor = 9usize;
-    if second_language && body.len() < 12 {
-        return Err(DescriptorParseStatus::MalformedLength);
-    }
     let stream_content = body[0] & 0x0f;
     let stream_type = body[3];
     if stream_content != 2 || stream_type != 0x0f {
         return Err(DescriptorParseStatus::UnsupportedValue);
     }
     let lang2 = if second_language {
-        cursor = 12;
         Some(validated_language(&body[9..12])?)
     } else {
         None

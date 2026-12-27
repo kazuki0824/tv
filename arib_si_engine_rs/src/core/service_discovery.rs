@@ -1063,7 +1063,9 @@ impl ServiceDiscoveryEngine {
         let mut service_es_ca_descriptors = Vec::new();
         let mut cursor = program_info_end;
         let mut streams = Vec::new();
-        while cursor + 5 <= body_end {
+        // TR-B14 表30-3-1-4・TR-B15 表30-17: 1サービスで採用するESは最大32件。
+        const MAX_PMT_ES_COUNT: usize = 32;
+        while cursor + 5 <= body_end && streams.len() < MAX_PMT_ES_COUNT {
             let stream_type = section[cursor];
             let elementary_pid =
                 (((section[cursor + 1] & 0x1f) as u16) << 8) | section[cursor + 2] as u16;
@@ -1526,7 +1528,8 @@ impl ServiceDiscoveryCollector {
             return true;
         }
         let total = self.section_storage();
-        total.0 - old.0 + new.0 <= limits.0 && total.1 - old.1 + new.1 <= limits.1
+        (total.0 - old.0 + new.0 <= limits.0 && total.1 - old.1 + new.1 <= limits.1)
+            || !discovery_structure_retained(pid, section)
     }
 
     pub fn section_storage(&self) -> (usize, usize) {
@@ -1603,10 +1606,8 @@ impl ServiceDiscoveryCollector {
         if !valid_current_section(section) {
             return false;
         }
-        match (pid, section[0]) {
-            (0x10, 0x40 | 0x41) if validate_nit_transport_loop(section).is_none() => return false,
-            (0x11, 0x42 | 0x46) if !sdt_service_loop_complete(section) => return false,
-            _ => {}
+        if !discovery_structure_retained(pid, section) {
+            return false;
         }
         // 期限境界を跨いでも版判定・派生fact失効・証拠置換を一致させる。
         if !self.accepts_section_version(pid, section, now) {
@@ -1618,13 +1619,14 @@ impl ServiceDiscoveryCollector {
         if !self.track_section(pid, section, now) {
             if let Some(header) = parse_section_header(section) {
                 if let Some(extension) = header.table_id_extension {
-                    if header.table_id == 0x02
+                    if (header.table_id == 0x02 || (pid == 0x0001 && header.table_id == 0x01))
                         && self
                             .section_trackers
-                            .get(&(pid, 0x02, extension, TRACKER_GLOBAL_SCOPE))
+                            .get(&(pid, header.table_id, extension, TRACKER_GLOBAL_SCOPE))
                             .is_some_and(|tracker| tracker.inconsistent)
                     {
-                        self.engine.invalidate_table(pid, 0x02, extension);
+                        self.engine
+                            .invalidate_table(pid, header.table_id, extension);
                     }
                 }
             }
@@ -2494,6 +2496,15 @@ fn sdt_transport_scope(header: &SectionHeader, section: &[u8]) -> Option<(u16, u
     Some((tsid, onid))
 }
 
+// 保持対象となる表構造の判定は容量予測と実際の受理で共通にする。
+fn discovery_structure_retained(pid: u16, section: &[u8]) -> bool {
+    match (pid, section.first().copied()) {
+        (0x10, Some(0x40 | 0x41)) => validate_nit_transport_loop(section).is_some(),
+        (0x11, Some(0x42 | 0x46)) => sdt_service_loop_complete(section),
+        _ => true,
+    }
+}
+
 fn sdt_service_loop_complete(section: &[u8]) -> bool {
     let Some(body_end) = section.len().checked_sub(4) else {
         return false;
@@ -2748,7 +2759,7 @@ fn apply_es_descriptors(stream: &mut DiscoveredElementaryStream, descriptors: &[
                     }
                 }
             }
-            0xc4 if body.len() >= 9 => {
+            0xc4 if crate::descriptors::audio_component_fixed_length(body).is_some() => {
                 stream.stream_content = Some(body[0] & 0x0f);
                 stream.component_type = Some(body[1]);
                 stream.component_tag = Some(body[2]);
@@ -7401,6 +7412,95 @@ mod ca_metadata_tests {
         let descriptors = &collector.state().snapshot.cat_ca.descriptors;
         assert_eq!(descriptors.len(), 1);
         assert_eq!(descriptors[0].ca_pid, 0x0124);
+    }
+
+    #[test]
+    fn conflicting_cat_retires_ca_metadata_in_both_orders_until_recovery() {
+        let cat = |version: u8, pid_low: u8| {
+            section_with_crc(vec![
+                0x01,
+                0xb0,
+                0x0f,
+                0,
+                1,
+                0xc1 | (version << 1),
+                0,
+                0,
+                0x09,
+                0x04,
+                0,
+                5,
+                0xe1,
+                pid_low,
+            ])
+        };
+        for (first, second) in [(0x23, 0x24), (0x24, 0x23)] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            let now = std::time::Instant::now();
+            assert!(collector.push_section_at(1, &cat(1, first), now));
+            assert_eq!(
+                collector.state().snapshot.cat_ca.descriptors[0].ca_pid,
+                0x100 | u16::from(first)
+            );
+            let key = (1, 1, 1, TRACKER_GLOBAL_SCOPE);
+            assert!(collector.section_trackers[&key].is_complete());
+            for pid in [second, first, second] {
+                assert!(!collector.push_section_at(1, &cat(1, pid), now));
+                assert!(!collector.section_trackers[&key].is_complete());
+                assert!(collector.state().snapshot.cat_ca.descriptors.is_empty());
+            }
+            assert!(collector.push_section_at(1, &cat(2, 0x25), now));
+            assert!(collector.section_trackers[&key].is_complete());
+            assert_eq!(
+                collector.state().snapshot.cat_ca.descriptors[0].ca_pid,
+                0x125
+            );
+        }
+    }
+
+    #[test]
+    fn pmt_adopts_at_most_32_es_and_ca_metadata_on_reacquisition() {
+        let pat = section_with_crc(vec![0, 0xb0, 0x0d, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let sdt = section_with_crc(vec![
+            0x42, 0xf0, 0x18, 0, 0x11, 0xc1, 0, 0, 0, 0x22, 0, 0, 1, 0xfc, 0xf0, 7, 0x48, 5, 1, 0,
+            2, b'T', b'1',
+        ]);
+        let pmt = |count: u8, ca_index: u8| {
+            let mut bytes = vec![2, 0xb0, 0, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0];
+            for index in 1..=count {
+                let ca = if index == ca_index { 6 } else { 0 };
+                bytes.extend([0x0f, 0xe1, index, 0xf0, ca]);
+                if ca != 0 {
+                    bytes.extend([9, 4, 0, 5, 0xe1, 0x80]);
+                }
+            }
+            bytes[2] = (bytes.len() + 1) as u8;
+            section_with_crc(bytes)
+        };
+        for (count, ca_index, expected) in [(32, 32, true), (33, 32, true), (33, 33, false)] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            let now = std::time::Instant::now();
+            assert!(collector.push_section_at(0, &pat, now));
+            assert!(collector.push_section_at(0x11, &sdt, now));
+            let initial = pmt(count, ca_index);
+            assert!(collector.push_section_at(0x100, &initial, now));
+            let state = collector.state();
+            let facts = &state.semantic_facts_by_service[0];
+            assert_eq!(facts.elementary_streams.len(), 32);
+            assert_eq!(facts.requires_cas, expected);
+            assert_eq!(facts.es_ca_descriptors.len(), usize::from(expected));
+            let updated = pmt(33, if expected { 33 } else { 32 });
+            assert!(collector.push_section_at(
+                0x100,
+                &updated,
+                now + crate::sections::TABLE_REACQUISITION_AGE
+            ));
+            let updated = collector.state();
+            let facts = &updated.semantic_facts_by_service[0];
+            assert_eq!(facts.elementary_streams.len(), 32);
+            assert_eq!(facts.requires_cas, !expected);
+            assert_eq!(facts.es_ca_descriptors.len(), usize::from(!expected));
+        }
     }
 
     #[test]
