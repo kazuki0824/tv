@@ -6,7 +6,7 @@
 
 ### 接続する実処理
 
-入力からの経路は、HAL側のホスト実行器 → 完成したsectionと配送確認結果 → `SectionIngestController.onSection()` → `AribSiEngine` → `NativeAribSiParser` → 製品のRust JNI／SI解析 → `ServiceListBuilder`および`livePlaybackSnapshot().programs`とする。HAL側の注入位置、実処理、置換する部分は`../tuner_hal2/DESIGN_JA.md`の「実TSホスト試験のHAL接続」を正とする。
+入力からの経路は、HAL側のホスト実行器 → 完成したsectionと配送確認結果 → `SectionIngestController.onSection()` → `AribSiEngine` → `NativeAribSiParser` → 製品のRust JNI／SI解析 → `ServiceListBuilder`および`publicationSnapshotReader().invoke().programs`とする。HAL側の注入位置、実処理、置換する部分は`../tuner_hal2/DESIGN_JA.md`の「実TSホスト試験のHAL接続」を正とする。
 
 Robolectricの試験本体が、その実行時にHAL実行器へ`test.ts`を与える。実行器の出力を読み、PIDを`TsPid`へ検証変換して、記録順のまま`SectionIngestController`へ渡す。保存済みsection列、tsduckの実行時出力、模擬サービス一覧でHAL処理を代替しない。JNIは既存`arib_si_engine_rs/host_ci/Cargo.toml`の`cdylib`から生成した`libmaleicacid_arib_si_engine_jni.so`を読み込む。`NativeAribSiParser`のnative methodを模擬結果で置換せず、取得不能・リンク失敗は試験失敗にする。
 
@@ -1119,7 +1119,7 @@ Sessionの同期制御は1,500 ms以内に結果を返す。開始前に取消�
 
 ライブの視聴判断は、Sessionが一度のnative transactionで取得する`LivePlaybackSnapshot`（現局制御用）を正とする。同じ受信版の現局EITとサービス・CA事実だけを保持し、rating・component/track・default component group・再生選択を行う途中で別のbulkを再読しない。全局のactual p/fの版履歴・削除範囲はこの制御snapshotで確定して全体更新の集約前に公開側へ渡す。
 
-全量番組表の変換・公開は既存の共有番組公開workerが、同じparser・profileに固定したreaderから独立した単一native transactionを取得し、その版のevent・サービス意味factで登録可否と公開対象を判断する。現局の登録未確定時は現局の保存・削除を除外し、他局の公開を妨げない。制御側のeventやサービス判定を全量側に混ぜない。全量側のcurrent actual p/f instance（版・取得を含む）と削除権威を持つ番組キー集合が提出済みの制御snapshotと一致する場合だけ、その全量版のschedule進行と同版のサービス判定を公開に採用できる。不一致時は公開せず、次の提出または既存SI更新経路で削除根拠を再確定する。書込開始時も後続の全体更新に異なるp/fがある場合は旧版を公開しない。未公開削除範囲は全量版に削除権威があり同じprofile・取得世代に属するものだけを、全量版の有効番組キーとともに使用する。映像属性のみの更新は提出済み制御snapshotで処理し、測定した放送回の開始時刻も照合する。
+全量番組表の変換・公開は既存の共有番組公開workerが、同じparser・profileに固定したreaderから独立した単一native transactionを取得し、その版のevent・サービス意味factで登録可否と公開対象を判断する。現局の登録未確定時は現局の保存・削除を除外し、他局の公開を妨げない。制御側のeventやサービス判定を全量側に混ぜない。全量側のcurrent actual p/f instance（版・取得を含む）と削除権威を持つ番組キー集合、現版の削除区間（過去版履歴を除く）、actual p/fのイベント時刻が提出済みの制御snapshotと一致する場合だけ、その全量版のschedule進行と同版のサービス判定を公開に採用できる。不一致時は公開せず、次の提出または既存SI更新経路で削除根拠を再確定する。書込開始時も後続の全体更新に異なるp/fがある場合は旧版を公開しない。未公開削除範囲は全量版に削除権威があり同じprofile・取得世代に属するものだけを、全量版の有効番組キーとともに使用する。映像属性のみの更新は提出済み制御snapshotで処理し、測定した放送回の開始時刻も照合する。
 
 選局・終了時に既存の公開世代を失効させ、旧parserに固定した読出しの結果を現世代の書込・通知に使わない。同一parserのprofileを変更するときも変更前の公開readerを失効させる。
 

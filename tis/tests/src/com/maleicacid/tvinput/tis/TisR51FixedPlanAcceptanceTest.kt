@@ -387,7 +387,7 @@ class TisR51FixedPlanAcceptanceTest {
             }
         val uri = android.net.Uri.parse("content://android.media.tv/channel/1")
         NativeAribSiParser().use { parser ->
-            val baseline = parser.livePlaybackSnapshot().programs
+            val baseline = parser.publicationSnapshotReader().invoke().programs
             for (timing in listOf(0L to event.durationMillis, event.startTimeMillis to 0L)) {
                 val present =
                     event.copy(
@@ -657,7 +657,7 @@ class TisR51FixedPlanAcceptanceTest {
     @Test
     fun livePolicyRejectsUnresolvedCaUnknownServiceAndDeliveryMismatch() {
         NativeAribSiParser().use { parser ->
-            val initial = parser.livePlaybackSnapshot()
+            val initial = parser.publicationSnapshotReader().invoke()
             val clear = semanticFacts().let { it.copy(smd = it.smd.copy(broadcastSystem = BroadcastSystem.ISDB_T)) }
 
             fun snapshot(facts: ServiceSemanticFacts) =
@@ -747,7 +747,7 @@ class TisR51FixedPlanAcceptanceTest {
                 }
             }
         NativeAribSiParser().use { parser ->
-            val unobserved = parser.livePlaybackSnapshot().programs
+            val unobserved = parser.publicationSnapshotReader().invoke().programs
             val following =
                 event.copy(
                     eventId = 2,

@@ -265,7 +265,7 @@ class PlaybackSurfaceWaitTest {
         check(wanted.input === input && wanted.languageId == 2)
 
         fun refreshTracks(pmtParsed: Boolean) {
-            val snapshot = engine.livePlaybackSnapshot()
+            val snapshot = engine.publicationSnapshotReader().invoke()
             val current = snapshot.services.single { it.serviceKey == key }
             check(snapshot.semanticFactsByServiceKey.getValue(key).pmtParsed == pmtParsed)
             if (!pmtParsed) check(current.streams.isEmpty())
@@ -367,7 +367,7 @@ class PlaybackSurfaceWaitTest {
                         handles.remove(pid)
                     }
                 }
-            val prePmt = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine").livePlaybackSnapshot()
+            val prePmt = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine").publicationSnapshotReader().invoke()
             val prePmtService = prePmt.services.single { it.serviceKey == channel.serviceKey }
             check(prePmtService.streams.isEmpty())
             check(prePmt.semanticFactsByServiceKey.getValue(channel.serviceKey).pmtParsed == false)

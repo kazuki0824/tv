@@ -146,6 +146,7 @@ class SiNativeTimingDiagnosticTest {
             val pid = TsPid(0x100)
             val key = ServiceKey(4, 0x4010, 101)
             val section = byteArrayOf(0)
+            val publicationRead = engine.publicationSnapshotReader()
             val operations: List<Pair<List<String>, () -> Any?>> =
                 listOf(
                     listOf("ingest") to { engine.ingestSection(pid, section) },
@@ -167,7 +168,7 @@ class SiNativeTimingDiagnosticTest {
                     listOf("pmtPidSnapshot") to { engine.pmtPidsForSectionFilters() },
                     listOf("nativeSiCollectionSnapshotTyped") to { engine.serviceRegistrationSnapshot() },
                     listOf("tryCollectionSnapshot") to { engine.tryServiceRegistrationSnapshot() },
-                    listOf("nativeSnapshotBulkTyped") to { engine.livePlaybackSnapshot() },
+                    listOf("nativeSnapshotBulkTyped") to publicationRead,
                     listOf("nativeLiveControlSnapshotTyped") to { engine.liveControlSnapshot(key) },
                     listOf("broadcastClockSnapshot") to { engine.broadcastClockSnapshot() },
                 )
@@ -186,6 +187,11 @@ class SiNativeTimingDiagnosticTest {
                     check("operation=$operation " in timing)
                     check(value(timing, "runNs") >= TimeUnit.MILLISECONDS.toNanos(1))
                     check(value(timing, "startNs") + value(timing, "runNs") == value(timing, "endNs"))
+                }
+                if (expectedOperations.singleOrNull() == "nativeSnapshotBulkTyped") {
+                    check(timingLogs("SI_LOCK").isEmpty())
+                    check("pid=null " in logs.single())
+                    continue
                 }
                 val lockTiming = timingLogs("SI_LOCK").single()
                 check("exclusive=false " in lockTiming)

@@ -239,6 +239,109 @@ class LiveProgramTuneTest {
     }
 
     @Suppress("LongMethod")
+    @Test(timeout = 30_000)
+    fun deferredPublicationRejectsWrappedPfVersionWithChangedTime() {
+        val context = RuntimeEnvironment.getApplication()
+        val inputId = "wrapped-pf"
+        val provider = ChannelOnlyProvider(inputId).apply { trackProgramRows = true }
+        provider.attachInfo(context, ProviderInfo().apply { authority = TvContract.AUTHORITY })
+        ShadowContentResolver.registerProviderInternal(TvContract.AUTHORITY, provider)
+        val stale = AtomicInteger()
+        val publisher =
+            LiveProgramPublisher(
+                context,
+                inputId,
+                AtomicBoolean(),
+                AtomicBoolean(),
+                onOutdated = { stale.incrementAndGet() },
+            )
+        val key = ServiceKey(4, 1, 2)
+        try {
+            AribSiEngine(context).use { engine ->
+                engine.setDiscoveryProfile(SiDiscoveryProfile.BS)
+
+                fun ingest(
+                    version: Int,
+                    hour: Int,
+                ) {
+                    val bytes =
+                        intArrayOf(
+                            0x4e,
+                            0xf0,
+                            27,
+                            0,
+                            2,
+                            0xc1 or (version shl 1),
+                            0,
+                            0,
+                            0,
+                            1,
+                            0,
+                            4,
+                            0,
+                            0x4e,
+                            0,
+                            17,
+                            0xee,
+                            0,
+                            hour,
+                            0,
+                            0,
+                            0,
+                            0x20,
+                            0,
+                            0x80,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ).map(Int::toByte).toByteArray()
+                    writeSectionCrc(bytes)
+                    check(engine.ingestSection(TsPid.EIT, bytes).status == SiStatus.OK)
+                }
+                ingest(0, 0x10)
+                val observed = engine.liveControlSnapshot(key)
+                for (version in listOf(15, 30, 0)) ingest(version, 0x12)
+                val read = engine.publicationSnapshotReader()
+                val latest = read()
+                check(observed.programs.eitInstances == latest.programs.eitInstances)
+                val observedKeys = observed.programs.authoritativeProgramKeysByService
+                check(observedKeys == latest.programs.authoritativeProgramKeysByService)
+                check(
+                    observed.programs.authoritativeProgramKeysByService
+                        .getValue(key)
+                        .isNotEmpty(),
+                )
+                val difference =
+                    latest.programs.events
+                        .single()
+                        .startTimeMillis -
+                        observed.programs.events
+                            .single()
+                            .startTimeMillis
+                check(difference == 7_200_000L)
+                publisher.submit(
+                    LiveProgramPublisher.Input(
+                        observed.programs,
+                        key,
+                        AribRatingMapper.BroadcastProfile.BS_CS,
+                        com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
+                            .evaluateLive(observed, key),
+                        emptyMap(),
+                        readSnapshot = read,
+                    ),
+                )
+                awaitLivePublication()
+                check(stale.get() == 1)
+                check(provider.writtenProgramEventIds.isEmpty())
+            }
+        } finally {
+            publisher.reset()
+        }
+    }
+
+    @Suppress("LongMethod")
     @Test(timeout = 60_000)
     fun bothTunesReachFrontendAndPublishOnlyCurrentService() {
         val context = RuntimeEnvironment.getApplication()

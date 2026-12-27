@@ -689,7 +689,7 @@ class PlaybackFailureCallbacksTest {
             live.ingestPmt()
             val generation = live.playback.pipeline.currentPlaybackGenerationForTest()
             repeat(9_000) { live.ingest(0, "00b00d0011c100000001e1004521f9b6") }
-            val snapshot = live.engine.livePlaybackSnapshot()
+            val snapshot = live.engine.publicationSnapshotReader().invoke()
             val decision = live.decision()
             check(decision.state == com.maleicacid.tvinput.aribsi.ServicePolicyState.READY)
             val result =
@@ -732,7 +732,7 @@ class PlaybackFailureCallbacksTest {
                 live.refresh()
                 live.ingestPmt()
                 check(live.decision().state == com.maleicacid.tvinput.aribsi.ServicePolicyState.READY)
-                live.set(live.session, "latestLiveSnapshot", live.engine.livePlaybackSnapshot())
+                live.set(live.session, "latestLiveSnapshot", live.engine.publicationSnapshotReader().invoke())
                 val signature =
                     AvPlaybackSignature(live.key, TsPid(0x101), TsPid(0x101), 0x1b, TsPid(0x102), 0x0f, true, false)
                 val previousState = if (playing) PlaybackStartState.Started(signature, 7L) else PlaybackStartState.Idle
@@ -837,7 +837,7 @@ class PlaybackFailureCallbacksTest {
 
         fun decision() =
             com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
-                .evaluateLive(engine.livePlaybackSnapshot(), key)
+                .evaluateLive(engine.publicationSnapshotReader().invoke(), key)
 
         fun refresh() {
             MaleicacidLiveSession::class.java
@@ -1304,7 +1304,7 @@ class PlaybackFailureCallbacksTest {
             check(engine.pmtPidsForSectionFilters() == setOf(TsPid(0x100)))
             check(
                 com.maleicacid.tvinput.aribsi.ServicePolicyEvaluator
-                    .evaluateLive(engine.livePlaybackSnapshot(), ServiceKey(0x11, 0x11, 1))
+                    .evaluateLive(engine.publicationSnapshotReader().invoke(), ServiceKey(0x11, 0x11, 1))
                     .registrationReady,
             )
             val saturated = java.util.concurrent.CountDownLatch(16)

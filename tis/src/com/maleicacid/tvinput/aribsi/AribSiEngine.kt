@@ -141,11 +141,6 @@ class AribSiEngine(
             nativeParser.pmtPidsForSectionFilters()
         }
 
-    fun livePlaybackSnapshot(): LivePlaybackSnapshot =
-        withObservedLock("livePlaybackSnapshot") {
-            nativeParser.livePlaybackSnapshot()
-        }
-
     fun liveControlSnapshot(key: ServiceKey): LivePlaybackSnapshot =
         withObservedLock("liveControlSnapshot") {
             nativeParser.liveControlSnapshot(key)

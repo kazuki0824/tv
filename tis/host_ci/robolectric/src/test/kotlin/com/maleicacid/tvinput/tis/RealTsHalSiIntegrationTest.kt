@@ -140,13 +140,13 @@ class RealTsHalSiIntegrationTest {
                     if (it.pid == TsPid.NIT.value && profile == SiDiscoveryProfile.BS) asBsNit(it.bytes) else it.bytes
                 assertEquals(SiStatus.OK, ingest.onSection(TsPid(it.pid), bytes).status)
             }
-            val waiting = engine.livePlaybackSnapshot()
+            val waiting = engine.publicationSnapshotReader().invoke()
             assertEquals(false, waiting.semanticFactsByServiceKey[key]?.onlySdtActualMissing)
             assertFalse(ServicePolicyEvaluator.evaluateLive(waiting, key).liveInputReady)
             val pmtPid = checkNotNull(waiting.pmtPids[key])
             val pmt = sections.first { it.pid == pmtPid.value }
             assertEquals(SiStatus.OK, ingest.onSection(pmtPid, pmt.bytes).status)
-            val ready = engine.livePlaybackSnapshot()
+            val ready = engine.publicationSnapshotReader().invoke()
             val early = ServicePolicyEvaluator.evaluateLive(ready, key)
             assertTrue(early.reasons.toString(), early.liveInputReady)
             assertTrue(early.casDecisionReady)
@@ -159,7 +159,7 @@ class RealTsHalSiIntegrationTest {
             val protectedDecision = ServicePolicyEvaluator.evaluateLive(protected, key)
             assertFalse(protectedDecision.livePlaybackEligible(casLinkageReady = false))
             assertEquals(SiStatus.OK, ingest.onSection(pmtPid, withShortCaDescriptor(pmt.bytes)).status)
-            assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).casDecisionReady)
+            assertFalse(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(key), key).casDecisionReady)
             if (profile == SiDiscoveryProfile.BS) {
                 val nit = sections.first { it.pid == TsPid.NIT.value && it.bytes.first().toInt() == 0x40 }.bytes
                 verifyEarlyStartupUsesCurrentNit(ingest, engine, key, nit)
@@ -175,15 +175,15 @@ class RealTsHalSiIntegrationTest {
     ) {
         val other = satelliteNitService(previous, key, table = 0x41, serviceId = key.serviceId, type = 0x0c)
         assertEquals(SiStatus.OK, ingest.onSection(TsPid.NIT, other).status)
-        assertTrue(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).liveInputReady)
+        assertTrue(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(key), key).liveInputReady)
         val replacement = satelliteNitService(previous, key, table = 0x40, serviceId = key.serviceId + 2, type = 1)
         assertEquals(SiStatus.OK, ingest.onSection(TsPid.NIT, replacement).status)
-        val missing = engine.livePlaybackSnapshot()
+        val missing = engine.publicationSnapshotReader().invoke()
         assertFalse(ServicePolicyEvaluator.evaluateLive(missing, key).liveInputReady)
         assertNull(missing.semanticFactsByServiceKey[key]?.serviceType)
         assertFalse(missing.semanticFactsByServiceKey[key]?.onlySdtActualMissing == true)
         assertEquals(SiStatus.OK, ingest.onSection(TsPid.NIT, other).status)
-        assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).liveInputReady)
+        assertFalse(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(key), key).liveInputReady)
     }
 
     private fun satelliteNitService(
@@ -273,7 +273,7 @@ class RealTsHalSiIntegrationTest {
 
             fun seed(generation: Long) {
                 replay(tuner, owner, sections.filter { it.pid != pmtPid.value && it.pid != nextPid.value })
-                tuner.updatePmtFilters(engine.livePlaybackSnapshot().pmtPidsFor(service), generation)
+                tuner.updatePmtFilters(engine.publicationSnapshotReader().invoke().pmtPidsFor(service), generation)
                 replay(tuner, owner, listOf(pmt))
                 checkNotNull(ingest.registrationForCompletePmt(pmtPid, service.serviceId, pmt.bytes))
                 dispatchTuneEvent(tuner, owner, OnTuneEventListener.SIGNAL_LOCKED)
@@ -777,7 +777,7 @@ class RealTsHalSiIntegrationTest {
                 val damagedPmt = withShortCaDescriptor(pmt.bytes)
                 val diagnosed = SectionIngestController(engine).onSection(TsPid(pmt.pid), damagedPmt)
                 assertEquals(SiStatus.OK, diagnosed.status)
-                val ready = engine.livePlaybackSnapshot()
+                val ready = engine.publicationSnapshotReader().invoke()
                 assertTrue(ServicePolicyEvaluator.evaluateLive(ready, key).registrationReady)
                 ReflectionHelpers.setField(session, "latestLiveSnapshot", ready)
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
@@ -815,7 +815,7 @@ class RealTsHalSiIntegrationTest {
                     val schedule = withParentalRating(otherTransportSchedule(sections, nextDay), 0x10)
                     assertEquals(SiStatus.OK, ingest.onSection(TsPid.EIT, schedule).status)
                 }
-                ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.livePlaybackSnapshot())
+                ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.publicationSnapshotReader().invoke())
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
                 awaitLivePublication()
             }
@@ -859,7 +859,7 @@ class RealTsHalSiIntegrationTest {
                 for (section in titleSections) {
                     assertEquals(SiStatus.OK, ingest.onSection(TsPid.EIT, section).status)
                 }
-                ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.livePlaybackSnapshot())
+                ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.publicationSnapshotReader().invoke())
                 ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
                 awaitLivePublication()
             }
@@ -928,7 +928,7 @@ class RealTsHalSiIntegrationTest {
         val tomorrowStart = tomorrow.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
         val expectedStart = tomorrowStart + TimeUnit.DAYS.toMillis(1)
         val duration = tomorrow.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS) - tomorrowStart
-        ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.livePlaybackSnapshot())
+        ReflectionHelpers.setField(session, "latestLiveSnapshot", engine.publicationSnapshotReader().invoke())
         ReflectionHelpers.callInstanceMethod<Unit>(session, "publishLiveProgramSnapshot")
         awaitLivePublication()
         for (channel in listOf(7L, 9L)) {
@@ -1021,7 +1021,7 @@ class RealTsHalSiIntegrationTest {
                     section
                 }
             }
-        assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), selected).registrationReady)
+        assertFalse(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(selected), selected).registrationReady)
         ReflectionHelpers.callInstanceMethod<Unit>(session, "refreshDynamicSiAndCasFilters")
         awaitLivePublication()
         val channel = TvContract.Programs.COLUMN_CHANNEL_ID
@@ -1090,7 +1090,7 @@ class RealTsHalSiIntegrationTest {
             writeSectionCrc(bytes)
             assertEquals(SiStatus.OK, ingest.onSection(TsPid.EIT, bytes).status)
         }
-        val programs = engine.livePlaybackSnapshot().programs
+        val programs = engine.publicationSnapshotReader().invoke().programs
         assertEquals(
             0x4e,
             programs.events
@@ -1670,7 +1670,13 @@ class RealTsHalSiIntegrationTest {
         assertTrue(ingest.inputDeliveryLossCount >= required.size)
         assertEquals(tune.generation, tuner.currentGeneration())
         assertTrue(collectionComplete(engine))
-        assertTrue(engine.livePlaybackSnapshot().services.any { it.serviceKey == service && it.name == "TBS1" })
+        assertTrue(
+            engine
+                .publicationSnapshotReader()
+                .invoke()
+                .services
+                .any { it.serviceKey == service && it.name == "TBS1" },
+        )
         report.appendText("live generation=${tune.generation} completeBeforeResend=false completeAfterResend=true\n")
         for ((pid, observation) in rejected) {
             val (section, rejectedMs) = observation
@@ -1848,7 +1854,7 @@ class RealTsHalSiIntegrationTest {
         engine: AribSiEngine,
         expected: JSONObject,
     ) {
-        val snapshot = engine.livePlaybackSnapshot()
+        val snapshot = engine.publicationSnapshotReader().invoke()
         val events =
             snapshot.programs.events.filter {
                 it.serviceKey.serviceId == expected.getInt("selected_service_id") && it.source.tableId == 0x4e
@@ -1934,11 +1940,11 @@ class RealTsHalSiIntegrationTest {
             replay(tuner, tunerOwner, patNit)
             drainLiveSession(owner)
             assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
-            val pmtPid = checkNotNull(engine.livePlaybackSnapshot().pmtPids[key])
+            val pmtPid = checkNotNull(engine.publicationSnapshotReader().invoke().pmtPids[key])
             val pmt = sections.first { it.pid == pmtPid.value }
             replay(tuner, tunerOwner, listOf(pmt))
             drainLiveSession(owner)
-            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).requiresCas)
+            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(key), key).requiresCas)
             assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
 
             // 初期化失敗の通知をcontroller ownerで消費し、同じ選局世代で比較する。
@@ -1950,13 +1956,13 @@ class RealTsHalSiIntegrationTest {
             val unresolved = withShortCaDescriptor(pmt.bytes)
             replay(tuner, tunerOwner, listOf(pmt.copy(bytes = unresolved)))
             drainLiveSession(owner)
-            assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).casDecisionReady)
+            assertFalse(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(key), key).casDecisionReady)
             assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
             val clear = clearPlaybackPmt(unresolved)
             parentalEnabled.set(true)
             replay(tuner, tunerOwner, listOf(pmt.copy(bytes = clear)))
             drainLiveSession(owner)
-            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).liveInputReady)
+            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(key), key).liveInputReady)
             assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))
             assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "audioFilter"))
             assertTrue(accessNotifications.toString(), accessNotifications.isEmpty())
@@ -1971,7 +1977,7 @@ class RealTsHalSiIntegrationTest {
             assertEquals(protectedGeneration, ReflectionHelpers.getField<Long?>(cas, "terminalReceiveGeneration"))
             assertTrue(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter") != null)
             assertTrue(ReflectionHelpers.getField<Filter?>(pipeline, "audioFilter") != null)
-            assertFalse(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).registrationReady)
+            assertFalse(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(key), key).registrationReady)
             // 字幕有効時でも未登録trackが漏れないことを確認する。
             session.onSetCaptionEnabled(true)
             drainLiveSession(owner)
@@ -1994,7 +2000,7 @@ class RealTsHalSiIntegrationTest {
             assertTrue(notifications.toString(), notifications.isEmpty())
             parentalEnabled.set(true)
             owner.callControl(5000L) {
-                useSatellitePresentRatingBeforeSdt(session, engine.livePlaybackSnapshot(), key, parentalEnabled)
+                useSatellitePresentRatingBeforeSdt(session, engine.liveControlSnapshot(key), key, parentalEnabled)
             }
             Shadows.shadowOf(Looper.getMainLooper()).idle()
             assertEquals(0, ratingQueries.get())
@@ -2004,8 +2010,8 @@ class RealTsHalSiIntegrationTest {
             val sdt = sections.filter { it.pid == 17 && it.bytes.first().toInt() == 0x42 }
             replay(tuner, tunerOwner, sdt.map { it.copy(bytes = withPfNotBroadcast(it.bytes, key.serviceId)) })
             drainLiveSession(owner)
-            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).registrationReady)
-            val factsAfterSdt = checkNotNull(engine.livePlaybackSnapshot().semanticFactsByServiceKey[key])
+            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(key), key).registrationReady)
+            val factsAfterSdt = checkNotNull(engine.publicationSnapshotReader().invoke().semanticFactsByServiceKey[key])
             assertFalse(factsAfterSdt.onlySdtActualMissing)
             assertEquals(false, factsAfterSdt.eitPresentFollowing)
             assertTrue(notifications.contains("onTracksChanged"))
@@ -2030,7 +2036,7 @@ class RealTsHalSiIntegrationTest {
             val protectedAgain = withNextPmtVersion(pmt.bytes, clearWithRegistration[5])
             replay(tuner, tunerOwner, listOf(pmt.copy(bytes = protectedAgain)))
             drainLiveSession(owner)
-            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.livePlaybackSnapshot(), key).requiresCas)
+            assertTrue(ServicePolicyEvaluator.evaluateLive(engine.liveControlSnapshot(key), key).requiresCas)
             assertEquals(protectedGeneration, tuner.currentGeneration())
             assertEquals(protectedGeneration, ReflectionHelpers.getField<Long?>(cas, "terminalReceiveGeneration"))
             assertNull(ReflectionHelpers.getField<Filter?>(pipeline, "videoFilter"))

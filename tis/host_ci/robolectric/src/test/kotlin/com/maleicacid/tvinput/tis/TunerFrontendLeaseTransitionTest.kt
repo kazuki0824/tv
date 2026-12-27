@@ -1080,11 +1080,6 @@ class TunerFrontendLeaseTransitionTest {
         var beforePublicationRead: ((com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot) -> Unit)? = null
 
         @Implementation
-        fun livePlaybackSnapshot(): com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot =
-            liveSnapshot?.also { beforePublicationRead?.invoke(it) }
-                ?: Shadow.directlyOn(engine, AribSiEngine::class.java, "livePlaybackSnapshot")
-
-        @Implementation
         fun liveControlSnapshot(key: ServiceKey): com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot =
             liveSnapshot ?: Shadow.directlyOn(
                 engine,

@@ -184,11 +184,6 @@ class NativeAribSiParser : AutoCloseable {
         )
     }
 
-    // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
-    @Suppress("MaxLineLength")
-    @Synchronized
-    fun livePlaybackSnapshot(): LivePlaybackSnapshot = liveSnapshot(readNativeTransaction(), discoveryProfile, epgPublication)
-
     @Synchronized
     internal fun liveControlSnapshot(key: ServiceKey): LivePlaybackSnapshot =
         liveSnapshot(readNativeTransaction(service = key), discoveryProfile, epgPublication)

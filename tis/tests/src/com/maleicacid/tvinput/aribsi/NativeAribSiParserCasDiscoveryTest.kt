@@ -137,12 +137,12 @@ class NativeAribSiParserCasDiscoveryTest {
             check(parser.ingestSection(TsPid.PAT, pat(0xe0)) == SiStatus.OK)
             check(parser.ingestSection(TsPid.NIT, nit(0xe0, 1)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(0x100), pmt) == SiStatus.OK)
-            check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+            check(ServicePolicyEvaluator.evaluateLive(parser.liveControlSnapshot(first), first).earlyLiveInputVerified)
             check(parser.ingestSection(TsPid.PAT, pat(0xe1)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(0x100), pmt) == SiStatus.OK)
-            check(!ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).liveInputReady)
+            check(!ServicePolicyEvaluator.evaluateLive(parser.liveControlSnapshot(first), first).liveInputReady)
             check(parser.ingestSection(TsPid.NIT, nit(0xe1, 1)) == SiStatus.OK)
-            val mixed = parser.livePlaybackSnapshot()
+            val mixed = parser.publicationSnapshotReader().invoke()
             check(mixed.semanticFactsByServiceKey.keys.containsAll(listOf(first, second)))
             check(listOf(first, second).none { ServicePolicyEvaluator.evaluateLive(mixed, it).liveInputReady })
         }
@@ -151,7 +151,7 @@ class NativeAribSiParserCasDiscoveryTest {
             check(parser.ingestSection(TsPid.PAT, pat(0xe0)) == SiStatus.OK)
             check(parser.ingestSection(TsPid.NIT, nit(0xe0, 0xff)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(0x100), pmt) == SiStatus.OK)
-            val snapshot = parser.livePlaybackSnapshot()
+            val snapshot = parser.publicationSnapshotReader().invoke()
             check(snapshot.semanticFactsByServiceKey.getValue(first).missingComponents == listOf("SDT"))
             val decision = ServicePolicyEvaluator.evaluateLive(snapshot, first)
             check(!decision.liveInputReady && "SERVICE_TYPE_UNRESOLVED" in decision.reasons)
@@ -225,12 +225,12 @@ class NativeAribSiParserCasDiscoveryTest {
                 check(parser.ingestSection(TsPid(0x101), pmt(1)) == SiStatus.OK)
                 check(parser.ingestSection(TsPid(0x102), pmt(2)) == SiStatus.OK)
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, firstOnid, 0, listOf(firstSid))) == SiStatus.OK)
-                check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+                check(ServicePolicyEvaluator.evaluateLive(parser.liveControlSnapshot(first), first).earlyLiveInputVerified)
                 val supplementaryNit = nit(0x41, secondOnid, 0, listOf(firstSid, secondSid))
                 check(parser.ingestSection(TsPid.NIT, supplementaryNit) == SiStatus.OK)
                 verifySupplementarySdtDoesNotChangeEarlyInput(parser, first, secondOnid)
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, secondOnid, 0, listOf(secondSid))) == SiStatus.OK)
-                val ambiguous = parser.livePlaybackSnapshot()
+                val ambiguous = parser.publicationSnapshotReader().invoke()
                 check(ambiguous.semanticFactsByServiceKey.keys.containsAll(listOf(first, second)))
                 for (key in listOf(first, second)) {
                     val decision = ServicePolicyEvaluator.evaluateLive(ambiguous, key)
@@ -239,10 +239,10 @@ class NativeAribSiParserCasDiscoveryTest {
                 }
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, secondOnid, 1, emptyList())) == SiStatus.OK)
                 check(parser.ingestSection(TsPid.NIT, nit(0x40, firstOnid, 1, listOf(1, 2))) == SiStatus.OK)
-                check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+                check(ServicePolicyEvaluator.evaluateLive(parser.liveControlSnapshot(first), first).earlyLiveInputVerified)
                 // other補完が残っていても現局のactual所属が一意なら早期入力できる。
                 check(parser.ingestSection(TsPid.NIT, nit(0x41, secondOnid, 1, emptyList())) == SiStatus.OK)
-                val recovered = parser.livePlaybackSnapshot()
+                val recovered = parser.publicationSnapshotReader().invoke()
                 for (sid in listOf(1, 2)) {
                     val key =
                         com.maleicacid.tvinput.common
@@ -258,7 +258,7 @@ class NativeAribSiParserCasDiscoveryTest {
         first: com.maleicacid.tvinput.common.ServiceKey,
         secondOnid: Int,
     ) {
-        check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+        check(ServicePolicyEvaluator.evaluateLive(parser.liveControlSnapshot(first), first).earlyLiveInputVerified)
         // 同一TSID/SIDの補完SDTもactualの所属判定を上書きしない。
         val otherSdt =
             section(
@@ -289,7 +289,7 @@ class NativeAribSiParserCasDiscoveryTest {
                 ),
             )
         check(parser.ingestSection(TsPid.SDT_BAT, otherSdt) == SiStatus.OK)
-        val supplemented = parser.livePlaybackSnapshot()
+        val supplemented = parser.publicationSnapshotReader().invoke()
         val other =
             com.maleicacid.tvinput.common
                 .ServiceKey(secondOnid, 0x3010, first.serviceId)
@@ -298,7 +298,7 @@ class NativeAribSiParserCasDiscoveryTest {
         check(!ServicePolicyEvaluator.evaluateLive(supplemented, other).earlyLiveInputVerified)
         val retiredSdt = section(intArrayOf(0x46, 0xf0, 0x0c, 0x30, 0x10, 0xc3, 0, 0, 0, secondOnid, 0xff))
         check(parser.ingestSection(TsPid.SDT_BAT, retiredSdt) == SiStatus.OK)
-        check(ServicePolicyEvaluator.evaluateLive(parser.livePlaybackSnapshot(), first).earlyLiveInputVerified)
+        check(ServicePolicyEvaluator.evaluateLive(parser.liveControlSnapshot(first), first).earlyLiveInputVerified)
     }
 
     @Test
@@ -314,7 +314,8 @@ class NativeAribSiParserCasDiscoveryTest {
             check(failure is NativeSiException && failure.reason == NativeSiFailureReason.INVALID_HANDLE)
             check(
                 parser
-                    .livePlaybackSnapshot()
+                    .publicationSnapshotReader()
+                    .invoke()
                     .programs
                     .events
                     .isEmpty(),
@@ -418,7 +419,8 @@ class NativeAribSiParserCasDiscoveryTest {
             check(snapshot.serviceSemanticFacts.isEmpty())
             check(
                 parser
-                    .livePlaybackSnapshot()
+                    .publicationSnapshotReader()
+                    .invoke()
                     .programs
                     .events
                     .isEmpty(),
@@ -464,7 +466,7 @@ class NativeAribSiParserCasDiscoveryTest {
                     detail[13] = 0x58
                     check(parser.ingestSection(TsPid(PID_EIT), section(detail)) == SiStatus.OK)
                 }
-                val snapshot = parser.livePlaybackSnapshot().programs
+                val snapshot = parser.publicationSnapshotReader().invoke().programs
                 val event = snapshot.events.single()
                 if (undefinedRange.isEmpty()) {
                     val excluded = snapshot.excludedEventDescriptorFacts.single()
@@ -591,9 +593,9 @@ class NativeAribSiParserCasDiscoveryTest {
                         setSectionLength(it, 0xf0)
                     }.toIntArray()
             check(parser.ingestSection(TsPid(PID_EIT), section(following)) == SiStatus.OK)
-            check(resolver.eitAuthority(parser.livePlaybackSnapshot().programs, key) == unknown)
+            check(resolver.eitAuthority(parser.publicationSnapshotReader().invoke().programs, key) == unknown)
             check(parser.ingestSection(TsPid(PID_EIT), section(present)) == SiStatus.OK)
-            val gap = parser.livePlaybackSnapshot().programs
+            val gap = parser.publicationSnapshotReader().invoke().programs
             check(
                 gap.events
                     .single()
@@ -611,12 +613,12 @@ class NativeAribSiParserCasDiscoveryTest {
             check(resolver.eitAuthority(gap, key) == empty)
             val nextPresent = present.copyOf().also { it[5] = 0xc3 }
             check(parser.ingestSection(TsPid(PID_EIT), section(nextPresent)) == SiStatus.OK)
-            val partialFollowing = parser.livePlaybackSnapshot().programs
+            val partialFollowing = parser.publicationSnapshotReader().invoke().programs
             check(!partialFollowing.eitInstances.single().complete)
             check(resolver.eitAuthority(partialFollowing, key) == empty)
             val nextFollowing = following.copyOf().also { it[5] = 0xc5 }
             check(parser.ingestSection(TsPid(PID_EIT), section(nextFollowing)) == SiStatus.OK)
-            check(resolver.eitAuthority(parser.livePlaybackSnapshot().programs, key) == unknown)
+            check(resolver.eitAuthority(parser.publicationSnapshotReader().invoke().programs, key) == unknown)
         }
     }
 
@@ -628,7 +630,7 @@ class NativeAribSiParserCasDiscoveryTest {
             announcePfLayers(parser, flags = 4)
             check(parser.ingestSection(TsPid(PID_PMT), section(PMT_WITH_PROGRAM_AND_ES_CA_BODY)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_EIT), section(eitWithDescriptors(emptyList()))) == SiStatus.OK)
-            val refresh = parser.livePlaybackSnapshot()
+            val refresh = parser.publicationSnapshotReader().invoke()
             val oldPid =
                 refresh.services
                     .single()
@@ -665,7 +667,7 @@ class NativeAribSiParserCasDiscoveryTest {
                     .eventId == oldEventId,
             )
             check(refresh.ingestSequence == refresh.programs.ingestSequence)
-            val nextRefresh = parser.livePlaybackSnapshot()
+            val nextRefresh = parser.publicationSnapshotReader().invoke()
             check(
                 nextRefresh.services
                     .single()
@@ -695,7 +697,7 @@ class NativeAribSiParserCasDiscoveryTest {
             check(parser.ingestSection(TsPid(PID_PMT), section(PMT_WITH_PROGRAM_AND_ES_CA_BODY)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_CAT), section(CAT_BODY.copyOf().also { it[13] = 0xee })) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_EIT), section(eitWithDescriptors(emptyList()))) == SiStatus.OK)
-            val before = parser.livePlaybackSnapshot()
+            val before = parser.publicationSnapshotReader().invoke()
             var ecmCount = 0
             var emmCount = 0
             var refreshCount = 0
@@ -758,7 +760,7 @@ class NativeAribSiParserCasDiscoveryTest {
                         )
                     }
                 }
-                val after = parser.livePlaybackSnapshot()
+                val after = parser.publicationSnapshotReader().invoke()
                 check(ecmCount == 9000 && emmCount == 9000 && refreshCount == 0) {
                     "ECM=$ecmCount EMM=$emmCount SI refresh=$refreshCount"
                 }
@@ -780,7 +782,7 @@ class NativeAribSiParserCasDiscoveryTest {
                     )
                 }
                 check(refreshCount == 9000)
-                val afterMalformed = parser.livePlaybackSnapshot()
+                val afterMalformed = parser.publicationSnapshotReader().invoke()
                 check(afterMalformed.services == before.services)
                 check(afterMalformed.programs.copy(parserDiagnostics = before.programs.parserDiagnostics) == before.programs)
                 check(afterMalformed.parserDiagnostics.any { it.code == "SECTION_LENGTH_MISMATCH" })
@@ -847,7 +849,12 @@ class NativeAribSiParserCasDiscoveryTest {
             check(parser.ingestSection(TsPid(PID_PAT), section(PAT_BODY)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_SDT), section(SDT_SCRAMBLED_SERVICE_BODY)) == SiStatus.OK)
             check(parser.ingestSection(TsPid(PID_PMT), section(body.toIntArray())) == SiStatus.OK)
-            val service = parser.livePlaybackSnapshot().services.single()
+            val service =
+                parser
+                    .publicationSnapshotReader()
+                    .invoke()
+                    .services
+                    .single()
             val avc = service.streams.first()
             check(avc.codecFacts.avc == AribAvcSignaling(100, 0, 40))
             check(service.streams[1].codec == "MPEG-4-ALS")
@@ -1234,7 +1241,7 @@ class NativeAribSiParserCasDiscoveryTest {
             val discoveryServices = snapshot.services
             check(discoveryServices.single().serviceKey.serviceId == SERVICE_ID)
 
-            val liveSnapshot = parser.livePlaybackSnapshot()
+            val liveSnapshot = parser.publicationSnapshotReader().invoke()
             check(liveSnapshot.services == snapshot.services)
             check(liveSnapshot.pmtPids.values.single() == TsPid(PID_PMT))
             check(liveSnapshot.caMetadata == snapshot.caMetadata)
@@ -1507,7 +1514,8 @@ class NativeAribSiParserCasDiscoveryTest {
 
             val event =
                 parser
-                    .livePlaybackSnapshot()
+                    .publicationSnapshotReader()
+                    .invoke()
                     .programs
                     .events
                     .single()
@@ -1601,11 +1609,11 @@ class NativeAribSiParserCasDiscoveryTest {
         for (body in malformedBodies) {
             NativeAribSiParser().use { parser ->
                 check(parser.ingestSection(TsPid(PID_EIT), section(eitWithDescriptors(emptyList()))) == SiStatus.OK)
-                val valid = parser.livePlaybackSnapshot().programs
+                val valid = parser.publicationSnapshotReader().invoke().programs
                 check(EventModelMapper().toProgramRecords(valid.events, valid.discoveryProfile).size == 1)
                 body[5] = 0xc3
                 check(parser.ingestSection(TsPid(PID_EIT), section(body)) == SiStatus.OK)
-                val invalid = parser.livePlaybackSnapshot().programs
+                val invalid = parser.publicationSnapshotReader().invoke().programs
                 check(invalid.events.isEmpty())
                 check(EventModelMapper().toProgramRecords(invalid.events, invalid.discoveryProfile).isEmpty())
                 check(invalid.updateWindows.none { it.deletionAuthoritative })
@@ -1673,7 +1681,7 @@ class NativeAribSiParserCasDiscoveryTest {
                     "MALFORMED_TIMING" -> body[18] = 0xfa
                 }
                 check(parser.ingestSection(TsPid(PID_EIT), section(body)) == SiStatus.OK)
-                val snapshot = parser.livePlaybackSnapshot().programs
+                val snapshot = parser.publicationSnapshotReader().invoke().programs
                 val excluded = snapshot.excludedEventDescriptorFacts.single()
                 check(excluded.eventId == 0x1234)
                 check((excluded.stableIdentity != null) == (state == "DEFINED" || state == "UNDEFINED_TIME"))
@@ -1691,7 +1699,8 @@ class NativeAribSiParserCasDiscoveryTest {
             val malformed = listOf(0x55, 255) + (0 until 255).toList()
             val expectedHex = malformed.joinToString("") { it.toString(16).padStart(2, '0') }
             check(parser.ingestSection(TsPid(PID_EIT), section(eitWithDescriptors(valid + malformed))) == SiStatus.OK)
-            for (snapshot in listOf(parser.takeProgramPublishSnapshot(), parser.livePlaybackSnapshot().programs)) {
+            val full = parser.publicationSnapshotReader().invoke().programs
+            for (snapshot in listOf(parser.takeProgramPublishSnapshot(), full)) {
                 check(snapshot.events.isEmpty())
                 check(EventModelMapper().toProgramRecords(snapshot.events, snapshot.discoveryProfile).isEmpty())
                 check(snapshot.updateWindows.none { it.deletionAuthoritative })
@@ -1730,7 +1739,8 @@ class NativeAribSiParserCasDiscoveryTest {
             check(parser.ingestSection(TsPid(PID_EIT), section(body)) == SiStatus.OK)
             val event =
                 parser
-                    .livePlaybackSnapshot()
+                    .publicationSnapshotReader()
+                    .invoke()
                     .programs
                     .events
                     .single()
@@ -1803,7 +1813,8 @@ class NativeAribSiParserCasDiscoveryTest {
 
             val event =
                 parser
-                    .livePlaybackSnapshot()
+                    .publicationSnapshotReader()
+                    .invoke()
                     .programs
                     .events
                     .single()
@@ -1866,7 +1877,7 @@ class NativeAribSiParserCasDiscoveryTest {
     }
 
     @Test
-    fun fullPublicationWaitDoesNotBlockIngestOrBoundedReadsAndResetWaitsForOldParser() {
+    fun controlSnapshotWaitDoesNotBlockIngestOrBoundedReadsAndResetWaitsForOldParser() {
         AribSiEngine(ContextWrapper(null)).use { engine ->
             check(engine.ingestSection(TsPid(PID_PAT), section(PAT_BODY)).status == SiStatus.OK)
             val parser =
@@ -1874,7 +1885,8 @@ class NativeAribSiParserCasDiscoveryTest {
                     it.isAccessible = true
                     it.get(engine)
                 }
-            val full = FutureTask { engine.livePlaybackSnapshot() }
+            val key = ServiceKey(4, 0x11, SERVICE_ID)
+            val full = FutureTask { engine.liveControlSnapshot(key) }
             val publisher = Thread(full).apply { isDaemon = true }
             val ingest =
                 FutureTask {
@@ -1893,7 +1905,7 @@ class NativeAribSiParserCasDiscoveryTest {
             val reset = FutureTask { engine.reset() }
             val resetThread = Thread(reset).apply { isDaemon = true }
             synchronized(parser) {
-                // full publicationは既存の状態所有monitorを待たせる。実JNIの入力・軽量snapshotを同時に通す。
+                // 制御snapshotは既存の状態所有monitorを待つ。実JNIの入力・有限snapshotを同時に通す。
                 publisher.start()
                 awaitThreadState(publisher, Thread.State.BLOCKED)
                 ingestThread.start()
@@ -1907,7 +1919,13 @@ class NativeAribSiParserCasDiscoveryTest {
             val old = full.get(5, TimeUnit.SECONDS)
             reset.get(5, TimeUnit.SECONDS)
             check(old.services.single().pmtPid == TsPid(PID_PMT))
-            check(engine.livePlaybackSnapshot().services.isEmpty())
+            check(
+                engine
+                    .publicationSnapshotReader()
+                    .invoke()
+                    .services
+                    .isEmpty(),
+            )
             check(engine.broadcastClockSnapshot() == null)
             val pmt = section(PMT_WITH_PROGRAM_AND_ES_CA_BODY)
             check(engine.registrationForCompletePmt(TsPid(PID_PMT), SERVICE_ID, pmt) == null)

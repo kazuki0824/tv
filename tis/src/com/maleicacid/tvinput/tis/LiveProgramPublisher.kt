@@ -379,7 +379,28 @@ internal class LiveProgramPublisher(
     ): Boolean =
         observed.eitInstances.filter { it.tableId == 0x4e && it.currentNextIndicator } ==
             latest.eitInstances.filter { it.tableId == 0x4e && it.currentNextIndicator } &&
-            observed.authoritativeProgramKeysByService == latest.authoritativeProgramKeysByService
+            observed.authoritativeProgramKeysByService == latest.authoritativeProgramKeysByService &&
+            currentPfBounds(observed) == currentPfBounds(latest) &&
+            actualPfTimings(observed) == actualPfTimings(latest)
+
+    private fun currentPfBounds(snapshot: ProgramPublishSnapshot): Map<ServiceKey, List<Pair<Long, Long>>> =
+        snapshot.updateWindows
+            .filter { it.deletionAuthoritative }
+            .groupBy { it.serviceKey }
+            .mapValues { (_, windows) ->
+                EpgPublicationPolicy.mergeAdjacentBounds(
+                    windows.flatMap { it.currentVersionBounds ?: listOf(it.windowStartMillis to it.windowEndMillis) },
+                )
+            }.filterValues { it.isNotEmpty() }
+
+    @Suppress("MagicNumber")
+    private fun actualPfTimings(snapshot: ProgramPublishSnapshot) =
+        snapshot.events
+            .filter { it.source.tableId == 0x4e }
+            .groupBy { it.serviceKey to it.source }
+            .mapValues { (_, events) ->
+                events.associate { it.eventId to Triple(it.timingState, it.startTimeMillis, it.durationMillis) }
+            }
 
     // 同一snapshotの書込範囲と結果通知を一続きの公開処理として保つ。
     @Suppress("CyclomaticComplexMethod")
