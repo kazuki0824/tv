@@ -12,6 +12,7 @@ import android.media.tv.tuner.Tuner
 import android.media.tv.tuner.filter.Filter
 import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.PesEvent
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -22,6 +23,7 @@ import com.maleicacid.tvinput.aribsi.BroadcastSystem
 import com.maleicacid.tvinput.aribsi.LivePlaybackSnapshot
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionFactParser
 import com.maleicacid.tvinput.aribsi.NativeAribCaptionRenderer
+import com.maleicacid.tvinput.aribsi.SectionIngestController
 import com.maleicacid.tvinput.aribsi.ServiceSemanticFacts
 import com.maleicacid.tvinput.aribsi.SiStatus
 import com.maleicacid.tvinput.aribsi.SmdSemanticFacts
@@ -162,10 +164,13 @@ class PlaybackSurfaceWaitTest {
         verifySubtitleIntentAfterExpiry(removeInput = true)
         verifySubtitleIntentAfterExpiry(removeInput = true, disableSubtitle = true)
         verifyRetiredSubtitleIntentDoesNotFollowReturnedPid()
+        for (retired in listOf(false, true)) {
+            verifyRetiredSubtitleIntentDoesNotFollowReturnedPid(retireBeforeManagement = retired)
+        }
     }
 
     @Suppress("LongMethod", "MaxLineLength")
-    private fun verifyRetiredSubtitleIntentDoesNotFollowReturnedPid() {
+    private fun verifyRetiredSubtitleIntentDoesNotFollowReturnedPid(retireBeforeManagement: Boolean? = null) {
         val management = RealTsCaptionFactTest.CaptionPes(sectionBytes("80fff0000000000a3f011a6a706ea00000008736"), 1_000L)
         withSurfaceWaitSession(
             audioOnly = true,
@@ -209,10 +214,22 @@ class PlaybackSurfaceWaitTest {
             beginCaptionInput(controller, other)
             val original = beginCaptionInput(controller, wanted)
             deliver(session, TunerSelectionPolicy.subtitleSourceId(other), management)
-            deliver(session, TunerSelectionPolicy.subtitleSourceId(wanted), management)
-            check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, TunerSelectionPolicy.trackIdForSubtitle(wanted)))
+            val twoLanguages =
+                RealTsCaptionFactTest.CaptionPes(
+                    sectionBytes("80fff0000000000f3f021a6a706ea03a656e67a0000000bdf9"),
+                    4_000L,
+                )
+            deliver(session, TunerSelectionPolicy.subtitleSourceId(wanted), twoLanguages)
+            val wantedId = TunerSelectionPolicy.trackIdForSubtitle(wanted, 2)
+            check(session.onSelectTrack(TvTrackInfo.TYPE_SUBTITLE, wantedId))
             awaitSession(session)
-            check(selected.last() == TunerSelectionPolicy.trackIdForSubtitle(wanted))
+            check(selected.last() == wantedId)
+            if (retireBeforeManagement != null) {
+                verifyRetryInputBinding(session, controller, channel, wanted, retireBeforeManagement)
+                val expected = TunerSelectionPolicy.trackIdForSubtitle(wanted, if (retireBeforeManagement) 1 else 2)
+                check(selected.last() == expected)
+                return@withSurfaceWaitSession
+            }
 
             controller.onSection(pmtPid, sectionBytes("02b01f0001c30000e101f00003e101f00006e114f008520131fd03000801b51e5a18"))
             controller.onSection(
@@ -224,11 +241,119 @@ class PlaybackSurfaceWaitTest {
             val oldIntent = subtitleIntent(session)
             val av = controller.selectAvStreams(service.serviceKey, service.pcrPid, tuned.streams, preferredSubtitleIntent = oldIntent)
             check(av.subtitle?.elementaryPid == other.elementaryPid)
-            deliver(session, TunerSelectionPolicy.subtitleSourceId(wanted), management, input = returned)
+            deliver(session, TunerSelectionPolicy.subtitleSourceId(wanted), twoLanguages, input = returned)
             val otherId = TunerSelectionPolicy.trackIdForSubtitle(other)
-            check(published.last().count { it.type == TvTrackInfo.TYPE_SUBTITLE } == 2)
+            check(published.last().count { it.type == TvTrackInfo.TYPE_SUBTITLE } == 3)
             check(selected.last() == otherId)
         }
+    }
+
+    // 内部再試行と管理受信の間にPMTが変わる場合も、最初に成立した実入力の寿命だけで選択する。
+    @Suppress("LongMethod", "MaxLineLength")
+    private fun verifyRetryInputBinding(
+        session: MaleicacidLiveSession,
+        controller: TunerController,
+        channel: TunerController.ResolvedChannel,
+        wanted: AribElementaryStream,
+        retireBeforeManagement: Boolean,
+    ) {
+        val owner = ReflectionHelpers.getField<LifecycleSerialExecutor>(session, "sessionExecutor")
+        val busy = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val generation = controller.currentGeneration() + 1L
+        val pmtPid = TsPid(0x100)
+        val pmt = sectionBytes("02b02c0001c10000e101f00003e101f00006e114f008520131fd0300080106e115f008520132fd03000801e321b1aa")
+        val removed = sectionBytes("02b01f0001c30000e101f00003e101f00006e114f008520131fd03000801b51e5a18")
+        val returned = sectionBytes("02b02c0001c50000e101f00003e101f00006e114f008520131fd0300080106e115f008520132fd030008013a2699a7")
+        owner.executeData {
+            busy.countDown()
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        val first: PlaybackPipeline.CaptionInput
+        val current: PlaybackPipeline.CaptionInput
+        try {
+            check(busy.await(5, TimeUnit.SECONDS))
+            // 旧選局の入力成立通知を遅着させる。新選局controlが先に実行されるため希望に結び付けてはならない。
+            ReflectionHelpers.callInstanceMethod<Unit>(controller, "clearCaptionInputs")
+            beginCaptionInput(controller, wanted)
+            ReflectionHelpers.callInstanceMethod<Unit>(controller, "clearCaptionInputs")
+            ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine").reset()
+            ReflectionHelpers.getField<SectionIngestController>(session, "sectionIngestController").resetForTune()
+            prepareCaptionPmtUpdates(session, controller, channel, pmtPid, audioOnly = true)
+            // 再選局済みのPMT購読には、PID集合だけでなく開始済みfilterの所有が必要。
+            // AVのnative開始は行わず、section handleの公開契約だけをfixtureで満たす。
+            val handles =
+                ReflectionHelpers.getField<MutableMap<TsPid, TunerController.SectionFilterHandle>>(
+                    controller,
+                    "sectionFilterHandles",
+                )
+            handles[pmtPid] =
+                object : TunerController.SectionFilterHandle {
+                    override val pid = pmtPid
+                    override var isOpen = true
+
+                    override fun close() {
+                        isOpen = false
+                        handles.remove(pid)
+                    }
+                }
+            set(controller, "tuneGeneration", generation)
+            owner.executeControl {
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "prepareSessionForTune",
+                    ReflectionHelpers.ClassParameter.from(Uri::class.java, Uri.parse("content://android.media.tv/channel/1")),
+                    ReflectionHelpers.ClassParameter.from(Boolean::class.javaPrimitiveType, true),
+                )
+                set(session, "currentService", channel.serviceKey)
+                set(session, "currentGeneration", generation)
+            }
+            controller.setOnSectionIngestedCallback { _, _, value ->
+                ReflectionHelpers.callInstanceMethod<Unit>(
+                    session,
+                    "requestSiRefresh",
+                    ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, value),
+                )
+            }
+            // v0のSI再評価を先に待機させ、入力成立通知よりも早くv2のsnapshotを読む対照を作る。
+            controller.onSection(pmtPid, pmt, generation)
+            first = beginCaptionInput(controller, wanted)
+            if (retireBeforeManagement) {
+                controller.onSection(pmtPid, removed, generation)
+                controller.onSection(pmtPid, returned, generation)
+                current = beginCaptionInput(controller, wanted)
+                check(!first.isCurrent && first !== current)
+            } else {
+                current = first
+                check(first.isCurrent)
+            }
+        } finally {
+            resume.countDown()
+        }
+        awaitSession(session)
+        awaitSession(session)
+        check(controller.unopenedSectionPids(setOf(pmtPid)).isEmpty())
+        check(
+            ReflectionHelpers.getField<LivePlaybackSnapshot>(session, "latestLiveSnapshot").services.any {
+                it.serviceKey ==
+                    channel.serviceKey
+            },
+        )
+        if (retireBeforeManagement) {
+            check(subtitleIntent(session)?.input !== current)
+        } else {
+            check(subtitleIntent(session)?.input === first && subtitleIntent(session)?.languageId == 2)
+        }
+        check(current.languages.isEmpty())
+        val management =
+            RealTsCaptionFactTest.CaptionPes(
+                sectionBytes("80fff0000000000f3f021a6a706ea03a656e67a0000000bdf9"),
+                4_000L,
+            )
+        deliver(session, TunerSelectionPolicy.subtitleSourceId(wanted), management, input = current)
+        val selected = checkNotNull(subtitleIntent(session))
+        check(selected.input === current)
+        check(selected.languageId == if (retireBeforeManagement) 1 else 2)
     }
 
     @Suppress("LongMethod")
@@ -417,7 +542,7 @@ class PlaybackSurfaceWaitTest {
         ReflectionHelpers.getField(session, "selectedSubtitleIntent")
 
     private fun subtitleIntentId(session: MaleicacidLiveSession): String? =
-        subtitleIntent(session)?.let { TunerSelectionPolicy.trackIdForSubtitle(it.input.stream, it.languageId) }
+        subtitleIntent(session)?.let { TunerSelectionPolicy.trackIdForSubtitle(it.stream, it.languageId) }
 
     private fun observeCaptionTracks(
         session: MaleicacidLiveSession,
@@ -1464,13 +1589,26 @@ class PlaybackSurfaceWaitTest {
         controller: TunerController,
         channel: TunerController.ResolvedChannel,
         pmtPid: TsPid,
+        audioOnly: Boolean = false,
     ) {
         val engine = ReflectionHelpers.getField<AribSiEngine>(session, "aribSiEngine")
+        val sdt =
+            if (audioOnly) {
+                "42f0180011c100000011000001fc8007480502000254318f51d801"
+            } else {
+                "42f0180011c100000011000001fc80074805010002543154467096"
+            }
+        val nit =
+            if (audioOnly) {
+                "40b01c0011c10000f004fe020300f00b00110011f00541030001021fb35f78"
+            } else {
+                "40b01c0011c10000f004fe020300f00b00110011f005410300010112f079a1"
+            }
         val tables =
             listOf(
                 TsPid.PAT to "00b0110011c100000001e1000002e100340cca1a",
-                TsPid.SDT_BAT to "42f0180011c100000011000001fc80074805010002543154467096",
-                TsPid.NIT to "40b01c0011c10000f004fe020300f00b00110011f005410300010112f079a1",
+                TsPid.SDT_BAT to sdt,
+                TsPid.NIT to nit,
             )
         for ((pid, section) in tables) {
             check(engine.ingestSection(pid, sectionBytes(section)).status == SiStatus.OK)

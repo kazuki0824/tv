@@ -16,6 +16,7 @@ import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.MediaEvent
 import android.media.tv.tuner.frontend.FrontendSettings
 import android.media.tv.tuner.frontend.OnTuneEventListener
+import android.os.Handler
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.annotation.RealObject
@@ -232,6 +233,24 @@ class FailureMediaCas {
     @Implementation(methodName = "__constructor__")
     fun construct(caSystemId: Int) {
         Faults.creates++
+    }
+
+    // SDKの管理接続constructorの署名をそのまま代替する。
+    @Suppress("LongParameterList")
+    @Implementation(methodName = "__constructor__")
+    fun construct(
+        context: Context,
+        caSystemId: Int,
+        sessionId: String?,
+        priorityHint: Int,
+        handler: Handler,
+        listener: MediaCas.EventListener,
+    ) {
+        Faults.creates++
+        // 本番bridgeのnative所有確定より後に初期容量を配送する。
+        check(
+            handler.post { listener.onPluginStatusUpdate(mediaCas, MediaCas.PLUGIN_STATUS_SESSION_NUMBER_CHANGED, 1) },
+        )
     }
 
     @Implementation
