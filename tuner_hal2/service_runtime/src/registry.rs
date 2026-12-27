@@ -970,6 +970,16 @@ impl RuntimeRegistry {
             .finish_state_apply(id.0, prepared, outcome)
     }
 
+    pub(crate) fn lnb_close_requires_quarantine_recovery(
+        &self,
+        id: LnbRuntimeId,
+        reason: maleicacid_tuner_hal2_lnb::LnbLifecycleReason,
+    ) -> Result<bool, LnbFailureRecord> {
+        self.lnb_registry
+            .rails
+            .close_requires_quarantine_recovery(id.0, reason)
+    }
+
     pub(crate) fn prepare_lnb_close(
         &mut self,
         id: LnbRuntimeId,

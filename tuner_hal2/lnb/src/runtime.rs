@@ -175,17 +175,22 @@ impl LnbRuntime {
         self.drop_leak_recorded
     }
 
-    /// このendpointの公開寿命だけが隔離され、最後の確定状態はsafeである。他endpointの物理電圧は断定しない。
-    pub fn has_only_safe_drop_leak(&self) -> bool {
+    /// 物理適用結果不明を伴わない公開objectの漏れ隔離。
+    pub(crate) fn has_only_drop_leak(&self) -> bool {
         self.state == LnbRuntimeState::Quarantined
             && self.drop_leak_recorded
-            && self.public_voltage_requested.is_none()
-            && self.registry_state == LnbElectricalState::safe()
-            && self.backend_committed_state == LnbElectricalState::safe()
             && self.last_failure.as_ref().is_some_and(|record| {
                 record.kind == LnbFailureKind::DropWithoutClose
                     && record.step == LnbFailureStep::DropLeakRecord
             })
+    }
+
+    /// 公開の需要解除が完了済みで、物理結果不明のない漏れ隔離。
+    /// backend確定値は共有レールの過去の証跡であり、論理解除では変更しない。
+    pub(crate) fn has_released_drop_leak(&self) -> bool {
+        self.has_only_drop_leak()
+            && self.public_voltage_requested.is_none()
+            && self.registry_state == LnbElectricalState::safe()
     }
 
     pub fn set_callback_registered(&mut self, registered: bool) {
@@ -333,7 +338,7 @@ impl LnbRuntime {
             }
             LnbRuntimeState::Closed => Ok(None),
             LnbRuntimeState::Quarantined => {
-                if reason == LnbLifecycleReason::OwnerLoss && self.has_only_safe_drop_leak() {
+                if reason == LnbLifecycleReason::OwnerLoss && self.has_released_drop_leak() {
                     return Ok(None);
                 }
                 if let Some(record) = self.last_failure.as_ref().filter(|record| {

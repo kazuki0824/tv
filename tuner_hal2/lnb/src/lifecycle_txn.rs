@@ -89,9 +89,12 @@ fn prepare_lnb_close_with_shared_rail(
     reason: LnbLifecycleReason,
     retain_shared_rail: bool,
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
-    let safe_drop_cleanup =
-        reason == LnbLifecycleReason::OwnerLoss && runtime.has_only_safe_drop_leak();
-    if retain_shared_rail && runtime.state() == LnbRuntimeState::Quarantined && !safe_drop_cleanup {
+    let released_drop_cleanup =
+        reason == LnbLifecycleReason::OwnerLoss && runtime.has_released_drop_leak();
+    if retain_shared_rail
+        && runtime.state() == LnbRuntimeState::Quarantined
+        && !(reason == LnbLifecycleReason::OwnerLoss && runtime.has_only_drop_leak())
+    {
         return Err(LnbFailureRecord {
             lnb_id: runtime.lnb_id(),
             kind: LnbFailureKind::InvalidState,
@@ -103,7 +106,7 @@ fn prepare_lnb_close_with_shared_rail(
         owner_identity: runtime.owner_identity().clone(),
         lnb_id: runtime.lnb_id(),
         expected_generation: runtime.generation(),
-        already_released: runtime.state() == LnbRuntimeState::Closed || safe_drop_cleanup,
+        already_released: runtime.state() == LnbRuntimeState::Closed || released_drop_cleanup,
         recovery,
         retain_shared_rail,
     })
@@ -119,7 +122,7 @@ pub(crate) fn finish_lnb_close(
         || runtime.generation() != prepared.expected_generation
         || (prepared.already_released
             && runtime.state() != LnbRuntimeState::Closed
-            && !runtime.has_only_safe_drop_leak())
+            && !runtime.has_released_drop_leak())
         || (!prepared.already_released && runtime.state() != LnbRuntimeState::Closing)
     {
         return Err(LnbFailureRecord {
@@ -220,7 +223,9 @@ impl LnbLifecycleTxn {
         }
 
         self.record_step(LnbLifecycleStep::ClearRuntimeCallbackState);
-        self.record_step(LnbLifecycleStep::CommitClosed);
+        if runtime.state() == LnbRuntimeState::Closed {
+            self.record_step(LnbLifecycleStep::CommitClosed);
+        }
         LnbLifecycleOutcome {
             reason: outcome_reason,
             steps: self.steps,
@@ -314,6 +319,42 @@ mod tests {
             LnbElectricalState::safe()
         );
         assert!(!runtime.callback_registered());
+    }
+
+    #[test]
+    fn lifecycle_reports_commit_closed_only_for_actual_closed_state() {
+        for dropped in [false, true] {
+            let mut runtime = LnbRuntime::new(2);
+            let mut backend = TestBackend::new();
+            let target = LnbElectricalState {
+                voltage: LnbVoltage::Voltage15V,
+                ..LnbElectricalState::safe()
+            };
+            let public = crate::prepare_public_lnb_voltage_apply(&mut runtime, target).unwrap();
+            crate::finish_lnb_state_apply(&mut runtime, public, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            if dropped {
+                assert!(record_lnb_drop_leak_lifecycle(&mut runtime).result.is_err());
+            }
+            let outcome =
+                close_lnb_lifecycle(&mut runtime, &mut backend, LnbLifecycleReason::OwnerLoss);
+            assert!(outcome.result.is_ok());
+            assert_eq!(
+                outcome.steps.contains(&LnbLifecycleStep::CommitClosed),
+                !dropped
+            );
+            assert_eq!(
+                runtime.state(),
+                if dropped {
+                    LnbRuntimeState::Quarantined
+                } else {
+                    LnbRuntimeState::Closed
+                }
+            );
+            assert_eq!(runtime.drop_leak_recorded(), dropped);
+            assert!(!runtime.has_public_voltage_demand());
+            assert_eq!(backend.applied, vec![LnbElectricalState::safe()]);
+        }
     }
 
     #[test]

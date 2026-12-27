@@ -367,19 +367,23 @@ impl<'a> LnbMutationContext<'a> {
         reason: LnbLifecycleReason,
     ) -> Result<PreparedLnbLifecycleClose, HalError> {
         let lnb_key = LnbRuntimeId(lnb_id);
-        if self.runtime.registry().lnb(lnb_key).is_none() {
-            return Err(missing_lnb_error());
-        }
-        if self
-            .runtime
-            .registry()
+        let registry = self.runtime.registry();
+        let owner_frontend_id = registry
+            .lnb(lnb_key)
+            .ok_or_else(missing_lnb_error)?
+            .owner_frontend_id;
+        let quarantined = registry
             .lnb_runtime(lnb_key)
-            .is_some_and(|lnb| {
-                lnb.state() == LnbRuntimeState::Quarantined
-                    && !(reason == LnbLifecycleReason::OwnerLoss && lnb.has_only_safe_drop_leak())
-            })
-        {
+            .is_some_and(|lnb| lnb.state() == LnbRuntimeState::Quarantined);
+        let physical_recovery = registry
+            .lnb_close_requires_quarantine_recovery(lnb_key, reason)
+            .map_err(map_lnb_failure)?;
+        if quarantined {
             for frontend_id in self.runtime.registry().lnb_rail_frontend_ids(lnb_key) {
+                // 論理解放でpeerの物理給電・workerには触れない。物理回収する場合だけレール全体を照合する。
+                if !physical_recovery && frontend_id != owner_frontend_id {
+                    continue;
+                }
                 let control_fd = self
                     .runtime
                     .registry()
