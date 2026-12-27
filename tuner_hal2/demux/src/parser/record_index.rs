@@ -583,7 +583,7 @@ mod adaptation_field_contract_tests {
         packet[0] = 0x47;
         packet[1] = 0x01;
         packet[2] = 0x00;
-        packet[3] = 0x20;
+        packet[3] = 0x30;
         packet[4] = (1 + body.len()) as u8;
         packet[5] = flags;
         packet[6..6 + body.len()].copy_from_slice(body);

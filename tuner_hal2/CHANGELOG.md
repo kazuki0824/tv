@@ -1,3 +1,8 @@
+# 2026-12-27 Section継続領域とTS adaptation長を検証する（#344）
+
+- 旧Sectionの継続領域は1個の完成に限り、pointer指定位置以外の残余から新規Sectionを作らない。AFCとadaptation長の一致を検証し、構造不正TSを配送しない。
+- 実Demux入口でSection完成数、録画FMQと索引offsetをホスト回帰試験で検査する。製品Soong、実機VTSは未確認。
+
 # 2026-12-27 Sectionと録画索引の未配送境界を是正する（#344）
 
 - 停止中に対象入力の取りこぼしがあるSection Filterの途中組立を破棄する。録画FilterまたはDVRの停止等によりcommitできなかった入力では録画索引の途中解析状態を失効させる。連続配送した他Filter、入力が進まない停止、既commit済みFMQとbyte offsetを維持する。

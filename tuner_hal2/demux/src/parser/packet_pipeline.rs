@@ -290,14 +290,16 @@ impl<'a> TsPacketView<'a> {
                 return Err(TsPacketValidationError::InvalidAdaptationLength);
             }
             let adaptation_len = packet[offset] as usize;
-            if offset + 1 + adaptation_len > packet.len() {
+            let adaptation_end = offset + 1 + adaptation_len;
+            if (adaptation_control == 2 && adaptation_end != packet.len())
+                || (adaptation_control == 3 && adaptation_end >= packet.len())
+            {
                 return Err(TsPacketValidationError::InvalidAdaptationLength);
             }
             if adaptation_len > 0 {
                 let flags = packet[offset + 1];
                 discontinuity_indicator = (flags & 0x80) != 0;
                 random_access_indicator = (flags & 0x40) != 0;
-                let adaptation_end = offset + 1 + adaptation_len;
                 let mut cursor = offset + 2;
                 // adaptation field の flag は MPEG-TS の構造境界である。
                 // flag が立っているのに対応する byte 数が不足する packet は malformed として拒否する。

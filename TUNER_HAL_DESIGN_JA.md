@@ -885,7 +885,7 @@ TS `section_length`は12 bit構文として扱い、table IDごとの外形上�
 | `0xFE` | AMT | 4093 | 4096 |
 | その他の予約/private/未割当table ID | raw transport | 4093 | 4096 |
 
-PUSI=1のTS payloadでは、payload先頭の`pointer_field`を検証してから `1 + pointer_field` を新section開始位置とする。`pointer_field` bytesは直前の未完了sectionのtailとしてだけ使用できる。pointer bytesで旧sectionが完全になった場合はそのsectionを確定後に新sectionへ進む。pointer bytesで旧sectionが完了しない場合、または`pointer_field == 0`なのに旧partialが残る場合は旧partialを破棄し、新section本文へ連結しない。`1 + pointer_field`が当該TS payload範囲を超える入力はmalformedとして新section開始を作らない。旧partialの破棄はstale-partial診断へ記録し、queue overflowへ写像しない。
+PUSI=1のTS payloadでは、payload先頭の`pointer_field`を検証してから `1 + pointer_field` を新section開始位置とする。`pointer_field` bytesは直前の未完了sectionのtailとしてだけ使用できる。pointer bytesで旧sectionが完全になった場合はそのsectionを確定し、残りのpointer bytesを新sectionとして解釈せず、pointerが指定する新sectionへ進む。PUSI=0で旧sectionが完成した後の残余も新sectionとして解釈しない。pointer bytesで旧sectionが完了しない場合、または`pointer_field == 0`なのに旧partialが残る場合は旧partialを破棄し、新section本文へ連結しない。`1 + pointer_field`が当該TS payload範囲を超える入力はmalformedとして新section開始を作らない。旧partialの破棄はstale-partial診断へ記録し、queue overflowへ写像しない。
 
 ## DVR 方針
 
@@ -1518,7 +1518,7 @@ release AIDL経路からテスト専用入口へ到達してはならず、テ�
 | 番号 | 確認観点 | 目的 |
 |---:|---|---|
 | T-TS-5 | adaptation_field_control reserved | reject |
-| T-TS-6 | adaptation length overflow | reject |
+| T-TS-6 | adaptation lengthとAFCの不整合（AFC=2では183、AFC=3では0〜182のみ有効） | reject |
 | T-TS-7 | PCR flagありPCR不足 | reject |
 | T-TS-8 | OPCR flagありOPCR不足 | reject |
 | T-TS-9 | splicing/private/extension長不足 | reject |

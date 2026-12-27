@@ -311,48 +311,39 @@ impl SectionAssembler {
     }
 
     fn try_take_pending(&mut self, out: &mut Vec<Vec<u8>>, require_reserved_bits: bool) {
-        loop {
-            if self.expected_len.is_none() && self.buf.len() >= 3 {
-                let section_length = (((self.buf[1] & 0x0f) as usize) << 8) | self.buf[2] as usize;
-                let expected_len = 3 + section_length;
-                let syntax = (self.buf[1] & 0x80) != 0;
-                let invalid_declared_header = (require_reserved_bits
-                    && (self.buf[1] & 0x30) != 0x30)
-                    || !is_valid_arib_section_length(self.buf[0], section_length)
-                    || expected_len > MAX_SECTION_PAYLOAD_BYTES
-                    || (syntax && (section_length < 9 || expected_len < 12));
-                if invalid_declared_header || !self.set_expected_len_or_drop(expected_len) {
-                    self.increment_oversized_section_drops();
-                    self.reset();
-                    return;
-                }
-            }
-            let Some(expected_len) = self.expected_len else {
-                return;
-            };
-            if self.buf.len() < expected_len {
-                return;
-            }
-            let remaining = self.buf.split_off(expected_len);
-            let section = std::mem::replace(&mut self.buf, remaining);
-            self.expected_len = None;
-            let parsed = if require_reserved_bits {
-                parse_section_header(&section, 12)
-            } else {
-                parse_raw_section_framing(&section, 12)
-            };
-            if parsed.is_some() {
-                out.push(section);
-            } else {
+        if self.expected_len.is_none() && self.buf.len() >= 3 {
+            let section_length = (((self.buf[1] & 0x0f) as usize) << 8) | self.buf[2] as usize;
+            let expected_len = 3 + section_length;
+            let syntax = (self.buf[1] & 0x80) != 0;
+            let invalid_declared_header = (require_reserved_bits && (self.buf[1] & 0x30) != 0x30)
+                || !is_valid_arib_section_length(self.buf[0], section_length)
+                || expected_len > MAX_SECTION_PAYLOAD_BYTES
+                || (syntax && (section_length < 9 || expected_len < 12));
+            if invalid_declared_header || !self.set_expected_len_or_drop(expected_len) {
                 self.increment_oversized_section_drops();
-            }
-            if self.buf.is_empty() {
-                return;
-            }
-            if self.buf[0] == 0xff {
                 self.reset();
                 return;
             }
+        }
+        let Some(expected_len) = self.expected_len else {
+            return;
+        };
+        if self.buf.len() < expected_len {
+            return;
+        }
+        // 継続領域は旧sectionを完了するためだけに使う。新規sectionの開始位置はpointerが示す。
+        let mut section = std::mem::take(&mut self.buf);
+        section.truncate(expected_len);
+        self.expected_len = None;
+        let parsed = if require_reserved_bits {
+            parse_section_header(&section, 12)
+        } else {
+            parse_raw_section_framing(&section, 12)
+        };
+        if parsed.is_some() {
+            out.push(section);
+        } else {
+            self.increment_oversized_section_drops();
         }
     }
 }
