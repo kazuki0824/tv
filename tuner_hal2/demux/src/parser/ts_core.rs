@@ -163,7 +163,68 @@ fn advance_optional_field(cursor: &mut usize, length: usize, header_len: usize) 
     Some(())
 }
 
-fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool> {
+fn valid_pack_header_field(field: &[u8]) -> bool {
+    // H.222.0 表2-39、および ISO/IEC 11172-1 のpack headerを宣言長内で判別する。
+    if !field.starts_with(&[0, 0, 1, 0xba]) {
+        return false;
+    }
+    let header_len = match field.get(4) {
+        Some(first) if first & 0xc0 == 0x40 => {
+            let Some(header) = field.get(..14) else {
+                return false;
+            };
+            let stuffing_len = usize::from(header[13] & 7);
+            if header[4] & 4 == 0
+                || header[6] & 4 == 0
+                || header[8] & 4 == 0
+                || header[9] & 1 == 0
+                || header[12] & 3 != 3
+                || (header[10] == 0 && header[11] == 0 && header[12] & 0xfc == 0)
+                || header[13] & 0xf8 != 0xf8
+                || ((u16::from(header[8] & 3) << 7) | u16::from(header[9] >> 1)) >= 300
+                || !field
+                    .get(14..14 + stuffing_len)
+                    .is_some_and(|bytes| bytes.iter().all(|&byte| byte == 0xff))
+            {
+                return false;
+            }
+            14 + stuffing_len
+        }
+        Some(first) if first & 0xf0 == 0x20 => {
+            let Some(header) = field.get(..12) else {
+                return false;
+            };
+            if header[4] & 1 == 0
+                || header[6] & 1 == 0
+                || header[8] & 1 == 0
+                || header[9] & 0x80 == 0
+                || header[11] & 1 == 0
+                || (header[9] & 0x7f == 0 && header[10] == 0 && header[11] & 0xfe == 0)
+            {
+                return false;
+            }
+            12
+        }
+        _ => return false,
+    };
+    let rest = &field[header_len..];
+    // pack_header() は任意のsystem_header()を含み得る（表2-40）。
+    // 固定部の構造と全長を確認し、再多重化に使う各streamの内容は解釈しない。
+    if rest.is_empty() {
+        return true;
+    }
+    let Some(header) = rest.get(..12) else {
+        return false;
+    };
+    rest.starts_with(&[0, 0, 1, 0xbb])
+        && rest.len() == 6 + usize::from(u16::from_be_bytes([header[4], header[5]]))
+        && header[6] & 0x80 != 0
+        && header[8] & 1 != 0
+        && header[10] & 0x20 != 0
+        && header[11] & 0x7f == 0x7f
+}
+
+fn pes_private_data_presence(stream_id: u8, flags2: u8, optional_header: &[u8]) -> Option<bool> {
     let mut cursor = match (flags2 >> 6) & 0x03 {
         0b00 => 0,
         0b10 => 5,
@@ -216,7 +277,11 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
     if (extension_flags & 0x40) != 0 {
         let pack_header_len = usize::from(*optional_header.get(cursor)?);
         cursor = cursor.checked_add(1)?;
+        let start = cursor;
         advance_optional_field(&mut cursor, pack_header_len, optional_header.len())?;
+        if !valid_pack_header_field(&optional_header[start..cursor]) {
+            return None;
+        }
     }
     if (extension_flags & 0x20) != 0 {
         let start = cursor;
@@ -263,6 +328,8 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
                 }
                 used += tref.len();
             }
+        } else if stream_id != 0xfd {
+            return None;
         }
         if extension[used..].iter().any(|&byte| byte != 0xff) {
             return None;
@@ -373,10 +440,11 @@ pub(crate) fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
         },
         _ => None,
     };
-    let is_pes_private_data = match pes_private_data_presence(flags2, &bytes[9..payload_offset]) {
-        Some(value) => value,
-        None => return PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields),
-    };
+    let is_pes_private_data =
+        match pes_private_data_presence(stream_id, flags2, &bytes[9..payload_offset]) {
+            Some(value) => value,
+            None => return PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields),
+        };
     let expected_len = if packet_length == 0 {
         None
     } else {

@@ -501,52 +501,62 @@ mod tests {
         let origin = TsInputOrigin::frontend(1);
         for updated in [90_000, 90_009, 89_991] {
             for cc in [0, 1] {
-                let mut demux = DemuxRuntime::new(1, 1);
-                for (id, kind) in [(73, FilterOpenType::TsPcr), (74, FilterOpenType::TsPes)] {
-                    demux
-                        .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
-                        .unwrap();
-                    demux
-                        .configure_filter_runtime(
-                            id,
-                            FilterPipelineConfig {
-                                tpid: Some(pid),
-                                raw: false,
-                                record_index: None,
-                            },
-                        )
-                        .unwrap();
-                    demux.start_filter_runtime(id).unwrap();
-                }
-                let make = |cc, base| {
-                    let mut packet = pcr_payload_packet(pid as u16, cc, base);
-                    packet[1] |= 0x40;
-                    packet[12..21].copy_from_slice(&[0, 0, 1, 0xe0, 0, 170, 0x80, 0, 0]);
-                    packet
-                };
-                let first = make(0, 90_000);
-                let second = make(cc, updated);
-                demux.push_ts_packet_from_origin(&first, origin);
-                let initial = demux.pcr_anchor_observation_for_test(73).unwrap();
-                demux.push_ts_packet_from_origin(&second, origin);
-                let observed = demux.pcr_anchor_observation_for_test(73);
-                if updated < 90_000 {
-                    assert_eq!(observed, None);
-                } else if updated == 90_000 && cc == 0 {
-                    assert_eq!(observed, Some(initial));
-                } else {
-                    let observed = observed.unwrap();
-                    assert_eq!(observed.0, updated);
-                    assert!(observed.1 >= initial.1);
-                }
-                assert_eq!(
-                    demux.read_filter_fmq_bytes_for_test(74).unwrap(),
-                    if cc == 0 {
-                        first[12..].to_vec()
-                    } else {
-                        [first[12..].as_ref(), second[12..].as_ref()].concat()
+                for explicit in [false, true] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    for (id, kind) in [(73, FilterOpenType::TsPcr), (74, FilterOpenType::TsPes)] {
+                        demux
+                            .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                            .unwrap();
+                        demux
+                            .configure_filter_runtime(
+                                id,
+                                FilterPipelineConfig {
+                                    tpid: Some(pid),
+                                    raw: false,
+                                    record_index: None,
+                                },
+                            )
+                            .unwrap();
+                        demux.start_filter_runtime(id).unwrap();
                     }
-                );
+                    let make = |cc, base| {
+                        let mut packet = pcr_payload_packet(pid as u16, cc, base);
+                        packet[1] |= 0x40;
+                        if explicit {
+                            packet[5] |= 0x80;
+                        }
+                        packet[12..21].copy_from_slice(&[0, 0, 1, 0xe0, 0, 170, 0x80, 0, 0]);
+                        packet
+                    };
+                    let first = make(0, 90_000);
+                    let second = make(cc, updated);
+                    demux.push_ts_packet_from_origin(&first, origin);
+                    let initial = demux.pcr_anchor_observation_for_test(73);
+                    assert_eq!(initial.is_none(), explicit);
+                    demux.push_ts_packet_from_origin(&second, origin);
+                    let observed = demux.pcr_anchor_observation_for_test(73);
+                    if (explicit && (cc != 0 || updated == 90_000))
+                        || (!explicit && updated < 90_000)
+                    {
+                        assert_eq!(observed, None);
+                    } else if updated == 90_000 && cc == 0 {
+                        assert_eq!(observed, initial);
+                    } else {
+                        let observed = observed.unwrap();
+                        assert_eq!(observed.0, updated);
+                        if let Some(initial) = initial {
+                            assert!(observed.1 >= initial.1);
+                        }
+                    }
+                    assert_eq!(
+                        demux.read_filter_fmq_bytes_for_test(74).unwrap(),
+                        if cc == 0 {
+                            first[12..].to_vec()
+                        } else {
+                            [first[12..].as_ref(), second[12..].as_ref()].concat()
+                        }
+                    );
+                }
             }
         }
     }
@@ -4631,6 +4641,51 @@ mod tests {
         }
     }
 
+    fn pusi_record_demux(
+        companion: Option<FilterOpenType>,
+        sc_index_type: i32,
+        sc_index_mask: i32,
+    ) -> DemuxRuntime {
+        let mut demux = DemuxRuntime::new(1, 1);
+        for (id, kind) in companion
+            .map(|kind| (73, kind))
+            .into_iter()
+            .chain([(74, FilterOpenType::TsRecord)])
+        {
+            demux
+                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                .unwrap();
+            demux
+                .configure_filter_runtime(
+                    id,
+                    FilterPipelineConfig {
+                        tpid: Some(0x100),
+                        raw: false,
+                        record_index: (id == 74).then_some(RecordIndexSettings {
+                            ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                            sc_index_type,
+                            sc_index_mask,
+                        }),
+                    },
+                )
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+        }
+        demux
+            .register_dvr(DemuxRuntime::open_dvr_runtime(
+                75,
+                1,
+                DvrKind::Record,
+                8192,
+                true,
+            ))
+            .unwrap();
+        demux.configure_dvr_runtime(75).unwrap();
+        demux.attach_dvr_filter(75, 74).unwrap();
+        demux.start_dvr_runtime(75).unwrap();
+        demux
+    }
+
     #[test]
     fn optional_pes_markers_gate_shared_demux_and_record_index() {
         let origin = TsInputOrigin::frontend(1);
@@ -4677,6 +4732,38 @@ mod tests {
             ),
             (0xe0, 0x01, &[0x0f, 0x81, 0xff], &[(2, 2)], false),
             (0xfd, 0x01, &[0x0f, 0x81, 0x7f], &[(1, 0x80)], false),
+            (0xe0, 0x01, &[0x0f, 0x81, 0x7f], &[], true),
+            (0xe0, 0x01, &[0x4e, 0], &[], true),
+            (
+                0xe0,
+                0x01,
+                &[0x4e, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                &[],
+                true,
+            ),
+            (
+                0xe0,
+                0x01,
+                &[0x4e, 12, 0, 0, 1, 0xba, 0x21, 0, 1, 0, 1, 0x80, 0, 3],
+                &[(5, 1), (6, 1), (8, 1), (10, 1), (11, 0x80), (13, 1)],
+                false,
+            ),
+            (
+                0xe0,
+                0x01,
+                &[0x4e, 14, 0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8],
+                &[(5, 1), (6, 4), (8, 4), (10, 4), (11, 1), (14, 1), (15, 1)],
+                false,
+            ),
+            (
+                0xe0,
+                0x01,
+                &[
+                    0x4e, 15, 0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf9, 0xff,
+                ],
+                &[(15, 1), (16, 1)],
+                false,
+            ),
             (
                 0xe0,
                 0x01,
@@ -4690,6 +4777,38 @@ mod tests {
                 &[0x0f, 0x86, 0xfe, 0xf1, 0, 1, 0, 1],
                 &[(3, 1)],
                 false,
+            ),
+            (
+                0xe0,
+                0x01,
+                &[
+                    0x4e, 26, 0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8, 0, 0, 1, 0xbb, 0,
+                    6, 0x80, 0, 3, 0, 0x20, 0x7f,
+                ],
+                &[
+                    (1, 1),
+                    (19, 1),
+                    (21, 1),
+                    (22, 0x80),
+                    (24, 1),
+                    (26, 0x20),
+                    (27, 1),
+                ],
+                false,
+            ),
+            (
+                0xe0,
+                0x01,
+                &[0x4e, 13, 0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7],
+                &[],
+                true,
+            ),
+            (
+                0xe0,
+                0x01,
+                &[0x4e, 11, 0, 0, 1, 0xba, 0x21, 0, 1, 0, 1, 0x80, 0],
+                &[],
+                true,
             ),
             (0xe0, 0x01, &[0x0f, 0x80], &[], true),
             (0xe0, 0x01, &[0x0f, 0x81, 0xfe], &[], true),
@@ -4720,41 +4839,11 @@ mod tests {
                 pes.extend_from_slice(&payload);
                 for split in [false, true] {
                     for prior in [false, true] {
-                        let mut demux = DemuxRuntime::new(1, 1);
-                        for (id, kind) in
-                            [(73, FilterOpenType::TsPes), (74, FilterOpenType::TsRecord)]
-                        {
-                            demux
-                                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
-                                .unwrap();
-                            demux
-                                .configure_filter_runtime(
-                                    id,
-                                    FilterPipelineConfig {
-                                        tpid: Some(0x100),
-                                        raw: false,
-                                        record_index: (id == 74).then_some(RecordIndexSettings {
-                                            ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
-                                            sc_index_type: RECORD_SC_TYPE_SC,
-                                            sc_index_mask: 1 << 3,
-                                        }),
-                                    },
-                                )
-                                .unwrap();
-                            demux.start_filter_runtime(id).unwrap();
-                        }
-                        demux
-                            .register_dvr(DemuxRuntime::open_dvr_runtime(
-                                75,
-                                1,
-                                DvrKind::Record,
-                                8192,
-                                true,
-                            ))
-                            .unwrap();
-                        demux.configure_dvr_runtime(75).unwrap();
-                        demux.attach_dvr_filter(75, 74).unwrap();
-                        demux.start_dvr_runtime(75).unwrap();
+                        let mut demux = pusi_record_demux(
+                            Some(FilterOpenType::TsPes),
+                            RECORD_SC_TYPE_SC,
+                            1 << 3,
+                        );
                         let mut input = Vec::new();
                         if prior {
                             input.push(exact_pes_ts(0x100, 0, true, false, &previous));
@@ -4933,42 +5022,7 @@ mod tests {
         for stream_id in [0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf9, 0xfa, 0xfb, 0xfc] {
             for split in [false, true] {
                 for invalid in [false, true] {
-                    let mut demux = DemuxRuntime::new(1, 1);
-                    demux
-                        .register_filter(open_filter_runtime_with_queue(
-                            74,
-                            1,
-                            FilterOpenType::TsRecord,
-                            None,
-                        ))
-                        .unwrap();
-                    demux
-                        .configure_filter_runtime(
-                            74,
-                            FilterPipelineConfig {
-                                tpid: Some(0x100),
-                                raw: false,
-                                record_index: Some(RecordIndexSettings {
-                                    ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
-                                    sc_index_type: RECORD_SC_TYPE_NONE,
-                                    sc_index_mask: 0,
-                                }),
-                            },
-                        )
-                        .unwrap();
-                    demux.start_filter_runtime(74).unwrap();
-                    demux
-                        .register_dvr(DemuxRuntime::open_dvr_runtime(
-                            75,
-                            1,
-                            DvrKind::Record,
-                            8192,
-                            true,
-                        ))
-                        .unwrap();
-                    demux.configure_dvr_runtime(75).unwrap();
-                    demux.attach_dvr_filter(75, 74).unwrap();
-                    demux.start_dvr_runtime(75).unwrap();
+                    let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_NONE, 0);
 
                     let mut pes = vec![0, 0, 1, stream_id, 0, 9, 0x80, 0x80, 5];
                     pes.extend_from_slice(&pts_field(90_000));
@@ -5023,39 +5077,7 @@ mod tests {
     #[test]
     fn invalid_adaptation_length_is_not_committed_to_record_or_raw_output() {
         let origin = TsInputOrigin::frontend(1);
-        let mut demux = DemuxRuntime::new(1, 1);
-        for (id, kind) in [(73, FilterOpenType::TsRaw), (74, FilterOpenType::TsRecord)] {
-            demux
-                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
-                .unwrap();
-            demux
-                .configure_filter_runtime(
-                    id,
-                    FilterPipelineConfig {
-                        tpid: Some(0x100),
-                        raw: false,
-                        record_index: (id == 74).then_some(RecordIndexSettings {
-                            ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
-                            sc_index_type: RECORD_SC_TYPE_NONE,
-                            sc_index_mask: 0,
-                        }),
-                    },
-                )
-                .unwrap();
-            demux.start_filter_runtime(id).unwrap();
-        }
-        demux
-            .register_dvr(DemuxRuntime::open_dvr_runtime(
-                75,
-                1,
-                DvrKind::Record,
-                8192,
-                true,
-            ))
-            .unwrap();
-        demux.configure_dvr_runtime(75).unwrap();
-        demux.attach_dvr_filter(75, 74).unwrap();
-        demux.start_dvr_runtime(75).unwrap();
+        let mut demux = pusi_record_demux(Some(FilterOpenType::TsRaw), RECORD_SC_TYPE_NONE, 0);
         let packet = |afc: u8, len: u8, cc: u8| {
             let mut p = raw_ts_packet(0x100, cc, &[0x55]);
             p[1] &= !0x40;

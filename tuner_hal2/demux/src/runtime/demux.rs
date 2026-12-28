@@ -1102,7 +1102,13 @@ impl DemuxRuntime {
                 .then_some((filter.filter_id(), snapshot.generation))
             })
             .collect();
-        if view.discontinuity_indicator() {
+        let repeated = suppression_reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                Suppression::DuplicatePacket | Suppression::DuplicatePacketPcrUpdated
+            )
+        });
+        if view.discontinuity_indicator() && !repeated {
             for (filter_id, _) in targets {
                 self.invalidate_pcr_clock_anchor(filter_id);
             }
