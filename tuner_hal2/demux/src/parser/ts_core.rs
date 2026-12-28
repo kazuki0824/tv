@@ -1228,7 +1228,7 @@ mod pes_flush_tests {
 mod pes_optional_header_contract_tests {
     use super::{
         packet_pid_for_test, parse_pes_header, parse_pes_header_status, PesAssembler,
-        PesHeaderError, PesHeaderParseStatus,
+        PesDropReason, PesHeaderError, PesHeaderParseStatus,
     };
 
     fn pes_with_optional(
@@ -1417,6 +1417,36 @@ mod pes_optional_header_contract_tests {
         assert_eq!(packets.len(), 1);
         assert_eq!(packets[0].stream_id, 0xbe);
     }
+
+    #[test]
+    fn private_data_lookahead_preserves_interrupted_payload_diagnostic() {
+        let pid = packet_pid_for_test(0x100);
+        let next = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
+        let mut optional = pts_only_field().to_vec();
+        optional.push(0x8e);
+        optional.extend_from_slice(&[0x55; 15]);
+        optional.push(0);
+        let full = pes_with_optional(0xe0, 0x80, 0x81, &optional, &[0, 0, 0x55]);
+        let body_offset = 9 + optional.len();
+        for (prefix, discarded_payload) in [
+            (&full[..body_offset], false),
+            (&full[..body_offset + 1], true),
+        ] {
+            let mut assembler = PesAssembler::default();
+            assert!(assembler.push(pid, true, prefix).is_empty());
+            assert_eq!(assembler.push(pid, true, &next).len(), 1);
+            assert_eq!(
+                assembler.take_drop_diagnostic(),
+                Some((
+                    PesDropReason::InterruptedPes {
+                        discarded_pts_90khz: Some(0),
+                        discarded_payload,
+                    },
+                    1
+                ))
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1508,36 +1538,6 @@ mod pes_boundary_tests {
             assert!(!assembler.take_drop_generation_saturation());
             assert_eq!(assembler.push(pid, true, &bounded).len(), 1);
             assert_eq!(assembler.take_drop_diagnostic(), None);
-        }
-    }
-
-    #[test]
-    fn private_data_lookahead_preserves_interrupted_payload_diagnostic() {
-        let pid = packet_pid_for_test(0x100);
-        let next = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
-        let mut optional = pts_only_field().to_vec();
-        optional.push(0x8e);
-        optional.extend_from_slice(&[0x55; 15]);
-        optional.push(0);
-        let full = pes_with_optional(0xe0, 0x80, 0x81, &optional, &[0, 0, 0x55]);
-        let body_offset = 9 + optional.len();
-        for (prefix, discarded_payload) in [
-            (&full[..body_offset], false),
-            (&full[..body_offset + 1], true),
-        ] {
-            let mut assembler = PesAssembler::default();
-            assert!(assembler.push(pid, true, prefix).is_empty());
-            assert_eq!(assembler.push(pid, true, &next).len(), 1);
-            assert_eq!(
-                assembler.take_drop_diagnostic(),
-                Some((
-                    PesDropReason::InterruptedPes {
-                        discarded_pts_90khz: Some(0),
-                        discarded_payload,
-                    },
-                    1
-                ))
-            );
         }
     }
 
