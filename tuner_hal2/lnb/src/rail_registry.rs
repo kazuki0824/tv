@@ -517,7 +517,6 @@ impl LnbRailRegistry {
             )
             && runtime.generation() != 0
             && !runtime.has_public_voltage_demand()
-            && runtime.backend_committed_state() == crate::LnbElectricalState::safe()
             && self
                 .physical_keys
                 .get(&id)
@@ -2979,6 +2978,54 @@ mod tests {
                 LnbRuntimeState::Closed
             );
             assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
+        }
+    }
+
+    #[test]
+    fn owner_loss_uses_shared_rail_off_after_either_endpoint_releases_last() {
+        for (first, last) in [(LNB_1, LNB_2), (LNB_2, LNB_1)] {
+            let mut rails = LnbRailRegistry::default();
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_2, "rail".into()));
+            for id in [LNB_1, LNB_2] {
+                rails
+                    .retain_fixed_power_lease(FrontendRuntimeId(id.0), id)
+                    .unwrap();
+                apply_internal_15v(&mut rails, id.0);
+            }
+            assert_eq!(
+                rails
+                    .release_fixed_power_lease(FrontendRuntimeId(first.0))
+                    .unwrap(),
+                FixedPowerLeaseRelease::Released
+            );
+            let off = rails
+                .prepare_fixed_power_off(last, FrontendRuntimeId(last.0))
+                .unwrap();
+            rails
+                .finish_state_apply(last, off, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            assert_eq!(rails.rail_committed_voltage(first), Some(LnbVoltage::None));
+            assert_eq!(
+                rails
+                    .runtime(first)
+                    .unwrap()
+                    .backend_committed_state()
+                    .voltage,
+                LnbVoltage::Voltage15V
+            );
+            let close = rails
+                .prepare_close(first, LnbLifecycleReason::OwnerLoss)
+                .unwrap();
+            assert!(!close.requires_backend_io());
+            rails
+                .finish_close(first, close, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            assert_eq!(
+                rails.runtime(first).unwrap().state(),
+                LnbRuntimeState::Closed
+            );
+            assert_eq!(rails.rail_committed_voltage(last), Some(LnbVoltage::None));
         }
     }
 

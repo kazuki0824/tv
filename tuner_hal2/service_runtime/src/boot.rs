@@ -4090,7 +4090,7 @@ impl TunerServiceRuntime {
         Ok(AidlObjectId(next))
     }
 
-    pub fn register_aidl_object_for_runtime(
+    pub(crate) fn register_aidl_object_for_runtime(
         &mut self,
         object_kind: AidlObjectKind,
         object_id: AidlObjectId,
@@ -4112,7 +4112,7 @@ impl TunerServiceRuntime {
         Ok(entry)
     }
 
-    pub fn register_aidl_object_for_runtime_auto_generation(
+    pub(crate) fn register_aidl_object_for_runtime_auto_generation(
         &mut self,
         object_kind: AidlObjectKind,
         public_runtime_id: i64,
@@ -4129,12 +4129,39 @@ impl TunerServiceRuntime {
         )
     }
 
-    pub fn unregister_aidl_object_after_registration_failure(
+    pub(crate) fn unregister_aidl_object_after_registration_failure(
         &mut self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
     ) -> Result<RuntimeObjectEntry, RuntimeObjectTableError> {
         self.object_table.remove(object_id, generation)
+    }
+
+    #[cfg(feature = "aidl-service-test-support")]
+    pub fn register_aidl_object_for_runtime_for_test(
+        &mut self,
+        object_kind: AidlObjectKind,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        public_runtime_id: i64,
+        owner: RuntimeOwnerRelation,
+    ) -> Result<RuntimeObjectEntry, RuntimeObjectTableError> {
+        self.register_aidl_object_for_runtime(
+            object_kind,
+            object_id,
+            generation,
+            public_runtime_id,
+            owner,
+        )
+    }
+
+    #[cfg(feature = "aidl-service-test-support")]
+    pub fn unregister_aidl_object_after_registration_failure_for_test(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Result<RuntimeObjectEntry, RuntimeObjectTableError> {
+        self.unregister_aidl_object_after_registration_failure(object_id, generation)
     }
 
     fn public_runtime_unregister_id(entry: &RuntimeObjectEntry) -> Result<i32, HalError> {

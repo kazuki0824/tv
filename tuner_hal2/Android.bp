@@ -203,8 +203,8 @@ rust_library {
     rustlibs: ["libmaleicacid_tuner_hal2_common", "libmaleicacid_tuner_hal2_resource_ledger", "libmaleicacid_tuner_hal2_control_core"],
 }
 
-rust_library {
-    name: "libmaleicacid_tuner_hal2_service_runtime",
+rust_defaults {
+    name: "maleicacid_tuner_hal2_service_runtime_defaults",
     vendor: true,
     crate_name: "maleicacid_tuner_hal2_service_runtime",
     crate_root: "service_runtime/src/lib.rs",
@@ -266,6 +266,18 @@ rust_library {
         "libmaleicacid_tuner_hal2_lnb",
         "libmaleicacid_tuner_hal2_resource_ledger",
     ],
+}
+
+
+rust_library {
+    name: "libmaleicacid_tuner_hal2_service_runtime",
+    defaults: ["maleicacid_tuner_hal2_service_runtime_defaults"],
+}
+
+rust_library_rlib {
+    name: "libmaleicacid_tuner_hal2_service_runtime_aidl_test_support",
+    defaults: ["maleicacid_tuner_hal2_service_runtime_defaults"],
+    features: ["aidl-service-test-support"],
 }
 
 
@@ -752,7 +764,7 @@ rust_test {
         "libmaleicacid_tuner_hal2_common",
         "libmaleicacid_tuner_hal2_domain_request",
         "libmaleicacid_tuner_hal2_binder_adapter",
-        "libmaleicacid_tuner_hal2_service_runtime",
+        "libmaleicacid_tuner_hal2_service_runtime_aidl_test_support",
         "libmaleicacid_tuner_hal2_device",
         "libmaleicacid_tuner_hal2_demux",
         "libmaleicacid_tuner_hal2_fmq",

@@ -1177,7 +1177,7 @@ mod tests {
                     })
                     .unwrap();
                 guard
-                    .unregister_aidl_object_after_registration_failure(
+                    .unregister_aidl_object_after_registration_failure_for_test(
                         entry.object_id(),
                         entry.generation(),
                     )
@@ -1227,13 +1227,13 @@ mod tests {
                 .unwrap();
                 let mut guard = runtime.lock().unwrap();
                 guard
-                    .unregister_aidl_object_after_registration_failure(
+                    .unregister_aidl_object_after_registration_failure_for_test(
                         runtime_open.runtime_entry.object_id(),
                         runtime_open.runtime_entry.generation(),
                     )
                     .unwrap();
                 guard
-                    .register_aidl_object_for_runtime(
+                    .register_aidl_object_for_runtime_for_test(
                         kind,
                         object_id,
                         generation,
@@ -1284,13 +1284,13 @@ mod tests {
                 .unwrap();
                 let mut guard = runtime.lock().unwrap();
                 guard
-                    .unregister_aidl_object_after_registration_failure(
+                    .unregister_aidl_object_after_registration_failure_for_test(
                         runtime_open.runtime_entry.object_id(),
                         runtime_open.runtime_entry.generation(),
                     )
                     .unwrap();
                 guard
-                    .register_aidl_object_for_runtime(
+                    .register_aidl_object_for_runtime_for_test(
                         kind,
                         object_id,
                         generation,
@@ -1314,7 +1314,7 @@ mod tests {
                     })
                     .unwrap();
                 guard
-                    .unregister_aidl_object_after_registration_failure(
+                    .unregister_aidl_object_after_registration_failure_for_test(
                         entry.object_id(),
                         entry.generation(),
                     )
@@ -1327,7 +1327,7 @@ mod tests {
         };
         let mut guard = runtime.lock().unwrap();
         guard
-            .register_aidl_object_for_runtime(
+            .register_aidl_object_for_runtime_for_test(
                 kind,
                 object_id,
                 generation,
@@ -1349,7 +1349,7 @@ mod tests {
         runtime
             .lock()
             .unwrap()
-            .register_aidl_object_for_runtime(
+            .register_aidl_object_for_runtime_for_test(
                 kind,
                 object_id,
                 generation,
@@ -1507,7 +1507,7 @@ mod tests {
         {
             let mut guard = runtime.lock().unwrap();
             guard
-                .register_aidl_object_for_runtime(
+                .register_aidl_object_for_runtime_for_test(
                     AidlObjectKind::Demux,
                     demux_handle.object_id(),
                     demux_handle.generation(),
@@ -1516,7 +1516,7 @@ mod tests {
                 )
                 .unwrap();
             guard
-                .register_aidl_object_for_runtime(
+                .register_aidl_object_for_runtime_for_test(
                     AidlObjectKind::Filter,
                     filter_handle.object_id(),
                     filter_handle.generation(),

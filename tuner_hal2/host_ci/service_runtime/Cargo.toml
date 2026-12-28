@@ -12,6 +12,7 @@ path = "../../service_runtime/src/lib.rs"
 [features]
 default = ["test-px4-session"]
 test-px4-session = []
+aidl-service-test-support = []
 
 [dependencies]
 maleicacid_tuner_hal2_common = { package = "maleicacid-tuner-hal2-common-host-ci", path = "../common" }

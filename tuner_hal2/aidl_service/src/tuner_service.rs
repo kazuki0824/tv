@@ -1177,7 +1177,7 @@ mod tests {
         {
             let mut runtime = service.lock_runtime().unwrap();
             runtime
-                .register_aidl_object_for_runtime(
+                .register_aidl_object_for_runtime_for_test(
                     AidlObjectKind::Filter,
                     AidlObjectId(10),
                     AidlObjectGeneration(1),
@@ -1203,7 +1203,7 @@ mod tests {
         {
             let mut runtime = service.lock_runtime().unwrap();
             runtime
-                .register_aidl_object_for_runtime(
+                .register_aidl_object_for_runtime_for_test(
                     AidlObjectKind::Filter,
                     AidlObjectId(11),
                     AidlObjectGeneration(1),

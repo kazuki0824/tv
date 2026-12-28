@@ -164,6 +164,12 @@ pub(crate) struct LnbPhysicalIoPermit<'a> {
     _guard: MutexGuard<'a, ()>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static AFTER_LNB_PHYSICAL_IO: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
 impl LnbPhysicalIoAuthority {
     fn new() -> Self {
         Self {
@@ -181,7 +187,15 @@ impl LnbPhysicalIoAuthority {
                 "physical LNB I/O authority lock poisoned",
             )
         })?;
-        execute(LnbPhysicalIoPermit { _guard: guard })
+        let result = execute(LnbPhysicalIoPermit { _guard: guard });
+        #[cfg(test)]
+        {
+            let hook = AFTER_LNB_PHYSICAL_IO.with(|slot| slot.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        result
     }
 }
 
