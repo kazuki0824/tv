@@ -597,6 +597,7 @@ impl ObjectCleanupDiagnosticRecord {
 #[must_use = "dropping this value leaves the cleanup obligation pending and reissuable"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct CloseCleanupAuthority {
+    owner: ObjectDomainCleanupIdentity,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     key: CloseCleanupAuthorityKey,
@@ -645,6 +646,7 @@ pub(crate) enum ObjectCloseTxnStateError {
 #[must_use = "a started cleanup attempt must be finished against its generation fence"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct CloseCleanupAttemptCompletion {
+    owner: ObjectDomainCleanupIdentity,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     key: CloseCleanupAttemptKey,
@@ -667,7 +669,6 @@ pub struct ObjectCloseUseCasePlan {
     cascade_entries: Vec<RuntimeObjectEntry>,
     domain_cleanup_step: CleanupStep,
     artifact_cleanup_commands: Vec<ObjectCloseArtifactCleanupCommand>,
-    domain_cleanup_commands: Vec<ObjectDomainCleanupCommand>,
 }
 
 impl ObjectCloseUseCasePlan {
@@ -680,8 +681,13 @@ impl ObjectCloseUseCasePlan {
             cascade_entries,
             domain_cleanup_step,
             artifact_cleanup_commands,
-            domain_cleanup_commands,
         } = self;
+        if &authority.owner != runtime.object_table().domain_cleanup_identity() {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "object close authority belongs to another object table",
+            ));
+        }
         // 発行後に独立した子のcleanupが完了した場合、古いcascadeで副作用を
         // 再実行しない。既存のretry入口で現在の対象から計画を再作成する。
         let current =
@@ -702,8 +708,21 @@ impl ObjectCloseUseCasePlan {
             .object_table_mut()
             .begin_close_cleanup_attempt(authority.object_id, authority.generation, authority.key)
             .map_err(object_table_error_to_hal)?;
+        let domain_cleanup_commands = cascade_entries
+            .iter()
+            .filter_map(|entry| {
+                close_domain_cleanup_command_for_entry(
+                    runtime.object_table(),
+                    entry,
+                    authority.object_id,
+                    authority.generation,
+                    key,
+                )
+            })
+            .collect();
         Ok(ObjectCloseCleanupAttempt {
             completion: CloseCleanupAttemptCompletion {
+                owner: authority.owner,
                 object_id: authority.object_id,
                 generation: authority.generation,
                 key,
@@ -774,6 +793,7 @@ impl ObjectCloseCleanupAttempt {
     }
 }
 
+#[must_use]
 #[derive(Debug, Eq, PartialEq)]
 pub struct ObjectDropLeakQuarantinePlan {
     owner: ObjectDomainCleanupIdentity,
@@ -1048,14 +1068,18 @@ fn artifact_cleanup_commands_for_close_plan(
 fn close_domain_cleanup_command_for_entry(
     table: &crate::object_table::RuntimeObjectTable,
     entry: &RuntimeObjectEntry,
+    root_id: AidlObjectId,
+    root_generation: AidlObjectGeneration,
+    attempt: CloseCleanupAttemptKey,
 ) -> Option<ObjectDomainCleanupCommand> {
     ObjectDomainCleanupKind::close_for_object_kind(entry.object_kind).map(|cleanup_kind| {
-        ObjectDomainCleanupCommand::new(
+        ObjectDomainCleanupCommand::for_close(
             table,
             entry.object_kind,
             entry.object_id,
             entry.generation,
             cleanup_kind,
+            (root_id, root_generation, attempt),
         )
     })
 }
@@ -1629,17 +1653,11 @@ fn begin_object_close_txn(
     };
     let artifact_cleanup_commands =
         artifact_cleanup_commands_for_close_plan(runtime, &target, &cascade_entries);
-    let domain_cleanup_commands = cascade_entries
-        .iter()
-        .filter_map(|entry| close_domain_cleanup_command_for_entry(runtime.object_table(), entry))
-        .collect();
-
     Ok(ObjectCloseUseCasePlan {
         authority,
         cascade_entries,
         domain_cleanup_step: CleanupStep::ReleaseBackend,
         artifact_cleanup_commands,
-        domain_cleanup_commands,
     })
 }
 
@@ -1656,6 +1674,12 @@ fn finish_object_close_txn(
     completion: CloseCleanupAttemptCompletion,
     cleanup_result: Result<(), ObjectCloseCleanupFailure>,
 ) -> Result<(), HalError> {
+    if &completion.owner != runtime.object_table().domain_cleanup_identity() {
+        return Err(HalError::invalid_state(
+            HalInvalidStateKind::InvalidLifecycle,
+            "object close completion belongs to another object table",
+        ));
+    }
     let object_id = completion.object_id;
     let generation = completion.generation;
     if let Err(cleanup_failure) = cleanup_result {
@@ -1749,6 +1773,7 @@ pub(crate) fn plan_and_begin_object_close_command_dispatch(
                 .begin_close_cascade_with_cleanup_authority(object_id, generation, step)
                 .map_err(object_table_error_to_hal)?;
             Ok(CloseCleanupAuthority {
+                owner: runtime.object_table().domain_cleanup_identity().clone(),
                 object_id,
                 generation,
                 key,
@@ -3170,6 +3195,7 @@ mod tests {
             .begin_cleanup_attempt(&mut runtime)
             .expect("first cleanup attempt starts");
         let stale_completion = CloseCleanupAttemptCompletion {
+            owner: first.completion.owner.clone(),
             object_id: first.completion.object_id,
             generation: first.completion.generation,
             key: first.completion.key,
@@ -3517,6 +3543,140 @@ mod frontend_root_reopen_tests {
         (attempt.completion, result)
     }
 
+    fn lnb_close_fixture() -> (
+        Arc<std::sync::Mutex<TunerServiceRuntime>>,
+        RuntimeObjectEntry,
+    ) {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::LnbRegistryProfile;
+        let mut service = runtime_with_lnb(LnbRegistryProfile::NoPower);
+        let object = service
+            .root_open_txn()
+            .open_lnb_root_object_for_id(
+                10001,
+                AidlMethodCall::PublicApi {
+                    object: AidlObjectKind::Tuner,
+                    api: AidlApi::TunerOpenLnbById,
+                },
+            )
+            .unwrap();
+        (Arc::new(std::sync::Mutex::new(service)), object)
+    }
+
+    fn lnb_close_plan(
+        service: &mut TunerServiceRuntime,
+        object: &RuntimeObjectEntry,
+    ) -> ObjectCloseUseCasePlan {
+        close_object_use_case(
+            service,
+            object.object_id(),
+            object.generation(),
+            AidlObjectKind::Lnb,
+            AidlMethodCall::LnbClose,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lnb_close_begin_and_completion_are_bound_to_object_table() {
+        for success in [false, true] {
+            let (a, a_object) = lnb_close_fixture();
+            let (b, b_object) = lnb_close_fixture();
+            assert_eq!(a_object.object_id(), b_object.object_id());
+            assert_eq!(a_object.generation(), b_object.generation());
+
+            let a_plan = lnb_close_plan(&mut a.lock().unwrap(), &a_object);
+            let b_plan = lnb_close_plan(&mut b.lock().unwrap(), &b_object);
+            assert!(a_plan
+                .begin_cleanup_attempt(&mut b.lock().unwrap())
+                .is_err());
+            let mut b_attempt = b_plan
+                .begin_cleanup_attempt(&mut b.lock().unwrap())
+                .unwrap();
+            let (a_completion, a_result) = execute_lnb_close_attempt(&a, &a_object, false);
+            assert!(a_result.is_ok());
+            let failure = || {
+                Err(ObjectCloseCleanupFailure::new(
+                    CleanupStep::ReleaseBackend,
+                    HalError::cleanup_failed("close test", "injected cleanup failure"),
+                ))
+            };
+            assert!(finish_object_close_use_case(
+                &mut b.lock().unwrap(),
+                a_completion,
+                if success { Ok(()) } else { failure() },
+            )
+            .is_err());
+            // 別tableの完了票が正規試行を消費していないことを実際のcloseで確認する。
+            let command = b_attempt.domain_cleanup_commands.pop().unwrap();
+            crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
+                Arc::clone(&b),
+                command,
+            )
+            .unwrap();
+            finish_object_close_use_case(&mut b.lock().unwrap(), b_attempt.completion, Ok(()))
+                .unwrap();
+            assert_eq!(
+                b.lock()
+                    .unwrap()
+                    .object_table()
+                    .entry(b_object.object_id())
+                    .unwrap()
+                    .lifecycle,
+                crate::RuntimeObjectLifecycle::Closed,
+            );
+        }
+    }
+
+    #[test]
+    fn stale_lnb_close_command_cannot_execute_after_attempt_finishes() {
+        for retry_started in [false, true] {
+            let (runtime, object) = lnb_close_fixture();
+            let mut first = {
+                let mut service = runtime.lock().unwrap();
+                lnb_close_plan(&mut service, &object)
+                    .begin_cleanup_attempt(&mut service)
+                    .unwrap()
+            };
+            let old = first.domain_cleanup_commands.pop().unwrap();
+            assert!(finish_object_close_use_case(
+                &mut runtime.lock().unwrap(),
+                first.completion,
+                Err(ObjectCloseCleanupFailure::new(
+                    CleanupStep::ReleaseBackend,
+                    HalError::cleanup_failed("close test", "injected cleanup failure"),
+                )),
+            )
+            .is_err());
+            let mut retry = retry_started.then(|| {
+                let mut service = runtime.lock().unwrap();
+                lnb_close_plan(&mut service, &object)
+                    .begin_cleanup_attempt(&mut service)
+                    .unwrap()
+            });
+            assert!(
+                crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
+                    Arc::clone(&runtime),
+                    old,
+                )
+                .is_err()
+            );
+            let mut attempt = retry.take().unwrap_or_else(|| {
+                let mut service = runtime.lock().unwrap();
+                lnb_close_plan(&mut service, &object)
+                    .begin_cleanup_attempt(&mut service)
+                    .unwrap()
+            });
+            crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
+                Arc::clone(&runtime),
+                attempt.domain_cleanup_commands.pop().unwrap(),
+            )
+            .unwrap();
+            finish_object_close_use_case(&mut runtime.lock().unwrap(), attempt.completion, Ok(()))
+                .unwrap();
+        }
+    }
+
     #[test]
     fn shared_peers_fixed_power_does_not_prevent_normal_endpoint_close() {
         use crate::frontend_ops::FrontendTuneScanTxn;
@@ -3753,6 +3913,25 @@ mod frontend_root_reopen_tests {
                 ));
             }
         }
+    }
+
+    fn complete_drop_leak(
+        runtime: &Arc<std::sync::Mutex<TunerServiceRuntime>>,
+        object: &RuntimeObjectEntry,
+    ) {
+        let plan = quarantine_object_drop_leak_use_case(
+            &mut runtime.lock().unwrap(),
+            object.object_id(),
+            object.generation(),
+        )
+        .unwrap()
+        .unwrap();
+        let report = plan.execute_terminalization_report_with_executor(
+            &mut DropLeakTestExecutor(Arc::clone(runtime)),
+            &mut DropLeakTestExecutor(Arc::clone(runtime)),
+            &mut NoDropLeakArtifacts,
+        );
+        assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
     }
 
     struct DropLeakTestExecutor(Arc<std::sync::Mutex<TunerServiceRuntime>>);
@@ -4147,20 +4326,8 @@ mod frontend_root_reopen_tests {
                 .unwrap()
                 .clone();
             assert_eq!(original.kind, LnbFailureKind::BackendApplyFailed);
-            let plan = quarantine_object_drop_leak_use_case(
-                &mut service,
-                lnb_object.object_id(),
-                lnb_object.generation(),
-            )
-            .unwrap()
-            .unwrap();
             let runtime = Arc::new(Mutex::new(service));
-            let report = plan.execute_terminalization_report_with_executor(
-                &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                &mut NoDropLeakArtifacts,
-            );
-            assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+            complete_drop_leak(&runtime, &lnb_object);
             // 既存Drop報告完了で公開objectはClosedへ終端化し、物理runtime隔離は残る。
             assert_eq!(
                 runtime
@@ -4379,19 +4546,7 @@ mod frontend_root_reopen_tests {
                 }
                 let runtime = Arc::new(Mutex::new(service));
                 for object in &lnb_objects {
-                    let plan = quarantine_object_drop_leak_use_case(
-                        &mut runtime.lock().unwrap(),
-                        object.object_id(),
-                        object.generation(),
-                    )
-                    .unwrap()
-                    .unwrap();
-                    let report = plan.execute_terminalization_report_with_executor(
-                        &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                        &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                        &mut NoDropLeakArtifacts,
-                    );
-                    assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                    complete_drop_leak(&runtime, object);
                 }
                 let close = |index: usize| {
                     let object = &frontends[index];
@@ -4656,19 +4811,7 @@ mod frontend_root_reopen_tests {
                         new_object
                     };
                     if dropped {
-                        let plan = quarantine_object_drop_leak_use_case(
-                            &mut runtime.lock().unwrap(),
-                            new_object.object_id(),
-                            new_object.generation(),
-                        )
-                        .unwrap()
-                        .unwrap();
-                        let report = plan.execute_terminalization_report_with_executor(
-                            &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                            &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                            &mut NoDropLeakArtifacts,
-                        );
-                        assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                        complete_drop_leak(&runtime, &new_object);
                     }
                     {
                         let mut guard = runtime.lock().unwrap();
@@ -4898,19 +5041,7 @@ mod frontend_root_reopen_tests {
                     let runtime = Arc::new(Mutex::new(service));
                     let drop_at = |stage| {
                         if drop_stage == Some(stage) {
-                            let plan = quarantine_object_drop_leak_use_case(
-                                &mut runtime.lock().unwrap(),
-                                object.object_id(),
-                                object.generation(),
-                            )
-                            .unwrap()
-                            .unwrap();
-                            let report = plan.execute_terminalization_report_with_executor(
-                                &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                                &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                                &mut NoDropLeakArtifacts,
-                            );
-                            assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                            complete_drop_leak(&runtime, &object);
                         }
                     };
                     drop_at(0);
@@ -5454,19 +5585,7 @@ mod frontend_root_reopen_tests {
                         let runtime = Arc::new(Mutex::new(service));
                         let drop_at = |after| {
                             if drop_after_off == Some(after) {
-                                let plan = quarantine_object_drop_leak_use_case(
-                                    &mut runtime.lock().unwrap(),
-                                    object.object_id(),
-                                    object.generation(),
-                                )
-                                .unwrap()
-                                .unwrap();
-                                let report = plan.execute_terminalization_report_with_executor(
-                                    &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                                    &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                                    &mut NoDropLeakArtifacts,
-                                );
-                                assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                                complete_drop_leak(&runtime, &object);
                             }
                         };
                         drop_at(false);
@@ -5632,20 +5751,8 @@ mod frontend_root_reopen_tests {
                 registry
                     .finish_lnb_state_apply(a, prepared, LnbBackendApplyOutcome::Applied)
                     .unwrap();
-                let plan = quarantine_object_drop_leak_use_case(
-                    &mut service,
-                    object.object_id(),
-                    object.generation(),
-                )
-                .unwrap()
-                .unwrap();
                 let runtime = Arc::new(Mutex::new(service));
-                let report = plan.execute_terminalization_report_with_executor(
-                    &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                    &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                    &mut NoDropLeakArtifacts,
-                );
-                assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                complete_drop_leak(&runtime, &object);
                 assert!(
                     FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(
                         &runtime, frontend
@@ -5787,19 +5894,7 @@ mod frontend_root_reopen_tests {
                 if !drop_first {
                     assert!(matches!(release(), Err(HalError::Internal { .. })));
                 }
-                let plan = quarantine_object_drop_leak_use_case(
-                    &mut runtime.lock().unwrap(),
-                    object.object_id(),
-                    object.generation(),
-                )
-                .unwrap()
-                .unwrap();
-                let report = plan.execute_terminalization_report_with_executor(
-                    &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                    &mut DropLeakTestExecutor(Arc::clone(&runtime)),
-                    &mut NoDropLeakArtifacts,
-                );
-                assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                complete_drop_leak(&runtime, &object);
                 {
                     let guard = runtime.lock().unwrap();
                     let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();

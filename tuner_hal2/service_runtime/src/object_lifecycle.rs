@@ -315,12 +315,16 @@ pub(crate) fn aidl_frontend_public_runtime_id_for_domain_cleanup(
     let object_id = command.object_id();
     let generation = command.generation();
     match command.cleanup_kind() {
-        ObjectDomainCleanupKind::Frontend => aidl_public_runtime_id_for_close_cleanup(
-            runtime,
-            object_id,
-            generation,
-            AidlObjectKind::Frontend,
-        ),
+        ObjectDomainCleanupKind::Frontend
+            if command.is_current_close_attempt(runtime.object_table()) =>
+        {
+            aidl_public_runtime_id_for_close_cleanup(
+                runtime,
+                object_id,
+                generation,
+                AidlObjectKind::Frontend,
+            )
+        }
         ObjectDomainCleanupKind::FrontendQuarantine => {
             let entry = aidl_object_entry_for_cleanup(
                 runtime,
@@ -349,7 +353,7 @@ pub(crate) fn aidl_lnb_public_runtime_id_for_close_command(
     runtime: &TunerServiceRuntime,
     command: &crate::ObjectDomainCleanupCommand,
 ) -> Result<i32, HalError> {
-    if !command.is_issued_by(runtime.object_table())
+    if !command.is_current_close_attempt(runtime.object_table())
         || command.object_kind() != AidlObjectKind::Lnb
         || command.cleanup_kind() != crate::ObjectDomainCleanupKind::Lnb
     {

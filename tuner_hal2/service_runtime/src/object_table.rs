@@ -489,6 +489,16 @@ impl RuntimeObjectTable {
             .map_err(|error| Self::close_txn_error(object_id, lifecycle, error))
     }
 
+    pub(crate) fn close_cleanup_attempt_is_current(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        attempt: CloseCleanupAttemptKey,
+    ) -> bool {
+        self.object_close_txn
+            .attempt_is_current(object_id, generation, attempt)
+    }
+
     pub(crate) fn finish_close_cleanup_attempt(
         &mut self,
         object_id: AidlObjectId,
