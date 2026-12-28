@@ -267,10 +267,9 @@ impl<'a> LnbMutationContext<'a> {
         if self.runtime.registry().lnb(lnb_key).is_none() {
             return Err(missing_lnb_error());
         }
-        let completion = self
-            .runtime
+        self.runtime
             .registry()
-            .prepare_lnb_diseqc(lnb_key)
+            .validate_lnb_diseqc(lnb_key)
             .map_err(map_lnb_failure)?;
         if payload.is_empty() {
             return Err(HalError::invalid_argument(
@@ -292,6 +291,11 @@ impl<'a> LnbMutationContext<'a> {
             ));
         }
         let message = LnbDiseqcMessage::new(lnb_id, payload).map_err(map_lnb_failure)?;
+        let completion = self
+            .runtime
+            .registry_mut()
+            .prepare_lnb_diseqc(lnb_key)
+            .map_err(map_lnb_failure)?;
         Ok(PreparedLnbDiseqc {
             lnb_key,
             completion,

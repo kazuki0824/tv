@@ -1020,8 +1020,12 @@ impl RuntimeRegistry {
         self.lnb_registry.rails.record_drop_leak(id.0)
     }
 
+    pub(crate) fn validate_lnb_diseqc(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
+        self.lnb_registry.rails.validate_diseqc(id.0)
+    }
+
     pub(crate) fn prepare_lnb_diseqc(
-        &self,
+        &mut self,
         id: LnbRuntimeId,
     ) -> Result<PreparedLnbDiseqcCompletion, LnbFailureRecord> {
         self.lnb_registry.rails.prepare_diseqc(id.0)

@@ -459,6 +459,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let err = runtime.send_lnb_diseqc(10001, &[]).unwrap_err();
         assert!(matches!(err, HalError::InvalidArgument { .. }));
+        assert_eq!(
+            runtime
+                .registry()
+                .lnb_runtime(LnbRuntimeId(10001))
+                .unwrap()
+                .state(),
+            maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
+        );
     }
 
     #[test]
@@ -471,6 +479,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             err,
             HalError::Unsupported("DiSEqC is unavailable for this LNB profile")
         );
+        assert_eq!(
+            runtime
+                .registry()
+                .lnb_runtime(LnbRuntimeId(10001))
+                .unwrap()
+                .state(),
+            maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
+        );
     }
 
     #[test]
@@ -481,6 +497,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         assert_eq!(
             err,
             HalError::Unsupported("DiSEqC is unavailable for this LNB profile")
+        );
+        assert_eq!(
+            runtime
+                .registry()
+                .lnb_runtime(LnbRuntimeId(10001))
+                .unwrap()
+                .state(),
+            maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
         );
     }
 

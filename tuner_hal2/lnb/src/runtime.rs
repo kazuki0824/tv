@@ -341,6 +341,11 @@ impl LnbRuntime {
         Ok(())
     }
 
+    /// DiSEqCの確定成功・明示拒否は電気状態を変更せず、既存の適用中状態だけを解放する。
+    pub(crate) fn finish_diseqc_without_electrical_change(&mut self) {
+        self.state = LnbRuntimeState::Open;
+    }
+
     pub(crate) fn begin_close(
         &mut self,
         reason: LnbLifecycleReason,
