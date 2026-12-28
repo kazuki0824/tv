@@ -589,7 +589,7 @@ mod tests {
                     .unwrap();
                 demux.start_filter_runtime(74).unwrap();
                 if stop.is_some() {
-                    connect_raw_source_for_stop_test(&mut demux, 74, 0x100);
+                    connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
                 }
                 let make = |base| {
                     let mut p = pcr_payload_packet(0x100, 5, base);
@@ -5518,10 +5518,15 @@ mod tests {
     }
 
     // 既存の直結試験に、同じ下流filterをRaw経由で接続する条件を追加する。
-    fn connect_raw_source_for_stop_test(demux: &mut DemuxRuntime, sink: i32, pid: i32) {
+    fn connect_raw_source_for_stop_test(
+        demux: &mut DemuxRuntime,
+        source: i32,
+        sink: i32,
+        pid: i32,
+    ) {
         demux
             .register_filter(open_filter_runtime_with_queue(
-                72,
+                source,
                 1,
                 FilterOpenType::TsRaw,
                 None,
@@ -5529,7 +5534,7 @@ mod tests {
             .unwrap();
         demux
             .configure_filter_runtime(
-                72,
+                source,
                 FilterPipelineConfig {
                     tpid: Some(pid),
                     raw: true,
@@ -5538,8 +5543,8 @@ mod tests {
             )
             .unwrap();
         demux.stop_filter_runtime(sink).unwrap();
-        demux.set_filter_source_non_null(sink, 72).1.unwrap();
-        demux.start_filter_runtime(72).unwrap();
+        demux.set_filter_source_non_null(sink, source).1.unwrap();
+        demux.start_filter_runtime(source).unwrap();
         demux.start_filter_runtime(sink).unwrap();
     }
 
@@ -5575,7 +5580,7 @@ mod tests {
                 demux.start_filter_runtime(id).unwrap();
             }
             if raw_stop.is_some() {
-                connect_raw_source_for_stop_test(&mut demux, 73, 0x14);
+                connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x14);
             }
             let prefix_a = [&[0], &a[..5]].concat();
             demux
@@ -5678,7 +5683,7 @@ mod tests {
                     demux.start_filter_runtime(id).unwrap();
                 }
                 if raw_stop.is_some() {
-                    connect_raw_source_for_stop_test(&mut demux, 73, 0x100);
+                    connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x100);
                 }
                 let separate_dvr = stop_dvr || raw_stop.is_some();
                 for id in if separate_dvr { vec![75, 76] } else { vec![75] } {
@@ -5770,10 +5775,16 @@ mod tests {
         let origin = TsInputOrigin::frontend(1);
         let a = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
         let b = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xb1, 0xb2, 0xb3];
-        for (misses, raw_stop) in [false, true]
-            .into_iter()
-            .flat_map(|misses| [None, Some(73), Some(72)].map(|stop| (misses, stop)))
-        {
+        for (misses, raw_stop, sibling) in [false, true].into_iter().flat_map(|misses| {
+            [
+                (None, false),
+                (Some(73), false),
+                (Some(72), false),
+                (Some(71), false),
+                (Some(73), true),
+            ]
+            .map(|(stop, sibling)| (misses, stop, sibling))
+        }) {
             let mut demux = DemuxRuntime::new(1, 1);
             for id in [73, 74] {
                 demux
@@ -5797,7 +5808,15 @@ mod tests {
                 demux.start_filter_runtime(id).unwrap();
             }
             if raw_stop.is_some() {
-                connect_raw_source_for_stop_test(&mut demux, 73, 0x100);
+                connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x100);
+                if raw_stop == Some(71) {
+                    connect_raw_source_for_stop_test(&mut demux, 71, 72, 0x100);
+                }
+                if sibling {
+                    demux.stop_filter_runtime(74).unwrap();
+                    demux.set_filter_source_non_null(74, 72).1.unwrap();
+                    demux.start_filter_runtime(74).unwrap();
+                }
             }
             let first = exact_pes_ts(0x100, 0, true, false, &a[..10]);
             demux.push_ts_packet_from_origin(&first, origin);
