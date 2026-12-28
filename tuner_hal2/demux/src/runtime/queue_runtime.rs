@@ -1430,6 +1430,33 @@ mod dvr_queue_cleanup_tests {
     use super::*;
 
     #[test]
+    fn closed_filter_gate_is_drained_only_after_all_producers_and_events_are_gone() {
+        let gate = FilterProducerDrainGate::new(4).unwrap();
+        assert!(!gate.is_closed_and_drained().unwrap());
+        let drain = gate.begin_drain(FilterDrainBoundary::Flush).unwrap();
+        assert!(!gate.is_closed_and_drained().unwrap());
+        drop(drain);
+        let permit = gate.begin_producer().unwrap();
+        gate.close().unwrap();
+        assert!(!gate.is_closed_and_drained().unwrap());
+        // close済みでも、先に許可された録画producerの確定処理から保留通知が残り得る。
+        assert!(permit
+            .commit_record_output(188, vec![PipelineGeneratedEvent::Record { filter_id: 1 }])
+            .is_err());
+        assert!(!gate.is_closed_and_drained().unwrap());
+        assert_eq!(gate.close().unwrap().len(), 1);
+        assert!(gate.is_closed_and_drained().unwrap());
+        gate.poison_data_lock_for_test();
+        assert!(gate.is_closed_and_drained().is_err());
+
+        let gate = FilterProducerDrainGate::new(4).unwrap();
+        let permit = gate.begin_producer().unwrap();
+        gate.inner.data.lock().unwrap().admitted_producer_count = 0;
+        drop(permit);
+        assert!(gate.is_closed_and_drained().is_err());
+    }
+
+    #[test]
     fn abandoned_filter_permit_and_drain_cancel_only_local_reservations() {
         let gate = FilterProducerDrainGate::new(4).unwrap();
         drop(gate.begin_producer().unwrap());

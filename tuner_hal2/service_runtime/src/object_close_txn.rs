@@ -3205,13 +3205,100 @@ mod tests {
         );
     }
 
+    fn open_record_dvr_for_close_test(
+        runtime: &crate::object_method_use_case::SharedObjectMethodRuntime,
+        parent: &RuntimeObjectEntry,
+        buffer_size: i32,
+    ) -> RuntimeObjectEntry {
+        use crate::ObjectMethodUseCase;
+        use maleicacid_tuner_hal2_domain_request::{DvrOpenKind, OpenDvrRequest};
+        let entry = ObjectMethodUseCase::execute_after_live(
+            runtime,
+            parent.object_id(),
+            parent.generation(),
+            AidlObjectKind::Demux,
+            || -> Result<_, HalError> {
+                let request = OpenDvrRequest {
+                    kind: DvrOpenKind::Record,
+                    buffer_size,
+                };
+                Ok((AidlMethodCall::DemuxOpenDvr(request.clone()), request))
+            },
+            |runtime, dispatch, request| {
+                runtime
+                    .child_open_txn()
+                    .open_dvr_child_runtime_for_demux_object(
+                        parent.object_id(),
+                        parent.generation(),
+                        request,
+                        dispatch,
+                    )
+            },
+        )
+        .unwrap()
+        .runtime_entry;
+        runtime
+            .lock()
+            .unwrap()
+            .commit_prepared_child_object(entry.object_id(), entry.generation())
+            .unwrap();
+        entry
+    }
+
+    fn open_filter_for_close_test(
+        runtime: &crate::object_method_use_case::SharedObjectMethodRuntime,
+        parent: &RuntimeObjectEntry,
+        open_type: maleicacid_tuner_hal2_demux::FilterOpenType,
+        buffer_size: i32,
+    ) -> RuntimeObjectEntry {
+        use crate::ObjectMethodUseCase;
+        use maleicacid_tuner_hal2_demux::OpenFilterRequest;
+        use maleicacid_tuner_hal2_domain_request::RuntimeExecutableRequest;
+        let entry = ObjectMethodUseCase::execute_after_live(
+            runtime,
+            parent.object_id(),
+            parent.generation(),
+            AidlObjectKind::Demux,
+            || -> Result<_, HalError> {
+                let request = OpenFilterRequest {
+                    open_type,
+                    buffer_size,
+                    callback_present: false,
+                };
+                Ok((
+                    AidlMethodCall::DemuxOpenFilter(RuntimeExecutableRequest::OpenFilter(
+                        request.clone(),
+                    )),
+                    request,
+                ))
+            },
+            |runtime, dispatch, request| {
+                runtime
+                    .child_open_txn()
+                    .open_filter_child_runtime_for_demux_object(
+                        parent.object_id(),
+                        parent.generation(),
+                        &request,
+                        dispatch,
+                    )
+            },
+        )
+        .unwrap()
+        .runtime_entry;
+        runtime
+            .lock()
+            .unwrap()
+            .commit_prepared_child_object(entry.object_id(), entry.generation())
+            .unwrap();
+        entry
+    }
+
     #[test]
     fn public_record_filter_close_detaches_only_its_relation_and_dvr_flush_still_succeeds() {
         use crate::ObjectMethodUseCase;
-        use maleicacid_tuner_hal2_demux::{FilterOpenType, OpenFilterRequest};
+        use maleicacid_tuner_hal2_demux::FilterOpenType;
         use maleicacid_tuner_hal2_domain_request::{
             DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrFilterLinkRequest,
-            DvrOpenKind, OpenDvrRequest, RuntimeExecutableRequest,
         };
         use std::sync::{Arc, Mutex};
 
@@ -3227,36 +3314,7 @@ mod tests {
                         api: AidlApi::TunerOpenDemux,
                     })
                     .unwrap();
-                let dvr = ObjectMethodUseCase::execute_after_live(
-                    &runtime,
-                    parent.object_id(),
-                    parent.generation(),
-                    AidlObjectKind::Demux,
-                    || -> Result<_, HalError> {
-                        let request = OpenDvrRequest {
-                            kind: DvrOpenKind::Record,
-                            buffer_size: 8192,
-                        };
-                        Ok((AidlMethodCall::DemuxOpenDvr(request.clone()), request))
-                    },
-                    |runtime, dispatch, request| {
-                        runtime
-                            .child_open_txn()
-                            .open_dvr_child_runtime_for_demux_object(
-                                parent.object_id(),
-                                parent.generation(),
-                                request,
-                                dispatch,
-                            )
-                    },
-                )
-                .unwrap()
-                .runtime_entry;
-                runtime
-                    .lock()
-                    .unwrap()
-                    .commit_prepared_child_object(dvr.object_id(), dvr.generation())
-                    .unwrap();
+                let dvr = open_record_dvr_for_close_test(&runtime, &parent, 8192);
                 ObjectMethodUseCase::execute_after_live(
                     &runtime,
                     dvr.object_id(),
@@ -3284,43 +3342,7 @@ mod tests {
                 )
                 .unwrap();
                 let open_filter = || {
-                    let entry = ObjectMethodUseCase::execute_after_live(
-                        &runtime,
-                        parent.object_id(),
-                        parent.generation(),
-                        AidlObjectKind::Demux,
-                        || -> Result<_, HalError> {
-                            let request = OpenFilterRequest {
-                                open_type: FilterOpenType::TsRecord,
-                                buffer_size: 4096,
-                                callback_present: false,
-                            };
-                            Ok((
-                                AidlMethodCall::DemuxOpenFilter(
-                                    RuntimeExecutableRequest::OpenFilter(request.clone()),
-                                ),
-                                request,
-                            ))
-                        },
-                        |runtime, dispatch, request| {
-                            runtime
-                                .child_open_txn()
-                                .open_filter_child_runtime_for_demux_object(
-                                    parent.object_id(),
-                                    parent.generation(),
-                                    &request,
-                                    dispatch,
-                                )
-                        },
-                    )
-                    .unwrap()
-                    .runtime_entry;
-                    runtime
-                        .lock()
-                        .unwrap()
-                        .commit_prepared_child_object(entry.object_id(), entry.generation())
-                        .unwrap();
-                    entry
+                    open_filter_for_close_test(&runtime, &parent, FilterOpenType::TsRecord, 4096)
                 };
                 let change_relation = |filter: &RuntimeObjectEntry, attach| {
                     ObjectMethodUseCase::execute_after_live(
@@ -3460,6 +3482,310 @@ mod tests {
     }
 
     #[test]
+    fn public_dvr_close_after_record_event_overflow_preserves_other_filters() {
+        use crate::registry::DemuxRuntimeId;
+        use crate::ObjectMethodUseCase;
+        use maleicacid_tuner_hal2_demux::{
+            DemuxRuntimeState, FilterConfig, FilterConfigKind, FilterOpenType, FilterRuntimeState,
+            PesSettings, PipelineGeneratedEvent, RecordIndexSettings, TsInputOrigin,
+            ValidatedPacketIngressRequest, ValidatedTsPacket, DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+            RECORD_SC_TYPE_NONE,
+        };
+        use maleicacid_tuner_hal2_domain_request::{
+            DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrFilterLinkRequest,
+            FilterDelayHintKind, FilterDelayHintRequest, RuntimeExecutableRequest,
+        };
+        use std::sync::{Arc, Mutex};
+        let capacity =
+            crate::CapabilitySnapshot::product_default().filter_pending_event_capacity_per_filter;
+        assert_eq!(capacity, 64);
+        for record_sibling in [false, true] {
+            for count in [capacity, capacity + 1] {
+                for flush_first in [false, true] {
+                    for close_record_first in [false, true] {
+                        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                        let parent = runtime
+                            .lock()
+                            .unwrap()
+                            .root_open_txn()
+                            .open_demux_root_object(AidlMethodCall::PublicApi {
+                                object: AidlObjectKind::Tuner,
+                                api: AidlApi::TunerOpenDemux,
+                            })
+                            .unwrap();
+                        let dvr = open_record_dvr_for_close_test(
+                            &runtime,
+                            &parent,
+                            if record_sibling { 18_800 } else { 32_768 },
+                        );
+                        let dvr_call = |method,
+                                        operation: fn(
+                            &mut TunerServiceRuntime,
+                            AidlObjectId,
+                            AidlObjectGeneration,
+                            crate::ObjectMethodExecutionToken,
+                        )
+                            -> Result<(), HalError>| {
+                            ObjectMethodUseCase::execute_after_live(
+                                &runtime,
+                                dvr.object_id(),
+                                dvr.generation(),
+                                AidlObjectKind::Dvr,
+                                || -> Result<_, HalError> { Ok((method, ())) },
+                                |runtime, dispatch, ()| {
+                                    operation(runtime, dvr.object_id(), dvr.generation(), dispatch)
+                                },
+                            )
+                            .unwrap();
+                        };
+                        ObjectMethodUseCase::execute_after_live(
+                            &runtime,
+                            dvr.object_id(),
+                            dvr.generation(),
+                            AidlObjectKind::Dvr,
+                            || -> Result<_, HalError> {
+                                let request = DvrConfigureRequest {
+                                    kind: DvrConfigureKind::Record,
+                                    status_mask: 0,
+                                    low_threshold_bytes: 0,
+                                    high_threshold_bytes: 0,
+                                    data_format: DvrDataFormat::Ts,
+                                    packet_size: 188,
+                                };
+                                Ok((AidlMethodCall::DvrConfigure(request.clone()), request))
+                            },
+                            |runtime, dispatch, request| {
+                                runtime.configure_dvr_runtime_for_object(
+                                    dvr.object_id(),
+                                    dvr.generation(),
+                                    request,
+                                    dispatch,
+                                )
+                            },
+                        )
+                        .unwrap();
+                        let failed = open_filter_for_close_test(
+                            &runtime,
+                            &parent,
+                            FilterOpenType::TsRecord,
+                            4096,
+                        );
+                        let sibling = open_filter_for_close_test(
+                            &runtime,
+                            &parent,
+                            if record_sibling {
+                                FilterOpenType::TsRecord
+                            } else {
+                                FilterOpenType::TsPes
+                            },
+                            4096,
+                        );
+                        for (filter, record) in [(&failed, true), (&sibling, record_sibling)] {
+                            ObjectMethodUseCase::execute_after_live(
+                                &runtime, filter.object_id(), filter.generation(), AidlObjectKind::Filter,
+                                || -> Result<_, HalError> { Ok((AidlMethodCall::FilterConfigure(RuntimeExecutableRequest::ConfigureFilterByCurrentOpenType), ())) },
+                                |runtime, dispatch, ()| runtime.configure_filter_runtime_for_object_with_current_open_type(filter.object_id(), filter.generation(), dispatch, |open_type| {
+                                    Ok(FilterConfig {
+                                        open_type,
+                                        tpid: if record { 0x100 } else { 0x101 },
+                                        kind: if record {
+                                            FilterConfigKind::TsRecord(RecordIndexSettings {
+                                                ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START, sc_index_type: RECORD_SC_TYPE_NONE, sc_index_mask: 0,
+                                            })
+                                        } else {
+                                            FilterConfigKind::TsPes(PesSettings { stream_id: 0xffff, raw: false })
+                                        },
+                                    })
+                                }),
+                            ).unwrap();
+                            ObjectMethodUseCase::execute_after_live(
+                                &runtime,
+                                filter.object_id(),
+                                filter.generation(),
+                                AidlObjectKind::Filter,
+                                || -> Result<_, HalError> { Ok((AidlMethodCall::FilterStart, ())) },
+                                |runtime, dispatch, ()| {
+                                    runtime.start_filter_for_object(
+                                        filter.object_id(),
+                                        filter.generation(),
+                                        dispatch,
+                                    )
+                                },
+                            )
+                            .unwrap();
+                            if record {
+                                ObjectMethodUseCase::execute_after_live(
+                                    &runtime,
+                                    dvr.object_id(),
+                                    dvr.generation(),
+                                    AidlObjectKind::Dvr,
+                                    || -> Result<_, HalError> {
+                                        let request = DvrFilterLinkRequest {
+                                            filter_id: filter.object_id().0,
+                                            filter_generation: filter.generation().0,
+                                        };
+                                        Ok((AidlMethodCall::DvrAttachFilter(request), request))
+                                    },
+                                    |runtime, dispatch, request| {
+                                        runtime.attach_dvr_filter_for_object(
+                                            dvr.object_id(),
+                                            dvr.generation(),
+                                            AidlObjectId(request.filter_id),
+                                            AidlObjectGeneration(request.filter_generation),
+                                            dispatch,
+                                        )
+                                    },
+                                )
+                                .unwrap();
+                            }
+                        }
+                        let delay = |filter: &RuntimeObjectEntry, value| {
+                            ObjectMethodUseCase::execute_after_live(
+                                &runtime,
+                                filter.object_id(),
+                                filter.generation(),
+                                AidlObjectKind::Filter,
+                                || -> Result<_, HalError> {
+                                    let request = FilterDelayHintRequest {
+                                        kind: FilterDelayHintKind::DataSizeDelayBytes,
+                                        value,
+                                    };
+                                    Ok((AidlMethodCall::FilterSetDelayHint(request), request))
+                                },
+                                |runtime, dispatch, request| {
+                                    runtime.set_filter_delay_hint_for_object(
+                                        filter.object_id(),
+                                        filter.generation(),
+                                        request,
+                                        dispatch,
+                                    )
+                                },
+                            )
+                            .unwrap();
+                        };
+                        delay(&failed, if record_sibling { 12_408 } else { 16_384 });
+                        if record_sibling {
+                            delay(&sibling, 376);
+                        }
+                        dvr_call(
+                            AidlMethodCall::DvrStart,
+                            TunerServiceRuntime::start_dvr_for_object,
+                        );
+                        let demux_id = DemuxRuntimeId(i32::try_from(parent.ledger_id.0).unwrap());
+                        let failed_id = i32::try_from(failed.ledger_id.0).unwrap();
+                        let sibling_id = i32::try_from(sibling.ledger_id.0).unwrap();
+                        let feed = |pid: u16, cc: u8| {
+                            let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+                            let mut ts = [0xff; 188];
+                            ts[..5].copy_from_slice(&[
+                                0x47,
+                                0x40 | ((pid >> 8) as u8),
+                                pid as u8,
+                                0x30 | cc,
+                                173,
+                            ]);
+                            ts[5] = 0;
+                            ts[178..].copy_from_slice(&pes);
+                            let validated = ValidatedTsPacket::validate(&ts).unwrap();
+                            let mut guard = runtime.lock().unwrap();
+                            guard
+                                .registry_mut()
+                                .demux_runtime_mut(demux_id)
+                                .unwrap()
+                                .push_validated_ts_packet_from_typed_request(
+                                    ValidatedPacketIngressRequest::new(
+                                        &validated,
+                                        TsInputOrigin::frontend(1),
+                                    ),
+                                )
+                        };
+                        for i in 0..count {
+                            feed(0x100, (i & 15) as u8);
+                        }
+                        let assert_states = |failed_expected| {
+                            let guard = runtime.lock().unwrap();
+                            let demux = guard.registry().demux_runtime(demux_id).unwrap();
+                            assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                            assert_eq!(
+                                demux.filter_snapshot(sibling_id).unwrap().state,
+                                FilterRuntimeState::Started
+                            );
+                            if let Some(state) = failed_expected {
+                                assert_eq!(demux.filter_snapshot(failed_id).unwrap().state, state);
+                            } else {
+                                assert!(demux.filter_snapshot(failed_id).is_err());
+                            }
+                        };
+                        let failed_state = if count > capacity {
+                            FilterRuntimeState::Failed
+                        } else {
+                            FilterRuntimeState::Started
+                        };
+                        assert_states(Some(failed_state));
+                        dvr_call(
+                            AidlMethodCall::DvrStop,
+                            TunerServiceRuntime::stop_dvr_for_object,
+                        );
+                        let close = |entry: &RuntimeObjectEntry, method| {
+                            let mut guard = runtime.lock().unwrap();
+                            let attempt = close_object_use_case(
+                                &mut guard,
+                                entry.object_id(),
+                                entry.generation(),
+                                entry.object_kind(),
+                                method,
+                            )
+                            .unwrap()
+                            .begin_cleanup_attempt(&mut guard)
+                            .unwrap();
+                            unregister_public_runtime_entries_for_close(
+                                &mut guard,
+                                &attempt.cascade_entries,
+                            )
+                            .unwrap();
+                            finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
+                            assert_eq!(
+                                guard
+                                    .object_table()
+                                    .entry(entry.object_id())
+                                    .unwrap()
+                                    .lifecycle,
+                                crate::RuntimeObjectLifecycle::Closed
+                            );
+                        };
+                        if close_record_first {
+                            close(&failed, AidlMethodCall::FilterClose);
+                        }
+                        let expected = (!close_record_first).then_some(failed_state);
+                        if flush_first {
+                            dvr_call(
+                                AidlMethodCall::DvrFlush,
+                                TunerServiceRuntime::flush_dvr_for_object,
+                            );
+                            dvr_call(
+                                AidlMethodCall::DvrFlush,
+                                TunerServiceRuntime::flush_dvr_for_object,
+                            );
+                            assert_states(expected);
+                        }
+                        close(&dvr, AidlMethodCall::DvrClose);
+                        assert_states(expected);
+                        if record_sibling {
+                            let guard = runtime.lock().unwrap();
+                            let demux = guard.registry().demux_runtime(demux_id).unwrap();
+                            assert_eq!(demux.filter_snapshot(sibling_id).unwrap().queued_bytes, 0);
+                        } else {
+                            // 無関係のPESはclose後も別PIDのpayloadを配送する。
+                            let report = feed(0x101, 0);
+                            assert!(report.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::PesPacketReady { filter_id, packet, .. } if *filter_id == sibling_id && packet.raw_bytes == [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55])));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn mixed_close_retains_demux_dvr_and_filter_reservations_until_runner_returns() {
         use crate::{WorkerContext, WorkerRuntime};
         use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
@@ -3486,7 +3812,7 @@ mod tests {
                 &runtime,
                 &parent,
                 maleicacid_tuner_hal2_demux::FilterOpenType::TsRaw,
-                false,
+                true,
             )
         };
         let dvr = open_dvr();

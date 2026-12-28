@@ -1887,19 +1887,41 @@ impl DemuxRuntime {
         Ok(())
     }
 
-    fn clear_record_output_boundary(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
+    fn begin_filter_output_boundary_drain(
+        &self,
+        filter_id: i32,
+    ) -> Result<Option<FilterDrainTxn>, DemuxRuntimeError> {
+        let filter = self
+            .filters
+            .get(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
+        let failed_record = filter.open_kind() == PipelineOpenKind::Record
+            && filter.state() == FilterRuntimeState::Failed;
         let gate = self
             .filter_producer_gates
             .get(&filter_id)
             .cloned()
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
+        let result = (|| {
+            // 隔離済みRecordの確定済み排出は再開しない。閉鎖だけでは排出完了と扱わない。
+            if failed_record && gate.is_closed_and_drained()? {
+                return Ok(None);
+            }
+            gate.begin_drain(FilterDrainBoundary::Reconfigure).map(Some)
+        })();
+        result.map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
+    }
+
+    fn clear_record_output_boundary(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
         // 録画TSはDVRへ書く。Filter側の未配送通知だけを失効し、累積録画位置は維持する。
-        let result = gate
-            .begin_drain(FilterDrainBoundary::Reconfigure)
-            .and_then(|drain| drain.commit());
-        if let Err(error) = result {
-            self.quarantine_filter_runtime(filter_id);
-            return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+        let drain = self
+            .begin_filter_output_boundary_drain(filter_id)
+            .inspect_err(|_| self.quarantine_filter_runtime(filter_id))?;
+        if let Some(drain) = drain {
+            if let Err(error) = drain.commit() {
+                self.quarantine_filter_runtime(filter_id);
+                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+            }
         }
         self.filters
             .get_mut(&filter_id)
@@ -1929,34 +1951,28 @@ impl DemuxRuntime {
             .filters
             .get(&filter_id)
             .is_some_and(FilterRuntime::queue_present);
-        let gate = self
-            .filter_producer_gates
-            .get(&filter_id)
-            .cloned()
-            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
-        let mut drain = gate
-            .begin_drain(FilterDrainBoundary::Reconfigure)
-            .map_err(|error| {
-                self.quarantine_filter_runtime(filter_id);
-                DemuxRuntimeError::queue_runtime_error(filter_id, error)
-            })?;
+        let mut drain = self
+            .begin_filter_output_boundary_drain(filter_id)
+            .inspect_err(|_| self.quarantine_filter_runtime(filter_id))?;
         if queue_present && self.clear_filter_queue_runtime(filter_id).is_err() {
             self.quarantine_filter_runtime(filter_id);
             return Err(DemuxRuntimeError::queue_runtime_failure(filter_id));
         }
-        let pending_events = match drain.take_pending_events() {
-            Ok(events) => events,
-            Err(error) => {
+        if let Some(drain) = drain.as_mut() {
+            let pending_events = match drain.take_pending_events() {
+                Ok(events) => events,
+                Err(error) => {
+                    self.quarantine_filter_runtime(filter_id);
+                    return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+                }
+            };
+            if self
+                .discard_undelivered_filter_events(filter_id, pending_events)
+                .is_err()
+            {
                 self.quarantine_filter_runtime(filter_id);
-                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+                return Err(DemuxRuntimeError::av_backing_failure(filter_id));
             }
-        };
-        if self
-            .discard_undelivered_filter_events(filter_id, pending_events)
-            .is_err()
-        {
-            self.quarantine_filter_runtime(filter_id);
-            return Err(DemuxRuntimeError::av_backing_failure(filter_id));
         }
         #[cfg(test)]
         {
@@ -1970,9 +1986,11 @@ impl DemuxRuntime {
             filter.reset_av_timestamp_association();
             filter.clear_pending_start_id();
         }
-        if let Err(error) = drain.commit() {
-            self.quarantine_filter_runtime(filter_id);
-            return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+        if let Some(drain) = drain {
+            if let Err(error) = drain.commit() {
+                self.quarantine_filter_runtime(filter_id);
+                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+            }
         }
         Ok(())
     }
@@ -4095,21 +4113,16 @@ impl DemuxRuntime {
             .checked_add(1)
             .filter(|generation| *generation != 0)
             .ok_or_else(|| DemuxRuntimeError::generation_exhausted(Some(sink_filter_id)))?;
-        let gate = self
-            .filter_producer_gates
-            .get(&sink_filter_id)
-            .cloned()
-            .ok_or(DemuxRuntimeError::filter_missing(sink_filter_id))?;
-        let mut drain = gate
-            .begin_drain(FilterDrainBoundary::Reconfigure)
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
+        let mut drain = self.begin_filter_output_boundary_drain(sink_filter_id)?;
         if snapshot.queue_present {
             self.clear_filter_queue_runtime(sink_filter_id)?;
         }
-        let pending_events = drain
-            .take_pending_events()
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
-        self.discard_undelivered_filter_events(sink_filter_id, pending_events)?;
+        if let Some(drain) = drain.as_mut() {
+            let pending_events = drain
+                .take_pending_events()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
+            self.discard_undelivered_filter_events(sink_filter_id, pending_events)?;
+        }
         self.pipeline
             .clear_filter_state_for_source_boundary(sink_filter_id);
         #[cfg(test)]
@@ -4148,9 +4161,11 @@ impl DemuxRuntime {
             next_source_generation.is_none() && filter.open_kind() == PipelineOpenKind::Raw;
         let generation = filter.generation();
         self.invalidate_pcr_clock_anchor(sink_filter_id);
-        drain
-            .commit()
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
+        if let Some(drain) = drain {
+            drain
+                .commit()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
+        }
         if detached_raw {
             self.reset_raw_filter_boundary(sink_filter_id, generation, false)?;
         }
@@ -5931,6 +5946,37 @@ impl DemuxRuntime {
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
         out.truncate(read);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod record_output_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn failed_record_with_inflight_producer_or_late_event_is_not_already_drained() {
+        let mut demux = DemuxRuntime::new(1, 1);
+        demux
+            .register_filter(DemuxRuntime::open_filter_runtime(
+                74,
+                1,
+                PipelineOpenKind::Record,
+                None,
+            ))
+            .unwrap();
+        let gate = demux.filter_producer_gates.get(&74).unwrap().clone();
+        let permit = gate.begin_producer().unwrap();
+        demux.quarantine_filter_runtime(74);
+        assert_eq!(
+            demux.filter(74).unwrap().state(),
+            FilterRuntimeState::Failed
+        );
+        assert!(demux.clear_record_output_boundary(74).is_err());
+        assert!(permit
+            .commit_record_output(188, vec![PipelineGeneratedEvent::Record { filter_id: 74 }])
+            .is_err());
+        assert!(demux.clear_record_output_boundary(74).is_err());
+        assert!(demux.clear_record_output_boundary(74).is_ok());
     }
 }
 
