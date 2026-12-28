@@ -1149,13 +1149,13 @@ impl PacketPipeline {
                 .assembly_suppression_reasons
                 .push(PipelineAssemblySuppressionReason::ContinuityCounterCollision);
         }
-        if matches!(continuity, crate::ts_core::ContinuityOutcome::Discontinuity) {
-            if publish_diagnostics {
-                self.diagnostic_counters.note_continuity_discontinuity();
-                report
-                    .diagnostics
-                    .push(PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { pid, origin });
-            }
+        if matches!(continuity, crate::ts_core::ContinuityOutcome::Discontinuity)
+            && publish_diagnostics
+        {
+            self.diagnostic_counters.note_continuity_discontinuity();
+            report
+                .diagnostics
+                .push(PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { pid, origin });
         }
         if matches!(
             continuity,
