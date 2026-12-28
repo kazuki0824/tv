@@ -565,18 +565,17 @@ mod tests {
     fn duplicate_candidate_expires_after_same_pid_packet_or_one_repeat() {
         let origin = TsInputOrigin::frontend(1);
         for explicit in [false, true] {
-            for (between, stop) in [0, 1, 2, 3]
-                .into_iter()
-                .flat_map(|between| [None, Some(74), Some(72)].map(|stop| (between, stop)))
-            {
+            for (between, stop, kind) in [0, 1, 2, 3].into_iter().flat_map(|between| {
+                [None, Some(74), Some(72)]
+                    .into_iter()
+                    .flat_map(move |stop| {
+                        [FilterOpenType::TsPes, FilterOpenType::TsPcr]
+                            .map(|kind| (between, stop, kind))
+                    })
+            }) {
                 let mut demux = DemuxRuntime::new(1, 1);
                 demux
-                    .register_filter(open_filter_runtime_with_queue(
-                        74,
-                        1,
-                        FilterOpenType::TsPes,
-                        None,
-                    ))
+                    .register_filter(open_filter_runtime_with_queue(74, 1, kind, None))
                     .unwrap();
                 demux
                     .configure_filter_runtime(
@@ -629,10 +628,19 @@ mod tests {
                     )
                 });
                 assert_eq!(is_repeat, between >= 2);
-                assert_eq!(
-                    demux.read_filter_fmq_bytes_for_test(74).unwrap().len(),
-                    if explicit && between < 2 { 352 } else { 176 }
-                );
+                if kind == FilterOpenType::TsPes {
+                    assert_eq!(
+                        demux.read_filter_fmq_bytes_for_test(74).unwrap().len(),
+                        if explicit && between < 2 { 352 } else { 176 }
+                    );
+                } else if explicit {
+                    assert_eq!(
+                        demux
+                            .pcr_anchor_observation_for_test(74)
+                            .map(|anchor| anchor.0),
+                        (between >= 2).then_some(90_018)
+                    );
+                }
             }
         }
     }
@@ -5529,8 +5537,10 @@ mod tests {
                 },
             )
             .unwrap();
+        demux.stop_filter_runtime(sink).unwrap();
         demux.set_filter_source_non_null(sink, 72).1.unwrap();
         demux.start_filter_runtime(72).unwrap();
+        demux.start_filter_runtime(sink).unwrap();
     }
 
     #[test]
