@@ -2936,7 +2936,7 @@ mod tests {
             )),
         );
         assert!(result.is_err());
-        quarantine_object_drop_leak_use_case(
+        let _plan = quarantine_object_drop_leak_use_case(
             &mut runtime,
             AidlObjectId(30),
             AidlObjectGeneration(1),
@@ -3625,6 +3625,61 @@ mod frontend_root_reopen_tests {
                     .lifecycle,
                 crate::RuntimeObjectLifecycle::Closed,
             );
+        }
+    }
+
+    #[test]
+    fn stale_frontend_close_command_cannot_execute_after_attempt_finishes() {
+        use crate::FrontendWorkerTerminationUseCase;
+        use maleicacid_tuner_hal2_device::FrontendWorkerCancelReason;
+        for retry_started in [false, true] {
+            let mut service = runtime_with_frontend(8);
+            let object = service
+                .root_open_txn()
+                .open_frontend_root_object_for_id(8, open_method())
+                .unwrap();
+            let runtime = Arc::new(std::sync::Mutex::new(service));
+            let issue = || {
+                let mut service = runtime.lock().unwrap();
+                close_object_use_case(
+                    &mut service,
+                    object.object_id(),
+                    object.generation(),
+                    AidlObjectKind::Frontend,
+                    AidlMethodCall::FrontendClose,
+                )
+                .unwrap()
+                .begin_cleanup_attempt(&mut service)
+                .unwrap()
+            };
+            let mut first = issue();
+            let old = first.domain_cleanup_commands.pop().unwrap();
+            assert!(finish_object_close_use_case(
+                &mut runtime.lock().unwrap(),
+                first.completion,
+                Err(ObjectCloseCleanupFailure::new(
+                    CleanupStep::ReleaseBackend,
+                    HalError::cleanup_failed("close test", "injected cleanup failure"),
+                )),
+            )
+            .is_err());
+            let retry = retry_started.then(issue);
+            assert!(FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                Arc::clone(&runtime),
+                old,
+                FrontendWorkerCancelReason::FrontendClosing,
+            )
+            .is_err());
+            let mut attempt = retry.unwrap_or_else(issue);
+            let report = FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                Arc::clone(&runtime),
+                attempt.domain_cleanup_commands.pop().unwrap(),
+                FrontendWorkerCancelReason::FrontendClosing,
+            )
+            .unwrap();
+            assert!(report.cleanup_result.is_ok());
+            finish_object_close_use_case(&mut runtime.lock().unwrap(), attempt.completion, Ok(()))
+                .unwrap();
         }
     }
 
