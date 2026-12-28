@@ -725,16 +725,8 @@ impl PesAssembler {
                         parse_pes_header_at_boundary(header, true)
                     {
                         if summary.expected_len.is_none() {
-                            let header = self.next_header.take();
-                            let next_start = self.next_start_observation;
-                            if let Some(packet) = self.take_completed() {
-                                out.push(packet);
-                            }
-                            if let Some(header) = header {
-                                self.buf = header;
-                                self.pid = Some(pid);
-                                self.start_observation = next_start;
-                                self.next_start_observation = None;
+                            if let Some(header) = self.next_header.take() {
+                                out.extend(self.promote_next_header(pid, header));
                                 self.unbounded_summary = Some(summary);
                             }
                         }
@@ -775,7 +767,10 @@ impl PesAssembler {
                     let reason = if reached_short_pes_length(&self.buf) {
                         PesDropReason::MalformedBufferedPes(PesHeaderError::PacketLength)
                     } else {
-                        let summary = parse_pes_header_summary(&self.buf);
+                        let summary = match parse_pes_header_at_boundary(&self.buf, true) {
+                            PesHeaderParseStatus::Complete(summary) => Some(summary),
+                            _ => None,
+                        };
                         PesDropReason::InterruptedPes {
                             discarded_pts_90khz: summary.and_then(|pes| pes.pts_90khz),
                             discarded_payload: summary
@@ -820,15 +815,7 @@ impl PesAssembler {
                     return out;
                 }
                 PesHeaderParseStatus::Complete(_) => {
-                    // 旧PESの完了割当が失敗しても、次の開始情報を破棄診断まで残す。
-                    let next_start = self.next_start_observation;
-                    if let Some(packet) = self.take_completed() {
-                        out.push(packet);
-                    }
-                    self.next_start_observation = None;
-                    self.pid = Some(pid);
-                    self.start_observation = next_start;
-                    self.buf = header;
+                    out.extend(self.promote_next_header(pid, header));
                     if self.buf.try_reserve(payload.len() - copied).is_err() {
                         self.reset_with_drop(PesDropReason::AllocationFailed);
                         return out;
@@ -872,6 +859,17 @@ impl PesAssembler {
             }
         }
         out
+    }
+
+    fn promote_next_header(&mut self, pid: PacketPid, header: Vec<u8>) -> Option<PesPacket> {
+        // 旧PESの完了割当が失敗しても、次の開始情報を破棄診断まで残す。
+        let next_start = self.next_start_observation;
+        let completed = self.take_completed();
+        self.next_start_observation = None;
+        self.pid = Some(pid);
+        self.start_observation = next_start;
+        self.buf = header;
+        completed
     }
 
     #[cfg(test)]
@@ -1510,6 +1508,36 @@ mod pes_boundary_tests {
             assert!(!assembler.take_drop_generation_saturation());
             assert_eq!(assembler.push(pid, true, &bounded).len(), 1);
             assert_eq!(assembler.take_drop_diagnostic(), None);
+        }
+    }
+
+    #[test]
+    fn private_data_lookahead_preserves_interrupted_payload_diagnostic() {
+        let pid = packet_pid_for_test(0x100);
+        let next = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
+        let mut optional = pts_only_field().to_vec();
+        optional.push(0x8e);
+        optional.extend_from_slice(&[0x55; 15]);
+        optional.push(0);
+        let full = pes_with_optional(0xe0, 0x80, 0x81, &optional, &[0, 0, 0x55]);
+        let body_offset = 9 + optional.len();
+        for (prefix, discarded_payload) in [
+            (&full[..body_offset], false),
+            (&full[..body_offset + 1], true),
+        ] {
+            let mut assembler = PesAssembler::default();
+            assert!(assembler.push(pid, true, prefix).is_empty());
+            assert_eq!(assembler.push(pid, true, &next).len(), 1);
+            assert_eq!(
+                assembler.take_drop_diagnostic(),
+                Some((
+                    PesDropReason::InterruptedPes {
+                        discarded_pts_90khz: Some(0),
+                        discarded_payload,
+                    },
+                    1
+                ))
+            );
         }
     }
 
