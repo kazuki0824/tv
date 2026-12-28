@@ -6734,10 +6734,38 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
     scan_mode: FrontendScanMode,
     scan_notifier: FrontendScanNotifier,
     dispatch: ObjectMethodExecutionToken,
+) -> Result<(), HalError> {
+    let mut fixed_power = None;
+    let result = start_frontend_backend_scan_session_worker_impl(
+        Arc::clone(&runtime),
+        object_id,
+        object_generation,
+        request,
+        scan_mode,
+        scan_notifier,
+        dispatch,
+        &mut fixed_power,
+    );
+    match fixed_power {
+        Some(preparation) => {
+            FrontendTuneScanTxn::finish_fixed_power_after_begin(&runtime, preparation, result)
+        }
+        None => result,
+    }
+}
+
+fn start_frontend_backend_scan_session_worker_impl(
+    runtime: SharedRuntime,
+    object_id: AidlObjectId,
+    object_generation: AidlObjectGeneration,
+    request: FrontendTuneRequest,
+    scan_mode: FrontendScanMode,
+    scan_notifier: FrontendScanNotifier,
+    dispatch: ObjectMethodExecutionToken,
     fixed_power: &mut Option<FrontendFixedPowerPreparation>,
 ) -> Result<(), HalError> {
     let reaper = ensure_frontend_worker_reaper(&runtime)?;
-    let request = request.normalized_for_non_blind_operation();
+    let scan_request = (scan_mode, request.normalized_for_non_blind_operation());
     let mut guard = lock_runtime(&runtime, "service runtime lock poisoned")?;
     dispatch.consume_for_object(
         &mut guard,
@@ -6747,7 +6775,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
     )?;
     let (frontend_id, _) =
         resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
-    let (entry, candidates, scan_request, frontend_snapshot, is_locked_continuation) = loop {
+    let (entry, candidates, frontend_snapshot, is_locked_continuation) = loop {
         if reaper.has_pending_frontend(frontend_id)? {
             let budget =
                 Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
@@ -6773,9 +6801,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
                 ));
             }
         }
-        let entry = guard.validate_frontend_request_for_id(frontend_id, &request)?;
-        let candidates = guard.scan_candidates_for_frontend_entry(&entry, &request, scan_mode)?;
-        let scan_request = (scan_mode, request.clone());
+        let entry = guard.validate_frontend_request_for_id(frontend_id, &scan_request.1)?;
         let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
         let is_locked_continuation =
             frontend_snapshot
@@ -6788,13 +6814,9 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
                 });
         // 継続ENDは物理探索を行わない。現世代の判定からfenceまで状態ロックを維持する。
         if is_locked_continuation || fixed_power.is_some() {
-            break (
-                entry,
-                candidates,
-                scan_request,
-                frontend_snapshot,
-                is_locked_continuation,
-            );
+            let candidates =
+                guard.scan_candidates_for_frontend_entry(&entry, &scan_request.1, scan_mode)?;
+            break (entry, candidates, frontend_snapshot, is_locked_continuation);
         }
         drop(guard);
         *fixed_power = Some(FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
@@ -8097,7 +8119,6 @@ mod scan_contract_tests {
                         FrontendScanMode::Auto,
                         Arc::new(|_, _, _| Ok(())),
                         token,
-                        &mut None,
                     ),
                 },
             );

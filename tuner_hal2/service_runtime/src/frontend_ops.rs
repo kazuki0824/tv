@@ -232,23 +232,15 @@ impl FrontendTuneScanTxn {
             &converted,
             Some(scan_mode),
         )?;
-        let mut fixed_power = None;
-        let result = start_frontend_backend_scan_session_worker(
-            std::sync::Arc::clone(&runtime),
+        start_frontend_backend_scan_session_worker(
+            runtime,
             object_id,
             object_generation,
             converted.request,
             scan_mode,
             notifier,
             dispatch,
-            &mut fixed_power,
-        );
-        match fixed_power {
-            Some(preparation) => {
-                Self::finish_fixed_power_after_begin(&runtime, preparation, result)
-            }
-            None => result,
-        }
+        )
     }
 
     pub fn stop_tune(
@@ -716,7 +708,7 @@ impl FrontendTuneScanTxn {
         Ok(())
     }
 
-    fn finish_fixed_power_after_begin(
+    pub(crate) fn finish_fixed_power_after_begin(
         runtime: &SharedFrontendRuntime,
         preparation: FrontendFixedPowerPreparation,
         result: Result<(), HalError>,
