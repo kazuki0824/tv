@@ -234,7 +234,7 @@ impl TunerAidlService {
         self.context.lock_runtime()
     }
 
-    fn handle_from_runtime_entry(entry: RuntimeObjectEntry) -> AidlObjectHandle {
+    fn handle_from_runtime_entry(entry: &RuntimeObjectEntry) -> AidlObjectHandle {
         AidlObjectHandle::new(entry.object_kind(), entry.object_id(), entry.generation())
     }
 
@@ -267,7 +267,7 @@ impl TunerAidlService {
                 self.rollback_root_object_entry_after_aidl_failure_hal(entry.clone(), false),
             );
         }
-        let handle = Self::handle_from_runtime_entry(entry.clone());
+        let handle = Self::handle_from_runtime_entry(&entry);
         match FrontendAidlObject::new(handle, self.context.clone()) {
             Ok(object) => Ok(BnFrontend::new_binder(object, BinderFeatures::default())),
             Err(_) => finish_hal_cleanup_after_primary(
@@ -299,7 +299,7 @@ impl TunerAidlService {
                 );
             }
         };
-        let handle = Self::handle_from_runtime_entry(entry.clone());
+        let handle = Self::handle_from_runtime_entry(&entry);
         match DemuxAidlObject::new(handle, self.context.clone()) {
             Ok(object) => Ok((
                 BnDemux::new_binder(object, BinderFeatures::default()),
@@ -330,7 +330,7 @@ impl TunerAidlService {
                 self.rollback_root_object_entry_after_aidl_failure_hal(entry.clone(), true),
             );
         }
-        let handle = Self::handle_from_runtime_entry(entry.clone());
+        let handle = Self::handle_from_runtime_entry(&entry);
         match DescramblerAidlObject::new(handle, self.context.clone()) {
             Ok(object) => Ok(BnDescrambler::new_binder(object, BinderFeatures::default())),
             Err(_) => finish_hal_cleanup_after_primary(
@@ -570,13 +570,7 @@ impl ITuner for TunerAidlService {
             .open_lnb_root_object_for_id(
                 lnb_id,
                 public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenLnbById, None),
-                |entry| {
-                    Ok(AidlObjectHandle::new(
-                        entry.object_kind(),
-                        entry.object_id(),
-                        entry.generation(),
-                    ))
-                },
+                |entry| Ok(Self::handle_from_runtime_entry(entry)),
             )
             .map_err(status_from_hal_error)?;
         Ok(self.lnb_object_from_handle(handle))
@@ -588,22 +582,15 @@ impl ITuner for TunerAidlService {
         lnb_id: &mut Vec<i32>,
     ) -> BinderResult<Strong<dyn ILnb>> {
         lnb_id.clear();
-        let (id, _, handle) = self
+        let (id, entry) = self
             .lock_runtime()?
             .root_open_txn()
             .open_lnb_root_object_by_name(
                 lnb_name,
                 public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenLnbByName, None),
-                |entry| {
-                    Ok(AidlObjectHandle::new(
-                        entry.object_kind(),
-                        entry.object_id(),
-                        entry.generation(),
-                    ))
-                },
             )
             .map_err(status_from_hal_error)?;
-        let object = self.lnb_object_from_handle(handle);
+        let object = self.lnb_object_from_handle(Self::handle_from_runtime_entry(&entry));
         lnb_id.push(id);
         Ok(object)
     }

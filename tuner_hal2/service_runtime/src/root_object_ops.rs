@@ -354,12 +354,11 @@ impl RootOpenTxn<'_> {
             .map(|(entry, ())| entry)
     }
 
-    pub fn open_lnb_root_object_by_name<T>(
+    pub fn open_lnb_root_object_by_name(
         &mut self,
         lnb_name: &str,
         method: AidlMethodCall,
-        _prepare_handle: impl FnOnce(&RuntimeObjectEntry) -> Result<T, HalError>,
-    ) -> Result<(i32, RuntimeObjectEntry, T), HalError> {
+    ) -> Result<(i32, RuntimeObjectEntry), HalError> {
         preflight_root_method_dispatch(self.runtime, method)?;
         if lnb_name.is_empty() {
             return Err(HalError::invalid_argument(

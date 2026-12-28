@@ -128,6 +128,14 @@ pub struct PreparedLnbDiseqcCompletion {
     generation: u64,
 }
 
+// 登録時の既定値と、実機適用で得た物理値を同じレール所有部分で区別する。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommittedRailVoltage {
+    InitialOff,
+    Applied(crate::LnbVoltage),
+    Unknown,
+}
+
 /// LnbRegistryの永続電気状態・レール需要を保持する所有部分。
 ///
 /// 単独runtimeの外部呼出元は、レールの給電を残すclose票を作成できない。
@@ -150,14 +158,6 @@ pub struct PreparedLnbDiseqcCompletion {
 /// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
 /// LnbRailRegistry::default().release_assignment_reference(maleicacid_tuner_hal2_common::LnbRuntimeId(1));
 /// ```
-// 登録時の既定値と、実機適用で得た物理値を同じレール所有部分で区別する。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CommittedRailVoltage {
-    InitialOff,
-    Applied(crate::LnbVoltage),
-    Unknown,
-}
-
 #[derive(Debug, Default)]
 pub struct LnbRailRegistry {
     runtimes: BTreeMap<LnbRuntimeId, LnbRuntime>,

@@ -591,6 +591,86 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn root_rollback_keeps_registration_of_different_kind() {
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            let mut frontend_service = shared_power_profile_runtime(profile);
+            let frontend = frontend_service
+                .root_open_txn()
+                .open_frontend_root_object_for_id(
+                    1,
+                    AidlMethodCall::PublicApi {
+                        object: AidlObjectKind::Tuner,
+                        api: AidlApi::TunerOpenFrontendById,
+                    },
+                )
+                .unwrap();
+            let mut lnb_service = shared_power_profile_runtime(profile);
+            let lnb = lnb_service
+                .root_open_txn()
+                .open_lnb_root_object_for_id_committed_for_test(
+                    10001,
+                    AidlMethodCall::PublicApi {
+                        object: AidlObjectKind::Tuner,
+                        api: AidlApi::TunerOpenLnbById,
+                    },
+                )
+                .unwrap();
+            assert_eq!(frontend.object_id(), lnb.object_id());
+            assert_eq!(frontend.generation(), lnb.generation());
+            assert!(lnb_service
+                .root_open_txn()
+                .rollback_root_object_entry_after_aidl_failure(frontend.clone(), false)
+                .is_err());
+            assert_eq!(
+                lnb_service.object_table().entry(lnb.object_id()),
+                Some(&lnb)
+            );
+            assert_eq!(lnb.lifecycle, crate::RuntimeObjectLifecycle::Live);
+            frontend_service
+                .root_open_txn()
+                .rollback_root_object_entry_after_aidl_failure(frontend.clone(), false)
+                .unwrap();
+            assert!(frontend_service
+                .object_table()
+                .entry(frontend.object_id())
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn named_lnb_open_preserves_unsupported_contract() {
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            let mut service = shared_power_profile_runtime(profile);
+            let method = || AidlMethodCall::PublicApi {
+                object: AidlObjectKind::Tuner,
+                api: AidlApi::TunerOpenLnbByName,
+            };
+            assert!(matches!(
+                service
+                    .root_open_txn()
+                    .open_lnb_root_object_by_name("", method()),
+                Err(HalError::InvalidArgument { .. })
+            ));
+            assert_eq!(
+                service
+                    .root_open_txn()
+                    .open_lnb_root_object_by_name("test-lnb", method()),
+                Err(HalError::Unsupported(
+                    "named external LNB endpoints are not available"
+                ))
+            );
+        }
+    }
+
+    #[test]
     fn px4_lnb_profile_rejects_11v_before_registry_commit() {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let err = runtime
