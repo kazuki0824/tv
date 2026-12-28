@@ -129,7 +129,7 @@ fn prepare_lnb_close_with_shared_rail(
             step: LnbFailureStep::ValidateState,
         });
     }
-    let recovery = runtime.begin_close(reason, released_drop_cleanup)?;
+    let recovery = runtime.begin_close(reason, released_drop_cleanup, logical_close)?;
     Ok(PreparedLnbClose {
         owner_identity: runtime.owner_identity().clone(),
         lnb_id: runtime.lnb_id(),
@@ -152,7 +152,11 @@ pub(crate) fn finish_lnb_close(
         || (prepared.already_released
             && runtime.state() != LnbRuntimeState::Closed
             && !runtime.has_released_drop_leak())
-        || (!prepared.already_released && runtime.state() != LnbRuntimeState::Closing)
+        || (!prepared.already_released
+            && runtime.state()
+                != (LnbRuntimeState::Closing {
+                    logical: prepared.logical_close,
+                }))
     {
         return Err(LnbFailureRecord {
             lnb_id: runtime.lnb_id(),

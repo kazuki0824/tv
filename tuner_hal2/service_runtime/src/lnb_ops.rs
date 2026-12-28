@@ -375,7 +375,10 @@ pub fn close_lnb_after_root_open_rollback_use_case(
             // 回収中も旧登録を保持し、別objectの選択関係・電圧・callbackを触らない。
             receipt.finish_registration(&mut guard)?;
             if cleanup.is_ok() {
-                for frontend_id in guard.registry().selected_frontends_for_lnb(LnbRuntimeId(lnb_id)) {
+                for frontend_id in guard
+                    .registry()
+                    .selected_frontends_for_lnb(LnbRuntimeId(lnb_id))
+                {
                     crate::frontend_ops::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
                 }
             }
@@ -812,7 +815,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .unwrap();
                 assert!(service.record_lnb_drop_leak(lnb_id.0).is_err());
                 let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
-                assert_eq!(runtime.state(), LnbRuntimeState::Closing);
+                assert_eq!(runtime.state(), LnbRuntimeState::Closing { logical: false });
                 assert!(runtime.last_failure().is_none());
                 service
                     .lnb_mutation_context()

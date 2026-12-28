@@ -6,7 +6,7 @@ use crate::{LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbLifecycleReason
 pub enum LnbRuntimeState {
     Open,
     Applying,
-    Closing,
+    Closing { logical: bool },
     Failed,
     Closed,
     Quarantined,
@@ -350,10 +350,11 @@ impl LnbRuntime {
         &mut self,
         reason: LnbLifecycleReason,
         released_drop_cleanup: bool,
+        logical: bool,
     ) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {
         match self.state {
             LnbRuntimeState::Open | LnbRuntimeState::Failed => {
-                self.state = LnbRuntimeState::Closing;
+                self.state = LnbRuntimeState::Closing { logical };
                 Ok(None)
             }
             LnbRuntimeState::Closed => Ok(None),
@@ -373,7 +374,7 @@ impl LnbRuntime {
                     }
                 }) {
                     let record = record.clone();
-                    self.state = LnbRuntimeState::Closing;
+                    self.state = LnbRuntimeState::Closing { logical };
                     Ok(Some(record))
                 } else {
                     Err(LnbFailureRecord {
@@ -463,7 +464,7 @@ impl LnbRuntime {
         }
         if matches!(
             self.state,
-            LnbRuntimeState::Applying | LnbRuntimeState::Closing
+            LnbRuntimeState::Applying | LnbRuntimeState::Closing { .. }
         ) {
             return Err(LnbFailureRecord {
                 lnb_id: self.lnb_id,

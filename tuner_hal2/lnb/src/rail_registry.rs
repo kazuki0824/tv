@@ -270,9 +270,7 @@ impl LnbRailRegistry {
                 .get(&candidate)
                 .is_some_and(|runtime| match runtime.state() {
                     crate::LnbRuntimeState::Applying => true,
-                    crate::LnbRuntimeState::Closing => {
-                        self.close_retains_shared_rail(candidate) != Ok(true)
-                    }
+                    crate::LnbRuntimeState::Closing { logical } => !logical,
                     _ => false,
                 })
         }) {
@@ -321,7 +319,7 @@ impl LnbRailRegistry {
             self.runtimes.get(&candidate).is_some_and(|runtime| {
                 matches!(
                     runtime.state(),
-                    crate::LnbRuntimeState::Applying | crate::LnbRuntimeState::Closing
+                    crate::LnbRuntimeState::Applying | crate::LnbRuntimeState::Closing { .. }
                 )
             })
         })
@@ -515,7 +513,7 @@ impl LnbRailRegistry {
         Ok(reason == LnbLifecycleReason::OwnerLoss
             && matches!(
                 runtime.state(),
-                crate::LnbRuntimeState::Open | crate::LnbRuntimeState::Closing
+                crate::LnbRuntimeState::Open | crate::LnbRuntimeState::Closing { logical: true }
             )
             && runtime.generation() != 0
             && !runtime.has_public_voltage_demand()
@@ -2092,7 +2090,9 @@ mod tests {
                 assert_eq!(error.kind, LnbFailureKind::InvalidState);
                 assert_eq!(
                     rails.runtime(LNB_1).unwrap().state(),
-                    LnbRuntimeState::Closing
+                    LnbRuntimeState::Closing {
+                        logical: !prepared.requires_backend_io()
+                    }
                 );
                 assert!(rails.runtime(LNB_1).unwrap().callback_registered());
                 assert!(!rails.runtime(LNB_1).unwrap().drop_leak_recorded());
@@ -2459,7 +2459,12 @@ mod tests {
                 .is_err());
             let runtime = target.runtime(LNB_1).unwrap();
             assert_eq!(runtime.generation(), generation);
-            assert_eq!(runtime.state(), LnbRuntimeState::Closing);
+            assert_eq!(
+                runtime.state(),
+                LnbRuntimeState::Closing {
+                    logical: !own.requires_backend_io()
+                }
+            );
             assert_eq!(
                 runtime.public_voltage_demand(),
                 Some(LnbVoltage::Voltage15V)
@@ -2962,6 +2967,10 @@ mod tests {
                 .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
                 .unwrap();
             assert_eq!(close.requires_backend_io(), !confirmed_off || public_15v);
+            assert_eq!(
+                rails.rail_committed_voltage(LNB_1),
+                (!close.requires_backend_io()).then_some(LnbVoltage::None)
+            );
             rails
                 .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
                 .unwrap();
