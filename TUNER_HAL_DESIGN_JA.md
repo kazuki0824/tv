@@ -942,7 +942,7 @@ Android 14 AIDL本文は`milliseconds=0`に特別なreset意味を規定せず�
 
 flush、reconfigure、source変更、stream boundaryでは旧generationの未配送Record eventとpartial index parser stateをfenceし、新generationのeventとして配送しない。`record_output_byte_offset`自体のreset規則は前段の固定契約を正とし、index parser generationとoffset lifetimeを同一視しない。
 
-Record DVRへ接続中の記録フィルター条件について、caller / data-path上の不変条件は、各188-byte TS packetを単一の確定済みroute snapshotに対して正確に1回評価し、いずれかの記録条件に一致した場合は到着順にRecord DVRへ正確に1回commitすることとする。フィルターごとの索引状態とコールバック状態は独立して保持する。relation / union-routeのprepare、commit / abort、設定変更時のsnapshot更新、relation generation、切替確定点、lockingは0-S-3Bの`RecordDvrFilterRelationTxn`だけを正本とし、本節では再定義しない。各フィルターへ一度分配してから全体を並べ替える、重複排除する、または`ingress_sequence`で欠落を推測する構成にしてはならない。
+Record DVRへ接続中の記録フィルター条件について、caller / data-path上の不変条件は、各188-byte TS packetを単一の確定済みroute snapshotに対して正確に1回評価し、いずれかの記録条件に一致した場合は到着順にRecord DVRへ正確に1回commitすることとする。フィルターごとの索引状態とコールバック状態は独立して保持する。 直結とTS raw経由を含め、同一入力で到達する全RecordをDVR単位に集約してから書き込む。別入力として到着した再送は同一入力内の複数経路と区別する。relation / union-routeのprepare、commit / abort、設定変更時のsnapshot更新、relation generation、切替確定点、lockingは0-S-3Bの`RecordDvrFilterRelationTxn`だけを正本とし、本節では再定義しない。各フィルターへ一度分配してから全体を並べ替える、重複排除する、または`ingress_sequence`で欠落を推測する構成にしてはならない。
 
 Record Filterの索引解析状態は対応する入力を実際にcommitできなかった場合に失効させ、停止したFilter、停止したDVRへの未配送区間をまたいで開始符号を連結しない。継続commitできた他Filterと、入力が進まない停止・再開の解析状態は維持する。
 
