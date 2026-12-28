@@ -4453,7 +4453,7 @@ impl DemuxRuntime {
             });
         let missed_payload = (validated.view().payload().is_some()
             || validated.discontinuity_indicator()
-            || validated.view().transport_error_indicator)
+            || validated.view().transport_error_indicator())
             && !repeated;
         if missed_payload {
             for (filter_id, filter) in &mut self.filters {
