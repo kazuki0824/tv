@@ -4387,6 +4387,7 @@ impl DemuxRuntime {
             request.origin,
             &mut propagated_source_filters,
             request.input_observation,
+            true,
         )
     }
 
@@ -4401,6 +4402,7 @@ impl DemuxRuntime {
             origin,
             &mut propagated_source_filters,
             None,
+            true,
         )
     }
 
@@ -4410,6 +4412,7 @@ impl DemuxRuntime {
         origin: TsInputOrigin,
         propagated_source_filters: &mut BTreeSet<i32>,
         input_observation: Option<crate::PacketHeaderObservation>,
+        forwarded: bool,
     ) -> PipelineReport {
         let packet = validated.packet_bytes();
         let kind = match origin {
@@ -4439,31 +4442,69 @@ impl DemuxRuntime {
         if report.accepted_packets == 0 {
             return report;
         }
-        // 停止中に受理した同じ入力のペイロードは再開時に補えない。
-        if (validated.view().payload().is_some() || validated.discontinuity_indicator())
+        // 停止したfilterへ届かなかった入力も、入力元の連続性判定には反映する。
+        // 実際に失われたpayload/不連続境界だけを対象の未完成状態から除く。
+        let missed_payload = (validated.view().payload().is_some()
+            || validated.discontinuity_indicator())
             && !report.assembly_suppression_reasons.iter().any(|reason| {
                 matches!(
-                reason,
-                crate::packet_pipeline::PipelineAssemblySuppressionReason::DuplicatePacket |
-                crate::packet_pipeline::PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
-            )
-            })
-        {
+                    reason,
+                    crate::packet_pipeline::PipelineAssemblySuppressionReason::DuplicatePacket |
+                    crate::packet_pipeline::PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
+                )
+            });
+        if missed_payload {
             for (filter_id, filter) in &mut self.filters {
-                if filter.state() == FilterRuntimeState::Stopped
-                    && matches!(
-                        filter.open_kind(),
-                        PipelineOpenKind::Section | PipelineOpenKind::Pes | PipelineOpenKind::Av
-                    )
+                if (filter.state() == FilterRuntimeState::Stopped
+                    || (!forwarded && filter.state().is_started()))
                     && filter
                         .pipeline_view()
                         .matches_packet_pid_from_origin(validated.pid(), origin)
                 {
-                    self.pipeline
-                        .discard_assembly_for_filter(origin, validated.pid(), *filter_id);
-                    filter.reset_av_timestamp_association_for_origin(origin);
+                    match filter.open_kind() {
+                        PipelineOpenKind::Section
+                        | PipelineOpenKind::Pes
+                        | PipelineOpenKind::Av => {
+                            self.pipeline.discard_assembly_for_filter(
+                                origin,
+                                validated.pid(),
+                                *filter_id,
+                            );
+                            filter.reset_av_timestamp_association_for_origin(origin);
+                        }
+                        PipelineOpenKind::Record if !forwarded => {
+                            self.pipeline.reset_record_index_partial_state(*filter_id);
+                        }
+                        _ => {}
+                    }
                 }
             }
+        }
+        if !forwarded {
+            // TS Rawの停止は子filterを停止させない。未配送の時計入力も使用しない。
+            if missed_payload || validated.view().pcr_base_90khz().is_some() {
+                let targets: Vec<_> = self
+                    .filters
+                    .values()
+                    .filter_map(|filter| {
+                        (filter.snapshot().open_type == FilterOpenType::TsPcr
+                            && filter
+                                .pipeline_view()
+                                .accepts_packet_pid_from_origin(validated.pid(), origin))
+                        .then_some(filter.filter_id())
+                    })
+                    .collect();
+                for filter_id in targets {
+                    self.invalidate_pcr_clock_anchor(filter_id);
+                }
+            }
+            return self.propagate_raw_source_input(
+                validated,
+                origin,
+                propagated_source_filters,
+                input_observation,
+                false,
+            );
         }
         self.observe_pcr_clock(validated, origin, &report.assembly_suppression_reasons);
         let filters = self.filter_views();
@@ -4627,31 +4668,61 @@ impl DemuxRuntime {
             origin,
         );
         report.diagnostics.extend(queue_payload_diagnostics);
-        let source_filter_ids: Vec<i32> = report
-            .delivery_actions
-            .iter()
-            .filter_map(|action| match action {
-                PipelineDeliveryAction::RawPacket { filter_id } => Some(*filter_id),
-                _ => None,
+        let downstream = self.propagate_raw_source_input(
+            validated,
+            origin,
+            propagated_source_filters,
+            input_observation,
+            true,
+        );
+        report.dropped_packets = report
+            .dropped_packets
+            .saturating_add(downstream.dropped_packets);
+        report.malformed_packets = report
+            .malformed_packets
+            .saturating_add(downstream.malformed_packets);
+        report.drop_reasons.extend(downstream.drop_reasons);
+        report
+            .assembly_suppression_reasons
+            .extend(downstream.assembly_suppression_reasons);
+        report.delivery_actions.extend(downstream.delivery_actions);
+        report.generated_events.extend(downstream.generated_events);
+        report.diagnostics.extend(downstream.diagnostics);
+        report
+    }
+
+    fn propagate_raw_source_input(
+        &mut self,
+        validated: &crate::packet_pipeline::ValidatedTsPacket<'_>,
+        origin: TsInputOrigin,
+        propagated_source_filters: &mut BTreeSet<i32>,
+        input_observation: Option<crate::PacketHeaderObservation>,
+        forwarded: bool,
+    ) -> PipelineReport {
+        let mut report = PipelineReport::default();
+        let sources: Vec<_> = self
+            .filters
+            .values()
+            .filter_map(|filter| {
+                let view = filter.pipeline_view();
+                (view.open_kind == PipelineOpenKind::Raw
+                    && (filter.state().is_started()
+                        || filter.state() == FilterRuntimeState::Stopped)
+                    && view.matches_packet_pid_from_origin(validated.pid(), origin))
+                .then_some((
+                    filter.filter_id(),
+                    filter.generation(),
+                    filter.state().is_started(),
+                ))
             })
             .collect();
-        for source_filter_id in source_filter_ids {
-            let Some((source_filter_generation, source_started)) = self
-                .filters
-                .get(&source_filter_id)
-                .map(|filter| (filter.generation(), filter.state().is_started()))
-            else {
-                continue;
-            };
-            if !source_started {
-                continue;
-            }
-            let has_started_downstream = self.filters.values().any(|filter| {
+        for (source_filter_id, source_filter_generation, source_started) in sources {
+            let has_downstream = self.filters.values().any(|filter| {
                 let view = filter.pipeline_view();
-                view.started
+                (view.started || filter.state() == FilterRuntimeState::Stopped)
                     && view.source_filter == Some((source_filter_id, source_filter_generation))
             });
-            if !has_started_downstream || !propagated_source_filters.insert(source_filter_id) {
+            if !has_downstream || !propagated_source_filters.insert(source_filter_id) {
                 continue;
             }
             let downstream = self.push_validated_ts_packet_from_origin_inner(
@@ -4662,6 +4733,7 @@ impl DemuxRuntime {
                 },
                 propagated_source_filters,
                 input_observation,
+                forwarded && source_started,
             );
             report.dropped_packets = report
                 .dropped_packets
