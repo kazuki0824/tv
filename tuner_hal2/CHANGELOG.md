@@ -587,6 +587,8 @@
 
 # 2026-12-28 録画索引とPESヘッダー検査の残存不備を是正する（#344）
 
+- Record Filterのcloseではproducer gate閉鎖後、登録解除前に既存relationの確定経路で録画DVRとの接続を解除する。公開attach/detachの条件は維持し、隔離されたrelationの後片付けを通常利用再開と区別する。録画DVR出力境界の失敗注入試験では対象FilterのFailed、DemuxのOpen、兄弟FilterのStartedを検査する。
+
 - 録画DVR flush、実attach/detach、接続DVR削除の境界では既存Filter producer drainで未配送索引と遅延計上を失効させ、録画位置・受理履歴・遅延設定を維持する。再送の録画成功時は再索引せずscrambling比較値だけ更新する。待機通知・分割開始符号の各56条件、切断/削除後の時間遅延通知48条件と共有DVRの32条件、scrambling比較の2016条件、失敗伝達と兄弟Filter後片付けを回帰検査する。Record試験の経路・PCR付きTS準備を共用する。
 
 - 同一settingsの公開Filter configureは従来の設定維持と新startId準備を行う。試験専用の直接設定入口ではなく製品と同じ型付き入口を用い、Section/PES/Recordの96条件で再送の二重配送抑止と未受理時の初回配送を検査する。Section単独flushの未完成データ破棄と他Filterの組立継続、次の正常Sectionでの復帰を検査する。参照されないFilter flush世代表とその登録・削除を除き、直結/Raw経由のflush入口を共用する。

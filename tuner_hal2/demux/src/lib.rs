@@ -2511,6 +2511,122 @@ mod tests {
     }
 
     #[test]
+    fn record_filter_removal_cleans_quarantined_relation_without_reopening_it() {
+        use crate::runtime::demux::RecordDvrFilterRelationCommitFault;
+
+        let mut demux = DemuxRuntime::new(1, 1);
+        demux
+            .register_filter(open_filter_runtime_with_queue(
+                74,
+                1,
+                FilterOpenType::TsRecord,
+                None,
+            ))
+            .unwrap();
+        demux
+            .register_dvr(DemuxRuntime::open_dvr_runtime(
+                75,
+                1,
+                DvrKind::Record,
+                8192,
+                true,
+            ))
+            .unwrap();
+        demux.configure_dvr_runtime(75).unwrap();
+        demux.inject_next_record_filter_relation_commit_fault(
+            RecordDvrFilterRelationCommitFault::UnknownAfterApply,
+        );
+        assert_eq!(
+            demux.attach_dvr_filter(75, 74).unwrap_err().kind,
+            DemuxRuntimeErrorKind::RelationCommitUnknown
+        );
+        assert_eq!(
+            demux.dvr(75).unwrap().record_filter_relation_state(),
+            RecordDvrFilterRelationState::Quarantined
+        );
+        assert!(demux
+            .dvr(75)
+            .unwrap()
+            .attached_record_filters()
+            .contains(&74));
+        demux.close_filter_producer_gate_for_test(74);
+        demux.remove_filter(74).unwrap();
+        let dvr = demux.dvr(75).unwrap();
+        assert!(dvr.attached_record_filters().is_empty());
+        assert_eq!(dvr.record_filter_relation_generation(), 2);
+        assert_eq!(
+            dvr.record_filter_relation_state(),
+            RecordDvrFilterRelationState::Quarantined
+        );
+        demux.remove_dvr(75).unwrap();
+    }
+
+    #[test]
+    fn record_filter_removal_relation_failure_keeps_filter_failed_and_registered() {
+        use crate::runtime::demux::RecordDvrFilterRelationCommitFault;
+
+        for (fault, exhausted, expected_error) in [
+            (
+                Some(RecordDvrFilterRelationCommitFault::RejectBeforeCommit),
+                false,
+                DemuxRuntimeErrorKind::PipelineFailed,
+            ),
+            (
+                Some(RecordDvrFilterRelationCommitFault::UnknownAfterApply),
+                false,
+                DemuxRuntimeErrorKind::RelationCommitUnknown,
+            ),
+            (None, true, DemuxRuntimeErrorKind::GenerationExhausted),
+        ] {
+            let mut demux = record_index_demux(
+                None,
+                DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                RECORD_SC_TYPE_NONE,
+                0,
+            );
+            let before = if exhausted {
+                let mut snapshot = demux.dvr(75).unwrap().snapshot();
+                snapshot.record_filter_relation_generation = u64::MAX;
+                demux.dvr_mut(75).unwrap().restore(snapshot);
+                u64::MAX
+            } else {
+                demux.dvr(75).unwrap().record_filter_relation_generation()
+            };
+            if let Some(fault) = fault {
+                demux.inject_next_record_filter_relation_commit_fault(fault);
+            }
+            demux.close_filter_producer_gate_for_test(74);
+            assert_eq!(demux.remove_filter(74).unwrap_err().kind, expected_error);
+            assert_eq!(
+                demux.filter(74).unwrap().state(),
+                FilterRuntimeState::Failed
+            );
+            assert!(demux.start_filter_runtime(74).is_err());
+            let dvr = demux.dvr(75).unwrap();
+            let applied = fault == Some(RecordDvrFilterRelationCommitFault::UnknownAfterApply);
+            assert_eq!(
+                dvr.record_filter_relation_generation(),
+                if applied { before + 1 } else { before }
+            );
+            assert_eq!(dvr.attached_record_filters().contains(&74), !applied);
+            if exhausted {
+                assert_eq!(
+                    dvr.record_filter_relation_state(),
+                    RecordDvrFilterRelationState::Quarantined
+                );
+                assert_eq!(demux.remove_filter(74).unwrap_err().kind, expected_error);
+                assert!(demux.filter(74).is_some());
+            } else {
+                // 既知の未commitと反映後状態の双方から寿命後片付けを再試行できる。
+                demux.remove_filter(74).unwrap();
+                let dvr = demux.dvr(75).unwrap();
+                assert!(dvr.attached_record_filters().is_empty());
+                assert_eq!(dvr.record_filter_relation_generation(), before + 1);
+            }
+        }
+    }
+
+    #[test]
     fn record_relation_generation_exhaustion_never_reuses_generation() {
         let mut demux = DemuxRuntime::new(1, 1);
         demux
@@ -6787,6 +6903,11 @@ mod tests {
             };
             assert!(result.is_err());
             assert_eq!(
+                demux.filter(74).unwrap().state(),
+                FilterRuntimeState::Failed
+            );
+            assert_eq!(demux.state(), DemuxRuntimeState::Open);
+            assert_eq!(
                 demux.dvr(75).unwrap().record_filter_relation_generation(),
                 generation
             );
@@ -6847,10 +6968,22 @@ mod tests {
             assert!(sibling_indices(feed_test_input(&mut demux, None, &first)).is_empty());
             demux.close_filter_producer_gate_for_test(74);
             demux.stop_dvr_runtime(75).unwrap();
+            let result = if remove {
+                demux.remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(75))
+            } else {
+                demux.flush_dvr_runtime(75)
+            };
+            assert!(result.is_err());
+            assert_eq!(
+                demux.filter(74).unwrap().state(),
+                FilterRuntimeState::Failed
+            );
+            assert_eq!(
+                demux.filter(76).unwrap().state(),
+                FilterRuntimeState::Started
+            );
+            assert_eq!(demux.state(), DemuxRuntimeState::Open);
             if remove {
-                assert!(demux
-                    .remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(75))
-                    .is_err());
                 assert!(demux.dvr(75).is_some());
                 assert_eq!(demux.filter(76).unwrap().snapshot().queued_bytes, 0);
                 demux
@@ -6859,7 +6992,6 @@ mod tests {
                 assert!(sibling_indices(demux.take_ready_filter_events().unwrap()).is_empty());
                 continue;
             }
-            assert!(demux.flush_dvr_runtime(75).is_err());
             demux.start_dvr_runtime(75).unwrap();
             let next = record_output_test_ts(5, &pes, None);
             assert!(sibling_indices(feed_test_input(&mut demux, None, &next)).is_empty());

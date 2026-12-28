@@ -854,11 +854,20 @@ pub struct DvrFilterLinkRequest {
     filter_id: i32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RecordDvrFilterRelationOperation {
+    Attach,
+    Detach,
+    RemoveFilter,
+}
+
 #[derive(Debug)]
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
 pub struct PreparedDvrFilterRelation {
     dvr_id: i32,
     filter_id: i32,
+    operation: RecordDvrFilterRelationOperation,
+    expected_state: RecordDvrFilterRelationState,
     expected_generation: u64,
     next_generation: u64,
     expected_filters: BTreeSet<i32>,
@@ -1697,6 +1706,18 @@ impl DemuxRuntime {
             .remove_filter(filter_id)
             .map_err(|_| DemuxRuntimeError::pipeline_failed())?;
         self.close_filter_producer_gate(filter_id)?;
+        for dvr_id in self.attached_record_dvr_ids_for_filter(filter_id) {
+            let result = self
+                .prepare_dvr_filter_relation(
+                    DvrFilterLinkRequest::new(dvr_id, filter_id),
+                    RecordDvrFilterRelationOperation::RemoveFilter,
+                )
+                .and_then(|prepared| self.commit_prepared_dvr_filter_relation(prepared));
+            if let Err(error) = result {
+                self.quarantine_filter_runtime(filter_id);
+                return Err(error);
+            }
+        }
         self.filter_producer_gates.remove(&filter_id);
         self.filter_queue_runtimes.remove(&filter_id);
         #[cfg(test)]
@@ -2965,8 +2986,10 @@ impl DemuxRuntime {
         dvr_id: i32,
         filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
-        let prepared =
-            self.prepare_dvr_filter_relation(DvrFilterLinkRequest::new(dvr_id, filter_id), true)?;
+        let prepared = self.prepare_dvr_filter_relation(
+            DvrFilterLinkRequest::new(dvr_id, filter_id),
+            RecordDvrFilterRelationOperation::Attach,
+        )?;
         self.commit_prepared_dvr_filter_relation(prepared)
     }
 
@@ -2974,13 +2997,13 @@ impl DemuxRuntime {
         &mut self,
         request: DvrFilterLinkRequest,
     ) -> Result<PreparedDvrFilterRelation, DemuxRuntimeError> {
-        self.prepare_dvr_filter_relation(request, true)
+        self.prepare_dvr_filter_relation(request, RecordDvrFilterRelationOperation::Attach)
     }
 
     fn prepare_dvr_filter_relation(
         &mut self,
         request: DvrFilterLinkRequest,
-        attach: bool,
+        operation: RecordDvrFilterRelationOperation,
     ) -> Result<PreparedDvrFilterRelation, DemuxRuntimeError> {
         let dvr_id = request.dvr_id;
         let filter_id = request.filter_id;
@@ -2991,20 +3014,24 @@ impl DemuxRuntime {
         if dvr.kind() != DvrKind::Record {
             return Err(DemuxRuntimeError::unsupported_dvr_operation(dvr_id));
         }
-        if dvr.record_filter_relation_state() != RecordDvrFilterRelationState::Healthy {
+        // Filter削除は閉鎖済みproducerの寿命後片付けであり、公開attach/detachではない。
+        // 隔離済みrelationでも参照を除去できるが、隔離状態そのものは変更しない。
+        let removing_filter = operation == RecordDvrFilterRelationOperation::RemoveFilter;
+        let expected_state = dvr.record_filter_relation_state();
+        if !removing_filter && expected_state != RecordDvrFilterRelationState::Healthy {
             return Err(DemuxRuntimeError::invalid_state(dvr_id));
         }
         let filter = self
             .filters
             .get(&filter_id)
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
-        if filter.state().is_closed_or_failed() {
+        if !removing_filter && filter.state().is_closed_or_failed() {
             return Err(DemuxRuntimeError::invalid_state(filter_id));
         }
         if filter.open_kind() != PipelineOpenKind::Record {
             return Err(DemuxRuntimeError::invalid_dvr_filter(filter_id));
         }
-        if attach
+        if operation == RecordDvrFilterRelationOperation::Attach
             && self.dvrs.iter().any(|(other_dvr_id, other_dvr)| {
                 *other_dvr_id != dvr_id
                     && other_dvr.kind() == DvrKind::Record
@@ -3013,22 +3040,24 @@ impl DemuxRuntime {
         {
             return Err(DemuxRuntimeError::unsupported_dvr_operation(dvr_id));
         }
-        match dvr.state() {
-            super::dvr::DvrRuntimeState::Open
-            | super::dvr::DvrRuntimeState::Configured
-            | super::dvr::DvrRuntimeState::Started
-            | super::dvr::DvrRuntimeState::Stopped => {}
-            super::dvr::DvrRuntimeState::Closing
-            | super::dvr::DvrRuntimeState::CleanupFailed
-            | super::dvr::DvrRuntimeState::Closed
-            | super::dvr::DvrRuntimeState::Failed => {
-                return Err(DemuxRuntimeError::invalid_state(dvr_id));
+        if !removing_filter {
+            match dvr.state() {
+                super::dvr::DvrRuntimeState::Open
+                | super::dvr::DvrRuntimeState::Configured
+                | super::dvr::DvrRuntimeState::Started
+                | super::dvr::DvrRuntimeState::Stopped => {}
+                super::dvr::DvrRuntimeState::Closing
+                | super::dvr::DvrRuntimeState::CleanupFailed
+                | super::dvr::DvrRuntimeState::Closed
+                | super::dvr::DvrRuntimeState::Failed => {
+                    return Err(DemuxRuntimeError::invalid_state(dvr_id));
+                }
             }
         }
         let expected_generation = dvr.record_filter_relation_generation();
         let expected_filters = dvr.attached_record_filters().clone();
         let mut next_filters = expected_filters.clone();
-        let changed = if attach {
+        let changed = if operation == RecordDvrFilterRelationOperation::Attach {
             next_filters.insert(filter_id)
         } else {
             next_filters.remove(&filter_id)
@@ -3049,6 +3078,8 @@ impl DemuxRuntime {
         Ok(PreparedDvrFilterRelation {
             dvr_id,
             filter_id,
+            operation,
+            expected_state,
             expected_generation,
             next_generation,
             expected_filters,
@@ -3069,8 +3100,10 @@ impl DemuxRuntime {
         dvr_id: i32,
         filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
-        let prepared =
-            self.prepare_dvr_filter_relation(DvrFilterLinkRequest::new(dvr_id, filter_id), false)?;
+        let prepared = self.prepare_dvr_filter_relation(
+            DvrFilterLinkRequest::new(dvr_id, filter_id),
+            RecordDvrFilterRelationOperation::Detach,
+        )?;
         self.commit_prepared_dvr_filter_relation(prepared)
     }
 
@@ -3078,7 +3111,7 @@ impl DemuxRuntime {
         &mut self,
         request: DvrFilterLinkRequest,
     ) -> Result<PreparedDvrFilterRelation, DemuxRuntimeError> {
-        self.prepare_dvr_filter_relation(request, false)
+        self.prepare_dvr_filter_relation(request, RecordDvrFilterRelationOperation::Detach)
     }
 
     pub fn commit_prepared_dvr_filter_relation(
@@ -3098,7 +3131,7 @@ impl DemuxRuntime {
             .dvrs
             .get(&dvr_id)
             .ok_or(DemuxRuntimeError::dvr_missing(dvr_id))?;
-        if dvr.record_filter_relation_state() != RecordDvrFilterRelationState::Healthy
+        if dvr.record_filter_relation_state() != prepared.expected_state
             || dvr.record_filter_relation_generation() != expected_generation
             || dvr.attached_record_filters() != &expected_filters
         {
@@ -3111,7 +3144,9 @@ impl DemuxRuntime {
         if commit_fault == Some(RecordDvrFilterRelationCommitFault::RejectBeforeCommit) {
             return Err(DemuxRuntimeError::pipeline_failed());
         }
-        self.clear_record_output_boundary(filter_id)?;
+        if prepared.operation != RecordDvrFilterRelationOperation::RemoveFilter {
+            self.clear_record_output_boundary(filter_id)?;
+        }
         let dvr = self
             .dvrs
             .get_mut(&dvr_id)
