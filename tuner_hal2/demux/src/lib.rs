@@ -5574,7 +5574,7 @@ mod tests {
                                 reason: PesDropReason::InterruptedPes {
                                     discarded_pts_90khz: Some(45_000), discarded_payload,
                                 }, ..
-                            } if *discarded_payload == !first_body.is_empty())
+                            } if *discarded_payload != first_body.is_empty())
                             })
                             .count();
                         for event in report.generated_events {
