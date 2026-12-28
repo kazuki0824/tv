@@ -864,7 +864,6 @@ pub struct PreparedDvrFilterRelation {
     expected_filters: BTreeSet<i32>,
     next_filters: BTreeSet<i32>,
     changed: bool,
-    reset_record_index: bool,
     #[cfg(test)]
     commit_fault: Option<RecordDvrFilterRelationCommitFault>,
 }
@@ -1781,6 +1780,17 @@ impl DemuxRuntime {
                 .close_dvr_protocol()
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
         }
+        if kind == DvrKind::Record {
+            let attached = self
+                .dvrs
+                .get(&dvr_id)
+                .ok_or(DemuxRuntimeError::dvr_missing(dvr_id))?
+                .attached_record_filters()
+                .iter()
+                .copied()
+                .collect::<Vec<_>>();
+            self.clear_record_output_boundaries(&attached)?;
+        }
         self.dvr_queue_runtimes.remove(&dvr_id);
         self.dvrs.remove(&dvr_id);
         if let Some((queue_identity, queue_epoch)) = playback_coordinates {
@@ -1876,6 +1886,17 @@ impl DemuxRuntime {
             .clear_queued_payload_state();
         self.pipeline.clear_record_index_parser(filter_id);
         Ok(())
+    }
+
+    fn clear_record_output_boundaries(
+        &mut self,
+        filter_ids: &[i32],
+    ) -> Result<(), DemuxRuntimeError> {
+        let mut failures = FirstErrorCollector::new();
+        for filter_id in filter_ids {
+            failures.push_result(self.clear_record_output_boundary(*filter_id));
+        }
+        failures.into_result()
     }
 
     pub(crate) fn clear_existing_filter_queue(
@@ -3033,7 +3054,6 @@ impl DemuxRuntime {
             expected_filters,
             next_filters,
             changed,
-            reset_record_index: attach && changed,
             #[cfg(test)]
             commit_fault: if changed {
                 self.next_record_relation_commit_fault.take()
@@ -3072,7 +3092,6 @@ impl DemuxRuntime {
         let expected_filters = prepared.expected_filters;
         let next_filters = prepared.next_filters;
         let changed = prepared.changed;
-        let reset_record_index = prepared.reset_record_index;
         #[cfg(test)]
         let commit_fault = prepared.commit_fault;
         let dvr = self
@@ -3092,9 +3111,7 @@ impl DemuxRuntime {
         if commit_fault == Some(RecordDvrFilterRelationCommitFault::RejectBeforeCommit) {
             return Err(DemuxRuntimeError::pipeline_failed());
         }
-        if reset_record_index {
-            self.clear_record_output_boundary(filter_id)?;
-        }
+        self.clear_record_output_boundary(filter_id)?;
         let dvr = self
             .dvrs
             .get_mut(&dvr_id)
@@ -3404,11 +3421,7 @@ impl DemuxRuntime {
         if committed.kind != DvrKind::Record {
             return Ok(false);
         }
-        let mut failures = FirstErrorCollector::new();
-        for filter_id in &committed.attached_record_filters {
-            failures.push_result(self.clear_record_output_boundary(*filter_id));
-        }
-        failures.into_result()?;
+        self.clear_record_output_boundaries(&committed.attached_record_filters)?;
         Ok(true)
     }
 

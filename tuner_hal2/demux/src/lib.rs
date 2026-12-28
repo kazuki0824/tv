@@ -6312,8 +6312,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn record_output_boundary_discards_waiting_index_notifications_and_delay_bytes() {
+    fn delayed_record_index_packets() -> [[u8; 188]; 4] {
         let mut pending = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x81, 22];
         pending.extend_from_slice(&pts_field(90_000));
         pending.push(0x8e);
@@ -6325,12 +6324,17 @@ mod tests {
             pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
             pes
         };
-        let packets = [
+        [
             exact_pes_ts(0x100, 4, true, false, &pending),
             exact_pes_ts(0x100, 5, true, false, &ordinary_pes(96_006)),
             exact_pes_ts(0x100, 6, true, false, &ordinary_pes(102_012)),
             exact_pes_ts(0x100, 7, true, false, &ordinary_pes(108_018)),
-        ];
+        ]
+    }
+
+    #[test]
+    fn record_output_boundary_discards_waiting_index_notifications_and_delay_bytes() {
+        let packets = delayed_record_index_packets();
         for layers in 0..=3 {
             for playback in [None, Some(87)] {
                 for boundary in 0..=6 {
@@ -6376,6 +6380,218 @@ mod tests {
                         } else {
                             packets.concat()
                         }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn record_disconnect_and_removal_discard_waiting_indexes_before_timer_delivery() {
+        let packets = delayed_record_index_packets();
+        for layers in 0..=3 {
+            for playback in [None, Some(87)] {
+                // 0:無操作、1:detach、2:detach後のDVR flush、3:接続中のDVR削除、
+                // 4:停止再開、5:重複attach。次のTSを使わず時間遅延の配送を検査する。
+                for boundary in 0..=5 {
+                    let mut demux = record_output_test_demux(
+                        layers,
+                        playback,
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_NONE,
+                        0,
+                    );
+                    demux
+                        .set_filter_delay_hint(74, FilterDelayHint::DataSizeDelayBytes(376))
+                        .unwrap();
+                    demux
+                        .set_filter_delay_hint(74, FilterDelayHint::TimeDelayMs(10_000))
+                        .unwrap();
+                    for packet in &packets[..2] {
+                        assert!(feed_test_input(&mut demux, playback, packet).iter().all(
+                            |event| !matches!(
+                                event,
+                                PipelineGeneratedEvent::RecordIndex { filter_id: 74, .. }
+                            )
+                        ));
+                    }
+                    assert!(demux.next_filter_delivery_deadline().is_some());
+                    match boundary {
+                        1 | 2 => {
+                            let prepared = demux
+                                .prepare_detach_dvr_filter_from_typed_request(
+                                    DvrFilterLinkRequest::new(75, 74),
+                                )
+                                .unwrap();
+                            demux.commit_prepared_dvr_filter_relation(prepared).unwrap();
+                            if boundary == 2 {
+                                demux.stop_dvr_runtime(75).unwrap();
+                                demux.flush_dvr_runtime(75).unwrap();
+                            }
+                        }
+                        3 => demux
+                            .remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(75))
+                            .unwrap(),
+                        4 => {
+                            demux.stop_dvr_runtime(75).unwrap();
+                            demux.start_dvr_runtime(75).unwrap();
+                        }
+                        5 => demux.attach_dvr_filter(75, 74).unwrap(),
+                        _ => {}
+                    }
+                    let discarded = matches!(boundary, 1..=3);
+                    let snapshot = demux.filter(74).unwrap().snapshot();
+                    assert_eq!(snapshot.delay_hints.time_delay_ms, Some(10_000));
+                    assert_eq!(snapshot.delay_hints.data_size_delay_bytes, Some(376));
+                    if boundary != 3 {
+                        assert_eq!(
+                            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                            if boundary == 2 {
+                                Vec::new()
+                            } else {
+                                packets[..2].concat()
+                            }
+                        );
+                    }
+                    // 期限前の操作完了を安定して検査した後、実際の配送入口を期限後に呼ぶ。
+                    demux
+                        .set_filter_delay_hint(74, FilterDelayHint::TimeDelayMs(1))
+                        .unwrap();
+                    if let Some(deadline) = demux.next_filter_delivery_deadline() {
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(std::time::Instant::now())
+                                + std::time::Duration::from_millis(1),
+                        );
+                    }
+                    let indexes: Vec<_> = demux
+                        .take_ready_filter_events()
+                        .unwrap()
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            PipelineGeneratedEvent::RecordIndex {
+                                filter_id: 74,
+                                data,
+                            } => Some((data.byte_number, data.pts)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        indexes,
+                        if discarded {
+                            vec![]
+                        } else {
+                            vec![(0, 90_000), (188, 96_006)]
+                        },
+                        "layers={layers} playback={playback:?} boundary={boundary}"
+                    );
+                    assert_eq!(snapshot.delivery_not_before.is_none(), discarded);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_record_dvr_disconnect_invalidates_only_detached_filter_until_flush() {
+        let packets = delayed_record_index_packets();
+        for layers in 0..=3 {
+            for playback in [None, Some(87)] {
+                // 0: 74だけdetach、1: detach後DVR flush、2: 接続したままDVR flush、
+                // 3: 74だけ再接続。共有FMQは一つ、通知状態はFilterごとに保持する。
+                for boundary in 0..=3 {
+                    let mut demux = record_output_test_demux(
+                        layers,
+                        playback,
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_NONE,
+                        0,
+                    );
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(
+                            76,
+                            1,
+                            FilterOpenType::TsRecord,
+                            None,
+                        ))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            76,
+                            FilterPipelineConfig {
+                                tpid: Some(0x100),
+                                raw: false,
+                                record_index: Some(RecordIndexSettings {
+                                    ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                                    sc_index_type: RECORD_SC_TYPE_NONE,
+                                    sc_index_mask: 0,
+                                }),
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(76).unwrap();
+                    demux.attach_dvr_filter(75, 76).unwrap();
+                    for id in [74, 76] {
+                        demux
+                            .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(376))
+                            .unwrap();
+                        demux
+                            .set_filter_delay_hint(id, FilterDelayHint::TimeDelayMs(10_000))
+                            .unwrap();
+                    }
+                    for packet in &packets[..2] {
+                        assert!(feed_test_input(&mut demux, playback, packet).iter().all(
+                            |event| !matches!(event, PipelineGeneratedEvent::RecordIndex { .. })
+                        ));
+                    }
+                    if boundary != 2 {
+                        demux.detach_dvr_filter(75, 74).unwrap();
+                    }
+                    if matches!(boundary, 1 | 2) {
+                        demux.stop_dvr_runtime(75).unwrap();
+                        demux.flush_dvr_runtime(75).unwrap();
+                    } else if boundary == 3 {
+                        demux.attach_dvr_filter(75, 74).unwrap();
+                    }
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                        if matches!(boundary, 1 | 2) {
+                            Vec::new()
+                        } else {
+                            packets[..2].concat()
+                        }
+                    );
+                    for id in [74, 76] {
+                        let snapshot = demux.filter(id).unwrap().snapshot();
+                        assert_eq!(snapshot.delay_hints.time_delay_ms, Some(10_000));
+                        assert_eq!(snapshot.delay_hints.data_size_delay_bytes, Some(376));
+                        demux
+                            .set_filter_delay_hint(id, FilterDelayHint::TimeDelayMs(1))
+                            .unwrap();
+                    }
+                    if let Some(deadline) = demux.next_filter_delivery_deadline() {
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(std::time::Instant::now())
+                                + std::time::Duration::from_millis(2),
+                        );
+                    }
+                    let indexes: Vec<_> = demux
+                        .take_ready_filter_events()
+                        .unwrap()
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            PipelineGeneratedEvent::RecordIndex { filter_id, data } => {
+                                Some((filter_id, data.byte_number, data.pts))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        indexes,
+                        if matches!(boundary, 1 | 2) {
+                            vec![]
+                        } else {
+                            vec![(76, 0, 90_000), (76, 188, 96_006)]
+                        },
+                        "layers={layers} playback={playback:?} boundary={boundary}"
                     );
                 }
             }
@@ -6555,78 +6771,108 @@ mod tests {
     }
 
     #[test]
-    fn record_output_boundary_failure_does_not_commit_attach_and_flush_continues_to_sibling() {
+    fn record_output_boundary_failure_preserves_relation_and_continues_to_sibling() {
         let mask = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
-        let mut demux = record_output_test_demux(0, None, mask, RECORD_SC_TYPE_NONE, 0);
-        demux.detach_dvr_filter(75, 74).unwrap();
-        let generation = demux.dvr(75).unwrap().record_filter_relation_generation();
-        demux.close_filter_producer_gate_for_test(74);
-        assert!(demux.attach_dvr_filter(75, 74).is_err());
-        assert_eq!(
-            demux.dvr(75).unwrap().record_filter_relation_generation(),
-            generation
-        );
-        assert!(demux.dvr(75).unwrap().attached_record_filters().is_empty());
+        for attach in [false, true] {
+            let mut demux = record_output_test_demux(0, None, mask, RECORD_SC_TYPE_NONE, 0);
+            if attach {
+                demux.detach_dvr_filter(75, 74).unwrap();
+            }
+            let generation = demux.dvr(75).unwrap().record_filter_relation_generation();
+            demux.close_filter_producer_gate_for_test(74);
+            let result = if attach {
+                demux.attach_dvr_filter(75, 74)
+            } else {
+                demux.detach_dvr_filter(75, 74)
+            };
+            assert!(result.is_err());
+            assert_eq!(
+                demux.dvr(75).unwrap().record_filter_relation_generation(),
+                generation
+            );
+            assert_eq!(
+                demux
+                    .dvr(75)
+                    .unwrap()
+                    .attached_record_filters()
+                    .contains(&74),
+                !attach
+            );
+        }
 
-        // 失効に失敗したFilter以外にも同じDVR flushの通知破棄を行う。
-        let mut demux = record_output_test_demux(0, None, mask, RECORD_SC_TYPE_NONE, 0);
-        demux
-            .register_filter(open_filter_runtime_with_queue(
-                76,
-                1,
-                FilterOpenType::TsRecord,
-                None,
-            ))
-            .unwrap();
-        demux
-            .configure_filter_runtime(
-                76,
-                FilterPipelineConfig {
-                    tpid: Some(0x100),
-                    raw: false,
-                    record_index: Some(RecordIndexSettings {
-                        ts_index_mask: mask,
-                        sc_index_type: RECORD_SC_TYPE_NONE,
-                        sc_index_mask: 0,
-                    }),
-                },
-            )
-            .unwrap();
-        demux.start_filter_runtime(76).unwrap();
-        demux.attach_dvr_filter(75, 76).unwrap();
-        demux
-            .set_filter_delay_hint(76, FilterDelayHint::DataSizeDelayBytes(376))
-            .unwrap();
-        let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
-        let first = record_output_test_ts(4, &pes, None);
-        let sibling_indices = |events: Vec<PipelineGeneratedEvent>| -> Vec<_> {
-            events
-                .into_iter()
-                .filter_map(|event| match event {
-                    PipelineGeneratedEvent::RecordIndex {
-                        filter_id: 76,
-                        data,
-                    } => Some(data.byte_number),
-                    _ => None,
-                })
-                .collect()
-        };
-        assert!(sibling_indices(feed_test_input(&mut demux, None, &first)).is_empty());
-        demux.close_filter_producer_gate_for_test(74);
-        demux.stop_dvr_runtime(75).unwrap();
-        assert!(demux.flush_dvr_runtime(75).is_err());
-        demux.start_dvr_runtime(75).unwrap();
-        let next = record_output_test_ts(5, &pes, None);
-        assert!(sibling_indices(feed_test_input(&mut demux, None, &next)).is_empty());
-        let third = record_output_test_ts(6, &pes, None);
-        assert_eq!(
-            sibling_indices(feed_test_input(&mut demux, None, &third)),
-            [188, 376]
-        );
-        assert_eq!(
-            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
-            [next, third].concat()
-        );
+        // 失効に失敗したFilter以外にも同じDVR flush/削除の通知破棄を行う。
+        for remove in [false, true] {
+            let mut demux = record_output_test_demux(0, None, mask, RECORD_SC_TYPE_NONE, 0);
+            demux
+                .register_filter(open_filter_runtime_with_queue(
+                    76,
+                    1,
+                    FilterOpenType::TsRecord,
+                    None,
+                ))
+                .unwrap();
+            demux
+                .configure_filter_runtime(
+                    76,
+                    FilterPipelineConfig {
+                        tpid: Some(0x100),
+                        raw: false,
+                        record_index: Some(RecordIndexSettings {
+                            ts_index_mask: mask,
+                            sc_index_type: RECORD_SC_TYPE_NONE,
+                            sc_index_mask: 0,
+                        }),
+                    },
+                )
+                .unwrap();
+            demux.start_filter_runtime(76).unwrap();
+            demux.attach_dvr_filter(75, 76).unwrap();
+            demux
+                .set_filter_delay_hint(76, FilterDelayHint::DataSizeDelayBytes(376))
+                .unwrap();
+            let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+            let first = record_output_test_ts(4, &pes, None);
+            let sibling_indices = |events: Vec<PipelineGeneratedEvent>| -> Vec<_> {
+                events
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        PipelineGeneratedEvent::RecordIndex {
+                            filter_id: 76,
+                            data,
+                        } => Some(data.byte_number),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            assert!(sibling_indices(feed_test_input(&mut demux, None, &first)).is_empty());
+            demux.close_filter_producer_gate_for_test(74);
+            demux.stop_dvr_runtime(75).unwrap();
+            if remove {
+                assert!(demux
+                    .remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(75))
+                    .is_err());
+                assert!(demux.dvr(75).is_some());
+                assert_eq!(demux.filter(76).unwrap().snapshot().queued_bytes, 0);
+                demux
+                    .set_filter_delay_hint(76, FilterDelayHint::DataSizeDelayBytes(0))
+                    .unwrap();
+                assert!(sibling_indices(demux.take_ready_filter_events().unwrap()).is_empty());
+                continue;
+            }
+            assert!(demux.flush_dvr_runtime(75).is_err());
+            demux.start_dvr_runtime(75).unwrap();
+            let next = record_output_test_ts(5, &pes, None);
+            assert!(sibling_indices(feed_test_input(&mut demux, None, &next)).is_empty());
+            let third = record_output_test_ts(6, &pes, None);
+            assert_eq!(
+                sibling_indices(feed_test_input(&mut demux, None, &third)),
+                [188, 376]
+            );
+            assert_eq!(
+                demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                [next, third].concat()
+            );
+        }
     }
 
     #[test]
