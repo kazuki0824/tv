@@ -656,8 +656,7 @@ impl PesDropReason {
 pub struct PesAssembler {
     pid: Option<PacketPid>,
     buf: Vec<u8>,
-    expected_len: Option<usize>,
-    unbounded_summary: Option<PesHeaderSummary>,
+    header_summary: Option<PesHeaderSummary>,
     next_header: Option<Vec<u8>>,
     drop_generation: u64,
     drop_generation_saturation_reported: bool,
@@ -747,36 +746,32 @@ impl PesAssembler {
         self.detected_observation = observation;
         let mut out = Vec::new();
         if payload_unit_start {
-            // private data直後の短い長さ0 PESは次PUSIで終端が確定する。
+            // private data直後の短い本文では、次PUSIでヘッダー確認範囲が確定する。
             if self.pid == Some(pid) {
                 if let Some(header) = self.next_header.as_ref() {
                     if let PesHeaderParseStatus::Complete(summary) =
                         parse_pes_header_at_boundary(header, true)
                     {
-                        if summary.expected_len.is_none() {
-                            if let Some(header) = self.next_header.take() {
-                                out.extend(self.promote_next_header(pid, header, summary));
-                            }
+                        if let Some(header) = self.next_header.take() {
+                            out.extend(self.promote_next_header(pid, header, summary));
                         }
                     }
-                } else if self.unbounded_summary.is_none() && self.expected_len.is_none() {
+                } else if self.header_summary.is_none() {
                     if let PesHeaderParseStatus::Complete(summary) =
                         parse_pes_header_at_boundary(&self.buf, true)
                     {
-                        if summary.expected_len.is_none() {
-                            self.unbounded_summary = Some(summary);
-                        }
+                        self.header_summary = Some(summary);
                     }
                 }
             }
-            if self.unbounded_summary.is_some()
+            if self.header_summary.is_some_and(|summary| summary.expected_len.is_none())
                 && self.pid == Some(pid)
                 && self.next_header.is_none()
             {
                 self.next_header = Some(Vec::new());
                 self.next_start_observation = observation;
             } else {
-                if let Some(previous) = self.unbounded_summary {
+                if let Some(previous) = self.header_summary.filter(|summary| summary.expected_len.is_none()) {
                     self.reset_with_drop(PesDropReason::MalformedNextPes {
                         cause: if self.pid != Some(pid) {
                             PesHeaderError::PidChanged
@@ -795,10 +790,15 @@ impl PesAssembler {
                     let reason = if reached_short_pes_length(&self.buf) {
                         PesDropReason::MalformedBufferedPes(PesHeaderError::PacketLength)
                     } else {
-                        let summary = match parse_pes_header_at_boundary(&self.buf, true) {
-                            PesHeaderParseStatus::Complete(summary) => Some(summary),
-                            _ => None,
-                        };
+                        let summary = self.header_summary.or_else(|| {
+                            if self.pid == Some(pid) {
+                                return None;
+                            }
+                            match parse_pes_header_at_boundary(&self.buf, true) {
+                                PesHeaderParseStatus::Complete(summary) => Some(summary),
+                                _ => None,
+                            }
+                        });
                         PesDropReason::InterruptedPes {
                             discarded_pts_90khz: summary.and_then(|pes| pes.pts_90khz),
                             discarded_payload: summary
@@ -838,7 +838,7 @@ impl PesAssembler {
                 PesHeaderParseStatus::Malformed(cause) => {
                     self.reset_with_drop(PesDropReason::MalformedNextPes {
                         cause,
-                        discarded_pts_90khz: self.unbounded_summary.and_then(|pes| pes.pts_90khz),
+                        discarded_pts_90khz: self.header_summary.and_then(|pes| pes.pts_90khz),
                     });
                     return out;
                 }
@@ -858,15 +858,10 @@ impl PesAssembler {
             }
             self.buf.extend_from_slice(payload);
         }
-        if self.expected_len.is_none() && self.unbounded_summary.is_none() {
+        if self.header_summary.is_none() {
             match parse_pes_header_status(&self.buf) {
                 PesHeaderParseStatus::Complete(summary) => {
-                    self.expected_len = summary.expected_len;
-                    self.unbounded_summary = if summary.expected_len.is_none() {
-                        Some(summary)
-                    } else {
-                        None
-                    };
+                    self.header_summary = Some(summary);
                 }
                 PesHeaderParseStatus::Incomplete => {}
                 PesHeaderParseStatus::Malformed(cause) => {
@@ -879,7 +874,7 @@ impl PesAssembler {
             self.reset_with_drop(PesDropReason::OversizedPes);
             return out;
         }
-        if let Some(expected_len) = self.expected_len {
+        if let Some(expected_len) = self.header_summary.and_then(|summary| summary.expected_len) {
             if self.buf.len() >= expected_len {
                 if let Some(packet) = self.take_completed() {
                     out.push(packet);
@@ -902,8 +897,7 @@ impl PesAssembler {
         self.pid = Some(pid);
         self.start_observation = next_start;
         self.buf = header;
-        self.expected_len = summary.expected_len;
-        self.unbounded_summary = summary.expected_len.is_none().then_some(summary);
+        self.header_summary = Some(summary);
         completed
     }
 
@@ -916,8 +910,7 @@ impl PesAssembler {
     fn reset_state_only(&mut self) {
         self.pid = None;
         self.buf.clear();
-        self.expected_len = None;
-        self.unbounded_summary = None;
+        self.header_summary = None;
         self.next_header = None;
         self.start_observation = None;
         self.next_start_observation = None;
@@ -926,8 +919,7 @@ impl PesAssembler {
     fn reset_with_drop(&mut self, reason: PesDropReason) {
         if self.pid.is_some()
             || !self.buf.is_empty()
-            || self.expected_len.is_some()
-            || self.unbounded_summary.is_some()
+            || self.header_summary.is_some()
         {
             self.drop_generation = self.drop_generation.saturating_add(1);
             // push内で発生する破棄は旧PESと新規PESの最大2件。各呼出し後に取り出す。
@@ -971,9 +963,7 @@ impl PesAssembler {
 
     fn take_completed(&mut self) -> Option<PesPacket> {
         let pid = self.pid?;
-        let summary = self
-            .unbounded_summary
-            .or_else(|| parse_pes_header_summary(&self.buf))?;
+        let summary = self.header_summary?;
         if let Some(expected_len) = summary.expected_len {
             if self.buf.len() < expected_len {
                 return None;
@@ -994,8 +984,7 @@ impl PesAssembler {
             return None;
         }
         payload.extend_from_slice(payload_bytes);
-        self.expected_len = None;
-        self.unbounded_summary = None;
+        self.header_summary = None;
         self.pid = None;
         self.start_observation = None;
         Some(PesPacket {

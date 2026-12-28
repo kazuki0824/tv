@@ -322,7 +322,7 @@ impl RecordEventState {
         }
     }
 
-    fn complete_pending_unbounded_header(
+    fn complete_pending_header_at_boundary(
         &mut self,
         index_start_codes: bool,
     ) -> Option<RecordPayload<'static>> {
@@ -339,9 +339,6 @@ impl RecordEventState {
         else {
             return None;
         };
-        if summary.expected_len.is_some() {
-            return None;
-        }
         let continuous_video = *previous_video_stream_id == Some(summary.stream_id);
         let end = bytes.len();
         let body = RecordPayload {
@@ -613,7 +610,7 @@ pub(crate) fn build_ts_record_event_data_from_validated(
     let mut previous_sc_indexes = Vec::new();
     if packet_view.payload_unit_start() && !packet_view.discontinuity_indicator() {
         // 次PUSIの暗号化状態によらず、前の平文PESの終端を確定する。
-        if let Some(body) = record_state.complete_pending_unbounded_header(index_start_codes) {
+        if let Some(body) = record_state.complete_pending_header_at_boundary(index_start_codes) {
             if let Some(mut pending) = record_state.take_pending_start_index() {
                 pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
                 events.push(pending);
