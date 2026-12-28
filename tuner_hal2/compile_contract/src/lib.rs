@@ -38,6 +38,7 @@ fn worker_reaper_reservation_is_opaque_single_use_contract() {
 
     type Update = WorkerRuntimeReaperGroupUpdate<u32, u32>;
     static_assertions::assert_not_impl_any!(Update: Clone, Copy);
+    let _: fn(Update, u32) -> Result<(), HalError> = Update::update;
     fn transfer_by_value(queue: &Queue, reservation: Reservation) -> Result<Update, HalError> {
         queue.enqueue_with_reservation((), reservation)
     }

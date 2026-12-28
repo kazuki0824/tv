@@ -974,6 +974,13 @@ where
             )
         })?;
         *slot = value;
+        if let Some(group) = state
+            .groups
+            .values_mut()
+            .find(|group| group.keys.contains(key))
+        {
+            group.submission_update_pending = false;
+        }
         Ok(())
     }
 
@@ -2798,6 +2805,54 @@ mod tests {
         assert_eq!(queue.pending_value(&7).unwrap(), Some(55));
         assert_eq!(queue.pending_value(&8).unwrap(), None);
         queue.release_reservation(next).unwrap();
+    }
+
+    #[test]
+    fn normal_reaper_invalidates_submission_update_after_owner_value_change() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+        let (ready_tx, ready_rx) = mpsc::sync_channel(0);
+        let (finish_tx, finish_rx) = mpsc::sync_channel(0);
+        let finish_rx = Arc::new(Mutex::new(finish_rx));
+        let queue = WorkerRuntime::start_reaper_queue(
+            1,
+            "test-normal-reaper-submission-update",
+            Arc::new(move |update: bool, pending, _| {
+                if update {
+                    pending.update_value(&7, 22).unwrap();
+                }
+                ready_tx.send(()).unwrap();
+                finish_rx.lock().unwrap().recv().unwrap();
+            }),
+        )
+        .unwrap();
+        for changed in [true, false] {
+            let reservation = queue.reserve_pending([(7u32, 11u32), (8, 11)]).unwrap();
+            let ticket = queue
+                .enqueue_with_reservation(changed, reservation)
+                .unwrap();
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                queue.pending_value(&7).unwrap(),
+                Some(if changed { 22 } else { 11 })
+            );
+            assert_eq!(queue.pending_value(&8).unwrap(), Some(11));
+            assert_eq!(ticket.update(33).is_ok(), !changed);
+            assert_eq!(
+                queue.pending_value(&7).unwrap(),
+                Some(if changed { 22 } else { 33 })
+            );
+            assert_eq!(
+                queue.pending_value(&8).unwrap(),
+                Some(if changed { 11 } else { 33 })
+            );
+            finish_tx.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while queue.pending_value(&7).unwrap().is_some() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        }
     }
 
     #[test]

@@ -4637,15 +4637,26 @@ mod tests {
         let payload = [0, 0, 1, 0xb3, 0x55];
         let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
         type MarkerCase = (u8, u8, &'static [u8], &'static [(usize, u8)], bool);
-        let cases: [MarkerCase; 14] = [
+        let cases: &[MarkerCase] = &[
             (
                 0xe0,
                 0x20,
-                &[0x04, 0, 0x04, 0, 0x04, 1],
-                &[(0, 4), (2, 4), (4, 4), (5, 1)],
+                &[0xc4, 0, 0x04, 0, 0x04, 1],
+                &[(0, 4), (0, 0x40), (0, 0x80), (2, 4), (4, 4), (5, 1)],
                 false,
             ),
-            (0xe0, 0x10, &[0x81, 0, 1], &[(0, 0x80), (2, 1)], false),
+            (0xe0, 0x20, &[0xc4, 0, 0x04, 0, 0x06, 0x57], &[], false),
+            (0xe0, 0x20, &[0xc4, 0, 0x04, 0, 0x06, 0x59], &[], true),
+            (
+                0xe0,
+                0x10,
+                &[0x80, 0, 3],
+                &[(0, 0x80), (2, 1), (2, 2)],
+                false,
+            ),
+            (0xe0, 0, &[0xff; 32], &[(0, 1)], false),
+            (0xe0, 0, &[0xff; 33], &[], true),
+            (0xe0, 0x01, &[0x0f, 0x81, 0xff, 0xff], &[(3, 1)], false),
             (0xe0, 0x04, &[0x80], &[(0, 0x80)], false),
             (
                 0xe0,
@@ -4684,7 +4695,7 @@ mod tests {
             (0xe0, 0x01, &[0x0f, 0x81, 0xfe, 0xf1, 0, 1, 0, 1], &[], true),
             (0xe0, 0x01, &[0x0f, 0x85, 0xfe, 0xf1, 0, 1, 0], &[], true),
         ];
-        for (stream_id, flag, valid, mutations, malformed) in cases {
+        for &(stream_id, flag, valid, mutations, malformed) in cases {
             for mutation in std::iter::once(None).chain(mutations.iter().copied().map(Some)) {
                 let invalid = malformed || mutation.is_some();
                 let mut optional = pts_field(90_000).to_vec();
@@ -4721,7 +4732,7 @@ mod tests {
                                         tpid: Some(0x100),
                                         raw: false,
                                         record_index: (id == 74).then_some(RecordIndexSettings {
-                                            ts_index_mask: 0,
+                                            ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
                                             sc_index_type: RECORD_SC_TYPE_SC,
                                             sc_index_mask: 1 << 3,
                                         }),
@@ -4805,8 +4816,23 @@ mod tests {
                             expected.concat()
                         );
                         assert_eq!(optional_error, invalid);
-                        assert_eq!(indices.len(), usize::from(!invalid));
-                        if let Some(index) = indices.first() {
+                        let starts: Vec<_> = indices
+                            .iter()
+                            .filter(|index| {
+                                index.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START
+                            })
+                            .collect();
+                        assert_eq!(starts.len(), 1 + usize::from(prior));
+                        assert_eq!(
+                            starts.last().unwrap().pts,
+                            if invalid { -1 } else { 90_000 }
+                        );
+                        let sequence: Vec<_> = indices
+                            .iter()
+                            .filter(|index| index.ts_index_mask == 0)
+                            .collect();
+                        assert_eq!(sequence.len(), usize::from(!invalid));
+                        if let Some(index) = sequence.first() {
                             assert_eq!(index.pts, 90_000);
                             assert_eq!(index.sc_index_mask_bits, 1 << 3);
                         }

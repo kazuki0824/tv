@@ -180,12 +180,18 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
             // H.222.0 表2-21の必須マーカーを長さの検査と同じ位置で確認する。
             let markers_valid = match flag {
                 0x20 => {
-                    field[0] & 0x04 != 0
+                    field[0] & 0xc0 == 0xc0
+                        && field[0] & 0x04 != 0
                         && field[2] & 0x04 != 0
                         && field[4] & 0x04 != 0
                         && field[5] & 0x01 != 0
+                        && ((u16::from(field[4] & 0x03) << 7) | u16::from(field[5] >> 1)) < 300
                 }
-                0x10 => field[0] & 0x80 != 0 && field[2] & 0x01 != 0,
+                0x10 => {
+                    field[0] & 0x80 != 0
+                        && field[2] & 0x01 != 0
+                        && (field[0] & 0x7f != 0 || field[1] != 0 || field[2] & 0xfe != 0)
+                }
                 0x04 => field[0] & 0x80 != 0,
                 _ => true,
             };
@@ -195,7 +201,7 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
         }
     }
     if (flags2 & 0x01) == 0 {
-        return Some(false);
+        return valid_pes_stuffing(&optional_header[cursor..]).then_some(false);
     }
 
     let extension_flags = *optional_header.get(cursor)?;
@@ -262,7 +268,12 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
             return None;
         }
     }
-    Some(is_private_data)
+    valid_pes_stuffing(&optional_header[cursor..]).then_some(is_private_data)
+}
+
+fn valid_pes_stuffing(bytes: &[u8]) -> bool {
+    // H.222.0 §2.4.3.7: 外側のPESヘッダーのstuffing_byteは最大32個の0xff。
+    bytes.len() <= 32 && bytes.iter().all(|&byte| byte == 0xff)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
