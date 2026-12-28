@@ -1074,6 +1074,20 @@ impl DemuxRuntime {
         self.pcr_clock_anchor_store.commit_invalidation(prepared);
     }
 
+    fn invalidate_pcr_clock_anchors_after_filter_stop(&mut self, filter_id: i32) {
+        self.invalidate_pcr_clock_anchor(filter_id);
+        let mut downstream = self.source_filter_downstream_ids(filter_id);
+        while let Some(sink_id) = downstream.pop() {
+            match self.filters.get(&sink_id).map(FilterRuntime::open_kind) {
+                Some(PipelineOpenKind::Pcr) => self.invalidate_pcr_clock_anchor(sink_id),
+                Some(PipelineOpenKind::Raw) => {
+                    downstream.extend(self.source_filter_downstream_ids(sink_id));
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn invalidate_all_pcr_clock_anchors(&mut self) {
         let prepared = self.pcr_clock_anchor_store.prepare_invalidate_all();
         self.pcr_clock_anchor_store.commit_invalidation(prepared);
@@ -2514,7 +2528,7 @@ impl DemuxRuntime {
                     FilterRuntimeOperationSkipReason::StopPreservesQueue,
                 );
                 filter.mark_stopped();
-                self.invalidate_pcr_clock_anchor(filter_id);
+                self.invalidate_pcr_clock_anchors_after_filter_stop(filter_id);
                 report.succeeded(FilterRuntimeOperationStep::MarkStopped);
                 report.finish(FilterRuntimeOperationOutcome::Committed);
                 (report, Ok(()))
@@ -3858,12 +3872,14 @@ impl DemuxRuntime {
     fn source_filter_downstream_ids(&self, source_filter_id: i32) -> Vec<i32> {
         self.filters
             .values()
-            .filter_map(|filter| match filter.snapshot().source {
-                FilterSource::SourceFilter {
-                    source_filter_id: stored_source_filter_id,
-                    ..
-                } if stored_source_filter_id == source_filter_id => Some(filter.filter_id()),
-                _ => None,
+            .filter_map(|filter| {
+                filter
+                    .pipeline_view()
+                    .source_filter
+                    .is_some_and(|(stored_source_filter_id, _)| {
+                        stored_source_filter_id == source_filter_id
+                    })
+                    .then_some(filter.filter_id())
             })
             .collect()
     }
@@ -4438,7 +4454,11 @@ impl DemuxRuntime {
                 source_filter_generation,
             },
         };
-        let mut report = self.pipeline.push_validated_ts_packet(validated, kind);
+        let mut report = if forwarded {
+            self.pipeline.push_validated_ts_packet(validated, kind)
+        } else {
+            self.pipeline.observe_unforwarded_ts_packet(validated, kind)
+        };
         if report.accepted_packets == 0 {
             return report;
         }
@@ -4483,23 +4503,7 @@ impl DemuxRuntime {
             }
         }
         if !forwarded {
-            // TS Rawの停止は子filterを停止させない。未配送の時計入力も使用しない。
-            if missed_payload || (!repeated && validated.view().pcr_base_90khz().is_some()) {
-                let targets: Vec<_> = self
-                    .filters
-                    .values()
-                    .filter_map(|filter| {
-                        (filter.snapshot().open_type == FilterOpenType::TsPcr
-                            && filter
-                                .pipeline_view()
-                                .accepts_packet_pid_from_origin(validated.pid(), origin))
-                        .then_some(filter.filter_id())
-                    })
-                    .collect();
-                for filter_id in targets {
-                    self.invalidate_pcr_clock_anchor(filter_id);
-                }
-            }
+            // 時計基準は上流のstop確定時に失効済み。未配送のPCRは観測しない。
             // 観測だけの下流originについて配送の診断やeventは公開しない。
             let mut skipped = PipelineReport::default();
             self.propagate_raw_source_input(
@@ -4708,17 +4712,24 @@ impl DemuxRuntime {
             })
             .collect();
         for (source_filter_id, source_filter_generation, source_started) in sources {
-            let source_forwarded = source_started && report.delivery_actions.iter().any(|action| {
-                matches!(action, PipelineDeliveryAction::RawPacket { filter_id } if *filter_id == source_filter_id)
-            });
-            let has_downstream = self.filters.values().any(|filter| {
-                let view = filter.pipeline_view();
-                (view.started || filter.state() == FilterRuntimeState::Stopped)
-                    && view.source_filter == Some((source_filter_id, source_filter_generation))
-            });
-            if !has_downstream || !propagated_source_filters.insert(source_filter_id) {
+            let has_downstream = |started_only| {
+                self.filters.values().any(|filter| {
+                    let view = filter.pipeline_view();
+                    (view.started
+                        || (!started_only && filter.state() == FilterRuntimeState::Stopped))
+                        && view.source_filter == Some((source_filter_id, source_filter_generation))
+                })
+            };
+            let has_started_downstream = has_downstream(true);
+            if (!has_started_downstream && !has_downstream(false))
+                || !propagated_source_filters.insert(source_filter_id)
+            {
                 continue;
             }
+            let source_forwarded = has_started_downstream && source_started
+                && report.delivery_actions.iter().any(|action| {
+                    matches!(action, PipelineDeliveryAction::RawPacket { filter_id } if *filter_id == source_filter_id)
+                });
             let downstream = self.push_validated_ts_packet_from_origin_inner(
                 validated,
                 TsInputOrigin::SourceFilter {

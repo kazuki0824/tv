@@ -1022,7 +1022,7 @@ impl PacketPipeline {
                 return Self::malformed_ts_packet_report(reason);
             }
         };
-        self.accept_validated_ts_packet(&validated, kind)
+        self.accept_validated_ts_packet(&validated, kind, true)
     }
 
     pub(crate) fn push_validated_ts_packet(
@@ -1030,13 +1030,22 @@ impl PacketPipeline {
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
     ) -> PipelineReport {
-        self.accept_validated_ts_packet(validated, kind)
+        self.accept_validated_ts_packet(validated, kind, true)
+    }
+
+    pub(crate) fn observe_unforwarded_ts_packet(
+        &mut self,
+        validated: &ValidatedTsPacket<'_>,
+        kind: PipelineInputKind,
+    ) -> PipelineReport {
+        self.accept_validated_ts_packet(validated, kind, false)
     }
 
     fn accept_validated_ts_packet(
         &mut self,
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
+        publish_diagnostics: bool,
     ) -> PipelineReport {
         let mut report = PipelineReport::default();
         let origin = match kind {
@@ -1067,13 +1076,15 @@ impl PacketPipeline {
         // Nullパケットは詰め物であり、サービスの連続性系列には属さない。Raw/Recordへの配送は維持する。
         let null_packet = pid.to_i32_for_aidl_boundary() == 0x1fff;
         if view.transport_error_indicator {
-            self.diagnostic_counters.note_tei();
+            if publish_diagnostics {
+                self.diagnostic_counters.note_tei();
+                report
+                    .diagnostics
+                    .push(PipelineDiagnostic::TeiAssemblySuppressed { pid });
+            }
             report
                 .assembly_suppression_reasons
                 .push(PipelineAssemblySuppressionReason::TransportErrorIndicator);
-            report
-                .diagnostics
-                .push(PipelineDiagnostic::TeiAssemblySuppressed { pid });
         }
         let repeated_boundary = view.discontinuity_indicator
             && view.payload.is_some()
@@ -1082,10 +1093,12 @@ impl PacketPipeline {
                 .get(&origin)
                 .is_some_and(|state| state.inner.is_duplicate(pid, validated.packet_bytes()));
         if view.discontinuity_indicator && !null_packet && !repeated_boundary {
-            self.diagnostic_counters.note_continuity_discontinuity();
-            report
-                .diagnostics
-                .push(PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { pid, origin });
+            if publish_diagnostics {
+                self.diagnostic_counters.note_continuity_discontinuity();
+                report
+                    .diagnostics
+                    .push(PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { pid, origin });
+            }
             self.reset_continuity_pid(origin, pid);
             self.reset_assembly_for_origin_pid(origin, pid);
         }
@@ -1105,7 +1118,12 @@ impl PacketPipeline {
             crate::ts_core::ContinuityOutcome::Duplicate
                 | crate::ts_core::ContinuityOutcome::DuplicatePcrUpdated
         ) {
-            self.diagnostic_counters.note_duplicate();
+            if publish_diagnostics {
+                self.diagnostic_counters.note_duplicate();
+                report
+                    .diagnostics
+                    .push(PipelineDiagnostic::DuplicatePacketAssemblySuppressed { pid });
+            }
             report.assembly_suppression_reasons.push(
                 if continuity == crate::ts_core::ContinuityOutcome::Duplicate {
                     PipelineAssemblySuppressionReason::DuplicatePacket
@@ -1113,27 +1131,31 @@ impl PacketPipeline {
                     PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
                 },
             );
-            report
-                .diagnostics
-                .push(PipelineDiagnostic::DuplicatePacketAssemblySuppressed { pid });
         }
         if matches!(
             continuity,
             crate::ts_core::ContinuityOutcome::CounterCollision
         ) {
-            self.diagnostic_counters.note_continuity_discontinuity();
+            if publish_diagnostics {
+                self.diagnostic_counters.note_continuity_discontinuity();
+                report.diagnostics.push(
+                    PipelineDiagnostic::ContinuityCounterCollisionAssemblySuppressed {
+                        pid,
+                        origin,
+                    },
+                );
+            }
             report
                 .assembly_suppression_reasons
                 .push(PipelineAssemblySuppressionReason::ContinuityCounterCollision);
-            report.diagnostics.push(
-                PipelineDiagnostic::ContinuityCounterCollisionAssemblySuppressed { pid, origin },
-            );
         }
         if matches!(continuity, crate::ts_core::ContinuityOutcome::Discontinuity) {
-            self.diagnostic_counters.note_continuity_discontinuity();
-            report
-                .diagnostics
-                .push(PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { pid, origin });
+            if publish_diagnostics {
+                self.diagnostic_counters.note_continuity_discontinuity();
+                report
+                    .diagnostics
+                    .push(PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { pid, origin });
+            }
         }
         if matches!(
             continuity,
@@ -1146,9 +1168,11 @@ impl PacketPipeline {
             report
                 .assembly_suppression_reasons
                 .push(PipelineAssemblySuppressionReason::NoPayload);
-            report
-                .diagnostics
-                .push(PipelineDiagnostic::NoPayloadAssemblySuppressed { pid });
+            if publish_diagnostics {
+                report
+                    .diagnostics
+                    .push(PipelineDiagnostic::NoPayloadAssemblySuppressed { pid });
+            }
         }
         report.accepted_packets += 1;
         report
