@@ -4,7 +4,7 @@
 
 use super::bitstream::{nal_to_rbsp, BitReader};
 use crate::packet_pipeline::{PacketPid, ValidatedTsPacket};
-use crate::ts_core::{parse_pes_header_at_boundary, PesHeaderParseStatus};
+use crate::ts_core::{parse_pes_header_at_boundary, PesHeaderParseStatus, PesHeaderSummary};
 use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +67,7 @@ struct RecordPayload<'a> {
     bytes: &'a [u8],
     offset: u64,
     pts: Option<i64>,
+    held_body: Option<PositionedByte>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -137,23 +138,6 @@ impl RecordEventState {
         payload_offset: u64,
         index_start_codes: bool,
     ) -> RecordPayload<'a> {
-        self.observe_pes_payload(
-            payload,
-            payload_unit_start,
-            payload_offset,
-            index_start_codes,
-            false,
-        )
-    }
-
-    fn observe_pes_payload<'a>(
-        &mut self,
-        payload: &'a [u8],
-        payload_unit_start: bool,
-        payload_offset: u64,
-        index_start_codes: bool,
-        end_of_packet: bool,
-    ) -> RecordPayload<'a> {
         if payload_unit_start {
             // 完結した同一映像streamのESだけを次の妥当なPESへ連結できる。
             let previous_video_stream_id = match self.payload_state {
@@ -181,6 +165,7 @@ impl RecordEventState {
             },
             offset: payload_offset + start as u64,
             pts,
+            held_body: None,
         };
         match &mut self.payload_state {
             PayloadState::Raw => body(0, payload.len(), None),
@@ -231,7 +216,7 @@ impl RecordEventState {
                     self.payload_state = PayloadState::Raw;
                     return body(0, payload.len(), None);
                 }
-                match parse_pes_header_at_boundary(input, end_of_packet) {
+                match parse_pes_header_at_boundary(input, false) {
                     PesHeaderParseStatus::Incomplete => {
                         for (index, position) in first_offsets
                             .iter_mut()
@@ -265,56 +250,114 @@ impl RecordEventState {
                                 offset: *last_offset,
                             });
                         let body_start = summary.payload_offset.saturating_sub(prior_len);
-                        self.payload_state = PayloadState::Pes {
-                            stream_id: summary.stream_id,
-                            remaining: summary.expected_len.map(|length| length - end),
-                        };
-                        let pts = summary.pts_90khz.map(|pts| pts as i64);
-                        if !continuous_video {
-                            self.reset_sc_state();
-                        }
-                        if index_start_codes {
-                            let anchor = AccessUnitPts {
-                                pts,
-                                boundary_seen: false,
-                                body_offset: held_body
-                                    .map_or(payload_offset + body_start as u64, |byte| byte.offset),
-                            };
-                            // 既にPESのPTSを消費していても、旧本文の未分類prefixに新PTSを流用しない。
-                            if self.sc_pts_anchor.is_none() {
-                                self.sc_pts_anchor =
-                                    self.sc_prefix_carry.first().map(|first| AccessUnitPts {
-                                        pts: None,
-                                        boundary_seen: false,
-                                        body_offset: first.offset,
-                                    });
-                            }
-                            // 未分類prefixが直前PESで始まった場合は、それ以前の未確認時刻を継承しない。
-                            if self.next_sc_pts_anchor.is_some_and(|next| {
-                                self.sc_prefix_carry
-                                    .first()
-                                    .is_some_and(|first| first.offset >= next.body_offset)
-                            }) && !self.sc_pts_anchor.is_some_and(|old| old.boundary_seen)
-                            {
-                                self.sc_pts_anchor = self.next_sc_pts_anchor.take();
-                            }
-                            // 旧AUの開始根拠または未分類のES先頭があるときだけ旧候補を保持する。
-                            let keep_previous = self.sc_pts_anchor.is_some_and(|previous| {
-                                previous.boundary_seen || !self.sc_prefix_carry.is_empty()
-                            });
-                            if keep_previous {
-                                self.next_sc_pts_anchor = Some(anchor);
-                            } else {
-                                self.sc_pts_anchor = Some(anchor);
-                                self.next_sc_pts_anchor = None;
-                            }
-                            self.sc_prefix_carry.extend(held_body);
-                        }
-                        body(body_start, end.saturating_sub(prior_len), pts)
+                        let mut result = body(
+                            body_start,
+                            end.saturating_sub(prior_len),
+                            summary.pts_90khz.map(|pts| pts as i64),
+                        );
+                        result.held_body = held_body.filter(|_| index_start_codes);
+                        self.apply_pes_summary(
+                            summary,
+                            end,
+                            continuous_video,
+                            &result,
+                            index_start_codes,
+                        );
+                        result
                     }
                 }
             }
         }
+    }
+
+    fn apply_pes_summary(
+        &mut self,
+        summary: PesHeaderSummary,
+        end: usize,
+        continuous_video: bool,
+        body: &RecordPayload<'_>,
+        index_start_codes: bool,
+    ) {
+        self.payload_state = PayloadState::Pes {
+            stream_id: summary.stream_id,
+            remaining: summary.expected_len.map(|length| length - end),
+        };
+        let pts = body.pts;
+        if !continuous_video {
+            self.reset_sc_state();
+        }
+        if index_start_codes {
+            let anchor = AccessUnitPts {
+                pts,
+                boundary_seen: false,
+                body_offset: body.held_body.map_or(body.offset, |byte| byte.offset),
+            };
+            // 既にPESのPTSを消費していても、旧本文の未分類prefixに新PTSを流用しない。
+            if self.sc_pts_anchor.is_none() {
+                self.sc_pts_anchor = self.sc_prefix_carry.first().map(|first| AccessUnitPts {
+                    pts: None,
+                    boundary_seen: false,
+                    body_offset: first.offset,
+                });
+            }
+            // 未分類prefixが直前PESで始まった場合は、それ以前の未確認時刻を継承しない。
+            if self.next_sc_pts_anchor.is_some_and(|next| {
+                self.sc_prefix_carry
+                    .first()
+                    .is_some_and(|first| first.offset >= next.body_offset)
+            }) && !self.sc_pts_anchor.is_some_and(|old| old.boundary_seen)
+            {
+                self.sc_pts_anchor = self.next_sc_pts_anchor.take();
+            }
+            // 旧AUの開始根拠または未分類のES先頭があるときだけ旧候補を保持する。
+            let keep_previous = self
+                .sc_pts_anchor
+                .is_some_and(|previous| previous.boundary_seen || !self.sc_prefix_carry.is_empty());
+            if keep_previous {
+                self.next_sc_pts_anchor = Some(anchor);
+            } else {
+                self.sc_pts_anchor = Some(anchor);
+                self.next_sc_pts_anchor = None;
+            }
+        }
+    }
+
+    fn complete_pending_unbounded_header(
+        &mut self,
+        index_start_codes: bool,
+    ) -> Option<RecordPayload<'static>> {
+        let PayloadState::Header {
+            bytes,
+            last_offset,
+            previous_video_stream_id,
+            ..
+        } = &self.payload_state
+        else {
+            return None;
+        };
+        let PesHeaderParseStatus::Complete(summary) = parse_pes_header_at_boundary(bytes, true)
+        else {
+            return None;
+        };
+        if summary.expected_len.is_some() {
+            return None;
+        }
+        let continuous_video = *previous_video_stream_id == Some(summary.stream_id);
+        let end = bytes.len();
+        let body = RecordPayload {
+            bytes: &[],
+            offset: *last_offset,
+            pts: summary.pts_90khz.map(|pts| pts as i64),
+            held_body: bytes
+                .get(summary.payload_offset)
+                .filter(|_| index_start_codes)
+                .map(|&value| PositionedByte {
+                    value,
+                    offset: *last_offset,
+                }),
+        };
+        self.apply_pes_summary(summary, end, continuous_video, &body, index_start_codes);
+        Some(body)
     }
 
     fn scan_start_codes(
@@ -323,10 +366,13 @@ impl RecordEventState {
         sc_index_type: i32,
         configured_mask: i32,
     ) -> Vec<(u64, Option<i64>, RecordStartCodeInfo)> {
-        if sc_index_type == RECORD_SC_TYPE_NONE || configured_mask == 0 || payload.bytes.is_empty()
+        if sc_index_type == RECORD_SC_TYPE_NONE
+            || configured_mask == 0
+            || (payload.bytes.is_empty() && payload.held_body.is_none())
         {
             return Vec::new();
         }
+        self.sc_prefix_carry.extend(payload.held_body);
         let carry = std::mem::take(&mut self.sc_prefix_carry);
         let combined;
         let bytes = if carry.is_empty() {
@@ -562,24 +608,21 @@ pub(crate) fn build_ts_record_event_data_from_validated(
     }
     let packet_payload = packet_view.payload().unwrap_or(&[]);
     let mut events = Vec::new();
+    let index_start_codes =
+        sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0;
+    let mut sc_indexes = Vec::new();
     if packet_view.payload_unit_start() && !packet_view.discontinuity_indicator() {
-        // 次PUSIの暗号化状態によらず、前の平文PESの終端を確定する。後続payloadは解析しない。
-        if let PayloadState::Header { ref bytes, .. } = record_state.payload_state {
-            if matches!(parse_pes_header_at_boundary(bytes, true),
-                PesHeaderParseStatus::Complete(summary) if summary.expected_len.is_none())
-            {
-                let body = record_state.observe_pes_payload(
-                    &[],
-                    false,
-                    cumulative_bytes,
-                    sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0,
-                    true,
-                );
-                if let Some(mut pending) = record_state.take_pending_start_index() {
-                    pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
-                    events.push(pending);
-                }
+        // 次PUSIの暗号化状態によらず、前の平文PESの終端を確定する。
+        if let Some(body) = record_state.complete_pending_unbounded_header(index_start_codes) {
+            if let Some(mut pending) = record_state.take_pending_start_index() {
+                pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
+                events.push(pending);
             }
+            sc_indexes.extend(record_state.scan_start_codes(
+                body,
+                sc_index_type,
+                configured_sc_index_mask_bits,
+            ));
         }
     }
     if packet_view.payload_unit_start()
@@ -642,7 +685,7 @@ pub(crate) fn build_ts_record_event_data_from_validated(
         }
         _ => {}
     }
-    let (pts, sc_indexes) = if packet_view.scrambling_control() == 0 {
+    let pts = if packet_view.scrambling_control() == 0 {
         let payload_offset = cumulative_bytes + (TS_PACKET_SIZE - packet_payload.len()) as u64;
         let es_payload = record_state.observe_payload(
             packet_payload,
@@ -650,13 +693,15 @@ pub(crate) fn build_ts_record_event_data_from_validated(
             payload_offset,
             sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0,
         );
-        (
-            es_payload.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
-            record_state.scan_start_codes(es_payload, sc_index_type, configured_sc_index_mask_bits),
-        )
+        sc_indexes.extend(record_state.scan_start_codes(
+            es_payload,
+            sc_index_type,
+            configured_sc_index_mask_bits,
+        ));
+        es_payload.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT)
     } else {
         record_state.reset_payload_state();
-        (RECORD_INDEX_PTS_ABSENT, Vec::new())
+        RECORD_INDEX_PTS_ABSENT
     };
     // ヘッダーの確定PTSは開始TSの索引に戻し、現在の継続TSには付けない。
     let header_pending = matches!(record_state.payload_state, PayloadState::Header { .. });

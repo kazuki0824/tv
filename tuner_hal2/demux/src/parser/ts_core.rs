@@ -239,7 +239,6 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
     }
     // 同一packの構文だけを検査し、再多重化のための値や過去のpack状態は保持しない。
     let mut entries = &rest[12..];
-    const AUXILIARY_VIDEO_EXTENSIONS: std::ops::RangeInclusive<usize> = 0x10..=0x1f;
     let mut seen = [false; 256];
     let mut seen_extended = [false; 128];
     while let Some(&stream_id) = entries.first() {
@@ -299,6 +298,18 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
     true
 }
 
+const AUXILIARY_VIDEO_EXTENSIONS: std::ops::RangeInclusive<usize> = 0x10..=0x1f;
+
+fn valid_video_trick_mode(field: u8) -> bool {
+    // H.222.0 表2-21/24
+    match field >> 5 {
+        0b010 => field & 7 == 7,
+        0b001 | 0b100 => field & 0x1f != 0,
+        0b101..=0b111 => field & 0x1f == 0x1f,
+        _ => true,
+    }
+}
+
 fn pes_private_data_range(
     stream_id: u8,
     flags2: u8,
@@ -312,6 +323,8 @@ fn pes_private_data_range(
     };
     advance_optional_field(&mut cursor, 0, optional_header.len())?;
 
+    let mut trick_mode = None;
+    let mut video = (0xe0..=0xef).contains(&stream_id);
     for (flag, length) in [(0x20, 6), (0x10, 3), (0x08, 1), (0x04, 1), (0x02, 2)] {
         if (flags2 & flag) != 0 {
             let start = cursor;
@@ -332,12 +345,10 @@ fn pes_private_data_range(
                         && field[2] & 0x01 != 0
                         && (field[0] & 0x7f != 0 || field[1] != 0 || field[2] & 0xfe != 0)
                 }
-                // 表2-21/24: 映像のfreeze_frame予約値とslow motion/reverseの反復回数。
-                0x08 if (0xe0..=0xef).contains(&stream_id) => match field[0] >> 5 {
-                    0b010 => field[0] & 7 == 7,
-                    0b001 | 0b100 => field[0] & 0x1f != 0,
-                    _ => true,
-                },
+                0x08 => {
+                    trick_mode = Some(field[0]);
+                    true
+                }
                 0x04 => field[0] & 0x80 != 0,
                 _ => true,
             };
@@ -347,7 +358,9 @@ fn pes_private_data_range(
         }
     }
     if (flags2 & 0x01) == 0 {
-        return valid_pes_stuffing(&optional_header[cursor..]).then_some(None);
+        return (valid_pes_stuffing(&optional_header[cursor..])
+            && (!video || trick_mode.map_or(true, valid_video_trick_mode)))
+        .then_some(None);
     }
 
     let extension_flags = *optional_header.get(cursor)?;
@@ -418,12 +431,16 @@ fn pes_private_data_range(
             }
         } else if stream_id != 0xfd {
             return None;
+        } else {
+            video = AUXILIARY_VIDEO_EXTENSIONS.contains(&usize::from(selector));
         }
         if extension[used..].iter().any(|&byte| byte != 0xff) {
             return None;
         }
     }
-    valid_pes_stuffing(&optional_header[cursor..]).then_some(private_data)
+    (valid_pes_stuffing(&optional_header[cursor..])
+        && (!video || trick_mode.map_or(true, valid_video_trick_mode)))
+    .then_some(private_data)
 }
 
 fn valid_pes_stuffing(bytes: &[u8]) -> bool {
@@ -835,7 +852,7 @@ impl PesAssembler {
             }
             self.buf.extend_from_slice(payload);
         }
-        if self.expected_len.is_none() {
+        if self.expected_len.is_none() && self.unbounded_summary.is_none() {
             match parse_pes_header_status(&self.buf) {
                 PesHeaderParseStatus::Complete(summary) => {
                     self.expected_len = summary.expected_len;
@@ -941,7 +958,9 @@ impl PesAssembler {
 
     fn take_completed(&mut self) -> Option<PesPacket> {
         let pid = self.pid?;
-        let summary = parse_pes_header_summary(&self.buf).or(self.unbounded_summary)?;
+        let summary = self
+            .unbounded_summary
+            .or_else(|| parse_pes_header_summary(&self.buf))?;
         if let Some(expected_len) = summary.expected_len {
             if self.buf.len() < expected_len {
                 return None;
@@ -1457,6 +1476,28 @@ mod pes_optional_header_contract_tests {
 #[cfg(test)]
 mod pes_boundary_tests {
     use super::{packet_pid_for_test, PesAssembler, PesDropReason};
+
+    #[test]
+    fn unbounded_pes_with_pack_header_preserves_long_payload() {
+        let pid = packet_pid_for_test(0x100);
+        let mut first = vec![
+            0, 0, 1, 0xe0, 0, 0, 0x80, 1, 16, 0x4e, 14, 0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0,
+            7, 0xf8,
+        ];
+        first.resize(184, 0x55);
+        let continuation = [0x55; 184];
+        let next = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
+        let mut assembler = PesAssembler::default();
+        assert!(assembler.push(pid, true, &first).is_empty());
+        for _ in 1..1000 {
+            assert!(assembler.push(pid, false, &continuation).is_empty());
+        }
+        first.resize(184_000, 0x55);
+        let packets = assembler.push(pid, true, &next);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].raw_bytes, first);
+        assert_eq!(packets[1].raw_bytes, next);
+    }
 
     #[test]
     fn invalid_or_other_pid_start_does_not_complete_unbounded_pes() {

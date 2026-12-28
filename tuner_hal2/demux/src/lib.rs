@@ -4996,6 +4996,16 @@ mod tests {
             ),
             (0xe0, 0x08, &[0x21], &[(0, 1)], false),
             (0xe0, 0x08, &[0x81], &[(0, 1)], false),
+            (0xe0, 0x08, &[0xbf], &[(0, 1)], false),
+            (0xe0, 0x08, &[0xdf], &[(0, 1)], false),
+            (0xe0, 0x08, &[0xff], &[(0, 1)], false),
+            (0xe0, 0x08, &[0x10], &[], false),
+            (0xe0, 0x08, &[0x70], &[], false),
+            (0xfd, 0x09, &[0x21, 0x0f, 0x81, 0x10], &[(0, 1)], false),
+            (0xfd, 0x09, &[0x81, 0x0f, 0x81, 0x1f], &[(0, 1)], false),
+            (0xfd, 0x09, &[0x57, 0x0f, 0x81, 0x10], &[(0, 1)], false),
+            (0xfd, 0x09, &[0xbf, 0x0f, 0x81, 0x1f], &[(0, 1)], false),
+            (0xfd, 0x09, &[0x20, 0x0f, 0x81, 0x00], &[], false),
             (0xc0, 0x08, &[0x20], &[], false),
             (0xc0, 0x08, &[0x80], &[], false),
             (0xc0, 0x08, &[0x50], &[], false),
@@ -5237,7 +5247,7 @@ mod tests {
                 ];
                 pes.extend_from_slice(&optional);
                 pes.extend_from_slice(&payload);
-                let splits = if flag == 0x08 {
+                let splits = if flag & 0x08 != 0 {
                     std::iter::once(None)
                         .chain((1..pes.len()).map(Some))
                         .collect::<Vec<_>>()
@@ -5669,6 +5679,66 @@ mod tests {
                             vec![]
                         }
                     );
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                        input.concat()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn completed_clear_video_index_is_emitted_before_next_pes() {
+        let origin = TsInputOrigin::frontend(1);
+        let mut first = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5];
+        first.extend_from_slice(&pts_field(90_000));
+        first.extend_from_slice(&[0, 0, 1, 0x26, 1]);
+        for bounded in [false, true] {
+            for stream_id in [0xe0, 0xe1] {
+                for scrambling in [0, 2, 3] {
+                    let mut short = vec![
+                        0,
+                        0,
+                        1,
+                        0xe0,
+                        0,
+                        if bounded { 21 } else { 0 },
+                        0x80,
+                        1,
+                        17,
+                        0x8e,
+                    ];
+                    short.extend_from_slice(&[0x55; 15]);
+                    short.extend_from_slice(&[0, 0]);
+                    let next = [0, 0, 1, stream_id, 0, 4, 0x80, 0, 0, 0x55];
+                    let mut third = exact_pes_ts(0x100, 2, true, false, &next);
+                    third[3] |= scrambling << 6;
+                    let input = [
+                        exact_pes_ts(0x100, 0, true, false, &first),
+                        exact_pes_ts(0x100, 1, true, false, &short),
+                        third,
+                    ];
+                    let mut demux =
+                        pusi_record_demux(None, RECORD_SC_TYPE_SC_HEVC, HEVC_SC_IDR_W_RADL);
+                    let mut indexes = Vec::new();
+                    for ts in &input {
+                        for event in demux
+                            .push_ts_packet_from_origin(ts, origin)
+                            .generated_events
+                        {
+                            if let PipelineGeneratedEvent::RecordIndex {
+                                filter_id: 74,
+                                data,
+                            } = event
+                            {
+                                if data.sc_index_mask_bits == HEVC_SC_IDR_W_RADL {
+                                    indexes.push((data.byte_number, data.pts));
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(indexes, vec![(183, -1)]);
                     assert_eq!(
                         demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
                         input.concat()
