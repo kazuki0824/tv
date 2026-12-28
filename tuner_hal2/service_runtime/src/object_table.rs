@@ -1470,7 +1470,7 @@ mod qg_object_lifecycle_tests {
 
     #[test]
     fn valid_product_capacity_can_be_saturated_by_closed_old_generations() {
-        // public同時使用数82は「終了済みなのにreaper予約groupがまだ返却されていない」
+        // 公開同時使用数は「終了済みなのにreaper予約groupがまだ返却されていない」
         // 旧世代を数えない。runner完了→release_groupの間に再open/再closeすると
         // 旧generationの予約と新generationのcloseが同時に存在する。
         use crate::worker_runtime::WorkerRuntime;
@@ -1478,7 +1478,7 @@ mod qg_object_lifecycle_tests {
         let snapshot = crate::CapabilitySnapshot::product_default();
         snapshot.validate_dependency_closures().unwrap();
         let capacity = snapshot.cleanup_reaper_capacity;
-        assert_eq!(capacity, 176);
+        assert_eq!(capacity, 204);
         let queue = WorkerRuntime::start_reaper_queue::<
             (AidlObjectId, AidlObjectGeneration),
             CleanupStep,
@@ -1533,8 +1533,8 @@ mod qg_object_lifecycle_tests {
             // 一時停止したスケジューリングを予約handle保持で再現する。
             delayed_release.push(pending);
         }
-        // objectは常に1つしかLive/Closingではないが、古い世代の予約は176件。
-        // 公開object数82 * 2を、live数だけの推定では上限証明できない。
+        // objectは常に1つしかLive/Closingではないが、古い世代の予約は204件。
+        // Frontendなしの公開object数96 * 2を、live数だけの推定では上限証明できない。
         let overflow = queue
             .reserve_pending([(
                 (object_id, AidlObjectGeneration((capacity + 1) as u64)),
