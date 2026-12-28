@@ -4502,10 +4502,9 @@ impl DemuxRuntime {
                     crate::packet_pipeline::PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
                 )
             });
-        let missed_payload = (validated.view().payload().is_some()
-            || validated.discontinuity_indicator()
-            || validated.view().transport_error_indicator())
-            && !repeated;
+        let missed_payload = validated.view().transport_error_indicator()
+            || ((validated.view().payload().is_some() || validated.discontinuity_indicator())
+                && !repeated);
         if missed_payload {
             for (filter_id, filter) in &mut self.filters {
                 if (filter.state() == FilterRuntimeState::Stopped
@@ -5223,13 +5222,16 @@ impl DemuxRuntime {
         }
 
         // 索引は実際に連続してcommitした入力だけを連結する。
-        if packet.view().payload().is_some() || packet.discontinuity_indicator() {
-            for (filter_id, (_, mode)) in record_index_plan {
-                if *mode != RecordIndexCommitMode::AdvanceOnly
-                    && !committed_permits.contains_key(filter_id)
-                {
-                    self.pipeline.reset_record_index_partial_state(*filter_id);
+        for (filter_id, (_, mode)) in record_index_plan {
+            let missed_boundary = match mode {
+                RecordIndexCommitMode::ResetThenParse | RecordIndexCommitMode::ResetAndAdvance => {
+                    true
                 }
+                RecordIndexCommitMode::Parse => packet.view().payload().is_some(),
+                RecordIndexCommitMode::AdvanceOnly => false,
+            };
+            if missed_boundary && !committed_permits.contains_key(filter_id) {
+                self.pipeline.reset_record_index_partial_state(*filter_id);
             }
         }
 
