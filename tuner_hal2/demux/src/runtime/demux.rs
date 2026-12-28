@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use maleicacid_tuner_hal2_common::{FmqFailureKind, TS_PACKET_SIZE};
+use maleicacid_tuner_hal2_common::{FirstErrorCollector, FmqFailureKind, TS_PACKET_SIZE};
 use maleicacid_tuner_hal2_control_core::{FmqDeliveryAction, FmqDeliveryTxn, FmqObjectKind};
 
 use crate::av::{
@@ -1137,12 +1137,13 @@ impl DemuxRuntime {
         generation: u64,
         direct_downstreams_reset_separately: bool,
     ) -> Result<(), DemuxRuntimeError> {
+        let mut failures = FirstErrorCollector::new();
         for (source, sink) in self.reset_raw_output_origins(filter_id, generation, true) {
             if !direct_downstreams_reset_separately || source != filter_id {
-                self.clear_existing_filter_queue(sink)?;
+                failures.push_result(self.clear_existing_filter_queue(sink));
             }
         }
-        Ok(())
+        failures.into_result()
     }
 
     fn reset_playback_input_origin(&mut self, origin: TsInputOrigin) {
@@ -2452,7 +2453,11 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
         }
         if has_downstreams {
-            self.reset_raw_filter_boundary(filter_id, current_generation, true)?;
+            if let Err(error) = self.reset_raw_filter_boundary(filter_id, current_generation, true)
+            {
+                self.quarantine_filter_runtime(filter_id);
+                return Err(error);
+            }
         }
         self.refresh_source_filter_downstreams(filter_id, next)?;
         self.unregister_av_sync_filter(filter_id);
@@ -2795,7 +2800,12 @@ impl DemuxRuntime {
         let Some((previous_generation, next_generation)) = committed.source_generation else {
             return Ok(false);
         };
-        self.reset_raw_filter_boundary(committed.filter_id, previous_generation, true)?;
+        if let Err(error) =
+            self.reset_raw_filter_boundary(committed.filter_id, previous_generation, true)
+        {
+            self.quarantine_filter_runtime(committed.filter_id);
+            return Err(error);
+        }
         let Some(source_filter) = self.filters.get_mut(&committed.filter_id) else {
             return Err(DemuxRuntimeError::filter_missing(committed.filter_id));
         };
@@ -5335,22 +5345,13 @@ impl DemuxRuntime {
             };
             let (origin, mode) = record_index_plan[&filter_id];
             let events = match mode {
-                RecordIndexCommitMode::Parse => {
+                RecordIndexCommitMode::Parse | RecordIndexCommitMode::ResetThenParse => {
                     self.pipeline.record_index_events_after_record_commit(
                         filter_id,
                         packet,
                         byte_number,
                         origin,
-                        false,
-                    )
-                }
-                RecordIndexCommitMode::ResetThenParse => {
-                    self.pipeline.record_index_events_after_record_commit(
-                        filter_id,
-                        packet,
-                        byte_number,
-                        origin,
-                        true,
+                        mode == RecordIndexCommitMode::ResetThenParse,
                     )
                 }
                 RecordIndexCommitMode::AdvanceOnly => {
