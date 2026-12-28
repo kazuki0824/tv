@@ -163,7 +163,14 @@ fn advance_optional_field(cursor: &mut usize, length: usize, header_len: usize) 
     Some(())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static PACK_HEADER_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn valid_pack_header_field(field: &[u8]) -> bool {
+    #[cfg(test)]
+    PACK_HEADER_VALIDATIONS.set(PACK_HEADER_VALIDATIONS.get() + 1);
     // H.222.0 表2-39、および ISO/IEC 11172-1 のpack headerを宣言長内で判別する。
     if !field.starts_with(&[0, 0, 1, 0xba]) {
         return false;
@@ -748,8 +755,7 @@ impl PesAssembler {
                     {
                         if summary.expected_len.is_none() {
                             if let Some(header) = self.next_header.take() {
-                                out.extend(self.promote_next_header(pid, header));
-                                self.unbounded_summary = Some(summary);
+                                out.extend(self.promote_next_header(pid, header, summary));
                             }
                         }
                     }
@@ -836,8 +842,8 @@ impl PesAssembler {
                     });
                     return out;
                 }
-                PesHeaderParseStatus::Complete(_) => {
-                    out.extend(self.promote_next_header(pid, header));
+                PesHeaderParseStatus::Complete(summary) => {
+                    out.extend(self.promote_next_header(pid, header, summary));
                     if self.buf.try_reserve(payload.len() - copied).is_err() {
                         self.reset_with_drop(PesDropReason::AllocationFailed);
                         return out;
@@ -883,7 +889,12 @@ impl PesAssembler {
         out
     }
 
-    fn promote_next_header(&mut self, pid: PacketPid, header: Vec<u8>) -> Option<PesPacket> {
+    fn promote_next_header(
+        &mut self,
+        pid: PacketPid,
+        header: Vec<u8>,
+        summary: PesHeaderSummary,
+    ) -> Option<PesPacket> {
         // 旧PESの完了割当が失敗しても、次の開始情報を破棄診断まで残す。
         let next_start = self.next_start_observation;
         let completed = self.take_completed();
@@ -891,6 +902,8 @@ impl PesAssembler {
         self.pid = Some(pid);
         self.start_observation = next_start;
         self.buf = header;
+        self.expected_len = summary.expected_len;
+        self.unbounded_summary = summary.expected_len.is_none().then_some(summary);
         completed
     }
 
@@ -1486,17 +1499,32 @@ mod pes_boundary_tests {
         ];
         first.resize(184, 0x55);
         let continuation = [0x55; 184];
+        let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0xff];
         let next = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
-        let mut assembler = PesAssembler::default();
-        assert!(assembler.push(pid, true, &first).is_empty());
-        for _ in 1..1000 {
-            assert!(assembler.push(pid, false, &continuation).is_empty());
+        let mut complete = first.clone();
+        complete.resize(184_000, 0x55);
+        for prior in [false, true] {
+            super::PACK_HEADER_VALIDATIONS.set(0);
+            let mut assembler = PesAssembler::default();
+            if prior {
+                assert!(assembler.push(pid, true, &previous).is_empty());
+            }
+            let packets = assembler.push(pid, true, &first);
+            if prior {
+                assert_eq!(packets.len(), 1);
+                assert_eq!(packets[0].raw_bytes, previous);
+            } else {
+                assert!(packets.is_empty());
+            }
+            for _ in 1..1000 {
+                assert!(assembler.push(pid, false, &continuation).is_empty());
+            }
+            let packets = assembler.push(pid, true, &next);
+            assert_eq!(packets.len(), 2);
+            assert_eq!(packets[0].raw_bytes, complete);
+            assert_eq!(packets[1].raw_bytes, next);
+            assert_eq!(super::PACK_HEADER_VALIDATIONS.get(), 1, "prior={prior}");
         }
-        first.resize(184_000, 0x55);
-        let packets = assembler.push(pid, true, &next);
-        assert_eq!(packets.len(), 2);
-        assert_eq!(packets[0].raw_bytes, first);
-        assert_eq!(packets[1].raw_bytes, next);
     }
 
     #[test]

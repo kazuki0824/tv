@@ -610,7 +610,7 @@ pub(crate) fn build_ts_record_event_data_from_validated(
     let mut events = Vec::new();
     let index_start_codes =
         sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0;
-    let mut sc_indexes = Vec::new();
+    let mut previous_sc_indexes = Vec::new();
     if packet_view.payload_unit_start() && !packet_view.discontinuity_indicator() {
         // 次PUSIの暗号化状態によらず、前の平文PESの終端を確定する。
         if let Some(body) = record_state.complete_pending_unbounded_header(index_start_codes) {
@@ -618,11 +618,8 @@ pub(crate) fn build_ts_record_event_data_from_validated(
                 pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
                 events.push(pending);
             }
-            sc_indexes.extend(record_state.scan_start_codes(
-                body,
-                sc_index_type,
-                configured_sc_index_mask_bits,
-            ));
+            previous_sc_indexes =
+                record_state.scan_start_codes(body, sc_index_type, configured_sc_index_mask_bits);
         }
     }
     if packet_view.payload_unit_start()
@@ -685,23 +682,21 @@ pub(crate) fn build_ts_record_event_data_from_validated(
         }
         _ => {}
     }
-    let pts = if packet_view.scrambling_control() == 0 {
+    let (pts, sc_indexes) = if packet_view.scrambling_control() == 0 {
         let payload_offset = cumulative_bytes + (TS_PACKET_SIZE - packet_payload.len()) as u64;
         let es_payload = record_state.observe_payload(
             packet_payload,
             packet_view.payload_unit_start(),
             payload_offset,
-            sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0,
+            index_start_codes,
         );
-        sc_indexes.extend(record_state.scan_start_codes(
-            es_payload,
-            sc_index_type,
-            configured_sc_index_mask_bits,
-        ));
-        es_payload.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT)
+        (
+            es_payload.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
+            record_state.scan_start_codes(es_payload, sc_index_type, configured_sc_index_mask_bits),
+        )
     } else {
         record_state.reset_payload_state();
-        RECORD_INDEX_PTS_ABSENT
+        (RECORD_INDEX_PTS_ABSENT, Vec::new())
     };
     // ヘッダーの確定PTSは開始TSの索引に戻し、現在の継続TSには付けない。
     let header_pending = matches!(record_state.payload_state, PayloadState::Header { .. });
@@ -722,7 +717,7 @@ pub(crate) fn build_ts_record_event_data_from_validated(
             first_mb_in_slice,
         })
     };
-    for (position, sc_pts, info) in sc_indexes {
+    for (position, sc_pts, info) in previous_sc_indexes.into_iter().chain(sc_indexes) {
         events.extend(make_event(
             position,
             0,
