@@ -1097,7 +1097,12 @@ impl DemuxRuntime {
 
     // Rawの出力originは上流の入力世代を直接保持しない。境界確定時は既存の
     // source relationを辿り、同じ枝に属する子の連続性・組立・時計だけを失効させる。
-    fn reset_raw_output_origins(&mut self, source_filter_id: i32, source_filter_generation: u64) {
+    fn reset_raw_output_origins(
+        &mut self,
+        source_filter_id: i32,
+        source_filter_generation: u64,
+        filter_generation_boundary: bool,
+    ) {
         let mut sources = vec![(source_filter_id, source_filter_generation)];
         while let Some((source_filter_id, source_filter_generation)) = sources.pop() {
             let origin = TsInputOrigin::SourceFilter {
@@ -1113,6 +1118,10 @@ impl DemuxRuntime {
                 match sink.open_kind() {
                     PipelineOpenKind::Raw => sources.push((sink_id, sink.generation())),
                     PipelineOpenKind::Pcr => self.invalidate_pcr_clock_anchor(sink_id),
+                    PipelineOpenKind::Record if filter_generation_boundary => {
+                        // 明示Filter世代境界では未配送索引ごと失効。公開済み出力位置は保持する。
+                        self.pipeline.reset_record_index_state(sink_id);
+                    }
                     _ => {}
                 }
             }
@@ -1141,7 +1150,7 @@ impl DemuxRuntime {
             })
             .collect();
         for (filter_id, generation) in direct_raw_sources {
-            self.reset_raw_output_origins(filter_id, generation);
+            self.reset_raw_output_origins(filter_id, generation, false);
         }
     }
 
@@ -2426,7 +2435,7 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
         }
         if has_downstreams {
-            self.reset_raw_output_origins(filter_id, current_generation);
+            self.reset_raw_output_origins(filter_id, current_generation, true);
         }
         self.refresh_source_filter_downstreams(filter_id, next)?;
         self.unregister_av_sync_filter(filter_id);
@@ -2769,7 +2778,7 @@ impl DemuxRuntime {
         let Some((previous_generation, next_generation)) = committed.source_generation else {
             return Ok(false);
         };
-        self.reset_raw_output_origins(committed.filter_id, previous_generation);
+        self.reset_raw_output_origins(committed.filter_id, previous_generation, true);
         let Some(source_filter) = self.filters.get_mut(&committed.filter_id) else {
             return Err(DemuxRuntimeError::filter_missing(committed.filter_id));
         };
@@ -3913,7 +3922,7 @@ impl DemuxRuntime {
         self.invalidate_pcr_clock_anchor(sink_filter_id);
         if let Some(filter) = self.filters.get(&sink_filter_id) {
             if filter.open_kind() == PipelineOpenKind::Raw {
-                self.reset_raw_output_origins(sink_filter_id, filter.generation());
+                self.reset_raw_output_origins(sink_filter_id, filter.generation(), true);
             }
         }
         Ok(PipelineResetReport {
@@ -4052,7 +4061,7 @@ impl DemuxRuntime {
             .commit()
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
         if detached_raw {
-            self.reset_raw_output_origins(sink_filter_id, generation);
+            self.reset_raw_output_origins(sink_filter_id, generation, true);
         }
         Ok(())
     }
@@ -4343,7 +4352,7 @@ impl DemuxRuntime {
         }
         if !downstream_ids.is_empty() {
             if let Some(source_generation) = source_generation {
-                self.reset_raw_output_origins(filter_id, source_generation);
+                self.reset_raw_output_origins(filter_id, source_generation, true);
             }
         }
         self.invalidate_pcr_clock_anchor(filter_id);
@@ -4818,7 +4827,11 @@ impl DemuxRuntime {
             if previous_origin != Some(origin) {
                 if previous_origin.is_some() {
                     // 別入力の断片と連続性を共有しない。停止中も既存の観測経路と同じ寿命で保持する。
-                    self.reset_raw_output_origins(source_filter_id, source_filter_generation);
+                    self.reset_raw_output_origins(
+                        source_filter_id,
+                        source_filter_generation,
+                        false,
+                    );
                 }
                 self.pipeline
                     .note_raw_output_upstream_origin(output, origin);

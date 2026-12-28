@@ -5929,6 +5929,57 @@ mod tests {
     }
 
     #[test]
+    fn raw_ancestor_flush_discards_undelivered_record_index() {
+        for boundary in [None, Some(83), Some(84)] {
+            let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_NONE, 0);
+            connect_raw_source_for_stop_test(&mut demux, 84, 74, 0x100);
+            connect_raw_source_for_stop_test(&mut demux, 83, 84, 0x100);
+            let mut pending = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x81, 22];
+            pending.extend_from_slice(&pts_field(90_000));
+            pending.push(0x8e);
+            pending.extend_from_slice(&[0x55; 15]);
+            pending.extend_from_slice(&[0, 0]);
+            let mut next = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
+            next.extend_from_slice(&pts_field(96_006));
+            next.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+            let packets = [
+                exact_pes_ts(0x100, 4, true, false, &pending),
+                exact_pes_ts(0x100, 5, true, false, &next),
+            ];
+            let origin = TsInputOrigin::frontend(1);
+            let first = demux.push_ts_packet_from_origin(&packets[0], origin);
+            assert!(!first.generated_events.iter().any(|event| matches!(
+                event,
+                PipelineGeneratedEvent::RecordIndex { filter_id: 74, .. }
+            )));
+            if let Some(raw) = boundary {
+                demux.flush_filter_runtime(raw).unwrap();
+            }
+            let second = demux.push_ts_packet_from_origin(&packets[1], origin);
+            let indices: Vec<_> = second
+                .generated_events
+                .iter()
+                .filter_map(|event| match event {
+                    PipelineGeneratedEvent::RecordIndex {
+                        filter_id: 74,
+                        data,
+                    } => Some((data.byte_number, data.pts)),
+                    _ => None,
+                })
+                .collect();
+            if boundary.is_none() {
+                assert_eq!(indices, [(0, 90_000), (188, 96_006)]);
+            } else {
+                assert_eq!(indices, [(188, 96_006)]);
+            }
+            assert_eq!(
+                demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                packets.concat()
+            );
+        }
+    }
+
+    #[test]
     fn private_data_lookahead_ends_at_own_pes_boundary() {
         let origin = TsInputOrigin::frontend(1);
         let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
