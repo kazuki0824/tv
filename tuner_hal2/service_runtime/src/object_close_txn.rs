@@ -3710,6 +3710,84 @@ mod frontend_root_reopen_tests {
         (attempt.completion, result)
     }
 
+    #[test]
+    fn public_close_releases_assignment_before_physical_gate_returns() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_domain_request::{
+            AidlApi, AidlMethodCall, AidlObjectKind, LnbVoltageRequest,
+        };
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use std::sync::{Arc, Mutex};
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            let mut service = shared_power_profile_runtime(profile);
+            let frontend = FrontendRuntimeId(1);
+            let lnb = LnbRuntimeId(10001);
+            let peer = LnbRuntimeId(10002);
+            service.set_frontend_lnb(frontend.0, lnb.0).unwrap();
+            let entry = service
+                .root_open_txn()
+                .open_lnb_root_object_for_id_committed_for_test(
+                    lnb.0,
+                    AidlMethodCall::PublicApi {
+                        object: AidlObjectKind::Tuner,
+                        api: AidlApi::TunerOpenLnbById,
+                    },
+                )
+                .unwrap();
+            let prepared = service
+                .lnb_control_txn()
+                .prepare_voltage(peer.0, LnbVoltageRequest::Voltage15V)
+                .unwrap();
+            service
+                .lnb_control_txn()
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            let runtime = Arc::new(Mutex::new(service));
+            let successor = Arc::clone(&runtime);
+            crate::registry::AFTER_LNB_PHYSICAL_IO.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let mut guard = successor.lock().unwrap();
+                    // 物理gate解放直後に旧割当はすでに解除済みでなければならない。
+                    assert_eq!(guard.registry().selected_lnb_for_frontend(frontend), None);
+                    let acquisition = guard
+                        .registry_mut_for_test()
+                        .retain_frontend_fixed_power_lease(frontend, lnb)
+                        .unwrap()
+                        .unwrap();
+                    guard
+                        .registry_mut_for_test()
+                        .reopen_for_fixed_power_acquisition(&acquisition)
+                        .unwrap();
+                    let apply = guard
+                        .lnb_control_txn()
+                        .prepare_internal_fixed_15v(lnb)
+                        .unwrap();
+                    guard
+                        .lnb_control_txn()
+                        .finish(apply.complete_for_test(LnbBackendApplyOutcome::Applied))
+                        .unwrap();
+                    guard.set_frontend_lnb(frontend.0, lnb.0).unwrap();
+                }));
+            });
+            let (completion, result) = execute_lnb_close_attempt(&runtime, &entry, false);
+            result.unwrap();
+            let mut guard = runtime.lock().unwrap();
+            finish_simulated_close(&mut guard, completion, Ok(())).unwrap();
+            assert_eq!(
+                guard.registry().selected_lnb_for_frontend(frontend),
+                Some(lnb)
+            );
+            assert_eq!(
+                guard.registry().lnb_committed_rail_voltage(lnb),
+                Some(LnbVoltage::Voltage15V)
+            );
+        }
+    }
+
     fn lnb_close_fixture() -> (
         Arc<std::sync::Mutex<TunerServiceRuntime>>,
         RuntimeObjectEntry,
