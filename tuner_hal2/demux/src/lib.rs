@@ -5582,6 +5582,178 @@ mod tests {
     }
 
     #[test]
+    fn record_indexes_first_committed_copy_of_input_retransmission() {
+        let playback_id = 87;
+        for (raw, stop_target) in [
+            (false, None),
+            (true, None),
+            (true, Some(72)),
+            (false, Some(74)),
+            (false, Some(75)),
+            (true, Some(74)),
+            (true, Some(75)),
+        ] {
+            for playback in [false, true] {
+                for prelude in [false, true] {
+                    for mask in [
+                        DEMUX_TS_INDEX_FIRST_PACKET,
+                        DEMUX_TS_INDEX_FIRST_PACKET | DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                    ] {
+                        for updated_pcr in [false, true] {
+                            let mut demux = record_index_demux(
+                                Some(FilterOpenType::TsRaw),
+                                mask,
+                                RECORD_SC_TYPE_NONE,
+                                0,
+                            );
+                            if raw {
+                                connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
+                            }
+                            if playback {
+                                start_record_test_playback(&mut demux, playback_id);
+                            }
+                            let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| {
+                                if playback {
+                                    feed_record_test_playback(demux, playback_id, packet)
+                                } else {
+                                    demux
+                                        .push_ts_packet_from_origin(
+                                            packet,
+                                            TsInputOrigin::frontend(1),
+                                        )
+                                        .generated_events
+                                }
+                            };
+                            let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+                            let packet = |cc, pcr| {
+                                if updated_pcr {
+                                    let mut ts = pcr_payload_packet(0x100, cc, pcr);
+                                    ts[1] |= 0x40;
+                                    ts[12..12 + pes.len()].copy_from_slice(&pes);
+                                    ts
+                                } else {
+                                    exact_pes_ts(0x100, cc, true, false, &pes)
+                                }
+                            };
+                            let mut written = Vec::new();
+                            let mut events = Vec::new();
+                            let mut expected = Vec::new();
+                            let start_mask = mask & DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
+                            let mut expect_index = |offset: usize| {
+                                let index_mask = if offset == 0 { mask } else { start_mask };
+                                if index_mask != 0 {
+                                    expected.push((offset as i64, index_mask));
+                                }
+                            };
+                            if prelude {
+                                let first = packet(3, 80_000);
+                                events.extend(feed(&mut demux, &first));
+                                expect_index(written.len());
+                                written.extend_from_slice(&first);
+                            }
+                            match stop_target {
+                                Some(75) => demux.stop_dvr_runtime(75).unwrap(),
+                                Some(id) => demux.stop_filter_runtime(id).unwrap(),
+                                None => {}
+                            }
+                            let original = packet(4, 90_000);
+                            events.extend(feed(&mut demux, &original));
+                            if stop_target.is_none() {
+                                expect_index(written.len());
+                                written.extend_from_slice(&original);
+                            }
+                            match stop_target {
+                                Some(75) => demux.start_dvr_runtime(75).unwrap(),
+                                Some(id) => demux.start_filter_runtime(id).unwrap(),
+                                None => {}
+                            }
+                            let retransmission = packet(4, 90_100);
+                            events.extend(feed(&mut demux, &retransmission));
+                            if stop_target.is_some() {
+                                expect_index(written.len());
+                            }
+                            written.extend_from_slice(&retransmission);
+                            let next = packet(5, 100_000);
+                            events.extend(feed(&mut demux, &next));
+                            expect_index(written.len());
+                            written.extend_from_slice(&next);
+                            let indices: Vec<_> = events
+                                .into_iter()
+                                .filter_map(|event| match event {
+                                    PipelineGeneratedEvent::RecordIndex {
+                                        filter_id: 74,
+                                        data,
+                                    } => Some((data.byte_number, data.ts_index_mask)),
+                                    _ => None,
+                                })
+                                .collect();
+                            assert_eq!(indices, expected, "raw={raw} stop={stop_target:?} playback={playback} prelude={prelude} mask={mask} updated_pcr={updated_pcr}");
+                            assert_eq!(
+                                demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                                written
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retransmission_after_record_fmq_overflow_is_indexed_on_first_commit() {
+        let mut demux = record_index_demux(
+            None,
+            DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+            RECORD_SC_TYPE_NONE,
+            0,
+        );
+        let origin = TsInputOrigin::frontend(1);
+        let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+        let packet = |i| exact_pes_ts(0x100, (i & 0x0f) as u8, true, false, &pes);
+        let capacity_packets = 8192 / maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
+        let mut written = Vec::new();
+        for i in 0..capacity_packets {
+            let ts = packet(i);
+            demux.push_ts_packet_from_origin(&ts, origin);
+            written.extend_from_slice(&ts);
+        }
+        let missed = packet(capacity_packets);
+        let report = demux.push_ts_packet_from_origin(&missed, origin);
+        assert!(report.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            PipelineDiagnostic::RecordDvrMirrorOverflow { .. }
+        )));
+        assert!(!report.generated_events.iter().any(|event| matches!(
+            event,
+            PipelineGeneratedEvent::RecordIndex { filter_id: 74, .. }
+        )));
+        assert_eq!(
+            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+            written
+        );
+        let report = demux.push_ts_packet_from_origin(&missed, origin);
+        let indices: Vec<_> = report
+            .generated_events
+            .iter()
+            .filter_map(|event| match event {
+                PipelineGeneratedEvent::RecordIndex {
+                    filter_id: 74,
+                    data,
+                } => Some((data.byte_number, data.ts_index_mask)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            indices,
+            [(written.len() as i64, DEMUX_TS_INDEX_PAYLOAD_UNIT_START)]
+        );
+        assert_eq!(
+            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+            missed
+        );
+    }
+
+    #[test]
     fn optional_pes_markers_gate_shared_demux_and_record_index() {
         let payload = [
             0, 0, 1, 0xb3, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,

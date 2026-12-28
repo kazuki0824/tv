@@ -99,6 +99,8 @@ struct AccessUnitPts {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RecordEventState {
     origin: Option<crate::TsInputOrigin>,
+    // 同一入力PIDの直前の再送候補をこのRecordへcommitしたか。
+    last_input_committed: bool,
     last_transport_scrambling_control: Option<u8>,
     // 未判定の開始符号またはprefix末尾だけを保持する。
     sc_prefix_carry: Vec<PositionedByte>,
@@ -112,17 +114,27 @@ pub(crate) struct RecordEventState {
 }
 
 impl RecordEventState {
-    pub(crate) fn observe_origin(&mut self, origin: crate::TsInputOrigin) {
+    pub(crate) fn note_committed_origin(&mut self, origin: crate::TsInputOrigin) {
         if self.origin.is_some_and(|previous| previous != origin) {
             self.reset_payload_state();
         }
         self.origin = Some(origin);
+        self.last_input_committed = true;
+    }
+
+    pub(crate) fn duplicate_already_committed(&self, origin: crate::TsInputOrigin) -> bool {
+        self.origin == Some(origin) && self.last_input_committed
+    }
+
+    pub(crate) fn note_uncommitted_input(&mut self) {
+        self.last_input_committed = false;
+        self.reset_payload_state();
     }
 
     pub(crate) fn reset_if_origin(&mut self, origin: crate::TsInputOrigin) {
         if self.origin == Some(origin) {
             // 録画済みTSの比較値は入力元の組立状態ではない。
-            self.reset_payload_state();
+            self.note_uncommitted_input();
             self.origin = None;
         }
     }

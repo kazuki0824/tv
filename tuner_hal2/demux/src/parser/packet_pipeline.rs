@@ -974,6 +974,14 @@ impl PipelineFilterView {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecordIndexCommitMode {
+    Parse,
+    ResetThenParse,
+    Duplicate,
+    ResetAndAdvance,
+}
+
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
 pub struct FilterPipelineConfig {
     pub tpid: Option<i32>,
@@ -1666,48 +1674,44 @@ impl PacketPipeline {
         packet: &ValidatedTsPacket<'_>,
         byte_number: u64,
         origin: crate::TsInputOrigin,
-        reset_partial: bool,
+        mode: RecordIndexCommitMode,
     ) -> Vec<PipelineGeneratedEvent> {
         let Some(settings) = self.record_index_settings.get(&filter_id) else {
             return Vec::new();
         };
         let state = self.record_event_states.entry(filter_id).or_default();
-        state.observe_origin(origin);
-        if reset_partial {
-            state.reset_partial_state();
-        }
-        let data = build_ts_record_event_data_from_validated(
-            packet,
-            byte_number,
-            settings.ts_index_mask,
-            settings.sc_index_type,
-            settings.sc_index_mask,
-            state,
-        );
+        let duplicate_already_committed =
+            mode == RecordIndexCommitMode::Duplicate && state.duplicate_already_committed(origin);
+        state.note_committed_origin(origin);
+        let data = match mode {
+            RecordIndexCommitMode::Duplicate if duplicate_already_committed => return Vec::new(),
+            RecordIndexCommitMode::ResetAndAdvance => {
+                state.reset_partial_state();
+                state.take_pending_start_index().into_iter().collect()
+            }
+            _ => {
+                if mode == RecordIndexCommitMode::ResetThenParse {
+                    state.reset_partial_state();
+                }
+                build_ts_record_event_data_from_validated(
+                    packet,
+                    byte_number,
+                    settings.ts_index_mask,
+                    settings.sc_index_type,
+                    settings.sc_index_mask,
+                    state,
+                )
+            }
+        };
         data.into_iter()
             .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
             .collect()
     }
 
-    pub(crate) fn reset_record_index_without_parsing(
-        &mut self,
-        filter_id: i32,
-    ) -> Vec<PipelineGeneratedEvent> {
-        self.record_event_states
-            .get_mut(&filter_id)
-            .and_then(|state| {
-                state.reset_partial_state();
-                state.take_pending_start_index()
-            })
-            .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
-            .into_iter()
-            .collect()
-    }
-
-    pub(crate) fn reset_record_index_payload_state(&mut self, filter_id: i32) {
+    pub(crate) fn note_uncommitted_record_input(&mut self, filter_id: i32) {
         if let Some(state) = self.record_event_states.get_mut(&filter_id) {
             // 未commit入力では録画済みTSの比較値を維持する。
-            state.reset_payload_state();
+            state.note_uncommitted_input();
         }
     }
 
@@ -1733,19 +1737,6 @@ impl PacketPipeline {
             .entry(output)
             .or_default()
             .upstream_origin = Some(upstream);
-    }
-
-    pub(crate) fn note_record_index_origin(
-        &mut self,
-        filter_id: i32,
-        origin: crate::TsInputOrigin,
-    ) {
-        if self.record_index_settings.contains_key(&filter_id) {
-            self.record_event_states
-                .entry(filter_id)
-                .or_default()
-                .observe_origin(origin);
-        }
     }
 
     pub(crate) fn reset_origin(&mut self, origin: crate::TsInputOrigin) {
@@ -3386,7 +3377,7 @@ mod keyless_scrambled_policy_tests {
                 &validated,
                 0,
                 crate::TsInputOrigin::frontend(1),
-                false,
+                RecordIndexCommitMode::Parse,
             )
             .into_iter()
             .next();

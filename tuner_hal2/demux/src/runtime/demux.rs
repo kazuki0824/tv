@@ -19,6 +19,7 @@ use crate::packet_pipeline::{
     FilterPipelineConfig, PacketPipeline, PipelineBoundaryReason, PipelineDeliveryAction,
     PipelineDiagnostic, PipelineDiagnosticCounters, PipelineFilterView, PipelineGeneratedEvent,
     PipelineInputKind, PipelineOpenKind, PipelineReport, PipelineResetReport,
+    RecordIndexCommitMode,
 };
 use crate::TsInputOrigin;
 
@@ -72,14 +73,6 @@ impl FilterQueuePayloadError {
     const fn is_overflow(self) -> bool {
         matches!(self, Self::Overflow(_))
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecordIndexCommitMode {
-    Parse,
-    ResetThenParse,
-    AdvanceOnly,
-    ResetAndAdvance,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4606,7 +4599,7 @@ impl DemuxRuntime {
                             filter.reset_av_timestamp_association_for_origin(origin);
                         }
                         PipelineOpenKind::Record if !forwarded => {
-                            self.pipeline.reset_record_index_payload_state(*filter_id);
+                            self.pipeline.note_uncommitted_record_input(*filter_id);
                         }
                         _ => {}
                     }
@@ -5322,10 +5315,10 @@ impl DemuxRuntime {
                     true
                 }
                 RecordIndexCommitMode::Parse => packet.view().payload().is_some(),
-                RecordIndexCommitMode::AdvanceOnly => false,
+                RecordIndexCommitMode::Duplicate => false,
             };
             if missed_boundary && !committed_permits.contains_key(filter_id) {
-                self.pipeline.reset_record_index_payload_state(*filter_id);
+                self.pipeline.note_uncommitted_record_input(*filter_id);
             }
         }
 
@@ -5344,25 +5337,13 @@ impl DemuxRuntime {
                 }
             };
             let (origin, mode) = record_index_plan[&filter_id];
-            let events = match mode {
-                RecordIndexCommitMode::Parse | RecordIndexCommitMode::ResetThenParse => {
-                    self.pipeline.record_index_events_after_record_commit(
-                        filter_id,
-                        packet,
-                        byte_number,
-                        origin,
-                        mode == RecordIndexCommitMode::ResetThenParse,
-                    )
-                }
-                RecordIndexCommitMode::AdvanceOnly => {
-                    self.pipeline.note_record_index_origin(filter_id, origin);
-                    Vec::new()
-                }
-                RecordIndexCommitMode::ResetAndAdvance => {
-                    self.pipeline.note_record_index_origin(filter_id, origin);
-                    self.pipeline.reset_record_index_without_parsing(filter_id)
-                }
-            };
+            let events = self.pipeline.record_index_events_after_record_commit(
+                filter_id,
+                packet,
+                byte_number,
+                origin,
+                mode,
+            );
             let has_index = !events.is_empty();
             if let Err(error) = permit.commit_record_output(TS_PACKET_SIZE, events) {
                 self.quarantine_filter_runtime(filter_id);
@@ -5408,7 +5389,7 @@ impl DemuxRuntime {
             return if continuity_reset {
                 RecordIndexCommitMode::ResetAndAdvance
             } else {
-                RecordIndexCommitMode::AdvanceOnly
+                RecordIndexCommitMode::Duplicate
             };
         }
         if continuity_reset {
