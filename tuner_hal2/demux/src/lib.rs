@@ -6869,8 +6869,12 @@ mod tests {
 
     #[test]
     fn already_drained_failed_record_allows_repeated_dvr_flush_and_removal() {
+        use crate::runtime::demux::TEST_PENDING_FILTER_EVENT_CAPACITY;
+        use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
+        let capacity = i64::try_from(TEST_PENDING_FILTER_EVENT_CAPACITY).unwrap();
+        let delay_bytes = (TEST_PENDING_FILTER_EVENT_CAPACITY + 2) * TS_PACKET_SIZE;
         let mask = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
-        for count in [64, 65, 128] {
+        for count in [capacity, capacity + 1, 2 * capacity] {
             for raw in [false, true] {
                 for playback in [None, Some(87)] {
                     for flush_first in [false, true] {
@@ -6889,7 +6893,10 @@ mod tests {
                             start_record_test_playback(&mut demux, id);
                         }
                         demux
-                            .set_filter_delay_hint(74, FilterDelayHint::DataSizeDelayBytes(12_408))
+                            .set_filter_delay_hint(
+                                74,
+                                FilterDelayHint::DataSizeDelayBytes(delay_bytes),
+                            )
                             .unwrap();
                         demux
                             .set_filter_delay_hint(76, FilterDelayHint::DataSizeDelayBytes(376))
@@ -6928,7 +6935,7 @@ mod tests {
                             indices,
                             (0..(count / 2 * 2)).map(|i| i * 188).collect::<Vec<_>>()
                         );
-                        let delayed_state = if count >= 65 {
+                        let delayed_state = if count > capacity {
                             FilterRuntimeState::Failed
                         } else {
                             FilterRuntimeState::Started
@@ -8074,13 +8081,21 @@ mod tests {
 
     #[test]
     fn raw_ancestor_boundary_preserves_live_sibling_after_record_is_already_drained() {
+        use crate::runtime::demux::TEST_PENDING_FILTER_EVENT_CAPACITY;
+        use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
+        let capacity = i64::try_from(TEST_PENDING_FILTER_EVENT_CAPACITY).unwrap();
+        let delay_bytes = (TEST_PENDING_FILTER_EVENT_CAPACITY + 2) * TS_PACKET_SIZE;
         let mask = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
         let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
         for layers in 1..=3 {
             for playback in [None, Some(87)] {
                 for boundary in 0..=2 {
-                    // 64個は上限到達前、65個は末端Recordだけ隔離、先にcloseした対照。
-                    for (count, close_first) in [(64, false), (65, false), (65, true)] {
+                    // 上限ちょうど、1個超過で末端Recordだけ隔離、先にcloseした対照。
+                    for (count, close_first) in [
+                        (capacity, false),
+                        (capacity + 1, false),
+                        (capacity + 1, true),
+                    ] {
                         let mut demux = record_output_test_demux(
                             layers,
                             playback,
@@ -8093,7 +8108,10 @@ mod tests {
                         demux.set_filter_source_non_null(76, 72).1.unwrap();
                         demux.start_filter_runtime(76).unwrap();
                         demux
-                            .set_filter_delay_hint(74, FilterDelayHint::DataSizeDelayBytes(12_408))
+                            .set_filter_delay_hint(
+                                74,
+                                FilterDelayHint::DataSizeDelayBytes(delay_bytes),
+                            )
                             .unwrap();
                         demux
                             .set_filter_delay_hint(76, FilterDelayHint::DataSizeDelayBytes(376))
@@ -8128,8 +8146,11 @@ mod tests {
                         for i in 0..count {
                             before.extend(feed(&mut demux, i));
                         }
-                        assert_eq!(before, (0..64).map(|i| i * 188).collect::<Vec<_>>());
-                        let state = if count == 65 {
+                        assert_eq!(
+                            before,
+                            (0..(count / 2 * 2)).map(|i| i * 188).collect::<Vec<_>>()
+                        );
+                        let state = if count > capacity {
                             FilterRuntimeState::Failed
                         } else {
                             FilterRuntimeState::Started

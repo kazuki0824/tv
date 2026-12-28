@@ -3293,54 +3293,98 @@ mod tests {
         entry
     }
 
+    fn open_demux_for_close_test(
+        runtime: &crate::object_method_use_case::SharedObjectMethodRuntime,
+    ) -> RuntimeObjectEntry {
+        runtime
+            .lock()
+            .unwrap()
+            .root_open_txn()
+            .open_demux_root_object(AidlMethodCall::PublicApi {
+                object: AidlObjectKind::Tuner,
+                api: AidlApi::TunerOpenDemux,
+            })
+            .unwrap()
+    }
+
+    fn configure_record_dvr_for_close_test(
+        runtime: &crate::object_method_use_case::SharedObjectMethodRuntime,
+        dvr: &RuntimeObjectEntry,
+    ) {
+        use crate::ObjectMethodUseCase;
+        use maleicacid_tuner_hal2_domain_request::{
+            DvrConfigureKind, DvrConfigureRequest, DvrDataFormat,
+        };
+        ObjectMethodUseCase::execute_after_live(
+            runtime,
+            dvr.object_id(),
+            dvr.generation(),
+            AidlObjectKind::Dvr,
+            || -> Result<_, HalError> {
+                let request = DvrConfigureRequest {
+                    kind: DvrConfigureKind::Record,
+                    status_mask: 0,
+                    low_threshold_bytes: 0,
+                    high_threshold_bytes: 0,
+                    data_format: DvrDataFormat::Ts,
+                    packet_size: 188,
+                };
+                Ok((AidlMethodCall::DvrConfigure(request.clone()), request))
+            },
+            |runtime, dispatch, request| {
+                runtime.configure_dvr_runtime_for_object(
+                    dvr.object_id(),
+                    dvr.generation(),
+                    request,
+                    dispatch,
+                )
+            },
+        )
+        .unwrap();
+    }
+
+    fn close_public_object_for_test(
+        runtime: &crate::object_method_use_case::SharedObjectMethodRuntime,
+        entry: &RuntimeObjectEntry,
+        method: AidlMethodCall,
+    ) {
+        let mut guard = runtime.lock().unwrap();
+        let attempt = close_object_use_case(
+            &mut guard,
+            entry.object_id(),
+            entry.generation(),
+            entry.object_kind(),
+            method,
+        )
+        .unwrap()
+        .begin_cleanup_attempt(&mut guard)
+        .unwrap();
+        // ホスト完了処理で製品のpublic runtime登録解除を実行する。
+        unregister_public_runtime_entries_for_close(&mut guard, &attempt.cascade_entries).unwrap();
+        finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
+        assert_eq!(
+            guard
+                .object_table()
+                .entry(entry.object_id())
+                .unwrap()
+                .lifecycle,
+            crate::RuntimeObjectLifecycle::Closed
+        );
+    }
+
     #[test]
     fn public_record_filter_close_detaches_only_its_relation_and_dvr_flush_still_succeeds() {
         use crate::ObjectMethodUseCase;
         use maleicacid_tuner_hal2_demux::FilterOpenType;
-        use maleicacid_tuner_hal2_domain_request::{
-            DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrFilterLinkRequest,
-        };
+        use maleicacid_tuner_hal2_domain_request::DvrFilterLinkRequest;
         use std::sync::{Arc, Mutex};
 
         for explicit_detach in [false, true] {
             for with_sibling in [false, true] {
                 let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-                let parent = runtime
-                    .lock()
-                    .unwrap()
-                    .root_open_txn()
-                    .open_demux_root_object(AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenDemux,
-                    })
-                    .unwrap();
+                let parent = open_demux_for_close_test(&runtime);
                 let dvr = open_record_dvr_for_close_test(&runtime, &parent, 8192);
-                ObjectMethodUseCase::execute_after_live(
-                    &runtime,
-                    dvr.object_id(),
-                    dvr.generation(),
-                    AidlObjectKind::Dvr,
-                    || -> Result<_, HalError> {
-                        let request = DvrConfigureRequest {
-                            kind: DvrConfigureKind::Record,
-                            status_mask: 0,
-                            low_threshold_bytes: 0,
-                            high_threshold_bytes: 0,
-                            data_format: DvrDataFormat::Ts,
-                            packet_size: 188,
-                        };
-                        Ok((AidlMethodCall::DvrConfigure(request.clone()), request))
-                    },
-                    |runtime, dispatch, request| {
-                        runtime.configure_dvr_runtime_for_object(
-                            dvr.object_id(),
-                            dvr.generation(),
-                            request,
-                            dispatch,
-                        )
-                    },
-                )
-                .unwrap();
+                configure_record_dvr_for_close_test(&runtime, &dvr);
                 let open_filter = || {
                     open_filter_for_close_test(&runtime, &parent, FilterOpenType::TsRecord, 4096)
                 };
@@ -3411,34 +3455,6 @@ mod tests {
                 if explicit_detach {
                     change_relation(&filter, false);
                 }
-                let close = |entry: &RuntimeObjectEntry, method| {
-                    let mut guard = runtime.lock().unwrap();
-                    let attempt = close_object_use_case(
-                        &mut guard,
-                        entry.object_id(),
-                        entry.generation(),
-                        entry.object_kind(),
-                        method,
-                    )
-                    .unwrap()
-                    .begin_cleanup_attempt(&mut guard)
-                    .unwrap();
-                    // ホスト完了処理で製品のpublic runtime登録解除を実行する。
-                    unregister_public_runtime_entries_for_close(
-                        &mut guard,
-                        &attempt.cascade_entries,
-                    )
-                    .unwrap();
-                    finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
-                    assert_eq!(
-                        guard
-                            .object_table()
-                            .entry(entry.object_id())
-                            .unwrap()
-                            .lifecycle,
-                        crate::RuntimeObjectLifecycle::Closed
-                    );
-                };
                 let relation = || {
                     let guard = runtime.lock().unwrap();
                     let snapshot = guard
@@ -3457,7 +3473,7 @@ mod tests {
                     attached_before.len(),
                     usize::from(with_sibling) + usize::from(!explicit_detach)
                 );
-                close(&filter, AidlMethodCall::FilterClose);
+                close_public_object_for_test(&runtime, &filter, AidlMethodCall::FilterClose);
                 let (generation_after, attached_after) = relation();
                 assert_eq!(
                     generation_after,
@@ -3473,10 +3489,10 @@ mod tests {
                 flush();
                 flush();
                 if let Some(sibling) = sibling {
-                    close(&sibling, AidlMethodCall::FilterClose);
+                    close_public_object_for_test(&runtime, &sibling, AidlMethodCall::FilterClose);
                     flush();
                 }
-                close(&dvr, AidlMethodCall::DvrClose);
+                close_public_object_for_test(&runtime, &dvr, AidlMethodCall::DvrClose);
             }
         }
     }
@@ -3492,8 +3508,8 @@ mod tests {
             RECORD_SC_TYPE_NONE,
         };
         use maleicacid_tuner_hal2_domain_request::{
-            DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrFilterLinkRequest,
-            FilterDelayHintKind, FilterDelayHintRequest, RuntimeExecutableRequest,
+            DvrFilterLinkRequest, FilterDelayHintKind, FilterDelayHintRequest,
+            RuntimeExecutableRequest,
         };
         use std::sync::{Arc, Mutex};
         let capacity =
@@ -3504,15 +3520,7 @@ mod tests {
                 for flush_first in [false, true] {
                     for close_record_first in [false, true] {
                         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-                        let parent = runtime
-                            .lock()
-                            .unwrap()
-                            .root_open_txn()
-                            .open_demux_root_object(AidlMethodCall::PublicApi {
-                                object: AidlObjectKind::Tuner,
-                                api: AidlApi::TunerOpenDemux,
-                            })
-                            .unwrap();
+                        let parent = open_demux_for_close_test(&runtime);
                         let dvr = open_record_dvr_for_close_test(
                             &runtime,
                             &parent,
@@ -3538,32 +3546,7 @@ mod tests {
                             )
                             .unwrap();
                         };
-                        ObjectMethodUseCase::execute_after_live(
-                            &runtime,
-                            dvr.object_id(),
-                            dvr.generation(),
-                            AidlObjectKind::Dvr,
-                            || -> Result<_, HalError> {
-                                let request = DvrConfigureRequest {
-                                    kind: DvrConfigureKind::Record,
-                                    status_mask: 0,
-                                    low_threshold_bytes: 0,
-                                    high_threshold_bytes: 0,
-                                    data_format: DvrDataFormat::Ts,
-                                    packet_size: 188,
-                                };
-                                Ok((AidlMethodCall::DvrConfigure(request.clone()), request))
-                            },
-                            |runtime, dispatch, request| {
-                                runtime.configure_dvr_runtime_for_object(
-                                    dvr.object_id(),
-                                    dvr.generation(),
-                                    request,
-                                    dispatch,
-                                )
-                            },
-                        )
-                        .unwrap();
+                        configure_record_dvr_for_close_test(&runtime, &dvr);
                         let failed = open_filter_for_close_test(
                             &runtime,
                             &parent,
@@ -3726,35 +3709,12 @@ mod tests {
                             AidlMethodCall::DvrStop,
                             TunerServiceRuntime::stop_dvr_for_object,
                         );
-                        let close = |entry: &RuntimeObjectEntry, method| {
-                            let mut guard = runtime.lock().unwrap();
-                            let attempt = close_object_use_case(
-                                &mut guard,
-                                entry.object_id(),
-                                entry.generation(),
-                                entry.object_kind(),
-                                method,
-                            )
-                            .unwrap()
-                            .begin_cleanup_attempt(&mut guard)
-                            .unwrap();
-                            unregister_public_runtime_entries_for_close(
-                                &mut guard,
-                                &attempt.cascade_entries,
-                            )
-                            .unwrap();
-                            finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
-                            assert_eq!(
-                                guard
-                                    .object_table()
-                                    .entry(entry.object_id())
-                                    .unwrap()
-                                    .lifecycle,
-                                crate::RuntimeObjectLifecycle::Closed
-                            );
-                        };
                         if close_record_first {
-                            close(&failed, AidlMethodCall::FilterClose);
+                            close_public_object_for_test(
+                                &runtime,
+                                &failed,
+                                AidlMethodCall::FilterClose,
+                            );
                         }
                         let expected = (!close_record_first).then_some(failed_state);
                         if flush_first {
@@ -3768,7 +3728,7 @@ mod tests {
                             );
                             assert_states(expected);
                         }
-                        close(&dvr, AidlMethodCall::DvrClose);
+                        close_public_object_for_test(&runtime, &dvr, AidlMethodCall::DvrClose);
                         assert_states(expected);
                         if record_sibling {
                             let guard = runtime.lock().unwrap();

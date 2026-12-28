@@ -49,7 +49,7 @@ mod filter_delay_delivery;
 mod gate_poison_tests;
 const TUNER_EVENT_DATA_READY: u32 = 1 << 0;
 #[cfg(test)]
-const TEST_PENDING_FILTER_EVENT_CAPACITY: usize = 64;
+pub(crate) const TEST_PENDING_FILTER_EVENT_CAPACITY: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RecordDvrMirrorWriteOutcome {
