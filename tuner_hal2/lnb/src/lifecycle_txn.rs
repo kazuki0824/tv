@@ -44,6 +44,12 @@ pub struct LnbLifecycleOutcome {
     pub result: Result<(), LnbFailureRecord>,
 }
 
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::PreparedLnbClose;
+/// fn duplicate(ticket: PreparedLnbClose) {
+///     let _ = ticket.clone();
+/// }
+/// ```
 #[must_use = "準備済みLNB closeはbackend結果を正確に1件消費する必要があります"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct PreparedLnbClose {

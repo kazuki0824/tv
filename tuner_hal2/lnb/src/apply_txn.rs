@@ -21,6 +21,12 @@ pub struct LnbApplyOutcome {
     pub result: Result<LnbElectricalState, LnbFailureRecord>,
 }
 
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::PreparedLnbStateApply;
+/// fn duplicate(ticket: PreparedLnbStateApply) {
+///     let _ = ticket.clone();
+/// }
+/// ```
 #[must_use = "準備済みLNB状態変更はbackend結果を正確に1件消費する必要があります"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct PreparedLnbStateApply {
