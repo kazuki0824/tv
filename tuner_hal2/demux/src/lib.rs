@@ -5161,6 +5161,60 @@ mod tests {
     }
 
     #[test]
+    fn private_data_lookahead_ends_at_own_pes_boundary() {
+        let origin = TsInputOrigin::frontend(1);
+        let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
+        let mut next = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
+        next.extend_from_slice(&pts_field(90_000));
+        next.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+        for unbounded in [false, true] {
+            for first_body in [&[][..], &[0][..]] {
+                for prior in [false, true] {
+                    let mut optional = pts_field(45_000).to_vec();
+                    optional.push(0x8e);
+                    optional.extend_from_slice(&[0x55; 15]);
+                    optional.push(0);
+                    let length = if unbounded { 0 } else { (3 + optional.len() + first_body.len()) as u8 };
+                    let mut short = vec![0, 0, 1, 0xe0, 0, length, 0x80, 0x81, optional.len() as u8];
+                    short.extend_from_slice(&optional);
+                    short.extend_from_slice(first_body);
+                    let mut demux = pusi_record_demux(Some(FilterOpenType::TsPes), RECORD_SC_TYPE_SC, 1 << 3);
+                    let mut input = Vec::new();
+                    if prior {
+                        input.push(exact_pes_ts(0x100, 0, true, false, &previous));
+                    }
+                    let cc = u8::from(prior);
+                    input.push(exact_pes_ts(0x100, cc, true, false, &short));
+                    input.push(exact_pes_ts(0x100, cc + 1, true, false, &next));
+                    let mut packets = Vec::new();
+                    let mut starts = Vec::new();
+                    let mut sequence = Vec::new();
+                    for ts in &input {
+                        let report = demux.push_ts_packet_from_origin(ts, origin);
+                        for event in report.generated_events {
+                            match event {
+                                PipelineGeneratedEvent::PesPacketReady { filter_id: 73, packet, .. } => packets.push(packet.raw_bytes),
+                                PipelineGeneratedEvent::RecordIndex { filter_id: 74, data } if data.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START => starts.push(data.pts),
+                                PipelineGeneratedEvent::RecordIndex { filter_id: 74, data } if data.sc_index_mask_bits == 1 << 3 => sequence.push(data),
+                                _ => {},
+                            }
+                        }
+                    }
+                    let mut expected = Vec::new();
+                    if prior { expected.push(previous.to_vec()); }
+                    expected.extend([short, next.clone()]);
+                    assert_eq!(packets, expected, "unbounded={unbounded}, first_body={first_body:?}, prior={prior}");
+                    assert_eq!(demux.read_filter_fmq_bytes_for_test(73).unwrap(), expected.concat());
+                    assert_eq!(starts, if prior { vec![-1, 45_000, 90_000] } else { vec![45_000, 90_000] });
+                    assert_eq!(sequence.len(), 1);
+                    assert_eq!(sequence[0].pts, 90_000);
+                    assert_eq!(demux.read_record_dvr_queue_bytes_for_test(75).unwrap(), input.concat());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn continuation_bytes_only_complete_the_pending_section() {
         let origin = TsInputOrigin::frontend(1);
         let old = [0x70, 0x70, 5, 0xe8, 1, 0x10, 0x20, 0x30];
