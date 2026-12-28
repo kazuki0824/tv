@@ -4606,7 +4606,7 @@ impl DemuxRuntime {
                             filter.reset_av_timestamp_association_for_origin(origin);
                         }
                         PipelineOpenKind::Record if !forwarded => {
-                            self.pipeline.reset_record_index_partial_state(*filter_id);
+                            self.pipeline.reset_record_index_payload_state(*filter_id);
                         }
                         _ => {}
                     }
@@ -5325,7 +5325,7 @@ impl DemuxRuntime {
                 RecordIndexCommitMode::AdvanceOnly => false,
             };
             if missed_boundary && !committed_permits.contains_key(filter_id) {
-                self.pipeline.reset_record_index_partial_state(*filter_id);
+                self.pipeline.reset_record_index_payload_state(*filter_id);
             }
         }
 

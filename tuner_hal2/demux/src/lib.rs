@@ -5203,8 +5203,9 @@ mod tests {
         }
     }
 
-    fn pusi_record_demux(
+    fn record_index_demux(
         companion: Option<FilterOpenType>,
+        ts_index_mask: i32,
         sc_index_type: i32,
         sc_index_mask: i32,
     ) -> DemuxRuntime {
@@ -5224,7 +5225,7 @@ mod tests {
                         tpid: Some(0x100),
                         raw: false,
                         record_index: (id == 74).then_some(RecordIndexSettings {
-                            ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                            ts_index_mask,
                             sc_index_type,
                             sc_index_mask,
                         }),
@@ -5248,52 +5249,66 @@ mod tests {
         demux
     }
 
+    fn start_record_test_playback(demux: &mut DemuxRuntime, dvr_id: i32) {
+        demux
+            .register_dvr(DemuxRuntime::open_dvr_runtime(
+                dvr_id,
+                1,
+                DvrKind::Playback,
+                8192,
+                true,
+            ))
+            .unwrap();
+        demux.configure_dvr_runtime(dvr_id).unwrap();
+        demux.start_dvr_runtime(dvr_id).unwrap();
+    }
+
+    fn feed_record_test_playback(
+        demux: &mut DemuxRuntime,
+        dvr_id: i32,
+        packet: &[u8; 188],
+    ) -> Vec<PipelineGeneratedEvent> {
+        assert_eq!(
+            demux
+                .write_playback_dvr_queue_bytes_for_test(dvr_id, packet)
+                .unwrap(),
+            188
+        );
+        let report = demux.consume_playback_dvr_queue_for_test(dvr_id).unwrap();
+        assert_eq!(report.completed_packets, 1);
+        report
+            .packet_reports
+            .into_iter()
+            .flat_map(|report| report.generated_events)
+            .collect()
+    }
+
     #[test]
     fn playback_flush_and_input_switch_fence_record_partial_indices() {
         let dvr_id = 87;
         for raw in [false, true] {
             for split in [11, 16] {
                 for boundary in [0, 1, 2, 3] {
-                    let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_SC, 1 << 3);
+                    let mut demux = record_index_demux(
+                        None,
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_SC,
+                        1 << 3,
+                    );
                     if raw {
                         connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
                     }
-                    demux
-                        .register_dvr(DemuxRuntime::open_dvr_runtime(
-                            dvr_id,
-                            1,
-                            DvrKind::Playback,
-                            8192,
-                            true,
-                        ))
-                        .unwrap();
-                    demux.configure_dvr_runtime(dvr_id).unwrap();
-                    demux.start_dvr_runtime(dvr_id).unwrap();
+                    start_record_test_playback(&mut demux, dvr_id);
                     let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
                     pes.extend_from_slice(&pts_field(90_000));
                     pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
                     let first = exact_pes_ts(0x100, 0, true, false, &pes[..split]);
                     let tail = exact_pes_ts(0x100, 1, false, false, &pes[split..]);
-                    let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| {
-                        assert_eq!(
-                            demux
-                                .write_playback_dvr_queue_bytes_for_test(dvr_id, packet)
-                                .unwrap(),
-                            188
-                        );
-                        let report = demux.consume_playback_dvr_queue_for_test(dvr_id).unwrap();
-                        assert_eq!(report.completed_packets, 1);
-                        report
-                            .packet_reports
-                            .into_iter()
-                            .flat_map(|report| report.generated_events)
-                            .collect::<Vec<_>>()
-                    };
                     // Record側のflush後、初回commitで解析状態とoriginを再構成する。
                     demux.stop_dvr_runtime(75).unwrap();
                     demux.flush_dvr_runtime(75).unwrap();
                     demux.start_dvr_runtime(75).unwrap();
-                    let mut events = feed(&mut demux, &first);
+                    let mut events = feed_record_test_playback(&mut demux, dvr_id, &first);
                     match boundary {
                         1 => demux.flush_dvr_runtime(dvr_id).unwrap(),
                         2 => {
@@ -5309,7 +5324,7 @@ mod tests {
                             .push_ts_packet_from_origin(&tail, TsInputOrigin::frontend(1))
                             .generated_events
                     } else {
-                        feed(&mut demux, &tail)
+                        feed_record_test_playback(&mut demux, dvr_id, &tail)
                     });
                     let starts: Vec<_> = events
                         .iter()
@@ -5374,57 +5389,16 @@ mod tests {
                     (2, 0),
                     (3, DEMUX_TS_INDEX_CHANGE_TO_ODD_SCRAMBLED),
                 ] {
-                    let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_NONE, 0);
-                    demux.stop_filter_runtime(74).unwrap();
-                    demux
-                        .configure_filter_runtime(
-                            74,
-                            FilterPipelineConfig {
-                                tpid: Some(0x100),
-                                raw: false,
-                                record_index: Some(RecordIndexSettings {
-                                    ts_index_mask: mask,
-                                    sc_index_type: RECORD_SC_TYPE_NONE,
-                                    sc_index_mask: 0,
-                                }),
-                            },
-                        )
-                        .unwrap();
-                    demux.start_filter_runtime(74).unwrap();
+                    let mut demux = record_index_demux(None, mask, RECORD_SC_TYPE_NONE, 0);
                     if raw {
                         connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
                     }
-                    demux
-                        .register_dvr(DemuxRuntime::open_dvr_runtime(
-                            dvr_id,
-                            1,
-                            DvrKind::Playback,
-                            8192,
-                            true,
-                        ))
-                        .unwrap();
-                    demux.configure_dvr_runtime(dvr_id).unwrap();
-                    demux.start_dvr_runtime(dvr_id).unwrap();
+                    start_record_test_playback(&mut demux, dvr_id);
                     let mut first = raw_ts_packet(0x100, 4, &[1, 2, 3]);
                     first[3] |= 2 << 6;
                     let mut next = raw_ts_packet(0x100, 5, &[4, 5, 6]);
                     next[3] |= next_scrambling << 6;
-                    let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| -> Vec<_> {
-                        assert_eq!(
-                            demux
-                                .write_playback_dvr_queue_bytes_for_test(dvr_id, packet)
-                                .unwrap(),
-                            188
-                        );
-                        let report = demux.consume_playback_dvr_queue_for_test(dvr_id).unwrap();
-                        assert_eq!(report.completed_packets, 1);
-                        report
-                            .packet_reports
-                            .into_iter()
-                            .flat_map(|report| report.generated_events)
-                            .collect()
-                    };
-                    let mut events = feed(&mut demux, &first);
+                    let mut events = feed_record_test_playback(&mut demux, dvr_id, &first);
                     match boundary {
                         1 => demux.flush_dvr_runtime(dvr_id).unwrap(),
                         2 => {
@@ -5439,7 +5413,7 @@ mod tests {
                             .push_ts_packet_from_origin(&next, TsInputOrigin::frontend(1))
                             .generated_events
                     } else {
-                        feed(&mut demux, &next)
+                        feed_record_test_playback(&mut demux, dvr_id, &next)
                     });
                     let indices: Vec<_> = events
                         .into_iter()
@@ -5462,6 +5436,148 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn uncommitted_record_input_preserves_committed_scrambling_comparison() {
+        let playback_id = 87;
+        let mask = DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED
+            | DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED
+            | DEMUX_TS_INDEX_CHANGE_TO_ODD_SCRAMBLED;
+        for stop_target in [72, 74, 75] {
+            for missed in [0u8, 1, 16, 17] {
+                for boundary in [0, 1, 2] {
+                    for (next_scrambling, next_index) in [
+                        (0, DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED),
+                        (2, 0),
+                        (3, DEMUX_TS_INDEX_CHANGE_TO_ODD_SCRAMBLED),
+                    ] {
+                        let mut demux = record_index_demux(
+                            Some(FilterOpenType::TsRaw),
+                            mask,
+                            RECORD_SC_TYPE_NONE,
+                            0,
+                        );
+                        if stop_target == 72 {
+                            connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
+                        }
+                        start_record_test_playback(&mut demux, playback_id);
+                        let mut first = raw_ts_packet(0x100, 4, &[1, 2, 3]);
+                        first[3] |= 2 << 6;
+                        let mut events = feed_record_test_playback(&mut demux, playback_id, &first);
+                        if stop_target == 75 {
+                            demux.stop_dvr_runtime(stop_target).unwrap();
+                        } else {
+                            demux.stop_filter_runtime(stop_target).unwrap();
+                        }
+                        for i in 1..=missed {
+                            let packet = raw_ts_packet(0x100, (4 + i) & 0x0f, &[i]);
+                            events.extend(feed_record_test_playback(
+                                &mut demux,
+                                playback_id,
+                                &packet,
+                            ));
+                        }
+                        if stop_target == 75 {
+                            demux.start_dvr_runtime(stop_target).unwrap();
+                        } else {
+                            demux.start_filter_runtime(stop_target).unwrap();
+                        }
+                        match boundary {
+                            1 => demux.flush_dvr_runtime(playback_id).unwrap(),
+                            2 => demux.stop_dvr_runtime(playback_id).unwrap(),
+                            _ => {}
+                        }
+                        let mut next = raw_ts_packet(0x100, (5 + missed) & 0x0f, &[4, 5, 6]);
+                        next[3] |= next_scrambling << 6;
+                        events.extend(if boundary == 2 {
+                            demux
+                                .push_ts_packet_from_origin(&next, TsInputOrigin::frontend(1))
+                                .generated_events
+                        } else {
+                            feed_record_test_playback(&mut demux, playback_id, &next)
+                        });
+                        let indices: Vec<_> = events
+                            .into_iter()
+                            .filter_map(|event| match event {
+                                PipelineGeneratedEvent::RecordIndex {
+                                    filter_id: 74,
+                                    data,
+                                } => Some((data.byte_number, data.ts_index_mask)),
+                                _ => None,
+                            })
+                            .collect();
+                        let mut expected = vec![(0, DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED)];
+                        if next_index != 0 {
+                            expected.push((188, next_index));
+                        }
+                        assert_eq!(indices, expected, "stop={stop_target} missed={missed} boundary={boundary} next={next_scrambling}");
+                        assert_eq!(
+                            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                            [first, next].concat()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn record_fmq_overflow_preserves_committed_scrambling_comparison() {
+        let mask = DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED | DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED;
+        for (next_scrambling, next_index) in [(0, DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED), (2, 0)] {
+            let mut demux = record_index_demux(None, mask, RECORD_SC_TYPE_NONE, 0);
+            let origin = TsInputOrigin::frontend(1);
+            let mut written = Vec::new();
+            let mut indices = Vec::new();
+            let filter_indices = |report: PipelineReport| {
+                report
+                    .generated_events
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        PipelineGeneratedEvent::RecordIndex {
+                            filter_id: 74,
+                            data,
+                        } => Some((data.byte_number, data.ts_index_mask)),
+                        _ => None,
+                    })
+            };
+            // 準備済み録画FMQを188バイトpacketで満たして1個の未commitを生じさせる。
+            let capacity_packets = 8192 / maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
+            for i in 0..capacity_packets {
+                let mut packet = raw_ts_packet(0x100, (i & 0x0f) as u8, &[i as u8]);
+                packet[3] |= 2 << 6;
+                indices.extend(filter_indices(
+                    demux.push_ts_packet_from_origin(&packet, origin),
+                ));
+                written.extend_from_slice(&packet);
+            }
+            let missed = raw_ts_packet(0x100, (capacity_packets & 0x0f) as u8, &[0x77]);
+            let report = demux.push_ts_packet_from_origin(&missed, origin);
+            assert!(report.diagnostics.iter().any(|diagnostic| matches!(
+                diagnostic,
+                PipelineDiagnostic::RecordDvrMirrorOverflow { .. }
+            )));
+            assert_eq!(filter_indices(report).count(), 0);
+            assert_eq!(
+                demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                written
+            );
+            let mut next = raw_ts_packet(0x100, ((capacity_packets + 1) & 0x0f) as u8, &[0x88]);
+            next[3] |= next_scrambling << 6;
+            indices.extend(filter_indices(
+                demux.push_ts_packet_from_origin(&next, origin),
+            ));
+            let mut expected = vec![(0, DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED)];
+            if next_index != 0 {
+                expected.push((written.len() as i64, next_index));
+            }
+            assert_eq!(indices, expected);
+            assert_eq!(
+                demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                next
+            );
         }
     }
 
@@ -5773,7 +5889,12 @@ mod tests {
     fn assert_shared_pes_validation(pes: &[u8], split: Option<usize>, prior: bool, invalid: bool) {
         let origin = TsInputOrigin::frontend(1);
         let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
-        let mut demux = pusi_record_demux(Some(FilterOpenType::TsPes), RECORD_SC_TYPE_SC, 1 << 3);
+        let mut demux = record_index_demux(
+            Some(FilterOpenType::TsPes),
+            DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+            RECORD_SC_TYPE_SC,
+            1 << 3,
+        );
         let mut input = Vec::new();
         if prior {
             input.push(exact_pes_ts(0x100, 0, true, false, &previous));
@@ -6037,7 +6158,12 @@ mod tests {
     #[test]
     fn raw_ancestor_flush_discards_undelivered_record_index() {
         for boundary in [None, Some(83), Some(84)] {
-            let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_NONE, 0);
+            let mut demux = record_index_demux(
+                None,
+                DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                RECORD_SC_TYPE_NONE,
+                0,
+            );
             connect_raw_source_for_stop_test(&mut demux, 84, 74, 0x100);
             connect_raw_source_for_stop_test(&mut demux, 83, 84, 0x100);
             let mut pending = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x81, 22];
@@ -6089,7 +6215,12 @@ mod tests {
     fn raw_ancestor_flush_discards_delivery_pending_record_index_and_delay_bytes() {
         for depth in [1, 2, 3] {
             for flush_ancestor in [false, true] {
-                let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_NONE, 0);
+                let mut demux = record_index_demux(
+                    None,
+                    DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                    RECORD_SC_TYPE_NONE,
+                    0,
+                );
                 let mut child = 74;
                 for raw in 83..83 + depth {
                     connect_raw_source_for_stop_test(&mut demux, raw, child, 0x100);
@@ -6175,8 +6306,12 @@ mod tests {
                         vec![0, 0, 1, 0xe0, 0, length, 0x80, 0x81, optional.len() as u8];
                     short.extend_from_slice(&optional);
                     short.extend_from_slice(first_body);
-                    let mut demux =
-                        pusi_record_demux(Some(FilterOpenType::TsPes), RECORD_SC_TYPE_SC, 1 << 3);
+                    let mut demux = record_index_demux(
+                        Some(FilterOpenType::TsPes),
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_SC,
+                        1 << 3,
+                    );
                     let mut input = Vec::new();
                     if prior {
                         input.push(exact_pes_ts(0x100, 0, true, false, &previous));
@@ -6291,7 +6426,12 @@ mod tests {
                     let mut second = exact_pes_ts(0x100, 1, true, false, &next);
                     second[3] |= scrambling << 6;
                     let input = [first, second];
-                    let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_SC, 1 << 3);
+                    let mut demux = record_index_demux(
+                        None,
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_SC,
+                        1 << 3,
+                    );
                     let mut starts = Vec::new();
                     let mut sequences = Vec::new();
                     for ts in &input {
@@ -6367,8 +6507,12 @@ mod tests {
                         exact_pes_ts(0x100, 1, true, false, &short),
                         third,
                     ];
-                    let mut demux =
-                        pusi_record_demux(None, RECORD_SC_TYPE_SC_HEVC, HEVC_SC_IDR_W_RADL);
+                    let mut demux = record_index_demux(
+                        None,
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_SC_HEVC,
+                        HEVC_SC_IDR_W_RADL,
+                    );
                     let mut indexes = Vec::new();
                     for ts in &input {
                         for event in demux
@@ -6480,7 +6624,12 @@ mod tests {
         for stream_id in [0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf9, 0xfa, 0xfb, 0xfc] {
             for split in [false, true] {
                 for invalid in [false, true] {
-                    let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_NONE, 0);
+                    let mut demux = record_index_demux(
+                        None,
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_NONE,
+                        0,
+                    );
 
                     let mut pes = vec![0, 0, 1, stream_id, 0, 9, 0x80, 0x80, 5];
                     pes.extend_from_slice(&pts_field(90_000));
@@ -6535,7 +6684,12 @@ mod tests {
     #[test]
     fn invalid_adaptation_length_is_not_committed_to_record_or_raw_output() {
         let origin = TsInputOrigin::frontend(1);
-        let mut demux = pusi_record_demux(Some(FilterOpenType::TsRaw), RECORD_SC_TYPE_NONE, 0);
+        let mut demux = record_index_demux(
+            Some(FilterOpenType::TsRaw),
+            DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+            RECORD_SC_TYPE_NONE,
+            0,
+        );
         let packet = |afc: u8, len: u8, cc: u8| {
             let mut p = raw_ts_packet(0x100, cc, &[0x55]);
             p[1] &= !0x40;
@@ -6880,7 +7034,12 @@ mod tests {
             for sibling in [false, true] {
                 for stop_dvr in [false, true] {
                     for transport_error in [false, true] {
-                        let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_SC, 1 << 3);
+                        let mut demux = record_index_demux(
+                            None,
+                            DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                            RECORD_SC_TYPE_SC,
+                            1 << 3,
+                        );
                         if raw {
                             connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
                         }

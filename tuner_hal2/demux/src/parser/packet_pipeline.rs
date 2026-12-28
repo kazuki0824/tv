@@ -1693,18 +1693,21 @@ impl PacketPipeline {
         &mut self,
         filter_id: i32,
     ) -> Vec<PipelineGeneratedEvent> {
-        self.reset_record_index_partial_state(filter_id);
         self.record_event_states
             .get_mut(&filter_id)
-            .and_then(RecordEventState::take_pending_start_index)
+            .and_then(|state| {
+                state.reset_partial_state();
+                state.take_pending_start_index()
+            })
             .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
             .into_iter()
             .collect()
     }
 
-    pub(crate) fn reset_record_index_partial_state(&mut self, filter_id: i32) {
+    pub(crate) fn reset_record_index_payload_state(&mut self, filter_id: i32) {
         if let Some(state) = self.record_event_states.get_mut(&filter_id) {
-            state.reset_partial_state();
+            // 未commit入力では録画済みTSの比較値を維持する。
+            state.reset_payload_state();
         }
     }
 

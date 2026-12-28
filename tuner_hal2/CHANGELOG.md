@@ -591,6 +591,8 @@
 
 - Raw sourceの明示Filter世代境界では階層の深さにかかわらず未配送の保留索引も失効し、録画出力位置は維持する。2段Rawの上流・直近のflushおよび無境界を比較する。
 
+- 未配送・未commit入力ではPES/開始符号の未完成解析だけを失効し、最後の録画済みTSのscrambling比較値を維持する。commit済みの不正入力の処理は維持する。Raw・Record Filter・録画DVRの停止と入力境界の108条件、録画FMQ overflow後の2条件を検査する。録画試験の設定とPlayback準備・投入だけを共用する。
+
 - Playbackの入力境界と入力元切替では録画済みTSのscrambling control比較値を維持する。直結・Raw経由、flush・停止再開・Frontend切替・境界なし、clear/even/oddの24条件で索引と録画FMQを検査する。
 
 - Playbackの入力境界では実際に当該入力を使ったRaw枝と直結Recordの未完成索引だけを失効する。入力切替と停止後のflush、未使用DVRのflush・除去を回帰検査し、確定済み録画位置・データを保持する。既存連続性と録画索引状態に入力元を一つ保持し、追加台帳は設けない。
