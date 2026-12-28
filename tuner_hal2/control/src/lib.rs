@@ -957,6 +957,7 @@ where
             )
         })?;
         group.keys.push(key.clone());
+        group.submission_update_pending = false;
         state.entries.insert(key, value);
         Ok(true)
     }
@@ -2808,50 +2809,74 @@ mod tests {
     }
 
     #[test]
-    fn normal_reaper_invalidates_submission_update_after_owner_value_change() {
+    fn normal_reaper_invalidates_submission_update_after_owner_change() {
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
+        #[derive(Clone, Copy)]
+        enum OwnerChange {
+            Update,
+            Attach,
+            DuplicateAttach,
+            OtherGroupAttach,
+            None,
+        }
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
         let (finish_tx, finish_rx) = mpsc::sync_channel(0);
         let finish_rx = Arc::new(Mutex::new(finish_rx));
         let queue = WorkerRuntime::start_reaper_queue(
-            1,
+            2,
             "test-normal-reaper-submission-update",
-            Arc::new(move |update: bool, pending, _| {
-                if update {
-                    pending.update_value(&7, 22).unwrap();
+            Arc::new(move |change: OwnerChange, pending, _| {
+                match change {
+                    OwnerChange::Update => pending.update_value(&7, 22).unwrap(),
+                    OwnerChange::Attach => assert!(pending.attach_to_group(&7, 9, 44).unwrap()),
+                    OwnerChange::DuplicateAttach => {
+                        assert!(!pending.attach_to_group(&7, 8, 44).unwrap())
+                    }
+                    OwnerChange::OtherGroupAttach => {
+                        assert!(pending.attach_to_group(&10, 12, 55).unwrap())
+                    }
+                    OwnerChange::None => {}
                 }
                 ready_tx.send(()).unwrap();
                 finish_rx.lock().unwrap().recv().unwrap();
             }),
         )
         .unwrap();
-        for changed in [true, false] {
+        for (change, before, after, accepted, added, other_added) in [
+            (OwnerChange::Update, 22, [22, 11], false, None, None),
+            (OwnerChange::Attach, 11, [11, 11], false, Some(44), None),
+            (OwnerChange::DuplicateAttach, 11, [33, 33], true, None, None),
+            (
+                OwnerChange::OtherGroupAttach,
+                11,
+                [33, 33],
+                true,
+                None,
+                Some(55),
+            ),
+            (OwnerChange::None, 11, [33, 33], true, None, None),
+        ] {
+            let other = queue.reserve_pending([(10u32, 44u32)]).unwrap();
             let reservation = queue.reserve_pending([(7u32, 11u32), (8, 11)]).unwrap();
-            let ticket = queue
-                .enqueue_with_reservation(changed, reservation)
-                .unwrap();
+            let ticket = queue.enqueue_with_reservation(change, reservation).unwrap();
             ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert_eq!(
-                queue.pending_value(&7).unwrap(),
-                Some(if changed { 22 } else { 11 })
-            );
+            assert_eq!(queue.pending_value(&7).unwrap(), Some(before));
             assert_eq!(queue.pending_value(&8).unwrap(), Some(11));
-            assert_eq!(ticket.update(33).is_ok(), !changed);
-            assert_eq!(
-                queue.pending_value(&7).unwrap(),
-                Some(if changed { 22 } else { 33 })
-            );
-            assert_eq!(
-                queue.pending_value(&8).unwrap(),
-                Some(if changed { 11 } else { 33 })
-            );
+            assert_eq!(queue.pending_value(&9).unwrap(), added);
+            assert_eq!(ticket.update(33).is_ok(), accepted);
+            assert_eq!(queue.pending_value(&7).unwrap(), Some(after[0]));
+            assert_eq!(queue.pending_value(&8).unwrap(), Some(after[1]));
+            assert_eq!(queue.pending_value(&9).unwrap(), added);
+            assert_eq!(queue.pending_value(&10).unwrap(), Some(44));
+            assert_eq!(queue.pending_value(&12).unwrap(), other_added);
             finish_tx.send(()).unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while queue.pending_value(&7).unwrap().is_some() {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::yield_now();
             }
+            queue.release_reservation(other).unwrap();
         }
     }
 
