@@ -503,27 +503,13 @@ impl ResolvedDescramblerPacketMaterial {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RegistryCommitError {
-    DuplicateFrontendId {
-        id: FrontendRuntimeId,
-    },
-    DuplicateDemuxId {
-        id: DemuxRuntimeId,
-    },
-    DuplicateLnbId {
-        id: LnbRuntimeId,
-    },
-    DuplicateFilterId {
-        id: FilterRuntimeId,
-    },
-    DuplicateDvrId {
-        id: DvrRuntimeId,
-    },
-    DuplicateDescramblerId {
-        id: DescramblerRuntimeId,
-    },
-    RuntimeIdExhausted {
-        kind: RuntimeRegistryKind,
-    },
+    DuplicateFrontendId { id: FrontendRuntimeId },
+    DuplicateDemuxId { id: DemuxRuntimeId },
+    DuplicateLnbId { id: LnbRuntimeId },
+    DuplicateFilterId { id: FilterRuntimeId },
+    DuplicateDvrId { id: DvrRuntimeId },
+    DuplicateDescramblerId { id: DescramblerRuntimeId },
+    RuntimeIdExhausted { kind: RuntimeRegistryKind },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1108,7 +1094,10 @@ impl RuntimeRegistry {
     ) -> Result<&FrontendRegistryEntry, maleicacid_tuner_hal2_lnb::LnbFailureKind> {
         let owner = lnb.owner_frontend_id;
         let error = maleicacid_tuner_hal2_lnb::LnbFailureKind::BackendApplyFailed;
-        if self.selected_lnb_for_frontend(owner).is_some_and(|id| id != lnb.id) {
+        if self
+            .selected_lnb_for_frontend(owner)
+            .is_some_and(|id| id != lnb.id)
+        {
             return Err(error);
         }
         let frontend = self.frontend(owner).ok_or(error)?;
@@ -1129,11 +1118,17 @@ impl RuntimeRegistry {
                 "frontend id is missing for LNB binding",
             ));
         }
-        let missing_lnb = || HalError::invalid_argument(
-            HalInvalidArgumentKind::NumericRange,
-            "LNB runtime id is missing",
-        );
-        let entry = self.lnb_registry.entries.get(&lnb_id).ok_or_else(missing_lnb)?;
+        let missing_lnb = || {
+            HalError::invalid_argument(
+                HalInvalidArgumentKind::NumericRange,
+                "LNB runtime id is missing",
+            )
+        };
+        let entry = self
+            .lnb_registry
+            .entries
+            .get(&lnb_id)
+            .ok_or_else(missing_lnb)?;
         if entry.owner_frontend_id != frontend_id {
             return Err(HalError::invalid_argument(
                 HalInvalidArgumentKind::NumericRange,
@@ -1151,7 +1146,10 @@ impl RuntimeRegistry {
             return Ok(());
         }
         self.validated_lnb_frontend(entry).map_err(|_| {
-            HalError::internal(HalInternalKind::InvariantViolation, "LNB transaction failed")
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB transaction failed",
+            )
         })?;
         self.lnb_registry
             .assignment_leases
