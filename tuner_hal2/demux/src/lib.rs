@@ -4103,6 +4103,112 @@ mod tests {
     }
 
     #[test]
+    fn video_pes_completion_precedes_following_interruption() {
+        use crate::av::avc_timing::tests::au;
+
+        let filter_id = 39;
+        let pid = 0x140;
+        let origin = TsInputOrigin::frontend(1);
+        for unbounded in [false, true] {
+            for last_private_byte in [0, 0x55] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        filter_id,
+                        1,
+                        FilterOpenType::TsVideo,
+                        None,
+                    ))
+                    .unwrap();
+                demux
+                    .configure_filter_runtime(
+                        filter_id,
+                        FilterPipelineConfig {
+                            tpid: Some(pid),
+                            raw: false,
+                            record_index: None,
+                        },
+                    )
+                    .unwrap();
+                demux
+                    .configure_filter_av_stream_type(
+                        filter_id,
+                        AvStreamTypeConfig {
+                            kind: AvStreamKind::Video,
+                            stream_type: 5,
+                        },
+                    )
+                    .unwrap();
+                let _handle = demux.export_filter_av_shared_handle(filter_id).unwrap();
+                demux.start_filter_runtime(filter_id).unwrap();
+
+                let video = |pts, unbounded| {
+                    let mut pes = bounded_audio_pes(&au(true, true, 2, 0, 1001, 30000), Some(pts));
+                    pes[3] = 0xe0;
+                    if unbounded {
+                        pes[4..6].fill(0);
+                    }
+                    pes
+                };
+                let mut partial = vec![0, 0, 1, 0xe0, 0, 35, 0x80, 0x81, 22];
+                partial.extend_from_slice(&pts_field(102_012));
+                partial.push(0x8e);
+                partial.extend_from_slice(&[0x55; 15]);
+                partial.extend_from_slice(&[last_private_byte, 0]);
+                let mut delivered = Vec::new();
+                let mut interrupted = 0;
+                for (cc, pes) in [
+                    video(90_000, false),
+                    video(96_006, unbounded),
+                    partial,
+                    video(108_018, false),
+                    video(114_024, false),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let report = demux.push_ts_packet_from_origin(
+                        &exact_pes_ts(pid as u16, cc as u8, true, false, pes),
+                        origin,
+                    );
+                    delivered.extend(
+                        av_descriptors(&report, filter_id)
+                            .into_iter()
+                            .map(|d| d.metadata.pts_90khz),
+                    );
+                    interrupted += report
+                        .diagnostics
+                        .iter()
+                        .filter(|diagnostic| {
+                            matches!(
+                                diagnostic,
+                                PipelineDiagnostic::PesAssemblerDrop {
+                                    filter_id: 39,
+                                    reason: PesDropReason::InterruptedPes {
+                                        discarded_pts_90khz: Some(102_012),
+                                        discarded_payload: true
+                                    },
+                                    ..
+                                }
+                            )
+                        })
+                        .count();
+                    assert!(!report.generated_events.iter().any(|event| matches!(
+                        event,
+                        PipelineGeneratedEvent::PesAssemblyGap { .. }
+                    )));
+                }
+                assert_eq!(interrupted, 1);
+                assert_eq!(
+                    delivered,
+                    [Some(90_000), Some(108_018)],
+                    "unbounded={unbounded}, last_private_byte={last_private_byte}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn audio_timestamp_association_is_fenced_by_flush_and_transport_discontinuity() {
         let filter_id = 39;
         let pid = 0x0101;

@@ -3697,6 +3697,128 @@ mod pes_observation_tests {
     }
 
     #[test]
+    fn combined_pes_drops_preserve_overflow_and_each_observation() {
+        use crate::ts_core::{with_failed_next_pes_reservation_for_test, PesReservationForTest};
+
+        for kind in [PipelineOpenKind::Pes, PipelineOpenKind::Av] {
+            for unbounded in [false, true] {
+                for allocation_failed in [false, true] {
+                    let mut pipeline = PacketPipeline::default();
+                    let old = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
+                    let mut middle = vec![
+                        0,
+                        0,
+                        1,
+                        0xe0,
+                        0,
+                        if unbounded { 0 } else { 35 },
+                        0x80,
+                        1,
+                        17,
+                        0x8e,
+                    ];
+                    middle.extend_from_slice(&[0x55; 15]);
+                    middle.extend_from_slice(&[0, 0]);
+                    let malformed = [0, 0, 1, 0xe0, 0, 4, 0, 0, 0, 0x55];
+                    for (cc, pes) in [(3, old.as_slice()), (4, middle.as_slice())] {
+                        let report = feed_filter(
+                            &mut pipeline,
+                            1,
+                            &packet(0x100, cc, true, pes),
+                            true,
+                            kind,
+                        );
+                        assert!(report.diagnostics.is_empty());
+                    }
+                    let last = packet(0x100, 5, true, &malformed);
+                    let mut run = || feed_filter(&mut pipeline, 1, &last, true, kind);
+                    let report = if allocation_failed {
+                        with_failed_next_pes_reservation_for_test(
+                            PesReservationForTest::Payload,
+                            run,
+                        )
+                    } else {
+                        run()
+                    };
+                    let drops: Vec<_> = report
+                        .diagnostics
+                        .iter()
+                        .filter_map(|diagnostic| match diagnostic {
+                            PipelineDiagnostic::PesAssemblerDrop {
+                                reason,
+                                drop_generation,
+                                boundary: Some(boundary),
+                                ..
+                            } => {
+                                Some((*reason, *drop_generation, boundary.start.unwrap().input.cc))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let mut expected = Vec::new();
+                    if allocation_failed {
+                        expected.push((PesDropReason::AllocationFailed, 3));
+                    }
+                    if unbounded {
+                        expected.push((
+                            PesDropReason::MalformedNextPes {
+                                cause: crate::PesHeaderError::FixedFlags,
+                                discarded_pts_90khz: None,
+                            },
+                            4,
+                        ));
+                    } else {
+                        expected.extend([
+                            (
+                                PesDropReason::InterruptedPes {
+                                    discarded_pts_90khz: None,
+                                    discarded_payload: true,
+                                },
+                                4,
+                            ),
+                            (
+                                PesDropReason::MalformedPes(crate::PesHeaderError::FixedFlags),
+                                5,
+                            ),
+                        ]);
+                    }
+                    assert_eq!(
+                        drops,
+                        expected
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (reason, cc))| (reason, (i + 1) as u64, cc))
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(report.dropped_packets, 1);
+                    assert_eq!(
+                        report.drop_reasons,
+                        vec![if allocation_failed {
+                            PipelineDropReason::PesAssemblerOverflow
+                        } else {
+                            PipelineDropReason::AssemblyDrop
+                        }]
+                    );
+                    assert_eq!(
+                        report
+                            .generated_events
+                            .iter()
+                            .filter(|event| matches!(
+                                event,
+                                PipelineGeneratedEvent::FilterStatus {
+                                    filter_id: 1,
+                                    status: crate::runtime::FilterStatusEvent::Overflow
+                                }
+                            ))
+                            .count(),
+                        usize::from(allocation_failed)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn old_pes_allocation_failure_preserves_next_start_boundary_and_delivery() {
         use crate::ts_core::{with_failed_next_pes_reservation_for_test, PesReservationForTest};
 
