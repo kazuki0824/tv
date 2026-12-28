@@ -348,23 +348,45 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
 
 pub fn close_lnb_after_root_open_rollback_use_case(
     runtime: SharedLnbRuntime,
-    lnb_id: i32,
+    receipt: crate::root_object_ops::LnbRootOpenRollback,
 ) -> Result<(), HalError> {
-    let authority = lnb_io_authority_for_runtime_id(&runtime, lnb_id)?;
-    close_lnb_runtime_with_authority(
-        &runtime,
-        lnb_id,
-        authority,
-        maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
-    )?;
-    let mut guard = lock_shared_lnb_runtime(&runtime)?;
-    for frontend_id in guard
-        .registry()
-        .selected_frontends_for_lnb(LnbRuntimeId(lnb_id))
-    {
-        crate::frontend_ops::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
-    }
-    Ok(())
+    let (lnb_id, authority) = {
+        let guard = lock_shared_lnb_runtime(&runtime)?;
+        let lnb_id = receipt.validate(&guard)?;
+        let authority = guard
+            .registry()
+            .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
+            .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
+        (lnb_id, authority)
+    };
+    authority.execute(|permit| {
+        let cleanup = (|| {
+            let prepared = {
+                let mut guard = lock_shared_lnb_runtime(&runtime)?;
+                receipt.validate(&guard)?;
+                guard.lnb_mutation_context().prepare_lnb_lifecycle_close(
+                    lnb_id,
+                    maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
+                )?
+            };
+            finish_lnb_close_with_permit(&runtime, prepared, &permit)
+        })();
+        let registration = lock_shared_lnb_runtime(&runtime).and_then(|mut guard| {
+            // 回収中も旧登録を保持し、別objectの選択関係・電圧・callbackを触らない。
+            receipt.finish_registration(&mut guard)?;
+            if cleanup.is_ok() {
+                for frontend_id in guard.registry().selected_frontends_for_lnb(LnbRuntimeId(lnb_id)) {
+                    crate::frontend_ops::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
+                }
+            }
+            Ok(())
+        });
+        crate::open_rollback::finish_open_rollback(
+            registration,
+            || cleanup,
+            "LNB root object open rollback",
+        )
+    })
 }
 
 pub(crate) fn close_lnbs_from_frontend_owner_loss_report(

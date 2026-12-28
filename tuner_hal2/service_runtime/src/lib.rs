@@ -144,7 +144,7 @@ pub use root_method_txn::{
     RootCommandRequest, RootDemuxCapabilitiesSnapshot, RootDemuxInfoSnapshot,
     RootFrontendInfoSnapshot, RootQueryRequest, RootQueryResponse,
 };
-pub use root_object_ops::RootOpenTxn;
+pub use root_object_ops::{LnbRootOpenRollback, RootOpenTxn};
 pub use worker_failure_classifier::WorkerFailureClassifier;
 pub use worker_runtime::{
     join_worker_classified, WorkerContext, WorkerHandle, WorkerRuntime, WorkerRuntimeReaperPending,

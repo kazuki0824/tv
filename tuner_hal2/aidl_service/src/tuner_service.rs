@@ -245,7 +245,7 @@ impl TunerAidlService {
         unregister_runtime: bool,
     ) -> Result<(), HalError> {
         let runtime = self.context.runtime();
-        let lnb_cleanup_id = {
+        let lnb_cleanup = {
             let mut guard =
                 maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::lock_shared(
                     runtime.as_ref(),
@@ -255,8 +255,8 @@ impl TunerAidlService {
                 .root_open_txn()
                 .rollback_root_object_entry_after_aidl_failure(entry, unregister_runtime)?
         };
-        match lnb_cleanup_id {
-            Some(lnb_id) => close_lnb_after_root_open_rollback_use_case(runtime, lnb_id),
+        match lnb_cleanup {
+            Some(receipt) => close_lnb_after_root_open_rollback_use_case(runtime, receipt),
             None => Ok(()),
         }
     }

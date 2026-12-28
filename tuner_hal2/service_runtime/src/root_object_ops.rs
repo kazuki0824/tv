@@ -76,6 +76,49 @@ fn preflight_root_method_dispatch(
     )
 }
 
+/// AIDL生成に失敗したLNBの登録を、物理後片付け完了まで保持する処理票。
+#[must_use]
+#[derive(Debug)]
+pub struct LnbRootOpenRollback {
+    owner: crate::object_domain_cleanup::ObjectDomainCleanupIdentity,
+    entry: RuntimeObjectEntry,
+}
+
+impl LnbRootOpenRollback {
+    pub(crate) fn validate(&self, runtime: &TunerServiceRuntime) -> Result<i32, HalError> {
+        let table = runtime.object_table();
+        if table.domain_cleanup_identity() != &self.owner
+            || table
+                .entry_for_kind(
+                    self.entry.object_id,
+                    self.entry.generation,
+                    AidlObjectKind::Lnb,
+                )
+                .map_err(object_table_error_to_hal)?
+                != &self.entry
+        {
+            return Err(HalError::invalid_state(
+                maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+                "LNB root rollback no longer owns its object registration",
+            ));
+        }
+        i32::try_from(self.entry.ledger_id.0).map_err(|_| {
+            HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                "LNB runtime id is outside i32 range during root object rollback",
+            )
+        })
+    }
+
+    pub(crate) fn finish_registration(
+        self,
+        runtime: &mut TunerServiceRuntime,
+    ) -> Result<(), HalError> {
+        self.validate(runtime)?;
+        rollback_root_object_registration(runtime, self.entry.object_id, self.entry.generation)
+    }
+}
+
 /// 公開root objectのopen transactionごとに生成する、呼出し単位のowner。
 ///
 /// 永続する資源・runtime・object tableの状態は各正本ownerが保持し、
@@ -343,17 +386,20 @@ impl RootOpenTxn<'_> {
         &mut self,
         entry: RuntimeObjectEntry,
         unregister_runtime: bool,
-    ) -> Result<Option<i32>, HalError> {
-        let lnb_cleanup_id = if entry.object_kind == AidlObjectKind::Lnb {
-            Some(i32::try_from(entry.ledger_id.0).map_err(|_| {
-                HalError::internal(
-                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                    "LNB runtime id is outside i32 range during root object rollback",
-                )
-            })?)
-        } else {
-            None
-        };
+    ) -> Result<Option<LnbRootOpenRollback>, HalError> {
+        if entry.object_kind == AidlObjectKind::Lnb {
+            let receipt = LnbRootOpenRollback {
+                owner: self
+                    .runtime
+                    .object_table()
+                    .domain_cleanup_identity()
+                    .clone(),
+                entry,
+            };
+            receipt.validate(self.runtime)?;
+            // 数値IDを再利用させない。物理gate下で後片付けしてから登録解除する。
+            return Ok(Some(receipt));
+        }
         let object_registration_rollback =
             rollback_root_object_registration(self.runtime, entry.object_id, entry.generation);
         finish_open_rollback(
@@ -390,6 +436,6 @@ impl RootOpenTxn<'_> {
             },
             "root object open rollback",
         )?;
-        Ok(lnb_cleanup_id)
+        Ok(None)
     }
 }
