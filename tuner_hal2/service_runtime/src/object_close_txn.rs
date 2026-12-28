@@ -25,6 +25,45 @@ use crate::object_domain_cleanup::{
 use crate::object_lifecycle::{aidl_object_closeable, AidlObjectCloseability};
 use crate::{RuntimeObjectEntry, TunerServiceRuntime};
 
+/// 既存の実行中試行または隔離報告待ちを副作用の直前に照合するための識別情報。
+/// 新たな回収義務・権限を発行するものではない。
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ObjectCleanupExecutionFence {
+    owner: ObjectDomainCleanupIdentity,
+    object_id: AidlObjectId,
+    generation: AidlObjectGeneration,
+    close_attempt: Option<CloseCleanupAttemptKey>,
+}
+
+impl ObjectCleanupExecutionFence {
+    fn validate(
+        &self,
+        runtime: &TunerServiceRuntime,
+        step: CleanupStep,
+    ) -> Result<(), ObjectCloseCleanupFailure> {
+        let table = runtime.object_table();
+        let current = &self.owner == table.domain_cleanup_identity()
+            && match self.close_attempt {
+                Some(attempt) => table.close_cleanup_attempt_is_current(
+                    self.object_id, self.generation, attempt,
+                ),
+                None => table.quarantine_cleanup_is_supervised(
+                    self.object_id, self.generation,
+                ) == Some(false),
+            };
+        if !current {
+            return Err(ObjectCloseCleanupFailure::new(
+                step,
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "object cleanup command belongs to another table or inactive attempt",
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObjectCloseArtifactCleanupPhase {
     BeforeDomainCleanup,
@@ -79,8 +118,10 @@ pub enum ObjectArtifactCleanupKind {
     DvrStatusNotifier,
 }
 
+#[must_use]
 #[derive(Debug, Eq, PartialEq)]
 pub struct ObjectArtifactCleanupCommand {
+    fence: ObjectCleanupExecutionFence,
     kind: ObjectArtifactCleanupKind,
     object_kind: AidlObjectKind,
     object_id: AidlObjectId,
@@ -90,7 +131,7 @@ pub struct ObjectArtifactCleanupCommand {
 }
 
 impl ObjectArtifactCleanupCommand {
-    fn from_close(command: ObjectCloseArtifactCleanupCommand) -> Self {
+    fn from_close(command: ObjectCloseArtifactCleanupCommand, fence: ObjectCleanupExecutionFence) -> Self {
         let kind = match command.kind {
             ObjectCloseArtifactCleanupKind::OwnerCallbackRegistration => {
                 ObjectArtifactCleanupKind::OwnerCallbackRegistration
@@ -112,6 +153,7 @@ impl ObjectArtifactCleanupCommand {
             command.generation,
         );
         Self {
+            fence,
             kind,
             object_kind: command.object_kind,
             object_id: command.object_id,
@@ -121,7 +163,7 @@ impl ObjectArtifactCleanupCommand {
         }
     }
 
-    fn new(kind: ObjectArtifactCleanupKind, entry: &RuntimeObjectEntry, step: CleanupStep) -> Self {
+    fn new(kind: ObjectArtifactCleanupKind, entry: &RuntimeObjectEntry, step: CleanupStep, fence: ObjectCleanupExecutionFence) -> Self {
         let owner_callback_cleanup_command = owner_callback_cleanup_command_for_parts(
             kind,
             entry.object_kind,
@@ -129,6 +171,7 @@ impl ObjectArtifactCleanupCommand {
             entry.generation,
         );
         Self {
+            fence,
             kind,
             object_kind: entry.object_kind,
             object_id: entry.object_id,
@@ -136,6 +179,11 @@ impl ObjectArtifactCleanupCommand {
             step,
             owner_callback_cleanup_command,
         }
+    }
+
+    /// 外部artifactを変更する前に、実行先のruntimeで照合する。
+    pub fn validate_execution(&self, runtime: &TunerServiceRuntime) -> Result<(), ObjectCloseCleanupFailure> {
+        self.fence.validate(runtime, self.step)
     }
 
     pub fn object_kind(&self) -> AidlObjectKind {
@@ -158,8 +206,20 @@ impl ObjectArtifactCleanupCommand {
         self.kind
     }
 
-    pub fn owner_callback_cleanup_command(&self) -> Option<&OwnerCallbackCleanupArtifactCommand> {
-        self.owner_callback_cleanup_command.as_ref()
+    pub fn owner_callback_cleanup_command(
+        &self,
+        runtime: &TunerServiceRuntime,
+    ) -> Result<OwnerCallbackCleanupArtifactCommand, ObjectCloseCleanupFailure> {
+        self.validate_execution(runtime)?;
+        self.owner_callback_cleanup_command.ok_or_else(|| {
+            ObjectCloseCleanupFailure::new(
+                self.step,
+                HalError::internal(
+                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                    "callback artifact cleanup command missing owner callback command",
+                ),
+            )
+        })
     }
 
     pub fn execute_outcome_with<E: ObjectArtifactCleanupExecutor>(
@@ -202,15 +262,17 @@ pub enum ObjectRuntimeCleanupKind {
     DropLeakPublicRuntimeUnregister,
 }
 
+#[must_use]
 #[derive(Debug, Eq, PartialEq)]
 pub struct ObjectRuntimeCleanupCommand {
+    fence: ObjectCleanupExecutionFence,
     kind: ObjectRuntimeCleanupKind,
     entries: Vec<RuntimeObjectEntry>,
 }
 
 impl ObjectRuntimeCleanupCommand {
-    fn new(kind: ObjectRuntimeCleanupKind, entries: Vec<RuntimeObjectEntry>) -> Self {
-        Self { kind, entries }
+    fn new(kind: ObjectRuntimeCleanupKind, entries: Vec<RuntimeObjectEntry>, fence: ObjectCleanupExecutionFence) -> Self {
+        Self { kind, entries, fence }
     }
 
     pub fn kind(&self) -> ObjectRuntimeCleanupKind {
@@ -225,6 +287,7 @@ impl ObjectRuntimeCleanupCommand {
         self,
         runtime: &mut TunerServiceRuntime,
     ) -> Result<(), ObjectCloseCleanupFailure> {
+        self.fence.validate(runtime, CleanupStep::UnregisterRuntime)?;
         match self.kind {
             ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister => {
                 unregister_public_runtime_entries_for_close(runtime, &self.entries)
@@ -754,6 +817,12 @@ impl ObjectCloseCleanupAttempt {
             artifact_cleanup_commands,
             domain_cleanup_commands,
         } = self;
+        let fence = ObjectCleanupExecutionFence {
+            owner: completion.owner.clone(),
+            object_id: completion.object_id,
+            generation: completion.generation,
+            close_attempt: Some(completion.key),
+        };
         let mut report = ObjectCleanupExecutionReport::new();
         let mut before_domain = Vec::new();
         let mut after_domain = Vec::new();
@@ -765,7 +834,7 @@ impl ObjectCloseCleanupAttempt {
         }
         for command in before_domain {
             report.push(
-                ObjectArtifactCleanupCommand::from_close(command)
+                ObjectArtifactCleanupCommand::from_close(command, fence.clone())
                     .execute_outcome_with(artifact_executor),
             );
         }
@@ -778,7 +847,7 @@ impl ObjectCloseCleanupAttempt {
         }
         for command in after_domain {
             report.push(
-                ObjectArtifactCleanupCommand::from_close(command)
+                ObjectArtifactCleanupCommand::from_close(command, fence.clone())
                     .execute_outcome_with(artifact_executor),
             );
         }
@@ -786,6 +855,7 @@ impl ObjectCloseCleanupAttempt {
             ObjectRuntimeCleanupCommand::new(
                 ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister,
                 cascade_entries,
+                fence,
             )
             .execute_outcome_with(runtime_executor),
         );
@@ -911,6 +981,12 @@ impl ObjectDropLeakQuarantinePlan {
             ObjectRuntimeCleanupCommand::new(
                 ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister,
                 cascade_entries,
+                ObjectCleanupExecutionFence {
+                    owner: owner.clone(),
+                    object_id,
+                    generation,
+                    close_attempt: None,
+                },
             )
             .execute_outcome_with(runtime_executor),
         );
@@ -1831,6 +1907,7 @@ pub(crate) fn object_close_cascade_entries(
 fn artifact_cleanup_commands_for_drop_leak_plan(
     runtime: &TunerServiceRuntime,
     entries: &[RuntimeObjectEntry],
+    fence: &ObjectCleanupExecutionFence,
 ) -> Vec<ObjectArtifactCleanupCommand> {
     let mut commands = Vec::new();
     for entry in entries {
@@ -1839,6 +1916,7 @@ fn artifact_cleanup_commands_for_drop_leak_plan(
                 ObjectArtifactCleanupKind::OwnerCallbackRegistration,
                 entry,
                 CleanupStep::UnregisterRuntime,
+                fence.clone(),
             ));
         }
         if entry.object_kind == AidlObjectKind::Dvr {
@@ -1846,6 +1924,7 @@ fn artifact_cleanup_commands_for_drop_leak_plan(
                 ObjectArtifactCleanupKind::DvrStatusNotifier,
                 entry,
                 CleanupStep::StopWorker,
+                fence.clone(),
             ));
         }
     }
@@ -1901,8 +1980,14 @@ pub fn quarantine_object_drop_leak_use_case(
         .object_table()
         .quarantine_candidate_entries(object_id, generation)
         .map_err(object_table_error_to_hal)?;
+    let fence = ObjectCleanupExecutionFence {
+        owner: runtime.object_table().domain_cleanup_identity().clone(),
+        object_id,
+        generation,
+        close_attempt: None,
+    };
     let artifact_cleanup_commands =
-        artifact_cleanup_commands_for_drop_leak_plan(runtime, &candidates);
+        artifact_cleanup_commands_for_drop_leak_plan(runtime, &candidates, &fence);
     let notifier_candidates = artifact_cleanup_commands
         .iter()
         .filter(|command| command.kind == ObjectArtifactCleanupKind::DvrStatusNotifier)

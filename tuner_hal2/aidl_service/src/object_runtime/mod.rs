@@ -899,16 +899,12 @@ impl<'a> AidlObjectArtifactCleanupExecutor<'a> {
         command: ObjectArtifactCleanupCommand,
     ) -> Result<(), ObjectCloseCleanupFailure> {
         let step = command.step();
-        let owner_command = command.owner_callback_cleanup_command().copied().ok_or_else(|| {
-            ObjectCloseCleanupFailure::new(
-                step,
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "callback artifact cleanup command missing service_runtime owner callback command",
-                ),
-            )
-        })?;
         let runtime = self.context.runtime();
+        let owner_command = {
+            let guard = lock_runtime(&runtime)
+                .map_err(|error| ObjectCloseCleanupFailure::new(step, error))?;
+            command.owner_callback_cleanup_command(&guard)?
+        };
         let artifact_result = self
             .context
             .clear_owner_callback_artifacts_bridge(&owner_command);
@@ -926,7 +922,7 @@ impl<'a> AidlObjectArtifactCleanupExecutor<'a> {
             }
         };
         guard
-            .finish_object_close_callback_cleanup_outcome(owner_command, artifact_result)
+            .finish_object_close_callback_cleanup_outcome(command, artifact_result)
             .map(|_| ())
             .map_err(|error| ObjectCloseCleanupFailure::new(step, error))
     }
@@ -959,6 +955,12 @@ impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a>
         command: ObjectArtifactCleanupCommand,
     ) -> Result<(), ObjectCloseCleanupFailure> {
         let step = command.step();
+        {
+            let runtime = self.context.runtime();
+            let guard = lock_runtime(&runtime)
+                .map_err(|error| ObjectCloseCleanupFailure::new(step, error))?;
+            command.validate_execution(&guard)?;
+        }
         let handle = handle_from_artifact_cleanup_command(&command);
         finish_dvr_status_notifier_cleanup(self.context, handle)
             .map_err(|error| ObjectCloseCleanupFailure::new(step, error))

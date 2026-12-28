@@ -79,7 +79,7 @@ use crate::frontend_worker_txn::{
     FrontendWorkerCleanupDiagnosticSnapshot, SharedFrontendWorkerCleanupDiagnostics,
 };
 use crate::object_close_txn::{
-    ObjectCleanupDiagnosticRecord, ObjectCleanupDiagnosticSnapshot, SharedObjectCleanupDiagnostics,
+    ObjectArtifactCleanupCommand, ObjectCleanupDiagnosticRecord, ObjectCleanupDiagnosticSnapshot, SharedObjectCleanupDiagnostics,
 };
 use crate::object_lifecycle::aidl_object_live;
 use crate::object_method_use_case::ObjectMethodExecutionToken;
@@ -3004,9 +3004,11 @@ impl TunerServiceRuntime {
 
     pub fn finish_object_close_callback_cleanup_outcome(
         &mut self,
-        command: OwnerCallbackCleanupArtifactCommand,
+        command: ObjectArtifactCleanupCommand,
         artifact_cleanup_result: Result<CallbackArtifactCleanupResult, HalError>,
     ) -> Result<(), HalError> {
+        let command = command.owner_callback_cleanup_command(self)
+            .map_err(crate::object_close_txn::ObjectCloseCleanupFailure::into_error)?;
         self.finish_owner_callback_cleanup_use_case_with_phase(
             CallbackArtifactRuntimeSplitPhase::ObjectCloseCleanupFinish,
             command,
