@@ -1095,6 +1095,53 @@ impl DemuxRuntime {
         }
     }
 
+    // Rawの出力originは上流の入力世代を直接保持しない。境界確定時は既存の
+    // source relationを辿り、同じ枝に属する子の連続性・組立・時計だけを失効させる。
+    fn reset_raw_output_origins(&mut self, source_filter_id: i32, source_filter_generation: u64) {
+        let mut sources = vec![(source_filter_id, source_filter_generation)];
+        while let Some((source_filter_id, source_filter_generation)) = sources.pop() {
+            let origin = TsInputOrigin::SourceFilter {
+                source_filter_id,
+                source_filter_generation,
+            };
+            self.pipeline.reset_origin(origin);
+            for sink_id in self.source_filter_downstream_ids(source_filter_id) {
+                let Some(sink) = self.filters.get_mut(&sink_id) else {
+                    continue;
+                };
+                sink.reset_av_timestamp_association_for_origin(origin);
+                match sink.open_kind() {
+                    PipelineOpenKind::Raw => sources.push((sink_id, sink.generation())),
+                    PipelineOpenKind::Pcr => self.invalidate_pcr_clock_anchor(sink_id),
+                    PipelineOpenKind::Record => {
+                        self.pipeline.reset_record_index_partial_state(sink_id)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn reset_playback_input_origin(&mut self, origin: TsInputOrigin) {
+        self.pipeline.reset_origin(origin);
+        for filter in self.filters.values_mut() {
+            filter.reset_av_timestamp_association_for_origin(origin);
+        }
+        // 直結Rawはplaybackとfrontendで出力originを共有する。
+        let direct_raw_sources: Vec<_> = self
+            .filters
+            .values()
+            .filter_map(|filter| {
+                let view = filter.pipeline_view();
+                (view.open_kind == PipelineOpenKind::Raw && view.source_filter.is_none())
+                    .then_some((view.filter_id, filter.generation()))
+            })
+            .collect();
+        for (filter_id, generation) in direct_raw_sources {
+            self.reset_raw_output_origins(filter_id, generation);
+        }
+    }
+
     fn invalidate_all_pcr_clock_anchors(&mut self) {
         let prepared = self.pcr_clock_anchor_store.prepare_invalidate_all();
         self.pcr_clock_anchor_store.commit_invalidation(prepared);
@@ -1713,7 +1760,7 @@ impl DemuxRuntime {
         self.dvr_queue_runtimes.remove(&dvr_id);
         self.dvrs.remove(&dvr_id);
         if let Some((queue_identity, queue_epoch)) = playback_coordinates {
-            self.pipeline.reset_origin(TsInputOrigin::PlaybackDvr {
+            self.reset_playback_input_origin(TsInputOrigin::PlaybackDvr {
                 dvr_id,
                 queue_identity,
                 queue_epoch,
@@ -2376,10 +2423,7 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
         }
         if has_downstreams {
-            self.pipeline.reset_origin(TsInputOrigin::SourceFilter {
-                source_filter_id: filter_id,
-                source_filter_generation: current_generation,
-            });
+            self.reset_raw_output_origins(filter_id, current_generation);
         }
         self.refresh_source_filter_downstreams(filter_id, next)?;
         self.unregister_av_sync_filter(filter_id);
@@ -2722,10 +2766,7 @@ impl DemuxRuntime {
         let Some((previous_generation, next_generation)) = committed.source_generation else {
             return Ok(false);
         };
-        self.pipeline.reset_origin(TsInputOrigin::SourceFilter {
-            source_filter_id: committed.filter_id,
-            source_filter_generation: previous_generation,
-        });
+        self.reset_raw_output_origins(committed.filter_id, previous_generation);
         let Some(source_filter) = self.filters.get_mut(&committed.filter_id) else {
             return Err(DemuxRuntimeError::filter_missing(committed.filter_id));
         };
@@ -3290,10 +3331,7 @@ impl DemuxRuntime {
             queue_identity,
             queue_epoch,
         };
-        self.pipeline.reset_origin(origin);
-        for filter in self.filters.values_mut() {
-            filter.reset_av_timestamp_association_for_origin(origin);
-        }
+        self.reset_playback_input_origin(origin);
         true
     }
 
@@ -3598,7 +3636,7 @@ impl DemuxRuntime {
         packet: &crate::packet_pipeline::ValidatedTsPacket<'_>,
         origin: TsInputOrigin,
     ) -> PipelineReport {
-        self.push_validated_ts_packet_from_origin(packet, origin)
+        self.push_validated_ts_packet_ingress(packet, origin, None)
     }
 
     pub fn note_malformed_playback_packet(
@@ -3744,13 +3782,14 @@ impl DemuxRuntime {
             let report = match crate::packet_pipeline::ValidatedTsPacket::validate(packet) {
                 Ok(validated) => {
                     injected_packets = injected_packets.saturating_add(1);
-                    self.push_validated_ts_packet_from_origin(
+                    self.push_validated_ts_packet_ingress(
                         &validated,
                         TsInputOrigin::PlaybackDvr {
                             dvr_id,
                             queue_identity,
                             queue_epoch,
                         },
+                        None,
                     )
                 }
                 Err(reason) => {
@@ -3869,6 +3908,11 @@ impl DemuxRuntime {
         }
         self.pipeline.clear_filter_state_after_flush(sink_filter_id);
         self.invalidate_pcr_clock_anchor(sink_filter_id);
+        if let Some(filter) = self.filters.get(&sink_filter_id) {
+            if filter.open_kind() == PipelineOpenKind::Raw {
+                self.reset_raw_output_origins(sink_filter_id, filter.generation());
+            }
+        }
         Ok(PipelineResetReport {
             cleared: true,
             residual_packets: 0,
@@ -3997,10 +4041,17 @@ impl DemuxRuntime {
                 }
             }
         }
+        let detached_raw =
+            next_source_generation.is_none() && filter.open_kind() == PipelineOpenKind::Raw;
+        let generation = filter.generation();
         self.invalidate_pcr_clock_anchor(sink_filter_id);
         drain
             .commit()
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
+        if detached_raw {
+            self.reset_raw_output_origins(sink_filter_id, generation);
+        }
+        Ok(())
     }
 
     fn refresh_source_filter_downstreams(
@@ -4289,10 +4340,7 @@ impl DemuxRuntime {
         }
         if !downstream_ids.is_empty() {
             if let Some(source_generation) = source_generation {
-                self.pipeline.reset_origin(TsInputOrigin::SourceFilter {
-                    source_filter_id: filter_id,
-                    source_filter_generation: source_generation,
-                });
+                self.reset_raw_output_origins(filter_id, source_generation);
             }
         }
         self.invalidate_pcr_clock_anchor(filter_id);
@@ -4336,11 +4384,8 @@ impl DemuxRuntime {
                 queue_identity,
                 queue_epoch,
             };
-            self.pipeline.reset_origin(origin);
+            self.reset_playback_input_origin(origin);
             self.invalidate_all_pcr_clock_anchors();
-            for filter in self.filters.values_mut() {
-                filter.reset_av_timestamp_association_for_origin(origin);
-            }
         }
     }
 
@@ -4397,7 +4442,7 @@ impl DemuxRuntime {
                 return crate::packet_pipeline::PacketPipeline::malformed_ts_packet_report(reason);
             }
         };
-        self.push_validated_ts_packet_from_origin(&validated, origin)
+        self.push_validated_ts_packet_ingress(&validated, origin, None)
     }
 
     pub fn push_validated_ts_packet_from_typed_request(
@@ -4409,14 +4454,6 @@ impl DemuxRuntime {
             request.origin,
             request.input_observation,
         )
-    }
-
-    pub(crate) fn push_validated_ts_packet_from_origin(
-        &mut self,
-        validated: &crate::packet_pipeline::ValidatedTsPacket<'_>,
-        origin: TsInputOrigin,
-    ) -> PipelineReport {
-        self.push_validated_ts_packet_ingress(validated, origin, None)
     }
 
     fn push_validated_ts_packet_ingress(

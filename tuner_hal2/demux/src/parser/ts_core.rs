@@ -476,10 +476,6 @@ pub(crate) enum PesHeaderParseStatus {
     Complete(PesHeaderSummary),
 }
 
-pub(crate) fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
-    parse_pes_header_at_boundary(bytes, false)
-}
-
 pub(crate) fn parse_pes_header_at_boundary(
     bytes: &[u8],
     end_of_packet: bool,
@@ -602,7 +598,7 @@ pub(crate) fn parse_pes_header_at_boundary(
 
 #[cfg(test)]
 fn parse_pes_header(bytes: &[u8]) -> Option<PesHeaderSummary> {
-    match parse_pes_header_status(bytes) {
+    match parse_pes_header_at_boundary(bytes, false) {
         PesHeaderParseStatus::Complete(summary) => Some(summary),
         PesHeaderParseStatus::Incomplete | PesHeaderParseStatus::Malformed(_) => None,
     }
@@ -842,7 +838,7 @@ impl PesAssembler {
                 return out;
             }
             header.extend_from_slice(&payload[..copied]);
-            match parse_pes_header_status(&header) {
+            match parse_pes_header_at_boundary(&header, false) {
                 PesHeaderParseStatus::Incomplete => {
                     self.next_header = Some(header);
                     return out;
@@ -874,7 +870,7 @@ impl PesAssembler {
             self.buf.extend_from_slice(payload);
         }
         if self.header_summary.is_none() {
-            match parse_pes_header_status(&self.buf) {
+            match parse_pes_header_at_boundary(&self.buf, false) {
                 PesHeaderParseStatus::Complete(summary) => {
                     self.header_summary = Some(summary);
                 }
@@ -1267,7 +1263,7 @@ mod pes_flush_tests {
 #[cfg(test)]
 mod pes_optional_header_contract_tests {
     use super::{
-        packet_pid_for_test, parse_pes_header, parse_pes_header_status, PesAssembler,
+        packet_pid_for_test, parse_pes_header, parse_pes_header_at_boundary, PesAssembler,
         PesDropReason, PesHeaderError, PesHeaderParseStatus,
     };
 
@@ -1320,7 +1316,7 @@ mod pes_optional_header_contract_tests {
     }
 
     fn assert_header_error(bytes: &[u8], expected: PesHeaderError) {
-        match parse_pes_header_status(bytes) {
+        match parse_pes_header_at_boundary(bytes, false) {
             PesHeaderParseStatus::Malformed(actual) => assert_eq!(actual, expected),
             _ => panic!("ヘッダー異常が必要です: {expected:?}"),
         }

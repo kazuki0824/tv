@@ -705,6 +705,112 @@ mod tests {
     }
 
     #[test]
+    fn playback_and_raw_boundaries_invalidate_descendant_pcr_repeat_candidates() {
+        let pid = 0x100;
+        let dvr_id = 87;
+        // 同じ世代の再送・playback flush・Raw flush・Raw再設定を区別する。
+        for depth in [1, 2] {
+            for boundary in [0, 1, 2, 3] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                for id in [73, 74, 75] {
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(
+                            id,
+                            1,
+                            FilterOpenType::TsPcr,
+                            None,
+                        ))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            id,
+                            FilterPipelineConfig {
+                                tpid: Some(pid),
+                                raw: false,
+                                record_index: None,
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(id).unwrap();
+                }
+                connect_raw_source_for_stop_test(&mut demux, 72, 74, pid);
+                if depth == 2 {
+                    connect_raw_source_for_stop_test(&mut demux, 71, 72, pid);
+                }
+                connect_raw_source_for_stop_test(&mut demux, 76, 75, pid);
+                demux
+                    .register_dvr(DemuxRuntime::open_dvr_runtime(
+                        dvr_id,
+                        1,
+                        crate::runtime::DvrKind::Playback,
+                        8192,
+                        true,
+                    ))
+                    .unwrap();
+                demux.configure_dvr_runtime(dvr_id).unwrap();
+                demux.start_dvr_runtime(dvr_id).unwrap();
+                let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| {
+                    assert_eq!(
+                        demux
+                            .write_playback_dvr_queue_bytes_for_test(dvr_id, packet)
+                            .unwrap(),
+                        188
+                    );
+                    assert_eq!(
+                        demux
+                            .consume_playback_dvr_queue_for_test(dvr_id)
+                            .unwrap()
+                            .completed_packets,
+                        1
+                    );
+                };
+                let clock = |demux: &DemuxRuntime, filter| {
+                    demux
+                        .pcr_anchor_observation_for_test(filter)
+                        .map(|(pcr, _)| pcr)
+                };
+                feed(&mut demux, &pcr_payload_packet(pid as u16, 4, 89_991));
+                let source = if depth == 2 { 71 } else { 72 };
+                let mut first = pcr_payload_packet(pid as u16, 5, 90_000);
+                first[5] |= 0x80;
+                feed(&mut demux, &first);
+                for id in [73, 74, 75] {
+                    assert_eq!(clock(&demux, id), None);
+                }
+                match boundary {
+                    1 => demux.flush_dvr_runtime(dvr_id).unwrap(),
+                    2 => demux.flush_filter_runtime(source).unwrap(),
+                    3 => {
+                        demux.stop_filter_runtime(source).unwrap();
+                        demux
+                            .configure_filter_runtime(
+                                source,
+                                FilterPipelineConfig {
+                                    tpid: Some(pid),
+                                    raw: true,
+                                    record_index: None,
+                                },
+                            )
+                            .unwrap();
+                        demux.start_filter_runtime(source).unwrap();
+                    }
+                    _ => {}
+                }
+                let mut updated = pcr_payload_packet(pid as u16, 5, 90_009);
+                updated[5] |= 0x80;
+                feed(&mut demux, &updated);
+                assert_eq!(clock(&demux, 73), (boundary != 1).then_some(90_009));
+                assert_eq!(clock(&demux, 74), (boundary == 0).then_some(90_009));
+                assert_eq!(clock(&demux, 75), (boundary != 1).then_some(90_009));
+                feed(&mut demux, &pcr_payload_packet(pid as u16, 6, 90_018));
+                for id in [73, 74, 75] {
+                    assert_eq!(clock(&demux, id), Some(90_018));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn observation_only_raw_branches_do_not_add_delivery_diagnostics_or_counts() {
         let origin = TsInputOrigin::frontend(1);
         let a = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
