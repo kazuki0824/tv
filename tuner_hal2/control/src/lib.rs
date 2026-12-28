@@ -651,6 +651,8 @@ struct WorkerRuntimeReaperPendingState<K, V> {
 }
 
 pub struct WorkerRuntimeReaperPending<K, V> {
+    // runnerに渡したviewは投入済みgroupにだけ変更権限を持つ。
+    group_id: Option<u64>,
     state: std::sync::Arc<PoisonTrackedMutex<WorkerRuntimeReaperPendingState<K, V>>>,
     failure: std::sync::Arc<WorkerReaperFailureState>,
 }
@@ -725,6 +727,7 @@ fn lock_reaper_receiver<'a, J>(
 impl<K, V> Clone for WorkerRuntimeReaperPending<K, V> {
     fn clone(&self) -> Self {
         Self {
+            group_id: self.group_id,
             state: std::sync::Arc::clone(&self.state),
             failure: std::sync::Arc::clone(&self.failure),
         }
@@ -734,6 +737,7 @@ impl<K, V> Clone for WorkerRuntimeReaperPending<K, V> {
 impl<K, V> WorkerRuntimeReaperPending<K, V> {
     fn new(capacity: usize) -> Self {
         Self {
+            group_id: None,
             state: std::sync::Arc::new(PoisonTrackedMutex::new(
                 WorkerRuntimeReaperPendingState {
                     entries: std::collections::BTreeMap::new(),
@@ -744,6 +748,13 @@ impl<K, V> WorkerRuntimeReaperPending<K, V> {
                 RuntimeLockKind::WorkerReaperPending,
             )),
             failure: std::sync::Arc::new(WorkerReaperFailureState::default()),
+        }
+    }
+
+    fn for_group(&self, group_id: u64) -> Self {
+        Self {
+            group_id: Some(group_id),
+            ..self.clone()
         }
     }
 
@@ -928,6 +939,22 @@ where
         Ok(())
     }
 
+    fn owned_group_mut<'a>(
+        &self,
+        groups: &'a mut std::collections::BTreeMap<u64, WorkerRuntimeReaperGroup<K>>,
+        key: &K,
+    ) -> Result<&'a mut WorkerRuntimeReaperGroup<K>, maleicacid_tuner_hal2_common::HalError> {
+        self.group_id
+            .and_then(|id| groups.get_mut(&id))
+            .filter(|group| group.keys.contains(key))
+            .ok_or_else(|| {
+                maleicacid_tuner_hal2_common::HalError::internal(
+                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                    "ワーカー回収の変更権限と予約キーが一致しません",
+                )
+            })
+    }
+
     /// 同じ回収グループに親子objectのキーを追加し、容量を再予約しない。
     /// 既に別グループが保持しているキーは実行権限を重複させない。
     pub fn attach_to_group(
@@ -937,25 +964,11 @@ where
         value: V,
     ) -> Result<bool, maleicacid_tuner_hal2_common::HalError> {
         let mut state = self.lock_state()?;
+        let state = &mut *state;
+        let group = self.owned_group_mut(&mut state.groups, anchor)?;
         if state.entries.contains_key(&key) {
             return Ok(false);
         }
-        let group_id = state
-            .groups
-            .iter()
-            .find_map(|(id, group)| group.keys.contains(anchor).then_some(*id))
-            .ok_or_else(|| {
-                maleicacid_tuner_hal2_common::HalError::internal(
-                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                    "回収委譲元の予約グループが見つかりません",
-                )
-            })?;
-        let group = state.groups.get_mut(&group_id).ok_or_else(|| {
-            maleicacid_tuner_hal2_common::HalError::internal(
-                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                "回収委譲先の予約グループが消失しました",
-            )
-        })?;
         group.keys.push(key.clone());
         group.submission_update_pending = false;
         state.entries.insert(key, value);
@@ -968,6 +981,8 @@ where
         value: V,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
         let mut state = self.lock_state()?;
+        let state = &mut *state;
+        let group = self.owned_group_mut(&mut state.groups, key)?;
         let slot = state.entries.get_mut(key).ok_or_else(|| {
             maleicacid_tuner_hal2_common::HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
@@ -975,13 +990,7 @@ where
             )
         })?;
         *slot = value;
-        if let Some(group) = state
-            .groups
-            .values_mut()
-            .find(|group| group.keys.contains(key))
-        {
-            group.submission_update_pending = false;
-        }
+        group.submission_update_pending = false;
         Ok(())
     }
 
@@ -1364,9 +1373,12 @@ where
                         transferred: false,
                         retain_on_panic: true,
                     };
-                    if let Some((continuation, reservation)) =
-                        runner(job, pending.clone(), context.clone(), reservation)?
-                    {
+                    if let Some((continuation, reservation)) = runner(
+                        job,
+                        pending.for_group(group_id),
+                        context.clone(),
+                        reservation,
+                    )? {
                         if !pending.same_owner(&reservation.pending)
                             || reservation.group_id != group_id
                         {
@@ -2597,13 +2609,37 @@ mod tests {
     fn reaper_handoff_uses_one_reserved_group() {
         let pending = super::WorkerRuntimeReaperPending::new(1);
         let group = pending.reserve_group([(1u32, 10u32)]).unwrap();
-        assert!(pending.attach_to_group(&1, 2, 20).unwrap());
+        let owner = pending.for_group(group);
+        assert!(owner.attach_to_group(&1, 2, 20).unwrap());
         assert_eq!(pending.pending_value(&2).unwrap(), Some(20));
-        assert!(!pending.attach_to_group(&1, 2, 21).unwrap());
+        assert!(!owner.attach_to_group(&1, 2, 21).unwrap());
         assert!(pending.reserve_group([(3, 30)]).is_err());
         pending.release_group(group).unwrap();
         assert_eq!(pending.pending_value(&1).unwrap(), None);
         assert_eq!(pending.pending_value(&2).unwrap(), None);
+    }
+
+    #[test]
+    fn reaper_runner_view_cannot_modify_other_or_retired_group() {
+        let pending = WorkerRuntimeReaperPending::new(2);
+        let first = pending.reserve_group([(1u32, 10u32)]).unwrap();
+        let old = pending.for_group(first);
+        let second = pending.reserve_group([(2, 20)]).unwrap();
+        let other = pending.for_group(second);
+        assert!(other.update_value(&1, 10).is_err());
+        assert!(other.attach_to_group(&1, 3, 30).is_err());
+        pending.release_group(first).unwrap();
+        let successor = pending.reserve_group([(1, 40)]).unwrap();
+        let current = pending.for_group(successor);
+        assert!(old.update_value(&1, 40).is_err());
+        assert!(old.attach_to_group(&1, 3, 30).is_err());
+        assert_eq!(pending.pending_value(&1).unwrap(), Some(40));
+        assert_eq!(pending.pending_value(&3).unwrap(), None);
+        assert!(current.attach_to_group(&1, 3, 30).unwrap());
+        current.update_value(&3, 31).unwrap();
+        assert_eq!(pending.pending_value(&3).unwrap(), Some(31));
+        pending.release_group(successor).unwrap();
+        pending.release_group(second).unwrap();
     }
 
     #[test]
@@ -2834,7 +2870,8 @@ mod tests {
                         assert!(!pending.attach_to_group(&7, 8, 44).unwrap())
                     }
                     OwnerChange::OtherGroupAttach => {
-                        assert!(pending.attach_to_group(&10, 12, 55).unwrap())
+                        assert!(pending.attach_to_group(&10, 12, 55).is_err());
+                        assert!(pending.update_value(&10, 44).is_err());
                     }
                     OwnerChange::None => {}
                 }
@@ -2843,19 +2880,12 @@ mod tests {
             }),
         )
         .unwrap();
-        for (change, before, after, accepted, added, other_added) in [
-            (OwnerChange::Update, 22, [22, 11], false, None, None),
-            (OwnerChange::Attach, 11, [11, 11], false, Some(44), None),
-            (OwnerChange::DuplicateAttach, 11, [33, 33], true, None, None),
-            (
-                OwnerChange::OtherGroupAttach,
-                11,
-                [33, 33],
-                true,
-                None,
-                Some(55),
-            ),
-            (OwnerChange::None, 11, [33, 33], true, None, None),
+        for (change, before, after, accepted, added) in [
+            (OwnerChange::Update, 22, [22, 11], false, None),
+            (OwnerChange::Attach, 11, [11, 11], false, Some(44)),
+            (OwnerChange::DuplicateAttach, 11, [33, 33], true, None),
+            (OwnerChange::OtherGroupAttach, 11, [33, 33], true, None),
+            (OwnerChange::None, 11, [33, 33], true, None),
         ] {
             let other = queue.reserve_pending([(10u32, 44u32)]).unwrap();
             let reservation = queue.reserve_pending([(7u32, 11u32), (8, 11)]).unwrap();
@@ -2869,13 +2899,11 @@ mod tests {
             assert_eq!(queue.pending_value(&8).unwrap(), Some(after[1]));
             assert_eq!(queue.pending_value(&9).unwrap(), added);
             assert_eq!(queue.pending_value(&10).unwrap(), Some(44));
-            assert_eq!(queue.pending_value(&12).unwrap(), other_added);
+            assert_eq!(queue.pending_value(&12).unwrap(), None);
             finish_tx.send(()).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while queue.pending_value(&7).unwrap().is_some() {
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::yield_now();
-            }
+            queue
+                .wait_until_released([&7, &8], Duration::from_secs(2))
+                .unwrap();
             queue.release_reservation(other).unwrap();
         }
     }
