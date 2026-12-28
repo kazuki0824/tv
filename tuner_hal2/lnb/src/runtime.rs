@@ -349,6 +349,7 @@ impl LnbRuntime {
     pub(crate) fn begin_close(
         &mut self,
         reason: LnbLifecycleReason,
+        released_drop_cleanup: bool,
     ) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {
         match self.state {
             LnbRuntimeState::Open | LnbRuntimeState::Failed => {
@@ -357,7 +358,7 @@ impl LnbRuntime {
             }
             LnbRuntimeState::Closed => Ok(None),
             LnbRuntimeState::Quarantined => {
-                if reason == LnbLifecycleReason::OwnerLoss && self.has_released_drop_leak() {
+                if released_drop_cleanup {
                     return Ok(None);
                 }
                 if let Some(record) = self.last_failure.as_ref().filter(|record| {
@@ -382,9 +383,11 @@ impl LnbRuntime {
                     })
                 }
             }
-            _ => {
-                Err(self.record_failure(LnbFailureKind::InvalidState, LnbFailureStep::MarkClosing))
-            }
+            _ => Err(LnbFailureRecord {
+                lnb_id: self.lnb_id,
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::MarkClosing,
+            }),
         }
     }
 

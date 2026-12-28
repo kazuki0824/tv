@@ -73,24 +73,29 @@ pub(crate) fn prepare_lnb_close(
     runtime: &mut LnbRuntime,
     reason: LnbLifecycleReason,
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
-    prepare_lnb_close_with_shared_rail(runtime, reason, false)
+    let released_drop_cleanup = reason == LnbLifecycleReason::OwnerLoss
+        && runtime.has_released_drop_leak()
+        && runtime.backend_committed_state() == LnbElectricalState::safe();
+    prepare_lnb_close_with_shared_rail(runtime, reason, false, released_drop_cleanup)
 }
 
-/// LNB registryが他endpointの給電需要を確認した場合に限る論理close。
-pub(crate) fn prepare_lnb_close_preserving_shared_rail(
-    runtime: &mut LnbRuntime,
-    reason: LnbLifecycleReason,
-) -> Result<PreparedLnbClose, LnbFailureRecord> {
-    prepare_lnb_close_with_shared_rail(runtime, reason, true)
-}
-
-fn prepare_lnb_close_with_shared_rail(
+/// レール所有者が他endpointの需要と自endpointの固定給電解放を確認したclose。
+pub(crate) fn prepare_lnb_close_for_rail(
     runtime: &mut LnbRuntime,
     reason: LnbLifecycleReason,
     retain_shared_rail: bool,
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
     let released_drop_cleanup =
         reason == LnbLifecycleReason::OwnerLoss && runtime.has_released_drop_leak();
+    prepare_lnb_close_with_shared_rail(runtime, reason, retain_shared_rail, released_drop_cleanup)
+}
+
+fn prepare_lnb_close_with_shared_rail(
+    runtime: &mut LnbRuntime,
+    reason: LnbLifecycleReason,
+    retain_shared_rail: bool,
+    released_drop_cleanup: bool,
+) -> Result<PreparedLnbClose, LnbFailureRecord> {
     if retain_shared_rail
         && runtime.state() == LnbRuntimeState::Quarantined
         && !(reason == LnbLifecycleReason::OwnerLoss && runtime.has_only_drop_leak())
@@ -101,7 +106,7 @@ fn prepare_lnb_close_with_shared_rail(
             step: LnbFailureStep::ValidateState,
         });
     }
-    let recovery = runtime.begin_close(reason)?;
+    let recovery = runtime.begin_close(reason, released_drop_cleanup)?;
     Ok(PreparedLnbClose {
         owner_identity: runtime.owner_identity().clone(),
         lnb_id: runtime.lnb_id(),
@@ -354,6 +359,113 @@ mod tests {
             assert_eq!(runtime.drop_leak_recorded(), dropped);
             assert!(!runtime.has_public_voltage_demand());
             assert_eq!(backend.applied, vec![LnbElectricalState::safe()]);
+        }
+    }
+
+    #[test]
+    fn standalone_drop_cleanup_confirms_safe_backend_once() {
+        for voltage in [
+            LnbVoltage::None,
+            LnbVoltage::Voltage11V,
+            LnbVoltage::Voltage15V,
+        ] {
+            for split in [false, true] {
+                let mut runtime = LnbRuntime::new(2);
+                let mut backend = TestBackend::new();
+                let target = LnbElectricalState {
+                    voltage,
+                    ..LnbElectricalState::safe()
+                };
+                if split {
+                    let apply = crate::prepare_lnb_state_apply(&mut runtime, target).unwrap();
+                    let result = backend.apply_lnb_state(2, target);
+                    crate::finish_lnb_state_apply(&mut runtime, apply, result).unwrap();
+                } else {
+                    assert!(
+                        crate::apply_lnb_state_with_txn(&mut runtime, &mut backend, target)
+                            .result
+                            .is_ok()
+                    );
+                }
+                assert!(record_lnb_drop_leak_lifecycle(&mut runtime).result.is_err());
+                for attempt in 0..2 {
+                    let result = close_lnb_lifecycle(
+                        &mut runtime,
+                        &mut backend,
+                        LnbLifecycleReason::OwnerLoss,
+                    );
+                    assert!(result.result.is_ok());
+                    assert_eq!(
+                        result.steps.contains(&LnbLifecycleStep::ApplySafeState),
+                        attempt == 0 && voltage != LnbVoltage::None
+                    );
+                    assert!(!result.steps.contains(&LnbLifecycleStep::CommitClosed));
+                    assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
+                    assert_eq!(
+                        runtime.backend_committed_state(),
+                        LnbElectricalState::safe()
+                    );
+                    assert!(runtime.drop_leak_recorded());
+                }
+                assert_eq!(
+                    backend.applied,
+                    if voltage == LnbVoltage::None {
+                        vec![target]
+                    } else {
+                        vec![target, LnbElectricalState::safe()]
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_close_rejection_preserves_pending_recovery() {
+        for voltage in [LnbVoltage::Voltage11V, LnbVoltage::Voltage15V] {
+            for reason in [
+                LnbLifecycleReason::PublicClose,
+                LnbLifecycleReason::OwnerLoss,
+            ] {
+                let mut runtime = LnbRuntime::new(2);
+                let mut backend = TestBackend::new();
+                let target = LnbElectricalState {
+                    voltage,
+                    ..LnbElectricalState::safe()
+                };
+                assert!(
+                    crate::apply_lnb_state_with_txn(&mut runtime, &mut backend, target)
+                        .result
+                        .is_ok()
+                );
+                assert!(record_lnb_drop_leak_lifecycle(&mut runtime).result.is_err());
+                let failure = runtime.last_failure().cloned();
+                let prepared = crate::prepare_fixed_power_off_recovery(&mut runtime).unwrap();
+                let applied = backend.apply_lnb_state(2, LnbElectricalState::safe());
+                let error = close_lnb_lifecycle(&mut runtime, &mut backend, reason)
+                    .result
+                    .unwrap_err();
+                assert_eq!(error.kind, LnbFailureKind::InvalidState);
+                assert_eq!(runtime.state(), LnbRuntimeState::Applying);
+                assert_eq!(runtime.last_failure(), failure.as_ref());
+                assert_eq!(runtime.generation(), 1);
+                assert_eq!(runtime.backend_committed_state(), target);
+                crate::finish_lnb_state_apply(&mut runtime, prepared, applied).unwrap();
+                assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
+                assert_eq!(runtime.generation(), 2);
+                assert_eq!(
+                    runtime.backend_committed_state(),
+                    LnbElectricalState::safe()
+                );
+                assert_eq!(runtime.last_failure(), failure.as_ref());
+                assert!(close_lnb_lifecycle(
+                    &mut runtime,
+                    &mut backend,
+                    LnbLifecycleReason::PublicClose
+                )
+                .result
+                .is_err());
+                assert_eq!(backend.applied, vec![target, LnbElectricalState::safe()]);
+            }
         }
     }
 
