@@ -230,6 +230,7 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
         || header[8] & 1 == 0
         || header[10] & 0x20 == 0
         || header[11] & 0x7f != 0x7f
+        || (!mpeg2 && header[11] != 0xff)
         || rate_bound < mux_rate
         || header[9] >> 2 > 32
         || header[10] & 0x1f > 16
