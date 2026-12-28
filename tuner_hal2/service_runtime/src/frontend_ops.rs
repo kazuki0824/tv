@@ -1103,16 +1103,86 @@ mod terminal_tests {
 mod fixed_power_begin_tests {
     use super::*;
     use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+    use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+    use crate::object_table::RuntimeObjectEntry;
     use crate::registry::LnbRegistryProfile;
     use crate::tests::start_frontend_worker_fixture;
+    use maleicacid_tuner_hal2_common::{
+        FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest,
+    };
     use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
+    use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
     use maleicacid_tuner_hal2_lnb::{
         LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
     };
 
+    fn open_frontend(
+        service: &mut TunerServiceRuntime,
+        frontend_id: FrontendRuntimeId,
+    ) -> RuntimeObjectEntry {
+        service
+            .root_open_txn()
+            .open_frontend_root_object_for_id(
+                frontend_id.0,
+                AidlMethodCall::PublicApi {
+                    object: AidlObjectKind::Tuner,
+                    api: AidlApi::TunerOpenFrontendById,
+                },
+            )
+            .unwrap()
+    }
+
+    fn isdbs_tune_request() -> FrontendTuneRequest {
+        FrontendTuneRequest {
+            system: FrontendSystem::IsdbS,
+            frequency: 1_049_480_000,
+            end_frequency: None,
+            stream_id: None,
+            stream_id_kind: None,
+            bandwidth_hz: None,
+            symbol_rate: Some(28_860_000),
+            isdbt_layer_settings: Vec::new(),
+            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+        }
+    }
+
+    fn begin_frontend_tune(
+        runtime: &SharedFrontendRuntime,
+        object: &RuntimeObjectEntry,
+        request: FrontendTuneRequest,
+        notifier: FrontendTuneNotifier,
+    ) -> Result<(), ObjectMethodUseCaseBuildError<HalError>> {
+        ObjectMethodUseCase::execute_shared_after_live(
+            runtime,
+            object.object_id(),
+            object.generation(),
+            AidlObjectKind::Frontend,
+            || {
+                Ok::<_, HalError>((
+                    AidlMethodCall::FrontendTune(request.clone()),
+                    FrontendSettingsRequest {
+                        request,
+                        requested_settings: Vec::new(),
+                    },
+                ))
+            },
+            |shared, token, converted| {
+                FrontendTuneScanTxn::begin_tune(
+                    shared,
+                    object.object_id(),
+                    object.generation(),
+                    converted,
+                    FrontendWorkerKind::Tune,
+                    notifier,
+                    token,
+                )
+            },
+        )
+    }
+
     #[test]
     fn earth_pt1_public_voltage_conflict_rejects_fixed_admission_before_mutation() {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, LnbVoltageRequest};
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use std::sync::{Arc, Mutex};
 
         for (request, voltage) in [
@@ -1122,16 +1192,7 @@ mod fixed_power_begin_tests {
             let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
-            let object = service
-                .root_open_txn()
-                .open_frontend_root_object_for_id(
-                    frontend_id.0,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenFrontendById,
-                    },
-                )
-                .unwrap();
+            let object = open_frontend(&mut service, frontend_id);
             let prepared = service
                 .lnb_control_txn()
                 .prepare_voltage(lnb_id.0, request)
@@ -1177,11 +1238,7 @@ mod fixed_power_begin_tests {
     #[test]
     fn failed_fresh_fixed_power_begin_does_not_leave_a_phantom_shared_demand() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
-        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
-        use maleicacid_tuner_hal2_common::{
-            FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest,
-        };
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, LnbVoltageRequest};
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{LnbFailureKind, LnbLifecycleReason};
         use std::sync::{Arc, Mutex};
 
@@ -1194,16 +1251,7 @@ mod fixed_power_begin_tests {
                 let a = LnbRuntimeId(10001);
                 let b = LnbRuntimeId(10002);
                 let frontend = FrontendRuntimeId(1);
-                let object = service
-                    .root_open_txn()
-                    .open_frontend_root_object_for_id(
-                        frontend.0,
-                        AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenFrontendById,
-                        },
-                    )
-                    .unwrap();
+                let object = open_frontend(&mut service, frontend);
                 if prior_drop {
                     service.record_lnb_drop_leak(a.0).unwrap();
                 } else {
@@ -1233,43 +1281,13 @@ mod fixed_power_begin_tests {
                 let before_a = snapshot(&service, a);
                 let before_b = snapshot(&service, b);
                 let confirmed = service.registry().lnb_committed_rail_voltage(a);
-                let request = FrontendTuneRequest {
-                    system: FrontendSystem::IsdbS,
-                    frequency: 1_049_480_000,
-                    end_frequency: None,
-                    stream_id: None,
-                    stream_id_kind: None,
-                    bandwidth_hz: None,
-                    symbol_rate: Some(28_860_000),
-                    isdbt_layer_settings: Vec::new(),
-                    partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-                };
+                let request = isdbs_tune_request();
                 let runtime = Arc::new(Mutex::new(service));
-                let result = ObjectMethodUseCase::execute_shared_after_live(
+                let result = begin_frontend_tune(
                     &runtime,
-                    object.object_id(),
-                    object.generation(),
-                    AidlObjectKind::Frontend,
-                    || {
-                        Ok::<_, HalError>((
-                            AidlMethodCall::FrontendTune(request.clone()),
-                            FrontendSettingsRequest {
-                                request,
-                                requested_settings: Vec::new(),
-                            },
-                        ))
-                    },
-                    |shared, token, converted| {
-                        FrontendTuneScanTxn::begin_tune(
-                            shared,
-                            object.object_id(),
-                            object.generation(),
-                            converted,
-                            FrontendWorkerKind::Tune,
-                            Arc::new(|_, _, _| panic!("適用前拒否でworker通知してはいけません")),
-                            token,
-                        )
-                    },
+                    &object,
+                    request,
+                    Arc::new(|_, _, _| panic!("適用前拒否でworker通知してはいけません")),
                 );
                 assert!(matches!(
                     result,
@@ -1323,9 +1341,8 @@ mod fixed_power_begin_tests {
     fn fixed_power_reentry_fixture(
         profile: LnbRegistryProfile,
         shared: bool,
-    ) -> (TunerServiceRuntime, crate::object_table::RuntimeObjectEntry) {
+    ) -> (TunerServiceRuntime, RuntimeObjectEntry) {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
 
         let mut service = if shared {
             shared_power_profile_runtime(profile)
@@ -1334,16 +1351,7 @@ mod fixed_power_begin_tests {
         };
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        let object = service
-            .root_open_txn()
-            .open_frontend_root_object_for_id(
-                frontend_id.0,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            )
-            .unwrap();
+        let object = open_frontend(&mut service, frontend_id);
         let registry = service.registry_mut_for_test();
         registry
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
@@ -1431,14 +1439,8 @@ mod fixed_power_begin_tests {
 
     #[test]
     fn shared_rail_stable_tune_reentry_reuses_existing_fixed_lease() {
-        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
-        use maleicacid_tuner_hal2_common::{
-            FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest,
-        };
         use maleicacid_tuner_hal2_device::FrontendSignalState;
-        use maleicacid_tuner_hal2_domain_request::{
-            AidlApi, AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
-        };
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{LnbFailureKind, LnbLifecycleReason};
         use std::sync::{mpsc, Arc, Mutex};
 
@@ -1472,17 +1474,7 @@ mod fixed_power_begin_tests {
             let (mut service, object) = fixed_power_reentry_fixture(profile, shared);
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
-            let request = FrontendTuneRequest {
-                system: FrontendSystem::IsdbS,
-                frequency: 1_049_480_000,
-                end_frequency: None,
-                stream_id: None,
-                stream_id_kind: None,
-                bandwidth_hz: None,
-                symbol_rate: Some(28_860_000),
-                isdbt_layer_settings: Vec::new(),
-                partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-            };
+            let request = isdbs_tune_request();
             service
                 .frontend_txn()
                 .fence_frontend_worker_replacement_generation(frontend_id.0, 1)
@@ -1579,37 +1571,15 @@ mod fixed_power_begin_tests {
             );
             let runtime = Arc::new(Mutex::new(service));
             let (locked_tx, locked_rx) = mpsc::channel();
-            let object_id = object.object_id();
-            let object_generation = object.generation();
-            let result = ObjectMethodUseCase::execute_shared_after_live(
+            let result = begin_frontend_tune(
                 &runtime,
-                object_id,
-                object_generation,
-                AidlObjectKind::Frontend,
-                || {
-                    Ok::<_, HalError>((
-                        AidlMethodCall::FrontendTune(request.clone()),
-                        FrontendSettingsRequest {
-                            request,
-                            requested_settings: Vec::new(),
-                        },
-                    ))
-                },
-                |shared, token, converted| {
-                    FrontendTuneScanTxn::begin_tune(
-                        shared,
-                        object_id,
-                        object_generation,
-                        converted,
-                        FrontendWorkerKind::Tune,
-                        Arc::new(move |_, generation, notification| {
-                            assert_eq!(notification, FrontendTuneNotification::Locked);
-                            locked_tx.send(generation).unwrap();
-                            Ok(())
-                        }),
-                        token,
-                    )
-                },
+                &object,
+                request,
+                Arc::new(move |_, generation, notification| {
+                    assert_eq!(notification, FrontendTuneNotification::Locked);
+                    locked_tx.send(generation).unwrap();
+                    Ok(())
+                }),
             );
             if peer == Peer::Indeterminate {
                 assert!(
