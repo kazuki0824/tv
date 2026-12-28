@@ -3719,7 +3719,7 @@ mod frontend_root_reopen_tests {
         let mut service = runtime_with_lnb(LnbRegistryProfile::NoPower);
         let object = service
             .root_open_txn()
-            .open_lnb_root_object_for_id(
+            .open_lnb_root_object_for_id_committed_for_test(
                 10001,
                 AidlMethodCall::PublicApi {
                     object: AidlObjectKind::Tuner,
@@ -4090,7 +4090,7 @@ mod frontend_root_reopen_tests {
             } else {
                 service
                     .root_open_txn()
-                    .open_lnb_root_object_for_id(
+                    .open_lnb_root_object_for_id_committed_for_test(
                         first.0,
                         AidlMethodCall::PublicApi {
                             object: AidlObjectKind::Tuner,
@@ -4225,7 +4225,7 @@ mod frontend_root_reopen_tests {
             } else {
                 service
                     .root_open_txn()
-                    .open_lnb_root_object_for_id(
+                    .open_lnb_root_object_for_id_committed_for_test(
                         lnb_id.0,
                         AidlMethodCall::PublicApi {
                             object: AidlObjectKind::Tuner,
@@ -4614,7 +4614,7 @@ mod frontend_root_reopen_tests {
             let mut guard = runtime.lock().unwrap();
             let object = guard
                 .root_open_txn()
-                .open_lnb_root_object_for_id(
+                .open_lnb_root_object_for_id_committed_for_test(
                     lnb_id.0,
                     AidlMethodCall::PublicApi {
                         object: AidlObjectKind::Tuner,
@@ -4783,7 +4783,7 @@ mod frontend_root_reopen_tests {
                 .unwrap();
             let lnb_object = service
                 .root_open_txn()
-                .open_lnb_root_object_for_id(
+                .open_lnb_root_object_for_id_committed_for_test(
                     lnb_id.0,
                     AidlMethodCall::PublicApi {
                         object: AidlObjectKind::Tuner,
@@ -5017,7 +5017,7 @@ mod frontend_root_reopen_tests {
                 let lnb_objects = lnbs.map(|id| {
                     service
                         .root_open_txn()
-                        .open_lnb_root_object_for_id(
+                        .open_lnb_root_object_for_id_committed_for_test(
                             id.0,
                             AidlMethodCall::PublicApi {
                                 object: AidlObjectKind::Tuner,
@@ -5232,11 +5232,11 @@ mod frontend_root_reopen_tests {
                     };
                     let old = service
                         .root_open_txn()
-                        .open_lnb_root_object_for_id(a.0, open_method())
+                        .open_lnb_root_object_for_id_committed_for_test(a.0, open_method())
                         .unwrap();
                     let _peer = service
                         .root_open_txn()
-                        .open_lnb_root_object_for_id(b.0, open_method())
+                        .open_lnb_root_object_for_id_committed_for_test(b.0, open_method())
                         .unwrap();
                     let apply = |service: &mut TunerServiceRuntime, id: LnbRuntimeId, voltage| {
                         let prepared = service
@@ -5289,7 +5289,7 @@ mod frontend_root_reopen_tests {
                         assert!(!lnb.has_public_voltage_demand());
                         let new_object = guard
                             .root_open_txn()
-                            .open_lnb_root_object_for_id(a.0, open_method())
+                            .open_lnb_root_object_for_id_committed_for_test(a.0, open_method())
                             .unwrap();
                         assert_ne!(new_object.object_id(), old.object_id());
                         assert_eq!(
@@ -5635,7 +5635,7 @@ mod frontend_root_reopen_tests {
                     let frontend = FrontendRuntimeId(1);
                     let object = service
                         .root_open_txn()
-                        .open_lnb_root_object_for_id(
+                        .open_lnb_root_object_for_id_committed_for_test(
                             a.0,
                             AidlMethodCall::PublicApi {
                                 object: AidlObjectKind::Tuner,
@@ -5779,7 +5779,7 @@ mod frontend_root_reopen_tests {
             for id in [10001, 10002] {
                 service
                     .root_open_txn()
-                    .open_lnb_root_object_for_id(
+                    .open_lnb_root_object_for_id_committed_for_test(
                         id,
                         AidlMethodCall::PublicApi {
                             object: AidlObjectKind::Tuner,
@@ -5885,7 +5885,7 @@ mod frontend_root_reopen_tests {
                         let lnb_objects = [10001, 10002].map(|id| {
                             service
                                 .root_open_txn()
-                                .open_lnb_root_object_for_id(
+                                .open_lnb_root_object_for_id_committed_for_test(
                                     id,
                                     AidlMethodCall::PublicApi {
                                         object: AidlObjectKind::Tuner,
@@ -5983,7 +5983,7 @@ mod frontend_root_reopen_tests {
                                 close(&mut guard, 1);
                                 guard
                                     .root_open_txn()
-                                    .open_lnb_root_object_for_id(
+                                    .open_lnb_root_object_for_id_committed_for_test(
                                         10002,
                                         AidlMethodCall::PublicApi {
                                             object: AidlObjectKind::Tuner,
@@ -6168,11 +6168,11 @@ mod frontend_root_reopen_tests {
                         };
                         let object = service
                             .root_open_txn()
-                            .open_lnb_root_object_for_id(a.0, open_method())
+                            .open_lnb_root_object_for_id_committed_for_test(a.0, open_method())
                             .unwrap();
                         let peer = service
                             .root_open_txn()
-                            .open_lnb_root_object_for_id(b.0, open_method())
+                            .open_lnb_root_object_for_id_committed_for_test(b.0, open_method())
                             .unwrap();
                         let apply = |service: &mut TunerServiceRuntime, id, voltage| {
                             let prepared = service
@@ -6244,7 +6244,10 @@ mod frontend_root_reopen_tests {
                                     .unwrap();
                                 let new_peer = guard
                                     .root_open_txn()
-                                    .open_lnb_root_object_for_id(b.0, open_method())
+                                    .open_lnb_root_object_for_id_committed_for_test(
+                                        b.0,
+                                        open_method(),
+                                    )
                                     .unwrap();
                                 assert_ne!(new_peer.object_id(), peer.object_id());
                             } else {
@@ -6345,7 +6348,7 @@ mod frontend_root_reopen_tests {
                     .unwrap();
                 let object = service
                     .root_open_txn()
-                    .open_lnb_root_object_for_id(
+                    .open_lnb_root_object_for_id_committed_for_test(
                         a.0,
                         AidlMethodCall::PublicApi {
                             object: AidlObjectKind::Tuner,
@@ -6482,7 +6485,7 @@ mod frontend_root_reopen_tests {
                 let mut service = runtime_with_lnb(profile);
                 let object = service
                     .root_open_txn()
-                    .open_lnb_root_object_for_id(
+                    .open_lnb_root_object_for_id_committed_for_test(
                         lnb_id.0,
                         AidlMethodCall::PublicApi {
                             object: AidlObjectKind::Tuner,
@@ -6624,7 +6627,7 @@ mod frontend_root_reopen_tests {
                 } else {
                     runtime
                         .root_open_txn()
-                        .open_lnb_root_object_for_id(
+                        .open_lnb_root_object_for_id_committed_for_test(
                             10001,
                             AidlMethodCall::PublicApi {
                                 object: AidlObjectKind::Tuner,
@@ -6705,7 +6708,7 @@ mod frontend_root_reopen_tests {
             let mut service = runtime_with_lnb(LnbRegistryProfile::NoPower);
             let entry = service
                 .root_open_txn()
-                .open_lnb_root_object_for_id(
+                .open_lnb_root_object_for_id_committed_for_test(
                     lnb.0,
                     AidlMethodCall::PublicApi {
                         object: AidlObjectKind::Tuner,

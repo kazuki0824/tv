@@ -25,6 +25,42 @@ impl LnbAidlObject {
         Ok(Self { handle, context })
     }
 
+    pub(crate) fn from_root_open(
+        receipt: maleicacid_tuner_hal2_service_runtime::LnbRootOpenRollback,
+        context: SharedAidlServiceContext,
+    ) -> Result<Self, maleicacid_tuner_hal2_common::HalError> {
+        use maleicacid_tuner_hal2_common::{
+            compose_primary_cleanup_failure, HalError, HalInternalKind,
+        };
+        let entry = receipt.entry();
+        let handle =
+            AidlObjectHandle::new(entry.object_kind(), entry.object_id(), entry.generation());
+        let runtime = context.runtime();
+        let mut guard = maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::lock_shared(
+            runtime.as_ref(),
+            "service runtime lock poisoned",
+        )?;
+        if i32::try_from(entry.public_runtime_id().0).is_err()
+            || handle.ensure_kind(AidlObjectKind::Lnb).is_err()
+        {
+            let primary = HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "invalid LNB root object handle",
+            );
+            return match receipt.rollback(&mut guard) {
+                Ok(()) => Err(primary),
+                Err(cleanup) => Err(compose_primary_cleanup_failure(
+                    "LNB root object construction rollback",
+                    primary,
+                    cleanup,
+                )),
+            };
+        }
+        // ここで公開handleの検証が完了した。runtimeのopen状態は成功時だけ変更する。
+        receipt.commit(&mut guard)?;
+        Ok(Self { handle, context })
+    }
+
     pub const fn handle(&self) -> AidlObjectHandle {
         self.handle
     }

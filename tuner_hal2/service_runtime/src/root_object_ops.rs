@@ -76,7 +76,26 @@ fn preflight_root_method_dispatch(
     )
 }
 
-/// AIDL生成に失敗したLNBの登録を、物理後片付け完了まで保持する処理票。
+/// 未公開LNBの登録を予約し、公開準備成功時の確定と失敗時の取消しを一回だけ行う票。
+///
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_service_runtime::{LnbRootOpenRollback, RuntimeObjectEntry};
+/// fn forge(ticket: LnbRootOpenRollback, entry: RuntimeObjectEntry) {
+///     let _ = LnbRootOpenRollback { entry, ..ticket };
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_service_runtime::{LnbRootOpenRollback, TunerServiceRuntime};
+/// fn borrowed(runtime: &mut TunerServiceRuntime, ticket: &LnbRootOpenRollback) {
+///     let _ = ticket.rollback(runtime);
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_service_runtime::{LnbRootOpenRollback, TunerServiceRuntime};
+/// fn borrowed(runtime: &mut TunerServiceRuntime, ticket: &LnbRootOpenRollback) {
+///     let _ = ticket.commit(runtime);
+/// }
+/// ```
 #[must_use]
 #[derive(Debug)]
 pub struct LnbRootOpenRollback {
@@ -85,7 +104,11 @@ pub struct LnbRootOpenRollback {
 }
 
 impl LnbRootOpenRollback {
-    pub(crate) fn validate(&self, runtime: &TunerServiceRuntime) -> Result<i32, HalError> {
+    pub fn entry(&self) -> &RuntimeObjectEntry {
+        &self.entry
+    }
+
+    fn validate(&self, runtime: &TunerServiceRuntime) -> Result<i32, HalError> {
         let table = runtime.object_table();
         if table.domain_cleanup_identity() != &self.owner
             || table
@@ -110,12 +133,25 @@ impl LnbRootOpenRollback {
         })
     }
 
-    pub(crate) fn finish_registration(
-        self,
-        runtime: &mut TunerServiceRuntime,
-    ) -> Result<(), HalError> {
+    pub fn rollback(self, runtime: &mut TunerServiceRuntime) -> Result<(), HalError> {
         self.validate(runtime)?;
+        // 予約時は電気状態・割当・公開open状態を変更していないので登録だけを取り消す。
         rollback_root_object_registration(runtime, self.entry.object_id, self.entry.generation)
+    }
+
+    pub fn commit(self, runtime: &mut TunerServiceRuntime) -> Result<RuntimeObjectEntry, HalError> {
+        let lnb_id = self.validate(runtime)?;
+        if let Err(error) = runtime.open_lnb_for_public_id(lnb_id) {
+            return match self.rollback(runtime) {
+                Ok(()) => Err(error),
+                Err(rollback_error) => Err(compose_primary_cleanup_failure(
+                    "LNB root object open failure",
+                    error,
+                    rollback_error,
+                )),
+            };
+        }
+        Ok(self.entry)
     }
 }
 
@@ -309,7 +345,7 @@ impl RootOpenTxn<'_> {
         &mut self,
         lnb_id: i32,
         method: AidlMethodCall,
-    ) -> Result<RuntimeObjectEntry, HalError> {
+    ) -> Result<LnbRootOpenRollback, HalError> {
         preflight_root_method_dispatch(self.runtime, method)?;
         let lnb_key = crate::registry::LnbRuntimeId(lnb_id);
         if !self.runtime.has_lnb_id(lnb_id) {
@@ -343,33 +379,31 @@ impl RootOpenTxn<'_> {
         }
         let object_entry =
             register_root_object(self.runtime, AidlObjectKind::Lnb, i64::from(lnb_id))?;
-        if let Err(error) = self.runtime.open_lnb_for_public_id(lnb_id) {
-            let rollback = finish_open_rollback(
-                rollback_root_object_registration(
-                    self.runtime,
-                    object_entry.object_id,
-                    object_entry.generation,
-                ),
-                || Ok(()),
-                "LNB root object open rollback after runtime open failure",
-            );
-            return match rollback {
-                Ok(()) => Err(error),
-                Err(rollback_error) => Err(compose_primary_cleanup_failure(
-                    "LNB root object open failure",
-                    error,
-                    rollback_error,
-                )),
-            };
-        }
-        Ok(object_entry)
+        Ok(LnbRootOpenRollback {
+            owner: self
+                .runtime
+                .object_table()
+                .domain_cleanup_identity()
+                .clone(),
+            entry: object_entry,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_lnb_root_object_for_id_committed_for_test(
+        &mut self,
+        lnb_id: i32,
+        method: AidlMethodCall,
+    ) -> Result<RuntimeObjectEntry, HalError> {
+        self.open_lnb_root_object_for_id(lnb_id, method)?
+            .commit(self.runtime)
     }
 
     pub fn open_lnb_root_object_by_name(
         &mut self,
         lnb_name: &str,
         method: AidlMethodCall,
-    ) -> Result<(i32, RuntimeObjectEntry), HalError> {
+    ) -> Result<(i32, LnbRootOpenRollback), HalError> {
         preflight_root_method_dispatch(self.runtime, method)?;
         if lnb_name.is_empty() {
             return Err(HalError::invalid_argument(
@@ -386,26 +420,18 @@ impl RootOpenTxn<'_> {
         &mut self,
         entry: RuntimeObjectEntry,
         unregister_runtime: bool,
-    ) -> Result<Option<LnbRootOpenRollback>, HalError> {
+    ) -> Result<(), HalError> {
         if entry.object_kind == AidlObjectKind::Lnb {
-            let receipt = LnbRootOpenRollback {
-                owner: self
-                    .runtime
-                    .object_table()
-                    .domain_cleanup_identity()
-                    .clone(),
-                entry,
-            };
-            receipt.validate(self.runtime)?;
-            // 数値IDを再利用させない。物理gate下で後片付けしてから登録解除する。
-            return Ok(Some(receipt));
+            return Err(HalError::invalid_state(
+                maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+                "LNB root rollback requires its original open reservation",
+            ));
         }
         let object_registration_rollback =
             rollback_root_object_registration(self.runtime, entry.object_id, entry.generation);
         finish_open_rollback(
             object_registration_rollback,
             || match entry.object_kind {
-                AidlObjectKind::Lnb => Ok(()),
                 AidlObjectKind::Demux if unregister_runtime => {
                     let public_runtime_id = i32::try_from(entry.ledger_id.0).map_err(|_| {
                         HalError::internal(
@@ -435,7 +461,6 @@ impl RootOpenTxn<'_> {
                 _ => Ok(()),
             },
             "root object open rollback",
-        )?;
-        Ok(None)
+        )
     }
 }

@@ -1341,7 +1341,7 @@ mod fixed_power_begin_tests {
                     let object = public_open.map(|id| {
                         let object = service
                             .root_open_txn()
-                            .open_lnb_root_object_for_id(
+                            .open_lnb_root_object_for_id_committed_for_test(
                                 id.0,
                                 AidlMethodCall::PublicApi {
                                     object: AidlObjectKind::Tuner,
@@ -1555,7 +1555,7 @@ mod fixed_power_begin_tests {
             if peer != Peer::Unopened {
                 service
                     .root_open_txn()
-                    .open_lnb_root_object_for_id(
+                    .open_lnb_root_object_for_id_committed_for_test(
                         10002,
                         AidlMethodCall::PublicApi {
                             object: AidlObjectKind::Tuner,

@@ -346,52 +346,6 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
     })
 }
 
-pub fn close_lnb_after_root_open_rollback_use_case(
-    runtime: SharedLnbRuntime,
-    receipt: crate::root_object_ops::LnbRootOpenRollback,
-) -> Result<(), HalError> {
-    let (lnb_id, authority) = {
-        let guard = lock_shared_lnb_runtime(&runtime)?;
-        let lnb_id = receipt.validate(&guard)?;
-        let authority = guard
-            .registry()
-            .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
-            .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
-        (lnb_id, authority)
-    };
-    authority.execute(|permit| {
-        let cleanup = (|| {
-            let prepared = {
-                let mut guard = lock_shared_lnb_runtime(&runtime)?;
-                receipt.validate(&guard)?;
-                guard.lnb_mutation_context().prepare_lnb_lifecycle_close(
-                    lnb_id,
-                    maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
-                )?
-            };
-            finish_lnb_close_with_permit(&runtime, prepared, &permit)
-        })();
-        let registration = lock_shared_lnb_runtime(&runtime).and_then(|mut guard| {
-            // 回収中も旧登録を保持し、別objectの選択関係・電圧・callbackを触らない。
-            receipt.finish_registration(&mut guard)?;
-            if cleanup.is_ok() {
-                for frontend_id in guard
-                    .registry()
-                    .selected_frontends_for_lnb(LnbRuntimeId(lnb_id))
-                {
-                    crate::frontend_ops::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
-                }
-            }
-            Ok(())
-        });
-        crate::open_rollback::finish_open_rollback(
-            registration,
-            || cleanup,
-            "LNB root object open rollback",
-        )
-    })
-}
-
 pub(crate) fn close_lnbs_from_frontend_owner_loss_report(
     runtime: SharedLnbRuntime,
     frontend_id: i32,
@@ -539,102 +493,102 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
-    fn lnb_root_open_rollback_retains_reservation_until_shared_rail_cleanup() {
+    fn lnb_root_open_rollback_preserves_preexisting_state_and_reservation() {
         use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
         static_assertions::assert_not_impl_any!(crate::LnbRootOpenRollback: Clone, Copy);
 
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
-            let mut service = runtime_with_lnb(profile);
-            let mut peer = service
-                .registry()
-                .frontend(FrontendRuntimeId(1))
-                .unwrap()
-                .clone();
-            peer.id = FrontendRuntimeId(2);
-            service
-                .registry_mut_for_test()
-                .register_frontend(peer)
-                .unwrap();
-            service
-                .registry_mut_for_test()
-                .register_lnb(LnbRegistryEntry {
-                    id: LnbRuntimeId(10002),
-                    name: Some("test-lnb".into()),
-                    owner_frontend_id: FrontendRuntimeId(2),
-                    profile,
-                })
-                .unwrap();
-            let peer_power = service
-                .lnb_control_txn()
-                .prepare_voltage(10002, LnbVoltageRequest::Voltage15V)
-                .unwrap();
-            service
-                .lnb_control_txn()
-                .finish(peer_power.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
-            let open_method = || AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenLnbById,
-            };
-            let old = service
-                .root_open_txn()
-                .open_lnb_root_object_for_id(10001, open_method())
-                .unwrap();
-            let receipt = service
-                .root_open_txn()
-                .rollback_root_object_entry_after_aidl_failure(old.clone(), false)
-                .unwrap()
-                .unwrap();
-            // 確定前は同じ公開IDを解放しない。
-            assert_eq!(service.object_table().entry(old.object_id()), Some(&old));
-            assert!(service
-                .root_open_txn()
-                .open_lnb_root_object_for_id(10001, open_method())
-                .is_err());
-            let runtime = std::sync::Arc::new(std::sync::Mutex::new(service));
-            super::close_lnb_after_root_open_rollback_use_case(runtime.clone(), receipt).unwrap();
-            let mut service = runtime.lock().unwrap();
-            assert!(service.object_table().entry(old.object_id()).is_none());
-            assert_eq!(
+            for initially_closed in [false, true] {
+                let mut service = shared_power_profile_runtime(profile);
+                let lnb_id = LnbRuntimeId(10001);
+                let frontend_id = FrontendRuntimeId(1);
+                let peer_power = service
+                    .lnb_control_txn()
+                    .prepare_voltage(10002, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
                 service
-                    .registry()
-                    .lnb_runtime(LnbRuntimeId(10001))
+                    .lnb_control_txn()
+                    .finish(peer_power.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                if initially_closed {
+                    let prepared = service
+                        .lnb_mutation_context()
+                        .prepare_lnb_lifecycle_close(lnb_id.0, LnbLifecycleReason::PublicClose)
+                        .unwrap();
+                    service
+                        .lnb_mutation_context()
+                        .finish_lnb_lifecycle_close(
+                            prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
+                        )
+                        .unwrap();
+                } else {
+                    service.set_frontend_lnb(frontend_id.0, lnb_id.0).unwrap();
+                }
+                let before = service.registry().lnb_runtime(lnb_id).unwrap().state();
+                let before_assignment = service.registry().selected_lnb_for_frontend(frontend_id);
+                let open_method = || AidlMethodCall::PublicApi {
+                    object: AidlObjectKind::Tuner,
+                    api: AidlApi::TunerOpenLnbById,
+                };
+                let receipt = service
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id(lnb_id.0, open_method())
+                    .unwrap();
+                let old = receipt.entry().clone();
+                assert_eq!(service.object_table().entry(old.object_id()), Some(&old));
+                assert_eq!(
+                    service.registry().lnb_runtime(lnb_id).unwrap().state(),
+                    before
+                );
+                assert!(service
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id(lnb_id.0, open_method())
+                    .is_err());
+                receipt.rollback(&mut service).unwrap();
+                assert!(service.object_table().entry(old.object_id()).is_none());
+                assert_eq!(
+                    service.registry().lnb_runtime(lnb_id).unwrap().state(),
+                    before
+                );
+                assert_eq!(
+                    service.registry().selected_lnb_for_frontend(frontend_id),
+                    before_assignment
+                );
+                let new = service
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id(lnb_id.0, open_method())
                     .unwrap()
-                    .state(),
-                LnbRuntimeState::Closed
-            );
-            let new = service
-                .root_open_txn()
-                .open_lnb_root_object_for_id(10001, open_method())
-                .unwrap();
-            assert_ne!(new.generation(), old.generation());
-            assert_eq!(
-                service
-                    .registry()
-                    .lnb_runtime(LnbRuntimeId(10001))
-                    .unwrap()
-                    .state(),
-                LnbRuntimeState::Open
-            );
-            // 別endpointの確定給電は論理close・再openで変更されない。
-            assert_eq!(
-                service
-                    .registry()
-                    .lnb_runtime(LnbRuntimeId(10002))
-                    .unwrap()
-                    .public_voltage_demand(),
-                Some(LnbVoltage::Voltage15V)
-            );
-            assert_eq!(
-                service
-                    .registry()
-                    .lnb_committed_rail_voltage(LnbRuntimeId(10001)),
-                Some(LnbVoltage::Voltage15V)
-            );
+                    .commit(&mut service)
+                    .unwrap();
+                assert_ne!(new.generation(), old.generation());
+                assert_eq!(
+                    service.registry().lnb_runtime(lnb_id).unwrap().state(),
+                    LnbRuntimeState::Open
+                );
+                assert_eq!(
+                    service.registry().selected_lnb_for_frontend(frontend_id),
+                    before_assignment
+                );
+                if !initially_closed {
+                    service.set_frontend_lnb(frontend_id.0, lnb_id.0).unwrap();
+                }
+                assert_eq!(
+                    service
+                        .registry()
+                        .lnb_runtime(LnbRuntimeId(10002))
+                        .unwrap()
+                        .public_voltage_demand(),
+                    Some(LnbVoltage::Voltage15V)
+                );
+                assert_eq!(
+                    service.registry().lnb_committed_rail_voltage(lnb_id),
+                    Some(LnbVoltage::Voltage15V)
+                );
+            }
         }
     }
 

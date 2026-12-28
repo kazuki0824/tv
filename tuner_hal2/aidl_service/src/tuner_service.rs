@@ -67,13 +67,12 @@ use maleicacid_tuner_hal2_demux::QueueDescriptorSnapshot;
 use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
 use maleicacid_tuner_hal2_service_runtime::{
     apply_lnb_satellite_position_object_use_case, apply_lnb_tone_object_use_case,
-    apply_lnb_voltage_object_use_case, close_lnb_after_root_open_rollback_use_case,
-    lnb_profile_supports_voltage_status, send_lnb_diseqc_object_use_case,
-    set_frontend_lnb_object_use_case, FrontendTuneScanTxn, ObjectFrontendStatusReadinessValue,
-    ObjectFrontendStatusType, ObjectFrontendStatusValue, ObjectQueryRequest, ObjectQueryResponse,
-    RootCommandRequest, RootDemuxCapabilitiesSnapshot, RootDemuxInfoSnapshot,
-    RootFrontendInfoSnapshot, RootQueryRequest, RootQueryResponse, RuntimeObjectEntry,
-    TunerServiceRuntime,
+    apply_lnb_voltage_object_use_case, lnb_profile_supports_voltage_status,
+    send_lnb_diseqc_object_use_case, set_frontend_lnb_object_use_case, FrontendTuneScanTxn,
+    LnbRootOpenRollback, ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType,
+    ObjectFrontendStatusValue, ObjectQueryRequest, ObjectQueryResponse, RootCommandRequest,
+    RootDemuxCapabilitiesSnapshot, RootDemuxInfoSnapshot, RootFrontendInfoSnapshot,
+    RootQueryRequest, RootQueryResponse, RuntimeObjectEntry, TunerServiceRuntime,
 };
 
 use crate::child_object_open::{
@@ -245,20 +244,13 @@ impl TunerAidlService {
         unregister_runtime: bool,
     ) -> Result<(), HalError> {
         let runtime = self.context.runtime();
-        let lnb_cleanup = {
-            let mut guard =
-                maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::lock_shared(
-                    runtime.as_ref(),
-                    "service runtime lock poisoned",
-                )?;
-            guard
-                .root_open_txn()
-                .rollback_root_object_entry_after_aidl_failure(entry, unregister_runtime)?
-        };
-        match lnb_cleanup {
-            Some(receipt) => close_lnb_after_root_open_rollback_use_case(runtime, receipt),
-            None => Ok(()),
-        }
+        let mut guard = maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::lock_shared(
+            runtime.as_ref(),
+            "service runtime lock poisoned",
+        )?;
+        guard
+            .root_open_txn()
+            .rollback_root_object_entry_after_aidl_failure(entry, unregister_runtime)
     }
 
     fn frontend_object_from_entry(
@@ -349,26 +341,13 @@ impl TunerAidlService {
         }
     }
 
-    fn lnb_object_from_entry(&self, entry: RuntimeObjectEntry) -> BinderResult<Strong<dyn ILnb>> {
-        if i32::try_from(entry.public_runtime_id().0).is_err() {
-            return finish_hal_cleanup_after_primary(
-                "LNB root object runtime id conversion rollback failed",
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "LNB runtime id is outside i32 range",
-                ),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry.clone(), false),
-            );
-        }
-        let handle = Self::handle_from_runtime_entry(entry.clone());
-        match LnbAidlObject::new(handle, self.context.clone()) {
-            Ok(object) => Ok(BnLnb::new_binder(object, BinderFeatures::default())),
-            Err(_) => finish_hal_cleanup_after_primary(
-                "LNB root object construction rollback failed",
-                HalError::internal(HalInternalKind::InvariantViolation, "object kind mismatch"),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry, false),
-            ),
-        }
+    fn lnb_object_from_entry(
+        &self,
+        receipt: LnbRootOpenRollback,
+    ) -> BinderResult<Strong<dyn ILnb>> {
+        let object = LnbAidlObject::from_root_open(receipt, self.context.clone())
+            .map_err(status_from_hal_error)?;
+        Ok(BnLnb::new_binder(object, BinderFeatures::default()))
     }
 }
 
