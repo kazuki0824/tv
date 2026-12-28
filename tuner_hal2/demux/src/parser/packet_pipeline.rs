@@ -1730,8 +1730,11 @@ impl PacketPipeline {
         filter_id: i32,
         origin: crate::TsInputOrigin,
     ) {
-        if let Some(state) = self.record_event_states.get_mut(&filter_id) {
-            state.observe_origin(origin);
+        if self.record_index_settings.contains_key(&filter_id) {
+            self.record_event_states
+                .entry(filter_id)
+                .or_default()
+                .observe_origin(origin);
         }
     }
 

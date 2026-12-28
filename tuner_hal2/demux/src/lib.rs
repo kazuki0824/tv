@@ -811,6 +811,82 @@ mod tests {
     }
 
     #[test]
+    fn unused_or_previous_playback_boundary_preserves_current_frontend_pes() {
+        let origin = TsInputOrigin::frontend(1);
+        let dvr_id = 87;
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for prior_playback in [false, true] {
+            for boundary in [0, 1, 2, 3] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                for id in [73, 74] {
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(
+                            id,
+                            1,
+                            FilterOpenType::TsPes,
+                            None,
+                        ))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            id,
+                            FilterPipelineConfig {
+                                tpid: Some(0x100),
+                                raw: false,
+                                record_index: None,
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(id).unwrap();
+                }
+                connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x100);
+                demux
+                    .register_dvr(DemuxRuntime::open_dvr_runtime(
+                        dvr_id,
+                        1,
+                        DvrKind::Playback,
+                        8192,
+                        true,
+                    ))
+                    .unwrap();
+                demux.configure_dvr_runtime(dvr_id).unwrap();
+                if prior_playback {
+                    demux.start_dvr_runtime(dvr_id).unwrap();
+                    let first = exact_pes_ts(0x100, 0, true, false, &pes[..10]);
+                    demux
+                        .write_playback_dvr_queue_bytes_for_test(dvr_id, &first)
+                        .unwrap();
+                    assert_eq!(
+                        demux
+                            .consume_playback_dvr_queue_for_test(dvr_id)
+                            .unwrap()
+                            .completed_packets,
+                        1
+                    );
+                    demux.stop_dvr_runtime(dvr_id).unwrap();
+                }
+                demux.push_ts_packet_from_origin(
+                    &exact_pes_ts(0x100, 0, true, false, &pes[..10]),
+                    origin,
+                );
+                match boundary {
+                    1 => demux.flush_dvr_runtime(dvr_id).unwrap(),
+                    2 => demux.remove_dvr(dvr_id).unwrap(),
+                    3 => demux.configure_dvr_runtime(dvr_id).unwrap(),
+                    _ => {}
+                }
+                demux.push_ts_packet_from_origin(
+                    &exact_pes_ts(0x100, 1, false, false, &pes[10..]),
+                    origin,
+                );
+                for id in [73, 74] {
+                    assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), pes);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn observation_only_raw_branches_do_not_add_delivery_diagnostics_or_counts() {
         let origin = TsInputOrigin::frontend(1);
         let a = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
@@ -5168,6 +5244,117 @@ mod tests {
         demux.attach_dvr_filter(75, 74).unwrap();
         demux.start_dvr_runtime(75).unwrap();
         demux
+    }
+
+    #[test]
+    fn playback_flush_and_input_switch_fence_record_partial_indices() {
+        let dvr_id = 87;
+        for raw in [false, true] {
+            for split in [11, 16] {
+                for boundary in [0, 1, 2, 3] {
+                    let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_SC, 1 << 3);
+                    if raw {
+                        connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
+                    }
+                    demux
+                        .register_dvr(DemuxRuntime::open_dvr_runtime(
+                            dvr_id,
+                            1,
+                            DvrKind::Playback,
+                            8192,
+                            true,
+                        ))
+                        .unwrap();
+                    demux.configure_dvr_runtime(dvr_id).unwrap();
+                    demux.start_dvr_runtime(dvr_id).unwrap();
+                    let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
+                    pes.extend_from_slice(&pts_field(90_000));
+                    pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+                    let first = exact_pes_ts(0x100, 0, true, false, &pes[..split]);
+                    let tail = exact_pes_ts(0x100, 1, false, false, &pes[split..]);
+                    let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| {
+                        assert_eq!(
+                            demux
+                                .write_playback_dvr_queue_bytes_for_test(dvr_id, packet)
+                                .unwrap(),
+                            188
+                        );
+                        let report = demux.consume_playback_dvr_queue_for_test(dvr_id).unwrap();
+                        assert_eq!(report.completed_packets, 1);
+                        report
+                            .packet_reports
+                            .into_iter()
+                            .flat_map(|report| report.generated_events)
+                            .collect::<Vec<_>>()
+                    };
+                    // Record側のflush後、初回commitで解析状態とoriginを再構成する。
+                    demux.flush_dvr_runtime(75).unwrap();
+                    let mut events = feed(&mut demux, &first);
+                    match boundary {
+                        1 => demux.flush_dvr_runtime(dvr_id).unwrap(),
+                        2 => {
+                            demux.stop_dvr_runtime(dvr_id).unwrap();
+                            demux.flush_dvr_runtime(dvr_id).unwrap();
+                            demux.start_dvr_runtime(dvr_id).unwrap();
+                        }
+                        3 => demux.stop_dvr_runtime(dvr_id).unwrap(),
+                        _ => {}
+                    }
+                    events.extend(if boundary == 3 {
+                        demux
+                            .push_ts_packet_from_origin(&tail, TsInputOrigin::frontend(1))
+                            .generated_events
+                    } else {
+                        feed(&mut demux, &tail)
+                    });
+                    let starts: Vec<_> = events
+                        .iter()
+                        .filter_map(|event| match event {
+                            PipelineGeneratedEvent::RecordIndex {
+                                filter_id: 74,
+                                data,
+                            } if data.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START => {
+                                Some((data.byte_number, data.pts))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(
+                        starts,
+                        [(
+                            0,
+                            if boundary != 0 && split == 11 {
+                                -1
+                            } else {
+                                90_000
+                            }
+                        )]
+                    );
+                    let sequence = events.iter().find_map(|event| match event {
+                        PipelineGeneratedEvent::RecordIndex {
+                            filter_id: 74,
+                            data,
+                        } if data.sc_index_mask_bits == 1 << 3 => {
+                            Some((data.byte_number, data.pts))
+                        }
+                        _ => None,
+                    });
+                    if boundary == 0 {
+                        assert_eq!(
+                            sequence,
+                            Some((if split == 16 { 186 } else { 371 }, 90_000))
+                        );
+                    } else {
+                        // 先頭符号が後続TS内に完結した場合にも旧PTSを継承しない。
+                        assert_eq!(sequence, if split == 16 { None } else { Some((371, -1)) });
+                    }
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                        [first, tail].concat()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
