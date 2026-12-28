@@ -6,7 +6,7 @@ use maleicacid_tuner_hal2_domain_request::{
 };
 use maleicacid_tuner_hal2_lnb::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbFailureKind,
-    LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntime, LnbRuntimeState,
+    LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntimeState,
     LnbTone as RuntimeLnbTone, LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose,
     PreparedLnbDiseqcCompletion,
 };
@@ -120,47 +120,7 @@ impl<'a> LnbMutationContext<'a> {
     ) -> Result<(), HalError> {
         let frontend_key = FrontendRuntimeId(frontend_id);
         let lnb_key = LnbRuntimeId(lnb_id);
-        if self.runtime.registry().frontend(frontend_key).is_none() {
-            return Err(HalError::invalid_argument(
-                HalInvalidArgumentKind::NumericRange,
-                "frontend id is missing for LNB binding",
-            ));
-        }
-        let Some(entry) = self.runtime.registry().lnb(lnb_key) else {
-            return Err(missing_lnb_error());
-        };
-        if entry.owner_frontend_id != frontend_key {
-            return Err(HalError::invalid_argument(
-                HalInvalidArgumentKind::NumericRange,
-                "LNB does not belong to this frontend",
-            ));
-        }
-        ensure_lnb_open(
-            self.runtime
-                .registry()
-                .lnb_runtime(lnb_key)
-                .ok_or_else(missing_lnb_error)?,
-        )?;
-        if self
-            .runtime
-            .registry()
-            .selected_lnb_for_frontend(frontend_key)
-            == Some(lnb_key)
-        {
-            return Ok(());
-        }
-
-        // setLnb()は割当だけを変更する。外部I/Oを伴わないので接続条件の確認から
-        // 旧割当の解放を含む確定まで同一service lock内で完結する。
-        ServiceRuntimeLnbBackendSnapshot::new(self.runtime.registry(), lnb_key).map_err(
-            |kind| {
-                map_lnb_failure(LnbFailureRecord {
-                    lnb_id,
-                    kind,
-                    step: LnbFailureStep::ApplyBackend,
-                })
-            },
-        )?;
+        // 割当の検証と確定は同じservice lock内のregistry入口で行う。
         self.runtime
             .registry_mut()
             .commit_lnb_assignment(frontend_key, lnb_key)
@@ -382,14 +342,6 @@ fn lnb_state_error() -> HalError {
         HalInvalidStateKind::InvalidLifecycle,
         "LNB runtime is not open",
     )
-}
-
-pub(crate) fn ensure_lnb_open(runtime: &LnbRuntime) -> Result<(), HalError> {
-    if runtime.state() == LnbRuntimeState::Open {
-        Ok(())
-    } else {
-        Err(lnb_state_error())
-    }
 }
 
 pub(crate) fn map_lnb_failure(record: LnbFailureRecord) -> HalError {

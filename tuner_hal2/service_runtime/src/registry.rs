@@ -512,19 +512,6 @@ pub enum RegistryCommitError {
     DuplicateLnbId {
         id: LnbRuntimeId,
     },
-    #[cfg(test)]
-    MissingFrontendId {
-        id: FrontendRuntimeId,
-    },
-    #[cfg(test)]
-    MissingLnbId {
-        id: LnbRuntimeId,
-    },
-    #[cfg(test)]
-    LnbFrontendMismatch {
-        frontend_id: FrontendRuntimeId,
-        lnb_id: LnbRuntimeId,
-    },
     DuplicateFilterId {
         id: FilterRuntimeId,
     },
@@ -1114,30 +1101,21 @@ impl RuntimeRegistry {
             .collect()
     }
 
-    fn validate_lnb_assignment_target(
+    /// 割当と実際のI/O準備が共用する接続条件。
+    pub(crate) fn validated_lnb_frontend(
         &self,
-        frontend_id: FrontendRuntimeId,
-        lnb_id: LnbRuntimeId,
-    ) -> Result<(), HalError> {
-        if !self.frontends.contains_key(&frontend_id) {
-            return Err(HalError::invalid_argument(
-                HalInvalidArgumentKind::NumericRange,
-                "frontend id is missing for LNB assignment",
-            ));
+        lnb: &LnbRegistryEntry,
+    ) -> Result<&FrontendRegistryEntry, maleicacid_tuner_hal2_lnb::LnbFailureKind> {
+        let owner = lnb.owner_frontend_id;
+        let error = maleicacid_tuner_hal2_lnb::LnbFailureKind::BackendApplyFailed;
+        if self.selected_lnb_for_frontend(owner).is_some_and(|id| id != lnb.id) {
+            return Err(error);
         }
-        let Some(entry) = self.lnb_registry.entries.get(&lnb_id) else {
-            return Err(HalError::invalid_argument(
-                HalInvalidArgumentKind::NumericRange,
-                "LNB id is missing for frontend assignment",
-            ));
-        };
-        if entry.owner_frontend_id != frontend_id {
-            return Err(HalError::invalid_argument(
-                HalInvalidArgumentKind::NumericRange,
-                "LNB does not belong to the assignment frontend",
-            ));
+        let frontend = self.frontend(owner).ok_or(error)?;
+        if frontend.lnb_profile != Some(lnb.profile) {
+            return Err(error);
         }
-        Ok(())
+        Ok(frontend)
     }
 
     pub(crate) fn commit_lnb_assignment(
@@ -1145,19 +1123,36 @@ impl RuntimeRegistry {
         frontend_id: FrontendRuntimeId,
         lnb_id: LnbRuntimeId,
     ) -> Result<(), HalError> {
-        self.validate_lnb_assignment_target(frontend_id, lnb_id)?;
-        let runtime = self.lnb_registry.rails.runtime(lnb_id.0).ok_or_else(|| {
-            HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "LNB runtime is missing at assignment commit",
-            )
-        })?;
+        if !self.frontends.contains_key(&frontend_id) {
+            return Err(HalError::invalid_argument(
+                HalInvalidArgumentKind::NumericRange,
+                "frontend id is missing for LNB binding",
+            ));
+        }
+        let missing_lnb = || HalError::invalid_argument(
+            HalInvalidArgumentKind::NumericRange,
+            "LNB runtime id is missing",
+        );
+        let entry = self.lnb_registry.entries.get(&lnb_id).ok_or_else(missing_lnb)?;
+        if entry.owner_frontend_id != frontend_id {
+            return Err(HalError::invalid_argument(
+                HalInvalidArgumentKind::NumericRange,
+                "LNB does not belong to this frontend",
+            ));
+        }
+        let runtime = self.lnb_runtime(lnb_id).ok_or_else(missing_lnb)?;
         if runtime.state() != maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "LNB runtime is not open",
             ));
         }
+        if self.selected_lnb_for_frontend(frontend_id) == Some(lnb_id) {
+            return Ok(());
+        }
+        self.validated_lnb_frontend(entry).map_err(|_| {
+            HalError::internal(HalInternalKind::InvariantViolation, "LNB transaction failed")
+        })?;
         self.lnb_registry
             .assignment_leases
             .insert(frontend_id, lnb_id);
@@ -1166,30 +1161,6 @@ impl RuntimeRegistry {
 
     pub(crate) fn release_lnb_assignment(&mut self, frontend_id: FrontendRuntimeId) {
         self.lnb_registry.assignment_leases.remove(&frontend_id);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn bind_lnb_to_frontend(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        lnb_id: LnbRuntimeId,
-    ) -> Result<(), RegistryCommitError> {
-        if !self.frontends.contains_key(&frontend_id) {
-            return Err(RegistryCommitError::MissingFrontendId { id: frontend_id });
-        }
-        let Some(entry) = self.lnb_registry.entries.get(&lnb_id) else {
-            return Err(RegistryCommitError::MissingLnbId { id: lnb_id });
-        };
-        if entry.owner_frontend_id != frontend_id {
-            return Err(RegistryCommitError::LnbFrontendMismatch {
-                frontend_id,
-                lnb_id,
-            });
-        }
-        self.lnb_registry
-            .assignment_leases
-            .insert(frontend_id, lnb_id);
-        Ok(())
     }
 
     pub fn register_lnb(&mut self, entry: LnbRegistryEntry) -> Result<(), RegistryCommitError> {

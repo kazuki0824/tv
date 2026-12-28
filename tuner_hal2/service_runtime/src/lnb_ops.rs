@@ -520,10 +520,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     #[test]
     fn selected_lnb_backend_failure_keeps_registry_state() {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
-        runtime
-            .registry_mut_for_test()
-            .bind_lnb_to_frontend(FrontendRuntimeId(1), LnbRuntimeId(10001))
-            .unwrap();
+        runtime.set_frontend_lnb(1, 10001).unwrap();
 
         let err = runtime
             .apply_lnb_voltage(10001, LnbVoltageRequest::Voltage15V)
@@ -623,7 +620,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
-    fn replacing_assignment_releases_old_lease_in_same_commit() {
+    fn replacing_assignment_requires_releasing_the_old_lease() {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::NoPower);
         let first = LnbRuntimeId(10001);
         let replacement = LnbRuntimeId(10002);
@@ -659,11 +656,9 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .rail_reference_count(first),
             Some(1)
         );
-        // 割当owner自身の更新確定を検査する。製品の接続条件は変更しない。
-        let registry = runtime.registry_mut_for_test();
-        registry
-            .commit_lnb_assignment(frontend, replacement)
-            .unwrap();
+        // 正規の解放後は別IDを指定できる。
+        crate::frontend_ops::FrontendLnbRelationTxn::release(&mut runtime, frontend.0);
+        runtime.set_frontend_lnb(frontend.0, replacement.0).unwrap();
         let registry = runtime.registry();
         assert_eq!(
             registry.selected_lnb_for_frontend(frontend),

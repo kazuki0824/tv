@@ -25,7 +25,7 @@ struct LnbFrontendIoSnapshot {
 pub(crate) struct ServiceRuntimeLnbBackendSnapshot {
     target_lnb_id: LnbRuntimeId,
     profile: LnbRegistryProfile,
-    frontends: Vec<LnbFrontendIoSnapshot>,
+    frontend: LnbFrontendIoSnapshot,
 }
 
 impl ServiceRuntimeLnbBackendSnapshot {
@@ -36,43 +36,19 @@ impl ServiceRuntimeLnbBackendSnapshot {
         let entry = registry
             .lnb(target_lnb_id)
             .ok_or(LnbFailureKind::BackendApplyFailed)?;
-        let mut frontend_ids = registry.selected_frontends_for_lnb(target_lnb_id);
-        if !frontend_ids.contains(&entry.owner_frontend_id) {
-            frontend_ids.push(entry.owner_frontend_id);
-        }
-        let mut frontends = Vec::with_capacity(frontend_ids.len());
-        for frontend_id in frontend_ids {
-            match registry.selected_lnb_for_frontend(frontend_id) {
-                Some(frontend_lnb) if frontend_lnb != target_lnb_id => {
-                    return Err(LnbFailureKind::BackendApplyFailed);
-                }
-                Some(_) => {}
-                None if frontend_id != entry.owner_frontend_id => {
-                    return Err(LnbFailureKind::BackendApplyFailed);
-                }
-                None => {}
-            }
-            let frontend_entry = registry
-                .frontend(frontend_id)
-                .ok_or(LnbFailureKind::BackendApplyFailed)?;
-            if entry.owner_frontend_id != frontend_id
-                || frontend_entry.lnb_profile != Some(entry.profile)
-            {
-                return Err(LnbFailureKind::BackendApplyFailed);
-            }
-            frontends.push(LnbFrontendIoSnapshot {
-                frontend_id,
-                backend: frontend_entry.backend,
-                device_path: frontend_entry.device_path.clone(),
-                control_fd: registry
-                    .frontend_runtime(frontend_id)
-                    .and_then(|runtime| runtime.px4_control_fd()),
-            });
-        }
+        let frontend_entry = registry.validated_lnb_frontend(entry)?;
+        let frontend = LnbFrontendIoSnapshot {
+            frontend_id: entry.owner_frontend_id,
+            backend: frontend_entry.backend,
+            device_path: frontend_entry.device_path.clone(),
+            control_fd: registry
+                .frontend_runtime(entry.owner_frontend_id)
+                .and_then(|runtime| runtime.px4_control_fd()),
+        };
         Ok(Self {
             target_lnb_id,
             profile: entry.profile,
-            frontends,
+            frontend,
         })
     }
 
@@ -117,10 +93,8 @@ impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
         if !profile_accepts_state(profile, state) {
             return LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed);
         }
-        for frontend in &self.snapshot.frontends {
-            if profile == LnbRegistryProfile::NoPower {
-                continue;
-            }
+        if profile != LnbRegistryProfile::NoPower {
+            let frontend = &self.snapshot.frontend;
             let plan = FrontendBackendLnbApplyPlan::new(
                 frontend.frontend_id.0,
                 frontend.backend,
