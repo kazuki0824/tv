@@ -50,6 +50,12 @@ pub struct LnbLifecycleOutcome {
 ///     let _ = ticket.clone();
 /// }
 /// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRailRegistry, PreparedLnbClose};
+/// fn borrowed(registry: &mut LnbRailRegistry, ticket: &PreparedLnbClose) {
+///     let _ = registry.finish_close(1, ticket, LnbBackendApplyOutcome::Applied);
+/// }
+/// ```
 #[must_use = "準備済みLNB closeはbackend結果を正確に1件消費する必要があります"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct PreparedLnbClose {

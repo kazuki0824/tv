@@ -27,6 +27,18 @@ pub struct LnbApplyOutcome {
 ///     let _ = ticket.clone();
 /// }
 /// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRailRegistry, PreparedLnbStateApply};
+/// fn borrowed(registry: &mut LnbRailRegistry, ticket: &PreparedLnbStateApply) {
+///     let _ = registry.finish_state_apply(1, ticket, LnbBackendApplyOutcome::Applied);
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::{finish_lnb_state_apply, LnbBackendApplyOutcome, LnbRuntime, PreparedLnbStateApply};
+/// fn borrowed(runtime: &mut LnbRuntime, ticket: &PreparedLnbStateApply) {
+///     let _ = finish_lnb_state_apply(runtime, ticket, LnbBackendApplyOutcome::Applied);
+/// }
+/// ```
 #[must_use = "準備済みLNB状態変更はbackend結果を正確に1件消費する必要があります"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct PreparedLnbStateApply {
