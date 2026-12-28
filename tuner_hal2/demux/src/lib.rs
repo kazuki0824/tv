@@ -6075,6 +6075,88 @@ mod tests {
     }
 
     #[test]
+    fn record_adaptation_only_gap_is_independent_of_unrelated_active_filter() {
+        let origin = TsInputOrigin::frontend(1);
+        for raw in [false, true] {
+            for sibling in [false, true] {
+                for stop_dvr in [false, true] {
+                    for transport_error in [false, true] {
+                        let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_SC, 1 << 3);
+                        if raw {
+                            connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
+                        }
+                        if sibling {
+                            demux
+                                .register_filter(open_filter_runtime_with_queue(
+                                    76,
+                                    1,
+                                    FilterOpenType::TsRecord,
+                                    None,
+                                ))
+                                .unwrap();
+                            demux
+                                .configure_filter_runtime(
+                                    76,
+                                    FilterPipelineConfig {
+                                        tpid: Some(0x100),
+                                        raw: false,
+                                        record_index: None,
+                                    },
+                                )
+                                .unwrap();
+                            if raw {
+                                demux.set_filter_source_non_null(76, 72).1.unwrap();
+                            }
+                            demux.start_filter_runtime(76).unwrap();
+                        }
+                        let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
+                        pes.extend_from_slice(&pts_field(90_000));
+                        pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+                        let split = 16;
+                        let first = exact_pes_ts(0x100, 0, true, false, &pes[..split]);
+                        let last = exact_pes_ts(0x100, 1, false, false, &pes[split..]);
+                        demux.push_ts_packet_from_origin(&first, origin);
+                        if stop_dvr {
+                            demux.stop_dvr_runtime(75).unwrap();
+                        } else {
+                            demux.stop_filter_runtime(74).unwrap();
+                        }
+                        let mut timing = pcr_packet(0x100, 0, 90_000);
+                        if transport_error {
+                            timing[1] |= 0x80;
+                        }
+                        demux.push_ts_packet_from_origin(&timing, origin);
+                        if stop_dvr {
+                            demux.start_dvr_runtime(75).unwrap();
+                        } else {
+                            demux.start_filter_runtime(74).unwrap();
+                        }
+                        let report = demux.push_ts_packet_from_origin(&last, origin);
+                        let index = report
+                            .generated_events
+                            .iter()
+                            .find_map(|event| match event {
+                                PipelineGeneratedEvent::RecordIndex {
+                                    filter_id: 74,
+                                    data,
+                                } if data.sc_index_mask_bits == 1 << 3 => {
+                                    Some((data.byte_number, data.pts))
+                                }
+                                _ => None,
+                            });
+                        assert_eq!(index, (!transport_error).then_some((186, 90_000)),
+                            "raw={raw}, sibling={sibling}, stop_dvr={stop_dvr}, transport_error={transport_error}");
+                        assert_eq!(
+                            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                            [first, last].concat()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stopped_pes_filter_only_discards_assembly_when_input_is_missed() {
         let origin = TsInputOrigin::frontend(1);
         let a = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
