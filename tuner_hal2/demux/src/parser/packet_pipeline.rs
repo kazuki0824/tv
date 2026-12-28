@@ -1540,10 +1540,12 @@ impl PacketPipeline {
                 let mut packets = self
                     .assemble_pes_for_filter(origin, filter_id, view, payload, observation, av)
                     .into_iter();
-                let raw = filters
-                    .iter()
-                    .find(|filter| filter.filter_id == filter_id)
-                    .is_some_and(|filter| filter.pes_raw);
+                let raw = !av
+                    && !packets.as_slice().is_empty()
+                    && filters
+                        .iter()
+                        .find(|filter| filter.filter_id == filter_id)
+                        .is_some_and(|filter| filter.pes_raw);
                 let packet_event = |packet| PipelineGeneratedEvent::PesPacketReady {
                     filter_id,
                     pid,

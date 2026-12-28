@@ -959,9 +959,9 @@ impl PesAssembler {
     }
 
     pub(crate) fn take_drop_diagnostic_with_boundary(&mut self) -> Option<PesAssemblyDrop> {
-        let diagnostic = self.drop_diagnostics[0].take();
+        let diagnostic = self.drop_diagnostics[0].take()?;
         self.drop_diagnostics.rotate_left(1);
-        diagnostic
+        Some(diagnostic)
     }
 
     pub fn take_drop_generation_saturation(&mut self) -> bool {
