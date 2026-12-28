@@ -4404,13 +4404,10 @@ impl DemuxRuntime {
         &mut self,
         request: ValidatedPacketIngressRequest<'_>,
     ) -> PipelineReport {
-        let mut propagated_source_filters = BTreeSet::new();
-        self.push_validated_ts_packet_from_origin_inner(
+        self.push_validated_ts_packet_ingress(
             request.validated,
             request.origin,
-            &mut propagated_source_filters,
             request.input_observation,
-            true,
         )
     }
 
@@ -4419,14 +4416,37 @@ impl DemuxRuntime {
         validated: &crate::packet_pipeline::ValidatedTsPacket<'_>,
         origin: TsInputOrigin,
     ) -> PipelineReport {
+        self.push_validated_ts_packet_ingress(validated, origin, None)
+    }
+
+    fn push_validated_ts_packet_ingress(
+        &mut self,
+        validated: &crate::packet_pipeline::ValidatedTsPacket<'_>,
+        origin: TsInputOrigin,
+        input_observation: Option<crate::PacketHeaderObservation>,
+    ) -> PipelineReport {
         let mut propagated_source_filters = BTreeSet::new();
-        self.push_validated_ts_packet_from_origin_inner(
+        let mut record_index_plan = BTreeMap::new();
+        let mut report = self.push_validated_ts_packet_from_origin_inner(
             validated,
             origin,
             &mut propagated_source_filters,
-            None,
+            input_observation,
             true,
-        )
+            &mut record_index_plan,
+        );
+        let pid = validated.pid();
+        // 同じ入力packetから直結・Raw経由で得た全Recordをまとめ、DVRへ一回だけ書く。
+        report.diagnostics.extend(self.mirror_record_dvr_packets(
+            validated,
+            &report.delivery_actions,
+            pid,
+            &record_index_plan,
+        ));
+        report
+            .diagnostics
+            .extend(self.collect_ready_filter_events(pid, &mut report.generated_events));
+        report
     }
 
     fn push_validated_ts_packet_from_origin_inner(
@@ -4436,6 +4456,7 @@ impl DemuxRuntime {
         propagated_source_filters: &mut BTreeSet<i32>,
         input_observation: Option<crate::PacketHeaderObservation>,
         forwarded: bool,
+        record_index_plan: &mut BTreeMap<i32, (TsInputOrigin, RecordIndexCommitMode)>,
     ) -> PipelineReport {
         let packet = validated.packet_bytes();
         let kind = match origin {
@@ -4519,6 +4540,7 @@ impl DemuxRuntime {
                 propagated_source_filters,
                 input_observation,
                 &mut skipped,
+                record_index_plan,
             );
             return skipped;
         }
@@ -4668,15 +4690,16 @@ impl DemuxRuntime {
             }
         }
         let packet_pid = validated.pid();
-        let record_index_commit_mode = Self::record_index_commit_mode(&report);
-        let mirror_diagnostics = self.mirror_record_dvr_packets(
-            validated,
-            &report.delivery_actions,
-            packet_pid,
-            origin,
-            record_index_commit_mode,
-        );
-        report.diagnostics.extend(mirror_diagnostics);
+        let mode = Self::record_index_commit_mode(&report);
+        for (filter_id, filter) in &self.filters {
+            if filter.open_kind() == PipelineOpenKind::Record
+                && filter
+                    .pipeline_view()
+                    .matches_packet_pid_from_origin(packet_pid, origin)
+            {
+                record_index_plan.insert(*filter_id, (origin, mode));
+            }
+        }
         let queue_payload_diagnostics = self.commit_generated_filter_events(
             packet,
             &mut report.generated_events,
@@ -4690,6 +4713,7 @@ impl DemuxRuntime {
             propagated_source_filters,
             input_observation,
             &mut report,
+            record_index_plan,
         );
         report
     }
@@ -4701,6 +4725,7 @@ impl DemuxRuntime {
         propagated_source_filters: &mut BTreeSet<i32>,
         input_observation: Option<crate::PacketHeaderObservation>,
         report: &mut PipelineReport,
+        record_index_plan: &mut BTreeMap<i32, (TsInputOrigin, RecordIndexCommitMode)>,
     ) {
         let sources: Vec<_> = self
             .filters
@@ -4746,6 +4771,7 @@ impl DemuxRuntime {
                 propagated_source_filters,
                 input_observation,
                 source_forwarded,
+                record_index_plan,
             );
             report.dropped_packets = report
                 .dropped_packets
@@ -5017,8 +5043,7 @@ impl DemuxRuntime {
         packet: &crate::packet_pipeline::ValidatedTsPacket<'_>,
         delivery_actions: &[PipelineDeliveryAction],
         pid: crate::packet_pipeline::PacketPid,
-        origin: TsInputOrigin,
-        record_index_commit_mode: RecordIndexCommitMode,
+        record_index_plan: &BTreeMap<i32, (TsInputOrigin, RecordIndexCommitMode)>,
     ) -> Vec<PipelineDiagnostic> {
         let mut diagnostics = Vec::new();
         let mut matched_filter_ids = BTreeSet::new();
@@ -5026,7 +5051,18 @@ impl DemuxRuntime {
             let PipelineDeliveryAction::DvrMirror { dvr_id: filter_id } = *action else {
                 continue;
             };
-            matched_filter_ids.insert(filter_id);
+            if record_index_plan
+                .get(&filter_id)
+                .is_some_and(|(origin, _)| {
+                    self.filters.get(&filter_id).is_some_and(|filter| {
+                        filter
+                            .pipeline_view()
+                            .accepts_packet_pid_from_origin(pid, *origin)
+                    })
+                })
+            {
+                matched_filter_ids.insert(filter_id);
+            }
         }
 
         let mut dvr_filter_union: BTreeMap<i32, Vec<(i32, FilterProducerDrainGate)>> =
@@ -5184,14 +5220,9 @@ impl DemuxRuntime {
         }
 
         // 索引は実際に連続してcommitした入力だけを連結する。
-        if (packet.view().payload().is_some() || packet.discontinuity_indicator())
-            && record_index_commit_mode != RecordIndexCommitMode::AdvanceOnly
-        {
-            for (filter_id, filter) in &self.filters {
-                if filter.open_kind() == PipelineOpenKind::Record
-                    && filter
-                        .pipeline_view()
-                        .matches_packet_pid_from_origin(pid, origin)
+        if packet.view().payload().is_some() || packet.discontinuity_indicator() {
+            for (filter_id, (_, mode)) in record_index_plan {
+                if *mode != RecordIndexCommitMode::AdvanceOnly
                     && !committed_permits.contains_key(filter_id)
                 {
                     self.pipeline.reset_record_index_partial_state(*filter_id);
@@ -5213,7 +5244,8 @@ impl DemuxRuntime {
                     continue;
                 }
             };
-            let events = match record_index_commit_mode {
+            let (_, mode) = record_index_plan[&filter_id];
+            let events = match mode {
                 RecordIndexCommitMode::Parse => self
                     .pipeline
                     .record_index_events_after_record_commit(filter_id, packet, byte_number),
@@ -5397,7 +5429,6 @@ impl DemuxRuntime {
     ) -> Vec<crate::packet_pipeline::PipelineDiagnostic> {
         let mut diagnostics = Vec::new();
         let mut committed_events = Vec::with_capacity(generated_events.len());
-        let mut gates_with_pending_events = BTreeSet::new();
         for event in std::mem::take(generated_events) {
             let prepared_section_delivery =
                 match &event {
@@ -5587,9 +5618,6 @@ impl DemuxRuntime {
                     DemuxRuntimeError::queue_runtime_error(filter_id, error),
                 ));
                 false
-            } else if callback_event {
-                gates_with_pending_events.insert(filter_id);
-                true
             } else if let Some(event) = unqueued_event {
                 committed_events.push(event);
                 true
@@ -5626,21 +5654,26 @@ impl DemuxRuntime {
                 }
             }
         }
-        for (filter_id, filter) in &self.filters {
-            if filter.state().is_started()
-                && filter.delivery_readiness() == FilterDelayReadiness::Ready
-            {
-                gates_with_pending_events.insert(*filter_id);
-            }
-        }
-        for filter_id in gates_with_pending_events {
-            let ready = self.filters.get(&filter_id).is_some_and(|filter| {
-                filter.state().is_started()
-                    && filter.delivery_readiness() == FilterDelayReadiness::Ready
-            });
-            if !ready {
-                continue;
-            }
+        *generated_events = committed_events;
+        diagnostics
+    }
+
+    fn collect_ready_filter_events(
+        &mut self,
+        packet_pid: crate::packet_pipeline::PacketPid,
+        generated_events: &mut Vec<PipelineGeneratedEvent>,
+    ) -> Vec<PipelineDiagnostic> {
+        let mut diagnostics = Vec::new();
+        let ready_filter_ids: Vec<_> = self
+            .filters
+            .iter()
+            .filter_map(|(filter_id, filter)| {
+                (filter.state().is_started()
+                    && filter.delivery_readiness() == FilterDelayReadiness::Ready)
+                    .then_some(*filter_id)
+            })
+            .collect();
+        for filter_id in ready_filter_ids {
             let pending = self
                 .filter_producer_gates
                 .get(&filter_id)
@@ -5655,7 +5688,7 @@ impl DemuxRuntime {
                         if let Some(filter) = self.filters.get_mut(&filter_id) {
                             filter.commit_delivery_batch();
                         }
-                        committed_events.append(&mut pending);
+                        generated_events.append(&mut pending);
                     }
                 }
                 Err(error) => {
@@ -5666,7 +5699,6 @@ impl DemuxRuntime {
                 }
             }
         }
-        *generated_events = committed_events;
         diagnostics
     }
 
