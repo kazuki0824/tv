@@ -404,6 +404,7 @@ impl<'a> TsPacketView<'a> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PipelineSectionState {
     inner: crate::sections::SectionAssembler,
+    missed_candidate: bool,
 }
 
 impl PipelineSectionState {
@@ -434,6 +435,7 @@ impl PipelineSectionState {
 #[derive(Clone, Debug, Default)]
 pub struct PipelinePesState {
     inner: crate::ts_core::PesAssembler,
+    missed_candidate: bool,
 }
 
 impl PipelinePesState {
@@ -1044,7 +1046,7 @@ impl PacketPipeline {
         &mut self,
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
-    ) -> (PipelineReport, bool) {
+    ) -> (PipelineReport, bool, bool) {
         self.accept_validated_ts_packet(validated, kind, true)
     }
 
@@ -1052,7 +1054,7 @@ impl PacketPipeline {
         &mut self,
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
-    ) -> (PipelineReport, bool) {
+    ) -> (PipelineReport, bool, bool) {
         self.accept_validated_ts_packet(validated, kind, false)
     }
 
@@ -1061,7 +1063,7 @@ impl PacketPipeline {
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
         publish_diagnostics: bool,
-    ) -> (PipelineReport, bool) {
+    ) -> (PipelineReport, bool, bool) {
         let mut report = PipelineReport::default();
         let origin = match kind {
             PipelineInputKind::Frontend {
@@ -1191,12 +1193,17 @@ impl PacketPipeline {
         }
         report.accepted_packets += 1;
         // 未配送の入力も診断を公開せず、連続したPUSIであることだけは記録済みヘッダーの確定に利用する。
-        let confirmed_pusi_boundary = continuity == crate::ts_core::ContinuityOutcome::InOrder
-            && view.payload_unit_start
-            && view.payload.is_some()
+        let recoverable_missed_payload = matches!(
+            continuity,
+            crate::ts_core::ContinuityOutcome::FirstPacket
+                | crate::ts_core::ContinuityOutcome::InOrder
+        ) && view.payload.is_some()
             && !view.transport_error_indicator
             && !view.discontinuity_indicator;
-        (report, confirmed_pusi_boundary)
+        let confirmed_pusi_boundary = recoverable_missed_payload
+            && continuity == crate::ts_core::ContinuityOutcome::InOrder
+            && view.payload_unit_start;
+        (report, confirmed_pusi_boundary, recoverable_missed_payload)
     }
 
     #[cfg(test)]
@@ -1401,12 +1408,16 @@ impl PacketPipeline {
                     && !preflight_counter_collision
                     && !self
                         .section_assemblers
-                        .contains_key(&(origin, pid, filter_id))
+                        .get(&(origin, pid, filter_id))
+                        .is_some_and(|state| !state.missed_candidate)
             };
             let allow_pes = |filter_id| {
                 preflight_duplicate
                     && !preflight_counter_collision
-                    && !self.pes_assemblers.contains_key(&(origin, pid, filter_id))
+                    && !self
+                        .pes_assemblers
+                        .get(&(origin, pid, filter_id))
+                        .is_some_and(|state| !state.missed_candidate)
             };
             report.delivery_actions.retain(|action| match *action {
                 PipelineDeliveryAction::RawPacket { .. }
@@ -1474,8 +1485,10 @@ impl PacketPipeline {
             let section_already_assembled = preflight_duplicate
                 && self
                     .section_assemblers
-                    .keys()
-                    .any(|(source, packet_pid, _)| *source == origin && *packet_pid == pid);
+                    .iter()
+                    .any(|((source, packet_pid, _), state)| {
+                        *source == origin && *packet_pid == pid && !state.missed_candidate
+                    });
             let section_generation = if view.payload_unit_start && !section_already_assembled {
                 self.bump_section_generation(origin, pid)
             } else {
@@ -1526,7 +1539,14 @@ impl PacketPipeline {
                 });
                 self.reset_assembly_for_origin_pid(origin, pid);
             }
-        } else if !preflight_duplicate {
+        } else if !preflight_duplicate
+            && !self
+                .section_assemblers
+                .iter()
+                .any(|((source, packet_pid, _), state)| {
+                    *source == origin && *packet_pid == pid && state.missed_candidate
+                })
+        {
             self.drop_generations_for_pid_origin(origin, pid, true, false);
         }
 
@@ -1550,8 +1570,10 @@ impl PacketPipeline {
             let pes_already_assembled = preflight_duplicate
                 && self
                     .pes_assemblers
-                    .keys()
-                    .any(|(source, packet_pid, _)| *source == origin && *packet_pid == pid);
+                    .iter()
+                    .any(|((source, packet_pid, _), state)| {
+                        *source == origin && *packet_pid == pid && !state.missed_candidate
+                    });
             let pes_generation = if view.payload_unit_start && !pes_already_assembled {
                 self.bump_pes_generation(origin, pid)
             } else {
@@ -1662,7 +1684,14 @@ impl PacketPipeline {
                 }
                 report.generated_events.extend(packets.map(packet_event));
             }
-        } else if !preflight_duplicate {
+        } else if !preflight_duplicate
+            && !self
+                .pes_assemblers
+                .iter()
+                .any(|((source, packet_pid, _), state)| {
+                    *source == origin && *packet_pid == pid && state.missed_candidate
+                })
+        {
             self.drop_generations_for_pid_origin(origin, pid, false, true);
         }
 
@@ -1722,9 +1751,9 @@ impl PacketPipeline {
         let state = self.record_event_states.entry(filter_id).or_default();
         let duplicate_already_committed =
             mode == RecordIndexCommitMode::Duplicate && state.duplicate_already_committed(origin);
-        state.note_committed_origin(origin);
-        let data = match mode {
-            RecordIndexCommitMode::Duplicate if duplicate_already_committed => return Vec::new(),
+        state.note_committed_origin(origin, mode == RecordIndexCommitMode::Duplicate);
+        let mut data = match mode {
+            RecordIndexCommitMode::Duplicate if duplicate_already_committed => Vec::new(),
             RecordIndexCommitMode::ResetAndAdvance => {
                 state.reset_partial_state();
                 state.take_pending_start_index().into_iter().collect()
@@ -1743,6 +1772,11 @@ impl PacketPipeline {
                 )
             }
         };
+        let ready_sc = state.take_ready_sc_indexes(packet.pid(), settings.sc_index_type);
+        if !ready_sc.is_empty() {
+            data.extend(ready_sc);
+            data.sort_unstable_by_key(|event| event.byte_number);
+        }
         data.into_iter()
             .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
             .collect()
@@ -1753,13 +1787,19 @@ impl PacketPipeline {
         filter_id: i32,
         origin: crate::TsInputOrigin,
         confirmed_pusi_boundary: bool,
+        recoverable_missed_payload: bool,
     ) {
-        if let Some(state) = self.record_event_states.get_mut(&filter_id) {
-            // 未commit入力は索引に含めず、既commitヘッダーを正常な次PUSIだけで確定する。
-            if confirmed_pusi_boundary {
-                state.complete_recorded_start_at_uncommitted_boundary(origin);
-            }
-            state.note_uncommitted_input();
+        if let (Some(state), Some(settings)) = (
+            self.record_event_states.get_mut(&filter_id),
+            self.record_index_settings.get(&filter_id),
+        ) {
+            state.note_uncommitted_input(
+                origin,
+                confirmed_pusi_boundary,
+                recoverable_missed_payload,
+                settings.sc_index_type,
+                settings.sc_index_mask,
+            );
         }
     }
 
@@ -1804,6 +1844,45 @@ impl PacketPipeline {
         for state in self.record_event_states.values_mut() {
             state.reset_if_origin(origin);
         }
+    }
+
+    pub(crate) fn defer_missed_assembly_for_filter(
+        &mut self,
+        origin: crate::TsInputOrigin,
+        pid: PacketPid,
+        filter_id: i32,
+    ) -> bool {
+        let key = (origin, pid, filter_id);
+        if let Some(state) = self.section_assemblers.get_mut(&key) {
+            state.missed_candidate = true;
+            true
+        } else if let Some(state) = self.pes_assemblers.get_mut(&key) {
+            state.missed_candidate = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn expire_missed_assembly_for_filter(
+        &mut self,
+        origin: crate::TsInputOrigin,
+        pid: PacketPid,
+        filter_id: i32,
+    ) -> bool {
+        let key = (origin, pid, filter_id);
+        let missed = self
+            .section_assemblers
+            .get(&key)
+            .is_some_and(|state| state.missed_candidate)
+            || self
+                .pes_assemblers
+                .get(&key)
+                .is_some_and(|state| state.missed_candidate);
+        if missed {
+            self.discard_assembly_for_filter(origin, pid, filter_id);
+        }
+        missed
     }
 
     pub(crate) fn discard_assembly_for_filter(
@@ -1885,10 +1964,12 @@ impl PacketPipeline {
         payload_unit_start: bool,
         payload: &[u8],
     ) -> crate::sections::SectionPushOutcome {
-        self.section_assemblers
+        let state = self
+            .section_assemblers
             .entry((origin, pid, filter_id))
-            .or_default()
-            .push_payload_with_outcome_policy(payload_unit_start, payload, !raw)
+            .or_default();
+        state.missed_candidate = false;
+        state.push_payload_with_outcome_policy(payload_unit_start, payload, !raw)
     }
 
     pub(crate) fn assemble_pes_for_filter(
@@ -1904,6 +1985,7 @@ impl PacketPipeline {
             .pes_assemblers
             .entry((origin, view.pid, filter_id))
             .or_default();
+        state.missed_candidate = false;
         state.push_observed(view.pid, view.payload_unit_start, payload, av, observation)
     }
 
@@ -3611,7 +3693,7 @@ mod pes_observation_tests {
         open_kind: PipelineOpenKind,
     ) -> PipelineReport {
         let validated = ValidatedTsPacket::validate(packet).unwrap();
-        let (preflight, _) = pipeline.push_validated_ts_packet(
+        let (preflight, _, _) = pipeline.push_validated_ts_packet(
             &validated,
             PipelineInputKind::Frontend {
                 frontend_generation: generation,

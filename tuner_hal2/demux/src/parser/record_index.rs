@@ -107,6 +107,9 @@ pub(crate) struct RecordEventState {
     payload_state: PayloadState,
     // PES先頭のTS索引はヘッダーの成否が判明するまで一件だけ確定を保留する。
     pending_start_index: Option<TsRecordEventData>,
+    // 既録画の保留ヘッダーを未録画の次PUSIで確定したSC索引。
+    // 次のcommitまで新たなヘッダーを解析しないため、1境界分だけ保持する。
+    ready_sc_indexes: Vec<(u64, Option<i64>, RecordStartCodeInfo)>,
     // PESの明示時刻は先頭の画像にだけ対応させる。
     sc_pts_anchor: Option<AccessUnitPts>,
     // 旧AUがPESを跨ぐ間だけ、新しいPESの時刻候補を別に持つ。
@@ -114,11 +117,19 @@ pub(crate) struct RecordEventState {
 }
 
 impl RecordEventState {
-    pub(crate) fn note_committed_origin(&mut self, origin: crate::TsInputOrigin) {
-        if self.origin.is_some_and(|previous| previous != origin) {
+    fn prepare_input(&mut self, origin: crate::TsInputOrigin, duplicate: bool) {
+        // 直前の未commit入力は同一originの有効な再送でしか回収できない。
+        // それ以外の入力が来た時点で旧断片の欠落が確定する。
+        if self.origin.is_some_and(|previous| previous != origin)
+            || (!duplicate && !self.last_input_committed)
+        {
             self.reset_payload_state();
         }
         self.origin = Some(origin);
+    }
+
+    pub(crate) fn note_committed_origin(&mut self, origin: crate::TsInputOrigin, duplicate: bool) {
+        self.prepare_input(origin, duplicate);
         self.last_input_committed = true;
     }
 
@@ -126,29 +137,58 @@ impl RecordEventState {
         self.origin == Some(origin) && self.last_input_committed
     }
 
-    pub(crate) fn complete_recorded_start_at_uncommitted_boundary(
+    pub(crate) fn note_uncommitted_input(
         &mut self,
         origin: crate::TsInputOrigin,
+        confirmed_pusi_boundary: bool,
+        recoverable_missed_payload: bool,
+        sc_index_type: i32,
+        configured_sc_mask: i32,
     ) {
-        if self.origin == Some(origin) && self.pending_start_index.is_some() {
-            // 次のPUSIは終端の証拠にだけ使い、未録画payloadを解析しない。
-            if let Some(body) = self.complete_pending_header_at_boundary(false) {
+        self.prepare_input(origin, false);
+        if confirmed_pusi_boundary {
+            // 次のPUSIは終端の証拠だけに使う。既録画本文から確定する索引も保持する。
+            let index_start_codes = sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_mask != 0;
+            if let Some(body) = self.complete_pending_header_at_boundary(index_start_codes) {
                 if let Some(pending) = self.pending_start_index.as_mut() {
                     pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
                 }
+                self.ready_sc_indexes =
+                    self.scan_start_codes(body, sc_index_type, configured_sc_mask);
             }
+        }
+        self.last_input_committed = false;
+        if !recoverable_missed_payload {
+            self.reset_payload_state();
         }
     }
 
-    pub(crate) fn note_uncommitted_input(&mut self) {
-        self.last_input_committed = false;
-        self.reset_payload_state();
+    pub(crate) fn take_ready_sc_indexes(
+        &mut self,
+        pid: PacketPid,
+        sc_index_type: i32,
+    ) -> Vec<TsRecordEventData> {
+        std::mem::take(&mut self.ready_sc_indexes)
+            .into_iter()
+            .filter_map(|(position, pts, info)| {
+                Some(TsRecordEventData {
+                    pid,
+                    ts_index_mask: 0,
+                    sc_index_type,
+                    sc_index_mask_bits: info.mask,
+                    byte_number: i64::try_from(position).ok()?,
+                    pts: pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
+                    first_mb_in_slice: info.first_mb_in_slice,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn reset_if_origin(&mut self, origin: crate::TsInputOrigin) {
         if self.origin == Some(origin) {
-            // 録画済みTSの比較値は入力元の組立状態ではない。
-            self.note_uncommitted_input();
+            // 確定済み索引・scrambling比較値は入力元の組立状態ではない。
+            self.reset_payload_state();
+            self.last_input_committed = false;
             self.origin = None;
         }
     }

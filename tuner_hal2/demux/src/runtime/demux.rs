@@ -4559,7 +4559,7 @@ impl DemuxRuntime {
                 source_filter_generation,
             },
         };
-        let (mut report, confirmed_pusi_boundary) = if forwarded {
+        let (mut report, confirmed_pusi_boundary, recoverable_missed_payload) = if forwarded {
             self.pipeline.push_validated_ts_packet(validated, kind)
         } else {
             self.pipeline.observe_unforwarded_ts_packet(validated, kind)
@@ -4579,35 +4579,54 @@ impl DemuxRuntime {
         let missed_payload = validated.view().transport_error_indicator()
             || ((validated.view().payload().is_some() || validated.discontinuity_indicator())
                 && !repeated);
-        if missed_payload {
-            for (filter_id, filter) in &mut self.filters {
-                if (filter.state() == FilterRuntimeState::Stopped
-                    || (!forwarded && filter.state().is_started()))
-                    && filter
-                        .pipeline_view()
-                        .matches_packet_pid_from_origin(validated.pid(), origin)
-                {
-                    match filter.open_kind() {
-                        PipelineOpenKind::Section
-                        | PipelineOpenKind::Pes
-                        | PipelineOpenKind::Av => {
-                            self.pipeline.discard_assembly_for_filter(
+        for (filter_id, filter) in &mut self.filters {
+            if !filter
+                .pipeline_view()
+                .matches_packet_pid_from_origin(validated.pid(), origin)
+            {
+                continue;
+            }
+            let misses_current = missed_payload
+                && (filter.state() == FilterRuntimeState::Stopped
+                    || (!forwarded && filter.state().is_started()));
+            match filter.open_kind() {
+                PipelineOpenKind::Section | PipelineOpenKind::Pes | PipelineOpenKind::Av => {
+                    // 再送候補を失効させる次の同PID入力で初めて旧欠落を確定する。
+                    if !repeated
+                        && self.pipeline.expire_missed_assembly_for_filter(
+                            origin,
+                            validated.pid(),
+                            *filter_id,
+                        )
+                    {
+                        filter.reset_av_timestamp_association_for_origin(origin);
+                    }
+                    if misses_current
+                        && !(recoverable_missed_payload
+                            && validated.view().scrambling_control() == 0
+                            && self.pipeline.defer_missed_assembly_for_filter(
                                 origin,
                                 validated.pid(),
                                 *filter_id,
-                            );
-                            filter.reset_av_timestamp_association_for_origin(origin);
-                        }
-                        PipelineOpenKind::Record if !forwarded => {
-                            self.pipeline.note_uncommitted_record_input(
-                                *filter_id,
-                                origin,
-                                confirmed_pusi_boundary,
-                            );
-                        }
-                        _ => {}
+                            ))
+                    {
+                        self.pipeline.discard_assembly_for_filter(
+                            origin,
+                            validated.pid(),
+                            *filter_id,
+                        );
+                        filter.reset_av_timestamp_association_for_origin(origin);
                     }
                 }
+                PipelineOpenKind::Record if misses_current && !forwarded => {
+                    self.pipeline.note_uncommitted_record_input(
+                        *filter_id,
+                        origin,
+                        confirmed_pusi_boundary,
+                        recoverable_missed_payload,
+                    );
+                }
+                _ => {}
             }
         }
         if !forwarded {
@@ -5326,6 +5345,10 @@ impl DemuxRuntime {
                     *filter_id,
                     *origin,
                     *mode == RecordIndexCommitMode::ParseAtConfirmedPusi,
+                    matches!(
+                        mode,
+                        RecordIndexCommitMode::ParseAtConfirmedPusi | RecordIndexCommitMode::Parse
+                    ) && packet.view().payload().is_some(),
                 );
             }
         }
