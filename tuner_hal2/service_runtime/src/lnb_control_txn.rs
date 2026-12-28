@@ -4,10 +4,7 @@ use maleicacid_tuner_hal2_domain_request::{
 };
 use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbBackendOps, PreparedLnbStateApply};
 
-use crate::boot::lnb_txn::{
-    map_lnb_failure, missing_lnb_error, validate_position_for_profile, validate_tone_for_profile,
-    validate_voltage_for_profile,
-};
+use crate::boot::lnb_txn::{map_lnb_failure, missing_lnb_error, validate_voltage_for_profile};
 use crate::boot::TunerServiceRuntime;
 use crate::lnb_backend_adapter::{
     ServiceRuntimeLnbBackendSnapshot, ServiceRuntimeLnbProfileAdapter,
@@ -106,7 +103,12 @@ impl LnbControlTxn<'_> {
             .lnb(lnb_key)
             .cloned()
             .ok_or_else(missing_lnb_error)?;
-        let mut candidate = self.current_state(lnb_key)?;
+        let mut candidate = self
+            .runtime
+            .registry()
+            .lnb_runtime(lnb_key)
+            .map(|runtime| runtime.registry_state())
+            .ok_or_else(missing_lnb_error)?;
         candidate.voltage = validate_voltage_for_profile(entry.profile, request)?;
         self.prepare_candidate(
             lnb_key,
@@ -140,26 +142,22 @@ impl LnbControlTxn<'_> {
 
     pub(crate) fn prepare_tone(
         &mut self,
-        lnb_id: i32,
-        request: LnbToneRequest,
+        _lnb_id: i32,
+        _request: LnbToneRequest,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        let lnb_key = LnbRuntimeId(lnb_id);
-        let tone = validate_tone_for_profile(request)?;
-        let mut candidate = self.current_state(lnb_key)?;
-        candidate.tone = tone;
-        self.prepare_candidate(lnb_key, candidate, ApplyOrigin::Internal)
+        Err(HalError::Unsupported(
+            "LNB tone is unavailable for this fixed profile",
+        ))
     }
 
     pub(crate) fn prepare_satellite_position(
         &mut self,
-        lnb_id: i32,
-        request: LnbSetSatellitePositionRequest,
+        _lnb_id: i32,
+        _request: LnbSetSatellitePositionRequest,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        let lnb_key = LnbRuntimeId(lnb_id);
-        let position = validate_position_for_profile(request)?;
-        let mut candidate = self.current_state(lnb_key)?;
-        candidate.satellite_position = position;
-        self.prepare_candidate(lnb_key, candidate, ApplyOrigin::Internal)
+        Err(HalError::Unsupported(
+            "LNB satellite position is unavailable for this fixed profile",
+        ))
     }
 
     pub(crate) fn finish(&mut self, completed: CompletedLnbControlTxn) -> Result<(), HalError> {
@@ -175,20 +173,6 @@ impl LnbControlTxn<'_> {
             )
             .map(|_| ())
             .map_err(map_lnb_failure)
-    }
-
-    fn current_state(
-        &self,
-        lnb_key: LnbRuntimeId,
-    ) -> Result<maleicacid_tuner_hal2_lnb::LnbElectricalState, HalError> {
-        let registry = self.runtime.registry();
-        let mut state = registry
-            .lnb_runtime(lnb_key)
-            .map(|runtime| runtime.registry_state())
-            .ok_or_else(missing_lnb_error)?;
-        // 論理endpointの過去の電圧を無関係な制御操作で再適用しない。
-        state.voltage = registry.lnb_requested_rail_voltage(lnb_key);
-        Ok(state)
     }
 
     fn prepare_candidate(

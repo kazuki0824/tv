@@ -11310,8 +11310,12 @@ mod scan_contract_tests {
                     .frontend_runtime_snapshot(1)
                     .unwrap();
                 assert_ne!(
-                    snapshot.scan_session.unwrap().phase(),
+                    snapshot.scan_session.as_ref().unwrap().phase(),
                     FrontendScanPhase::Completed
+                );
+                assert_eq!(
+                    snapshot.scan_session.as_ref().unwrap().generation(),
+                    snapshot.generation
                 );
                 assert_ne!(
                     notifications.try_recv().ok(),

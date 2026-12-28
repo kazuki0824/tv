@@ -1,14 +1,11 @@
 use maleicacid_tuner_hal2_common::{
     HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind,
 };
-use maleicacid_tuner_hal2_domain_request::{
-    LnbSetSatellitePositionRequest, LnbToneRequest, LnbVoltageRequest,
-};
+use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
 use maleicacid_tuner_hal2_lnb::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbFailureKind,
     LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntimeState,
-    LnbTone as RuntimeLnbTone, LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose,
-    PreparedLnbDiseqcCompletion,
+    LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose, PreparedLnbDiseqcCompletion,
 };
 
 use super::TunerServiceRuntime;
@@ -379,20 +376,4 @@ pub(crate) fn validate_voltage_for_profile(
             HalError::Unsupported("LNB voltage is unavailable for this fixed profile"),
         ),
     }
-}
-
-pub(crate) fn validate_tone_for_profile(
-    _request: LnbToneRequest,
-) -> Result<RuntimeLnbTone, HalError> {
-    Err(HalError::Unsupported(
-        "LNB tone is unavailable for this fixed profile",
-    ))
-}
-
-pub(crate) fn validate_position_for_profile(
-    _request: LnbSetSatellitePositionRequest,
-) -> Result<Option<i32>, HalError> {
-    Err(HalError::Unsupported(
-        "LNB satellite position is unavailable for this fixed profile",
-    ))
 }

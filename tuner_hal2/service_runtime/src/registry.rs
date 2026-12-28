@@ -840,6 +840,7 @@ impl RuntimeRegistry {
         self.lnb_registry.rails.rail_committed_voltage(id)
     }
 
+    #[cfg(test)]
     pub(crate) fn lnb_requested_rail_voltage(
         &self,
         id: LnbRuntimeId,
@@ -1025,6 +1026,8 @@ impl RuntimeRegistry {
         self.lnb_registry
             .rails
             .rollback_fixed_power_acquisition(acquisition)
+            // serviceは物理I/O権限を保持するため、同じレールの一時競合は生じない。
+            .map_err(|(error, _acquisition)| error)
     }
 
     pub(crate) fn reserve_fixed_power_begin(

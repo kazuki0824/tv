@@ -5356,6 +5356,119 @@ mod frontend_root_reopen_tests {
     }
 
     #[test]
+    fn frontend_close_releases_own_fixed_power_while_peer_uses_shared_fd() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
+        use crate::tests::start_frontend_worker_fixture;
+        use maleicacid_tuner_hal2_device::{FrontendWorkerCancelReason, FrontendWorkerKind};
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use std::sync::{mpsc, Mutex};
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            let mut service = runtime_with_lnb(profile);
+            let peer = FrontendRuntimeId(2);
+            let a = LnbRuntimeId(10001);
+            let b = LnbRuntimeId(10002);
+            register_independent_frontend_with_lnb(&mut service, peer.0, profile, "test-lnb");
+            let object = service
+                .root_open_txn()
+                .open_frontend_root_object_for_id(1, open_method())
+                .unwrap();
+            for (frontend, lnb) in [(FrontendRuntimeId(1), a), (peer, b)] {
+                service
+                    .registry_mut_for_test()
+                    .retain_frontend_fixed_power_lease(frontend, lnb)
+                    .unwrap();
+                let p = service
+                    .lnb_control_txn()
+                    .prepare_internal_fixed_15v(lnb.0)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(p.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+            }
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            start_frontend_worker_fixture(
+                &mut service,
+                peer.0,
+                FrontendWorkerKind::Tune,
+                0,
+                move |_| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+            entered_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            #[cfg(feature = "test-px4-session")]
+            let fd = service
+                .registry()
+                .frontend_runtime(peer)
+                .unwrap()
+                .px4_control_fd();
+            #[cfg(feature = "test-px4-session")]
+            let retained = fd.as_ref().map(|fd| {
+                fd.retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
+                    .unwrap()
+            });
+            let runtime = Arc::new(Mutex::new(service));
+            let (completion, result) = execute_lnb_close_attempt(&runtime, &object, true);
+            result.unwrap();
+            let mut guard = runtime.lock().unwrap();
+            finish_simulated_close(&mut guard, completion, Ok(())).unwrap();
+            assert_eq!(
+                guard
+                    .object_table()
+                    .entry(object.object_id())
+                    .unwrap()
+                    .lifecycle,
+                crate::RuntimeObjectLifecycle::Closed
+            );
+            assert_eq!(
+                guard
+                    .registry()
+                    .frontend_fixed_power_lnb(FrontendRuntimeId(1)),
+                None
+            );
+            assert_eq!(guard.registry().frontend_fixed_power_lnb(peer), Some(b));
+            assert_eq!(
+                guard.registry().lnb_committed_rail_voltage(b),
+                Some(LnbVoltage::Voltage15V)
+            );
+            assert!(guard
+                .frontend_txn()
+                .has_uncollected_frontend_cleanup(peer.0, None));
+            #[cfg(feature = "test-px4-session")]
+            if let Some(fd) = &fd {
+                assert!(fd.has_active_worker().unwrap());
+            }
+            #[cfg(feature = "test-px4-session")]
+            drop(retained);
+            release_tx.send(()).unwrap();
+            let ticket = guard.frontend_txn().request_worker_stop_for_join(
+                peer.0,
+                FrontendWorkerKind::Tune,
+                FrontendWorkerCancelReason::StopRequested,
+            );
+            drop(guard);
+            assert!(matches!(
+                ticket.complete(),
+                maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome::Completed {
+                    cleanup_result: Ok(()),
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn known_dropped_lnb_releases_demand_while_peer_worker_keeps_fixed_power() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
         use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};

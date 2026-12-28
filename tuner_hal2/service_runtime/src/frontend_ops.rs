@@ -584,12 +584,10 @@ impl FrontendTuneScanTxn {
         };
 
         authority.execute(|permit| {
-            // workerの終端通知だけではreaderの物理回収を証明できない。
-            // quarantine中のreader/sessionが残る場合に給電leaseを解放しない。
-            let control_fd = {
+            let prepared = {
                 let mut guard = TunerServiceRuntime::lock_shared(
                     runtime.as_ref(),
-                    "固定給電解放前のfrontend FD確認中にservice runtimeのロックが汚染されました",
+                    "固定給電解放中にservice runtimeのロックが汚染されました",
                 )?;
                 if guard.registry().frontend_fixed_power_lnb(frontend_id) != Some(lnb_id) {
                     return Ok(());
@@ -613,15 +611,25 @@ impl FrontendTuneScanTxn {
                     }
                     (snapshot.generation, frontend.px4_control_fd())
                 };
-                // 開始失敗だけでは旧workerの物理回収は証明されない。
-                // 回収義務が残る間は保持し、遅延回収の完了入口から再判定する。
-                if let FixedPowerRelease::BeginFailure(proven_generation) = release {
-                    if guard.frontend_txn().has_frontend_cleanup_obligations(
-                        frontend_id.0,
-                        proven_generation.filter(|proven| *proven == generation),
-                    ) {
-                        return Ok(());
+                // 自Frontendの回収義務を確認する。現世代の正常終端の証跡だけを例外とする。
+                let proven_generation = match release {
+                    FixedPowerRelease::Generation(proven) => Some(proven),
+                    FixedPowerRelease::BeginFailure(proven) => {
+                        proven.filter(|proven| *proven == generation)
                     }
+                    FixedPowerRelease::Close => None,
+                };
+                if guard
+                    .frontend_txn()
+                    .has_frontend_cleanup_obligations(frontend_id.0, proven_generation)
+                {
+                    return match release {
+                        FixedPowerRelease::Close => Err(HalError::cleanup_failed(
+                            "fixed LNB power close",
+                            "frontend cleanup obligations remain",
+                        )),
+                        _ => Ok(()),
+                    };
                 }
                 if guard
                     .registry_mut()
@@ -634,52 +642,6 @@ impl FrontendTuneScanTxn {
                         )),
                         _ => Ok(()),
                     };
-                }
-                control_fd
-            };
-            if let Some(control_fd) = control_fd {
-                if control_fd.has_active_worker()? {
-                    return Err(HalError::cleanup_failed(
-                        "fixed LNB power release",
-                        "PX4 frontend worker or reader remains owned",
-                    ));
-                }
-            }
-            let prepared = {
-                let mut guard = TunerServiceRuntime::lock_shared(
-                    runtime.as_ref(),
-                    "固定給電解放中にservice runtimeのロックが汚染されました",
-                )?;
-                if guard.registry().frontend_fixed_power_lnb(frontend_id) != Some(lnb_id) {
-                    return Ok(());
-                }
-                let operation_snapshot = guard
-                    .registry()
-                    .frontend_runtime(frontend_id)
-                    .map(|frontend| frontend.snapshot());
-                if let Some(snapshot) = &operation_snapshot {
-                    if !matches!(
-                        snapshot.state,
-                        FrontendRuntimeState::Idle
-                            | FrontendRuntimeState::Closing
-                            | FrontendRuntimeState::Failed
-                    ) || !release.matches_generation(snapshot.generation)
-                    {
-                        return Ok(());
-                    }
-                }
-                if let FixedPowerRelease::BeginFailure(proven_generation) = release {
-                    let proven_generation = proven_generation.filter(|proven| {
-                        operation_snapshot
-                            .as_ref()
-                            .is_some_and(|snapshot| snapshot.generation == *proven)
-                    });
-                    if guard
-                        .frontend_txn()
-                        .has_frontend_cleanup_obligations(frontend_id.0, proven_generation)
-                    {
-                        return Ok(());
-                    }
                 }
                 match guard
                     .registry_mut()
@@ -695,6 +657,15 @@ impl FrontendTuneScanTxn {
                             HalInternalKind::InvariantViolation,
                             "fixed-power release changed physical LNB identity",
                         ))
+                    }
+                }
+                // 物理OFFが必要な場合だけ、同じ物理FDに残るworker/readerを確認する。
+                if let Some(control_fd) = control_fd {
+                    if control_fd.has_active_worker()? {
+                        return Err(HalError::cleanup_failed(
+                            "fixed LNB power release",
+                            "PX4 frontend worker or reader remains owned",
+                        ));
                     }
                 }
                 guard
