@@ -3663,6 +3663,113 @@ mod frontend_root_reopen_tests {
     }
 
     #[test]
+    fn artifact_cleanup_uses_only_issuing_table_and_current_attempt() {
+        use crate::boot::CallbackArtifactCleanupResult;
+
+        for drop_leak in [false, true] {
+            let (a, object) = lnb_close_fixture();
+            let (b, peer) = lnb_close_fixture();
+            let mut a = a.lock().unwrap();
+            let mut b = b.lock().unwrap();
+            assert_eq!(object.object_id(), peer.object_id());
+            assert_eq!(object.generation(), peer.generation());
+            for service in [&mut *a, &mut *b] {
+                let outcome = service.record_callback_artifact_after_owner_ready_use_case(
+                    AidlObjectKind::Lnb,
+                    object.object_id(),
+                    object.generation(),
+                    AidlApi::LnbSetCallback,
+                    Ok(()),
+                );
+                service.finish_callback_registration_after_artifact_result_use_case(outcome, None)
+                    .unwrap();
+            }
+            let (command, completion) = if drop_leak {
+                let mut plan = quarantine_object_drop_leak_use_case(
+                    &mut a, object.object_id(), object.generation(),
+                ).unwrap().unwrap();
+                (plan.artifact_cleanup_commands.pop().unwrap(), None)
+            } else {
+                let mut attempt = lnb_close_plan(&mut a, &object)
+                    .begin_cleanup_attempt(&mut a).unwrap();
+                let completion = attempt.completion;
+                let fence = ObjectCleanupExecutionFence {
+                    owner: completion.owner.clone(),
+                    object_id: completion.object_id,
+                    generation: completion.generation,
+                    close_attempt: Some(completion.key),
+                };
+                (ObjectArtifactCleanupCommand::from_close(
+                    attempt.artifact_cleanup_commands.pop().unwrap(), fence,
+                ), Some(completion))
+            };
+            // ストアへ副作用を渡すための票は発行元の現行試行からだけ得られる。
+            assert!(command.owner_callback_cleanup_command(&b).is_err());
+            assert!(command.owner_callback_cleanup_command(&a).is_ok());
+            assert!(b.has_callback_registration(AidlObjectKind::Lnb,
+                object.object_id(), object.generation(), AidlApi::LnbSetCallback));
+            a.finish_object_close_callback_cleanup_outcome(
+                command, Ok(CallbackArtifactCleanupResult::Cleared),
+            ).unwrap();
+            assert!(!a.has_callback_registration(AidlObjectKind::Lnb,
+                object.object_id(), object.generation(), AidlApi::LnbSetCallback));
+            assert!(b.has_callback_registration(AidlObjectKind::Lnb,
+                object.object_id(), object.generation(), AidlApi::LnbSetCallback));
+            if let Some(completion) = completion {
+                finish_object_close_use_case(&mut a, completion, Ok(())).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_cleanup_uses_only_issuing_table_and_current_attempt() {
+        for drop_leak in [false, true] {
+            let mut a = TunerServiceRuntime::new();
+            let mut b = TunerServiceRuntime::new();
+            let open = |runtime: &mut TunerServiceRuntime| runtime.root_open_txn()
+                .open_demux_root_object(AidlMethodCall::PublicApi {
+                    object: AidlObjectKind::Tuner, api: AidlApi::TunerOpenDemux,
+                }).unwrap();
+            let object = open(&mut a);
+            let peer = open(&mut b);
+            assert_eq!(object.object_id(), peer.object_id());
+            assert_eq!(object.generation(), peer.generation());
+            let id = a.registry().demux_ids()[0];
+            let (fence, entries, kind, completion) = if drop_leak {
+                let plan = quarantine_object_drop_leak_use_case(&mut a,
+                    object.object_id(), object.generation()).unwrap().unwrap();
+                (ObjectCleanupExecutionFence {
+                    owner: plan.owner, object_id: plan.object_id, generation: plan.generation,
+                    close_attempt: None,
+                }, plan.cascade_entries, ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister, None)
+            } else {
+                let attempt = close_object_use_case(&mut a, object.object_id(),
+                    object.generation(), AidlObjectKind::Demux, AidlMethodCall::DemuxClose)
+                    .unwrap().begin_cleanup_attempt(&mut a).unwrap();
+                let completion = attempt.completion;
+                (ObjectCleanupExecutionFence {
+                    owner: completion.owner.clone(), object_id: completion.object_id,
+                    generation: completion.generation, close_attempt: Some(completion.key),
+                }, attempt.cascade_entries, ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister,
+                Some(completion))
+            };
+            assert!(ObjectRuntimeCleanupCommand::new(kind, entries.clone(), fence.clone())
+                .execute(&mut b).is_err());
+            assert!(b.registry().demux_runtime(id).is_some());
+            ObjectRuntimeCleanupCommand::new(kind, entries.clone(), fence.clone()).execute(&mut a).unwrap();
+            assert!(a.registry().demux_runtime(id).is_none());
+            assert!(b.registry().demux_runtime(id).is_some());
+            if let Some(completion) = completion {
+                finish_object_close_use_case(&mut a, completion, Ok(())).unwrap();
+            } else {
+                a.object_table_mut().finish_quarantined_cleanup_report(object.object_id(),
+                    object.generation(), &[]).unwrap();
+            }
+            assert!(ObjectRuntimeCleanupCommand::new(kind, entries, fence).execute(&mut a).is_err());
+        }
+    }
+
+    #[test]
     fn lnb_close_begin_and_completion_are_bound_to_object_table() {
         for success in [false, true] {
             let (a, a_object) = lnb_close_fixture();
