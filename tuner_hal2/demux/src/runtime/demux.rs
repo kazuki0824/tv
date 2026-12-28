@@ -4435,6 +4435,9 @@ impl DemuxRuntime {
             true,
             &mut record_index_plan,
         );
+        if report.accepted_packets == 0 {
+            return report;
+        }
         let pid = validated.pid();
         // 同じ入力packetから直結・Raw経由で得た全Recordをまとめ、DVRへ一回だけ書く。
         report.diagnostics.extend(self.mirror_record_dvr_packets(
