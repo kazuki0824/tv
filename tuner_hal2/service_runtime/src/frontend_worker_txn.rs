@@ -3216,6 +3216,10 @@ thread_local! {
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
 
+    static SCAN_CONTINUATION_BEFORE_END: std::cell::RefCell<
+        Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+
     static STOP_BEFORE_LOCK: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
@@ -6542,6 +6546,13 @@ fn finish_committed_scan_replacement(
                     })?;
             }
             drop(guard);
+            #[cfg(test)]
+            if let Some((ready, proceed)) =
+                SCAN_CONTINUATION_BEFORE_END.with(|barrier| barrier.borrow_mut().take())
+            {
+                ready.send(()).unwrap();
+                proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
             deliver_committed_scan_notification(
                 runtime,
                 &transition.scan_notifier,
@@ -7273,7 +7284,10 @@ fn stop_frontend_object_without_join(
             (FrontendWorkerKind::Tune, FrontendRuntimeState::Idle) => {
                 snapshot.scan_session.as_ref().is_some_and(|session| {
                     session.generation() == snapshot.generation
-                        && session.phase() == FrontendScanPhase::LockedReported
+                        && matches!(
+                            session.phase(),
+                            FrontendScanPhase::LockedReported | FrontendScanPhase::Completed
+                        )
                 })
             }
             _ => false,
@@ -8558,6 +8572,171 @@ mod scan_contract_tests {
                 false,
                 Some(stage),
             );
+        }
+    }
+
+    #[test]
+    fn stop_tune_preserves_workerless_scan_continuation_end() {
+        use crate::object_method_use_case::ObjectMethodUseCase;
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FrontendSettingsRequest};
+
+        for (stop_kind, before_delivery) in [
+            (None, false),
+            (Some(FrontendWorkerKind::Tune), true),
+            (Some(FrontendWorkerKind::Tune), false),
+            (Some(FrontendWorkerKind::Scan), true),
+        ] {
+            let frontend_id = 1_000_014;
+            let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+            let (object_id, object_generation) =
+                open_stop_kind_test_frontend(&runtime, frontend_id);
+            let request = FrontendTuneRequest {
+                system: FrontendSystem::IsdbT,
+                frequency: 473_142_857,
+                end_frequency: None,
+                stream_id: None,
+                stream_id_kind: None,
+                bandwidth_hz: Some(6_000_000),
+                symbol_rate: None,
+                isdbt_layer_settings: Vec::new(),
+                partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+            };
+            let (generation, demux_before) = {
+                let mut guard = runtime.lock().unwrap();
+                let mut txn = guard.frontend_txn();
+                let generation = txn
+                    .prepare_frontend_worker_replacement_generation(frontend_id)
+                    .unwrap();
+                txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
+                    .unwrap();
+                txn.commit_frontend_scan_after_fence(
+                    frontend_id,
+                    generation,
+                    (FrontendScanMode::Auto, request.clone()),
+                    vec![request.clone()],
+                )
+                .unwrap();
+                txn.mark_frontend_scan_session_locked_reported(frontend_id, generation)
+                    .unwrap();
+                let demux = guard
+                    .query()
+                    .bound_demux_runtime_generations(frontend_id)
+                    .unwrap();
+                assert_eq!(demux.len(), 1);
+                (generation, demux)
+            };
+            let locked_notifier: FrontendScanNotifier = Arc::new(|_, _, event| {
+                assert_eq!(event, FrontendScanNotification::Locked);
+                Ok(())
+            });
+            deliver_committed_scan_notification(
+                &runtime,
+                &locked_notifier,
+                frontend_id,
+                generation,
+                FrontendScanNotification::Locked,
+            )
+            .unwrap();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (proceed_tx, proceed_rx) = mpsc::channel();
+            let (notified, notifications) = mpsc::channel();
+            let worker_runtime = runtime.clone();
+            let callback_runtime = runtime.clone();
+            let continuation = std::thread::spawn(move || {
+                if before_delivery {
+                    SCAN_CONTINUATION_BEFORE_END.with(|barrier| {
+                        *barrier.borrow_mut() = Some((ready_tx, proceed_rx));
+                    });
+                }
+                ObjectMethodUseCase::execute_shared_after_live(
+                    &worker_runtime,
+                    object_id,
+                    object_generation,
+                    AidlObjectKind::Frontend,
+                    || {
+                        Ok::<_, HalError>((
+                            AidlMethodCall::FrontendScan(request.clone()),
+                            FrontendSettingsRequest {
+                                request,
+                                requested_settings: Vec::new(),
+                            },
+                        ))
+                    },
+                    |shared, token, request| {
+                        FrontendTuneScanTxn::begin_scan(
+                            shared,
+                            object_id,
+                            object_generation,
+                            request,
+                            FrontendScanMode::Auto,
+                            Arc::new(move |_, _, notification| {
+                                if !before_delivery {
+                                    if let Some(kind) = stop_kind {
+                                        stop_operation_for_test(
+                                            &callback_runtime,
+                                            object_id,
+                                            object_generation,
+                                            kind,
+                                        )
+                                        .unwrap();
+                                    }
+                                }
+                                notified.send(notification).unwrap();
+                                Ok(())
+                            }),
+                            token,
+                        )
+                    },
+                )
+                .unwrap();
+            });
+            if before_delivery {
+                ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                {
+                    let mut guard = runtime.lock().unwrap();
+                    let snapshot = guard
+                        .query()
+                        .frontend_runtime_snapshot(frontend_id)
+                        .unwrap();
+                    assert_eq!(snapshot.generation, generation + 1);
+                    assert_eq!(
+                        snapshot.scan_session.unwrap().phase(),
+                        FrontendScanPhase::Completed
+                    );
+                    assert!(!guard
+                        .frontend_txn()
+                        .has_uncollected_frontend_cleanup(frontend_id, None));
+                }
+                stop_operation_for_test(&runtime, object_id, object_generation, stop_kind.unwrap())
+                    .unwrap();
+                proceed_tx.send(()).unwrap();
+            }
+            continuation.join().unwrap();
+            let snapshot = runtime
+                .lock()
+                .unwrap()
+                .query()
+                .frontend_runtime_snapshot(frontend_id)
+                .unwrap();
+            if stop_kind == Some(FrontendWorkerKind::Scan) {
+                assert_eq!(snapshot.generation, generation + 2);
+                assert!(notifications.try_recv().is_err());
+            } else {
+                assert_eq!(snapshot.generation, generation + 1);
+                assert_eq!(
+                    notifications.try_iter().collect::<Vec<_>>(),
+                    vec![FrontendScanNotification::End]
+                );
+                assert_eq!(
+                    runtime
+                        .lock()
+                        .unwrap()
+                        .query()
+                        .bound_demux_runtime_generations(frontend_id)
+                        .unwrap(),
+                    demux_before
+                );
+            }
         }
     }
 
