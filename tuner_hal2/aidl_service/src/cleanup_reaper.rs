@@ -815,6 +815,7 @@ mod tests {
 
     fn simulated_cleanup_completion(
         attempt: maleicacid_tuner_hal2_service_runtime::ObjectCloseCleanupAttempt,
+        result: Result<(), maleicacid_tuner_hal2_service_runtime::ObjectCloseCleanupFailure>,
     ) -> maleicacid_tuner_hal2_service_runtime::CloseCleanupAttemptCompletion {
         use maleicacid_tuner_hal2_service_runtime::{
             ObjectArtifactCleanupCommand, ObjectArtifactCleanupExecutor, ObjectCloseCleanupFailure,
@@ -822,16 +823,16 @@ mod tests {
             ObjectRuntimeCleanupCommand,
         };
 
-        struct SuccessfulCleanup;
-        impl ObjectCloseRuntimeExecutor for SuccessfulCleanup {
+        struct SimulatedCleanup(Result<(), ObjectCloseCleanupFailure>);
+        impl ObjectCloseRuntimeExecutor for SimulatedCleanup {
             fn execute_runtime_cleanup(
                 &mut self,
                 _: ObjectRuntimeCleanupCommand,
             ) -> Result<(), ObjectCloseCleanupFailure> {
-                Ok(())
+                std::mem::replace(&mut self.0, Ok(()))
             }
         }
-        impl ObjectDomainCleanupExecutor for SuccessfulCleanup {
+        impl ObjectDomainCleanupExecutor for SimulatedCleanup {
             fn execute_frontend_cleanup(
                 &mut self,
                 _: ObjectDomainCleanupCommand,
@@ -851,7 +852,7 @@ mod tests {
                 Ok(())
             }
         }
-        impl ObjectArtifactCleanupExecutor for SuccessfulCleanup {
+        impl ObjectArtifactCleanupExecutor for SimulatedCleanup {
             fn execute_owner_callback_cleanup(
                 &mut self,
                 _: ObjectArtifactCleanupCommand,
@@ -877,12 +878,11 @@ mod tests {
                 Ok(())
             }
         }
-        let (completion, report) = attempt.execute_cleanup_report_with_executor(
-            &mut SuccessfulCleanup,
-            &mut SuccessfulCleanup,
-            &mut SuccessfulCleanup,
+        let (completion, _) = attempt.execute_cleanup_report_with_executor(
+            &mut SimulatedCleanup(result),
+            &mut SimulatedCleanup(Ok(())),
+            &mut SimulatedCleanup(Ok(())),
         );
-        assert!(report.into_result().is_ok());
         completion
     }
 
@@ -1150,11 +1150,13 @@ mod tests {
             .unwrap();
             finish_object_close_use_case(
                 &mut guard,
-                simulated_cleanup_completion(attempt),
-                Err(ObjectCloseCleanupFailure::new(
-                    CleanupStep::ReleaseBackend,
-                    HalError::cleanup_failed("通常close", "回収失敗を注入"),
-                )),
+                simulated_cleanup_completion(
+                    attempt,
+                    Err(ObjectCloseCleanupFailure::new(
+                        CleanupStep::ReleaseBackend,
+                        HalError::cleanup_failed("通常close", "回収失敗を注入"),
+                    )),
+                ),
             )
         }
 
@@ -1725,8 +1727,7 @@ mod tests {
         if complete_owner {
             finish_object_close_use_case(
                 &mut runtime.lock().unwrap(),
-                simulated_cleanup_completion(attempt),
-                Ok(()),
+                simulated_cleanup_completion(attempt, Ok(())),
             )
             .unwrap();
         }
@@ -1783,8 +1784,7 @@ mod tests {
             assert!(recovery_requested(&context, second_handle));
             finish_object_close_use_case(
                 &mut runtime.lock().unwrap(),
-                simulated_cleanup_completion(second_attempt),
-                Ok(()),
+                simulated_cleanup_completion(second_attempt, Ok(())),
             )
             .unwrap();
             let mut woken = false;
@@ -1938,8 +1938,7 @@ mod tests {
         for attempt in attempts {
             finish_object_close_use_case(
                 &mut runtime.lock().unwrap(),
-                simulated_cleanup_completion(attempt),
-                Ok(()),
+                simulated_cleanup_completion(attempt, Ok(())),
             )
             .unwrap();
         }
@@ -1968,8 +1967,7 @@ mod tests {
         assert!(recovery_requested(&context, last_handle));
         finish_object_close_use_case(
             &mut runtime.lock().unwrap(),
-            simulated_cleanup_completion(last_attempt),
-            Ok(()),
+            simulated_cleanup_completion(last_attempt, Ok(())),
         )
         .unwrap();
         release.store(true, Ordering::Release);
@@ -2052,8 +2050,7 @@ mod tests {
         assert!(!failure.snapshot().service_critical);
         finish_object_close_use_case(
             &mut runtime.lock().unwrap(),
-            simulated_cleanup_completion(attempt),
-            Ok(()),
+            simulated_cleanup_completion(attempt, Ok(())),
         )
         .unwrap();
         assert_eq!(
@@ -2166,8 +2163,7 @@ mod tests {
         if finish_owner {
             finish_object_close_use_case(
                 &mut runtime.lock().unwrap(),
-                simulated_cleanup_completion(attempt),
-                Ok(()),
+                simulated_cleanup_completion(attempt, Ok(())),
             )
             .unwrap();
             for _ in 0..500 {
@@ -2190,11 +2186,13 @@ mod tests {
             // 既存ownerが失敗を返した後も、監督要求から自律再受付できる。
             assert!(finish_object_close_use_case(
                 &mut runtime.lock().unwrap(),
-                simulated_cleanup_completion(attempt),
-                Err(
-                    maleicacid_tuner_hal2_service_runtime::ObjectCloseCleanupFailure::new(
-                        CleanupStep::ReleaseBackend,
-                        HalError::cleanup_failed("既存ownerの回収", "遅延後の失敗を注入"),
+                simulated_cleanup_completion(
+                    attempt,
+                    Err(
+                        maleicacid_tuner_hal2_service_runtime::ObjectCloseCleanupFailure::new(
+                            CleanupStep::ReleaseBackend,
+                            HalError::cleanup_failed("既存ownerの回収", "遅延後の失敗を注入"),
+                        )
                     )
                 ),
             )
@@ -2314,14 +2312,16 @@ mod tests {
             .expect("最初のcleanup試行開始が成功する");
         finish_object_close_use_case(
             &mut runtime,
-            simulated_cleanup_completion(attempt),
-            Err(ObjectCloseCleanupFailure::new(
-                CleanupStep::ReleaseBackend,
-                HalError::cleanup_failed(
-                    "Issue #181の遅延cleanup",
-                    "worker cleanupは引き続きreaperが所有しています",
-                ),
-            )),
+            simulated_cleanup_completion(
+                attempt,
+                Err(ObjectCloseCleanupFailure::new(
+                    CleanupStep::ReleaseBackend,
+                    HalError::cleanup_failed(
+                        "Issue #181の遅延cleanup",
+                        "worker cleanupは引き続きreaperが所有しています",
+                    ),
+                )),
+            ),
         )
         .expect_err("最初のcleanupがpendingのまま残る");
 

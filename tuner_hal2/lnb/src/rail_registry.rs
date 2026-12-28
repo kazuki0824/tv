@@ -49,6 +49,7 @@ struct FixedPowerLease {
 pub struct FixedPowerLeaseAcquisition {
     owner_identity: LnbOwnerIdentity,
     frontend_id: FrontendRuntimeId,
+    reopened_closed: bool,
 }
 
 /// 固定給電解放の判定。物理OFFが必要な間は既存leaseを保持する。
@@ -740,13 +741,14 @@ impl LnbRailRegistry {
         Ok(Some(FixedPowerLeaseAcquisition {
             owner_identity,
             frontend_id,
+            reopened_closed: false,
         }))
     }
 
-    pub fn rollback_fixed_power_acquisition(
-        &mut self,
-        acquisition: FixedPowerLeaseAcquisition,
-    ) -> Result<(), HalError> {
+    fn fixed_power_acquisition_lnb(
+        &self,
+        acquisition: &FixedPowerLeaseAcquisition,
+    ) -> Result<LnbRuntimeId, HalError> {
         let lease = self
             .fixed_power_leases
             .get(&acquisition.frontend_id)
@@ -761,7 +763,47 @@ impl LnbRailRegistry {
                     "fixed-power acquisition cannot be rolled back",
                 )
             })?;
-        self.ensure_rail_demand_change_allowed(lease.lnb_id.0)?;
+        Ok(lease.lnb_id)
+    }
+
+    /// この取得票に属する一時再openだけを、適用前失敗時の取消対象とする。
+    pub fn reopen_for_fixed_power_acquisition(
+        &mut self,
+        acquisition: &mut FixedPowerLeaseAcquisition,
+    ) -> Result<(), HalError> {
+        let id = self.fixed_power_acquisition_lnb(acquisition)?;
+        self.ensure_rail_demand_change_allowed(id.0)?;
+        let runtime = self.runtimes.get_mut(&id.0).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "fixed-power LNB runtime missing",
+            )
+        })?;
+        let was_closed = runtime.state() == crate::LnbRuntimeState::Closed;
+        runtime.reopen_after_public_open().map_err(|_| {
+            HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "fixed-power LNB cannot reopen",
+            )
+        })?;
+        acquisition.reopened_closed |= was_closed;
+        Ok(())
+    }
+
+    pub fn rollback_fixed_power_acquisition(
+        &mut self,
+        acquisition: FixedPowerLeaseAcquisition,
+    ) -> Result<(), HalError> {
+        let id = self.fixed_power_acquisition_lnb(&acquisition)?;
+        self.ensure_rail_demand_change_allowed(id.0)?;
+        if acquisition.reopened_closed {
+            if let Some(runtime) = self.runtimes.get_mut(&id.0) {
+                // 適用前の再openだけを取消す。物理結果不明などの隔離は残す。
+                if runtime.state() == crate::LnbRuntimeState::Open {
+                    runtime.commit_logical_close();
+                }
+            }
+        }
         self.fixed_power_leases.remove(&acquisition.frontend_id);
         Ok(())
     }
@@ -1347,6 +1389,84 @@ mod tests {
                     expected
                 );
                 assert_eq!(rails.fixed_power_lnb(frontend).is_none(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_power_rollback_preserves_prior_endpoint_lifecycle() {
+        use crate::LnbRuntimeState;
+        for initially_closed in [false, true] {
+            for outcome in [
+                None,
+                Some(LnbBackendApplyOutcome::Rejected(
+                    LnbFailureKind::BackendApplyFailed,
+                )),
+                Some(LnbBackendApplyOutcome::Applied),
+                Some(LnbBackendApplyOutcome::Indeterminate(
+                    LnbFailureKind::BackendApplyFailed,
+                )),
+            ] {
+                let mut rails = LnbRailRegistry::default();
+                assert!(rails.register_endpoint(1, "rail".into()));
+                assert!(rails.register_endpoint(2, "rail".into()));
+                if initially_closed {
+                    let close = rails
+                        .prepare_close(1, LnbLifecycleReason::PublicClose)
+                        .unwrap();
+                    rails
+                        .finish_close(1, close, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                }
+                let old_state = rails.runtime(1).unwrap().state();
+                let old_voltage = rails.rail_committed_voltage(1);
+                let old_backend = rails.runtime(1).unwrap().backend_committed_state();
+                let mut acquisition = rails
+                    .retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(1))
+                    .unwrap()
+                    .unwrap();
+                rails
+                    .reopen_for_fixed_power_acquisition(&mut acquisition)
+                    .unwrap();
+                if let Some(outcome) = outcome {
+                    let apply = rails.prepare_state_apply(1, POWER_15V, false).unwrap();
+                    assert_eq!(
+                        rails.finish_state_apply(1, apply, outcome).is_ok(),
+                        outcome == LnbBackendApplyOutcome::Applied
+                    );
+                }
+                let rollback = rails.rollback_fixed_power_acquisition(acquisition);
+                match outcome {
+                    None | Some(LnbBackendApplyOutcome::Rejected(_)) => {
+                        rollback.unwrap();
+                        assert_eq!(rails.runtime(1).unwrap().state(), old_state);
+                        assert_eq!(
+                            rails.runtime(1).unwrap().backend_committed_state(),
+                            old_backend
+                        );
+                        assert_eq!(rails.rail_committed_voltage(1), old_voltage);
+                        assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(1)), None);
+                    }
+                    Some(LnbBackendApplyOutcome::Applied) => {
+                        assert!(rollback.is_err());
+                        assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Open);
+                        assert_eq!(
+                            rails.fixed_power_lnb(FrontendRuntimeId(1)),
+                            Some(LnbRuntimeId(1))
+                        );
+                    }
+                    Some(LnbBackendApplyOutcome::Indeterminate(_)) => {
+                        assert!(rollback.is_err());
+                        assert_eq!(
+                            rails.runtime(1).unwrap().state(),
+                            LnbRuntimeState::Quarantined
+                        );
+                        assert_eq!(
+                            rails.fixed_power_lnb(FrontendRuntimeId(1)),
+                            Some(LnbRuntimeId(1))
+                        );
+                    }
+                }
             }
         }
     }

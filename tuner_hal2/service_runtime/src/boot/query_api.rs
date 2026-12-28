@@ -268,13 +268,6 @@ impl TunerServiceRuntime {
         self.query().has_lnb_id(id)
     }
 
-    pub(crate) fn lnb_for_frontend_id(
-        &self,
-        frontend_id: i32,
-    ) -> Option<crate::registry::LnbRegistryEntry> {
-        self.query().lnb_for_frontend_id(frontend_id)
-    }
-
     pub(crate) fn filter_open_type(&self, filter_id: i32) -> Option<FilterOpenType> {
         self.query().filter_open_type(filter_id)
     }

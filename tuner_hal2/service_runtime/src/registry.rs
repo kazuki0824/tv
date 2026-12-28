@@ -1016,6 +1016,15 @@ impl RuntimeRegistry {
             .retain_fixed_power_lease(frontend_id, lnb_id)
     }
 
+    pub(crate) fn reopen_for_fixed_power_acquisition(
+        &mut self,
+        acquisition: &mut FixedPowerLeaseAcquisition,
+    ) -> Result<(), HalError> {
+        self.lnb_registry
+            .rails
+            .reopen_for_fixed_power_acquisition(acquisition)
+    }
+
     pub(crate) fn rollback_frontend_fixed_power_acquisition(
         &mut self,
         acquisition: FixedPowerLeaseAcquisition,

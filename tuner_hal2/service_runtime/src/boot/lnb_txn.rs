@@ -113,19 +113,6 @@ impl TunerServiceRuntime {
 }
 
 impl<'a> LnbMutationContext<'a> {
-    pub(crate) fn assign_frontend_lnb(
-        &mut self,
-        frontend_id: i32,
-        lnb_id: i32,
-    ) -> Result<(), HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        let lnb_key = LnbRuntimeId(lnb_id);
-        // 割当の検証と確定は同じservice lock内のregistry入口で行う。
-        self.runtime
-            .registry_mut()
-            .commit_lnb_assignment(frontend_key, lnb_key)
-    }
-
     pub(crate) fn prepare_lnb_diseqc(
         &mut self,
         lnb_id: i32,

@@ -1005,10 +1005,8 @@ fn finish_object_close_plan(
     completion: CloseCleanupAttemptCompletion,
     cleanup_report: ObjectCleanupExecutionReport,
 ) -> Result<(), HalError> {
-    let cleanup_result = cleanup_report.clone().into_result();
-    let public_error = cleanup_result
-        .clone()
-        .err()
+    let public_error = cleanup_report
+        .first_error()
         .map(ObjectCloseCleanupFailure::into_error);
     let record_result =
         context.record_object_cleanup_diagnostic_fallback(ObjectCleanupDiagnosticRecord::close(
@@ -1019,7 +1017,7 @@ fn finish_object_close_plan(
         ));
     let runtime = context.runtime();
     let finish_result = match lock_runtime(&runtime) {
-        Ok(mut guard) => finish_object_close_use_case(&mut guard, completion, cleanup_result),
+        Ok(mut guard) => finish_object_close_use_case(&mut guard, completion),
         Err(error) => Err(error),
     };
     match (finish_result, record_result) {

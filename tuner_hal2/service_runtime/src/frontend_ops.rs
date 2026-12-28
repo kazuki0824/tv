@@ -453,7 +453,7 @@ impl FrontendTuneScanTxn {
                         "frontend fixed-power topology changed before rail preparation",
                     ));
                 }
-                let newly_retained = guard
+                let mut newly_retained = guard
                     .registry_mut()
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)?;
                 // 別IDのI/Oはこのendpointの過去の確定値を変更しない。
@@ -481,11 +481,16 @@ impl FrontendTuneScanTxn {
                 if guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
                     lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Closed
                 }) {
-                    if let Err(error) = guard
-                        .registry_mut()
-                        .reopen_lnb(lnb_id)
-                        .map_err(crate::boot::lnb_txn::map_lnb_failure)
-                    {
+                    let reopened = match newly_retained.as_mut() {
+                        Some(acquisition) => guard
+                            .registry_mut()
+                            .reopen_for_fixed_power_acquisition(acquisition),
+                        None => guard
+                            .registry_mut()
+                            .reopen_lnb(lnb_id)
+                            .map_err(crate::boot::lnb_txn::map_lnb_failure),
+                    };
+                    if let Err(error) = reopened {
                         return Err(Self::rollback_new_fixed_power_lease(
                             &mut guard,
                             newly_retained,
@@ -508,20 +513,16 @@ impl FrontendTuneScanTxn {
 
             let completed = prepared.execute(&permit);
             let backend_result = completed.backend_result();
-            let finish_result = TunerServiceRuntime::lock_shared(
+            let mut guard = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
                 "固定給電の完了処理中にservice runtimeのロックが汚染されました",
-            )?
-            .lnb_control_txn()
-            .finish(completed);
+            )?;
+            let finish_result = guard.lnb_control_txn().finish(completed);
             match finish_result {
                 Ok(()) => {
-                    let reservation = TunerServiceRuntime::lock_shared(
-                        runtime.as_ref(),
-                        "reserve fixed-power begin",
-                    )?
-                    .registry_mut()
-                    .reserve_fixed_power_begin(frontend_id)?;
+                    let reservation = guard
+                        .registry_mut()
+                        .reserve_fixed_power_begin(frontend_id)?;
                     Ok(FrontendFixedPowerPreparation {
                         reservation: Some(reservation),
                     })
@@ -532,10 +533,6 @@ impl FrontendTuneScanTxn {
                         maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Rejected(_)
                     ) =>
                 {
-                    let mut guard = TunerServiceRuntime::lock_shared(
-                        runtime.as_ref(),
-                        "固定給電の巻戻し中にservice runtimeのロックが汚染されました",
-                    )?;
                     Err(Self::rollback_new_fixed_power_lease(
                         &mut guard,
                         newly_retained,
@@ -788,12 +785,12 @@ impl FrontendTuneScanTxn {
 }
 
 pub(crate) struct FrontendLnbRelationTxn {
-    frontend_id: i32,
-    lnb_id: i32,
+    frontend_id: FrontendRuntimeId,
+    lnb_id: LnbRuntimeId,
 }
 
 impl FrontendLnbRelationTxn {
-    pub(crate) const fn new(frontend_id: i32, lnb_id: i32) -> Self {
+    pub(crate) const fn new(frontend_id: FrontendRuntimeId, lnb_id: LnbRuntimeId) -> Self {
         Self {
             frontend_id,
             lnb_id,
@@ -802,14 +799,12 @@ impl FrontendLnbRelationTxn {
 
     pub(crate) fn commit(self, runtime: &mut TunerServiceRuntime) -> Result<(), HalError> {
         runtime
-            .lnb_mutation_context()
-            .assign_frontend_lnb(self.frontend_id, self.lnb_id)
+            .registry_mut()
+            .commit_lnb_assignment(self.frontend_id, self.lnb_id)
     }
 
-    pub(crate) fn release(runtime: &mut TunerServiceRuntime, frontend_id: i32) {
-        runtime
-            .registry_mut()
-            .release_lnb_assignment(crate::registry::FrontendRuntimeId(frontend_id));
+    pub(crate) fn release(runtime: &mut TunerServiceRuntime, frontend_id: FrontendRuntimeId) {
+        runtime.registry_mut().release_lnb_assignment(frontend_id);
     }
 }
 
@@ -820,18 +815,19 @@ pub fn set_frontend_lnb_object_use_case(
     lnb_id: i32,
     dispatch: ObjectMethodExecutionToken,
 ) -> Result<(), HalError> {
+    let lnb_id = LnbRuntimeId(lnb_id);
     let (frontend_id, authority) = {
         let guard = TunerServiceRuntime::lock_shared(
             runtime.as_ref(),
             "frontend LNB I/O権限解決中にservice runtimeのロックが汚染されました",
         )?;
         let frontend_entry = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
-        let frontend_id = frontend_entry.id.0;
+        let frontend_id = frontend_entry.id;
         let exported_lnb_id = guard
-            .lnb_for_frontend_id(frontend_id)
+            .registry()
+            .lnb_for_frontend(frontend_id)
             .ok_or(HalError::Unsupported("frontend has no exported LNB"))?
-            .id
-            .0;
+            .id;
         if exported_lnb_id != lnb_id {
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
@@ -840,7 +836,7 @@ pub fn set_frontend_lnb_object_use_case(
         }
         let authority = guard
             .registry()
-            .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
+            .lnb_physical_io_authority(lnb_id)
             .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
         (frontend_id, authority)
     };
@@ -856,7 +852,7 @@ pub fn set_frontend_lnb_object_use_case(
             AidlObjectKind::Frontend,
         )?;
         let current = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
-        if current.id.0 != frontend_id {
+        if current.id != frontend_id {
             return Err(HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
                 "frontend object changed runtime id before LNB assignment",
@@ -1226,12 +1222,24 @@ mod fixed_power_begin_tests {
             LnbRegistryProfile::Px4Device15VOnly,
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
-            for prior_drop in [false, true] {
+            for (prior_drop, prior_closed) in [(false, false), (true, false), (false, true)] {
                 let mut service = shared_power_profile_runtime(profile);
                 let a = LnbRuntimeId(10001);
                 let b = LnbRuntimeId(10002);
                 let frontend = FrontendRuntimeId(1);
                 let object = open_frontend(&mut service, frontend);
+                if prior_closed {
+                    let close = service
+                        .lnb_mutation_context()
+                        .prepare_lnb_lifecycle_close(a.0, LnbLifecycleReason::PublicClose)
+                        .unwrap();
+                    service
+                        .lnb_mutation_context()
+                        .finish_lnb_lifecycle_close(
+                            close.complete_for_test(LnbBackendApplyOutcome::Applied),
+                        )
+                        .unwrap();
+                }
                 if prior_drop {
                     service.record_lnb_drop_leak(a.0).unwrap();
                 } else {
@@ -1392,7 +1400,7 @@ mod fixed_power_begin_tests {
             .registry_mut_for_test()
             .prepare_public_lnb_voltage_apply(peer, target)
             .unwrap();
-        FrontendLnbRelationTxn::release(&mut service, frontend.0);
+        FrontendLnbRelationTxn::release(&mut service, frontend);
         let registry = service.registry_mut_for_test();
         assert_eq!(registry.selected_lnb_for_frontend(frontend), None);
         assert_eq!(registry.lnb_registry().rail_reference_count(own), Some(0));

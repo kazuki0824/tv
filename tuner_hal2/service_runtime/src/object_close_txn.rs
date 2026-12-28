@@ -727,19 +727,39 @@ pub(crate) enum ObjectCloseTxnStateError {
     IdentifierExhausted,
 }
 
-#[must_use = "a started cleanup attempt must be finished against its generation fence"]
 #[derive(Debug, Eq, PartialEq)]
-pub struct CloseCleanupAttemptCompletion {
+struct CloseCleanupAttemptIdentity {
     owner: ObjectDomainCleanupIdentity,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     key: CloseCleanupAttemptKey,
 }
 
+#[must_use = "a started cleanup attempt must be finished against its generation fence"]
+#[derive(Debug)]
+pub struct CloseCleanupAttemptCompletion {
+    identity: CloseCleanupAttemptIdentity,
+    cleanup_result: Result<(), ObjectCloseCleanupFailure>,
+}
+
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(CloseCleanupAttemptCompletion: Clone, Copy);
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(CloseCleanupAuthority: Clone, Copy);
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(ObjectArtifactCleanupCommand: Clone, Copy);
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(ObjectRuntimeCleanupCommand: Clone, Copy);
+#[cfg(test)]
+const _: fn(
+    ObjectRuntimeCleanupCommand,
+    &mut TunerServiceRuntime,
+) -> Result<(), ObjectCloseCleanupFailure> = ObjectRuntimeCleanupCommand::execute;
+
 #[must_use = "the cleanup attempt owns the only authority to perform these side effects"]
 #[derive(Debug, Eq, PartialEq)]
 pub struct ObjectCloseCleanupAttempt {
-    completion: CloseCleanupAttemptCompletion,
+    completion: CloseCleanupAttemptIdentity,
     cascade_entries: Vec<RuntimeObjectEntry>,
     domain_cleanup_step: CleanupStep,
     artifact_cleanup_commands: Vec<ObjectCloseArtifactCleanupCommand>,
@@ -805,7 +825,7 @@ impl ObjectCloseUseCasePlan {
             })
             .collect();
         Ok(ObjectCloseCleanupAttempt {
-            completion: CloseCleanupAttemptCompletion {
+            completion: CloseCleanupAttemptIdentity {
                 owner: authority.owner,
                 object_id: authority.object_id,
                 generation: authority.generation,
@@ -880,7 +900,13 @@ impl ObjectCloseCleanupAttempt {
             )
             .execute_outcome_with(runtime_executor),
         );
-        (completion, report)
+        (
+            CloseCleanupAttemptCompletion {
+                identity: completion,
+                cleanup_result: report.first_error().map_or(Ok(()), Err),
+            },
+            report,
+        )
     }
 }
 
@@ -1670,9 +1696,8 @@ impl ObjectCloseTxn {
     pub fn finish(
         runtime: &mut TunerServiceRuntime,
         completion: CloseCleanupAttemptCompletion,
-        cleanup_result: Result<(), ObjectCloseCleanupFailure>,
     ) -> Result<(), HalError> {
-        finish_object_close_txn(runtime, completion, cleanup_result)
+        finish_object_close_txn(runtime, completion)
     }
 }
 
@@ -1761,16 +1786,18 @@ fn begin_object_close_txn(
 pub fn finish_object_close_use_case(
     runtime: &mut TunerServiceRuntime,
     completion: CloseCleanupAttemptCompletion,
-    cleanup_result: Result<(), ObjectCloseCleanupFailure>,
 ) -> Result<(), HalError> {
-    ObjectCloseTxn::finish(runtime, completion, cleanup_result)
+    ObjectCloseTxn::finish(runtime, completion)
 }
 
 fn finish_object_close_txn(
     runtime: &mut TunerServiceRuntime,
     completion: CloseCleanupAttemptCompletion,
-    cleanup_result: Result<(), ObjectCloseCleanupFailure>,
 ) -> Result<(), HalError> {
+    let CloseCleanupAttemptCompletion {
+        identity: completion,
+        cleanup_result,
+    } = completion;
     if &completion.owner != runtime.object_table().domain_cleanup_identity() {
         return Err(HalError::invalid_state(
             HalInvalidStateKind::InvalidLifecycle,
@@ -2137,8 +2164,24 @@ pub(crate) fn quarantine_object_cascade(
 }
 
 #[cfg(test)]
+fn finish_simulated_close(
+    runtime: &mut TunerServiceRuntime,
+    identity: CloseCleanupAttemptIdentity,
+    cleanup_result: Result<(), ObjectCloseCleanupFailure>,
+) -> Result<(), HalError> {
+    finish_object_close_use_case(
+        runtime,
+        CloseCleanupAttemptCompletion {
+            identity,
+            cleanup_result,
+        },
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::{RuntimeObjectEntry, RuntimeOwnerRelation};
     use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlObjectKind, CommandPlan};
     use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
@@ -2209,7 +2252,7 @@ mod tests {
         let worker_runtime = Arc::clone(&runtime);
         let (finished_tx, finished_rx) = mpsc::channel();
         let runner = Arc::new(
-            move |(entry, completion): (RuntimeObjectEntry, CloseCleanupAttemptCompletion),
+            move |(entry, completion): (RuntimeObjectEntry, CloseCleanupAttemptIdentity),
                   _: _,
                   _: WorkerContext| {
                 {
@@ -2220,7 +2263,7 @@ mod tests {
                     runtime
                         .unregister_public_runtime_for_closed_aidl_entry(&entry)
                         .unwrap();
-                    finish_object_close_use_case(&mut runtime, completion, Ok(())).unwrap();
+                    finish_simulated_close(&mut runtime, completion, Ok(())).unwrap();
                     assert_eq!(
                         runtime
                             .object_table()
@@ -2247,7 +2290,7 @@ mod tests {
         let reaper = WorkerRuntime::start_reaper_queue::<
             (AidlObjectId, AidlObjectGeneration),
             CleanupStep,
-            (RuntimeObjectEntry, CloseCleanupAttemptCompletion),
+            (RuntimeObjectEntry, CloseCleanupAttemptIdentity),
         >(capacity, "product-demux-close-overlap", runner)
         .unwrap();
         let (entry, completion) = {
@@ -2428,7 +2471,7 @@ mod tests {
 
         type CloseJob = (
             RuntimeObjectEntry,
-            Option<CloseCleanupAttemptCompletion>,
+            Option<CloseCleanupAttemptIdentity>,
             AidlMethodCall,
         );
         let (finished_tx, finished_rx) = mpsc::channel();
@@ -2458,12 +2501,9 @@ mod tests {
                             CleanupStep::ReleaseBackend,
                             HalError::cleanup_failed("mixed close test", "backend failure"),
                         );
-                        assert!(finish_object_close_use_case(
-                            &mut runtime,
-                            completion,
-                            Err(failure)
-                        )
-                        .is_err());
+                        assert!(
+                            finish_simulated_close(&mut runtime, completion, Err(failure)).is_err()
+                        );
                         assert_eq!(
                             runtime
                                 .object_table()
@@ -2491,7 +2531,7 @@ mod tests {
                         runtime
                             .unregister_public_runtime_for_closed_aidl_entry(&entry)
                             .unwrap();
-                        finish_object_close_use_case(&mut runtime, completion, Ok(())).unwrap();
+                        finish_simulated_close(&mut runtime, completion, Ok(())).unwrap();
                     }
                     let _ = finished_tx.send((entry.object_id(), entry.generation()));
                     // 失敗時も送信側のdropでworkerを解放する。
@@ -2655,7 +2695,7 @@ mod tests {
                 CleanupStep::ReleaseBackend,
                 HalError::cleanup_failed("record DVR close test", "backend failure"),
             );
-            assert!(finish_object_close_use_case(&mut runtime, completion, Err(failure)).is_err());
+            assert!(finish_simulated_close(&mut runtime, completion, Err(failure)).is_err());
             let admission = reaper.enqueue_reserved(
                 (entry.clone(), None, AidlMethodCall::DvrClose),
                 [(key, CleanupStep::ReleaseBackend)],
@@ -2674,7 +2714,7 @@ mod tests {
             runtime
                 .unregister_public_runtime_for_closed_aidl_entry(&entry)
                 .unwrap();
-            finish_object_close_use_case(&mut runtime, completion, Ok(())).unwrap();
+            finish_simulated_close(&mut runtime, completion, Ok(())).unwrap();
         }
         assert_eq!(saturated.len(), capacity);
         for key in &saturated {
@@ -2969,7 +3009,7 @@ mod tests {
             .registry()
             .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
             .is_empty());
-        finish_object_close_use_case(&mut runtime, first.completion, Ok(()))
+        finish_simulated_close(&mut runtime, first.completion, Ok(()))
             .expect("close所有者が終端を確定する");
         assert_eq!(
             runtime
@@ -3033,7 +3073,7 @@ mod tests {
             crate::RuntimeObjectLifecycle::Closing { .. }
         ));
 
-        let result = finish_object_close_use_case(
+        let result = finish_simulated_close(
             &mut runtime,
             first.completion,
             Err(ObjectCloseCleanupFailure::new(
@@ -3300,13 +3340,13 @@ mod tests {
         let first = begin_filter_close_plan(&mut runtime, 31)
             .begin_cleanup_attempt(&mut runtime)
             .expect("first cleanup attempt starts");
-        let stale_completion = CloseCleanupAttemptCompletion {
+        let stale_completion = CloseCleanupAttemptIdentity {
             owner: first.completion.owner.clone(),
             object_id: first.completion.object_id,
             generation: first.completion.generation,
             key: first.completion.key,
         };
-        let first_result = finish_object_close_use_case(
+        let first_result = finish_simulated_close(
             &mut runtime,
             first.completion,
             Err(ObjectCloseCleanupFailure::new(
@@ -3319,8 +3359,8 @@ mod tests {
         let retry = begin_filter_close_plan(&mut runtime, 31)
             .begin_cleanup_attempt(&mut runtime)
             .expect("retry cleanup attempt starts");
-        assert!(finish_object_close_use_case(&mut runtime, stale_completion, Ok(())).is_err());
-        finish_object_close_use_case(&mut runtime, retry.completion, Ok(()))
+        assert!(finish_simulated_close(&mut runtime, stale_completion, Ok(())).is_err());
+        finish_simulated_close(&mut runtime, retry.completion, Ok(()))
             .expect("current cleanup attempt can finish");
     }
 
@@ -3331,7 +3371,7 @@ mod tests {
         let cleanup_attempt = close_plan
             .begin_cleanup_attempt(&mut runtime)
             .expect("cleanup試行開始が成功する");
-        finish_object_close_use_case(&mut runtime, cleanup_attempt.completion, Ok(()))
+        finish_simulated_close(&mut runtime, cleanup_attempt.completion, Ok(()))
             .expect("filter closeが成功する");
 
         assert!(!ObjectCloseTxn::is_idempotent_complete(
@@ -3352,7 +3392,7 @@ mod tests {
             .expect("cleanup試行開始が成功する");
         let completion = cleanup_attempt.completion;
 
-        finish_object_close_use_case(&mut runtime, completion, Ok(())).expect("finish succeeds");
+        finish_simulated_close(&mut runtime, completion, Ok(())).expect("finish succeeds");
 
         assert_eq!(
             runtime
@@ -3373,7 +3413,7 @@ mod tests {
             .expect("cleanup試行開始が成功する");
         let completion = cleanup_attempt.completion;
 
-        let result = finish_object_close_use_case(
+        let result = finish_simulated_close(
             &mut runtime,
             completion,
             Err(ObjectCloseCleanupFailure::new(
@@ -3551,7 +3591,7 @@ mod frontend_root_reopen_tests {
         let first_attempt = first_close
             .begin_cleanup_attempt(&mut runtime)
             .expect("最初のcleanup試行開始が成功する");
-        crate::finish_object_close_use_case(
+        finish_simulated_close(
             &mut runtime,
             first_attempt.completion,
             Err(crate::ObjectCloseCleanupFailure::new(
@@ -3595,7 +3635,7 @@ mod frontend_root_reopen_tests {
         let retry_attempt = retry_close
             .begin_cleanup_attempt(&mut runtime)
             .expect("retry cleanup試行開始が成功する");
-        crate::finish_object_close_use_case(&mut runtime, retry_attempt.completion, Ok(()))
+        finish_simulated_close(&mut runtime, retry_attempt.completion, Ok(()))
             .expect("既存close ownerがClosedへ到達する");
 
         let reopened = runtime
@@ -3609,7 +3649,7 @@ mod frontend_root_reopen_tests {
         runtime: &Arc<std::sync::Mutex<TunerServiceRuntime>>,
         object: &RuntimeObjectEntry,
         owner_loss: bool,
-    ) -> (CloseCleanupAttemptCompletion, Result<(), HalError>) {
+    ) -> (CloseCleanupAttemptIdentity, Result<(), HalError>) {
         use crate::FrontendWorkerTerminationUseCase;
         use maleicacid_tuner_hal2_device::FrontendWorkerCancelReason;
         let mut attempt = {
@@ -3761,7 +3801,7 @@ mod frontend_root_reopen_tests {
                 AidlApi::LnbSetCallback
             ));
             if let Some(completion) = completion {
-                finish_object_close_use_case(&mut a, completion, Ok(())).unwrap();
+                finish_simulated_close(&mut a, completion, Ok(())).unwrap();
             }
         }
     }
@@ -3840,7 +3880,7 @@ mod frontend_root_reopen_tests {
             assert!(a.registry().demux_runtime(id).is_none());
             assert!(b.registry().demux_runtime(id).is_some());
             if let Some(completion) = completion {
-                finish_object_close_use_case(&mut a, completion, Ok(())).unwrap();
+                finish_simulated_close(&mut a, completion, Ok(())).unwrap();
             } else {
                 a.object_table_mut()
                     .finish_quarantined_cleanup_report(object.object_id(), object.generation(), &[])
@@ -3876,7 +3916,7 @@ mod frontend_root_reopen_tests {
                     HalError::cleanup_failed("close test", "injected cleanup failure"),
                 ))
             };
-            assert!(finish_object_close_use_case(
+            assert!(finish_simulated_close(
                 &mut b.lock().unwrap(),
                 a_completion,
                 if success { Ok(()) } else { failure() },
@@ -3889,8 +3929,7 @@ mod frontend_root_reopen_tests {
                 command,
             )
             .unwrap();
-            finish_object_close_use_case(&mut b.lock().unwrap(), b_attempt.completion, Ok(()))
-                .unwrap();
+            finish_simulated_close(&mut b.lock().unwrap(), b_attempt.completion, Ok(())).unwrap();
             assert_eq!(
                 b.lock()
                     .unwrap()
@@ -3929,7 +3968,7 @@ mod frontend_root_reopen_tests {
             };
             let mut first = issue();
             let old = first.domain_cleanup_commands.pop().unwrap();
-            assert!(finish_object_close_use_case(
+            assert!(finish_simulated_close(
                 &mut runtime.lock().unwrap(),
                 first.completion,
                 Err(ObjectCloseCleanupFailure::new(
@@ -3953,7 +3992,7 @@ mod frontend_root_reopen_tests {
             )
             .unwrap();
             assert!(report.cleanup_result.is_ok());
-            finish_object_close_use_case(&mut runtime.lock().unwrap(), attempt.completion, Ok(()))
+            finish_simulated_close(&mut runtime.lock().unwrap(), attempt.completion, Ok(()))
                 .unwrap();
         }
     }
@@ -3969,7 +4008,7 @@ mod frontend_root_reopen_tests {
                     .unwrap()
             };
             let old = first.domain_cleanup_commands.pop().unwrap();
-            assert!(finish_object_close_use_case(
+            assert!(finish_simulated_close(
                 &mut runtime.lock().unwrap(),
                 first.completion,
                 Err(ObjectCloseCleanupFailure::new(
@@ -4002,7 +4041,7 @@ mod frontend_root_reopen_tests {
                 attempt.domain_cleanup_commands.pop().unwrap(),
             )
             .unwrap();
-            finish_object_close_use_case(&mut runtime.lock().unwrap(), attempt.completion, Ok(()))
+            finish_simulated_close(&mut runtime.lock().unwrap(), attempt.completion, Ok(()))
                 .unwrap();
         }
     }
@@ -4068,7 +4107,7 @@ mod frontend_root_reopen_tests {
             result.unwrap();
             {
                 let mut guard = runtime.lock().unwrap();
-                finish_object_close_use_case(&mut guard, completion, Ok(())).unwrap();
+                finish_simulated_close(&mut guard, completion, Ok(())).unwrap();
                 assert_eq!(
                     guard
                         .object_table()
@@ -4221,7 +4260,7 @@ mod frontend_root_reopen_tests {
                     execute_lnb_close_attempt(&runtime, &object, owner_loss);
                 let error = outcome.expect_err("/dev/null fails actual OFF ioctl");
                 let mut service = runtime.lock().unwrap();
-                assert!(finish_object_close_use_case(
+                assert!(finish_simulated_close(
                     &mut service,
                     completion,
                     Err(ObjectCloseCleanupFailure::new(
@@ -4328,6 +4367,108 @@ mod frontend_root_reopen_tests {
             panic!("fixture has no DVR")
         }
     }
+    const _: fn(
+        ObjectArtifactCleanupCommand,
+        &mut NoDropLeakArtifacts,
+    ) -> ObjectCleanupStepOutcome =
+        ObjectArtifactCleanupCommand::execute_outcome_with::<NoDropLeakArtifacts>;
+    const _: fn(
+        ObjectArtifactCleanupCommand,
+        &mut NoDropLeakArtifacts,
+    ) -> Result<(), ObjectCloseCleanupFailure> =
+        ObjectArtifactCleanupCommand::execute_with::<NoDropLeakArtifacts>;
+    const _: fn(
+        ObjectRuntimeCleanupCommand,
+        &mut DropLeakTestExecutor,
+    ) -> ObjectCleanupStepOutcome =
+        ObjectRuntimeCleanupCommand::execute_outcome_with::<DropLeakTestExecutor>;
+    const _: fn(
+        ObjectCloseUseCasePlan,
+        &mut TunerServiceRuntime,
+    ) -> Result<ObjectCloseCleanupAttempt, HalError> =
+        ObjectCloseUseCasePlan::begin_cleanup_attempt;
+    const _: fn(&mut TunerServiceRuntime, CloseCleanupAttemptCompletion) -> Result<(), HalError> =
+        finish_object_close_use_case;
+
+    #[test]
+    fn close_completion_preserves_its_own_execution_outcome() {
+        use std::sync::{Arc, Mutex};
+        struct RuntimeExecutor {
+            runtime: Arc<Mutex<TunerServiceRuntime>>,
+            fail: bool,
+        }
+        impl ObjectCloseRuntimeExecutor for RuntimeExecutor {
+            fn execute_runtime_cleanup(
+                &mut self,
+                command: ObjectRuntimeCleanupCommand,
+            ) -> Result<(), ObjectCloseCleanupFailure> {
+                if self.fail {
+                    Err(ObjectCloseCleanupFailure::new(
+                        CleanupStep::UnregisterRuntime,
+                        HalError::cleanup_failed("runtime unregister", "injected failure"),
+                    ))
+                } else {
+                    command.execute(&mut self.runtime.lock().unwrap())
+                }
+            }
+        }
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let object = runtime
+            .lock()
+            .unwrap()
+            .root_open_txn()
+            .open_demux_root_object(AidlMethodCall::PublicApi {
+                object: AidlObjectKind::Tuner,
+                api: AidlApi::TunerOpenDemux,
+            })
+            .unwrap();
+        let id = runtime.lock().unwrap().registry().demux_ids()[0];
+        for fail in [true, false] {
+            let attempt = {
+                let mut guard = runtime.lock().unwrap();
+                close_object_use_case(
+                    &mut guard,
+                    object.object_id(),
+                    object.generation(),
+                    AidlObjectKind::Demux,
+                    AidlMethodCall::DemuxClose,
+                )
+                .unwrap()
+                .begin_cleanup_attempt(&mut guard)
+                .unwrap()
+            };
+            let (completion, report) = attempt.execute_cleanup_report_with_executor(
+                &mut RuntimeExecutor {
+                    runtime: Arc::clone(&runtime),
+                    fail,
+                },
+                &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                &mut NoDropLeakArtifacts,
+            );
+            assert_eq!(report.first_error().is_some(), fail);
+            let mut guard = runtime.lock().unwrap();
+            assert_eq!(
+                finish_object_close_use_case(&mut guard, completion).is_err(),
+                fail
+            );
+            assert_eq!(guard.registry().demux_runtime(id).is_some(), fail);
+            assert_eq!(
+                guard
+                    .object_table()
+                    .entry(object.object_id())
+                    .unwrap()
+                    .lifecycle,
+                if fail {
+                    crate::RuntimeObjectLifecycle::CleanupPending {
+                        step: CleanupStep::UnregisterRuntime,
+                    }
+                } else {
+                    crate::RuntimeObjectLifecycle::Closed
+                }
+            );
+        }
+    }
+
     #[test]
     fn frontend_quarantine_plan_reuses_physical_cleanup_and_reopens_only_after_report() {
         use std::sync::{Arc, Mutex};
@@ -4698,7 +4839,7 @@ mod frontend_root_reopen_tests {
                     "owner loss must reach /dev/null OFF, not reject before I/O"
                 );
                 let mut guard = runtime.lock().unwrap();
-                assert!(finish_object_close_use_case(
+                assert!(finish_simulated_close(
                     &mut guard,
                     attempt.completion,
                     Err(ObjectCloseCleanupFailure::new(
@@ -4769,7 +4910,7 @@ mod frontend_root_reopen_tests {
             .cleanup_result
             .unwrap();
             let mut guard = runtime.lock().unwrap();
-            finish_object_close_use_case(&mut guard, attempt.completion, Ok(())).unwrap();
+            finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
             assert_eq!(
                 guard
                     .object_table()
@@ -4904,7 +5045,7 @@ mod frontend_root_reopen_tests {
                     let finish = result.clone().map_err(|error| {
                         ObjectCloseCleanupFailure::new(CleanupStep::ReleaseBackend, error)
                     });
-                    let committed = finish_object_close_use_case(
+                    let committed = finish_simulated_close(
                         &mut runtime.lock().unwrap(),
                         attempt.completion,
                         finish,
@@ -5119,8 +5260,7 @@ mod frontend_root_reopen_tests {
                     .unwrap();
                     let new_object = {
                         let mut guard = runtime.lock().unwrap();
-                        finish_object_close_use_case(&mut guard, attempt.completion, Ok(()))
-                            .unwrap();
+                        finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
                         let lnb = guard.registry().lnb_runtime(a).unwrap();
                         assert_eq!(lnb.state(), LnbRuntimeState::Closed);
                         assert_eq!(lnb.backend_committed_state(), history);
@@ -5197,8 +5337,7 @@ mod frontend_root_reopen_tests {
                         .cleanup_result
                         .unwrap();
                         let mut guard = runtime.lock().unwrap();
-                        finish_object_close_use_case(&mut guard, attempt.completion, Ok(()))
-                            .unwrap();
+                        finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
                         let state = guard.registry().lnb_runtime(a).unwrap();
                         assert_eq!(state.state(), LnbRuntimeState::Quarantined);
                         assert_eq!(state.backend_committed_state(), history);
@@ -5629,8 +5768,7 @@ mod frontend_root_reopen_tests {
                                     prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
                                 )
                                 .unwrap();
-                            finish_object_close_use_case(service, attempt.completion, Ok(()))
-                                .unwrap();
+                            finish_simulated_close(service, attempt.completion, Ok(())).unwrap();
                         };
                         apply(&mut service, 10002, initial);
                         match operation {
@@ -5948,12 +6086,8 @@ mod frontend_root_reopen_tests {
                                         prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
                                     )
                                     .unwrap();
-                                finish_object_close_use_case(
-                                    &mut guard,
-                                    attempt.completion,
-                                    Ok(()),
-                                )
-                                .unwrap();
+                                finish_simulated_close(&mut guard, attempt.completion, Ok(()))
+                                    .unwrap();
                                 let new_peer = guard
                                     .root_open_txn()
                                     .open_lnb_root_object_for_id(b.0, open_method())
