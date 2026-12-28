@@ -5699,10 +5699,15 @@ mod tests {
         let origin = TsInputOrigin::frontend(1);
         let a = [0x70, 0x70, 5, 0xe8, 0x01, 0x10, 0x20, 0x30];
         let b = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
-        for (misses, raw_stop) in [false, true]
-            .into_iter()
-            .flat_map(|misses| [None, Some(73), Some(72)].map(|stop| (misses, stop)))
-        {
+        for (raw_stop, missed) in [None, Some(73), Some(72)].into_iter().flat_map(|stop| {
+            // 直結の既存対照に加え、Raw経由ではCCが一周する停止と新規PUSIへの復帰を確認する。
+            let counts: &[u8] = if stop.is_some() {
+                &[0, 15, 16]
+            } else {
+                &[0, 2]
+            };
+            counts.iter().map(move |&count| (stop, count))
+        }) {
             let mut demux = DemuxRuntime::new(1, 1);
             for id in [73, 74] {
                 demux
@@ -5734,25 +5739,38 @@ mod tests {
             demux.stop_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
             demux
                 .push_ts_packet_from_origin(&exact_pes_ts(0x15, 0, true, false, &prefix_a), origin);
-            if misses {
+            let complete = [&[0], b.as_slice()].concat();
+            let resume_at_start = missed == 15;
+            if missed != 0 {
                 demux.push_ts_packet_from_origin(
                     &exact_pes_ts(0x14, 1, false, false, &a[5..]),
                     origin,
                 );
-                let prefix_b = [&[0], &b[..5]].concat();
-                demux.push_ts_packet_from_origin(
-                    &exact_pes_ts(0x14, 2, true, false, &prefix_b),
-                    origin,
-                );
+                for cc in 2..=missed {
+                    let last_partial = cc == missed && !resume_at_start;
+                    let prefix_b = [&[0], &b[..5]].concat();
+                    let bytes = if last_partial { &prefix_b } else { &complete };
+                    demux.push_ts_packet_from_origin(
+                        &exact_pes_ts(0x14, cc & 0x0f, true, false, bytes),
+                        origin,
+                    );
+                }
             }
             demux.start_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
+            let resume_cc = (missed + 1) & 0x0f;
             let report = demux.push_ts_packet_from_origin(
                 &exact_pes_ts(
                     0x14,
-                    if misses { 3 } else { 1 },
+                    resume_cc,
+                    resume_at_start,
                     false,
-                    false,
-                    if misses { &b[5..] } else { &a[5..] },
+                    if missed == 0 {
+                        &a[5..]
+                    } else if resume_at_start {
+                        &complete
+                    } else {
+                        &b[5..]
+                    },
                 ),
                 origin,
             );
@@ -5769,23 +5787,39 @@ mod tests {
             };
             assert_eq!(
                 delivered(74),
-                Some(if misses { b.as_slice() } else { a.as_slice() })
+                Some(if missed == 0 {
+                    a.as_slice()
+                } else {
+                    b.as_slice()
+                })
             );
+            let expected_stopped = if missed == 0 {
+                a.as_slice()
+            } else if resume_at_start {
+                b.as_slice()
+            } else {
+                &[]
+            };
             assert_eq!(
                 delivered(73),
-                if misses { None } else { Some(a.as_slice()) }
+                (!expected_stopped.is_empty()).then_some(expected_stopped)
             );
             assert_eq!(
                 demux.read_filter_fmq_bytes_for_test(73).unwrap(),
-                if misses { vec![] } else { a.to_vec() }
+                expected_stopped
             );
+            let complete_b_count = usize::from(if resume_at_start {
+                missed
+            } else {
+                missed.saturating_sub(1)
+            });
+            let expected_continuous = [a.to_vec(), b.repeat(complete_b_count)].concat();
             assert_eq!(
                 demux.read_filter_fmq_bytes_for_test(74).unwrap(),
-                if misses { [a, b].concat() } else { a.to_vec() }
+                expected_continuous
             );
-            let complete = [&[0], b.as_slice()].concat();
             let report = demux.push_ts_packet_from_origin(
-                &exact_pes_ts(0x14, if misses { 4 } else { 2 }, true, false, &complete),
+                &exact_pes_ts(0x14, (resume_cc + 1) & 0x0f, true, false, &complete),
                 origin,
             );
             assert!(report.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::SectionPayloadReady {filter_id:73, bytes, ..} if bytes == &b)));
@@ -5860,17 +5894,28 @@ mod tests {
                     &exact_pes_ts(0x101, 0, false, false, &[0x55]),
                     origin,
                 );
-                let middle = exact_pes_ts(0x100, 1, false, false, &[0x55, 0, 0]);
-                if misses {
-                    demux.push_ts_packet_from_origin(&middle, origin);
+                let missed = if !misses {
+                    0
+                } else if raw_stop.is_some() {
+                    16
+                } else {
+                    1
+                };
+                // Raw経由ではCCが一周し、再開時のCC比較だけでは欠落を検出できない条件にする。
+                let mut middle = Vec::new();
+                for cc in 1..=missed {
+                    let bytes: &[u8] = if cc == missed { &[0x55, 0, 0] } else { &[0x55] };
+                    let packet = exact_pes_ts(0x100, cc & 0x0f, false, false, bytes);
+                    middle.push(packet);
+                    demux.push_ts_packet_from_origin(&packet, origin);
                 }
                 if stop_dvr {
                     demux.start_dvr_runtime(75).unwrap();
                 } else {
                     demux.start_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
                 }
-                let suffix =
-                    exact_pes_ts(0x100, if misses { 2 } else { 1 }, false, false, &[1, 0xb3]);
+                let resume_cc = (missed + 1) & 0x0f;
+                let suffix = exact_pes_ts(0x100, resume_cc, false, false, &[1, 0xb3]);
                 let report = demux.push_ts_packet_from_origin(&suffix, origin);
                 let index = |id| {
                     report
@@ -5886,26 +5931,23 @@ mod tests {
                         })
                 };
                 assert_eq!(index(73), if misses { None } else { Some(186) });
-                assert_eq!(index(74), Some(if misses { 374 } else { 186 }));
-                let own = if misses && !separate_dvr {
-                    [prefix, middle, suffix].concat()
-                } else {
+                assert_eq!(index(74), Some(i64::from(missed) * 188 + 186));
+                let continuous = [vec![prefix], middle, vec![suffix]].concat().concat();
+                let own = if separate_dvr {
                     [prefix, suffix].concat()
+                } else {
+                    continuous.clone()
                 };
                 assert_eq!(demux.read_record_dvr_queue_bytes_for_test(75).unwrap(), own);
                 if separate_dvr {
                     assert_eq!(
                         demux.read_record_dvr_queue_bytes_for_test(76).unwrap(),
-                        if misses {
-                            [prefix, middle, suffix].concat()
-                        } else {
-                            [prefix, suffix].concat()
-                        }
+                        continuous
                     );
                 }
                 let complete = exact_pes_ts(
                     0x100,
-                    if misses { 3 } else { 2 },
+                    (resume_cc + 1) & 0x0f,
                     false,
                     false,
                     &[0, 0, 1, 0xb3],
@@ -5921,15 +5963,21 @@ mod tests {
         let origin = TsInputOrigin::frontend(1);
         let a = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
         let b = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xb1, 0xb2, 0xb3];
-        for (misses, raw_stop, sibling) in [false, true].into_iter().flat_map(|misses| {
-            [
-                (None, false),
-                (Some(73), false),
-                (Some(72), false),
-                (Some(71), false),
-                (Some(73), true),
-            ]
-            .map(|(stop, sibling)| (misses, stop, sibling))
+        for (raw_stop, sibling, missed) in [
+            (None, false),
+            (Some(73), false),
+            (Some(72), false),
+            (Some(71), false),
+            (Some(73), true),
+        ]
+        .into_iter()
+        .flat_map(|(stop, sibling)| {
+            let counts: &[u8] = if stop.is_some() {
+                &[0, 15, 16]
+            } else {
+                &[0, 2]
+            };
+            counts.iter().map(move |&count| (stop, sibling, count))
         }) {
             let mut demux = DemuxRuntime::new(1, 1);
             for id in [73, 74] {
@@ -5970,24 +6018,36 @@ mod tests {
             // 無関係PIDと再送は取りこぼしではない。
             demux.push_ts_packet_from_origin(&exact_pes_ts(0x101, 0, true, false, &a), origin);
             demux.push_ts_packet_from_origin(&first, origin);
-            if misses {
+            let resume_at_start = missed == 15;
+            if missed != 0 {
                 demux.push_ts_packet_from_origin(
                     &exact_pes_ts(0x100, 1, false, false, &a[10..]),
                     origin,
                 );
-                demux.push_ts_packet_from_origin(
-                    &exact_pes_ts(0x100, 2, true, false, &b[..10]),
-                    origin,
-                );
+                for cc in 2..=missed {
+                    let last_partial = cc == missed && !resume_at_start;
+                    let bytes = if last_partial { &b[..10] } else { b.as_slice() };
+                    demux.push_ts_packet_from_origin(
+                        &exact_pes_ts(0x100, cc & 0x0f, true, false, bytes),
+                        origin,
+                    );
+                }
             }
             demux.start_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
+            let resume_cc = (missed + 1) & 0x0f;
             let report = demux.push_ts_packet_from_origin(
                 &exact_pes_ts(
                     0x100,
-                    if misses { 3 } else { 1 },
+                    resume_cc,
+                    resume_at_start,
                     false,
-                    false,
-                    if misses { &b[10..] } else { &a[10..] },
+                    if missed == 0 {
+                        &a[10..]
+                    } else if resume_at_start {
+                        b.as_slice()
+                    } else {
+                        &b[10..]
+                    },
                 ),
                 origin,
             );
@@ -6004,22 +6064,39 @@ mod tests {
             };
             assert_eq!(
                 delivered(74),
-                Some(if misses { b.as_slice() } else { a.as_slice() })
+                Some(if missed == 0 {
+                    a.as_slice()
+                } else {
+                    b.as_slice()
+                })
             );
+            let expected_stopped = if missed == 0 {
+                a.as_slice()
+            } else if resume_at_start {
+                b.as_slice()
+            } else {
+                &[]
+            };
             assert_eq!(
                 delivered(73),
-                if misses { None } else { Some(a.as_slice()) }
+                (!expected_stopped.is_empty()).then_some(expected_stopped)
             );
             assert_eq!(
                 demux.read_filter_fmq_bytes_for_test(73).unwrap(),
-                if misses { vec![] } else { a.to_vec() }
+                expected_stopped
             );
+            let complete_b_count = usize::from(if resume_at_start {
+                missed
+            } else {
+                missed.saturating_sub(1)
+            });
+            let expected_continuous = [a.to_vec(), b.repeat(complete_b_count)].concat();
             assert_eq!(
                 demux.read_filter_fmq_bytes_for_test(74).unwrap(),
-                if misses { [a, b].concat() } else { a.to_vec() }
+                expected_continuous
             );
             let recovery = demux.push_ts_packet_from_origin(
-                &exact_pes_ts(0x100, if misses { 4 } else { 2 }, true, false, &b),
+                &exact_pes_ts(0x100, (resume_cc + 1) & 0x0f, true, false, &b),
                 origin,
             );
             assert!(recovery.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::PesPacketReady{filter_id:73,packet,..} if packet.raw_bytes==b)));
