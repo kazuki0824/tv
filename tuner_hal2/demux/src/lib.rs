@@ -2423,6 +2423,111 @@ mod tests {
     }
 
     #[test]
+    fn shared_record_dvr_preserves_each_origin_index_mode_and_real_retransmission() {
+        let origin = TsInputOrigin::frontend(1);
+        let mut demux = DemuxRuntime::new(1, 1);
+        for filter_id in [38, 39] {
+            demux
+                .register_filter(open_filter_runtime_with_queue(
+                    filter_id,
+                    1,
+                    FilterOpenType::TsRecord,
+                    None,
+                ))
+                .unwrap();
+            demux
+                .configure_filter_runtime(
+                    filter_id,
+                    FilterPipelineConfig {
+                        tpid: Some(0x100),
+                        raw: false,
+                        record_index: Some(RecordIndexSettings {
+                            ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                            sc_index_type: RECORD_SC_TYPE_NONE,
+                            sc_index_mask: 0,
+                        }),
+                    },
+                )
+                .unwrap();
+        }
+        demux
+            .register_filter(open_filter_runtime_with_queue(
+                37,
+                1,
+                FilterOpenType::TsRaw,
+                None,
+            ))
+            .unwrap();
+        demux
+            .configure_filter_runtime(
+                37,
+                FilterPipelineConfig {
+                    tpid: Some(0x100),
+                    raw: true,
+                    record_index: None,
+                },
+            )
+            .unwrap();
+        demux.set_filter_source_non_null(39, 37).1.unwrap();
+        demux.start_filter_runtime(37).unwrap();
+        demux.start_filter_runtime(38).unwrap();
+        demux
+            .register_dvr(DemuxRuntime::open_dvr_runtime(
+                40,
+                1,
+                DvrKind::Record,
+                2 * 188,
+                true,
+            ))
+            .unwrap();
+        demux.configure_dvr_runtime(40).unwrap();
+        demux.attach_dvr_filter(40, 38).unwrap();
+        demux.attach_dvr_filter(40, 39).unwrap();
+        demux.start_dvr_runtime(40).unwrap();
+
+        let payload = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
+        let packet = exact_pes_ts(0x100, 0, true, false, &payload);
+        let initial = demux.push_ts_packet_from_origin(&packet, origin);
+        assert!(initial.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::RecordIndex { filter_id:38, data } if data.byte_number == 0)));
+        demux.start_filter_runtime(39).unwrap();
+        // 直結originは再送、後から開始したRaw側originは初回受理。両方の判定を混ぜない。
+        let repeat = demux.push_ts_packet_from_origin(&packet, origin);
+        assert!(!repeat.generated_events.iter().any(|event| matches!(
+            event,
+            PipelineGeneratedEvent::RecordIndex { filter_id: 38, .. }
+        )));
+        assert!(repeat.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::RecordIndex { filter_id:39,data } if data.byte_number == 0)));
+        assert!(!repeat.diagnostics.iter().any(|diagnostic| matches!(
+            diagnostic,
+            PipelineDiagnostic::RecordDvrMirrorOverflow { .. }
+        )));
+
+        let next = exact_pes_ts(0x100, 1, true, false, &payload);
+        let overflow = demux.push_ts_packet_from_origin(&next, origin);
+        for filter_id in [38, 39] {
+            assert!(overflow.diagnostics.iter().any(|d| matches!(d, PipelineDiagnostic::RecordDvrMirrorOverflow { source_filter_id, dvr_id:40,.. } if *source_filter_id == filter_id)));
+        }
+        assert!(overflow
+            .generated_events
+            .iter()
+            .all(|event| !matches!(event, PipelineGeneratedEvent::RecordIndex { .. })));
+        assert_eq!(
+            demux.read_record_dvr_queue_bytes_for_test(40).unwrap(),
+            [packet, packet].concat()
+        );
+
+        let next = exact_pes_ts(0x100, 2, true, false, &payload);
+        let recovery = demux.push_ts_packet_from_origin(&next, origin);
+        for (id, expected) in [(38, 376), (39, 188)] {
+            assert!(recovery.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::RecordIndex { filter_id,data } if *filter_id == id && data.byte_number == expected)));
+        }
+        assert_eq!(
+            demux.read_record_dvr_queue_bytes_for_test(40).unwrap(),
+            next
+        );
+    }
+
+    #[test]
     fn record_index_skips_counter_collision_but_keeps_committed_byte_position() {
         let mut demux = DemuxRuntime::new(1, 1);
         demux
@@ -5829,11 +5934,13 @@ mod tests {
     #[test]
     fn record_index_gap_is_fenced_for_stopped_filter_or_dvr() {
         let origin = TsInputOrigin::frontend(1);
-        for (stop_dvr, raw_stop) in [
-            (false, None),
-            (true, None),
-            (false, Some(73)),
-            (false, Some(72)),
+        for (stop_dvr, raw_stop, separate_dvr) in [
+            (false, None, false),
+            (true, None, true),
+            (false, Some(73), true),
+            (false, Some(72), true),
+            (false, Some(73), false),
+            (false, Some(72), false),
         ] {
             for misses in [false, true] {
                 let mut demux = DemuxRuntime::new(1, 1);
@@ -5865,14 +5972,25 @@ mod tests {
                 if raw_stop.is_some() {
                     connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x100);
                 }
-                let separate_dvr = stop_dvr || raw_stop.is_some();
+                let missed = if !misses {
+                    0
+                } else if raw_stop.is_some() {
+                    16
+                } else {
+                    1
+                };
+                let capacity = if separate_dvr {
+                    8192
+                } else {
+                    (i32::from(missed) + 2) * 188
+                };
                 for id in if separate_dvr { vec![75, 76] } else { vec![75] } {
                     demux
                         .register_dvr(DemuxRuntime::open_dvr_runtime(
                             id,
                             1,
                             DvrKind::Record,
-                            8192,
+                            capacity,
                             true,
                         ))
                         .unwrap();
@@ -5894,13 +6012,6 @@ mod tests {
                     &exact_pes_ts(0x101, 0, false, false, &[0x55]),
                     origin,
                 );
-                let missed = if !misses {
-                    0
-                } else if raw_stop.is_some() {
-                    16
-                } else {
-                    1
-                };
                 // Raw経由ではCCが一周し、再開時のCC比較だけでは欠落を検出できない条件にする。
                 let mut middle = Vec::new();
                 for cc in 1..=missed {
@@ -5917,6 +6028,10 @@ mod tests {
                 let resume_cc = (missed + 1) & 0x0f;
                 let suffix = exact_pes_ts(0x100, resume_cc, false, false, &[1, 0xb3]);
                 let report = demux.push_ts_packet_from_origin(&suffix, origin);
+                assert!(!report.diagnostics.iter().any(|diagnostic| matches!(
+                    diagnostic,
+                    PipelineDiagnostic::RecordDvrMirrorOverflow { .. }
+                )));
                 let index = |id| {
                     report
                         .generated_events
@@ -5954,6 +6069,7 @@ mod tests {
                 );
                 let report = demux.push_ts_packet_from_origin(&complete, origin);
                 assert!(report.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::RecordIndex {filter_id:73,data} if data.sc_index_mask_bits==1<<3 && data.byte_number==560)));
+                assert!(report.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::RecordIndex {filter_id:74,data} if data.sc_index_mask_bits==1<<3 && data.byte_number==i64::from(missed)*188+560)));
             }
         }
     }

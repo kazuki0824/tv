@@ -5674,6 +5674,13 @@ impl DemuxRuntime {
             })
             .collect();
         for filter_id in ready_filter_ids {
+            // 前のgate異常が下流のlifecycleを変更した場合も現在の状態を確認する。
+            if !self.filters.get(&filter_id).is_some_and(|filter| {
+                filter.state().is_started()
+                    && filter.delivery_readiness() == FilterDelayReadiness::Ready
+            }) {
+                continue;
+            }
             let pending = self
                 .filter_producer_gates
                 .get(&filter_id)
