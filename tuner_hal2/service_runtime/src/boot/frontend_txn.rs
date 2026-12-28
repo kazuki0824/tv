@@ -15,7 +15,7 @@ use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCas
 use crate::frontend_worker_txn::{
     record_reaped_frontend_operation_failure, take_registry_completed_fixture,
 };
-use maleicacid_tuner_hal2_common::FrontendScanRequest;
+use maleicacid_tuner_hal2_common::{FrontendRuntimeId, FrontendScanRequest};
 use maleicacid_tuner_hal2_demux::{
     DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest,
 };
@@ -1039,7 +1039,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn has_uncollected_frontend_cleanup(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: Option<FrontendWorkerKind>,
     ) -> bool {
         self.runtime
@@ -1049,7 +1049,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn has_frontend_cleanup_obligations(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         proven_generation: Option<u64>,
     ) -> bool {
         self.runtime

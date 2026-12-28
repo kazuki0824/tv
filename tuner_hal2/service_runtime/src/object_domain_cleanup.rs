@@ -3,7 +3,7 @@ use std::sync::Arc;
 use maleicacid_tuner_hal2_common::HalError;
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
 
-use crate::object_close_txn::CloseCleanupAttemptKey;
+use crate::object_close_txn::{CloseCleanupAttemptKey, ObjectCleanupExecutionFence};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObjectDomainCleanupKind {
@@ -60,12 +60,11 @@ impl Eq for ObjectDomainCleanupIdentity {}
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
 pub struct ObjectDomainCleanupCommand {
-    owner: ObjectDomainCleanupIdentity,
+    fence: ObjectCleanupExecutionFence,
     object_kind: AidlObjectKind,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     cleanup_kind: ObjectDomainCleanupKind,
-    close_attempt: Option<(AidlObjectId, AidlObjectGeneration, CloseCleanupAttemptKey)>,
 }
 
 #[cfg(test)]
@@ -80,12 +79,11 @@ impl ObjectDomainCleanupCommand {
         cleanup_kind: ObjectDomainCleanupKind,
     ) -> Self {
         Self {
-            owner: table.domain_cleanup_identity().clone(),
+            fence: ObjectCleanupExecutionFence::new(table, object_id, generation, None),
             object_kind,
             object_id,
             generation,
             cleanup_kind,
-            close_attempt: None,
         }
     }
 
@@ -97,23 +95,22 @@ impl ObjectDomainCleanupCommand {
         cleanup_kind: ObjectDomainCleanupKind,
         close_attempt: (AidlObjectId, AidlObjectGeneration, CloseCleanupAttemptKey),
     ) -> Self {
-        let mut command = Self::new(table, object_kind, object_id, generation, cleanup_kind);
-        command.close_attempt = Some(close_attempt);
-        command
+        let (root_id, root_generation, attempt) = close_attempt;
+        Self {
+            fence: ObjectCleanupExecutionFence::new(table, root_id, root_generation, Some(attempt)),
+            object_kind,
+            object_id,
+            generation,
+            cleanup_kind,
+        }
     }
 
-    pub(crate) fn is_current_close_attempt(
-        &self,
-        table: &crate::object_table::RuntimeObjectTable,
-    ) -> bool {
-        self.is_issued_by(table)
-            && self.close_attempt.is_some_and(|(id, generation, attempt)| {
-                table.close_cleanup_attempt_is_current(id, generation, attempt)
-            })
-    }
-
-    pub(crate) fn is_issued_by(&self, table: &crate::object_table::RuntimeObjectTable) -> bool {
-        &self.owner == table.domain_cleanup_identity()
+    pub(crate) fn is_current(&self, table: &crate::object_table::RuntimeObjectTable) -> bool {
+        let close_kind = matches!(
+            self.cleanup_kind,
+            ObjectDomainCleanupKind::Frontend | ObjectDomainCleanupKind::Lnb
+        );
+        self.fence.is_close_attempt() == close_kind && self.fence.is_current(table)
     }
 
     pub fn object_kind(&self) -> AidlObjectKind {

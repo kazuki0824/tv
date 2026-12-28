@@ -28,7 +28,7 @@ use crate::{RuntimeObjectEntry, TunerServiceRuntime};
 /// 既存の実行中試行または隔離報告待ちを副作用の直前に照合するための識別情報。
 /// 新たな回収義務・権限を発行するものではない。
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ObjectCleanupExecutionFence {
+pub(crate) struct ObjectCleanupExecutionFence {
     owner: ObjectDomainCleanupIdentity,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
@@ -36,13 +36,26 @@ struct ObjectCleanupExecutionFence {
 }
 
 impl ObjectCleanupExecutionFence {
-    fn validate(
-        &self,
-        runtime: &TunerServiceRuntime,
-        step: CleanupStep,
-    ) -> Result<(), ObjectCloseCleanupFailure> {
-        let table = runtime.object_table();
-        let current = &self.owner == table.domain_cleanup_identity()
+    pub(crate) fn new(
+        table: &crate::object_table::RuntimeObjectTable,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        close_attempt: Option<CloseCleanupAttemptKey>,
+    ) -> Self {
+        Self {
+            owner: table.domain_cleanup_identity().clone(),
+            object_id,
+            generation,
+            close_attempt,
+        }
+    }
+
+    pub(crate) fn is_close_attempt(&self) -> bool {
+        self.close_attempt.is_some()
+    }
+
+    pub(crate) fn is_current(&self, table: &crate::object_table::RuntimeObjectTable) -> bool {
+        &self.owner == table.domain_cleanup_identity()
             && match self.close_attempt {
                 Some(attempt) => {
                     table.close_cleanup_attempt_is_current(self.object_id, self.generation, attempt)
@@ -51,7 +64,15 @@ impl ObjectCleanupExecutionFence {
                     table.quarantine_cleanup_is_supervised(self.object_id, self.generation)
                         == Some(false)
                 }
-            };
+            }
+    }
+
+    fn validate(
+        &self,
+        runtime: &TunerServiceRuntime,
+        step: CleanupStep,
+    ) -> Result<(), ObjectCloseCleanupFailure> {
+        let current = self.is_current(runtime.object_table());
         if !current {
             return Err(ObjectCloseCleanupFailure::new(
                 step,
@@ -5444,7 +5465,7 @@ mod frontend_root_reopen_tests {
             );
             assert!(guard
                 .frontend_txn()
-                .has_uncollected_frontend_cleanup(peer.0, None));
+                .has_uncollected_frontend_cleanup(peer, None));
             #[cfg(feature = "test-px4-session")]
             if let Some(fd) = &fd {
                 assert!(fd.has_active_worker().unwrap());
@@ -5565,7 +5586,7 @@ mod frontend_root_reopen_tests {
             );
             assert!(guard
                 .frontend_txn()
-                .has_uncollected_frontend_cleanup(peer.0, None));
+                .has_uncollected_frontend_cleanup(peer, None));
             #[cfg(feature = "test-px4-session")]
             if let Some(fd) = &shared_fd {
                 assert!(fd.has_active_worker().unwrap());
@@ -6668,7 +6689,7 @@ mod frontend_root_reopen_tests {
             assert!(resolve(&a, &b_command).is_err());
             assert!(resolve(&b, &a_command).is_err());
             a.object_table_mut().clear();
-            assert!(!a_command.is_issued_by(a.object_table()));
+            assert!(!a_command.is_current(a.object_table()));
         }
     }
 

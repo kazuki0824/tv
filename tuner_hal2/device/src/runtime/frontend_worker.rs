@@ -7,7 +7,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use maleicacid_tuner_hal2_common::{FrontendTuneRequest, HalError, HalInternalKind};
+use maleicacid_tuner_hal2_common::{
+    FrontendRuntimeId, FrontendTuneRequest, HalError, HalInternalKind,
+};
 use maleicacid_tuner_hal2_common::{PoisonTrackedMutex, RuntimeLockKind};
 use maleicacid_tuner_hal2_control_core::{
     WorkerCleanupAuthority, WorkerCleanupProgress, WorkerCleanupRun, WorkerContext, WorkerExit,
@@ -912,11 +914,12 @@ impl FrontendWorkerRegistry {
     /// 未回収の所有権を参照するだけで、サービス状態ロック下のjoinは行わない。
     pub fn has_uncollected_frontend_cleanup(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: Option<FrontendWorkerKind>,
     ) -> bool {
         let matches = |key: &FrontendWorkerKey| {
-            key.frontend_id == frontend_id && kind.map_or(true, |kind| key.kind == kind)
+            FrontendRuntimeId(key.frontend_id) == frontend_id
+                && kind.map_or(true, |kind| key.kind == kind)
         };
         self.cleanup
             .iter()
@@ -936,19 +939,17 @@ impl FrontendWorkerRegistry {
 
     pub fn has_frontend_cleanup_obligations(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         proven_generation: Option<u64>,
     ) -> bool {
         // detached/隔離回収義務はいかなる世代の証跡でも上書きしない。
-        if self
-            .cleanup
-            .iter()
-            .any(|(key, _, owner)| key.frontend_id == frontend_id && owner.is_pending())
-        {
+        if self.cleanup.iter().any(|(key, _, owner)| {
+            FrontendRuntimeId(key.frontend_id) == frontend_id && owner.is_pending()
+        }) {
             return true;
         }
         self.slots.iter().any(|(key, slot)| {
-            if key.frontend_id != frontend_id {
+            if FrontendRuntimeId(key.frontend_id) != frontend_id {
                 return false;
             }
             if slot.quarantined_live_pump.get().is_some() {

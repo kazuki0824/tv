@@ -17,8 +17,8 @@ use crate::worker_runtime::{
 };
 use crate::{
     frontend_ops::{
-        FrontendOperationEvent, FrontendTuneScanTxn, FrontendWorkerTerminalEvent,
-        FrontendWorkerTerminalEventAcceptance,
+        FrontendFixedPowerPreparation, FrontendOperationEvent, FrontendTuneScanTxn,
+        FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
     },
     object_lifecycle::{aidl_frontend_public_runtime_id_for_domain_cleanup, aidl_object_live},
     object_method_use_case::ObjectMethodExecutionToken,
@@ -26,8 +26,9 @@ use crate::{
 };
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, FirstErrorCollector, FrontendBackendKind, FrontendDevicePath,
-    FrontendIsdbtPartialReceptionRequirement, FrontendScanMode, FrontendScanRequest,
-    FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind, HalInvalidStateKind,
+    FrontendIsdbtPartialReceptionRequirement, FrontendRuntimeId, FrontendScanMode,
+    FrontendScanRequest, FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind,
+    HalInvalidStateKind,
 };
 #[cfg(test)]
 use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
@@ -4313,7 +4314,7 @@ mod px4_stop_before_join_tests {
             let mut guard = runtime.lock().unwrap();
             assert!(!guard
                 .frontend_txn()
-                .has_frontend_cleanup_obligations(frontend_id.0, None));
+                .has_frontend_cleanup_obligations(frontend_id, None));
             let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
             assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
             assert_eq!(lnb.registry_state(), original);
@@ -6733,6 +6734,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
     scan_mode: FrontendScanMode,
     scan_notifier: FrontendScanNotifier,
     dispatch: ObjectMethodExecutionToken,
+    fixed_power: &mut Option<FrontendFixedPowerPreparation>,
 ) -> Result<(), HalError> {
     let reaper = ensure_frontend_worker_reaper(&runtime)?;
     let request = request.normalized_for_non_blind_operation();
@@ -6745,13 +6747,64 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
     )?;
     let (frontend_id, _) =
         resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
-    if reaper.has_pending_frontend(frontend_id)? {
-        let budget = Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
+    let (entry, candidates, scan_request, frontend_snapshot, is_locked_continuation) = loop {
+        if reaper.has_pending_frontend(frontend_id)? {
+            let budget =
+                Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
+            drop(guard);
+            reaper.wait_until_frontend_released(frontend_id, budget)?;
+            guard = lock_runtime(
+                &runtime,
+                "frontend reaper受付待機後にservice runtime lockが汚染されています",
+            )?;
+            ensure_frontend_object_still_live(&guard, object_id, object_generation)?;
+            let (revalidated_frontend_id, _) =
+                resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
+            if revalidated_frontend_id != frontend_id {
+                return Err(HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "worker reaper完了待機中にfrontend endpointが変更されました",
+                ));
+            }
+            if reaper.has_pending_frontend(frontend_id)? {
+                return Err(HalError::cleanup_failed(
+                    "frontend worker reaperの受付",
+                    "runtime再取得中に新しいfrontend reaper ownershipが開始されました",
+                ));
+            }
+        }
+        let entry = guard.validate_frontend_request_for_id(frontend_id, &request)?;
+        let candidates = guard.scan_candidates_for_frontend_entry(&entry, &request, scan_mode)?;
+        let scan_request = (scan_mode, request.clone());
+        let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
+        let is_locked_continuation =
+            frontend_snapshot
+                .scan_session
+                .as_ref()
+                .is_some_and(|session| {
+                    session.phase() == FrontendScanPhase::LockedReported
+                        && session.generation() == frontend_snapshot.generation
+                        && session.scan_request() == &scan_request
+                });
+        // 継続ENDは物理探索を行わない。現世代の判定からfenceまで状態ロックを維持する。
+        if is_locked_continuation || fixed_power.is_some() {
+            break (
+                entry,
+                candidates,
+                scan_request,
+                frontend_snapshot,
+                is_locked_continuation,
+            );
+        }
         drop(guard);
-        reaper.wait_until_frontend_released(frontend_id, budget)?;
+        *fixed_power = Some(FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+            &runtime,
+            object_id,
+            object_generation,
+        )?);
         guard = lock_runtime(
             &runtime,
-            "frontend reaper受付待機後にservice runtime lockが汚染されています",
+            "frontend scan power preparation runtime lock poisoned",
         )?;
         ensure_frontend_object_still_live(&guard, object_id, object_generation)?;
         let (revalidated_frontend_id, _) =
@@ -6759,28 +6812,10 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
         if revalidated_frontend_id != frontend_id {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
-                "worker reaper完了待機中にfrontend endpointが変更されました",
+                "frontend endpoint changed during scan power preparation",
             ));
         }
-        if reaper.has_pending_frontend(frontend_id)? {
-            return Err(HalError::cleanup_failed(
-                "frontend worker reaperの受付",
-                "runtime再取得中に新しいfrontend reaper ownershipが開始されました",
-            ));
-        }
-    }
-    let entry = guard.validate_frontend_request_for_id(frontend_id, &request)?;
-    let candidates = guard.scan_candidates_for_frontend_entry(&entry, &request, scan_mode)?;
-    let scan_request = (scan_mode, request);
-    let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
-    let is_locked_continuation = frontend_snapshot
-        .scan_session
-        .as_ref()
-        .is_some_and(|session| {
-            session.phase() == FrontendScanPhase::LockedReported
-                && session.generation() == frontend_snapshot.generation
-                && session.scan_request() == &scan_request
-        });
+    };
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let generation = guard
         .frontend_txn()
@@ -7295,7 +7330,7 @@ fn stop_frontend_object_without_join(
         if other_operation_current
             || guard
                 .frontend_txn()
-                .has_uncollected_frontend_cleanup(frontend_id, Some(other_kind))
+                .has_uncollected_frontend_cleanup(FrontendRuntimeId(frontend_id), Some(other_kind))
         {
             return Ok(());
         }
@@ -8062,6 +8097,7 @@ mod scan_contract_tests {
                         FrontendScanMode::Auto,
                         Arc::new(|_, _, _| Ok(())),
                         token,
+                        &mut None,
                     ),
                 },
             );
@@ -8705,7 +8741,7 @@ mod scan_contract_tests {
                     );
                     assert!(!guard
                         .frontend_txn()
-                        .has_uncollected_frontend_cleanup(frontend_id, None));
+                        .has_uncollected_frontend_cleanup(FrontendRuntimeId(frontend_id), None));
                 }
                 stop_operation_for_test(&runtime, object_id, object_generation, stop_kind.unwrap())
                     .unwrap();
@@ -11333,7 +11369,7 @@ mod scan_contract_tests {
                         .lock()
                         .unwrap()
                         .frontend_txn()
-                        .has_uncollected_frontend_cleanup(frontend_id.0, Some(old_kind)));
+                        .has_uncollected_frontend_cleanup(frontend_id, Some(old_kind)));
                     assert_eq!(
                         reaper.pending_state(frontend_id.0, replacement).unwrap(),
                         FrontendWorkerReaperPendingState::NotPending
@@ -11345,7 +11381,7 @@ mod scan_contract_tests {
                 assert_eq!(
                     guard
                         .frontend_txn()
-                        .has_uncollected_frontend_cleanup(frontend_id.0, Some(old_kind)),
+                        .has_uncollected_frontend_cleanup(frontend_id, Some(old_kind)),
                     cleanup_failed
                 );
                 assert!(!guard.failure_state().snapshot().service_critical);
@@ -11381,14 +11417,26 @@ mod scan_contract_tests {
     #[test]
     fn stopped_locked_scan_does_not_continue_the_old_session() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
-        use crate::object_method_use_case::ObjectMethodUseCase;
-        use crate::registry::LnbRegistryProfile;
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_domain_request::{
             AidlApi, AidlMethodCall, FrontendSettingsRequest,
         };
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
 
-        for stopped in [false, true] {
-            let mut service = runtime_with_lnb(LnbRegistryProfile::NoPower);
+        for (stopped, voltage) in [
+            (false, None),
+            (true, None),
+            (false, Some(LnbVoltageRequest::Voltage15V)),
+            (false, Some(LnbVoltageRequest::Voltage11V)),
+            (true, Some(LnbVoltageRequest::Voltage11V)),
+        ] {
+            let mut service = runtime_with_lnb(if voltage.is_some() {
+                LnbRegistryProfile::EarthPt1FixedLnb
+            } else {
+                LnbRegistryProfile::NoPower
+            });
             let object = service
                 .root_open_txn()
                 .open_frontend_root_object_for_id(
@@ -11403,8 +11451,9 @@ mod scan_contract_tests {
                 system: FrontendSystem::IsdbS,
                 frequency: 1_049_480_000,
                 end_frequency: None,
-                stream_id: None,
-                stream_id_kind: None,
+                stream_id: voltage.map(|_| 0x4010),
+                stream_id_kind: voltage
+                    .map(|_| maleicacid_tuner_hal2_common::FrontendStreamIdKind::AbsoluteStreamId),
                 bandwidth_hz: None,
                 symbol_rate: Some(28_860_000),
                 isdbt_layer_settings: Vec::new(),
@@ -11428,7 +11477,45 @@ mod scan_contract_tests {
                     .unwrap();
                 generation
             };
+            let lnb_id = LnbRuntimeId(10001);
+            if voltage.is_some() {
+                service
+                    .registry_mut_for_test()
+                    .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), lnb_id)
+                    .unwrap();
+                let initial = service
+                    .lnb_control_txn()
+                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+            }
             let runtime = Arc::new(Mutex::new(service));
+            if let Some(voltage) = voltage {
+                FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    &runtime,
+                    FrontendRuntimeId(1),
+                    generation,
+                )
+                .unwrap();
+                let mut guard = runtime.lock().unwrap();
+                assert_eq!(
+                    guard
+                        .registry()
+                        .frontend_fixed_power_lnb(FrontendRuntimeId(1)),
+                    None
+                );
+                let apply = guard
+                    .lnb_control_txn()
+                    .prepare_voltage(lnb_id.0, voltage)
+                    .unwrap();
+                guard
+                    .lnb_control_txn()
+                    .finish(apply.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+            }
             if stopped {
                 stop_operation_for_test(
                     &runtime,
@@ -11449,7 +11536,7 @@ mod scan_contract_tests {
                 );
             }
             let (notified, notifications) = mpsc::channel();
-            ObjectMethodUseCase::execute_shared_after_live(
+            let result = ObjectMethodUseCase::execute_shared_after_live(
                 &runtime,
                 object.object_id(),
                 object.generation(),
@@ -11458,7 +11545,7 @@ mod scan_contract_tests {
                     Ok::<_, HalError>((
                         AidlMethodCall::FrontendScan(request.clone()),
                         FrontendSettingsRequest {
-                            request,
+                            request: request.clone(),
                             requested_settings: Vec::new(),
                         },
                     ))
@@ -11477,8 +11564,18 @@ mod scan_contract_tests {
                         token,
                     )
                 },
-            )
-            .unwrap();
+            );
+            if stopped && voltage == Some(LnbVoltageRequest::Voltage11V) {
+                assert!(matches!(
+                    result,
+                    Err(ObjectMethodUseCaseBuildError::Runtime(
+                        HalError::InvalidState { .. }
+                    ))
+                ));
+                assert!(notifications.try_recv().is_err());
+                continue;
+            }
+            result.unwrap();
             if stopped {
                 // 実装上の停止で失効したLOCKEDでは即時ENDにならず、新世代の走査を開始する。
                 // /dev/nullで物理選局は成立しないが、旧sessionの継続とは区別できる。
@@ -11505,6 +11602,83 @@ mod scan_contract_tests {
                     notifications.recv_timeout(Duration::from_secs(1)).unwrap(),
                     FrontendScanNotification::End
                 );
+                if let Some(voltage) = voltage {
+                    let guard = runtime.lock().unwrap();
+                    let snapshot = guard.query().frontend_runtime_snapshot(1).unwrap();
+                    assert_eq!(snapshot.generation, generation + 1);
+                    assert_eq!(
+                        snapshot.scan_session.unwrap().phase(),
+                        FrontendScanPhase::Completed
+                    );
+                    assert_eq!(
+                        guard
+                            .registry()
+                            .frontend_fixed_power_lnb(FrontendRuntimeId(1)),
+                        None
+                    );
+                    let expected = if voltage == LnbVoltageRequest::Voltage11V {
+                        LnbVoltage::Voltage11V
+                    } else {
+                        LnbVoltage::Voltage15V
+                    };
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(lnb_id),
+                        Some(expected)
+                    );
+                    drop(guard);
+                    if voltage == LnbVoltageRequest::Voltage11V {
+                        for kind in [FrontendWorkerKind::Scan, FrontendWorkerKind::Tune] {
+                            let result = ObjectMethodUseCase::execute_shared_after_live(
+                                &runtime,
+                                object.object_id(),
+                                object.generation(),
+                                AidlObjectKind::Frontend,
+                                || {
+                                    Ok::<_, HalError>((
+                                        match kind {
+                                            FrontendWorkerKind::Scan => {
+                                                AidlMethodCall::FrontendScan(request.clone())
+                                            }
+                                            FrontendWorkerKind::Tune => {
+                                                AidlMethodCall::FrontendTune(request.clone())
+                                            }
+                                        },
+                                        FrontendSettingsRequest {
+                                            request: request.clone(),
+                                            requested_settings: Vec::new(),
+                                        },
+                                    ))
+                                },
+                                |shared, token, request| match kind {
+                                    FrontendWorkerKind::Scan => FrontendTuneScanTxn::begin_scan(
+                                        shared,
+                                        object.object_id(),
+                                        object.generation(),
+                                        request,
+                                        FrontendScanMode::Auto,
+                                        Arc::new(|_, _, _| panic!("unexpected scan notification")),
+                                        token,
+                                    ),
+                                    FrontendWorkerKind::Tune => FrontendTuneScanTxn::begin_tune(
+                                        shared,
+                                        object.object_id(),
+                                        object.generation(),
+                                        request,
+                                        kind,
+                                        Arc::new(|_, _, _| panic!("unexpected tune notification")),
+                                        token,
+                                    ),
+                                },
+                            );
+                            assert!(matches!(
+                                result,
+                                Err(ObjectMethodUseCaseBuildError::Runtime(
+                                    HalError::InvalidState { .. }
+                                ))
+                            ));
+                        }
+                    }
+                }
             }
         }
     }

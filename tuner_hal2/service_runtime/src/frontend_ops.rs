@@ -171,7 +171,7 @@ pub struct FrontendTuneScanTxn;
 
 #[derive(Debug)]
 #[must_use = "frontend固定電源の準備値は完了またはrollbackで消費する必要があります"]
-struct FrontendFixedPowerPreparation {
+pub(crate) struct FrontendFixedPowerPreparation {
     reservation: Option<FixedPowerBeginReservation>,
 }
 
@@ -232,8 +232,7 @@ impl FrontendTuneScanTxn {
             &converted,
             Some(scan_mode),
         )?;
-        let fixed_power =
-            Self::ensure_frontend_fixed_power_for_object(&runtime, object_id, object_generation)?;
+        let mut fixed_power = None;
         let result = start_frontend_backend_scan_session_worker(
             std::sync::Arc::clone(&runtime),
             object_id,
@@ -242,8 +241,14 @@ impl FrontendTuneScanTxn {
             scan_mode,
             notifier,
             dispatch,
+            &mut fixed_power,
         );
-        Self::finish_fixed_power_after_begin(&runtime, fixed_power, result)
+        match fixed_power {
+            Some(preparation) => {
+                Self::finish_fixed_power_after_begin(&runtime, preparation, result)
+            }
+            None => result,
+        }
     }
 
     pub fn stop_tune(
@@ -409,7 +414,7 @@ impl FrontendTuneScanTxn {
         }
     }
 
-    fn ensure_frontend_fixed_power_for_object(
+    pub(crate) fn ensure_frontend_fixed_power_for_object(
         runtime: &SharedFrontendRuntime,
         object_id: AidlObjectId,
         object_generation: AidlObjectGeneration,
@@ -621,7 +626,7 @@ impl FrontendTuneScanTxn {
                 };
                 if guard
                     .frontend_txn()
-                    .has_frontend_cleanup_obligations(frontend_id.0, proven_generation)
+                    .has_frontend_cleanup_obligations(frontend_id, proven_generation)
                 {
                     return match release {
                         FixedPowerRelease::Close => Err(HalError::cleanup_failed(
