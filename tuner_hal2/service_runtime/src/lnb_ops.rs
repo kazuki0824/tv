@@ -1827,7 +1827,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             service.set_frontend_lnb(frontend.0, lnb.0).unwrap();
             let entry = service
                 .root_open_txn()
-                .open_lnb_root_object_for_id(
+                .open_lnb_root_object_for_id_committed_for_test(
                     lnb.0,
                     AidlMethodCall::PublicApi {
                         object: AidlObjectKind::Tuner,
