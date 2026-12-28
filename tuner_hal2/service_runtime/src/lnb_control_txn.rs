@@ -144,8 +144,9 @@ impl LnbControlTxn<'_> {
         request: LnbToneRequest,
     ) -> Result<PreparedLnbControlTxn, HalError> {
         let lnb_key = LnbRuntimeId(lnb_id);
+        let tone = validate_tone_for_profile(request)?;
         let mut candidate = self.current_state(lnb_key)?;
-        candidate.tone = validate_tone_for_profile(request)?;
+        candidate.tone = tone;
         self.prepare_candidate(lnb_key, candidate, ApplyOrigin::Internal)
     }
 
@@ -155,8 +156,9 @@ impl LnbControlTxn<'_> {
         request: LnbSetSatellitePositionRequest,
     ) -> Result<PreparedLnbControlTxn, HalError> {
         let lnb_key = LnbRuntimeId(lnb_id);
+        let position = validate_position_for_profile(request)?;
         let mut candidate = self.current_state(lnb_key)?;
-        candidate.satellite_position = validate_position_for_profile(request)?;
+        candidate.satellite_position = position;
         self.prepare_candidate(lnb_key, candidate, ApplyOrigin::Internal)
     }
 

@@ -115,6 +115,12 @@ impl Px4ControlFd {
         Ok(worker)
     }
 
+    /// host試験で物理openだけを置き換え、実際の共有FDのworker寿命を保持する。
+    #[cfg(feature = "test-px4-session")]
+    pub fn retain_worker_for_test(&self, file: File) -> Result<impl core::fmt::Debug, HalError> {
+        self.open_worker(|| Ok(file))
+    }
+
     pub fn has_active_worker(&self) -> Result<bool, HalError> {
         Ok(self.lock()?.worker.upgrade().is_some())
     }

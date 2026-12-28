@@ -1793,7 +1793,7 @@ mod fixed_power_begin_tests {
                 // Aはcloseしていないので古いendpoint確定値は残る。BのOFF後は
                 // tone/position候補も現在の需要なしから導出し、15Vを復活させない。
                 let mut guard = runtime.lock().unwrap();
-                let prepared = if position {
+                let result = if position {
                     guard.lnb_control_txn().prepare_satellite_position(
                         lnb_id.0,
                         maleicacid_tuner_hal2_domain_request::LnbSetSatellitePositionRequest {
@@ -1805,15 +1805,14 @@ mod fixed_power_begin_tests {
                         lnb_id.0,
                         maleicacid_tuner_hal2_domain_request::LnbToneRequest::None,
                     )
-                }
-                .unwrap();
-                guard
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                };
+                assert!(matches!(result, Err(HalError::Unsupported(_))));
                 let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
                 assert_eq!(lnb.registry_state().voltage, LnbVoltage::None);
-                assert_eq!(lnb.backend_committed_state().voltage, LnbVoltage::None);
+                assert_eq!(
+                    lnb.backend_committed_state().voltage,
+                    LnbVoltage::Voltage15V
+                );
                 assert!(!lnb.has_public_voltage_demand());
                 continue;
             }

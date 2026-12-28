@@ -248,7 +248,7 @@ impl<'a> LnbMutationContext<'a> {
                     .registry()
                     .frontend_runtime(frontend_id)
                     .and_then(|frontend| frontend.px4_control_fd());
-                if let Some(control_fd) = control_fd {
+                if let Some(control_fd) = control_fd.filter(|_| physical_recovery) {
                     if control_fd.has_active_worker()? {
                         return Err(HalError::invalid_state(
                             HalInvalidStateKind::InvalidLifecycle,
@@ -382,24 +382,17 @@ pub(crate) fn validate_voltage_for_profile(
 }
 
 pub(crate) fn validate_tone_for_profile(
-    request: LnbToneRequest,
+    _request: LnbToneRequest,
 ) -> Result<RuntimeLnbTone, HalError> {
-    match request {
-        LnbToneRequest::None => Ok(RuntimeLnbTone::Off),
-        LnbToneRequest::Continuous => Err(HalError::Unsupported(
-            "LNB continuous tone is unavailable for this fixed profile",
-        )),
-    }
+    Err(HalError::Unsupported(
+        "LNB tone is unavailable for this fixed profile",
+    ))
 }
 
 pub(crate) fn validate_position_for_profile(
-    request: LnbSetSatellitePositionRequest,
+    _request: LnbSetSatellitePositionRequest,
 ) -> Result<Option<i32>, HalError> {
-    if request.position == 0 {
-        Ok(None)
-    } else {
-        Err(HalError::Unsupported(
-            "LNB satellite position is unavailable for this fixed profile",
-        ))
-    }
+    Err(HalError::Unsupported(
+        "LNB satellite position is unavailable for this fixed profile",
+    ))
 }

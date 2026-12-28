@@ -525,6 +525,80 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn unsupported_tone_and_position_leave_peer_voltage_confirmed() {
+        use maleicacid_tuner_hal2_domain_request::{
+            LnbSetSatellitePositionRequest, LnbToneRequest,
+        };
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        for (profile, requested, voltage) in [
+            (
+                LnbRegistryProfile::Px4Device15VOnly,
+                LnbVoltageRequest::Voltage15V,
+                LnbVoltage::Voltage15V,
+            ),
+            (
+                LnbRegistryProfile::EarthPt1FixedLnb,
+                LnbVoltageRequest::Voltage11V,
+                LnbVoltage::Voltage11V,
+            ),
+        ] {
+            let mut service = runtime_with_lnb(profile);
+            let mut peer = service
+                .registry()
+                .frontend(FrontendRuntimeId(1))
+                .unwrap()
+                .clone();
+            peer.id = FrontendRuntimeId(2);
+            service
+                .registry_mut_for_test()
+                .register_frontend(peer)
+                .unwrap();
+            service
+                .registry_mut_for_test()
+                .register_lnb(LnbRegistryEntry {
+                    id: LnbRuntimeId(10002),
+                    name: Some("test-lnb".into()),
+                    owner_frontend_id: FrontendRuntimeId(2),
+                    profile,
+                })
+                .unwrap();
+            let ticket = service
+                .lnb_control_txn()
+                .prepare_voltage(10002, requested)
+                .unwrap();
+            service
+                .lnb_control_txn()
+                .finish(ticket.complete_for_test(LnbBackendApplyOutcome::Applied))
+                .unwrap();
+            assert!(matches!(
+                service.apply_lnb_tone(10001, LnbToneRequest::None),
+                Err(HalError::Unsupported(_))
+            ));
+            assert!(matches!(
+                service.apply_lnb_satellite_position(
+                    10001,
+                    LnbSetSatellitePositionRequest { position: 0 }
+                ),
+                Err(HalError::Unsupported(_))
+            ));
+            assert_eq!(
+                service
+                    .registry()
+                    .lnb_runtime(LnbRuntimeId(10001))
+                    .unwrap()
+                    .state(),
+                LnbRuntimeState::Open
+            );
+            assert_eq!(
+                service
+                    .registry()
+                    .lnb_committed_rail_voltage(LnbRuntimeId(10002)),
+                Some(voltage)
+            );
+        }
+    }
+
+    #[test]
     fn selected_lnb_backend_failure_keeps_registry_state() {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         runtime.set_frontend_lnb(1, 10001).unwrap();
@@ -1999,7 +2073,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .open_lnb_for_public_id(first_id)
                 .unwrap();
             for position in [false, true] {
-                let prepared = if position {
+                let result = if position {
                     guard.lnb_control_txn().prepare_satellite_position(
                         first_id,
                         maleicacid_tuner_hal2_domain_request::LnbSetSatellitePositionRequest {
@@ -2011,18 +2085,17 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         first_id,
                         maleicacid_tuner_hal2_domain_request::LnbToneRequest::None,
                     )
-                }
-                .unwrap();
-                guard
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                };
+                assert!(matches!(result, Err(HalError::Unsupported(_))));
                 let first = guard
                     .registry()
                     .lnb_runtime(LnbRuntimeId(first_id))
                     .unwrap();
                 assert_eq!(first.registry_state().voltage, LnbVoltage::None);
-                assert_eq!(first.backend_committed_state().voltage, LnbVoltage::None);
+                assert_eq!(
+                    first.backend_committed_state().voltage,
+                    LnbVoltage::Voltage15V
+                );
                 assert!(!first.has_public_voltage_demand());
             }
         }

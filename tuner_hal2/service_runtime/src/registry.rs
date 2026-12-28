@@ -204,13 +204,13 @@ impl LnbRegistry {
 
     #[cfg(test)]
     pub fn rail_reference_count(&self, id: LnbRuntimeId) -> Option<usize> {
-        let fixed = self.rails.fixed_power_lease_count(id.0)?;
-        let key = self.rails.physical_key(id.0)?;
+        let fixed = self.rails.fixed_power_lease_count(id)?;
+        let key = self.rails.physical_key(id)?;
         let assignment_count = self
             .assignment_leases
             .values()
             .copied()
-            .filter(|lnb_id| self.rails.physical_key(lnb_id.0) == Some(key))
+            .filter(|lnb_id| self.rails.physical_key(*lnb_id) == Some(key))
             .count();
         Some(fixed + assignment_count)
     }
@@ -822,17 +822,14 @@ impl RuntimeRegistry {
     }
 
     pub fn lnb_runtime(&self, id: LnbRuntimeId) -> Option<&LnbRuntime> {
-        self.lnb_registry.rails.runtime(id.0)
+        self.lnb_registry.rails.runtime(id)
     }
 
     pub(crate) fn lnb_rail_frontend_ids(&self, id: LnbRuntimeId) -> Vec<FrontendRuntimeId> {
         self.lnb_registry
             .rails
-            .rail_endpoint_ids(id.0)
-            .filter_map(|candidate| {
-                self.lnb(LnbRuntimeId(candidate))
-                    .map(|entry| entry.owner_frontend_id)
-            })
+            .rail_endpoint_ids(id)
+            .filter_map(|candidate| self.lnb(candidate).map(|entry| entry.owner_frontend_id))
             .collect()
     }
 
@@ -840,25 +837,25 @@ impl RuntimeRegistry {
         &self,
         id: LnbRuntimeId,
     ) -> Option<maleicacid_tuner_hal2_lnb::LnbVoltage> {
-        self.lnb_registry.rails.rail_committed_voltage(id.0)
+        self.lnb_registry.rails.rail_committed_voltage(id)
     }
 
     pub(crate) fn lnb_requested_rail_voltage(
         &self,
         id: LnbRuntimeId,
     ) -> maleicacid_tuner_hal2_lnb::LnbVoltage {
-        self.lnb_registry.rails.rail_requested_voltage(id.0)
+        self.lnb_registry.rails.rail_requested_voltage(id)
     }
 
     pub(crate) fn lnb_rail_is_shared(&self, id: LnbRuntimeId) -> bool {
-        self.lnb_registry.rails.rail_is_shared(id.0)
+        self.lnb_registry.rails.rail_is_shared(id)
     }
 
     #[cfg(test)]
     pub(crate) fn rail_has_public_voltage_demand(&self, id: LnbRuntimeId) -> bool {
         self.lnb_registry
             .rails
-            .rail_has_public_voltage_demand(id.0, None)
+            .rail_has_public_voltage_demand(id, None)
     }
 
     pub(crate) fn prepare_lnb_state_apply(
@@ -868,7 +865,7 @@ impl RuntimeRegistry {
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
         self.lnb_registry
             .rails
-            .prepare_state_apply(id.0, target, false)
+            .prepare_state_apply(id, target, false)
     }
 
     pub(crate) fn prepare_public_lnb_voltage_apply(
@@ -878,7 +875,7 @@ impl RuntimeRegistry {
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
         self.lnb_registry
             .rails
-            .prepare_state_apply(id.0, target, true)
+            .prepare_state_apply(id, target, true)
     }
 
     pub(crate) fn prepare_lnb_fixed_power_off(
@@ -899,7 +896,7 @@ impl RuntimeRegistry {
     ) -> Result<LnbElectricalState, LnbFailureRecord> {
         self.lnb_registry
             .rails
-            .finish_state_apply(id.0, prepared, outcome)
+            .finish_state_apply(id, prepared, outcome)
     }
 
     pub(crate) fn lnb_close_requires_quarantine_recovery(
@@ -909,7 +906,7 @@ impl RuntimeRegistry {
     ) -> Result<bool, LnbFailureRecord> {
         self.lnb_registry
             .rails
-            .close_requires_quarantine_recovery(id.0, reason)
+            .close_requires_quarantine_recovery(id, reason)
     }
 
     pub(crate) fn prepare_lnb_close(
@@ -917,7 +914,7 @@ impl RuntimeRegistry {
         id: LnbRuntimeId,
         reason: maleicacid_tuner_hal2_lnb::LnbLifecycleReason,
     ) -> Result<PreparedLnbClose, LnbFailureRecord> {
-        self.lnb_registry.rails.prepare_close(id.0, reason)
+        self.lnb_registry.rails.prepare_close(id, reason)
     }
 
     pub(crate) fn finish_lnb_close(
@@ -926,13 +923,11 @@ impl RuntimeRegistry {
         prepared: PreparedLnbClose,
         outcome: LnbBackendApplyOutcome,
     ) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry
-            .rails
-            .finish_close(id.0, prepared, outcome)
+        self.lnb_registry.rails.finish_close(id, prepared, outcome)
     }
 
     pub(crate) fn reopen_lnb(&mut self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry.rails.reopen(id.0)
+        self.lnb_registry.rails.reopen(id)
     }
 
     pub(crate) fn set_lnb_callback_registered(
@@ -942,25 +937,25 @@ impl RuntimeRegistry {
     ) -> Result<(), LnbFailureRecord> {
         self.lnb_registry
             .rails
-            .set_callback_registered(id.0, registered)
+            .set_callback_registered(id, registered)
     }
 
     pub(crate) fn record_lnb_drop_leak(
         &mut self,
         id: LnbRuntimeId,
     ) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry.rails.record_drop_leak(id.0)
+        self.lnb_registry.rails.record_drop_leak(id)
     }
 
     pub(crate) fn validate_lnb_diseqc(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry.rails.validate_diseqc(id.0)
+        self.lnb_registry.rails.validate_diseqc(id)
     }
 
     pub(crate) fn prepare_lnb_diseqc(
         &mut self,
         id: LnbRuntimeId,
     ) -> Result<PreparedLnbDiseqcCompletion, LnbFailureRecord> {
-        self.lnb_registry.rails.prepare_diseqc(id.0)
+        self.lnb_registry.rails.prepare_diseqc(id)
     }
 
     pub(crate) fn finish_lnb_diseqc(
@@ -969,16 +964,14 @@ impl RuntimeRegistry {
         prepared: PreparedLnbDiseqcCompletion,
         outcome: LnbBackendApplyOutcome,
     ) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry
-            .rails
-            .finish_diseqc(id.0, prepared, outcome)
+        self.lnb_registry.rails.finish_diseqc(id, prepared, outcome)
     }
 
     pub(crate) fn lnb_physical_io_authority(
         &self,
         id: LnbRuntimeId,
     ) -> Option<LnbPhysicalIoAuthority> {
-        let key = self.lnb_registry.rails.physical_key(id.0)?;
+        let key = self.lnb_registry.rails.physical_key(id)?;
         self.lnb_registry.physical_io.get(key).cloned()
     }
 
@@ -1179,7 +1172,7 @@ impl RuntimeRegistry {
             let compatible = self
                 .lnb_registry
                 .entries
-                .get(&LnbRuntimeId(existing_id))
+                .get(&existing_id)
                 .is_some_and(|existing| existing.profile == entry.profile);
             if !compatible {
                 return Err(RegistryCommitError::DuplicateLnbId { id: entry.id });
@@ -1188,7 +1181,7 @@ impl RuntimeRegistry {
         if !self
             .lnb_registry
             .rails
-            .register_endpoint(entry.id.0, physical_key.clone())
+            .register_endpoint(entry.id, physical_key.clone())
         {
             return Err(RegistryCommitError::DuplicateLnbId { id: entry.id });
         }

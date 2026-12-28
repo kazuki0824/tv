@@ -5409,6 +5409,30 @@ mod frontend_root_reopen_tests {
             started_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap();
+            #[cfg(feature = "test-px4-session")]
+            let shared_fd = service
+                .registry()
+                .frontend_runtime(peer)
+                .unwrap()
+                .px4_control_fd();
+            #[cfg(feature = "test-px4-session")]
+            let peer_fd = shared_fd.as_ref().map(|fd| {
+                fd.retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
+                    .unwrap()
+            });
+            #[cfg(feature = "test-px4-session")]
+            if let Some(fd) = &shared_fd {
+                assert_eq!(
+                    service
+                        .registry()
+                        .frontend_runtime(FrontendRuntimeId(1))
+                        .unwrap()
+                        .px4_control_fd()
+                        .as_ref(),
+                    Some(fd)
+                );
+                assert!(fd.has_active_worker().unwrap());
+            }
             let runtime = Arc::new(Mutex::new(service));
             let outcomes =
                 crate::lnb_ops::close_lnbs_from_frontend_owner_loss_report(Arc::clone(&runtime), 1);
@@ -5429,6 +5453,12 @@ mod frontend_root_reopen_tests {
             assert!(guard
                 .frontend_txn()
                 .has_uncollected_frontend_cleanup(peer.0, None));
+            #[cfg(feature = "test-px4-session")]
+            if let Some(fd) = &shared_fd {
+                assert!(fd.has_active_worker().unwrap());
+            }
+            #[cfg(feature = "test-px4-session")]
+            drop(peer_fd);
             release_tx.send(()).unwrap();
             let ticket = guard.frontend_txn().request_worker_stop_for_join(
                 peer.0,
@@ -5773,7 +5803,7 @@ mod frontend_root_reopen_tests {
                         apply(&mut service, 10002, initial);
                         match operation {
                             1 | 2 => {
-                                let prepared = if operation == 1 {
+                                let result = if operation == 1 {
                                     service
                                         .lnb_control_txn()
                                         .prepare_tone(10001, LnbToneRequest::None)
@@ -5782,14 +5812,8 @@ mod frontend_root_reopen_tests {
                                         10001,
                                         LnbSetSatellitePositionRequest { position: 0 },
                                     )
-                                }
-                                .unwrap();
-                                service
-                                    .lnb_control_txn()
-                                    .finish(
-                                        prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
-                                    )
-                                    .unwrap();
+                                };
+                                assert!(matches!(result, Err(HalError::Unsupported(_))));
                             }
                             3 => {
                                 apply(&mut service, 10001, initial);
@@ -6028,7 +6052,7 @@ mod frontend_root_reopen_tests {
                         };
                         apply(&mut service, b.0, initial);
                         if let Some(position) = operation {
-                            let prepared = if position {
+                            let result = if position {
                                 service.lnb_control_txn().prepare_satellite_position(
                                     a.0,
                                     LnbSetSatellitePositionRequest { position: 0 },
@@ -6037,12 +6061,8 @@ mod frontend_root_reopen_tests {
                                 service
                                     .lnb_control_txn()
                                     .prepare_tone(a.0, LnbToneRequest::None)
-                            }
-                            .unwrap();
-                            service
-                                .lnb_control_txn()
-                                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                                .unwrap();
+                            };
+                            assert!(matches!(result, Err(HalError::Unsupported(_))));
                         }
                         let history = service
                             .registry()

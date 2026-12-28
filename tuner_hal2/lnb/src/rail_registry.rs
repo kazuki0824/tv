@@ -64,6 +64,12 @@ pub enum FixedPowerLeaseRelease {
 /// 固定給電の開始予約を一回の完了で消費する票。発行元のlease以外には使用できない。
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::FixedPowerBeginReservation;
+/// fn forge(ticket: FixedPowerBeginReservation) {
+///     let _ = FixedPowerBeginReservation { frontend_id: maleicacid_tuner_hal2_common::FrontendRuntimeId(2), ..ticket };
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::FixedPowerBeginReservation;
 /// fn duplicate(reservation: FixedPowerBeginReservation) {
 ///     let _ = reservation.clone();
 /// }
@@ -95,7 +101,7 @@ impl FixedPowerBeginReservation {
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::PreparedLnbDiseqcCompletion;
 /// fn forge(ticket: PreparedLnbDiseqcCompletion) {
-///     let _ = PreparedLnbDiseqcCompletion { lnb_id: 2, ..ticket };
+///     let _ = PreparedLnbDiseqcCompletion { lnb_id: maleicacid_tuner_hal2_common::LnbRuntimeId(2), ..ticket };
 /// }
 /// ```
 /// ```compile_fail
@@ -111,14 +117,14 @@ impl FixedPowerBeginReservation {
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::{LnbRailRegistry, PreparedLnbDiseqcCompletion};
 /// fn borrowed(registry: &mut LnbRailRegistry, ticket: &PreparedLnbDiseqcCompletion) {
-///     let _ = registry.finish_diseqc(1, ticket, maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Applied);
+///     let _ = registry.finish_diseqc(maleicacid_tuner_hal2_common::LnbRuntimeId(1), ticket, maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Applied);
 /// }
 /// ```
 #[must_use]
 #[derive(Debug)]
 pub struct PreparedLnbDiseqcCompletion {
     owner_identity: LnbOwnerIdentity,
-    lnb_id: i32,
+    lnb_id: LnbRuntimeId,
     generation: u64,
 }
 
@@ -138,16 +144,16 @@ pub struct PreparedLnbDiseqcCompletion {
 /// 割当参照はservice側の正本にだけ保持し、電気状態ownerから変更しない。
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
-/// LnbRailRegistry::default().retain_assignment_reference(1);
+/// LnbRailRegistry::default().retain_assignment_reference(maleicacid_tuner_hal2_common::LnbRuntimeId(1));
 /// ```
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
-/// LnbRailRegistry::default().release_assignment_reference(1);
+/// LnbRailRegistry::default().release_assignment_reference(maleicacid_tuner_hal2_common::LnbRuntimeId(1));
 /// ```
 #[derive(Debug, Default)]
 pub struct LnbRailRegistry {
-    runtimes: BTreeMap<i32, LnbRuntime>,
-    physical_keys: BTreeMap<i32, String>,
+    runtimes: BTreeMap<LnbRuntimeId, LnbRuntime>,
+    physical_keys: BTreeMap<LnbRuntimeId, String>,
     // endpointの適用履歴とは別に、物理レール自身の最後の確定電圧を一つだけ保持する。
     committed_voltages: BTreeMap<String, Option<crate::LnbVoltage>>,
     fixed_power_leases: BTreeMap<FrontendRuntimeId, FixedPowerLease>,
@@ -161,17 +167,17 @@ impl LnbRailRegistry {
         self.fixed_power_leases.clear();
     }
 
-    pub fn runtime(&self, id: i32) -> Option<&LnbRuntime> {
+    pub fn runtime(&self, id: LnbRuntimeId) -> Option<&LnbRuntime> {
         self.runtimes.get(&id)
     }
 
-    pub fn first_endpoint_on_key(&self, key: &str) -> Option<i32> {
+    pub fn first_endpoint_on_key(&self, key: &str) -> Option<LnbRuntimeId> {
         self.physical_keys
             .iter()
             .find_map(|(id, candidate)| (candidate == key).then_some(*id))
     }
 
-    pub fn rail_endpoint_ids(&self, id: i32) -> impl Iterator<Item = i32> + '_ {
+    pub fn rail_endpoint_ids(&self, id: LnbRuntimeId) -> impl Iterator<Item = LnbRuntimeId> + '_ {
         let key = self.physical_keys.get(&id);
         self.physical_keys
             .iter()
@@ -180,7 +186,7 @@ impl LnbRailRegistry {
             })
     }
 
-    pub fn register_endpoint(&mut self, id: i32, physical_key: String) -> bool {
+    pub fn register_endpoint(&mut self, id: LnbRuntimeId, physical_key: String) -> bool {
         if self.runtimes.contains_key(&id) {
             return false;
         }
@@ -188,7 +194,7 @@ impl LnbRailRegistry {
             .entry(physical_key.clone())
             .or_insert(Some(crate::LnbVoltage::None));
         self.physical_keys.insert(id, physical_key);
-        self.runtimes.insert(id, LnbRuntime::new(id));
+        self.runtimes.insert(id, LnbRuntime::new(id.0));
         true
     }
 
@@ -198,21 +204,25 @@ impl LnbRailRegistry {
             .map(|lease| lease.lnb_id)
     }
 
-    pub fn physical_key(&self, id: i32) -> Option<&str> {
+    pub fn physical_key(&self, id: LnbRuntimeId) -> Option<&str> {
         self.physical_keys.get(&id).map(String::as_str)
     }
 
-    pub fn fixed_power_lease_count(&self, id: i32) -> Option<usize> {
+    pub fn fixed_power_lease_count(&self, id: LnbRuntimeId) -> Option<usize> {
         self.physical_keys.get(&id)?;
         Some(
             self.fixed_power_leases
                 .values()
-                .filter(|lease| self.same_rail(id, lease.lnb_id.0))
+                .filter(|lease| self.same_rail(id, lease.lnb_id))
                 .count(),
         )
     }
 
-    pub fn rail_has_public_voltage_demand(&self, id: i32, exclude: Option<i32>) -> bool {
+    pub fn rail_has_public_voltage_demand(
+        &self,
+        id: LnbRuntimeId,
+        exclude: Option<LnbRuntimeId>,
+    ) -> bool {
         let Some(key) = self.physical_keys.get(&id) else {
             return false;
         };
@@ -226,7 +236,7 @@ impl LnbRailRegistry {
         })
     }
 
-    fn same_rail(&self, a: i32, b: i32) -> bool {
+    fn same_rail(&self, a: LnbRuntimeId, b: LnbRuntimeId) -> bool {
         self.physical_keys
             .get(&a)
             .is_some_and(|key| self.physical_keys.get(&b) == Some(key))
@@ -234,8 +244,8 @@ impl LnbRailRegistry {
 
     fn rail_has_incompatible_public_voltage(
         &self,
-        id: i32,
-        exclude: Option<i32>,
+        id: LnbRuntimeId,
+        exclude: Option<LnbRuntimeId>,
         voltage: crate::LnbVoltage,
     ) -> bool {
         self.runtimes.iter().any(|(candidate, runtime)| {
@@ -247,14 +257,14 @@ impl LnbRailRegistry {
         })
     }
 
-    fn rail_has_fixed_power_demand(&self, id: i32) -> bool {
+    fn rail_has_fixed_power_demand(&self, id: LnbRuntimeId) -> bool {
         self.fixed_power_leases
             .values()
-            .any(|lease| self.same_rail(id, lease.lnb_id.0))
+            .any(|lease| self.same_rail(id, lease.lnb_id))
     }
 
     /// 物理状態が未確定または適用途中なら、要求値も過去の履歴も返さない。
-    pub fn rail_committed_voltage(&self, id: i32) -> Option<crate::LnbVoltage> {
+    pub fn rail_committed_voltage(&self, id: LnbRuntimeId) -> Option<crate::LnbVoltage> {
         if self.rail_endpoint_ids(id).any(|candidate| {
             self.runtimes
                 .get(&candidate)
@@ -274,7 +284,7 @@ impl LnbRailRegistry {
             .flatten()
     }
 
-    pub fn rail_requested_voltage(&self, id: i32) -> crate::LnbVoltage {
+    pub fn rail_requested_voltage(&self, id: LnbRuntimeId) -> crate::LnbVoltage {
         if self.rail_has_fixed_power_demand(id) {
             return crate::LnbVoltage::Voltage15V;
         }
@@ -285,7 +295,7 @@ impl LnbRailRegistry {
             .unwrap_or(crate::LnbVoltage::None)
     }
 
-    fn other_endpoint_blocks_nonzero_apply(&self, id: i32) -> bool {
+    fn other_endpoint_blocks_nonzero_apply(&self, id: LnbRuntimeId) -> bool {
         self.runtimes.iter().any(|(candidate, runtime)| {
             *candidate != id
                 && self.same_rail(id, *candidate)
@@ -294,11 +304,11 @@ impl LnbRailRegistry {
                     || self
                         .fixed_power_leases
                         .values()
-                        .any(|lease| lease.lnb_id.0 == *candidate))
+                        .any(|lease| lease.lnb_id == *candidate))
         })
     }
 
-    pub fn rail_is_shared(&self, id: i32) -> bool {
+    pub fn rail_is_shared(&self, id: LnbRuntimeId) -> bool {
         self.physical_keys
             .keys()
             .any(|candidate| *candidate != id && self.same_rail(id, *candidate))
@@ -306,7 +316,7 @@ impl LnbRailRegistry {
 
     // 物理I/O gateで直列化される操作の途中状態を既存runtimeから照合する。
     // 同じレールの別の準備・需要変更で、既存のbackend確定条件を上書きしない。
-    fn rail_has_pending_electrical_change(&self, id: i32) -> bool {
+    fn rail_has_pending_electrical_change(&self, id: LnbRuntimeId) -> bool {
         self.rail_endpoint_ids(id).any(|candidate| {
             self.runtimes.get(&candidate).is_some_and(|runtime| {
                 matches!(
@@ -317,7 +327,7 @@ impl LnbRailRegistry {
         })
     }
 
-    fn ensure_rail_demand_change_allowed(&self, id: i32) -> Result<(), HalError> {
+    fn ensure_rail_demand_change_allowed(&self, id: LnbRuntimeId) -> Result<(), HalError> {
         if self.rail_has_pending_electrical_change(id) {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -327,9 +337,9 @@ impl LnbRailRegistry {
         Ok(())
     }
 
-    fn missing_runtime_failure(id: i32) -> LnbFailureRecord {
+    fn missing_runtime_failure(id: LnbRuntimeId) -> LnbFailureRecord {
         LnbFailureRecord {
-            lnb_id: id,
+            lnb_id: id.0,
             kind: LnbFailureKind::InvalidState,
             step: LnbFailureStep::ValidateState,
         }
@@ -337,7 +347,7 @@ impl LnbRailRegistry {
 
     pub fn prepare_state_apply(
         &mut self,
-        id: i32,
+        id: LnbRuntimeId,
         target: LnbElectricalState,
         public_voltage: bool,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
@@ -373,24 +383,24 @@ impl LnbRailRegistry {
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
         if !matches!(self.fixed_power_release_plan(frontend_id), Ok(FixedPowerLeaseRelease::RequiresOff(current)) if current == id)
         {
-            return Err(Self::missing_runtime_failure(id.0));
+            return Err(Self::missing_runtime_failure(id));
         }
         let owner_identity = self
             .fixed_power_leases
             .get(&frontend_id)
-            .ok_or_else(|| Self::missing_runtime_failure(id.0))?
+            .ok_or_else(|| Self::missing_runtime_failure(id))?
             .owner_identity
             .clone();
         let runtime = self
             .runtimes
-            .get_mut(&id.0)
-            .ok_or_else(|| Self::missing_runtime_failure(id.0))?;
+            .get_mut(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
         let mut prepared = match runtime.state() {
             crate::LnbRuntimeState::Quarantined => prepare_fixed_power_off_recovery(runtime),
             crate::LnbRuntimeState::Open => {
                 prepare_lnb_state_apply(runtime, LnbElectricalState::safe())
             }
-            _ => return Err(Self::missing_runtime_failure(id.0)),
+            _ => return Err(Self::missing_runtime_failure(id)),
         }?;
         prepared.bind_fixed_release(frontend_id, owner_identity);
         Ok(prepared)
@@ -398,7 +408,7 @@ impl LnbRailRegistry {
 
     pub fn finish_state_apply(
         &mut self,
-        id: i32,
+        id: LnbRuntimeId,
         prepared: PreparedLnbStateApply,
         outcome: LnbBackendApplyOutcome,
     ) -> Result<LnbElectricalState, LnbFailureRecord> {
@@ -408,7 +418,7 @@ impl LnbRailRegistry {
                 .fixed_power_leases
                 .get(frontend_id)
                 .is_some_and(|lease| {
-                    lease.lnb_id.0 == id
+                    lease.lnb_id == id
                         && &lease.owner_identity == owner_identity
                         && lease.pending_begins == 0
                 })
@@ -454,14 +464,14 @@ impl LnbRailRegistry {
         result
     }
 
-    fn invalidate_rail_acquisitions(&mut self, id: i32) {
+    fn invalidate_rail_acquisitions(&mut self, id: LnbRuntimeId) {
         let Some(key) = self.physical_keys.get(&id) else {
             return;
         };
         for lease in self
             .fixed_power_leases
             .values_mut()
-            .filter(|lease| self.physical_keys.get(&lease.lnb_id.0) == Some(key))
+            .filter(|lease| self.physical_keys.get(&lease.lnb_id) == Some(key))
         {
             lease.rollback_available = false;
         }
@@ -469,25 +479,25 @@ impl LnbRailRegistry {
 
     // 電圧を保つ他の確定需要がなくなった場合、暫定leaseにも残存給電の回収義務が移る。
     // 物理的にOFFが確定済みなら、その義務は生じない。
-    fn preserve_power_after_logical_release(&mut self, id: i32) {
+    fn preserve_power_after_logical_release(&mut self, id: LnbRuntimeId) {
         if self.rail_committed_voltage(id) == Some(crate::LnbVoltage::None)
             || self.rail_has_public_voltage_demand(id, None)
             || self
                 .fixed_power_leases
                 .values()
-                .any(|lease| self.same_rail(id, lease.lnb_id.0) && !lease.rollback_available)
+                .any(|lease| self.same_rail(id, lease.lnb_id) && !lease.rollback_available)
         {
             return;
         }
         self.invalidate_rail_acquisitions(id);
     }
 
-    fn close_retains_shared_rail(&self, id: i32) -> Result<bool, LnbFailureRecord> {
+    fn close_retains_shared_rail(&self, id: LnbRuntimeId) -> Result<bool, LnbFailureRecord> {
         if !self.physical_keys.contains_key(&id)
             || self
                 .fixed_power_leases
                 .values()
-                .any(|lease| lease.lnb_id.0 == id)
+                .any(|lease| lease.lnb_id == id)
         {
             return Err(Self::missing_runtime_failure(id));
         }
@@ -498,7 +508,7 @@ impl LnbRailRegistry {
     /// 隔離済みendpointの後片付けが物理回収を必要とするかを既存需要から判定する。
     pub fn close_requires_quarantine_recovery(
         &self,
-        id: i32,
+        id: LnbRuntimeId,
         reason: LnbLifecycleReason,
     ) -> Result<bool, LnbFailureRecord> {
         let runtime = self
@@ -516,7 +526,7 @@ impl LnbRailRegistry {
 
     pub fn prepare_close(
         &mut self,
-        id: i32,
+        id: LnbRuntimeId,
         reason: LnbLifecycleReason,
     ) -> Result<PreparedLnbClose, LnbFailureRecord> {
         if self.rail_has_pending_electrical_change(id) {
@@ -532,7 +542,7 @@ impl LnbRailRegistry {
 
     pub fn finish_close(
         &mut self,
-        id: i32,
+        id: LnbRuntimeId,
         prepared: PreparedLnbClose,
         outcome: LnbBackendApplyOutcome,
     ) -> Result<(), LnbFailureRecord> {
@@ -569,7 +579,7 @@ impl LnbRailRegistry {
         result
     }
 
-    pub fn reopen(&mut self, id: i32) -> Result<(), LnbFailureRecord> {
+    pub fn reopen(&mut self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
         let runtime = self
             .runtimes
             .get_mut(&id)
@@ -579,7 +589,7 @@ impl LnbRailRegistry {
         for lease in self
             .fixed_power_leases
             .values_mut()
-            .filter(|lease| lease.lnb_id.0 == id)
+            .filter(|lease| lease.lnb_id == id)
         {
             lease.reopened_closed = false;
         }
@@ -588,7 +598,7 @@ impl LnbRailRegistry {
 
     pub fn set_callback_registered(
         &mut self,
-        id: i32,
+        id: LnbRuntimeId,
         registered: bool,
     ) -> Result<(), LnbFailureRecord> {
         let runtime = self
@@ -597,7 +607,7 @@ impl LnbRailRegistry {
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         if runtime.state() != crate::LnbRuntimeState::Open {
             return Err(LnbFailureRecord {
-                lnb_id: id,
+                lnb_id: id.0,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
             });
@@ -606,7 +616,7 @@ impl LnbRailRegistry {
         Ok(())
     }
 
-    pub fn record_drop_leak(&mut self, id: i32) -> Result<(), LnbFailureRecord> {
+    pub fn record_drop_leak(&mut self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
         let runtime = self
             .runtimes
             .get_mut(&id)
@@ -614,7 +624,7 @@ impl LnbRailRegistry {
         runtime.record_unclosed_drop().map(|_| ())
     }
 
-    pub fn validate_diseqc(&self, id: i32) -> Result<(), LnbFailureRecord> {
+    pub fn validate_diseqc(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
         let runtime = self
             .runtimes
             .get(&id)
@@ -629,7 +639,7 @@ impl LnbRailRegistry {
 
     pub fn prepare_diseqc(
         &mut self,
-        id: i32,
+        id: LnbRuntimeId,
     ) -> Result<PreparedLnbDiseqcCompletion, LnbFailureRecord> {
         self.validate_diseqc(id)?;
         let runtime = self
@@ -646,7 +656,7 @@ impl LnbRailRegistry {
 
     pub fn finish_diseqc(
         &mut self,
-        id: i32,
+        id: LnbRuntimeId,
         prepared: PreparedLnbDiseqcCompletion,
         outcome: LnbBackendApplyOutcome,
     ) -> Result<(), LnbFailureRecord> {
@@ -669,7 +679,7 @@ impl LnbRailRegistry {
             LnbBackendApplyOutcome::Rejected(kind) => {
                 runtime.finish_diseqc_without_electrical_change();
                 Err(LnbFailureRecord {
-                    lnb_id: id,
+                    lnb_id: id.0,
                     kind,
                     step: LnbFailureStep::SendDiseqc,
                 })
@@ -703,8 +713,7 @@ impl LnbRailRegistry {
         frontend_id: FrontendRuntimeId,
         lnb_id: LnbRuntimeId,
     ) -> Result<Option<FixedPowerLeaseAcquisition>, HalError> {
-        if self.rail_has_incompatible_public_voltage(lnb_id.0, None, crate::LnbVoltage::Voltage15V)
-        {
+        if self.rail_has_incompatible_public_voltage(lnb_id, None, crate::LnbVoltage::Voltage15V) {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "fixed 15V conflicts with an existing public LNB voltage demand",
@@ -719,8 +728,8 @@ impl LnbRailRegistry {
                 "frontend fixed-power lease points at another LNB rail",
             ));
         }
-        self.ensure_rail_demand_change_allowed(lnb_id.0)?;
-        if !self.physical_keys.contains_key(&lnb_id.0) {
+        self.ensure_rail_demand_change_allowed(lnb_id)?;
+        if !self.physical_keys.contains_key(&lnb_id) {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "LNB physical rail key is missing while retaining a lease",
@@ -728,7 +737,7 @@ impl LnbRailRegistry {
         }
         if !self
             .runtimes
-            .get(&lnb_id.0)
+            .get(&lnb_id)
             .is_some_and(LnbRuntime::can_take_fixed_power_lease)
         {
             return Err(HalError::invalid_state(
@@ -779,7 +788,7 @@ impl LnbRailRegistry {
         acquisition: &FixedPowerLeaseAcquisition,
     ) -> Result<(), HalError> {
         let id = self.fixed_power_acquisition_lease(acquisition)?.lnb_id;
-        self.ensure_rail_demand_change_allowed(id.0)?;
+        self.ensure_rail_demand_change_allowed(id)?;
         let lease = self
             .fixed_power_leases
             .get_mut(&acquisition.frontend_id)
@@ -789,7 +798,7 @@ impl LnbRailRegistry {
                     "fixed-power lease missing",
                 )
             })?;
-        let runtime = self.runtimes.get_mut(&id.0).ok_or_else(|| {
+        let runtime = self.runtimes.get_mut(&id).ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "fixed-power LNB runtime missing",
@@ -813,9 +822,9 @@ impl LnbRailRegistry {
         let lease = self.fixed_power_acquisition_lease(&acquisition)?;
         let id = lease.lnb_id;
         let reopened_closed = lease.reopened_closed;
-        self.ensure_rail_demand_change_allowed(id.0)?;
+        self.ensure_rail_demand_change_allowed(id)?;
         if reopened_closed {
-            if let Some(runtime) = self.runtimes.get_mut(&id.0) {
+            if let Some(runtime) = self.runtimes.get_mut(&id) {
                 // 適用前の再openだけを取消す。物理結果不明などの隔離は残す。
                 if runtime.state() == crate::LnbRuntimeState::Open {
                     runtime.commit_logical_close();
@@ -836,7 +845,7 @@ impl LnbRailRegistry {
                 "missing fixed-power lease for begin",
             )
         })?;
-        self.ensure_rail_demand_change_allowed(lnb_id.0)?;
+        self.ensure_rail_demand_change_allowed(lnb_id)?;
         let lease = self
             .fixed_power_leases
             .get_mut(&frontend_id)
@@ -919,10 +928,16 @@ impl LnbRailRegistry {
                 "fixed-power lease has pending begins",
             ));
         }
+        if lease.reopened_closed && lease.rollback_available {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "temporary fixed-power reopen requires acquisition rollback",
+            ));
+        }
         let lnb_id = lease.lnb_id;
-        self.ensure_rail_demand_change_allowed(lnb_id.0)?;
+        self.ensure_rail_demand_change_allowed(lnb_id)?;
         let remaining = self
-            .fixed_power_lease_count(lnb_id.0)
+            .fixed_power_lease_count(lnb_id)
             .and_then(|count| count.checked_sub(1))
             .ok_or_else(|| {
                 HalError::internal(
@@ -930,17 +945,15 @@ impl LnbRailRegistry {
                     "fixed-power lease lost its rail",
                 )
             })?;
-        let state_is_safe = self.rail_committed_voltage(lnb_id.0) == Some(crate::LnbVoltage::None)
-            && self.runtimes.get(&lnb_id.0).is_some_and(|runtime| {
+        let state_is_safe = self.rail_committed_voltage(lnb_id) == Some(crate::LnbVoltage::None)
+            && self.runtimes.get(&lnb_id).is_some_and(|runtime| {
                 matches!(
                     runtime.state(),
                     crate::LnbRuntimeState::Open | crate::LnbRuntimeState::Closed
                 ) && runtime.registry_state() == LnbElectricalState::safe()
             });
         Ok(
-            if remaining != 0
-                || self.rail_has_public_voltage_demand(lnb_id.0, None)
-                || state_is_safe
+            if remaining != 0 || self.rail_has_public_voltage_demand(lnb_id, None) || state_is_safe
             {
                 FixedPowerLeaseRelease::Released
             } else {
@@ -965,14 +978,14 @@ impl LnbRailRegistry {
                     )
                 })?;
             let lnb_id = lease.lnb_id;
-            self.preserve_power_after_logical_release(lnb_id.0);
+            self.preserve_power_after_logical_release(lnb_id);
             // 他のレール需要を保つ論理解放では、自endpointの固定給電候補を失効させる。
             if !self
                 .fixed_power_leases
                 .values()
                 .any(|lease| lease.lnb_id == lnb_id)
             {
-                if let Some(runtime) = self.runtimes.get_mut(&lnb_id.0) {
+                if let Some(runtime) = self.runtimes.get_mut(&lnb_id) {
                     runtime.release_logical_fixed_power();
                 }
             }
@@ -986,22 +999,31 @@ mod tests {
     use super::*;
     use crate::{LnbRuntimeState, LnbVoltage};
 
+    const LNB_1: LnbRuntimeId = LnbRuntimeId(1);
+    const LNB_2: LnbRuntimeId = LnbRuntimeId(2);
+    const LNB_3: LnbRuntimeId = LnbRuntimeId(3);
+    const LNB_4: LnbRuntimeId = LnbRuntimeId(4);
+
     const POWER_15V: LnbElectricalState = LnbElectricalState {
         voltage: LnbVoltage::Voltage15V,
         ..LnbElectricalState::safe()
     };
 
     fn apply_internal_15v(rails: &mut LnbRailRegistry, id: i32) {
-        let apply = rails.prepare_state_apply(id, POWER_15V, false).unwrap();
+        let apply = rails
+            .prepare_state_apply(LnbRuntimeId(id), POWER_15V, false)
+            .unwrap();
         rails
-            .finish_state_apply(id, apply, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LnbRuntimeId(id), apply, LnbBackendApplyOutcome::Applied)
             .unwrap();
     }
 
     fn request_15v(registry: &mut LnbRailRegistry, id: i32) {
-        let prepared = registry.prepare_state_apply(id, POWER_15V, true).unwrap();
+        let prepared = registry
+            .prepare_state_apply(LnbRuntimeId(id), POWER_15V, true)
+            .unwrap();
         registry
-            .finish_state_apply(id, prepared, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LnbRuntimeId(id), prepared, LnbBackendApplyOutcome::Applied)
             .unwrap();
     }
 
@@ -1009,14 +1031,14 @@ mod tests {
     fn internal_apply_requires_existing_rail_voltage_demand() {
         for fixed in [false, true] {
             let mut rails = LnbRailRegistry::default();
-            assert!(rails.register_endpoint(1, "rail".into()));
-            assert!(rails.register_endpoint(2, "rail".into()));
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_2, "rail".into()));
 
-            assert!(rails.prepare_state_apply(1, POWER_15V, false).is_err());
-            assert_eq!(rails.rail_committed_voltage(1), Some(LnbVoltage::None));
+            assert!(rails.prepare_state_apply(LNB_1, POWER_15V, false).is_err());
+            assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
             if fixed {
                 assert!(rails
-                    .retain_fixed_power_lease(FrontendRuntimeId(2), LnbRuntimeId(2))
+                    .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
                     .unwrap()
                     .is_some());
             } else {
@@ -1024,12 +1046,12 @@ mod tests {
             }
             apply_internal_15v(&mut rails, 1);
             assert_eq!(
-                rails.rail_committed_voltage(1),
+                rails.rail_committed_voltage(LNB_1),
                 Some(LnbVoltage::Voltage15V)
             );
-            assert_eq!(rails.runtime(1).unwrap().public_voltage_demand(), None);
+            assert_eq!(rails.runtime(LNB_1).unwrap().public_voltage_demand(), None);
             assert!(rails
-                .prepare_state_apply(1, LnbElectricalState::safe(), false)
+                .prepare_state_apply(LNB_1, LnbElectricalState::safe(), false)
                 .is_err());
         }
     }
@@ -1040,23 +1062,32 @@ mod tests {
             for (fixed, owner_loss) in [(false, false), (true, false), (false, true)] {
                 for rejected in [false, true] {
                     let mut rails = LnbRailRegistry::default();
-                    assert!(rails.register_endpoint(a, "rail".into()));
-                    assert!(rails.register_endpoint(b, "rail".into()));
+                    assert!(rails.register_endpoint(LnbRuntimeId(a), "rail".into()));
+                    assert!(rails.register_endpoint(LnbRuntimeId(b), "rail".into()));
                     let b_close = rails
-                        .prepare_close(b, LnbLifecycleReason::PublicClose)
+                        .prepare_close(LnbRuntimeId(b), LnbLifecycleReason::PublicClose)
                         .unwrap();
                     let outcome = if rejected {
                         LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
                     } else {
                         LnbBackendApplyOutcome::Applied
                     };
-                    assert_eq!(rails.finish_close(b, b_close, outcome).is_err(), rejected);
+                    assert_eq!(
+                        rails
+                            .finish_close(LnbRuntimeId(b), b_close, outcome)
+                            .is_err(),
+                        rejected
+                    );
                     let b_state = if rejected {
                         LnbRuntimeState::Failed
                     } else {
                         LnbRuntimeState::Closed
                     };
-                    let b_failure = rails.runtime(b).unwrap().last_failure().cloned();
+                    let b_failure = rails
+                        .runtime(LnbRuntimeId(b))
+                        .unwrap()
+                        .last_failure()
+                        .cloned();
                     let a_frontend = FrontendRuntimeId(a);
                     let a_lnb = LnbRuntimeId(a);
                     let b_frontend = FrontendRuntimeId(b);
@@ -1068,7 +1099,7 @@ mod tests {
                     } else {
                         request_15v(&mut rails, a);
                         if owner_loss {
-                            rails.record_drop_leak(a).unwrap();
+                            rails.record_drop_leak(LnbRuntimeId(a)).unwrap();
                         }
                     }
                     let acquisition = rails.retain_fixed_power_lease(b_frontend, b_lnb);
@@ -1079,8 +1110,11 @@ mod tests {
                     } else {
                         Some(acquisition.unwrap().unwrap())
                     };
-                    assert_eq!(rails.runtime(b).unwrap().state(), b_state);
-                    assert_eq!(rails.runtime(b).unwrap().last_failure(), b_failure.as_ref());
+                    assert_eq!(rails.runtime(LnbRuntimeId(b)).unwrap().state(), b_state);
+                    assert_eq!(
+                        rails.runtime(LnbRuntimeId(b)).unwrap().last_failure(),
+                        b_failure.as_ref()
+                    );
                     if fixed {
                         let plan = rails.release_fixed_power_lease(a_frontend).unwrap();
                         assert_eq!(
@@ -1094,7 +1128,11 @@ mod tests {
                         if rejected {
                             let off = rails.prepare_fixed_power_off(a_lnb, a_frontend).unwrap();
                             rails
-                                .finish_state_apply(a, off, LnbBackendApplyOutcome::Applied)
+                                .finish_state_apply(
+                                    LnbRuntimeId(a),
+                                    off,
+                                    LnbBackendApplyOutcome::Applied,
+                                )
                                 .unwrap();
                         }
                     } else {
@@ -1103,15 +1141,15 @@ mod tests {
                         } else {
                             LnbLifecycleReason::PublicClose
                         };
-                        let close = rails.prepare_close(a, reason).unwrap();
+                        let close = rails.prepare_close(LnbRuntimeId(a), reason).unwrap();
                         assert_eq!(close.requires_backend_io(), rejected);
                         rails
-                            .finish_close(a, close, LnbBackendApplyOutcome::Applied)
+                            .finish_close(LnbRuntimeId(a), close, LnbBackendApplyOutcome::Applied)
                             .unwrap();
                     }
                     if let Some(acquisition) = acquisition {
                         assert!(rails.rollback_fixed_power_acquisition(acquisition).is_err());
-                        let before = rails.runtime(b).unwrap();
+                        let before = rails.runtime(LnbRuntimeId(b)).unwrap();
                         let generation = before.generation();
                         let electrical = before.registry_state();
                         for _ in 0..2 {
@@ -1121,36 +1159,51 @@ mod tests {
                             );
                             assert!(rails.prepare_fixed_power_off(b_lnb, b_frontend).is_err());
                             for public in [false, true] {
-                                assert!(rails.prepare_state_apply(b, POWER_15V, public).is_err());
+                                assert!(rails
+                                    .prepare_state_apply(LnbRuntimeId(b), POWER_15V, public)
+                                    .is_err());
                             }
-                            let state = rails.runtime(b).unwrap();
+                            let state = rails.runtime(LnbRuntimeId(b)).unwrap();
                             assert_eq!(state.state(), LnbRuntimeState::Closed);
                             assert_eq!(state.generation(), generation);
                             assert_eq!(state.last_failure(), b_failure.as_ref());
                             assert_eq!(state.registry_state(), electrical);
                             assert_eq!(
-                                rails.rail_committed_voltage(b),
+                                rails.rail_committed_voltage(LnbRuntimeId(b)),
                                 Some(LnbVoltage::Voltage15V)
                             );
                         }
-                        rails.reopen(b).unwrap();
+                        rails.reopen(LnbRuntimeId(b)).unwrap();
                         let off = rails.prepare_fixed_power_off(b_lnb, b_frontend).unwrap();
                         rails
-                            .finish_state_apply(b, off, LnbBackendApplyOutcome::Applied)
+                            .finish_state_apply(
+                                LnbRuntimeId(b),
+                                off,
+                                LnbBackendApplyOutcome::Applied,
+                            )
                             .unwrap();
                         assert_eq!(rails.fixed_power_lnb(b_frontend), None);
-                        assert_eq!(rails.runtime(b).unwrap().state(), LnbRuntimeState::Open);
+                        assert_eq!(
+                            rails.runtime(LnbRuntimeId(b)).unwrap().state(),
+                            LnbRuntimeState::Open
+                        );
                     } else {
                         let retry = rails
-                            .prepare_close(b, LnbLifecycleReason::PublicClose)
+                            .prepare_close(LnbRuntimeId(b), LnbLifecycleReason::PublicClose)
                             .unwrap();
                         assert!(retry.requires_backend_io());
                         rails
-                            .finish_close(b, retry, LnbBackendApplyOutcome::Applied)
+                            .finish_close(LnbRuntimeId(b), retry, LnbBackendApplyOutcome::Applied)
                             .unwrap();
-                        assert_eq!(rails.runtime(b).unwrap().state(), LnbRuntimeState::Closed);
+                        assert_eq!(
+                            rails.runtime(LnbRuntimeId(b)).unwrap().state(),
+                            LnbRuntimeState::Closed
+                        );
                     }
-                    assert_eq!(rails.rail_committed_voltage(b), Some(LnbVoltage::None));
+                    assert_eq!(
+                        rails.rail_committed_voltage(LnbRuntimeId(b)),
+                        Some(LnbVoltage::None)
+                    );
                 }
             }
         }
@@ -1160,43 +1213,43 @@ mod tests {
     fn new_fixed_lease_only_accepts_recoverable_quarantine() {
         let mut rails = LnbRailRegistry::default();
         for id in 1..=3 {
-            assert!(rails.register_endpoint(id, format!("rail-{id}")));
+            assert!(rails.register_endpoint(LnbRuntimeId(id), format!("rail-{id}")));
         }
-        rails.record_drop_leak(1).unwrap();
+        rails.record_drop_leak(LNB_1).unwrap();
         let acquisition = rails
-            .retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(1))
+            .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
             .unwrap()
             .unwrap();
         rails.rollback_fixed_power_acquisition(acquisition).unwrap();
         let apply = rails
-            .prepare_state_apply(2, LnbElectricalState::safe(), true)
+            .prepare_state_apply(LNB_2, LnbElectricalState::safe(), true)
             .unwrap();
         assert!(rails
             .finish_state_apply(
-                2,
+                LNB_2,
                 apply,
                 LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
             )
             .is_err());
         let acquisition = rails
-            .retain_fixed_power_lease(FrontendRuntimeId(2), LnbRuntimeId(2))
+            .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
             .unwrap()
             .unwrap();
         rails.rollback_fixed_power_acquisition(acquisition).unwrap();
-        let diseqc = rails.prepare_diseqc(3).unwrap();
+        let diseqc = rails.prepare_diseqc(LNB_3).unwrap();
         assert!(rails
             .finish_diseqc(
-                3,
+                LNB_3,
                 diseqc,
                 LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
             )
             .is_err());
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(3), LnbRuntimeId(3))
+            .retain_fixed_power_lease(FrontendRuntimeId(3), LNB_3)
             .is_err());
         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(3)), None);
         assert_eq!(
-            rails.runtime(3).unwrap().last_failure().unwrap().step,
+            rails.runtime(LNB_3).unwrap().last_failure().unwrap().step,
             LnbFailureStep::SendDiseqc
         );
     }
@@ -1209,9 +1262,9 @@ mod tests {
                     for same_rail in [false, true] {
                         for cancel_first in [false, true] {
                             let mut rails = LnbRailRegistry::default();
-                            assert!(rails.register_endpoint(a, "rail".into()));
+                            assert!(rails.register_endpoint(LnbRuntimeId(a), "rail".into()));
                             assert!(rails.register_endpoint(
-                                b,
+                                LnbRuntimeId(b),
                                 if same_rail { "rail" } else { "other" }.into()
                             ));
 
@@ -1230,10 +1283,12 @@ mod tests {
                                 .unwrap()
                                 .unwrap();
                             if rejected {
-                                let apply = rails.prepare_state_apply(b, POWER_15V, false).unwrap();
+                                let apply = rails
+                                    .prepare_state_apply(LnbRuntimeId(b), POWER_15V, false)
+                                    .unwrap();
                                 assert!(rails
                                     .finish_state_apply(
-                                        b,
+                                        LnbRuntimeId(b),
                                         apply,
                                         LnbBackendApplyOutcome::Rejected(
                                             LnbFailureKind::BackendApplyFailed
@@ -1250,11 +1305,15 @@ mod tests {
                             let logical = same_rail && !cancel_first;
                             if public {
                                 let close = rails
-                                    .prepare_close(a, LnbLifecycleReason::PublicClose)
+                                    .prepare_close(LnbRuntimeId(a), LnbLifecycleReason::PublicClose)
                                     .unwrap();
                                 assert_eq!(close.requires_backend_io(), !logical);
                                 rails
-                                    .finish_close(a, close, LnbBackendApplyOutcome::Applied)
+                                    .finish_close(
+                                        LnbRuntimeId(a),
+                                        close,
+                                        LnbBackendApplyOutcome::Applied,
+                                    )
                                     .unwrap();
                             } else {
                                 let plan = rails.release_fixed_power_lease(a_frontend).unwrap();
@@ -1270,7 +1329,11 @@ mod tests {
                                     let off =
                                         rails.prepare_fixed_power_off(a_lnb, a_frontend).unwrap();
                                     rails
-                                        .finish_state_apply(a, off, LnbBackendApplyOutcome::Applied)
+                                        .finish_state_apply(
+                                            LnbRuntimeId(a),
+                                            off,
+                                            LnbBackendApplyOutcome::Applied,
+                                        )
                                         .unwrap();
                                 }
                             }
@@ -1281,9 +1344,12 @@ mod tests {
                                 );
                             }
                             if logical {
-                                assert_eq!(rails.rail_requested_voltage(b), LnbVoltage::Voltage15V);
                                 assert_eq!(
-                                    rails.rail_committed_voltage(b),
+                                    rails.rail_requested_voltage(LnbRuntimeId(b)),
+                                    LnbVoltage::Voltage15V
+                                );
+                                assert_eq!(
+                                    rails.rail_committed_voltage(LnbRuntimeId(b)),
                                     Some(LnbVoltage::Voltage15V)
                                 );
                                 assert_eq!(
@@ -1292,12 +1358,22 @@ mod tests {
                                 );
                                 let off = rails.prepare_fixed_power_off(b_lnb, b_frontend).unwrap();
                                 rails
-                                    .finish_state_apply(b, off, LnbBackendApplyOutcome::Applied)
+                                    .finish_state_apply(
+                                        LnbRuntimeId(b),
+                                        off,
+                                        LnbBackendApplyOutcome::Applied,
+                                    )
                                     .unwrap();
                             }
                             assert_eq!(rails.fixed_power_lnb(b_frontend), None);
-                            assert_eq!(rails.rail_committed_voltage(a), Some(LnbVoltage::None));
-                            assert_eq!(rails.rail_committed_voltage(b), Some(LnbVoltage::None));
+                            assert_eq!(
+                                rails.rail_committed_voltage(LnbRuntimeId(a)),
+                                Some(LnbVoltage::None)
+                            );
+                            assert_eq!(
+                                rails.rail_committed_voltage(LnbRuntimeId(b)),
+                                Some(LnbVoltage::None)
+                            );
                         }
                     }
                 }
@@ -1310,34 +1386,34 @@ mod tests {
         for public in [false, true] {
             let mut rails = LnbRailRegistry::default();
             for id in [1, 2, 3] {
-                assert!(rails.register_endpoint(id, "rail".into()));
+                assert!(rails.register_endpoint(LnbRuntimeId(id), "rail".into()));
             }
             request_15v(&mut rails, 1);
             if public {
                 request_15v(&mut rails, 3);
             } else {
                 rails
-                    .retain_fixed_power_lease(FrontendRuntimeId(3), LnbRuntimeId(3))
+                    .retain_fixed_power_lease(FrontendRuntimeId(3), LNB_3)
                     .unwrap();
 
                 apply_internal_15v(&mut rails, 3);
             }
             let acquisition = rails
-                .retain_fixed_power_lease(FrontendRuntimeId(2), LnbRuntimeId(2))
+                .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
                 .unwrap()
                 .unwrap();
             let close = rails
-                .prepare_close(1, LnbLifecycleReason::PublicClose)
+                .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
                 .unwrap();
             assert!(!close.requires_backend_io());
             rails
-                .finish_close(1, close, LnbBackendApplyOutcome::Applied)
+                .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
                 .unwrap();
             rails.rollback_fixed_power_acquisition(acquisition).unwrap();
             assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), None);
-            assert_eq!(rails.rail_requested_voltage(3), LnbVoltage::Voltage15V);
+            assert_eq!(rails.rail_requested_voltage(LNB_3), LnbVoltage::Voltage15V);
             assert_eq!(
-                rails.rail_committed_voltage(3),
+                rails.rail_committed_voltage(LNB_3),
                 Some(LnbVoltage::Voltage15V)
             );
         }
@@ -1346,22 +1422,22 @@ mod tests {
     #[test]
     fn safe_rail_logical_release_does_not_invent_power_cleanup_debt() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(1, "rail".into()));
-        assert!(rails.register_endpoint(2, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_2, "rail".into()));
         let acquisition = rails
-            .retain_fixed_power_lease(FrontendRuntimeId(2), LnbRuntimeId(2))
+            .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
             .unwrap()
             .unwrap();
         let close = rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .unwrap();
         assert!(!close.requires_backend_io());
         rails
-            .finish_close(1, close, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
             .unwrap();
         rails.rollback_fixed_power_acquisition(acquisition).unwrap();
-        assert_eq!(rails.rail_requested_voltage(2), LnbVoltage::None);
-        assert_eq!(rails.rail_committed_voltage(2), Some(LnbVoltage::None));
+        assert_eq!(rails.rail_requested_voltage(LNB_2), LnbVoltage::None);
+        assert_eq!(rails.rail_committed_voltage(LNB_2), Some(LnbVoltage::None));
     }
 
     #[test]
@@ -1378,11 +1454,11 @@ mod tests {
                 )),
             ] {
                 let mut rails = LnbRailRegistry::default();
-                assert!(rails.register_endpoint(1, "rail".into()));
-                assert!(rails.register_endpoint(2, "rail".into()));
-                assert!(rails.register_endpoint(3, "other".into()));
+                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                assert!(rails.register_endpoint(LNB_2, "rail".into()));
+                assert!(rails.register_endpoint(LNB_3, "other".into()));
                 let frontend = FrontendRuntimeId(1);
-                let lnb = LnbRuntimeId(1);
+                let lnb = LNB_1;
                 let acquisition = rails
                     .retain_fixed_power_lease(frontend, lnb)
                     .unwrap()
@@ -1393,10 +1469,12 @@ mod tests {
                     .is_none());
                 if let Some(outcome) = outcome {
                     let p = rails
-                        .prepare_state_apply(endpoint, POWER_15V, endpoint == 3)
+                        .prepare_state_apply(LnbRuntimeId(endpoint), POWER_15V, endpoint == 3)
                         .unwrap();
                     assert_eq!(
-                        rails.finish_state_apply(endpoint, p, outcome).is_ok(),
+                        rails
+                            .finish_state_apply(LnbRuntimeId(endpoint), p, outcome)
+                            .is_ok(),
                         outcome == LnbBackendApplyOutcome::Applied
                     );
                 }
@@ -1426,65 +1504,70 @@ mod tests {
                 )),
             ] {
                 let mut rails = LnbRailRegistry::default();
-                assert!(rails.register_endpoint(1, "rail".into()));
-                assert!(rails.register_endpoint(2, "rail".into()));
+                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                assert!(rails.register_endpoint(LNB_2, "rail".into()));
                 if initially_closed {
                     let close = rails
-                        .prepare_close(1, LnbLifecycleReason::PublicClose)
+                        .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
                         .unwrap();
                     rails
-                        .finish_close(1, close, LnbBackendApplyOutcome::Applied)
+                        .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
                         .unwrap();
                 }
-                let old_state = rails.runtime(1).unwrap().state();
-                let old_voltage = rails.rail_committed_voltage(1);
-                let old_backend = rails.runtime(1).unwrap().backend_committed_state();
+                let old_state = rails.runtime(LNB_1).unwrap().state();
+                let old_voltage = rails.rail_committed_voltage(LNB_1);
+                let old_backend = rails.runtime(LNB_1).unwrap().backend_committed_state();
                 let acquisition = rails
-                    .retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(1))
+                    .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
                     .unwrap()
                     .unwrap();
                 rails
                     .reopen_for_fixed_power_acquisition(&acquisition)
                     .unwrap();
                 if let Some(outcome) = outcome {
-                    let apply = rails.prepare_state_apply(1, POWER_15V, false).unwrap();
+                    let apply = rails.prepare_state_apply(LNB_1, POWER_15V, false).unwrap();
                     // 適用中の公開open拒否では一時再openの取消権は失効しない。
-                    assert!(rails.reopen(1).is_err());
+                    assert!(rails.reopen(LNB_1).is_err());
                     assert_eq!(
-                        rails.finish_state_apply(1, apply, outcome).is_ok(),
+                        rails.finish_state_apply(LNB_1, apply, outcome).is_ok(),
                         outcome == LnbBackendApplyOutcome::Applied
+                    );
+                }
+                if initially_closed
+                    && matches!(outcome, None | Some(LnbBackendApplyOutcome::Rejected(_)))
+                {
+                    assert!(rails
+                        .release_fixed_power_lease(FrontendRuntimeId(1))
+                        .is_err());
+                    assert_eq!(
+                        rails.fixed_power_lnb(FrontendRuntimeId(1)),
+                        Some(LnbRuntimeId(1))
                     );
                 }
                 let rollback = rails.rollback_fixed_power_acquisition(acquisition);
                 match outcome {
                     None | Some(LnbBackendApplyOutcome::Rejected(_)) => {
                         rollback.unwrap();
-                        assert_eq!(rails.runtime(1).unwrap().state(), old_state);
+                        assert_eq!(rails.runtime(LNB_1).unwrap().state(), old_state);
                         assert_eq!(
-                            rails.runtime(1).unwrap().backend_committed_state(),
+                            rails.runtime(LNB_1).unwrap().backend_committed_state(),
                             old_backend
                         );
-                        assert_eq!(rails.rail_committed_voltage(1), old_voltage);
+                        assert_eq!(rails.rail_committed_voltage(LNB_1), old_voltage);
                         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(1)), None);
                     }
                     Some(LnbBackendApplyOutcome::Applied) => {
                         assert!(rollback.is_err());
-                        assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Open);
-                        assert_eq!(
-                            rails.fixed_power_lnb(FrontendRuntimeId(1)),
-                            Some(LnbRuntimeId(1))
-                        );
+                        assert_eq!(rails.runtime(LNB_1).unwrap().state(), LnbRuntimeState::Open);
+                        assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(1)), Some(LNB_1));
                     }
                     Some(LnbBackendApplyOutcome::Indeterminate(_)) => {
                         assert!(rollback.is_err());
                         assert_eq!(
-                            rails.runtime(1).unwrap().state(),
+                            rails.runtime(LNB_1).unwrap().state(),
                             LnbRuntimeState::Quarantined
                         );
-                        assert_eq!(
-                            rails.fixed_power_lnb(FrontendRuntimeId(1)),
-                            Some(LnbRuntimeId(1))
-                        );
+                        assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(1)), Some(LNB_1));
                     }
                 }
             }
@@ -1494,11 +1577,11 @@ mod tests {
     #[test]
     fn acquisition_rollback_rejects_other_lifetimes_and_accepted_begin() {
         let frontend = FrontendRuntimeId(1);
-        let lnb = LnbRuntimeId(1);
+        let lnb = LNB_1;
         let mut rails = LnbRailRegistry::default();
         let mut other = LnbRailRegistry::default();
         for registry in [&mut rails, &mut other] {
-            assert!(registry.register_endpoint(1, "rail".into()));
+            assert!(registry.register_endpoint(LNB_1, "rail".into()));
         }
         let foreign = other
             .retain_fixed_power_lease(frontend, lnb)
@@ -1530,10 +1613,10 @@ mod tests {
     fn last_fixed_power_lease_stays_owned_until_verified_off_even_after_drop() {
         for rejected in [true, false] {
             let mut rails = LnbRailRegistry::default();
-            assert!(rails.register_endpoint(1, "rail".into()));
-            assert!(rails.register_endpoint(2, "rail".into()));
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_2, "rail".into()));
             let frontend = FrontendRuntimeId(1);
-            let lnb = LnbRuntimeId(1);
+            let lnb = LNB_1;
             rails.retain_fixed_power_lease(frontend, lnb).unwrap();
 
             apply_internal_15v(&mut rails, 1);
@@ -1548,16 +1631,16 @@ mod tests {
             } else {
                 LnbBackendApplyOutcome::Indeterminate(failure)
             };
-            assert!(rails.finish_state_apply(1, off, outcome).is_err());
+            assert!(rails.finish_state_apply(LNB_1, off, outcome).is_err());
             assert_eq!(rails.fixed_power_lnb(frontend), Some(lnb));
-            assert_eq!(rails.rail_requested_voltage(1), LnbVoltage::Voltage15V);
+            assert_eq!(rails.rail_requested_voltage(LNB_1), LnbVoltage::Voltage15V);
             assert_eq!(
-                rails.rail_committed_voltage(1),
+                rails.rail_committed_voltage(LNB_1),
                 rejected.then_some(LnbVoltage::Voltage15V)
             );
-            rails.record_drop_leak(1).unwrap();
+            rails.record_drop_leak(LNB_1).unwrap();
             assert!(rails
-                .prepare_close(1, LnbLifecycleReason::OwnerLoss)
+                .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
                 .is_err());
             assert!(rails
                 .prepare_fixed_power_off(lnb, FrontendRuntimeId(2))
@@ -1568,18 +1651,18 @@ mod tests {
             );
             let retry = rails.prepare_fixed_power_off(lnb, frontend).unwrap();
             rails
-                .finish_state_apply(1, retry, LnbBackendApplyOutcome::Applied)
+                .finish_state_apply(LNB_1, retry, LnbBackendApplyOutcome::Applied)
                 .unwrap();
             assert_eq!(rails.fixed_power_lnb(frontend), None);
-            assert_eq!(rails.rail_requested_voltage(1), LnbVoltage::None);
-            assert_eq!(rails.rail_committed_voltage(1), Some(LnbVoltage::None));
-            assert!(rails.runtime(1).unwrap().has_released_drop_leak());
+            assert_eq!(rails.rail_requested_voltage(LNB_1), LnbVoltage::None);
+            assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
+            assert!(rails.runtime(LNB_1).unwrap().has_released_drop_leak());
             let close = rails
-                .prepare_close(1, LnbLifecycleReason::OwnerLoss)
+                .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
                 .unwrap();
             assert!(!close.requires_backend_io());
             rails
-                .finish_close(1, close, LnbBackendApplyOutcome::Applied)
+                .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
                 .unwrap();
         }
     }
@@ -1587,11 +1670,11 @@ mod tests {
     #[test]
     fn fixed_power_off_completion_belongs_to_its_lease_and_runtime() {
         let frontend = FrontendRuntimeId(1);
-        let lnb = LnbRuntimeId(1);
+        let lnb = LNB_1;
         let mut first = LnbRailRegistry::default();
         let mut second = LnbRailRegistry::default();
         for rails in [&mut first, &mut second] {
-            assert!(rails.register_endpoint(1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
             rails.retain_fixed_power_lease(frontend, lnb).unwrap();
 
             apply_internal_15v(rails, 1);
@@ -1599,135 +1682,126 @@ mod tests {
         let foreign = first.prepare_fixed_power_off(lnb, frontend).unwrap();
         let own = second.prepare_fixed_power_off(lnb, frontend).unwrap();
         assert!(second
-            .finish_state_apply(1, foreign, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_1, foreign, LnbBackendApplyOutcome::Applied)
             .is_err());
         assert_eq!(second.fixed_power_lnb(frontend), Some(lnb));
-        assert_eq!(second.rail_committed_voltage(1), None);
+        assert_eq!(second.rail_committed_voltage(LNB_1), None);
         second
-            .finish_state_apply(1, own, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_1, own, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_eq!(second.fixed_power_lnb(frontend), None);
-        assert_eq!(second.rail_committed_voltage(1), Some(LnbVoltage::None));
+        assert_eq!(second.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
     }
 
     #[test]
     fn committed_voltage_tracks_physical_completion_not_requests_or_endpoint_lifetime() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(1, "rail".into()));
-        assert!(rails.register_endpoint(2, "rail".into()));
-        assert!(rails.register_endpoint(3, "other".into()));
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_2, "rail".into()));
+        assert!(rails.register_endpoint(LNB_3, "other".into()));
         let assert_voltage = |rails: &LnbRailRegistry, voltage| {
-            assert_eq!(rails.rail_committed_voltage(1), voltage);
-            assert_eq!(rails.rail_committed_voltage(2), voltage);
-            assert_eq!(rails.rail_committed_voltage(3), Some(LnbVoltage::None));
+            assert_eq!(rails.rail_committed_voltage(LNB_1), voltage);
+            assert_eq!(rails.rail_committed_voltage(LNB_2), voltage);
+            assert_eq!(rails.rail_committed_voltage(LNB_3), Some(LnbVoltage::None));
         };
         assert_voltage(&rails, Some(LnbVoltage::None));
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(2), LnbRuntimeId(2))
+            .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
             .unwrap()
             .is_some());
         assert_voltage(&rails, Some(LnbVoltage::None));
 
-        let prepared = rails.prepare_state_apply(2, POWER_15V, false).unwrap();
+        let prepared = rails.prepare_state_apply(LNB_2, POWER_15V, false).unwrap();
         assert_voltage(&rails, None);
         rails
-            .finish_state_apply(2, prepared, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_2, prepared, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_voltage(&rails, Some(LnbVoltage::Voltage15V));
-        assert!(rails.register_endpoint(4, "rail".into()));
+        assert!(rails.register_endpoint(LNB_4, "rail".into()));
         assert_eq!(
-            rails.rail_committed_voltage(4),
+            rails.rail_committed_voltage(LNB_4),
             Some(LnbVoltage::Voltage15V)
         );
         let close = rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .unwrap();
         assert!(!close.requires_backend_io());
         rails
-            .finish_close(1, close, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_voltage(&rails, Some(LnbVoltage::Voltage15V));
-        rails.reopen(1).unwrap();
+        rails.reopen(LNB_1).unwrap();
         assert_eq!(
             rails
                 .release_fixed_power_lease(FrontendRuntimeId(2))
                 .unwrap(),
-            FixedPowerLeaseRelease::RequiresOff(LnbRuntimeId(2))
+            FixedPowerLeaseRelease::RequiresOff(LNB_2)
         );
         let prepared = rails
-            .prepare_fixed_power_off(LnbRuntimeId(2), FrontendRuntimeId(2))
+            .prepare_fixed_power_off(LNB_2, FrontendRuntimeId(2))
             .unwrap();
         assert_voltage(&rails, None);
-        assert_eq!(
-            rails.fixed_power_lnb(FrontendRuntimeId(2)),
-            Some(LnbRuntimeId(2))
-        );
+        assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), Some(LNB_2));
         assert!(rails
             .reserve_fixed_power_begin(FrontendRuntimeId(2))
             .is_err());
         assert!(rails
-            .prepare_close(2, LnbLifecycleReason::OwnerLoss)
+            .prepare_close(LNB_2, LnbLifecycleReason::OwnerLoss)
             .is_err());
         assert!(rails
             .finish_state_apply(
-                2,
+                LNB_2,
                 prepared,
                 LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
             )
             .is_err());
         assert_voltage(&rails, Some(LnbVoltage::Voltage15V));
-        assert_eq!(
-            rails.fixed_power_lnb(FrontendRuntimeId(2)),
-            Some(LnbRuntimeId(2))
-        );
-        assert_eq!(rails.rail_requested_voltage(2), LnbVoltage::Voltage15V);
+        assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), Some(LNB_2));
+        assert_eq!(rails.rail_requested_voltage(LNB_2), LnbVoltage::Voltage15V);
         let prepared = rails
-            .prepare_fixed_power_off(LnbRuntimeId(2), FrontendRuntimeId(2))
+            .prepare_fixed_power_off(LNB_2, FrontendRuntimeId(2))
             .unwrap();
         assert!(rails
             .finish_state_apply(
-                2,
+                LNB_2,
                 prepared,
                 LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
             )
             .is_err());
         assert_voltage(&rails, None);
-        assert_eq!(
-            rails.fixed_power_lnb(FrontendRuntimeId(2)),
-            Some(LnbRuntimeId(2))
-        );
-        assert_eq!(rails.rail_requested_voltage(2), LnbVoltage::Voltage15V);
+        assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), Some(LNB_2));
+        assert_eq!(rails.rail_requested_voltage(LNB_2), LnbVoltage::Voltage15V);
         let recovered = rails
-            .prepare_fixed_power_off(LnbRuntimeId(2), FrontendRuntimeId(2))
+            .prepare_fixed_power_off(LNB_2, FrontendRuntimeId(2))
             .unwrap();
         rails
-            .finish_state_apply(2, recovered, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_2, recovered, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_voltage(&rails, Some(LnbVoltage::None));
         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), None);
-        assert_eq!(rails.rail_requested_voltage(2), LnbVoltage::None);
+        assert_eq!(rails.rail_requested_voltage(LNB_2), LnbVoltage::None);
         request_15v(&mut rails, 2);
         let close = rails
-            .prepare_close(2, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_2, LnbLifecycleReason::PublicClose)
             .unwrap();
         assert!(close.requires_backend_io());
         assert!(rails
             .finish_close(
-                2,
+                LNB_2,
                 close,
                 LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
             )
             .is_err());
         assert_voltage(&rails, None);
         let close = rails
-            .prepare_close(2, LnbLifecycleReason::OwnerLoss)
+            .prepare_close(LNB_2, LnbLifecycleReason::OwnerLoss)
             .unwrap();
         rails
-            .finish_close(2, close, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_2, close, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_voltage(&rails, Some(LnbVoltage::None));
         rails.clear();
-        assert_eq!(rails.rail_committed_voltage(1), None);
+        assert_eq!(rails.rail_committed_voltage(LNB_1), None);
     }
 
     #[test]
@@ -1738,27 +1812,27 @@ mod tests {
                     for own_fixed_remains in [false, true] {
                         for unknown in [false, true] {
                             let mut rails = LnbRailRegistry::default();
-                            assert!(rails.register_endpoint(1, "rail".into()));
+                            assert!(rails.register_endpoint(LNB_1, "rail".into()));
                             assert!(rails.register_endpoint(
-                                2,
+                                LNB_2,
                                 if peer_same_rail { "rail" } else { "other" }.into()
                             ));
                             if peer_public {
                                 request_15v(&mut rails, 2);
                             } else {
                                 assert!(rails
-                                    .retain_fixed_power_lease(FrontendRuntimeId(2), LnbRuntimeId(2))
+                                    .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
                                     .unwrap()
                                     .is_some());
                                 apply_internal_15v(&mut rails, 2);
                             }
                             assert!(rails
-                                .retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(1))
+                                .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
                                 .unwrap()
                                 .is_some());
                             if own_fixed_remains {
                                 assert!(rails
-                                    .retain_fixed_power_lease(FrontendRuntimeId(3), LnbRuntimeId(1))
+                                    .retain_fixed_power_lease(FrontendRuntimeId(3), LNB_1)
                                     .unwrap()
                                     .is_some());
                             }
@@ -1767,10 +1841,10 @@ mod tests {
                             }
                             apply_internal_15v(&mut rails, 1);
                             if unknown {
-                                let p = rails.prepare_state_apply(1, POWER_15V, false).unwrap();
+                                let p = rails.prepare_state_apply(LNB_1, POWER_15V, false).unwrap();
                                 assert!(rails
                                     .finish_state_apply(
-                                        1,
+                                        LNB_1,
                                         p,
                                         LnbBackendApplyOutcome::Indeterminate(
                                             LnbFailureKind::BackendApplyFailed
@@ -1778,8 +1852,8 @@ mod tests {
                                     )
                                     .is_err());
                             }
-                            let before = rails.runtime(1).unwrap().backend_committed_state();
-                            let failure = rails.runtime(1).unwrap().last_failure().cloned();
+                            let before = rails.runtime(LNB_1).unwrap().backend_committed_state();
+                            let failure = rails.runtime(LNB_1).unwrap().last_failure().cloned();
                             let logical = peer_same_rail || own_public || own_fixed_remains;
                             assert_eq!(
                                 rails
@@ -1788,14 +1862,14 @@ mod tests {
                                 if logical {
                                     FixedPowerLeaseRelease::Released
                                 } else {
-                                    FixedPowerLeaseRelease::RequiresOff(LnbRuntimeId(1))
+                                    FixedPowerLeaseRelease::RequiresOff(LNB_1)
                                 }
                             );
                             assert_eq!(
                                 rails.fixed_power_lnb(FrontendRuntimeId(1)).is_none(),
                                 logical
                             );
-                            let state = rails.runtime(1).unwrap();
+                            let state = rails.runtime(LNB_1).unwrap();
                             let logical_release =
                                 peer_same_rail && !own_public && !own_fixed_remains && !unknown;
                             assert_eq!(
@@ -1814,7 +1888,7 @@ mod tests {
                                 own_fixed_remains
                             );
                             assert_eq!(
-                                rails.runtime(2).unwrap().registry_state().voltage,
+                                rails.runtime(LNB_2).unwrap().registry_state().voltage,
                                 LnbVoltage::Voltage15V
                             );
                         }
@@ -1829,15 +1903,15 @@ mod tests {
         let mut rails = LnbRailRegistry::default();
         let mut other = LnbRailRegistry::default();
         for owner in [&mut rails, &mut other] {
-            assert!(owner.register_endpoint(1, "rail".into()));
-            assert!(owner.register_endpoint(2, "other".into()));
+            assert!(owner.register_endpoint(LNB_1, "rail".into()));
+            assert!(owner.register_endpoint(LNB_2, "other".into()));
         }
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(9), LnbRuntimeId(1))
+            .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_1)
             .unwrap()
             .is_some());
         assert!(other
-            .retain_fixed_power_lease(FrontendRuntimeId(9), LnbRuntimeId(2))
+            .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_2)
             .unwrap()
             .is_some());
         let first = rails
@@ -1856,7 +1930,7 @@ mod tests {
             .reserve_fixed_power_begin(FrontendRuntimeId(9))
             .unwrap();
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(9), LnbRuntimeId(2))
+            .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_2)
             .unwrap()
             .is_some());
         let stale = rails
@@ -1864,9 +1938,9 @@ mod tests {
             .unwrap();
         // 全初期化で旧leaseの寿命を終了させても既存の票は再利用できない。
         rails.clear();
-        assert!(rails.register_endpoint(2, "other".into()));
+        assert!(rails.register_endpoint(LNB_2, "other".into()));
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(9), LnbRuntimeId(2))
+            .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_2)
             .unwrap()
             .is_some());
         let current = rails
@@ -1881,10 +1955,7 @@ mod tests {
             assert!(rails
                 .release_fixed_power_lease(FrontendRuntimeId(9))
                 .is_err());
-            assert_eq!(
-                rails.fixed_power_lnb(FrontendRuntimeId(9)),
-                Some(LnbRuntimeId(2))
-            );
+            assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(9)), Some(LNB_2));
         }
         assert_eq!(rails.finish_fixed_power_begin(current).unwrap(), Some(13));
         assert_eq!(
@@ -1899,67 +1970,78 @@ mod tests {
     fn drop_leak_does_not_interrupt_prepared_off_or_close() {
         for closing in [false, true] {
             let mut rails = LnbRailRegistry::default();
-            assert!(rails.register_endpoint(1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
             if !closing {
                 assert!(rails
-                    .retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(1))
+                    .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
                     .unwrap()
                     .is_some());
             }
-            let prepared = rails.prepare_state_apply(1, POWER_15V, closing).unwrap();
+            let prepared = rails
+                .prepare_state_apply(LNB_1, POWER_15V, closing)
+                .unwrap();
             rails
-                .finish_state_apply(1, prepared, LnbBackendApplyOutcome::Applied)
+                .finish_state_apply(LNB_1, prepared, LnbBackendApplyOutcome::Applied)
                 .unwrap();
             if !closing {
                 assert_eq!(
                     rails
                         .release_fixed_power_lease(FrontendRuntimeId(1))
                         .unwrap(),
-                    FixedPowerLeaseRelease::RequiresOff(LnbRuntimeId(1))
+                    FixedPowerLeaseRelease::RequiresOff(LNB_1)
                 );
             }
-            rails.set_callback_registered(1, true).unwrap();
+            rails.set_callback_registered(LNB_1, true).unwrap();
             if closing {
                 let prepared = rails
-                    .prepare_close(1, LnbLifecycleReason::PublicClose)
+                    .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
                     .unwrap();
-                let error = rails.record_drop_leak(1).unwrap_err();
+                let error = rails.record_drop_leak(LNB_1).unwrap_err();
                 assert_eq!(error.kind, LnbFailureKind::InvalidState);
-                assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Closing);
-                assert!(rails.runtime(1).unwrap().callback_registered());
-                assert!(!rails.runtime(1).unwrap().drop_leak_recorded());
-                assert!(rails.runtime(1).unwrap().last_failure().is_none());
+                assert_eq!(
+                    rails.runtime(LNB_1).unwrap().state(),
+                    LnbRuntimeState::Closing
+                );
+                assert!(rails.runtime(LNB_1).unwrap().callback_registered());
+                assert!(!rails.runtime(LNB_1).unwrap().drop_leak_recorded());
+                assert!(rails.runtime(LNB_1).unwrap().last_failure().is_none());
                 rails
-                    .finish_close(1, prepared, LnbBackendApplyOutcome::Applied)
+                    .finish_close(LNB_1, prepared, LnbBackendApplyOutcome::Applied)
                     .unwrap();
-                assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Closed);
+                assert_eq!(
+                    rails.runtime(LNB_1).unwrap().state(),
+                    LnbRuntimeState::Closed
+                );
             } else {
                 let prepared = rails
-                    .prepare_fixed_power_off(LnbRuntimeId(1), FrontendRuntimeId(1))
+                    .prepare_fixed_power_off(LNB_1, FrontendRuntimeId(1))
                     .unwrap();
-                let error = rails.record_drop_leak(1).unwrap_err();
+                let error = rails.record_drop_leak(LNB_1).unwrap_err();
                 assert_eq!(error.kind, LnbFailureKind::InvalidState);
-                assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Applying);
-                assert!(rails.runtime(1).unwrap().callback_registered());
-                assert!(!rails.runtime(1).unwrap().drop_leak_recorded());
-                assert!(rails.runtime(1).unwrap().last_failure().is_none());
-                rails
-                    .finish_state_apply(1, prepared, LnbBackendApplyOutcome::Applied)
-                    .unwrap();
-                assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Open);
-                rails.record_drop_leak(1).unwrap();
                 assert_eq!(
-                    rails.runtime(1).unwrap().state(),
+                    rails.runtime(LNB_1).unwrap().state(),
+                    LnbRuntimeState::Applying
+                );
+                assert!(rails.runtime(LNB_1).unwrap().callback_registered());
+                assert!(!rails.runtime(LNB_1).unwrap().drop_leak_recorded());
+                assert!(rails.runtime(LNB_1).unwrap().last_failure().is_none());
+                rails
+                    .finish_state_apply(LNB_1, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                assert_eq!(rails.runtime(LNB_1).unwrap().state(), LnbRuntimeState::Open);
+                rails.record_drop_leak(LNB_1).unwrap();
+                assert_eq!(
+                    rails.runtime(LNB_1).unwrap().state(),
                     LnbRuntimeState::Quarantined
                 );
-                assert!(rails.runtime(1).unwrap().drop_leak_recorded());
+                assert!(rails.runtime(LNB_1).unwrap().drop_leak_recorded());
                 assert_eq!(
-                    rails.runtime(1).unwrap().last_failure().unwrap().kind,
+                    rails.runtime(LNB_1).unwrap().last_failure().unwrap().kind,
                     LnbFailureKind::DropWithoutClose
                 );
             }
             assert_eq!(
-                rails.runtime(1).unwrap().backend_committed_state(),
+                rails.runtime(LNB_1).unwrap().backend_committed_state(),
                 LnbElectricalState::safe()
             );
         }
@@ -1968,42 +2050,42 @@ mod tests {
     #[test]
     fn owner_loss_releases_known_drop_demand_without_releasing_peer_demand() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(1, "rail".into()));
-        assert!(rails.register_endpoint(2, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_2, "rail".into()));
         request_15v(&mut rails, 1);
         request_15v(&mut rails, 2);
-        rails.record_drop_leak(1).unwrap();
+        rails.record_drop_leak(LNB_1).unwrap();
         assert!(rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .is_err());
         let release = rails
-            .prepare_close(1, LnbLifecycleReason::OwnerLoss)
+            .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
             .unwrap();
         assert!(!release.requires_backend_io());
         rails
-            .finish_close(1, release, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_1, release, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        let released = rails.runtime(1).unwrap();
+        let released = rails.runtime(LNB_1).unwrap();
         assert!(released.has_released_drop_leak());
         assert_eq!(
             released.backend_committed_state().voltage,
             LnbVoltage::Voltage15V
         );
         assert_eq!(
-            rails.runtime(2).unwrap().public_voltage_demand(),
+            rails.runtime(LNB_2).unwrap().public_voltage_demand(),
             Some(LnbVoltage::Voltage15V)
         );
-        assert_eq!(rails.rail_requested_voltage(2), LnbVoltage::Voltage15V);
+        assert_eq!(rails.rail_requested_voltage(LNB_2), LnbVoltage::Voltage15V);
         let peer = rails
-            .prepare_close(2, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_2, LnbLifecycleReason::PublicClose)
             .unwrap();
         assert!(peer.requires_backend_io());
         rails
-            .finish_close(2, peer, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_2, peer, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        assert!(rails.runtime(1).unwrap().has_released_drop_leak());
-        assert!(rails.reopen(1).is_err());
-        assert!(!rails.other_endpoint_blocks_nonzero_apply(2));
+        assert!(rails.runtime(LNB_1).unwrap().has_released_drop_leak());
+        assert!(rails.reopen(LNB_1).is_err());
+        assert!(!rails.other_endpoint_blocks_nonzero_apply(LNB_2));
     }
 
     #[test]
@@ -2013,7 +2095,7 @@ mod tests {
                 for order in [[1, 2], [2, 1]] {
                     let mut rails = LnbRailRegistry::default();
                     for id in [1, 2, 3] {
-                        assert!(rails.register_endpoint(id, "rail".into()));
+                        assert!(rails.register_endpoint(LnbRuntimeId(id), "rail".into()));
                     }
                     let bit = |id| 1 << (id - 1);
                     for id in [1, 2] {
@@ -2023,26 +2105,32 @@ mod tests {
                     }
                     for id in [1, 2] {
                         if dropped & bit(id) != 0 {
-                            rails.record_drop_leak(id).unwrap();
+                            rails.record_drop_leak(LnbRuntimeId(id)).unwrap();
                         }
                     }
                     for (index, id) in order.into_iter().enumerate() {
                         let peer = 3 - id;
-                        let peer_before = rails.runtime(peer).unwrap().public_voltage_demand();
-                        let local_before = rails.runtime(id).unwrap().backend_committed_state();
+                        let peer_before = rails
+                            .runtime(LnbRuntimeId(peer))
+                            .unwrap()
+                            .public_voltage_demand();
+                        let local_before = rails
+                            .runtime(LnbRuntimeId(id))
+                            .unwrap()
+                            .backend_committed_state();
                         let reason = if dropped & bit(id) != 0 {
                             LnbLifecycleReason::OwnerLoss
                         } else {
                             LnbLifecycleReason::PublicClose
                         };
-                        let prepared = rails.prepare_close(id, reason).unwrap();
+                        let prepared = rails.prepare_close(LnbRuntimeId(id), reason).unwrap();
                         let io_required = peer_before.is_none()
                             && !(dropped & bit(id) != 0 && demand & bit(id) == 0);
                         assert_eq!(prepared.requires_backend_io(), io_required);
                         if io_required && index == 1 {
                             assert!(rails
                                 .finish_close(
-                                    id,
+                                    LnbRuntimeId(id),
                                     prepared,
                                     LnbBackendApplyOutcome::Indeterminate(
                                         LnbFailureKind::BackendApplyFailed
@@ -2050,24 +2138,38 @@ mod tests {
                                 )
                                 .is_err());
                             assert_eq!(
-                                rails.runtime(id).unwrap().backend_committed_state(),
+                                rails
+                                    .runtime(LnbRuntimeId(id))
+                                    .unwrap()
+                                    .backend_committed_state(),
                                 local_before
                             );
                             assert_eq!(
-                                rails.runtime(id).unwrap().public_voltage_demand(),
+                                rails
+                                    .runtime(LnbRuntimeId(id))
+                                    .unwrap()
+                                    .public_voltage_demand(),
                                 (demand & bit(id) != 0).then_some(LnbVoltage::Voltage15V)
                             );
-                            let retry = rails.prepare_close(id, reason).unwrap();
+                            let retry = rails.prepare_close(LnbRuntimeId(id), reason).unwrap();
                             assert!(retry.requires_backend_io());
                             rails
-                                .finish_close(id, retry, LnbBackendApplyOutcome::Applied)
+                                .finish_close(
+                                    LnbRuntimeId(id),
+                                    retry,
+                                    LnbBackendApplyOutcome::Applied,
+                                )
                                 .unwrap();
                         } else {
                             rails
-                                .finish_close(id, prepared, LnbBackendApplyOutcome::Applied)
+                                .finish_close(
+                                    LnbRuntimeId(id),
+                                    prepared,
+                                    LnbBackendApplyOutcome::Applied,
+                                )
                                 .unwrap();
                         }
-                        let state = rails.runtime(id).unwrap();
+                        let state = rails.runtime(LnbRuntimeId(id)).unwrap();
                         assert_eq!(
                             state.state(),
                             if dropped & bit(id) != 0 {
@@ -2086,11 +2188,14 @@ mod tests {
                             }
                         );
                         assert_eq!(
-                            rails.runtime(peer).unwrap().public_voltage_demand(),
+                            rails
+                                .runtime(LnbRuntimeId(peer))
+                                .unwrap()
+                                .public_voltage_demand(),
                             peer_before
                         );
                     }
-                    assert!(!rails.other_endpoint_blocks_nonzero_apply(3));
+                    assert!(!rails.other_endpoint_blocks_nonzero_apply(LNB_3));
                     request_15v(&mut rails, 3);
                 }
             }
@@ -2103,22 +2208,22 @@ mod tests {
             for unknown_first in [false, true] {
                 let mut rails = LnbRailRegistry::default();
                 for id in [1, 2, 3] {
-                    assert!(rails.register_endpoint(id, "rail".into()));
+                    assert!(rails.register_endpoint(LnbRuntimeId(id), "rail".into()));
                 }
                 request_15v(&mut rails, 1);
                 request_15v(&mut rails, 2);
-                let target = rails.runtime(1).unwrap().backend_committed_state();
-                let unknown = rails.prepare_state_apply(1, target, true).unwrap();
+                let target = rails.runtime(LNB_1).unwrap().backend_committed_state();
+                let unknown = rails.prepare_state_apply(LNB_1, target, true).unwrap();
                 assert!(rails
                     .finish_state_apply(
-                        1,
+                        LNB_1,
                         unknown,
                         LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
                     )
                     .is_err());
                 for id in [1, 2] {
                     if dropped & (1 << (id - 1)) != 0 {
-                        rails.record_drop_leak(id).unwrap();
+                        rails.record_drop_leak(LnbRuntimeId(id)).unwrap();
                     }
                 }
                 let reason = |id| {
@@ -2129,41 +2234,41 @@ mod tests {
                     }
                 };
                 if unknown_first {
-                    assert!(rails.prepare_close(1, reason(1)).is_err());
+                    assert!(rails.prepare_close(LNB_1, reason(1)).is_err());
                 }
-                let known = rails.prepare_close(2, reason(2)).unwrap();
+                let known = rails.prepare_close(LNB_2, reason(2)).unwrap();
                 assert!(!known.requires_backend_io());
                 rails
-                    .finish_close(2, known, LnbBackendApplyOutcome::Applied)
+                    .finish_close(LNB_2, known, LnbBackendApplyOutcome::Applied)
                     .unwrap();
                 assert_eq!(
-                    rails.runtime(1).unwrap().public_voltage_demand(),
+                    rails.runtime(LNB_1).unwrap().public_voltage_demand(),
                     Some(LnbVoltage::Voltage15V)
                 );
-                assert!(rails.prepare_state_apply(3, target, true).is_err());
-                let recovery = rails.prepare_close(1, reason(1)).unwrap();
+                assert!(rails.prepare_state_apply(LNB_3, target, true).is_err());
+                let recovery = rails.prepare_close(LNB_1, reason(1)).unwrap();
                 assert!(recovery.requires_backend_io());
                 assert!(rails
                     .finish_close(
-                        1,
+                        LNB_1,
                         recovery,
                         LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
                     )
                     .is_err());
                 assert_eq!(
-                    rails.runtime(1).unwrap().last_failure().unwrap().kind,
+                    rails.runtime(LNB_1).unwrap().last_failure().unwrap().kind,
                     LnbFailureKind::BackendApplyFailed
                 );
                 assert_eq!(
-                    rails.runtime(1).unwrap().public_voltage_demand(),
+                    rails.runtime(LNB_1).unwrap().public_voltage_demand(),
                     Some(LnbVoltage::Voltage15V)
                 );
-                assert!(rails.prepare_state_apply(3, target, true).is_err());
-                let retry = rails.prepare_close(1, reason(1)).unwrap();
+                assert!(rails.prepare_state_apply(LNB_3, target, true).is_err());
+                let retry = rails.prepare_close(LNB_1, reason(1)).unwrap();
                 rails
-                    .finish_close(1, retry, LnbBackendApplyOutcome::Applied)
+                    .finish_close(LNB_1, retry, LnbBackendApplyOutcome::Applied)
                     .unwrap();
-                assert!(!rails.other_endpoint_blocks_nonzero_apply(3));
+                assert!(!rails.other_endpoint_blocks_nonzero_apply(LNB_3));
                 request_15v(&mut rails, 3);
             }
         }
@@ -2172,84 +2277,81 @@ mod tests {
     #[test]
     fn known_drop_with_live_fixed_lease_still_blocks_peer_nonzero() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(1, "rail".into()));
-        assert!(rails.register_endpoint(2, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_2, "rail".into()));
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(1))
+            .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
             .unwrap()
             .is_some());
 
         apply_internal_15v(&mut rails, 1);
-        rails.record_drop_leak(1).unwrap();
+        rails.record_drop_leak(LNB_1).unwrap();
         assert!(rails
-            .prepare_close(1, LnbLifecycleReason::OwnerLoss)
+            .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
             .is_err());
-        assert!(rails.prepare_state_apply(2, POWER_15V, true).is_err());
-        assert_eq!(
-            rails.fixed_power_lnb(FrontendRuntimeId(1)),
-            Some(LnbRuntimeId(1))
-        );
-        assert_eq!(rails.rail_requested_voltage(2), LnbVoltage::Voltage15V);
+        assert!(rails.prepare_state_apply(LNB_2, POWER_15V, true).is_err());
+        assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(1)), Some(LNB_1));
+        assert_eq!(rails.rail_requested_voltage(LNB_2), LnbVoltage::Voltage15V);
         assert_eq!(
             rails
                 .release_fixed_power_lease(FrontendRuntimeId(1))
                 .unwrap(),
-            FixedPowerLeaseRelease::RequiresOff(LnbRuntimeId(1))
+            FixedPowerLeaseRelease::RequiresOff(LNB_1)
         );
         let off = rails
-            .prepare_fixed_power_off(LnbRuntimeId(1), FrontendRuntimeId(1))
+            .prepare_fixed_power_off(LNB_1, FrontendRuntimeId(1))
             .unwrap();
         rails
-            .finish_state_apply(1, off, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_1, off, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        assert!(rails.runtime(1).unwrap().has_released_drop_leak());
+        assert!(rails.runtime(LNB_1).unwrap().has_released_drop_leak());
         request_15v(&mut rails, 2);
     }
 
     #[test]
     fn late_drop_record_does_not_invalidate_closed_no_io_completion() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
         let first = rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .unwrap();
         rails
-            .finish_close(1, first, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_1, first, LnbBackendApplyOutcome::Applied)
             .unwrap();
         let repeated = rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .unwrap();
         assert!(!repeated.requires_backend_io());
-        rails.record_drop_leak(1).unwrap();
-        let runtime = rails.runtime(1).unwrap();
+        rails.record_drop_leak(LNB_1).unwrap();
+        let runtime = rails.runtime(LNB_1).unwrap();
         assert_eq!(runtime.state(), LnbRuntimeState::Closed);
         assert!(!runtime.drop_leak_recorded());
         assert!(runtime.last_failure().is_none());
         rails
-            .finish_close(1, repeated, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_1, repeated, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        rails.reopen(1).unwrap();
-        assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Open);
+        rails.reopen(LNB_1).unwrap();
+        assert_eq!(rails.runtime(LNB_1).unwrap().state(), LnbRuntimeState::Open);
     }
 
     #[test]
     fn close_ticket_is_bound_to_issuing_runtime_in_both_directions() {
         for foreign_physical in [false, true] {
             let mut sole = LnbRailRegistry::default();
-            assert!(sole.register_endpoint(1, "rail".into()));
+            assert!(sole.register_endpoint(LNB_1, "rail".into()));
             request_15v(&mut sole, 1);
             let physical = sole
-                .prepare_close(1, LnbLifecycleReason::PublicClose)
+                .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
                 .unwrap();
             assert!(physical.requires_backend_io());
 
             let mut shared = LnbRailRegistry::default();
-            assert!(shared.register_endpoint(1, "rail".into()));
-            assert!(shared.register_endpoint(2, "rail".into()));
+            assert!(shared.register_endpoint(LNB_1, "rail".into()));
+            assert!(shared.register_endpoint(LNB_2, "rail".into()));
             request_15v(&mut shared, 1);
             request_15v(&mut shared, 2);
             let logical = shared
-                .prepare_close(1, LnbLifecycleReason::PublicClose)
+                .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
                 .unwrap();
             assert!(!logical.requires_backend_io());
 
@@ -2259,11 +2361,11 @@ mod tests {
                 (&mut sole, logical, physical)
             };
             // 同じID・世代で準備済みでも、他ownerの票は状態を変えずに拒否する。
-            let generation = target.runtime(1).unwrap().generation();
+            let generation = target.runtime(LNB_1).unwrap().generation();
             assert!(target
-                .finish_close(1, foreign, LnbBackendApplyOutcome::Applied)
+                .finish_close(LNB_1, foreign, LnbBackendApplyOutcome::Applied)
                 .is_err());
-            let runtime = target.runtime(1).unwrap();
+            let runtime = target.runtime(LNB_1).unwrap();
             assert_eq!(runtime.generation(), generation);
             assert_eq!(runtime.state(), LnbRuntimeState::Closing);
             assert_eq!(
@@ -2276,9 +2378,9 @@ mod tests {
             );
             assert!(runtime.last_failure().is_none());
             target
-                .finish_close(1, own, LnbBackendApplyOutcome::Applied)
+                .finish_close(LNB_1, own, LnbBackendApplyOutcome::Applied)
                 .unwrap();
-            let closed = target.runtime(1).unwrap();
+            let closed = target.runtime(LNB_1).unwrap();
             assert_eq!(closed.state(), LnbRuntimeState::Closed);
             assert_eq!(
                 closed.backend_committed_state().voltage,
@@ -2291,7 +2393,7 @@ mod tests {
             assert!(!closed.has_public_voltage_demand());
             if foreign_physical {
                 assert_eq!(
-                    target.runtime(2).unwrap().public_voltage_demand(),
+                    target.runtime(LNB_2).unwrap().public_voltage_demand(),
                     Some(LnbVoltage::Voltage15V)
                 );
             }
@@ -2301,40 +2403,40 @@ mod tests {
     #[test]
     fn previous_open_lifetime_receipts_do_not_change_reopened_runtime() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
         request_15v(&mut rails, 1);
-        let diseqc = rails.prepare_diseqc(1).unwrap();
+        let diseqc = rails.prepare_diseqc(LNB_1).unwrap();
         assert!(rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .is_err());
         rails
-            .finish_diseqc(1, diseqc, LnbBackendApplyOutcome::Applied)
+            .finish_diseqc(LNB_1, diseqc, LnbBackendApplyOutcome::Applied)
             .unwrap();
         let close = rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .unwrap();
         rails
-            .finish_close(1, close, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
             .unwrap();
         let stale_close_open = rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .unwrap();
         let stale_close = rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .unwrap();
         assert!(!stale_close.requires_backend_io());
-        rails.reopen(1).unwrap();
-        rails.set_callback_registered(1, true).unwrap();
-        let generation = rails.runtime(1).unwrap().generation();
+        rails.reopen(LNB_1).unwrap();
+        rails.set_callback_registered(LNB_1, true).unwrap();
+        let generation = rails.runtime(LNB_1).unwrap().generation();
         assert!(rails
-            .finish_close(1, stale_close_open, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_1, stale_close_open, LnbBackendApplyOutcome::Applied)
             .is_err());
-        assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Open);
-        assert!(rails.runtime(1).unwrap().callback_registered());
-        assert!(rails.runtime(1).unwrap().last_failure().is_none());
+        assert_eq!(rails.runtime(LNB_1).unwrap().state(), LnbRuntimeState::Open);
+        assert!(rails.runtime(LNB_1).unwrap().callback_registered());
+        assert!(rails.runtime(LNB_1).unwrap().last_failure().is_none());
         let pending = rails
             .prepare_state_apply(
-                1,
+                LNB_1,
                 LnbElectricalState {
                     voltage: LnbVoltage::Voltage11V,
                     ..LnbElectricalState::safe()
@@ -2343,18 +2445,18 @@ mod tests {
             )
             .unwrap();
         assert!(rails
-            .finish_close(1, stale_close, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_1, stale_close, LnbBackendApplyOutcome::Applied)
             .is_err());
-        let runtime = rails.runtime(1).unwrap();
+        let runtime = rails.runtime(LNB_1).unwrap();
         assert_eq!(runtime.state(), LnbRuntimeState::Applying);
         assert_eq!(runtime.generation(), generation);
         assert!(runtime.callback_registered());
         assert!(runtime.last_failure().is_none());
         rails
-            .finish_state_apply(1, pending, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_1, pending, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_eq!(
-            rails.runtime(1).unwrap().public_voltage_demand(),
+            rails.runtime(LNB_1).unwrap().public_voltage_demand(),
             Some(LnbVoltage::Voltage11V)
         );
     }
@@ -2363,11 +2465,11 @@ mod tests {
     fn apply_ticket_is_bound_to_issuing_runtime_in_both_directions() {
         for foreign_11v in [false, true] {
             let mut sole = LnbRailRegistry::default();
-            assert!(sole.register_endpoint(1, "rail".into()));
+            assert!(sole.register_endpoint(LNB_1, "rail".into()));
             request_15v(&mut sole, 1);
             let low = sole
                 .prepare_state_apply(
-                    1,
+                    LNB_1,
                     LnbElectricalState {
                         voltage: LnbVoltage::Voltage11V,
                         ..LnbElectricalState::safe()
@@ -2376,21 +2478,21 @@ mod tests {
                 )
                 .unwrap();
             let mut shared = LnbRailRegistry::default();
-            assert!(shared.register_endpoint(1, "rail".into()));
-            assert!(shared.register_endpoint(2, "rail".into()));
+            assert!(shared.register_endpoint(LNB_1, "rail".into()));
+            assert!(shared.register_endpoint(LNB_2, "rail".into()));
             request_15v(&mut shared, 1);
             request_15v(&mut shared, 2);
-            let high = shared.prepare_state_apply(1, POWER_15V, true).unwrap();
+            let high = shared.prepare_state_apply(LNB_1, POWER_15V, true).unwrap();
             let (target, foreign, own, expected) = if foreign_11v {
                 (&mut shared, low, high, LnbVoltage::Voltage15V)
             } else {
                 (&mut sole, high, low, LnbVoltage::Voltage11V)
             };
-            let generation = target.runtime(1).unwrap().generation();
+            let generation = target.runtime(LNB_1).unwrap().generation();
             assert!(target
-                .finish_state_apply(1, foreign, LnbBackendApplyOutcome::Applied)
+                .finish_state_apply(LNB_1, foreign, LnbBackendApplyOutcome::Applied)
                 .is_err());
-            let runtime = target.runtime(1).unwrap();
+            let runtime = target.runtime(LNB_1).unwrap();
             assert_eq!(runtime.generation(), generation);
             assert_eq!(runtime.state(), LnbRuntimeState::Applying);
             assert_eq!(
@@ -2405,22 +2507,26 @@ mod tests {
             assert!(runtime.last_failure().is_none());
             assert_eq!(
                 target
-                    .finish_state_apply(1, own, LnbBackendApplyOutcome::Applied)
+                    .finish_state_apply(LNB_1, own, LnbBackendApplyOutcome::Applied)
                     .unwrap()
                     .voltage,
                 expected
             );
             assert_eq!(
-                target.runtime(1).unwrap().public_voltage_demand(),
+                target.runtime(LNB_1).unwrap().public_voltage_demand(),
                 Some(expected)
             );
             assert_eq!(
-                target.runtime(1).unwrap().backend_committed_state().voltage,
+                target
+                    .runtime(LNB_1)
+                    .unwrap()
+                    .backend_committed_state()
+                    .voltage,
                 expected
             );
             if foreign_11v {
                 assert_eq!(
-                    target.runtime(2).unwrap().public_voltage_demand(),
+                    target.runtime(LNB_2).unwrap().public_voltage_demand(),
                     Some(LnbVoltage::Voltage15V)
                 );
             }
@@ -2431,11 +2537,11 @@ mod tests {
     fn fixed_15v_admission_checks_other_public_demand_before_retaining_lease() {
         for voltage in [LnbVoltage::Voltage11V, LnbVoltage::Voltage15V] {
             let mut registry = LnbRailRegistry::default();
-            assert!(registry.register_endpoint(1, "rail".into()));
-            assert!(registry.register_endpoint(2, "rail".into()));
+            assert!(registry.register_endpoint(LNB_1, "rail".into()));
+            assert!(registry.register_endpoint(LNB_2, "rail".into()));
             let prepared = registry
                 .prepare_state_apply(
-                    2,
+                    LNB_2,
                     LnbElectricalState {
                         voltage,
                         ..LnbElectricalState::safe()
@@ -2444,26 +2550,23 @@ mod tests {
                 )
                 .unwrap();
             registry
-                .finish_state_apply(2, prepared, LnbBackendApplyOutcome::Applied)
+                .finish_state_apply(LNB_2, prepared, LnbBackendApplyOutcome::Applied)
                 .unwrap();
-            let result = registry.retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(1));
+            let result = registry.retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1);
             if voltage == LnbVoltage::Voltage11V {
                 assert!(matches!(result, Err(HalError::InvalidState { .. })));
-                assert_eq!(registry.fixed_power_lease_count(1), Some(0));
+                assert_eq!(registry.fixed_power_lease_count(LNB_1), Some(0));
                 assert_eq!(registry.fixed_power_lnb(FrontendRuntimeId(1)), None);
             } else {
                 assert!(matches!(result, Ok(Some(_))));
-                assert_eq!(registry.fixed_power_lease_count(1), Some(1));
-                assert_eq!(
-                    registry.fixed_power_lnb(FrontendRuntimeId(1)),
-                    Some(LnbRuntimeId(1))
-                );
+                assert_eq!(registry.fixed_power_lease_count(LNB_1), Some(1));
+                assert_eq!(registry.fixed_power_lnb(FrontendRuntimeId(1)), Some(LNB_1));
             }
             assert_eq!(
-                registry.runtime(2).unwrap().public_voltage_demand(),
+                registry.runtime(LNB_2).unwrap().public_voltage_demand(),
                 Some(voltage)
             );
-            assert_eq!(registry.rail_requested_voltage(1), voltage);
+            assert_eq!(registry.rail_requested_voltage(LNB_1), voltage);
         }
     }
 
@@ -2476,39 +2579,44 @@ mod tests {
                 LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
             ] {
                 let mut rails = LnbRailRegistry::default();
-                assert!(rails.register_endpoint(1, "rail".into()));
-                assert!(rails.register_endpoint(2, if same_rail { "rail" } else { "other" }.into()));
+                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                assert!(
+                    rails.register_endpoint(LNB_2, if same_rail { "rail" } else { "other" }.into())
+                );
                 request_15v(&mut rails, 1);
 
-                let pending = rails.prepare_diseqc(1).unwrap();
-                assert!(rails.prepare_diseqc(1).is_err());
-                assert!(rails.prepare_state_apply(1, POWER_15V, true).is_err());
+                let pending = rails.prepare_diseqc(LNB_1).unwrap();
+                assert!(rails.prepare_diseqc(LNB_1).is_err());
+                assert!(rails.prepare_state_apply(LNB_1, POWER_15V, true).is_err());
                 assert!(rails
-                    .prepare_close(1, LnbLifecycleReason::PublicClose)
+                    .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
                     .is_err());
                 assert!(rails
-                    .retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(1))
+                    .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
                     .is_err());
-                let peer_apply = rails.prepare_state_apply(2, POWER_15V, true);
+                let peer_apply = rails.prepare_state_apply(LNB_2, POWER_15V, true);
                 assert_eq!(peer_apply.is_err(), same_rail);
                 if let Ok(peer_apply) = peer_apply {
                     rails
-                        .finish_state_apply(2, peer_apply, LnbBackendApplyOutcome::Applied)
+                        .finish_state_apply(LNB_2, peer_apply, LnbBackendApplyOutcome::Applied)
                         .unwrap();
                 }
-                assert_eq!(rails.rail_committed_voltage(1), None);
-                assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Applying);
+                assert_eq!(rails.rail_committed_voltage(LNB_1), None);
                 assert_eq!(
-                    rails.finish_diseqc(1, pending, outcome).is_ok(),
+                    rails.runtime(LNB_1).unwrap().state(),
+                    LnbRuntimeState::Applying
+                );
+                assert_eq!(
+                    rails.finish_diseqc(LNB_1, pending, outcome).is_ok(),
                     outcome == LnbBackendApplyOutcome::Applied
                 );
                 let unknown = matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_));
                 assert_eq!(
-                    rails.rail_committed_voltage(1),
+                    rails.rail_committed_voltage(LNB_1),
                     (!unknown).then_some(LnbVoltage::Voltage15V)
                 );
                 assert_eq!(
-                    rails.rail_committed_voltage(2),
+                    rails.rail_committed_voltage(LNB_2),
                     if same_rail && unknown {
                         None
                     } else {
@@ -2516,7 +2624,7 @@ mod tests {
                     }
                 );
                 assert_eq!(
-                    rails.runtime(1).unwrap().state(),
+                    rails.runtime(LNB_1).unwrap().state(),
                     if unknown {
                         LnbRuntimeState::Quarantined
                     } else {
@@ -2525,12 +2633,12 @@ mod tests {
                 );
                 if !unknown {
                     request_15v(&mut rails, 2);
-                    let next = rails.prepare_diseqc(1).unwrap();
+                    let next = rails.prepare_diseqc(LNB_1).unwrap();
                     rails
-                        .finish_diseqc(1, next, LnbBackendApplyOutcome::Applied)
+                        .finish_diseqc(LNB_1, next, LnbBackendApplyOutcome::Applied)
                         .unwrap();
                     assert_eq!(
-                        rails.rail_committed_voltage(2),
+                        rails.rail_committed_voltage(LNB_2),
                         Some(LnbVoltage::Voltage15V)
                     );
                 }
@@ -2541,28 +2649,31 @@ mod tests {
     #[test]
     fn stale_diseqc_receipt_after_registry_reset_cannot_change_new_rail_voltage() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(1, "rail".into()));
-        let old = rails.prepare_diseqc(1).unwrap();
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        let old = rails.prepare_diseqc(LNB_1).unwrap();
         rails.clear();
-        assert!(rails.register_endpoint(1, "rail".into()));
-        assert!(rails.register_endpoint(2, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_2, "rail".into()));
         request_15v(&mut rails, 2);
-        let current = rails.prepare_diseqc(1).unwrap();
+        let current = rails.prepare_diseqc(LNB_1).unwrap();
         let error = rails
             .finish_diseqc(
-                1,
+                LNB_1,
                 old,
                 LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
             )
             .unwrap_err();
         assert_eq!(error.step, LnbFailureStep::ValidateState);
-        assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Applying);
-        assert!(rails.runtime(1).unwrap().last_failure().is_none());
+        assert_eq!(
+            rails.runtime(LNB_1).unwrap().state(),
+            LnbRuntimeState::Applying
+        );
+        assert!(rails.runtime(LNB_1).unwrap().last_failure().is_none());
         rails
-            .finish_diseqc(1, current, LnbBackendApplyOutcome::Applied)
+            .finish_diseqc(LNB_1, current, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_eq!(
-            rails.rail_committed_voltage(2),
+            rails.rail_committed_voltage(LNB_2),
             Some(LnbVoltage::Voltage15V)
         );
     }
@@ -2572,25 +2683,25 @@ mod tests {
         let mut first = LnbRailRegistry::default();
         let mut second = LnbRailRegistry::default();
         for rails in [&mut first, &mut second] {
-            assert!(rails.register_endpoint(1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
             request_15v(rails, 1);
         }
-        let foreign = first.prepare_diseqc(1).unwrap();
-        let own = second.prepare_diseqc(1).unwrap();
+        let foreign = first.prepare_diseqc(LNB_1).unwrap();
+        let own = second.prepare_diseqc(LNB_1).unwrap();
         let outcome = LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed);
-        assert!(second.finish_diseqc(1, foreign, outcome).is_err());
+        assert!(second.finish_diseqc(LNB_1, foreign, outcome).is_err());
         assert_eq!(
-            second.runtime(1).unwrap().state(),
+            second.runtime(LNB_1).unwrap().state(),
             LnbRuntimeState::Applying
         );
-        assert!(second.runtime(1).unwrap().last_failure().is_none());
-        assert!(second.finish_diseqc(1, own, outcome).is_err());
+        assert!(second.runtime(LNB_1).unwrap().last_failure().is_none());
+        assert!(second.finish_diseqc(LNB_1, own, outcome).is_err());
         assert_eq!(
-            second.runtime(1).unwrap().state(),
+            second.runtime(LNB_1).unwrap().state(),
             LnbRuntimeState::Quarantined
         );
         assert_eq!(
-            second.runtime(1).unwrap().last_failure().unwrap().step,
+            second.runtime(LNB_1).unwrap().last_failure().unwrap().step,
             LnbFailureStep::SendDiseqc
         );
     }
@@ -2598,71 +2709,74 @@ mod tests {
     #[test]
     fn pending_electrical_change_blocks_competing_rail_prepare_and_new_demand() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(1, "rail".into()));
-        assert!(rails.register_endpoint(2, "rail".into()));
-        assert!(rails.register_endpoint(3, "other".into()));
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_2, "rail".into()));
+        assert!(rails.register_endpoint(LNB_3, "other".into()));
         let low = LnbElectricalState {
             voltage: LnbVoltage::Voltage11V,
             ..LnbElectricalState::safe()
         };
         let high = POWER_15V;
-        let pending = rails.prepare_state_apply(1, low, true).unwrap();
-        assert!(rails.prepare_state_apply(1, high, true).is_err());
-        assert!(rails.prepare_state_apply(2, high, true).is_err());
+        let pending = rails.prepare_state_apply(LNB_1, low, true).unwrap();
+        assert!(rails.prepare_state_apply(LNB_1, high, true).is_err());
+        assert!(rails.prepare_state_apply(LNB_2, high, true).is_err());
         assert!(rails
-            .prepare_close(2, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_2, LnbLifecycleReason::PublicClose)
             .is_err());
         assert!(rails
-            .prepare_fixed_power_off(LnbRuntimeId(2), FrontendRuntimeId(2))
+            .prepare_fixed_power_off(LNB_2, FrontendRuntimeId(2))
             .is_err());
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(2), LnbRuntimeId(2))
+            .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
             .is_err());
-        assert_eq!(rails.fixed_power_lease_count(2), Some(0));
+        assert_eq!(rails.fixed_power_lease_count(LNB_2), Some(0));
         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), None);
-        assert_eq!(rails.runtime(1).unwrap().state(), LnbRuntimeState::Applying);
-        assert!(rails.runtime(1).unwrap().last_failure().is_none());
-        assert_eq!(rails.runtime(2).unwrap().state(), LnbRuntimeState::Open);
-        assert!(rails.runtime(2).unwrap().last_failure().is_none());
+        assert_eq!(
+            rails.runtime(LNB_1).unwrap().state(),
+            LnbRuntimeState::Applying
+        );
+        assert!(rails.runtime(LNB_1).unwrap().last_failure().is_none());
+        assert_eq!(rails.runtime(LNB_2).unwrap().state(), LnbRuntimeState::Open);
+        assert!(rails.runtime(LNB_2).unwrap().last_failure().is_none());
 
-        let other = rails.prepare_state_apply(3, high, true).unwrap();
+        let other = rails.prepare_state_apply(LNB_3, high, true).unwrap();
         rails
-            .finish_state_apply(3, other, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_3, other, LnbBackendApplyOutcome::Applied)
             .unwrap();
         rails
-            .finish_state_apply(1, pending, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_1, pending, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        assert!(rails.prepare_state_apply(2, high, true).is_err());
-        let same = rails.prepare_state_apply(2, low, true).unwrap();
+        assert!(rails.prepare_state_apply(LNB_2, high, true).is_err());
+        let same = rails.prepare_state_apply(LNB_2, low, true).unwrap();
         rails
-            .finish_state_apply(2, same, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_2, same, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        assert_eq!(rails.rail_requested_voltage(2), LnbVoltage::Voltage11V);
+        assert_eq!(rails.rail_requested_voltage(LNB_2), LnbVoltage::Voltage11V);
     }
 
     #[test]
     fn fixed_power_release_counts_only_leases_on_same_rail() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(1, "rail".into()));
-        assert!(rails.register_endpoint(2, "rail".into()));
-        assert!(rails.register_endpoint(3, "other".into()));
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_2, "rail".into()));
+        assert!(rails.register_endpoint(LNB_3, "other".into()));
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(1))
+            .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
             .unwrap()
             .is_some());
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(2), LnbRuntimeId(2))
+            .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
             .unwrap()
             .is_some());
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(3), LnbRuntimeId(3))
+            .retain_fixed_power_lease(FrontendRuntimeId(3), LNB_3)
             .unwrap()
             .is_some());
 
         apply_internal_15v(&mut rails, 2);
-        assert_eq!(rails.fixed_power_lease_count(1), Some(2));
+        assert_eq!(rails.fixed_power_lease_count(LNB_1), Some(2));
         assert!(rails
-            .prepare_fixed_power_off(LnbRuntimeId(2), FrontendRuntimeId(2))
+            .prepare_fixed_power_off(LNB_2, FrontendRuntimeId(2))
             .is_err());
         assert_eq!(
             rails
@@ -2670,72 +2784,66 @@ mod tests {
                 .unwrap(),
             FixedPowerLeaseRelease::Released
         );
-        assert_eq!(rails.fixed_power_lease_count(2), Some(1));
+        assert_eq!(rails.fixed_power_lease_count(LNB_2), Some(1));
         assert_eq!(
             rails
                 .release_fixed_power_lease(FrontendRuntimeId(2))
                 .unwrap(),
-            FixedPowerLeaseRelease::RequiresOff(LnbRuntimeId(2))
+            FixedPowerLeaseRelease::RequiresOff(LNB_2)
         );
         let off = rails
-            .prepare_fixed_power_off(LnbRuntimeId(2), FrontendRuntimeId(2))
+            .prepare_fixed_power_off(LNB_2, FrontendRuntimeId(2))
             .unwrap();
         rails
-            .finish_state_apply(2, off, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_eq!(
-            rails.runtime(2).unwrap().backend_committed_state(),
+            rails.runtime(LNB_2).unwrap().backend_committed_state(),
             LnbElectricalState::safe()
         );
-        assert_eq!(
-            rails.fixed_power_lnb(FrontendRuntimeId(3)),
-            Some(LnbRuntimeId(3))
-        );
+        assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(3)), Some(LNB_3));
     }
 
     #[test]
     fn logical_close_retains_peer_fixed_demand_until_completion() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(1, "rail".into()));
-        assert!(rails.register_endpoint(2, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_2, "rail".into()));
         request_15v(&mut rails, 1);
         assert!(rails
-            .retain_fixed_power_lease(FrontendRuntimeId(2), LnbRuntimeId(2))
+            .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
             .unwrap()
             .is_some());
         let close = rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .unwrap();
         assert!(!close.requires_backend_io());
         assert!(rails
             .release_fixed_power_lease(FrontendRuntimeId(2))
             .is_err());
-        assert_eq!(rails.fixed_power_lease_count(2), Some(1));
-        assert_eq!(
-            rails.fixed_power_lnb(FrontendRuntimeId(2)),
-            Some(LnbRuntimeId(2))
-        );
+        assert_eq!(rails.fixed_power_lease_count(LNB_2), Some(1));
+        assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), Some(LNB_2));
         assert!(rails
-            .prepare_close(1, LnbLifecycleReason::PublicClose)
+            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .is_err());
         assert!(rails
-            .prepare_state_apply(2, LnbElectricalState::safe(), true)
+            .prepare_state_apply(LNB_2, LnbElectricalState::safe(), true)
             .is_err());
         rails
-            .finish_close(1, close, LnbBackendApplyOutcome::Applied)
+            .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        assert_eq!(rails.rail_requested_voltage(2), LnbVoltage::Voltage15V);
+        assert_eq!(rails.rail_requested_voltage(LNB_2), LnbVoltage::Voltage15V);
         assert_eq!(
             rails
                 .release_fixed_power_lease(FrontendRuntimeId(2))
                 .unwrap(),
-            FixedPowerLeaseRelease::RequiresOff(LnbRuntimeId(2))
+            FixedPowerLeaseRelease::RequiresOff(LNB_2)
         );
         let off = rails
-            .prepare_fixed_power_off(LnbRuntimeId(2), FrontendRuntimeId(2))
+            .prepare_fixed_power_off(LNB_2, FrontendRuntimeId(2))
             .unwrap();
         rails
-            .finish_state_apply(2, off, LnbBackendApplyOutcome::Applied)
+            .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), None);
     }
@@ -2744,24 +2852,24 @@ mod tests {
     fn shared_close_keeps_peer_demand_and_last_close_requires_safe_apply() {
         for fixed_power in [false, true] {
             let mut registry = LnbRailRegistry::default();
-            assert!(registry.register_endpoint(1, "rail".into()));
-            assert!(registry.register_endpoint(2, "rail".into()));
+            assert!(registry.register_endpoint(LNB_1, "rail".into()));
+            assert!(registry.register_endpoint(LNB_2, "rail".into()));
             request_15v(&mut registry, 1);
             if fixed_power {
                 registry
-                    .retain_fixed_power_lease(FrontendRuntimeId(2), LnbRuntimeId(2))
+                    .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
                     .unwrap();
             } else {
                 request_15v(&mut registry, 2);
             }
             let logical = registry
-                .prepare_close(1, LnbLifecycleReason::PublicClose)
+                .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
                 .unwrap();
             assert!(!logical.requires_backend_io());
             registry
-                .finish_close(1, logical, LnbBackendApplyOutcome::Applied)
+                .finish_close(LNB_1, logical, LnbBackendApplyOutcome::Applied)
                 .unwrap();
-            let closed = registry.runtime(1).unwrap();
+            let closed = registry.runtime(LNB_1).unwrap();
             assert_eq!(closed.state(), LnbRuntimeState::Closed);
             assert_eq!(closed.registry_state(), LnbElectricalState::safe());
             assert_eq!(
@@ -2769,30 +2877,33 @@ mod tests {
                 LnbVoltage::Voltage15V
             );
             assert!(!closed.has_public_voltage_demand());
-            assert_eq!(registry.rail_requested_voltage(2), LnbVoltage::Voltage15V);
+            assert_eq!(
+                registry.rail_requested_voltage(LNB_2),
+                LnbVoltage::Voltage15V
+            );
             if fixed_power {
                 assert_eq!(
                     registry
                         .release_fixed_power_lease(FrontendRuntimeId(2))
                         .unwrap(),
-                    FixedPowerLeaseRelease::RequiresOff(LnbRuntimeId(2))
+                    FixedPowerLeaseRelease::RequiresOff(LNB_2)
                 );
                 let off = registry
-                    .prepare_fixed_power_off(LnbRuntimeId(2), FrontendRuntimeId(2))
+                    .prepare_fixed_power_off(LNB_2, FrontendRuntimeId(2))
                     .unwrap();
                 registry
-                    .finish_state_apply(2, off, LnbBackendApplyOutcome::Applied)
+                    .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
                     .unwrap();
             }
             let physical = registry
-                .prepare_close(2, LnbLifecycleReason::PublicClose)
+                .prepare_close(LNB_2, LnbLifecycleReason::PublicClose)
                 .unwrap();
             assert!(physical.requires_backend_io());
             registry
-                .finish_close(2, physical, LnbBackendApplyOutcome::Applied)
+                .finish_close(LNB_2, physical, LnbBackendApplyOutcome::Applied)
                 .unwrap();
             assert_eq!(
-                registry.runtime(2).unwrap().backend_committed_state(),
+                registry.runtime(LNB_2).unwrap().backend_committed_state(),
                 LnbElectricalState::safe()
             );
         }

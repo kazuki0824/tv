@@ -23,6 +23,12 @@ pub struct LnbApplyOutcome {
 
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::PreparedLnbStateApply;
+/// fn forge(ticket: PreparedLnbStateApply) {
+///     let _ = PreparedLnbStateApply { target_state: maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(), ..ticket };
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::PreparedLnbStateApply;
 /// fn duplicate(ticket: PreparedLnbStateApply) {
 ///     let _ = ticket.clone();
 /// }
@@ -30,7 +36,7 @@ pub struct LnbApplyOutcome {
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRailRegistry, PreparedLnbStateApply};
 /// fn borrowed(registry: &mut LnbRailRegistry, ticket: &PreparedLnbStateApply) {
-///     let _ = registry.finish_state_apply(1, ticket, LnbBackendApplyOutcome::Applied);
+///     let _ = registry.finish_state_apply(maleicacid_tuner_hal2_common::LnbRuntimeId(1), ticket, LnbBackendApplyOutcome::Applied);
 /// }
 /// ```
 /// ```compile_fail

@@ -46,6 +46,12 @@ pub struct LnbLifecycleOutcome {
 
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::PreparedLnbClose;
+/// fn forge(ticket: PreparedLnbClose) {
+///     let _ = PreparedLnbClose { retain_shared_rail: true, ..ticket };
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::PreparedLnbClose;
 /// fn duplicate(ticket: PreparedLnbClose) {
 ///     let _ = ticket.clone();
 /// }
@@ -53,7 +59,7 @@ pub struct LnbLifecycleOutcome {
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRailRegistry, PreparedLnbClose};
 /// fn borrowed(registry: &mut LnbRailRegistry, ticket: &PreparedLnbClose) {
-///     let _ = registry.finish_close(1, ticket, LnbBackendApplyOutcome::Applied);
+///     let _ = registry.finish_close(maleicacid_tuner_hal2_common::LnbRuntimeId(1), ticket, LnbBackendApplyOutcome::Applied);
 /// }
 /// ```
 #[must_use = "準備済みLNB closeはbackend結果を正確に1件消費する必要があります"]
