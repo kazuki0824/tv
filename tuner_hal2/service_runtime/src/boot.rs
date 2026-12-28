@@ -3459,7 +3459,7 @@ impl TunerServiceRuntime {
         )
     }
 
-    pub fn finish_owner_callback_cleanup_use_case<T>(
+    pub(crate) fn finish_owner_callback_cleanup_use_case<T>(
         &mut self,
         command: OwnerCallbackCleanupArtifactCommand,
         primary_result: Result<T, HalError>,
