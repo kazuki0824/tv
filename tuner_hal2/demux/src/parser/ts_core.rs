@@ -239,6 +239,7 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
     }
     // 同一packの構文だけを検査し、再多重化のための値や過去のpack状態は保持しない。
     let mut entries = &rest[12..];
+    const AUXILIARY_VIDEO_EXTENSIONS: std::ops::RangeInclusive<usize> = 0x10..=0x1f;
     let mut seen = [false; 256];
     let mut seen_extended = [false; 128];
     while let Some(&stream_id) = entries.first() {
@@ -254,11 +255,12 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
             return false;
         }
         // §2.5.3.6: 同じstreamのP-STD境界は一つのsystem header内で一度だけ指定する。
-        let duplicate = if length == 6 {
-            let extension = usize::from(entry[2]);
+        let extension = (length == 6).then(|| usize::from(entry[2]));
+        let auxiliary_video = extension.is_some_and(|id| AUXILIARY_VIDEO_EXTENSIONS.contains(&id));
+        let duplicate = if let Some(extension) = extension {
             let duplicate = seen_extended[extension]
                 || seen[0xfd]
-                || ((0x10..=0x1f).contains(&extension) && seen[0xb9]);
+                || (auxiliary_video && seen[0xb9]);
             seen_extended[extension] = true;
             duplicate
         } else {
@@ -267,7 +269,7 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
                 0xb8 => seen[0xc0..=0xdf].iter().any(|&value| value),
                 0xb9 => {
                     seen[0xe0..=0xef].iter().any(|&value| value)
-                        || seen_extended[0x10..=0x1f].iter().any(|&value| value)
+                        || seen_extended[AUXILIARY_VIDEO_EXTENSIONS].iter().any(|&value| value)
                 }
                 0xc0..=0xdf => seen[0xb8],
                 0xe0..=0xef => seen[0xb9],
@@ -287,7 +289,8 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
         }
         // §2.5.3.6: 音声は128バイト単位、映像は1024バイト単位。
         if (matches!(stream_id, 0xb8 | 0xc0..=0xdf) && bound & 0x20 != 0)
-            || (matches!(stream_id, 0xb9 | 0xe0..=0xef) && bound & 0x20 == 0)
+            || ((matches!(stream_id, 0xb9 | 0xe0..=0xef) || auxiliary_video)
+                && bound & 0x20 == 0)
         {
             return false;
         }

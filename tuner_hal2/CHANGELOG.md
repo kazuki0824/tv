@@ -588,7 +588,8 @@
 # 2026-12-28 PES拡張欄とPCR再送時計の残件を是正する（#344）
 
 - H.222.0 §2.4.3.7 に従い stream_id_extension は 0xFD に限定し、pack_header_field の宣言長内に MPEG-1 または MPEG-2 の pack header の構造を要求する。既存の共用 PES 判定と録画索引の不正入力経路を用い、生 TS 録画は維持する。
-- PES_private_dataにかかる開始符号の模倣を隣接ヘッダー欄と合わせて拒否する。system headerの同一packのmux rateとaudio/video範囲、通常/拡張stream欄の必要長と固定ビット、既知の音声/映像のP-STD尺度を検証する。解析結果を別管理せず、PES/録画索引の既存共用判定を使用する。単一TS・PTS直後と本文12バイト後の分割、正常/破損欄、先行PESとraw録画の実Demux/FMQ試験で検査する。
+- PES_private_dataにかかる開始符号の模倣を隣接ヘッダー欄と同一PES本文先頭最大2バイトまで合わせて拒否する。境界で保留した本文の録画位置と中断時診断を維持する。system headerの同一packのmux rateとaudio/video範囲、通常/拡張stream欄の必要長と固定ビット、既知の音声/映像（補助映像を含む）のP-STD尺度、同一system header内の個別・一括指定の重複を検証する。映像freeze_frameの予約欄を検査する。解析結果や過去packの状態を別管理せず、PES/録画索引の既存共用判定を使用する。
+- 実Demux/FMQ試験では単一TS・PTS直後と本文12バイト後の分割に加え、PES本文境界、短い有界/無界PES、中断時、先行PES有無、録画位置と生TSの保持を検査する。system headerは自己重複を一度、異なる指定を両順で検査し、補助映像の2尺度およびprivate stream拡張の両尺度を全分割位置で照合する。映像freeze_frameの予約欄、正常なslow_motion等と非映像の対照も確認する。
 - 明示不連続境界を一度だけ処理し、PCRだけが更新された再送を時計観測へ通す。完全一致再送は時計を更新しない。
 - 実 Demux / FMQ の既存任意欄試験とPCR試験に正常・異常、分割、再送の対照を追加する。3件の試験準備を共通化する。製品Soong、実機VTSは未確認。
 

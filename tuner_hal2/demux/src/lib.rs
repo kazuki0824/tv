@@ -5075,6 +5075,74 @@ mod tests {
         );
     }
 
+    fn system_header_pes(entries: &[&[u8]]) -> Vec<u8> {
+        let mut optional = pts_field(90_000).to_vec();
+        let entries_len = entries.iter().map(|entry| entry.len()).sum::<usize>();
+        optional.extend_from_slice(&[
+            0x4e,
+            (26 + entries_len) as u8,
+            0,
+            0,
+            1,
+            0xba,
+            0x44,
+            0,
+            4,
+            0,
+            4,
+            1,
+            0,
+            0,
+            7,
+            0xf8,
+            0,
+            0,
+            1,
+            0xbb,
+            0,
+            (6 + entries_len) as u8,
+            0x80,
+            0,
+            3,
+            0,
+            0x20,
+            0x7f,
+        ]);
+        for entry in entries {
+            optional.extend_from_slice(entry);
+        }
+        let body = [0, 0, 1, 0xb3, 0x55];
+        let mut pes = vec![
+            0,
+            0,
+            1,
+            0xe0,
+            0,
+            (3 + optional.len() + body.len()) as u8,
+            0x80,
+            0x81,
+            optional.len() as u8,
+        ];
+        pes.extend_from_slice(&optional);
+        pes.extend_from_slice(&body);
+        pes
+    }
+
+    #[test]
+    fn system_header_extended_video_bound_scale_matches_stream_type() {
+        for (extension, video) in [(0x10, true), (0x1f, true), (0x40, false)] {
+            for scale in [0xc0, 0xe0] {
+                let entry = [0xb7, 0xc0, extension, 0xb6, scale, 1];
+                let pes = system_header_pes(&[&entry]);
+                for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
+                    for prior in [false, true] {
+                        assert_shared_pes_validation(&pes, split, prior, video && scale == 0xc0);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn system_header_bounds_are_unique_in_shared_pes_validation() {
         let audio = [0xc0, 0xc0, 1];
@@ -5105,59 +5173,12 @@ mod tests {
             (&all_extended, &all_extended, true),
         ];
         for &(a, b, invalid) in cases {
-            for (first, second) in [(a, b), (b, a)] {
-                let mut optional = pts_field(90_000).to_vec();
-                let entries_len = first.len() + second.len();
-                optional.extend_from_slice(&[
-                    0x4e,
-                    (26 + entries_len) as u8,
-                    0,
-                    0,
-                    1,
-                    0xba,
-                    0x44,
-                    0,
-                    4,
-                    0,
-                    4,
-                    1,
-                    0,
-                    0,
-                    7,
-                    0xf8,
-                    0,
-                    0,
-                    1,
-                    0xbb,
-                    0,
-                    (6 + entries_len) as u8,
-                    0x80,
-                    0,
-                    3,
-                    0,
-                    0x20,
-                    0x7f,
-                ]);
-                optional.extend_from_slice(first);
-                optional.extend_from_slice(second);
-                let body = [0, 0, 1, 0xb3, 0x55];
-                let mut pes = vec![
-                    0,
-                    0,
-                    1,
-                    0xe0,
-                    0,
-                    (3 + optional.len() + body.len()) as u8,
-                    0x80,
-                    0x81,
-                    optional.len() as u8,
-                ];
-                pes.extend_from_slice(&optional);
-                pes.extend_from_slice(&body);
+            for (first, second) in std::iter::once((a, b)).chain((a != b).then_some((b, a))) {
+                let pes = system_header_pes(&[first, second]);
                 for split in [
                     None,
                     Some(14),
-                    Some(9 + optional.len()),
+                    Some(9 + usize::from(pes[8])),
                     Some(pes.len() - 1),
                 ] {
                     for prior in [false, true] {
