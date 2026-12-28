@@ -87,16 +87,15 @@ impl LnbControlTxn<'_> {
         lnb_id: i32,
         request: LnbVoltageRequest,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        self.prepare_voltage_with_origin(lnb_id, request, true)
+        self.prepare_voltage_with_origin(LnbRuntimeId(lnb_id), request, true)
     }
 
     fn prepare_voltage_with_origin(
         &mut self,
-        lnb_id: i32,
+        lnb_key: LnbRuntimeId,
         request: LnbVoltageRequest,
         public_voltage: bool,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        let lnb_key = LnbRuntimeId(lnb_id);
         let entry = self
             .runtime
             .registry()
@@ -123,7 +122,7 @@ impl LnbControlTxn<'_> {
 
     pub(crate) fn prepare_internal_fixed_15v(
         &mut self,
-        lnb_id: i32,
+        lnb_id: LnbRuntimeId,
     ) -> Result<PreparedLnbControlTxn, HalError> {
         self.prepare_voltage_with_origin(lnb_id, LnbVoltageRequest::Voltage15V, false)
     }

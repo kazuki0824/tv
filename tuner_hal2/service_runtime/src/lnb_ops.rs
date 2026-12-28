@@ -325,22 +325,25 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
                 maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
             )?
         };
-        finish_lnb_close_with_permit(&runtime, prepared, &permit)
-    })?;
-    let mut guard = lock_shared_lnb_runtime(&runtime)?;
-    if aidl_lnb_public_runtime_id_for_close_command(&guard, &command)? != lnb_id {
-        return Err(HalError::internal(
-            HalInternalKind::InvariantViolation,
-            "LNB close object changed runtime id before assignment release",
-        ));
-    }
-    for frontend_id in guard
-        .registry()
-        .selected_frontends_for_lnb(LnbRuntimeId(lnb_id))
-    {
-        crate::frontend_ops::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
-    }
-    Ok(())
+        let executed = prepared.execute(&permit);
+        let mut guard = lock_shared_lnb_runtime(&runtime)?;
+        guard
+            .lnb_mutation_context()
+            .finish_lnb_lifecycle_close(executed)?;
+        if aidl_lnb_public_runtime_id_for_close_command(&guard, &command)? != lnb_id {
+            return Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB close object changed runtime id before assignment release",
+            ));
+        }
+        for frontend_id in guard
+            .registry()
+            .selected_frontends_for_lnb(LnbRuntimeId(lnb_id))
+        {
+            crate::frontend_ops::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
+        }
+        Ok(())
+    })
 }
 
 pub fn close_lnb_after_root_open_rollback_use_case(
@@ -1436,7 +1439,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .unwrap();
             let prepared = runtime
                 .lnb_control_txn()
-                .prepare_internal_fixed_15v(lnb_id.0)
+                .prepare_internal_fixed_15v(lnb_id)
                 .unwrap();
             runtime
                 .lnb_control_txn()
@@ -1589,7 +1592,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .unwrap();
             let prepared = runtime
                 .lnb_control_txn()
-                .prepare_internal_fixed_15v(lnb_id.0)
+                .prepare_internal_fixed_15v(lnb_id)
                 .unwrap();
             runtime
                 .lnb_control_txn()

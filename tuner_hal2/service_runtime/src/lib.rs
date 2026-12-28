@@ -1353,6 +1353,17 @@ mod tests {
         )
         .unwrap();
 
+        let snapshot = runtime
+            .lock()
+            .unwrap()
+            .query()
+            .frontend_runtime_snapshot(1_000_000)
+            .unwrap();
+        assert_eq!(
+            snapshot.scan_session.unwrap().phase(),
+            maleicacid_tuner_hal2_device::FrontendScanPhase::Cancelled
+        );
+
         let first = reason_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let second = reason_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let mut reasons = vec![first, second];

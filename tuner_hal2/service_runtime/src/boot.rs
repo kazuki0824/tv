@@ -4262,7 +4262,7 @@ impl TunerServiceRuntime {
         }
     }
 
-    pub fn unregister_public_runtime_for_closed_aidl_entry(
+    pub(crate) fn unregister_public_runtime_for_closed_aidl_entry(
         &mut self,
         entry: &RuntimeObjectEntry,
     ) -> Result<(), HalError> {
@@ -4273,7 +4273,7 @@ impl TunerServiceRuntime {
         )
     }
 
-    pub fn unregister_public_runtime_for_drop_leak_aidl_entry(
+    pub(crate) fn unregister_public_runtime_for_drop_leak_aidl_entry(
         &mut self,
         entry: &RuntimeObjectEntry,
     ) -> Result<(), HalError> {

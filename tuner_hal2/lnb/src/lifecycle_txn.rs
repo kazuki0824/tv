@@ -47,7 +47,7 @@ pub struct LnbLifecycleOutcome {
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::PreparedLnbClose;
 /// fn forge(ticket: PreparedLnbClose) {
-///     let _ = PreparedLnbClose { retain_shared_rail: true, ..ticket };
+///     let _ = PreparedLnbClose { logical_close: true, ..ticket };
 /// }
 /// ```
 /// ```compile_fail
@@ -70,7 +70,8 @@ pub struct PreparedLnbClose {
     expected_generation: u64,
     already_released: bool,
     recovery: Option<LnbFailureRecord>,
-    retain_shared_rail: bool,
+    reason: LnbLifecycleReason,
+    logical_close: bool,
 }
 
 impl PreparedLnbClose {
@@ -78,12 +79,16 @@ impl PreparedLnbClose {
         self.lnb_id
     }
 
-    pub(crate) const fn retains_shared_rail(&self) -> bool {
-        !self.already_released && self.retain_shared_rail
+    pub(crate) const fn reason(&self) -> LnbLifecycleReason {
+        self.reason
+    }
+
+    pub(crate) const fn is_logical_close(&self) -> bool {
+        !self.already_released && self.logical_close
     }
 
     pub const fn requires_backend_io(&self) -> bool {
-        !self.already_released && !self.retain_shared_rail
+        !self.already_released && !self.logical_close
     }
 }
 
@@ -101,20 +106,20 @@ pub(crate) fn prepare_lnb_close(
 pub(crate) fn prepare_lnb_close_for_rail(
     runtime: &mut LnbRuntime,
     reason: LnbLifecycleReason,
-    retain_shared_rail: bool,
+    logical_close: bool,
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
     let released_drop_cleanup =
         reason == LnbLifecycleReason::OwnerLoss && runtime.has_released_drop_leak();
-    prepare_lnb_close_with_shared_rail(runtime, reason, retain_shared_rail, released_drop_cleanup)
+    prepare_lnb_close_with_shared_rail(runtime, reason, logical_close, released_drop_cleanup)
 }
 
 fn prepare_lnb_close_with_shared_rail(
     runtime: &mut LnbRuntime,
     reason: LnbLifecycleReason,
-    retain_shared_rail: bool,
+    logical_close: bool,
     released_drop_cleanup: bool,
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
-    if retain_shared_rail
+    if logical_close
         && runtime.state() == LnbRuntimeState::Quarantined
         && !(reason == LnbLifecycleReason::OwnerLoss && runtime.has_only_drop_leak())
     {
@@ -131,7 +136,8 @@ fn prepare_lnb_close_with_shared_rail(
         expected_generation: runtime.generation(),
         already_released: runtime.state() == LnbRuntimeState::Closed || released_drop_cleanup,
         recovery,
-        retain_shared_rail,
+        reason,
+        logical_close,
     })
 }
 
@@ -175,10 +181,10 @@ pub(crate) fn finish_lnb_close(
             );
         }
     }
-    if prepared.retain_shared_rail {
+    if prepared.logical_close {
         runtime.commit_logical_close();
     } else {
-        runtime.commit_successful_close(LnbElectricalState::safe());
+        runtime.commit_successful_close();
     }
     Ok(())
 }

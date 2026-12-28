@@ -452,15 +452,9 @@ impl LnbRailRegistry {
             {
                 *voltage = None
             }
-            Err(_) => {}
+            Err(_) => return result,
         }
-        if result.is_ok()
-            || matches!(&result, Err(failure)
-                if failure.step != LnbFailureStep::ValidateState
-                    && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_)))
-        {
-            self.invalidate_rail_acquisitions(id);
-        }
+        self.invalidate_rail_acquisitions(id);
         result
     }
 
@@ -505,6 +499,36 @@ impl LnbRailRegistry {
             || self.rail_has_public_voltage_demand(id, Some(id)))
     }
 
+    fn close_can_be_logical(
+        &self,
+        id: LnbRuntimeId,
+        reason: LnbLifecycleReason,
+    ) -> Result<bool, LnbFailureRecord> {
+        if self.close_retains_shared_rail(id)? {
+            return Ok(true);
+        }
+        let runtime = self
+            .runtimes
+            .get(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        // 初期OFFは実適用の証跡ではない。確定済みの最後のOFFだけをOwnerLossで再利用する。
+        Ok(reason == LnbLifecycleReason::OwnerLoss
+            && matches!(
+                runtime.state(),
+                crate::LnbRuntimeState::Open | crate::LnbRuntimeState::Closing
+            )
+            && runtime.generation() != 0
+            && !runtime.has_public_voltage_demand()
+            && runtime.backend_committed_state() == crate::LnbElectricalState::safe()
+            && self
+                .physical_keys
+                .get(&id)
+                .and_then(|key| self.committed_voltages.get(key))
+                .copied()
+                .flatten()
+                == Some(crate::LnbVoltage::None))
+    }
+
     /// 隔離済みendpointの後片付けが物理回収を必要とするかを既存需要から判定する。
     pub fn close_requires_quarantine_recovery(
         &self,
@@ -532,12 +556,12 @@ impl LnbRailRegistry {
         if self.rail_has_pending_electrical_change(id) {
             return Err(Self::missing_runtime_failure(id));
         }
-        let retain_shared_rail = self.close_retains_shared_rail(id)?;
+        let logical_close = self.close_can_be_logical(id, reason)?;
         let runtime = self
             .runtimes
             .get_mut(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        prepare_lnb_close_for_rail(runtime, reason, retain_shared_rail)
+        prepare_lnb_close_for_rail(runtime, reason, logical_close)
     }
 
     pub fn finish_close(
@@ -546,7 +570,7 @@ impl LnbRailRegistry {
         prepared: PreparedLnbClose,
         outcome: LnbBackendApplyOutcome,
     ) -> Result<(), LnbFailureRecord> {
-        if prepared.retains_shared_rail() && !self.close_retains_shared_rail(id)? {
+        if prepared.is_logical_close() && !self.close_can_be_logical(id, prepared.reason())? {
             return Err(Self::missing_runtime_failure(id));
         }
         let runtime = self
@@ -559,7 +583,7 @@ impl LnbRailRegistry {
             .and_then(|key| self.committed_voltages.get_mut(key))
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         let physical_close = prepared.requires_backend_io();
-        let logical_close = prepared.retains_shared_rail();
+        let logical_close = prepared.is_logical_close();
         let result = finish_lnb_close(runtime, prepared, outcome);
         if physical_close {
             match &result {
@@ -2914,6 +2938,39 @@ mod tests {
             .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), None);
+    }
+
+    #[test]
+    fn owner_loss_reuses_confirmed_last_fixed_off_only() {
+        for (confirmed_off, public_15v) in [(false, false), (true, false), (true, true)] {
+            let mut rails = LnbRailRegistry::default();
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            if confirmed_off {
+                let frontend = FrontendRuntimeId(1);
+                rails.retain_fixed_power_lease(frontend, LNB_1).unwrap();
+                apply_internal_15v(&mut rails, 1);
+                let off = rails.prepare_fixed_power_off(LNB_1, frontend).unwrap();
+                rails
+                    .finish_state_apply(LNB_1, off, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                assert_eq!(rails.fixed_power_lnb(frontend), None);
+            }
+            if public_15v {
+                request_15v(&mut rails, 1);
+            }
+            let close = rails
+                .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
+                .unwrap();
+            assert_eq!(close.requires_backend_io(), !confirmed_off || public_15v);
+            rails
+                .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            assert_eq!(
+                rails.runtime(LNB_1).unwrap().state(),
+                LnbRuntimeState::Closed
+            );
+            assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
+        }
     }
 
     #[test]

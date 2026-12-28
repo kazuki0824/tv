@@ -5404,7 +5404,7 @@ mod frontend_root_reopen_tests {
                     .unwrap();
                 let p = service
                     .lnb_control_txn()
-                    .prepare_internal_fixed_15v(lnb.0)
+                    .prepare_internal_fixed_15v(lnb)
                     .unwrap();
                 service
                     .lnb_control_txn()
@@ -5659,7 +5659,7 @@ mod frontend_root_reopen_tests {
                             .unwrap();
                         let p = service
                             .lnb_control_txn()
-                            .prepare_internal_fixed_15v(a.0)
+                            .prepare_internal_fixed_15v(a)
                             .unwrap();
                         service
                             .lnb_control_txn()
@@ -6258,7 +6258,7 @@ mod frontend_root_reopen_tests {
                         assert!(!peer_lnb.has_public_voltage_demand());
                         let prepared = if fixed {
                             guard.registry_mut_for_test().retain_frontend_fixed_power_lease(FrontendRuntimeId(2), b).unwrap();
-                            guard.lnb_control_txn().prepare_internal_fixed_15v(b.0)
+                            guard.lnb_control_txn().prepare_internal_fixed_15v(b)
                         } else {
                             guard.lnb_control_txn().prepare_voltage(b.0, next)
                         }.unwrap_or_else(|e| panic!("{profile:?} {initial:?}->{next:?} fixed={fixed} op={operation:?} drop={drop_after_off:?} close={close_peer}: {e:?}"));

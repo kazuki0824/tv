@@ -495,7 +495,7 @@ impl FrontendTuneScanTxn {
                         ));
                     }
                 }
-                let prepared = match guard.lnb_control_txn().prepare_internal_fixed_15v(lnb_id.0) {
+                let prepared = match guard.lnb_control_txn().prepare_internal_fixed_15v(lnb_id) {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         return Err(Self::rollback_new_fixed_power_lease(
@@ -1329,7 +1329,7 @@ mod fixed_power_begin_tests {
                     if rejected {
                         let apply = service
                             .lnb_control_txn()
-                            .prepare_internal_fixed_15v(a.0)
+                            .prepare_internal_fixed_15v(a)
                             .unwrap();
                         assert!(service
                             .lnb_control_txn()

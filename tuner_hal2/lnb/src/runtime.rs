@@ -237,7 +237,7 @@ impl LnbRuntime {
         })
     }
 
-    pub fn quarantine_generation_overflow(&mut self) -> LnbFailureRecord {
+    pub(crate) fn quarantine_generation_overflow(&mut self) -> LnbFailureRecord {
         self.quarantine(
             LnbFailureKind::GenerationOverflow,
             LnbFailureStep::AdvanceGeneration,
@@ -283,7 +283,7 @@ impl LnbRuntime {
         record
     }
 
-    pub fn quarantine_indeterminate_backend(
+    pub(crate) fn quarantine_indeterminate_backend(
         &mut self,
         kind: LnbFailureKind,
         step: LnbFailureStep,
@@ -392,9 +392,8 @@ impl LnbRuntime {
     }
 
     /// backend確認済みcloseをallocationや追加I/Oなしで完了する。
-    pub(crate) fn commit_successful_close(&mut self, state: LnbElectricalState) {
-        self.backend_committed_state = state;
-        self.registry_state = state;
+    pub(crate) fn commit_successful_close(&mut self) {
+        self.backend_committed_state = LnbElectricalState::safe();
         self.commit_logical_close();
     }
 

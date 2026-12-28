@@ -2502,32 +2502,6 @@ fn ensure_frontend_object_still_live(
     aidl_object_live(runtime, object_id, generation, AidlObjectKind::Frontend)
 }
 
-fn record_scan_cancelled_from_stop_outcome_locked(
-    runtime: &mut TunerServiceRuntime,
-    frontend_id: i32,
-    outcome: &FrontendWorkerStopOutcome,
-    reason: FrontendWorkerCancelReason,
-) -> Result<(), HalError> {
-    let generation = match outcome {
-        FrontendWorkerStopOutcome::NotRunning => {
-            let snapshot = runtime.query().frontend_runtime_snapshot(frontend_id)?;
-            let Some(session) = snapshot.scan_session else {
-                return Ok(());
-            };
-            if session.phase() != FrontendScanPhase::LockedReported {
-                return Ok(());
-            }
-            session.generation()
-        }
-        FrontendWorkerStopOutcome::StopRequestFailed { error, .. } => return Err(error.clone()),
-        FrontendWorkerStopOutcome::Completed { generation, .. }
-        | FrontendWorkerStopOutcome::BackendSubmitFailed { generation, .. } => *generation,
-    };
-    runtime
-        .frontend_txn()
-        .cancel_frontend_scan_session(frontend_id, generation, reason)
-}
-
 #[cfg(test)]
 fn rollback_started_tune_worker_after_commit_failure(
     runtime: &SharedRuntime,
@@ -7168,16 +7142,6 @@ fn stop_frontend_worker(
     Ok(ticket.complete())
 }
 
-fn record_scan_cancelled_from_stop_outcome(
-    runtime: &SharedRuntime,
-    frontend_id: i32,
-    outcome: &FrontendWorkerStopOutcome,
-    reason: FrontendWorkerCancelReason,
-) -> Result<(), HalError> {
-    let mut guard = lock_runtime(runtime, "service runtime lock poisoned")?;
-    record_scan_cancelled_from_stop_outcome_locked(&mut guard, frontend_id, outcome, reason)
-}
-
 fn record_frontend_stop_reaper_completion(
     runtime: &SharedRuntime,
     sink: SharedFrontendWorkerCleanupDiagnostics,
@@ -7767,9 +7731,23 @@ fn close_frontend_workers_and_live_data_with_sink(
             &runtime,
             "service runtime lock poisoned while preparing frontend close reaping",
         )?;
+        let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
         let generation = guard
             .frontend_txn()
             .prepare_frontend_worker_replacement_generation(frontend_id)?;
+        if snapshot.scan_session.as_ref().is_some_and(|session| {
+            session.generation() == snapshot.generation
+                && matches!(
+                    session.phase(),
+                    FrontendScanPhase::Running | FrontendScanPhase::LockedReported
+                )
+        }) {
+            guard.frontend_txn().cancel_frontend_scan_session(
+                frontend_id,
+                snapshot.generation,
+                reason,
+            )?;
+        }
         guard
             .frontend_txn()
             .fence_frontend_worker_replacement_generation(frontend_id, generation)?;
@@ -7907,8 +7885,11 @@ fn close_frontend_workers_and_live_data_with_sink(
         .iter()
         .find(|(kind, _)| *kind == FrontendWorkerKind::Scan)
     {
-        let scan_cancel_result =
-            record_scan_cancelled_from_stop_outcome(&runtime, frontend_id, scan_outcome, reason);
+        // 現世代の走査取消はfence前に確定済み。旧workerの終端で再度取消しない。
+        let scan_cancel_result = match scan_outcome {
+            FrontendWorkerStopOutcome::StopRequestFailed { error, .. } => Err(error.clone()),
+            _ => Ok(()),
+        };
         report.push(FrontendWorkerCleanupStepOutcome::record_scan_cancelled(
             target,
             frontend_worker_stop_outcome_generation(scan_outcome),
