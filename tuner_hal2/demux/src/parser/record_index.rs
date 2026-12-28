@@ -117,8 +117,8 @@ pub(crate) struct RecordEventState {
 }
 
 impl RecordEventState {
-    pub(crate) fn clear_after_filter_flush(&mut self) {
-        // Filter単独のflushは組立・未配送通知を破棄するが、DVRの録画済み範囲は変えない。
+    pub(crate) fn clear_parser_preserving_receipt(&mut self) {
+        // 録画出力側の境界は組立・未配送通知を破棄するが、入力元の再送候補は失効しない。
         *self = Self {
             origin: self.origin,
             last_input_committed: self.last_input_committed,

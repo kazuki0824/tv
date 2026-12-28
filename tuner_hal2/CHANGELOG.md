@@ -587,7 +587,7 @@
 
 # 2026-12-28 録画索引とPESヘッダー検査の残存不備を是正する（#344）
 
-- Filter単独flushは既存Section/PES/AV assemblerの解析断片とRecordの索引・未配送通知を初期化し、同一入力元の直前候補の受理/commit有無だけ維持する。source relation境界・明示Raw世代・録画DVR flushでは従来の完全初期化を維持する。Section/PESの96条件とRecordの576条件で既受理の再送抑止と未受理の初回配送を検査する。Assembler探索を同一origin/PIDの既存BTreeMap範囲に限定し、通常/確定済みSC索引のイベント変換を共用する。
+- Filter単独flushは既存Section/PES/AV assemblerの解析断片とRecordの索引・未配送通知を初期化し、同一入力元の直前候補の受理/commit有無だけ維持する。source relation境界・明示Raw世代は受理状態も初期化し、録画DVR flush/接続更新では同じRecordのcommit有無を維持する。Section/PESの96条件、音声AVの48条件、Record単独flushの576条件とDVR flush/同じ・別DVR接続更新・Raw世代境界・無変更対照の1056条件で既受理の再送抑止と未受理の初回配送を検査する。Assembler探索を同一origin/PIDの既存BTreeMap範囲に限定し、通常/確定済みSC索引のイベント変換を共用する。
 
 - 未配送の正常TSを直後の合法な再送で回収できる間は既存assemblerの前半と録画索引の解析状態を維持する。別packet・不連続・明示境界では欠落を確定する。Section/PESの320条件、録画の分割・完全一致/PCR更新・実欠落864条件を検査する。既録画の保留PESを未録画の正常な次PUSIで確定したSC索引はSC単独maskでも元位置で1回通知し、128条件で検査する。兄弟Filterの組立世代一致、単一共有録画DVR、実入力共通化の試験を整える。
 

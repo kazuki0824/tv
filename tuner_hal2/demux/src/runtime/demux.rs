@@ -3084,7 +3084,7 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::relation_commit_unknown(dvr_id));
         }
         if reset_record_index {
-            self.pipeline.reset_record_index_state(filter_id);
+            self.pipeline.clear_record_index_parser(filter_id);
         }
         Ok(())
     }
@@ -3386,7 +3386,7 @@ impl DemuxRuntime {
             return false;
         }
         for filter_id in &committed.attached_record_filters {
-            self.pipeline.reset_record_index_state(*filter_id);
+            self.pipeline.clear_record_index_parser(*filter_id);
         }
         true
     }

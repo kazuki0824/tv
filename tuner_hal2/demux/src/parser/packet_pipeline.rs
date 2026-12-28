@@ -1803,6 +1803,12 @@ impl PacketPipeline {
         self.record_event_states.remove(&filter_id);
     }
 
+    pub(crate) fn clear_record_index_parser(&mut self, filter_id: i32) {
+        if let Some(state) = self.record_event_states.get_mut(&filter_id) {
+            state.clear_parser_preserving_receipt();
+        }
+    }
+
     pub(crate) fn raw_output_upstream_origin(
         &self,
         output: crate::TsInputOrigin,
@@ -2130,9 +2136,7 @@ impl PacketPipeline {
             }
         }
         self.clear_filter_flush_generations(filter_id);
-        if let Some(state) = self.record_event_states.get_mut(&filter_id) {
-            state.clear_after_filter_flush();
-        }
+        self.clear_record_index_parser(filter_id);
     }
 
     pub(crate) fn clear_filter_state_for_source_boundary(&mut self, filter_id: i32) {
