@@ -591,9 +591,9 @@
 
 - Raw sourceの明示Filter世代境界では階層の深さにかかわらず未配送の保留索引も失効し、録画出力位置は維持する。2段Rawの上流・直近のflushおよび無境界を比較する。
 
-- 停止中の観測だけで未配送となったSection/PES/AV assemblerには再送を初回配送し、受理済みassemblerとその世代は維持する。Section/PESの直結・Raw、停止対象、Frontend/Playback、単一/分割の56条件を検査する。録画FMQ試験のpacket数は実際の構成容量から導出する。
+- 停止中の観測だけで未配送となったSection/PES/AV assemblerには再送を初回配送し、受理済みassemblerとその世代は維持する。Section/PESの直結・1〜3段Raw、停止対象、Frontend/Playback、単一/分割、完全一致/PCR更新の256条件を検査する。録画FMQ試験のpacket数は実際の構成容量から導出する。
 
-- 入力側の再送判定とは別に既存per-Record索引状態で直前の再送候補のcommit有無を保持し、初めて録画へ書けた再送TSは索引解析する。正規の録画済み再送は従来通り省略し、索引解析の状態検索は一度に集約する。直結・Raw、停止対象、Frontend・Playback、先頭/継続録画、2種のマスク、完全一致・PCR更新の112条件と録画FMQ overflow後の初回commitで検査する。
+- 入力側の再送判定とは別に既存per-Record索引状態で直前の再送候補のcommit有無を保持し、初めて録画へ書けた再送TSは索引解析する。正規の録画済み再送は従来通り省略し、索引解析の状態検索は一度に集約する。直結・Raw、停止対象、Frontend・Playback、先頭/継続録画、2種のマスク、完全一致・PCR更新の112条件と録画FMQ overflow後の初回commit、2段Raw・別録画先・明示不連続・停止前後の96条件で検査する。
 
 - 未配送・未commit入力ではPES/開始符号の未完成解析だけを失効し、最後の録画済みTSのscrambling比較値を維持する。commit済みの不正入力の処理は維持する。Raw・Record Filter・録画DVRの停止と入力境界の108条件、録画FMQ overflow後の2条件を検査する。録画試験の設定とPlayback準備・投入だけを共用する。
 
