@@ -41,8 +41,7 @@ struct FixedPowerLease {
 /// ```
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::{LnbRailRegistry, FixedPowerLeaseAcquisition};
-/// fn consume_twice(registry: &mut LnbRailRegistry, ticket: FixedPowerLeaseAcquisition) {
-///     let _ = registry.rollback_fixed_power_acquisition(ticket);
+/// fn borrowed(registry: &mut LnbRailRegistry, ticket: &FixedPowerLeaseAcquisition) {
 ///     let _ = registry.rollback_fixed_power_acquisition(ticket);
 /// }
 /// ```
@@ -110,8 +109,7 @@ impl FixedPowerBeginReservation {
 /// ```
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::{LnbRailRegistry, PreparedLnbDiseqcCompletion};
-/// fn consume_twice(registry: &mut LnbRailRegistry, ticket: PreparedLnbDiseqcCompletion) {
-///     let _ = registry.finish_diseqc(1, ticket, maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Applied);
+/// fn borrowed(registry: &mut LnbRailRegistry, ticket: &PreparedLnbDiseqcCompletion) {
 ///     let _ = registry.finish_diseqc(1, ticket, maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Applied);
 /// }
 /// ```
