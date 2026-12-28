@@ -764,14 +764,19 @@ impl PesAssembler {
                     }
                 }
             }
-            if self.header_summary.is_some_and(|summary| summary.expected_len.is_none())
+            if self
+                .header_summary
+                .is_some_and(|summary| summary.expected_len.is_none())
                 && self.pid == Some(pid)
                 && self.next_header.is_none()
             {
                 self.next_header = Some(Vec::new());
                 self.next_start_observation = observation;
             } else {
-                if let Some(previous) = self.header_summary.filter(|summary| summary.expected_len.is_none()) {
+                if let Some(previous) = self
+                    .header_summary
+                    .filter(|summary| summary.expected_len.is_none())
+                {
                     self.reset_with_drop(PesDropReason::MalformedNextPes {
                         cause: if self.pid != Some(pid) {
                             PesHeaderError::PidChanged
@@ -917,10 +922,7 @@ impl PesAssembler {
     }
 
     fn reset_with_drop(&mut self, reason: PesDropReason) {
-        if self.pid.is_some()
-            || !self.buf.is_empty()
-            || self.header_summary.is_some()
-        {
+        if self.pid.is_some() || !self.buf.is_empty() || self.header_summary.is_some() {
             self.drop_generation = self.drop_generation.saturating_add(1);
             // push内で発生する破棄は旧PESと新規PESの最大2件。各呼出し後に取り出す。
             let boundary = self.detected_observation.map(|detected| PesDropBoundary {
@@ -1513,6 +1515,43 @@ mod pes_boundary_tests {
             assert_eq!(packets[0].raw_bytes, complete);
             assert_eq!(packets[1].raw_bytes, next);
             assert_eq!(super::PACK_HEADER_VALIDATIONS.get(), 1, "prior={prior}");
+        }
+    }
+
+    #[test]
+    fn bounded_pes_with_pack_header_reuses_confirmed_header() {
+        let pid = packet_pid_for_test(0x100);
+        // pack headerと本文1byteを持つ完結PES。分割に依らず確定済みヘッダーを再利用する。
+        let pes = [
+            0, 0, 1, 0xe0, 0, 20, 0x80, 1, 16, 0x4e, 14, 0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0,
+            7, 0xf8, 0x55,
+        ];
+        let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0xff];
+        for prior in [false, true] {
+            for split in [None, Some(14), Some(25)] {
+                super::PACK_HEADER_VALIDATIONS.set(0);
+                let mut assembler = PesAssembler::default();
+                if prior {
+                    assert!(assembler.push(pid, true, &previous).is_empty());
+                }
+                let mut packets = if let Some(split) = split {
+                    let mut packets = assembler.push(pid, true, &pes[..split]);
+                    packets.extend(assembler.push(pid, false, &pes[split..]));
+                    packets
+                } else {
+                    assembler.push(pid, true, &pes)
+                };
+                if prior {
+                    assert_eq!(packets.remove(0).raw_bytes, previous);
+                }
+                assert_eq!(packets.len(), 1);
+                assert_eq!(packets[0].raw_bytes, pes);
+                assert_eq!(
+                    super::PACK_HEADER_VALIDATIONS.get(),
+                    1,
+                    "prior={prior}, split={split:?}"
+                );
+            }
         }
     }
 

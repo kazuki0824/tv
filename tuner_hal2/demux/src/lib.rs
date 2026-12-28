@@ -5534,7 +5534,7 @@ mod tests {
         let mut next = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
         next.extend_from_slice(&pts_field(90_000));
         next.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
-        for unbounded in [false, true] {
+        for (unbounded, interrupted) in [(false, false), (false, true), (true, false)] {
             for first_body in [&[][..], &[0][..]] {
                 for prior in [false, true] {
                     let mut optional = pts_field(45_000).to_vec();
@@ -5544,7 +5544,7 @@ mod tests {
                     let length = if unbounded {
                         0
                     } else {
-                        (3 + optional.len() + first_body.len()) as u8
+                        (3 + optional.len() + first_body.len() + usize::from(interrupted) * 4) as u8
                     };
                     let mut short =
                         vec![0, 0, 1, 0xe0, 0, length, 0x80, 0x81, optional.len() as u8];
@@ -5562,8 +5562,21 @@ mod tests {
                     let mut packets = Vec::new();
                     let mut starts = Vec::new();
                     let mut sequence = Vec::new();
+                    let mut interrupted_count = 0;
                     for ts in &input {
                         let report = demux.push_ts_packet_from_origin(ts, origin);
+                        interrupted_count += report
+                            .diagnostics
+                            .iter()
+                            .filter(|diagnostic| {
+                                matches!(diagnostic, PipelineDiagnostic::PesAssemblerDrop {
+                                filter_id: 73,
+                                reason: PesDropReason::InterruptedPes {
+                                    discarded_pts_90khz: Some(45_000), discarded_payload,
+                                }, ..
+                            } if *discarded_payload == !first_body.is_empty())
+                            })
+                            .count();
                         for event in report.generated_events {
                             match event {
                                 PipelineGeneratedEvent::PesPacketReady {
@@ -5589,7 +5602,11 @@ mod tests {
                     if prior {
                         expected.push(previous.to_vec());
                     }
-                    expected.extend([short, next.clone()]);
+                    if !interrupted {
+                        expected.push(short);
+                    }
+                    expected.push(next.clone());
+                    assert_eq!(interrupted_count, usize::from(interrupted));
                     assert_eq!(
                         packets, expected,
                         "unbounded={unbounded}, first_body={first_body:?}, prior={prior}"
@@ -5608,6 +5625,12 @@ mod tests {
                     );
                     assert_eq!(sequence.len(), 1);
                     assert_eq!(sequence[0].pts, 90_000);
+                    if interrupted {
+                        assert_eq!(
+                            sequence[0].byte_number,
+                            ((input.len() - 1) * 188 + 183) as i64
+                        );
+                    }
                     assert_eq!(
                         demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
                         input.concat()
