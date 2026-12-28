@@ -565,7 +565,10 @@ mod tests {
     fn duplicate_candidate_expires_after_same_pid_packet_or_one_repeat() {
         let origin = TsInputOrigin::frontend(1);
         for explicit in [false, true] {
-            for between in [0, 1, 2] {
+            for (between, stop) in [0, 1, 2, 3]
+                .into_iter()
+                .flat_map(|between| [None, Some(74), Some(72)].map(|stop| (between, stop)))
+            {
                 let mut demux = DemuxRuntime::new(1, 1);
                 demux
                     .register_filter(open_filter_runtime_with_queue(
@@ -586,6 +589,9 @@ mod tests {
                     )
                     .unwrap();
                 demux.start_filter_runtime(74).unwrap();
+                if stop.is_some() {
+                    connect_raw_source_for_stop_test(&mut demux, 74, 0x100);
+                }
                 let make = |base| {
                     let mut p = pcr_payload_packet(0x100, 5, base);
                     p[1] |= 0x40;
@@ -597,6 +603,9 @@ mod tests {
                 };
                 let first = make(90_000);
                 demux.push_ts_packet_from_origin(&first, origin);
+                if let Some(stop) = stop {
+                    demux.stop_filter_runtime(stop).unwrap();
+                }
                 match between {
                     0 => {
                         demux.push_ts_packet_from_origin(&make(90_009), origin);
@@ -604,9 +613,13 @@ mod tests {
                     1 => {
                         demux.push_ts_packet_from_origin(&pcr_packet(0x100, 5, 90_009), origin);
                     }
-                    _ => {
+                    2 => {
                         demux.push_ts_packet_from_origin(&pcr_packet(0x101, 5, 90_009), origin);
                     }
+                    _ => {}
+                }
+                if let Some(stop) = stop {
+                    demux.start_filter_runtime(stop).unwrap();
                 }
                 let report = demux.push_ts_packet_from_origin(&make(90_018), origin);
                 let is_repeat = report.diagnostics.iter().any(|diagnostic| {
@@ -615,10 +628,10 @@ mod tests {
                         PipelineDiagnostic::DuplicatePacketAssemblySuppressed { .. }
                     )
                 });
-                assert_eq!(is_repeat, between == 2);
+                assert_eq!(is_repeat, between >= 2);
                 assert_eq!(
                     demux.read_filter_fmq_bytes_for_test(74).unwrap().len(),
-                    if explicit && between != 2 { 352 } else { 176 }
+                    if explicit && between < 2 { 352 } else { 176 }
                 );
             }
         }
@@ -5496,12 +5509,39 @@ mod tests {
         );
     }
 
+    // 既存の直結試験に、同じ下流filterをRaw経由で接続する条件を追加する。
+    fn connect_raw_source_for_stop_test(demux: &mut DemuxRuntime, sink: i32, pid: i32) {
+        demux
+            .register_filter(open_filter_runtime_with_queue(
+                72,
+                1,
+                FilterOpenType::TsRaw,
+                None,
+            ))
+            .unwrap();
+        demux
+            .configure_filter_runtime(
+                72,
+                FilterPipelineConfig {
+                    tpid: Some(pid),
+                    raw: true,
+                    record_index: None,
+                },
+            )
+            .unwrap();
+        demux.set_filter_source_non_null(sink, 72).1.unwrap();
+        demux.start_filter_runtime(72).unwrap();
+    }
+
     #[test]
     fn stopped_section_filter_discards_only_missed_input() {
         let origin = TsInputOrigin::frontend(1);
         let a = [0x70, 0x70, 5, 0xe8, 0x01, 0x10, 0x20, 0x30];
         let b = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
-        for misses in [false, true] {
+        for (misses, raw_stop) in [false, true]
+            .into_iter()
+            .flat_map(|misses| [None, Some(73), Some(72)].map(|stop| (misses, stop)))
+        {
             let mut demux = DemuxRuntime::new(1, 1);
             for id in [73, 74] {
                 demux
@@ -5524,10 +5564,13 @@ mod tests {
                     .unwrap();
                 demux.start_filter_runtime(id).unwrap();
             }
+            if raw_stop.is_some() {
+                connect_raw_source_for_stop_test(&mut demux, 73, 0x14);
+            }
             let prefix_a = [&[0], &a[..5]].concat();
             demux
                 .push_ts_packet_from_origin(&exact_pes_ts(0x14, 0, true, false, &prefix_a), origin);
-            demux.stop_filter_runtime(73).unwrap();
+            demux.stop_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
             demux
                 .push_ts_packet_from_origin(&exact_pes_ts(0x15, 0, true, false, &prefix_a), origin);
             if misses {
@@ -5541,7 +5584,7 @@ mod tests {
                     origin,
                 );
             }
-            demux.start_filter_runtime(73).unwrap();
+            demux.start_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
             let report = demux.push_ts_packet_from_origin(
                 &exact_pes_ts(
                     0x14,
@@ -5591,7 +5634,12 @@ mod tests {
     #[test]
     fn record_index_gap_is_fenced_for_stopped_filter_or_dvr() {
         let origin = TsInputOrigin::frontend(1);
-        for stop_dvr in [false, true] {
+        for (stop_dvr, raw_stop) in [
+            (false, None),
+            (true, None),
+            (false, Some(73)),
+            (false, Some(72)),
+        ] {
             for misses in [false, true] {
                 let mut demux = DemuxRuntime::new(1, 1);
                 for id in [73, 74] {
@@ -5619,7 +5667,11 @@ mod tests {
                         .unwrap();
                     demux.start_filter_runtime(id).unwrap();
                 }
-                for id in if stop_dvr { vec![75, 76] } else { vec![75] } {
+                if raw_stop.is_some() {
+                    connect_raw_source_for_stop_test(&mut demux, 73, 0x100);
+                }
+                let separate_dvr = stop_dvr || raw_stop.is_some();
+                for id in if separate_dvr { vec![75, 76] } else { vec![75] } {
                     demux
                         .register_dvr(DemuxRuntime::open_dvr_runtime(
                             id,
@@ -5634,14 +5686,14 @@ mod tests {
                 }
                 demux.attach_dvr_filter(75, 73).unwrap();
                 demux
-                    .attach_dvr_filter(if stop_dvr { 76 } else { 75 }, 74)
+                    .attach_dvr_filter(if separate_dvr { 76 } else { 75 }, 74)
                     .unwrap();
                 let prefix = exact_pes_ts(0x100, 0, false, false, &[0, 0]);
                 demux.push_ts_packet_from_origin(&prefix, origin);
                 if stop_dvr {
                     demux.stop_dvr_runtime(75).unwrap();
                 } else {
-                    demux.stop_filter_runtime(73).unwrap();
+                    demux.stop_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
                 }
                 demux.push_ts_packet_from_origin(
                     &exact_pes_ts(0x101, 0, false, false, &[0x55]),
@@ -5654,7 +5706,7 @@ mod tests {
                 if stop_dvr {
                     demux.start_dvr_runtime(75).unwrap();
                 } else {
-                    demux.start_filter_runtime(73).unwrap();
+                    demux.start_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
                 }
                 let suffix =
                     exact_pes_ts(0x100, if misses { 2 } else { 1 }, false, false, &[1, 0xb3]);
@@ -5674,13 +5726,13 @@ mod tests {
                 };
                 assert_eq!(index(73), if misses { None } else { Some(186) });
                 assert_eq!(index(74), Some(if misses { 374 } else { 186 }));
-                let own = if misses && !stop_dvr {
+                let own = if misses && !separate_dvr {
                     [prefix, middle, suffix].concat()
                 } else {
                     [prefix, suffix].concat()
                 };
                 assert_eq!(demux.read_record_dvr_queue_bytes_for_test(75).unwrap(), own);
-                if stop_dvr {
+                if separate_dvr {
                     assert_eq!(
                         demux.read_record_dvr_queue_bytes_for_test(76).unwrap(),
                         if misses {
@@ -5708,7 +5760,10 @@ mod tests {
         let origin = TsInputOrigin::frontend(1);
         let a = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
         let b = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xb1, 0xb2, 0xb3];
-        for misses in [false, true] {
+        for (misses, raw_stop) in [false, true]
+            .into_iter()
+            .flat_map(|misses| [None, Some(73), Some(72)].map(|stop| (misses, stop)))
+        {
             let mut demux = DemuxRuntime::new(1, 1);
             for id in [73, 74] {
                 demux
@@ -5731,9 +5786,12 @@ mod tests {
                     .unwrap();
                 demux.start_filter_runtime(id).unwrap();
             }
+            if raw_stop.is_some() {
+                connect_raw_source_for_stop_test(&mut demux, 73, 0x100);
+            }
             let first = exact_pes_ts(0x100, 0, true, false, &a[..10]);
             demux.push_ts_packet_from_origin(&first, origin);
-            demux.stop_filter_runtime(73).unwrap();
+            demux.stop_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
             // 無関係PIDと再送は取りこぼしではない。
             demux.push_ts_packet_from_origin(&exact_pes_ts(0x101, 0, true, false, &a), origin);
             demux.push_ts_packet_from_origin(&first, origin);
@@ -5747,7 +5805,7 @@ mod tests {
                     origin,
                 );
             }
-            demux.start_filter_runtime(73).unwrap();
+            demux.start_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
             let report = demux.push_ts_packet_from_origin(
                 &exact_pes_ts(
                     0x100,
