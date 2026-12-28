@@ -358,6 +358,24 @@ mod tests {
     }
 
     #[test]
+    fn rejected_second_prepare_preserves_first_apply() {
+        let mut runtime = LnbRuntime::new(1);
+        let target = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let pending = prepare_lnb_state_apply(&mut runtime, target).unwrap();
+        let error = prepare_public_lnb_voltage_apply(&mut runtime, target).unwrap_err();
+        assert_eq!(error.kind, LnbFailureKind::InvalidState);
+        assert_eq!(runtime.state(), LnbRuntimeState::Applying);
+        assert!(runtime.last_failure().is_none());
+        assert_eq!(
+            finish_lnb_state_apply(&mut runtime, pending, LnbBackendApplyOutcome::Applied),
+            Ok(target)
+        );
+    }
+
+    #[test]
     fn explicit_backend_rejection_restores_open_with_registry_unchanged() {
         let mut runtime = LnbRuntime::new(1);
         let target = LnbElectricalState {

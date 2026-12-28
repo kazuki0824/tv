@@ -291,50 +291,54 @@ impl LnbRuntime {
         self.quarantine(kind, step)
     }
 
-    pub(crate) fn begin_fixed_power_off_recovery(
-        &mut self,
-    ) -> Result<LnbFailureRecord, LnbFailureRecord> {
-        if self.state == LnbRuntimeState::Quarantined && self.public_voltage_requested.is_none() {
-            if let Some(record) = self.last_failure.as_ref().filter(|record| {
-                matches!(
-                    (record.kind, record.step),
-                    (
-                        LnbFailureKind::BackendApplyFailed,
-                        LnbFailureStep::ApplyBackend
-                    ) | (
-                        LnbFailureKind::DropWithoutClose,
-                        LnbFailureStep::DropLeakRecord
-                    )
-                )
-            }) {
-                let record = record.clone();
-                self.state = LnbRuntimeState::Applying;
-                return Ok(record);
-            }
+    fn fixed_power_off_recovery_record(&self) -> Option<&LnbFailureRecord> {
+        if self.state != LnbRuntimeState::Quarantined || self.public_voltage_requested.is_some() {
+            return None;
         }
-        Err(LnbFailureRecord {
-            lnb_id: self.lnb_id,
-            kind: LnbFailureKind::InvalidState,
-            step: LnbFailureStep::ValidateState,
+        self.last_failure.as_ref().filter(|record| {
+            matches!(
+                (record.kind, record.step),
+                (
+                    LnbFailureKind::BackendApplyFailed,
+                    LnbFailureStep::ApplyBackend
+                ) | (
+                    LnbFailureKind::DropWithoutClose,
+                    LnbFailureStep::DropLeakRecord
+                )
+            )
         })
     }
 
-    pub(crate) fn begin_apply(&mut self) -> Result<(), LnbFailureRecord> {
-        match self.state {
-            LnbRuntimeState::Open => {
-                self.state = LnbRuntimeState::Applying;
-                Ok(())
-            }
-            LnbRuntimeState::Quarantined => Err(LnbFailureRecord {
+    pub(crate) fn can_take_fixed_power_lease(&self) -> bool {
+        matches!(self.state, LnbRuntimeState::Open | LnbRuntimeState::Closed)
+            || self.fixed_power_off_recovery_record().is_some()
+    }
+
+    pub(crate) fn begin_fixed_power_off_recovery(
+        &mut self,
+    ) -> Result<LnbFailureRecord, LnbFailureRecord> {
+        let record = self
+            .fixed_power_off_recovery_record()
+            .cloned()
+            .ok_or(LnbFailureRecord {
                 lnb_id: self.lnb_id,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
-            }),
-            _ => {
-                Err(self
-                    .record_failure(LnbFailureKind::InvalidState, LnbFailureStep::ValidateState))
-            }
+            })?;
+        self.state = LnbRuntimeState::Applying;
+        Ok(record)
+    }
+
+    pub(crate) fn begin_apply(&mut self) -> Result<(), LnbFailureRecord> {
+        if self.state != LnbRuntimeState::Open {
+            return Err(LnbFailureRecord {
+                lnb_id: self.lnb_id,
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::ValidateState,
+            });
         }
+        self.state = LnbRuntimeState::Applying;
+        Ok(())
     }
 
     pub(crate) fn begin_close(
