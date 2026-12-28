@@ -1,11 +1,7 @@
-use crate::{registry::RegistryCommitError, RuntimeCommandDispatchError, RuntimeObjectTableError};
+use crate::{registry::RegistryCommitError, RuntimeObjectTableError};
 #[cfg(test)]
 use maleicacid_tuner_hal2_common::HalInvalidArgumentKind;
 use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, HalInvalidStateKind};
-
-pub(crate) fn command_dispatch_error_to_hal(error: RuntimeCommandDispatchError) -> HalError {
-    error.into_hal_error()
-}
 
 pub fn object_table_error_to_hal(error: RuntimeObjectTableError) -> HalError {
     match error {

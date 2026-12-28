@@ -66,10 +66,7 @@ impl IFrontend for FrontendAidlObject {
             || {
                 let converted =
                     aidl_frontend_settings_to_request(settings).map_err(status_from_hal_error)?;
-                Ok((
-                    AidlMethodCall::FrontendTune(converted.request.clone()),
-                    converted,
-                ))
+                Ok((AidlMethodCall::FrontendTune, converted))
             },
             |runtime, handle, dispatch_proof, converted| {
                 FrontendTuneScanTxn::begin_tune(
@@ -119,10 +116,7 @@ impl IFrontend for FrontendAidlObject {
                 let scan_mode = aidl_scan_type_to_mode(scan_type).map_err(status_from_hal_error)?;
                 let converted =
                     aidl_frontend_settings_to_request(settings).map_err(status_from_hal_error)?;
-                Ok((
-                    AidlMethodCall::FrontendScan(converted.request.clone()),
-                    (converted, scan_mode),
-                ))
+                Ok((AidlMethodCall::FrontendScan, (converted, scan_mode)))
             },
             |runtime, handle, dispatch_proof, (converted, scan_mode)| {
                 FrontendTuneScanTxn::begin_scan(

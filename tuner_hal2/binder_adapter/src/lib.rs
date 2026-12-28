@@ -23,7 +23,4 @@ pub use maleicacid_tuner_hal2_domain_request::{
     FrontendSettingsRequest, LnbSetSatellitePositionRequest, LnbToneRequest, LnbVoltageRequest,
     OpenDvrRequest, RuntimeExecutableRequest, RuntimeTransactionName, AIDL_TRANSACTION_TABLE,
 };
-pub use status::{
-    AidlFailureSource, AidlStatusMapper, ApiStatusPrecedence, DomainResult, StatusPrecedenceStep,
-    TunerStatusCode,
-};
+pub use status::{AidlStatusMapper, DomainResult, TunerStatusCode};

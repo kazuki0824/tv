@@ -7,14 +7,14 @@ use maleicacid_tuner_hal2_common::{
 };
 use maleicacid_tuner_hal2_device::{FrontendRuntimeState, FrontendSignalState};
 use maleicacid_tuner_hal2_domain_request::{
-    AidlApi, AidlMethodAdapter, AidlMethodCall, AidlObjectGeneration, AidlObjectId, AidlObjectKind,
-    CommandPlan, RuntimeExecutableRequest,
+    AidlApi, AidlMethodAdapter, AidlMethodCall, AidlMethodPlan, AidlObjectGeneration, AidlObjectId,
+    AidlObjectKind,
 };
 
 use crate::{
     boot::{map_queue_descriptor_query_error, QueueDescriptorExportPlan},
     diagnostics::QueueDescriptorQueryDiagnosticRecord,
-    method_dispatch::plan_object_method_dispatch,
+    method_validation::validate_method_request,
     object_lifecycle::aidl_object_live,
     TunerServiceRuntime,
 };
@@ -550,36 +550,6 @@ fn finish_queue_descriptor_export(
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct ObjectMethodUseCasePlan {
-    command_plan: CommandPlan,
-    executable_request: Option<RuntimeExecutableRequest>,
-}
-
-impl ObjectMethodUseCasePlan {
-    fn new(
-        command_plan: CommandPlan,
-        executable_request: Option<RuntimeExecutableRequest>,
-    ) -> Self {
-        Self {
-            command_plan,
-            executable_request,
-        }
-    }
-
-    const fn command_plan(&self) -> CommandPlan {
-        self.command_plan
-    }
-    fn executable_request(&self) -> Option<RuntimeExecutableRequest> {
-        self.executable_request.clone()
-    }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct ObjectMethodDispatchProof {
-    target: ObjectMethodUseCaseTarget,
-}
-
-#[derive(Debug, Eq, PartialEq)]
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
 pub struct ObjectMethodExecutionToken {
     target: ObjectMethodUseCaseTarget,
@@ -608,83 +578,23 @@ impl ObjectMethodExecutionToken {
     }
 }
 
-impl ObjectMethodDispatchProof {
-    const fn new(target: ObjectMethodUseCaseTarget) -> Self {
-        Self { target }
-    }
-
-    fn consume_for_target(self, target: ObjectMethodUseCaseTarget) -> Result<(), HalError> {
-        if self.target == target {
-            Ok(())
-        } else {
-            Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "dispatch proof target does not match object method target",
-            ))
-        }
-    }
-}
-
 #[derive(Debug)]
 pub enum ObjectMethodUseCaseBuildError<E> {
     Runtime(HalError),
     Builder(E),
 }
 
-fn build_plan(
-    command_plan: CommandPlan,
-    executable_request: Option<RuntimeExecutableRequest>,
-) -> ObjectMethodUseCasePlan {
-    ObjectMethodUseCasePlan::new(command_plan, executable_request)
-}
-
 fn validate_plan_target(
-    plan: &ObjectMethodUseCasePlan,
+    plan: &AidlMethodPlan,
     target: ObjectMethodUseCaseTarget,
 ) -> Result<(), HalError> {
-    if plan.command_plan().object() != target.object_kind() {
+    if plan.command_plan.object() != target.object_kind() {
         return Err(HalError::invalid_state(
             HalInvalidStateKind::InvalidLifecycle,
             "AIDL method/object kind mismatch",
         ));
     }
     Ok(())
-}
-
-fn plan_aidl_method_call(method: AidlMethodCall) -> Result<ObjectMethodUseCasePlan, HalError> {
-    let method_plan = AidlMethodAdapter::plan(method)?;
-    Ok(build_plan(
-        method_plan.command_plan,
-        method_plan.executable_request.clone(),
-    ))
-}
-
-fn build_aidl_method_plan_after_live_inner<T, E, F>(
-    runtime: &SharedObjectMethodRuntime,
-    target: ObjectMethodUseCaseTarget,
-    build: F,
-) -> Result<(ObjectMethodUseCasePlan, T), ObjectMethodUseCaseBuildError<E>>
-where
-    F: FnOnce() -> Result<(AidlMethodCall, T), E>,
-{
-    let mut runtime = TunerServiceRuntime::lock_shared(
-        runtime.as_ref(),
-        "service runtimeのロックが汚染されています",
-    )
-    .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
-    aidl_object_live(
-        &runtime,
-        target.object_id(),
-        target.generation(),
-        target.object_kind(),
-    )
-    .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
-    let (method, request) = build().map_err(ObjectMethodUseCaseBuildError::Builder)?;
-    let plan = plan_aidl_method_call(method).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
-    validate_plan_target(&plan, target).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
-    plan_object_method_dispatch(&mut runtime, plan.command_plan(), plan.executable_request())
-        .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
-    Ok((plan, request))
 }
 
 /// object methodのvalidation、planning、dispatch、一回限り実行権限発行を所有する正規call-local owner。
@@ -702,7 +612,7 @@ impl ObjectMethodUseCase {
     ) -> Result<ObjectQueryResponse, HalError> {
         let target = ObjectMethodUseCaseTarget::new(object_id, generation, object_kind);
         let execution = {
-            let mut runtime = TunerServiceRuntime::lock_shared(
+            let runtime = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
                 "service runtimeのロックが汚染されています",
             )?;
@@ -713,13 +623,9 @@ impl ObjectMethodUseCase {
                 target.object_kind(),
             )?;
             let method = request.method();
-            let plan = plan_aidl_method_call(method)?;
+            let plan = AidlMethodAdapter::plan(method)?;
             validate_plan_target(&plan, target)?;
-            plan_object_method_dispatch(
-                &mut runtime,
-                plan.command_plan(),
-                plan.executable_request(),
-            )?;
+            validate_method_request(&runtime, plan.executable_request.as_ref())?;
             let query = runtime.query();
             prepare_object_query_request(&query, target, request)?
         };
@@ -739,7 +645,7 @@ impl ObjectMethodUseCase {
     {
         let target = ObjectMethodUseCaseTarget::new(object_id, generation, object_kind);
         let execution = {
-            let mut runtime = TunerServiceRuntime::lock_shared(
+            let runtime = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
                 "service runtimeのロックが汚染されています",
             )
@@ -752,14 +658,10 @@ impl ObjectMethodUseCase {
             )
             .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
             let plan =
-                plan_aidl_method_call(method).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
+                AidlMethodAdapter::plan(method).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
             validate_plan_target(&plan, target).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
-            plan_object_method_dispatch(
-                &mut runtime,
-                plan.command_plan(),
-                plan.executable_request(),
-            )
-            .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
+            validate_method_request(&runtime, plan.executable_request.as_ref())
+                .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
             let request = build().map_err(ObjectMethodUseCaseBuildError::Builder)?;
             let query = runtime.query();
             prepare_object_query_request(&query, target, request)
@@ -796,12 +698,10 @@ impl ObjectMethodUseCase {
         )
         .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
         let (method, request) = build().map_err(ObjectMethodUseCaseBuildError::Builder)?;
-        let plan = plan_aidl_method_call(method).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
+        let plan =
+            AidlMethodAdapter::plan(method).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
         validate_plan_target(&plan, target).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
-        plan_object_method_dispatch(&mut runtime, plan.command_plan(), plan.executable_request())
-            .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
-        ObjectMethodDispatchProof::new(target)
-            .consume_for_target(target)
+        validate_method_request(&runtime, plan.executable_request.as_ref())
             .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
         execute(
             &mut runtime,
@@ -826,7 +726,7 @@ impl ObjectMethodUseCase {
     {
         let target = ObjectMethodUseCaseTarget::new(object_id, generation, object_kind);
         let request = {
-            let mut runtime_guard = TunerServiceRuntime::lock_shared(
+            let runtime_guard = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
                 "service runtimeのロックが汚染されています",
             )
@@ -840,16 +740,9 @@ impl ObjectMethodUseCase {
             .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
             let (method, request) = build().map_err(ObjectMethodUseCaseBuildError::Builder)?;
             let plan =
-                plan_aidl_method_call(method).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
+                AidlMethodAdapter::plan(method).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
             validate_plan_target(&plan, target).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
-            plan_object_method_dispatch(
-                &mut runtime_guard,
-                plan.command_plan(),
-                plan.executable_request(),
-            )
-            .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
-            ObjectMethodDispatchProof::new(target)
-                .consume_for_target(target)
+            validate_method_request(&runtime_guard, plan.executable_request.as_ref())
                 .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
             request
         };
@@ -867,15 +760,24 @@ impl ObjectMethodUseCase {
         generation: AidlObjectGeneration,
         object_kind: AidlObjectKind,
         build: F,
-    ) -> Result<AidlApi, ObjectMethodUseCaseBuildError<E>>
+    ) -> Result<(), ObjectMethodUseCaseBuildError<E>>
     where
         F: FnOnce() -> Result<AidlMethodCall, E>,
     {
         let target = ObjectMethodUseCaseTarget::new(object_id, generation, object_kind);
-        let (plan, ()) = build_aidl_method_plan_after_live_inner(runtime, target, || {
-            build().map(|method| (method, ()))
-        })?;
-        Ok(plan.command_plan().api())
+        let runtime = TunerServiceRuntime::lock_shared(
+            runtime.as_ref(),
+            "service runtimeのロックが汚染されています",
+        )
+        .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
+        aidl_object_live(&runtime, object_id, generation, object_kind)
+            .map_err(ObjectMethodUseCaseBuildError::Runtime)?;
+        let method = build().map_err(ObjectMethodUseCaseBuildError::Builder)?;
+        let plan =
+            AidlMethodAdapter::plan(method).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
+        validate_plan_target(&plan, target).map_err(ObjectMethodUseCaseBuildError::Runtime)?;
+        validate_method_request(&runtime, plan.executable_request.as_ref())
+            .map_err(ObjectMethodUseCaseBuildError::Runtime)
     }
 }
 
@@ -885,6 +787,7 @@ mod tests {
     use maleicacid_tuner_hal2_demux::{
         FilterConfig, FilterConfigKind, FilterOpenType, OpenFilterRequest,
     };
+    use maleicacid_tuner_hal2_domain_request::RuntimeExecutableRequest;
 
     fn snapshot(
         lnb_profile: Option<LnbRegistryProfile>,

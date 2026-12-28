@@ -47,22 +47,6 @@ pub const fn scan_candidate_owner() -> ScanCandidateOwner {
     ScanCandidateOwner::TisExplicitCandidate
 }
 
-pub fn configure_ip_cid_result(_ip_cid: i32) -> Result<(), HalError> {
-    Err(HalError::Unsupported(
-        "IP CIDは製品のTS専用capability/profileの範囲外です",
-    ))
-}
-
-pub fn configure_monitor_event_result(monitor_event_types: i32) -> Result<(), HalError> {
-    if monitor_event_types == 0 {
-        Ok(())
-    } else {
-        Err(HalError::Unsupported(
-            "monitor eventはこのprofileで宣言されていません",
-        ))
-    }
-}
-
 pub fn failure_domain(error: &HalError) -> RuntimeFailureDomain {
     match error {
         HalError::ComposedFailure { primary, .. } => failure_domain(primary),
@@ -124,27 +108,6 @@ mod tests {
         assert!(!transport_declared(TransportCapability::Tlv));
         assert!(!transport_declared(TransportCapability::Alp));
         assert!(!transport_declared(TransportCapability::IpCid));
-    }
-
-    #[test]
-    fn monitor_event_zero_is_noop_nonzero_is_unavailable_boundary() {
-        assert!(configure_monitor_event_result(0).is_ok());
-        assert!(matches!(
-            configure_monitor_event_result(1),
-            Err(HalError::Unsupported(_) | HalError::UnsupportedDetail { .. })
-        ));
-    }
-
-    #[test]
-    fn ip_cid_is_never_accepted_as_save_only_success() {
-        assert!(matches!(
-            configure_ip_cid_result(0),
-            Err(HalError::Unsupported(_) | HalError::UnsupportedDetail { .. })
-        ));
-        assert!(matches!(
-            configure_ip_cid_result(-1),
-            Err(HalError::Unsupported(_) | HalError::UnsupportedDetail { .. })
-        ));
     }
 
     #[test]
