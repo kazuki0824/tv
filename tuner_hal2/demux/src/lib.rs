@@ -646,6 +646,152 @@ mod tests {
     }
 
     #[test]
+    fn raw_stop_invalidates_only_descendant_pcr_clocks_at_commit() {
+        let origin = TsInputOrigin::frontend(1);
+        for (depth, during) in [(1, 0), (1, 1), (1, 2), (1, 3), (2, 0)] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            for filter_id in [74, 75] {
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        filter_id,
+                        1,
+                        FilterOpenType::TsPcr,
+                        None,
+                    ))
+                    .unwrap();
+                demux
+                    .configure_filter_runtime(
+                        filter_id,
+                        FilterPipelineConfig {
+                            tpid: Some(0x100),
+                            raw: false,
+                            record_index: None,
+                        },
+                    )
+                    .unwrap();
+                demux.start_filter_runtime(filter_id).unwrap();
+            }
+            connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
+            if depth == 2 {
+                connect_raw_source_for_stop_test(&mut demux, 71, 72, 0x100);
+            }
+            let first = pcr_payload_packet(0x100, 5, 90_000);
+            demux.push_ts_packet_from_origin(&first, origin);
+            assert_eq!(demux.pcr_anchor_observation_for_test(74).unwrap().0, 90_000);
+            assert_eq!(demux.pcr_anchor_observation_for_test(75).unwrap().0, 90_000);
+            let source = if depth == 2 { 71 } else { 72 };
+            demux.stop_filter_runtime(source).unwrap();
+            assert!(demux.pcr_clock_time_90khz(74).is_none());
+            assert_eq!(demux.pcr_anchor_observation_for_test(75).unwrap().0, 90_000);
+            match during {
+                1 => {
+                    demux.push_ts_packet_from_origin(&pcr_packet(0x101, 5, 90_009), origin);
+                }
+                2 => {
+                    demux.push_ts_packet_from_origin(&first, origin);
+                }
+                3 => {
+                    demux.push_ts_packet_from_origin(&pcr_payload_packet(0x100, 5, 90_009), origin);
+                }
+                _ => {}
+            }
+            demux.start_filter_runtime(source).unwrap();
+            assert!(demux.pcr_clock_time_90khz(74).is_none());
+            assert!(demux.pcr_clock_time_90khz(75).is_some());
+            demux.push_ts_packet_from_origin(&pcr_packet(0x100, 5, 90_018), origin);
+            assert_eq!(demux.pcr_anchor_observation_for_test(74).unwrap().0, 90_018);
+            assert_eq!(demux.pcr_anchor_observation_for_test(75).unwrap().0, 90_018);
+        }
+    }
+
+    #[test]
+    fn observation_only_raw_branches_do_not_add_delivery_diagnostics_or_counts() {
+        let origin = TsInputOrigin::frontend(1);
+        let a = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0xaa];
+        let first = exact_pes_ts(0x100, 5, true, true, &a);
+        for (branches, upstream, sibling) in [
+            (1, false, false),
+            (3, false, false),
+            (3, true, false),
+            (3, false, true),
+            (3, true, true),
+        ] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            let sinks = (0..branches).map(|i| 90 + i).chain(sibling.then_some(99));
+            for sink in sinks {
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        sink,
+                        1,
+                        FilterOpenType::TsPes,
+                        None,
+                    ))
+                    .unwrap();
+                demux
+                    .configure_filter_runtime(
+                        sink,
+                        FilterPipelineConfig {
+                            tpid: Some(0x100),
+                            raw: false,
+                            record_index: None,
+                        },
+                    )
+                    .unwrap();
+                demux.start_filter_runtime(sink).unwrap();
+                if sink == 99 {
+                    demux.stop_filter_runtime(sink).unwrap();
+                    demux.set_filter_source_non_null(sink, 80).1.unwrap();
+                    demux.start_filter_runtime(sink).unwrap();
+                } else {
+                    connect_raw_source_for_stop_test(&mut demux, sink - 10, sink, 0x100);
+                }
+            }
+            demux.push_ts_packet_from_origin(&first, origin);
+            let stopped: Vec<_> = (0..branches)
+                .map(|i| if upstream { 80 + i } else { 90 + i })
+                .collect();
+            for sink in &stopped {
+                demux.stop_filter_runtime(*sink).unwrap();
+            }
+            let before = demux
+                .pipeline_diagnostic_counters()
+                .duplicate_packets_observed;
+            let report = demux.push_ts_packet_from_origin(&first, origin);
+            let expected = if sibling && !upstream { 2 } else { 1 };
+            assert_eq!(
+                report
+                    .diagnostics
+                    .iter()
+                    .filter(|d| matches!(
+                        d,
+                        PipelineDiagnostic::DuplicatePacketAssemblySuppressed { .. }
+                    ))
+                    .count(),
+                expected
+            );
+            assert_eq!(
+                demux
+                    .pipeline_diagnostic_counters()
+                    .duplicate_packets_observed
+                    - before,
+                expected as u64
+            );
+            for sink in stopped {
+                demux.start_filter_runtime(sink).unwrap();
+            }
+            let report = demux.push_ts_packet_from_origin(&first, origin);
+            assert_eq!(
+                report
+                    .generated_events
+                    .iter()
+                    .filter(|e| matches!(e, PipelineGeneratedEvent::PesPacketReady { .. }))
+                    .count(),
+                branches as usize + usize::from(sibling)
+            );
+        }
+    }
+
+    #[test]
     fn playback_dvr_configure_preserves_and_flush_invalidates_pcr_clock_anchor() {
         let filter_id = 73;
         let dvr_id = 74;

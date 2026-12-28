@@ -1076,6 +1076,13 @@ impl DemuxRuntime {
 
     fn invalidate_pcr_clock_anchors_after_filter_stop(&mut self, filter_id: i32) {
         self.invalidate_pcr_clock_anchor(filter_id);
+        if !self
+            .filters
+            .get(&filter_id)
+            .is_some_and(|filter| filter.open_kind() == PipelineOpenKind::Raw)
+        {
+            return;
+        }
         let mut downstream = self.source_filter_downstream_ids(filter_id);
         while let Some(sink_id) = downstream.pop() {
             match self.filters.get(&sink_id).map(FilterRuntime::open_kind) {
