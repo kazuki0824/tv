@@ -1113,9 +1113,6 @@ impl DemuxRuntime {
                 match sink.open_kind() {
                     PipelineOpenKind::Raw => sources.push((sink_id, sink.generation())),
                     PipelineOpenKind::Pcr => self.invalidate_pcr_clock_anchor(sink_id),
-                    PipelineOpenKind::Record => {
-                        self.pipeline.reset_record_index_partial_state(sink_id)
-                    }
                     _ => {}
                 }
             }
@@ -1127,14 +1124,20 @@ impl DemuxRuntime {
         for filter in self.filters.values_mut() {
             filter.reset_av_timestamp_association_for_origin(origin);
         }
-        // 直結Rawはplaybackとfrontendで出力originを共有する。
+        // 直結Rawはplaybackとfrontendで出力originを共有する。実際に対象入力を観測した枝だけを失効する。
         let direct_raw_sources: Vec<_> = self
             .filters
             .values()
             .filter_map(|filter| {
                 let view = filter.pipeline_view();
-                (view.open_kind == PipelineOpenKind::Raw && view.source_filter.is_none())
-                    .then_some((view.filter_id, filter.generation()))
+                let output = TsInputOrigin::SourceFilter {
+                    source_filter_id: view.filter_id,
+                    source_filter_generation: filter.generation(),
+                };
+                (view.open_kind == PipelineOpenKind::Raw
+                    && view.source_filter.is_none()
+                    && self.pipeline.raw_output_upstream_origin(output) == Some(origin))
+                .then_some((view.filter_id, filter.generation()))
             })
             .collect();
         for (filter_id, generation) in direct_raw_sources {
@@ -4807,12 +4810,23 @@ impl DemuxRuntime {
                 && report.delivery_actions.iter().any(|action| {
                     matches!(action, PipelineDeliveryAction::RawPacket { filter_id } if *filter_id == source_filter_id)
                 });
+            let output = TsInputOrigin::SourceFilter {
+                source_filter_id,
+                source_filter_generation,
+            };
+            if self
+                .pipeline
+                .raw_output_upstream_origin(output)
+                .is_some_and(|upstream| upstream != origin)
+            {
+                // 別入力の断片と連続性を共有しない。停止中も既存の観測経路と同じ寿命で保持する。
+                self.reset_raw_output_origins(source_filter_id, source_filter_generation);
+            }
+            self.pipeline
+                .note_raw_output_upstream_origin(output, origin);
             let downstream = self.push_validated_ts_packet_from_origin_inner(
                 validated,
-                TsInputOrigin::SourceFilter {
-                    source_filter_id,
-                    source_filter_generation,
-                },
+                output,
                 propagated_source_filters,
                 input_observation,
                 source_forwarded,
@@ -5285,7 +5299,8 @@ impl DemuxRuntime {
                     continue;
                 }
             };
-            let (_, mode) = record_index_plan[&filter_id];
+            let (origin, mode) = record_index_plan[&filter_id];
+            self.pipeline.note_record_index_origin(filter_id, origin);
             let events = match mode {
                 RecordIndexCommitMode::Parse => self
                     .pipeline

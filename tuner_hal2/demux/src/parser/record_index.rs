@@ -98,6 +98,7 @@ struct AccessUnitPts {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RecordEventState {
+    origin: Option<crate::TsInputOrigin>,
     last_transport_scrambling_control: Option<u8>,
     // 未判定の開始符号またはprefix末尾だけを保持する。
     sc_prefix_carry: Vec<PositionedByte>,
@@ -111,6 +112,20 @@ pub(crate) struct RecordEventState {
 }
 
 impl RecordEventState {
+    pub(crate) fn observe_origin(&mut self, origin: crate::TsInputOrigin) {
+        if self.origin.is_some_and(|previous| previous != origin) {
+            self.reset_partial_state();
+        }
+        self.origin = Some(origin);
+    }
+
+    pub(crate) fn reset_if_origin(&mut self, origin: crate::TsInputOrigin) {
+        if self.origin == Some(origin) {
+            self.reset_partial_state();
+            self.origin = None;
+        }
+    }
+
     pub(crate) fn reset_payload_state(&mut self) {
         self.reset_sc_state();
         self.payload_state = PayloadState::Raw;

@@ -461,6 +461,8 @@ impl PipelinePesState {
 #[derive(Clone, Debug, Default)]
 pub struct PipelineContinuityState {
     inner: crate::ts_core::ContinuityTracker,
+    // SourceFilterの出力originが共有されるため、観測した直前の上流originを同じ寿命で保持する。
+    upstream_origin: Option<crate::TsInputOrigin>,
 }
 
 impl PipelineContinuityState {
@@ -1703,6 +1705,36 @@ impl PacketPipeline {
         self.record_event_states.remove(&filter_id);
     }
 
+    pub(crate) fn raw_output_upstream_origin(
+        &self,
+        output: crate::TsInputOrigin,
+    ) -> Option<crate::TsInputOrigin> {
+        self.continuity_trackers
+            .get(&output)
+            .and_then(|state| state.upstream_origin)
+    }
+
+    pub(crate) fn note_raw_output_upstream_origin(
+        &mut self,
+        output: crate::TsInputOrigin,
+        upstream: crate::TsInputOrigin,
+    ) {
+        self.continuity_trackers
+            .entry(output)
+            .or_default()
+            .upstream_origin = Some(upstream);
+    }
+
+    pub(crate) fn note_record_index_origin(
+        &mut self,
+        filter_id: i32,
+        origin: crate::TsInputOrigin,
+    ) {
+        if let Some(state) = self.record_event_states.get_mut(&filter_id) {
+            state.observe_origin(origin);
+        }
+    }
+
     pub(crate) fn reset_origin(&mut self, origin: crate::TsInputOrigin) {
         self.section_assemblers
             .retain(|(stored_origin, _, _), _| *stored_origin != origin);
@@ -1717,6 +1749,9 @@ impl PacketPipeline {
         self.filter_pes_flush_generations
             .retain(|(stored_origin, _, _), _| *stored_origin != origin);
         self.continuity_trackers.remove(&origin);
+        for state in self.record_event_states.values_mut() {
+            state.reset_if_origin(origin);
+        }
     }
 
     pub(crate) fn discard_assembly_for_filter(
