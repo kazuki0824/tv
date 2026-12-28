@@ -4,7 +4,7 @@
 
 use super::bitstream::{nal_to_rbsp, BitReader};
 use crate::packet_pipeline::{PacketPid, ValidatedTsPacket};
-use crate::ts_core::{parse_pes_header_status, PesHeaderParseStatus};
+use crate::ts_core::{parse_pes_header_at_boundary, PesHeaderParseStatus};
 use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,6 +77,8 @@ enum PayloadState {
         bytes: Vec<u8>,
         // raw ESと判明するまでの最長3byteの位置だけを保持する。
         first_offsets: [u64; 3],
+        // private data末尾の検査で保留し得る最後の本文1byteの元位置。
+        last_offset: u64,
         previous_video_stream_id: Option<u8>,
     },
     Pes {
@@ -135,6 +137,17 @@ impl RecordEventState {
         payload_offset: u64,
         index_start_codes: bool,
     ) -> RecordPayload<'a> {
+        self.observe_pes_payload(payload, payload_unit_start, payload_offset, index_start_codes, false)
+    }
+
+    fn observe_pes_payload<'a>(
+        &mut self,
+        payload: &'a [u8],
+        payload_unit_start: bool,
+        payload_offset: u64,
+        index_start_codes: bool,
+        end_of_packet: bool,
+    ) -> RecordPayload<'a> {
         if payload_unit_start {
             // 完結した同一映像streamのESだけを次の妥当なPESへ連結できる。
             let previous_video_stream_id = match self.payload_state {
@@ -150,6 +163,7 @@ impl RecordEventState {
             self.payload_state = PayloadState::Header {
                 bytes: Vec::new(),
                 first_offsets: [0; 3],
+                last_offset: 0,
                 previous_video_stream_id,
             };
         }
@@ -175,6 +189,7 @@ impl RecordEventState {
             PayloadState::Header {
                 bytes,
                 first_offsets,
+                last_offset,
                 previous_video_stream_id,
             } => {
                 let prior_len = bytes.len();
@@ -210,7 +225,7 @@ impl RecordEventState {
                     self.payload_state = PayloadState::Raw;
                     return body(0, payload.len(), None);
                 }
-                match parse_pes_header_status(input) {
+                match parse_pes_header_at_boundary(input, end_of_packet) {
                     PesHeaderParseStatus::Incomplete => {
                         for (index, position) in first_offsets
                             .iter_mut()
@@ -223,6 +238,9 @@ impl RecordEventState {
                         if prior_len == 0 {
                             bytes.extend_from_slice(payload);
                         }
+                        if !payload.is_empty() {
+                            *last_offset = payload_offset + (payload.len() - 1) as u64;
+                        }
                         body(0, 0, None)
                     }
                     PesHeaderParseStatus::Malformed(_) => {
@@ -233,6 +251,13 @@ impl RecordEventState {
                     PesHeaderParseStatus::Complete(summary) => {
                         let end = summary.expected_len.unwrap_or(input.len()).min(input.len());
                         let continuous_video = *previous_video_stream_id == Some(summary.stream_id);
+                        // 共有parserは最大2byteの隣接確認を要求するため、先に受信済みの
+                        // 本文は最大1byte。TS境界を跨いでもその元位置を索引へ渡す。
+                        let held_body = (prior_len > summary.payload_offset).then(|| PositionedByte {
+                            value: input[summary.payload_offset],
+                            offset: *last_offset,
+                        });
+                        let body_start = summary.payload_offset.saturating_sub(prior_len);
                         self.payload_state = PayloadState::Pes {
                             stream_id: summary.stream_id,
                             remaining: summary.expected_len.map(|length| length - end),
@@ -245,8 +270,7 @@ impl RecordEventState {
                             let anchor = AccessUnitPts {
                                 pts,
                                 boundary_seen: false,
-                                body_offset: payload_offset
-                                    + (summary.payload_offset - prior_len) as u64,
+                                body_offset: held_body.map_or(payload_offset + body_start as u64, |byte| byte.offset),
                             };
                             // 既にPESのPTSを消費していても、旧本文の未分類prefixに新PTSを流用しない。
                             if self.sc_pts_anchor.is_none() {
@@ -276,8 +300,9 @@ impl RecordEventState {
                                 self.sc_pts_anchor = Some(anchor);
                                 self.next_sc_pts_anchor = None;
                             }
+                            self.sc_prefix_carry.extend(held_body);
                         }
-                        body(summary.payload_offset - prior_len, end - prior_len, pts)
+                        body(body_start, end.saturating_sub(prior_len), pts)
                     }
                 }
             }
@@ -529,6 +554,27 @@ pub(crate) fn build_ts_record_event_data_from_validated(
     }
     let packet_payload = packet_view.payload().unwrap_or(&[]);
     let mut events = Vec::new();
+    if packet_view.payload_unit_start()
+        && !packet_view.discontinuity_indicator()
+        && packet_view.scrambling_control() == 0
+    {
+        // 次PUSIの開始符号を前のprivate dataの隣接欄に含めない。
+        if let PayloadState::Header { ref bytes, .. } = record_state.payload_state {
+            if matches!(parse_pes_header_at_boundary(bytes, true),
+                PesHeaderParseStatus::Complete(summary) if summary.expected_len.is_none())
+            {
+                let body = record_state.observe_pes_payload(
+                    &[], false, cumulative_bytes,
+                    sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0,
+                    true,
+                );
+                if let Some(mut pending) = record_state.take_pending_start_index() {
+                    pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
+                    events.push(pending);
+                }
+            }
+        }
+    }
     if packet_view.payload_unit_start()
         || packet_view.discontinuity_indicator()
         || packet_view.scrambling_control() != 0

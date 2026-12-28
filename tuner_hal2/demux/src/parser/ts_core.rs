@@ -239,6 +239,8 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
     }
     // 同一packの構文だけを検査し、再多重化のための値や過去のpack状態は保持しない。
     let mut entries = &rest[12..];
+    let mut seen = [false; 256];
+    let mut seen_extended = [false; 128];
     while let Some(&stream_id) = entries.first() {
         let length = if mpeg2 && stream_id == 0xb7 { 6 } else { 3 };
         let Some(entry) = entries.get(..length) else {
@@ -249,6 +251,32 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
             return false;
         }
         if length == 6 && (entry[1] != 0xc0 || entry[2] & 0x80 != 0 || entry[3] != 0xb6) {
+            return false;
+        }
+        // §2.5.3.6: 同じstreamのP-STD境界は一つのsystem header内で一度だけ指定する。
+        let duplicate = if length == 6 {
+            let extension = usize::from(entry[2]);
+            let duplicate = seen_extended[extension]
+                || seen[0xfd]
+                || ((0x10..=0x1f).contains(&extension) && seen[0xb9]);
+            seen_extended[extension] = true;
+            duplicate
+        } else {
+            let id = usize::from(stream_id);
+            let overlap = match stream_id {
+                0xb8 => seen[0xc0..=0xdf].iter().any(|&value| value),
+                0xb9 => seen[0xe0..=0xef].iter().any(|&value| value)
+                    || seen_extended[0x10..=0x1f].iter().any(|&value| value),
+                0xc0..=0xdf => seen[0xb8],
+                0xe0..=0xef => seen[0xb9],
+                0xfd if mpeg2 => seen_extended.iter().any(|&value| value),
+                _ => false,
+            };
+            let duplicate = seen[id] || overlap;
+            seen[id] = true;
+            duplicate
+        };
+        if duplicate {
             return false;
         }
         let bound = entry[length - 2];
@@ -266,7 +294,11 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
     true
 }
 
-fn pes_private_data_presence(stream_id: u8, flags2: u8, optional_header: &[u8]) -> Option<bool> {
+fn pes_private_data_range(
+    stream_id: u8,
+    flags2: u8,
+    optional_header: &[u8],
+) -> Option<Option<std::ops::Range<usize>>> {
     let mut cursor = match (flags2 >> 6) & 0x03 {
         0b00 => 0,
         0b10 => 5,
@@ -295,6 +327,8 @@ fn pes_private_data_presence(stream_id: u8, flags2: u8, optional_header: &[u8]) 
                         && field[2] & 0x01 != 0
                         && (field[0] & 0x7f != 0 || field[1] != 0 || field[2] & 0xfe != 0)
                 }
+                // 表2-24: 映像freeze_frameに限り下位3bitは予約値111。
+                0x08 if (0xe0..=0xef).contains(&stream_id) && field[0] >> 5 == 0b010 => field[0] & 7 == 7,
                 0x04 => field[0] & 0x80 != 0,
                 _ => true,
             };
@@ -304,7 +338,7 @@ fn pes_private_data_presence(stream_id: u8, flags2: u8, optional_header: &[u8]) 
         }
     }
     if (flags2 & 0x01) == 0 {
-        return valid_pes_stuffing(&optional_header[cursor..]).then_some(false);
+        return valid_pes_stuffing(&optional_header[cursor..]).then_some(None);
     }
 
     let extension_flags = *optional_header.get(cursor)?;
@@ -312,20 +346,13 @@ fn pes_private_data_presence(stream_id: u8, flags2: u8, optional_header: &[u8]) 
     if (extension_flags & 0x0e) != 0x0e {
         return None;
     }
-    let is_private_data = (extension_flags & 0x80) != 0;
-    if is_private_data {
+    let private_data = if (extension_flags & 0x80) != 0 {
         let start = cursor;
         advance_optional_field(&mut cursor, 16, optional_header.len())?;
-        // §2.4.3.7: 隣接するヘッダー欄も含め、private dataにかかる開始符号の模倣だけを拒否する。
-        let adjacent =
-            &optional_header[start.saturating_sub(2)..(cursor + 2).min(optional_header.len())];
-        if adjacent
-            .windows(3)
-            .any(|window| window == PES_START_CODE_PREFIX)
-        {
-            return None;
-        }
-    }
+        Some(start..cursor)
+    } else {
+        None
+    };
     if (extension_flags & 0x40) != 0 {
         let pack_header_len = usize::from(*optional_header.get(cursor)?);
         cursor = cursor.checked_add(1)?;
@@ -387,7 +414,7 @@ fn pes_private_data_presence(stream_id: u8, flags2: u8, optional_header: &[u8]) 
             return None;
         }
     }
-    valid_pes_stuffing(&optional_header[cursor..]).then_some(is_private_data)
+    valid_pes_stuffing(&optional_header[cursor..]).then_some(private_data)
 }
 
 fn valid_pes_stuffing(bytes: &[u8]) -> bool {
@@ -417,6 +444,10 @@ pub(crate) enum PesHeaderParseStatus {
 }
 
 pub(crate) fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
+    parse_pes_header_at_boundary(bytes, false)
+}
+
+pub(crate) fn parse_pes_header_at_boundary(bytes: &[u8], end_of_packet: bool) -> PesHeaderParseStatus {
     if bytes.len() < 6 {
         return PesHeaderParseStatus::Incomplete;
     }
@@ -492,16 +523,36 @@ pub(crate) fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
         },
         _ => None,
     };
-    let is_pes_private_data =
-        match pes_private_data_presence(stream_id, flags2, &bytes[9..payload_offset]) {
-            Some(value) => value,
-            None => return PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields),
-        };
     let expected_len = if packet_length == 0 {
         None
     } else {
         Some(6 + packet_length)
     };
+    let private_data = match pes_private_data_range(stream_id, flags2, &bytes[9..payload_offset]) {
+        Some(value) => value,
+        None => return PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields),
+    };
+    if let Some(range) = &private_data {
+        // §2.4.3.7: private dataに重なる開始符号のみ、同一PES本文の先頭まで調べる。
+        // 途中の候補は3byte揃うまで確定しない。宣言終端・次PUSIの外側は参照しない。
+        let limit = expected_len.unwrap_or(usize::MAX);
+        let available = bytes.len().min(limit);
+        for start in (9 + range.start).saturating_sub(2)..9 + range.end {
+            if start + 3 > limit {
+                continue;
+            }
+            let candidate = &bytes[start..(start + 3).min(available)];
+            if PES_START_CODE_PREFIX.starts_with(candidate) {
+                if candidate.len() == 3 {
+                    return PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields);
+                }
+                if !end_of_packet {
+                    return PesHeaderParseStatus::Incomplete;
+                }
+            }
+        }
+    }
+    let is_pes_private_data = private_data.is_some();
     PesHeaderParseStatus::Complete(PesHeaderSummary {
         stream_id,
         payload_offset,
@@ -660,6 +711,37 @@ impl PesAssembler {
         self.detected_observation = observation;
         let mut out = Vec::new();
         if payload_unit_start {
+            // private data直後の短い長さ0 PESは次PUSIで終端が確定する。
+            if self.pid == Some(pid) {
+                if let Some(header) = self.next_header.as_ref() {
+                    if let PesHeaderParseStatus::Complete(summary) =
+                        parse_pes_header_at_boundary(header, true)
+                    {
+                        if summary.expected_len.is_none() {
+                            let header = self.next_header.take();
+                            let next_start = self.next_start_observation;
+                            if let Some(packet) = self.take_completed() {
+                                out.push(packet);
+                            }
+                            if let Some(header) = header {
+                                self.buf = header;
+                                self.pid = Some(pid);
+                                self.start_observation = next_start;
+                                self.next_start_observation = None;
+                                self.unbounded_summary = Some(summary);
+                            }
+                        }
+                    }
+                } else if self.unbounded_summary.is_none() && self.expected_len.is_none() {
+                    if let PesHeaderParseStatus::Complete(summary) =
+                        parse_pes_header_at_boundary(&self.buf, true)
+                    {
+                        if summary.expected_len.is_none() {
+                            self.unbounded_summary = Some(summary);
+                        }
+                    }
+                }
+            }
             if self.unbounded_summary.is_some()
                 && self.pid == Some(pid)
                 && self.next_header.is_none()
@@ -707,8 +789,8 @@ impl PesAssembler {
 
         if let Some(mut header) = self.next_header.take() {
             // 次のPESヘッダーが分割されても、検証前に旧PESを完成へ昇格しない。
-            // 固定9バイトと最大255バイトの追加ヘッダーだけを別に保持する。
-            let copied = (264 - header.len()).min(payload.len());
+            // 固定9バイト、最大255バイトの追加ヘッダーと境界検査用最大2byteを保持する。
+            let copied = (266 - header.len()).min(payload.len());
             #[cfg(test)]
             let force_failure = fail_pes_reservation_for_test(PesReservationForTest::NextHeader);
             #[cfg(not(test))]
