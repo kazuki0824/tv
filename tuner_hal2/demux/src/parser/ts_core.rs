@@ -600,16 +600,12 @@ pub(crate) fn parse_pes_header_at_boundary(
     })
 }
 
-pub fn parse_pes_header_summary(bytes: &[u8]) -> Option<PesHeaderSummary> {
+#[cfg(test)]
+fn parse_pes_header(bytes: &[u8]) -> Option<PesHeaderSummary> {
     match parse_pes_header_status(bytes) {
         PesHeaderParseStatus::Complete(summary) => Some(summary),
         PesHeaderParseStatus::Incomplete | PesHeaderParseStatus::Malformed(_) => None,
     }
-}
-
-#[cfg(test)]
-fn parse_pes_header(bytes: &[u8]) -> Option<PesHeaderSummary> {
-    parse_pes_header_summary(bytes)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
