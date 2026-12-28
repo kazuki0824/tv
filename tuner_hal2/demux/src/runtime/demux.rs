@@ -4719,16 +4719,16 @@ impl DemuxRuntime {
             })
             .collect();
         for (source_filter_id, source_filter_generation, source_started) in sources {
-            let has_downstream = |started_only| {
-                self.filters.values().any(|filter| {
-                    let view = filter.pipeline_view();
-                    (view.started
-                        || (!started_only && filter.state() == FilterRuntimeState::Stopped))
-                        && view.source_filter == Some((source_filter_id, source_filter_generation))
-                })
-            };
-            let has_started_downstream = has_downstream(true);
-            if (!has_started_downstream && !has_downstream(false))
+            let mut has_stopped_downstream = false;
+            let has_started_downstream = self.filters.values().any(|filter| {
+                let view = filter.pipeline_view();
+                if view.source_filter != Some((source_filter_id, source_filter_generation)) {
+                    return false;
+                }
+                has_stopped_downstream |= filter.state() == FilterRuntimeState::Stopped;
+                view.started
+            });
+            if (!has_started_downstream && !has_stopped_downstream)
                 || !propagated_source_filters.insert(source_filter_id)
             {
                 continue;
