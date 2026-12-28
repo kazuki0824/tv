@@ -977,6 +977,7 @@ impl PipelineFilterView {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecordIndexCommitMode {
     Parse,
+    ParseAtConfirmedPusi,
     ResetThenParse,
     Duplicate,
     ResetAndAdvance,
@@ -1036,14 +1037,14 @@ impl PacketPipeline {
                 return Self::malformed_ts_packet_report(reason);
             }
         };
-        self.accept_validated_ts_packet(&validated, kind, true)
+        self.accept_validated_ts_packet(&validated, kind, true).0
     }
 
     pub(crate) fn push_validated_ts_packet(
         &mut self,
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
-    ) -> PipelineReport {
+    ) -> (PipelineReport, bool) {
         self.accept_validated_ts_packet(validated, kind, true)
     }
 
@@ -1051,7 +1052,7 @@ impl PacketPipeline {
         &mut self,
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
-    ) -> PipelineReport {
+    ) -> (PipelineReport, bool) {
         self.accept_validated_ts_packet(validated, kind, false)
     }
 
@@ -1060,7 +1061,7 @@ impl PacketPipeline {
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
         publish_diagnostics: bool,
-    ) -> PipelineReport {
+    ) -> (PipelineReport, bool) {
         let mut report = PipelineReport::default();
         let origin = match kind {
             PipelineInputKind::Frontend {
@@ -1189,7 +1190,13 @@ impl PacketPipeline {
             }
         }
         report.accepted_packets += 1;
-        report
+        // 未配送の入力も診断を公開せず、連続したPUSIであることだけは記録済みヘッダーの確定に利用する。
+        let confirmed_pusi_boundary = continuity == crate::ts_core::ContinuityOutcome::InOrder
+            && view.payload_unit_start
+            && view.payload.is_some()
+            && !view.transport_error_indicator
+            && !view.discontinuity_indicator;
+        (report, confirmed_pusi_boundary)
     }
 
     #[cfg(test)]
@@ -1741,9 +1748,17 @@ impl PacketPipeline {
             .collect()
     }
 
-    pub(crate) fn note_uncommitted_record_input(&mut self, filter_id: i32) {
+    pub(crate) fn note_uncommitted_record_input(
+        &mut self,
+        filter_id: i32,
+        origin: crate::TsInputOrigin,
+        confirmed_pusi_boundary: bool,
+    ) {
         if let Some(state) = self.record_event_states.get_mut(&filter_id) {
-            // 未commit入力では録画済みTSの比較値を維持する。
+            // 未commit入力は索引に含めず、既commitヘッダーを正常な次PUSIだけで確定する。
+            if confirmed_pusi_boundary {
+                state.complete_recorded_start_at_uncommitted_boundary(origin);
+            }
             state.note_uncommitted_input();
         }
     }
@@ -3596,7 +3611,7 @@ mod pes_observation_tests {
         open_kind: PipelineOpenKind,
     ) -> PipelineReport {
         let validated = ValidatedTsPacket::validate(packet).unwrap();
-        let preflight = pipeline.push_validated_ts_packet(
+        let (preflight, _) = pipeline.push_validated_ts_packet(
             &validated,
             PipelineInputKind::Frontend {
                 frontend_generation: generation,

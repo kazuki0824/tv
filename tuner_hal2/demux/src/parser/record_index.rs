@@ -126,6 +126,20 @@ impl RecordEventState {
         self.origin == Some(origin) && self.last_input_committed
     }
 
+    pub(crate) fn complete_recorded_start_at_uncommitted_boundary(
+        &mut self,
+        origin: crate::TsInputOrigin,
+    ) {
+        if self.origin == Some(origin) && self.pending_start_index.is_some() {
+            // 次のPUSIは終端の証拠にだけ使い、未録画payloadを解析しない。
+            if let Some(body) = self.complete_pending_header_at_boundary(false) {
+                if let Some(pending) = self.pending_start_index.as_mut() {
+                    pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
+                }
+            }
+        }
+    }
+
     pub(crate) fn note_uncommitted_input(&mut self) {
         self.last_input_committed = false;
         self.reset_payload_state();

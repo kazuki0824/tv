@@ -591,6 +591,8 @@
 
 - Raw sourceの明示Filter世代境界では階層の深さにかかわらず未配送の保留索引も失効し、録画出力位置は維持する。2段Rawの上流・直近のflushおよび無境界を比較する。
 
+- 未録画の正常・連続する次PUSIでは既録画の保留PESヘッダーのPTSを確定し、未録画payloadや新規索引は追加しない。overflow、Raw/Record/DVR停止、Frontend/Playback、正常PUSI・継続・不連続・TEI・CC欠落・暗号化PUSIの48条件を検査する。PCR単独maskの多段Raw再送36条件も検査する。
+
 - 停止中の観測だけで未配送となったSection/PES/AV assemblerには再送を初回配送し、受理済みassemblerとその世代は維持する。Section/PESの直結・1〜3段Raw、停止対象、Frontend/Playback、単一/分割、完全一致/PCR更新の256条件を検査する。録画FMQ試験のpacket数は実際の構成容量から導出する。
 
 - 入力側の再送判定とは別に既存per-Record索引状態で直前の再送候補のcommit有無を保持し、初めて録画へ書けた再送TSは索引解析する。正規の録画済み再送は従来通り省略し、索引解析の状態検索は一度に集約する。直結・Raw、停止対象、Frontend・Playback、先頭/継続録画、2種のマスク、完全一致・PCR更新の112条件と録画FMQ overflow後の初回commit、2段Raw・別録画先・明示不連続・停止前後の96条件で検査する。

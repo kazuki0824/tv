@@ -4559,7 +4559,7 @@ impl DemuxRuntime {
                 source_filter_generation,
             },
         };
-        let mut report = if forwarded {
+        let (mut report, confirmed_pusi_boundary) = if forwarded {
             self.pipeline.push_validated_ts_packet(validated, kind)
         } else {
             self.pipeline.observe_unforwarded_ts_packet(validated, kind)
@@ -4599,7 +4599,11 @@ impl DemuxRuntime {
                             filter.reset_av_timestamp_association_for_origin(origin);
                         }
                         PipelineOpenKind::Record if !forwarded => {
-                            self.pipeline.note_uncommitted_record_input(*filter_id);
+                            self.pipeline.note_uncommitted_record_input(
+                                *filter_id,
+                                origin,
+                                confirmed_pusi_boundary,
+                            );
                         }
                         _ => {}
                     }
@@ -4772,7 +4776,7 @@ impl DemuxRuntime {
             }
         }
         let packet_pid = validated.pid();
-        let mode = Self::record_index_commit_mode(&report);
+        let mode = Self::record_index_commit_mode(&report, confirmed_pusi_boundary);
         for (filter_id, filter) in &self.filters {
             if filter.open_kind() == PipelineOpenKind::Record
                 && filter
@@ -5309,16 +5313,20 @@ impl DemuxRuntime {
         }
 
         // 索引は実際に連続してcommitした入力だけを連結する。
-        for (filter_id, (_, mode)) in record_index_plan {
+        for (filter_id, (origin, mode)) in record_index_plan {
             let missed_boundary = match mode {
-                RecordIndexCommitMode::ResetThenParse | RecordIndexCommitMode::ResetAndAdvance => {
-                    true
-                }
+                RecordIndexCommitMode::ParseAtConfirmedPusi
+                | RecordIndexCommitMode::ResetThenParse
+                | RecordIndexCommitMode::ResetAndAdvance => true,
                 RecordIndexCommitMode::Parse => packet.view().payload().is_some(),
                 RecordIndexCommitMode::Duplicate => false,
             };
             if missed_boundary && !committed_permits.contains_key(filter_id) {
-                self.pipeline.note_uncommitted_record_input(*filter_id);
+                self.pipeline.note_uncommitted_record_input(
+                    *filter_id,
+                    *origin,
+                    *mode == RecordIndexCommitMode::ParseAtConfirmedPusi,
+                );
             }
         }
 
@@ -5363,7 +5371,10 @@ impl DemuxRuntime {
         diagnostics
     }
 
-    fn record_index_commit_mode(report: &PipelineReport) -> RecordIndexCommitMode {
+    fn record_index_commit_mode(
+        report: &PipelineReport,
+        confirmed_pusi_boundary: bool,
+    ) -> RecordIndexCommitMode {
         use crate::packet_pipeline::PipelineAssemblySuppressionReason as Suppression;
 
         let has = |target| {
@@ -5394,6 +5405,8 @@ impl DemuxRuntime {
         }
         if continuity_reset {
             RecordIndexCommitMode::ResetThenParse
+        } else if confirmed_pusi_boundary {
+            RecordIndexCommitMode::ParseAtConfirmedPusi
         } else {
             RecordIndexCommitMode::Parse
         }
