@@ -22,6 +22,7 @@ class SectionFilterRetryPolicyTest {
                 },
                 isOpen = { it in current },
                 failedWhileRequested = failed,
+                reclaim = {},
             )
         }
 
@@ -43,35 +44,48 @@ class SectionFilterRetryPolicyTest {
     @Test
     fun inactiveFilterCleanupFailureDoesNotSuppressNewOpen() {
         val pid = TsPid(FIRST_DYNAMIC_PID)
-        val current = linkedSetOf(pid)
-        val failed = linkedSetOf<TsPid>()
-        val closeFailures = 2
-        var closeAttempts = 0
-        var openAttempts = 0
+        for (tracked in listOf(false, true)) {
+            val current = if (tracked) linkedSetOf(pid) else linkedSetOf<TsPid>()
+            val failed = linkedSetOf<TsPid>()
+            val closeFailures = 2
+            var closeAttempts = 0
+            var openAttempts = 0
+            val retained =
+                object : TunerController.SectionFilterHandle {
+                    override val pid = TsPid(FIRST_DYNAMIC_PID)
+                    override val isOpen = false
 
-        fun apply() =
-            SectionFilterPolicy.replaceDynamicPids(
-                current = current,
-                next = setOf(pid),
-                close = {
-                    closeAttempts++
-                    check(closeAttempts > closeFailures)
-                },
-                open = {
-                    openAttempts++
-                    false
-                },
-                isOpen = { false },
-                failedWhileRequested = failed,
-            )
-        repeat(closeFailures) {
-            check(runCatching { apply() }.isFailure)
-            check(current == setOf(pid) && failed.isEmpty() && openAttempts == 0)
+                    override fun close() {
+                        closeAttempts++
+                        check(closeAttempts > closeFailures)
+                    }
+                }
+            val handles = linkedMapOf<TsPid, TunerController.SectionFilterHandle>(pid to retained)
+
+            fun apply() =
+                SectionFilterPolicy.replaceDynamicPids(
+                    current = current,
+                    next = setOf(pid),
+                    close = { error("requested PID must not retire") },
+                    open = {
+                        check(handles.isEmpty())
+                        openAttempts++
+                        false
+                    },
+                    isOpen = { handles[it]?.isOpen == true },
+                    failedWhileRequested = failed,
+                    reclaim = { SectionFilterPolicy.reclaimInactiveFilter(it, handles) },
+                )
+            repeat(closeFailures) {
+                check(runCatching { apply() }.isFailure)
+                check(current == if (tracked) setOf(pid) else emptySet())
+                check(handles[pid] === retained && failed.isEmpty() && openAttempts == 0)
+            }
+            apply()
+            check(handles.isEmpty() && current.isEmpty() && failed == setOf(pid) && openAttempts == 1)
+            apply()
+            check(closeAttempts == closeFailures + 1 && openAttempts == 1)
         }
-        apply()
-        check(current.isEmpty() && failed == setOf(pid) && openAttempts == 1)
-        apply()
-        check(closeAttempts == closeFailures + 1 && openAttempts == 1)
     }
 
     @Test
@@ -102,6 +116,7 @@ class SectionFilterRetryPolicyTest {
                 },
                 isOpen = { it in current },
                 failedWhileRequested = failed,
+                reclaim = {},
             )
         }
 
@@ -144,6 +159,7 @@ class SectionFilterRetryPolicyTest {
                     open = { error("empty request must not open") },
                     isOpen = { false },
                     failedWhileRequested = failed,
+                    reclaim = {},
                 )
             }
 
@@ -162,6 +178,7 @@ class SectionFilterRetryPolicyTest {
             open = { error("empty request must not open") },
             isOpen = { false },
             failedWhileRequested = failed,
+            reclaim = {},
         )
         check(cleanupAttempts == 2 && current.isEmpty() && failed.isEmpty())
     }
@@ -180,6 +197,7 @@ class SectionFilterRetryPolicyTest {
             open = { error("empty request must not open") },
             isOpen = { false },
             failedWhileRequested = failed,
+            reclaim = {},
         )
         check(failed.isEmpty())
 
@@ -193,6 +211,7 @@ class SectionFilterRetryPolicyTest {
             },
             isOpen = { it in current },
             failedWhileRequested = failed,
+            reclaim = {},
         )
 
         check(attempts == 1)
@@ -235,6 +254,7 @@ class SectionFilterRetryPolicyTest {
                 },
                 isOpen = { it in current },
                 failedWhileRequested = failed,
+                reclaim = {},
             )
         }
 

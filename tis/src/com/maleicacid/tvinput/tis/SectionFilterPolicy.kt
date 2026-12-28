@@ -51,9 +51,7 @@ object SectionFilterPolicy {
         open: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
         isOpen: (com.maleicacid.tvinput.common.TsPid) -> Boolean,
         failedWhileRequested: MutableSet<com.maleicacid.tvinput.common.TsPid> = linkedSetOf(),
-        reclaim: (com.maleicacid.tvinput.common.TsPid) -> Unit = { pid ->
-            if (pid in current && !isOpen(pid)) close(pid)
-        },
+        reclaim: (com.maleicacid.tvinput.common.TsPid) -> Unit,
     ) {
         retireDynamicPids(current, next, close, failedWhileRequested)
         acquireDynamicPids(current, next, reclaim, open, isOpen, failedWhileRequested)

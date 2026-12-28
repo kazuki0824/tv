@@ -155,6 +155,7 @@ class TisR51FixedPlanAcceptanceTest {
                     },
                     open = { error("lost tune must not open") },
                     isOpen = { handles[it]?.isOpen == true },
+                    reclaim = { SectionFilterPolicy.reclaimInactiveFilter(it, handles) },
                 )
 
             fun lost() =
@@ -292,6 +293,7 @@ class TisR51FixedPlanAcceptanceTest {
                         }.isOpen
                 },
                 isOpen = { handles[it]?.isOpen == true },
+                reclaim = { SectionFilterPolicy.reclaimInactiveFilter(it, handles) },
             )
         repeat(2) {
             var casStopped = false
@@ -348,6 +350,7 @@ class TisR51FixedPlanAcceptanceTest {
                     close = { if (it == first) throw failure else laterClose = true },
                     open = { error("must not open on close failure") },
                     isOpen = { true },
+                    reclaim = {},
                 )
             }.exceptionOrNull() === failure,
         )
@@ -489,6 +492,7 @@ class TisR51FixedPlanAcceptanceTest {
                             true
                         },
                         isOpen = { it in current },
+                        reclaim = {},
                     )
                 }
             }
