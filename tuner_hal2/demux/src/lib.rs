@@ -4688,11 +4688,9 @@ mod tests {
 
     #[test]
     fn optional_pes_markers_gate_shared_demux_and_record_index() {
-        let origin = TsInputOrigin::frontend(1);
         let payload = [
             0, 0, 1, 0xb3, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
         ];
-        let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
         type MarkerCase = (u8, u8, &'static [u8], &'static [(usize, u8)], bool);
         let cases: &[MarkerCase] = &[
             (
@@ -4717,6 +4715,9 @@ mod tests {
             (0xe0, 0, &[0xff; 33], &[], true),
             (0xe0, 0x01, &[0x0f, 0x81, 0xff, 0xff], &[(3, 1)], false),
             (0xe0, 0x04, &[0x80], &[(0, 0x80)], false),
+            (0xe0, 0x08, &[0x57], &[(0, 1), (0, 2), (0, 4), (0, 7)], false),
+            (0xe0, 0x08, &[0x21], &[], false),
+            (0xc0, 0x08, &[0x50], &[], false),
             (
                 0xe0,
                 0x01,
@@ -4957,100 +4958,203 @@ mod tests {
                 pes.extend_from_slice(&payload);
                 for split in [None, Some(14), Some(pes.len() - 1)] {
                     for prior in [false, true] {
-                        let mut demux = pusi_record_demux(
-                            Some(FilterOpenType::TsPes),
-                            RECORD_SC_TYPE_SC,
-                            1 << 3,
-                        );
-                        let mut input = Vec::new();
-                        if prior {
-                            input.push(exact_pes_ts(0x100, 0, true, false, &previous));
-                        }
-                        let cc = u8::from(prior);
-                        if let Some(split_at) = split {
-                            // PTS直後の任意欄分割と、本文先頭12バイトでの分割を検査する。
-                            input.push(exact_pes_ts(0x100, cc, true, false, &pes[..split_at]));
-                            input.push(exact_pes_ts(0x100, cc + 1, false, false, &pes[split_at..]));
-                        } else {
-                            input.push(exact_pes_ts(0x100, cc, true, false, &pes));
-                        }
-                        let mut packets = Vec::new();
-                        let mut indices = Vec::new();
-                        let mut optional_error = false;
-                        for ts in &input {
-                            let report = demux.push_ts_packet_from_origin(ts, origin);
-                            for event in report.generated_events {
-                                match event {
-                                    PipelineGeneratedEvent::PesPacketReady {
-                                        filter_id: 73,
-                                        packet,
-                                        ..
-                                    } => packets.push(packet.raw_bytes),
-                                    PipelineGeneratedEvent::RecordIndex {
-                                        filter_id: 74,
-                                        data,
-                                    } => indices.push(data),
-                                    _ => {}
-                                }
-                            }
-                            optional_error |= report.diagnostics.iter().any(|diagnostic| {
-                                matches!(
-                                    diagnostic,
-                                    PipelineDiagnostic::PesAssemblerDrop {
-                                        filter_id: 73,
-                                        reason: PesDropReason::MalformedPes(
-                                            PesHeaderError::OptionalFields
-                                        ) | PesDropReason::MalformedNextPes {
-                                            cause: PesHeaderError::OptionalFields,
-                                            ..
-                                        },
-                                        ..
-                                    }
-                                )
-                            });
-                        }
-                        let expected = if invalid {
-                            vec![]
-                        } else if prior {
-                            vec![previous.to_vec(), pes.clone()]
-                        } else {
-                            vec![pes.clone()]
-                        };
-                        assert_eq!(
-                            packets, expected,
-                            "stream_id={stream_id:#x}, flag={flag:#x}, field={valid:?}, mutation={mutation:?}, split={split:?}, prior={prior}"
-                        );
-                        assert_eq!(
-                            demux.read_filter_fmq_bytes_for_test(73).unwrap(),
-                            expected.concat()
-                        );
-                        assert_eq!(optional_error, invalid);
-                        let starts: Vec<_> = indices
-                            .iter()
-                            .filter(|index| {
-                                index.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START
-                            })
-                            .collect();
-                        assert_eq!(starts.len(), 1 + usize::from(prior));
-                        assert_eq!(
-                            starts.last().unwrap().pts,
-                            if invalid { -1 } else { 90_000 }
-                        );
-                        let sequence: Vec<_> = indices
-                            .iter()
-                            .filter(|index| index.ts_index_mask == 0)
-                            .collect();
-                        assert_eq!(sequence.len(), usize::from(!invalid));
-                        if let Some(index) = sequence.first() {
-                            assert_eq!(index.pts, 90_000);
-                            assert_eq!(index.sc_index_mask_bits, 1 << 3);
-                        }
-                        // 録画は検証済みTSを保持し、不正なPESヘッダーから索引だけを作らない。
-                        assert_eq!(
-                            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
-                            input.concat()
-                        );
+                        assert_shared_pes_validation(&pes, split, prior, invalid);
                     }
+                }
+            }
+        }
+    }
+
+
+    fn assert_shared_pes_validation(
+        pes: &[u8],
+        split: Option<usize>,
+        prior: bool,
+        invalid: bool,
+    ) {
+        let origin = TsInputOrigin::frontend(1);
+        let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
+        let mut demux = pusi_record_demux(
+            Some(FilterOpenType::TsPes),
+            RECORD_SC_TYPE_SC,
+            1 << 3,
+        );
+        let mut input = Vec::new();
+        if prior {
+            input.push(exact_pes_ts(0x100, 0, true, false, &previous));
+        }
+        let cc = u8::from(prior);
+        if let Some(split_at) = split {
+            input.push(exact_pes_ts(0x100, cc, true, false, &pes[..split_at]));
+            input.push(exact_pes_ts(0x100, cc + 1, false, false, &pes[split_at..]));
+        } else {
+            input.push(exact_pes_ts(0x100, cc, true, false, pes));
+        }
+        let mut packets = Vec::new();
+        let mut indices = Vec::new();
+        let mut optional_error = false;
+        for ts in &input {
+            let report = demux.push_ts_packet_from_origin(ts, origin);
+            for event in report.generated_events {
+                match event {
+                    PipelineGeneratedEvent::PesPacketReady {
+                        filter_id: 73,
+                        packet,
+                        ..
+                    } => packets.push(packet.raw_bytes),
+                    PipelineGeneratedEvent::RecordIndex {
+                        filter_id: 74,
+                        data,
+                    } => indices.push(data),
+                    _ => {}
+                }
+            }
+            optional_error |= report.diagnostics.iter().any(|diagnostic| {
+                matches!(
+                    diagnostic,
+                    PipelineDiagnostic::PesAssemblerDrop {
+                        filter_id: 73,
+                        reason: PesDropReason::MalformedPes(
+                            PesHeaderError::OptionalFields
+                        ) | PesDropReason::MalformedNextPes {
+                            cause: PesHeaderError::OptionalFields,
+                            ..
+                        },
+                        ..
+                    }
+                )
+            });
+        }
+        let expected = if invalid {
+            vec![]
+        } else if prior {
+            vec![previous.to_vec(), pes.to_vec()]
+        } else {
+            vec![pes.to_vec()]
+        };
+        assert_eq!(
+            packets, expected,
+            "PES={pes:?}, split={split:?}, prior={prior}"
+        );
+        assert_eq!(
+            demux.read_filter_fmq_bytes_for_test(73).unwrap(),
+            expected.concat()
+        );
+        assert_eq!(optional_error, invalid);
+        let starts: Vec<_> = indices
+            .iter()
+            .filter(|index| {
+                index.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START
+            })
+            .collect();
+        assert_eq!(starts.len(), 1 + usize::from(prior));
+        assert_eq!(
+            starts.last().unwrap().pts,
+            if invalid { -1 } else { 90_000 }
+        );
+        let sequence: Vec<_> = indices
+            .iter()
+            .filter(|index| index.ts_index_mask == 0)
+            .collect();
+        assert_eq!(sequence.len(), usize::from(!invalid));
+        if let Some(index) = sequence.first() {
+            assert_eq!(index.pts, 90_000);
+            assert_eq!(index.sc_index_mask_bits, 1 << 3);
+            let logical = pes.windows(4).rposition(|bytes| bytes == [0, 0, 1, 0xb3]).unwrap();
+            let (packet, start, size) = match split {
+                Some(split) if logical >= split => (usize::from(prior) + 1, split, pes.len() - split),
+                _ => (usize::from(prior), 0, split.unwrap_or(pes.len())),
+            };
+            assert_eq!(index.byte_number, (packet * 188 + 188 - size + logical - start) as i64);
+        }
+        // 録画は検証済みTSを保持し、不正なPESヘッダーから索引だけを作らない。
+        assert_eq!(
+            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+            input.concat()
+        );
+    }
+
+    #[test]
+    fn system_header_bounds_are_unique_in_shared_pes_validation() {
+        let audio = [0xc0, 0xc0, 1];
+        let other_audio = [0xc1, 0xc0, 1];
+        let all_audio = [0xb8, 0xc0, 1];
+        let video = [0xe0, 0xe0, 1];
+        let other_video = [0xe1, 0xe0, 1];
+        let all_video = [0xb9, 0xe0, 1];
+        let extended = [0xb7, 0xc0, 0x10, 0xb6, 0xe0, 1];
+        let other_extended = [0xb7, 0xc0, 0x11, 0xb6, 0xe0, 1];
+        let all_extended = [0xfd, 0xe0, 1];
+        let cases: &[(&[u8], &[u8], bool)] = &[
+            (&audio, &audio, true),
+            (&audio, &other_audio, false),
+            (&video, &video, true),
+            (&video, &other_video, false),
+            (&audio, &all_audio, true),
+            (&video, &all_video, true),
+            (&extended, &extended, true),
+            (&extended, &other_extended, false),
+            (&extended, &all_extended, true),
+            (&extended, &all_video, true),
+            (&audio, &all_video, false),
+            (&video, &all_audio, false),
+            (&all_audio, &all_video, false),
+            (&all_audio, &all_audio, true),
+            (&all_video, &all_video, true),
+            (&all_extended, &all_extended, true),
+        ];
+        for &(a, b, invalid) in cases {
+            for (first, second) in [(a, b), (b, a)] {
+                let mut optional = pts_field(90_000).to_vec();
+                let entries_len = first.len() + second.len();
+                optional.extend_from_slice(&[
+                    0x4e, (26 + entries_len) as u8,
+                    0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8,
+                    0, 0, 1, 0xbb, 0, (6 + entries_len) as u8, 0x80, 0, 3, 0, 0x20, 0x7f,
+                ]);
+                optional.extend_from_slice(first);
+                optional.extend_from_slice(second);
+                let body = [0, 0, 1, 0xb3, 0x55];
+                let mut pes = vec![0, 0, 1, 0xe0, 0, (3 + optional.len() + body.len()) as u8,
+                    0x80, 0x81, optional.len() as u8];
+                pes.extend_from_slice(&optional);
+                pes.extend_from_slice(&body);
+                for split in [None, Some(14), Some(9 + optional.len()), Some(pes.len() - 1)] {
+                    for prior in [false, true] {
+                        assert_shared_pes_validation(&pes, split, prior, invalid);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn private_data_boundary_is_checked_without_removing_valid_body() {
+        for (tail, body_prefix, invalid) in [
+            ([0, 0], [1, 0x55], true),
+            ([0x55, 0], [0, 1], true),
+            ([0, 0], [0x55, 0], false),
+            ([0x55, 0], [0, 0], false),
+            ([0x55, 0x55], [0, 0], false),
+        ] {
+            let mut optional = pts_field(90_000).to_vec();
+            optional.push(0x8e);
+            optional.extend_from_slice(&[0x55; 14]);
+            optional.extend_from_slice(&tail);
+            let mut body = body_prefix.to_vec();
+            if !invalid && body_prefix == [0, 0] {
+                // 保留した本文先頭byteそのものが開始符号の位置となる。
+                body.extend_from_slice(&[1, 0xb3, 0x55]);
+            } else {
+                body.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+            }
+            let mut pes = vec![0, 0, 1, 0xe0, 0, (3 + optional.len() + body.len()) as u8,
+                0x80, 0x81, optional.len() as u8];
+            pes.extend_from_slice(&optional);
+            pes.extend_from_slice(&body);
+            for split in [None, Some(14), Some(9 + optional.len()), Some(10 + optional.len())] {
+                for prior in [false, true] {
+                    assert_shared_pes_validation(&pes, split, prior, invalid);
                 }
             }
         }
