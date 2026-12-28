@@ -168,18 +168,21 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
     if !field.starts_with(&[0, 0, 1, 0xba]) {
         return false;
     }
-    let header_len = match field.get(4) {
+    let (header_len, mux_rate, mpeg2) = match field.get(4) {
         Some(first) if first & 0xc0 == 0x40 => {
             let Some(header) = field.get(..14) else {
                 return false;
             };
             let stuffing_len = usize::from(header[13] & 7);
+            let mux_rate = (u32::from(header[10]) << 14)
+                | (u32::from(header[11]) << 6)
+                | u32::from(header[12] >> 2);
             if header[4] & 4 == 0
                 || header[6] & 4 == 0
                 || header[8] & 4 == 0
                 || header[9] & 1 == 0
                 || header[12] & 3 != 3
-                || (header[10] == 0 && header[11] == 0 && header[12] & 0xfc == 0)
+                || mux_rate == 0
                 || header[13] & 0xf8 != 0xf8
                 || ((u16::from(header[8] & 3) << 7) | u16::from(header[9] >> 1)) >= 300
                 || !field
@@ -188,40 +191,78 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
             {
                 return false;
             }
-            14 + stuffing_len
+            (14 + stuffing_len, mux_rate, true)
         }
         Some(first) if first & 0xf0 == 0x20 => {
             let Some(header) = field.get(..12) else {
                 return false;
             };
+            let mux_rate = (u32::from(header[9] & 0x7f) << 15)
+                | (u32::from(header[10]) << 7)
+                | u32::from(header[11] >> 1);
             if header[4] & 1 == 0
                 || header[6] & 1 == 0
                 || header[8] & 1 == 0
                 || header[9] & 0x80 == 0
                 || header[11] & 1 == 0
-                || (header[9] & 0x7f == 0 && header[10] == 0 && header[11] & 0xfe == 0)
+                || mux_rate == 0
             {
                 return false;
             }
-            12
+            (12, mux_rate, false)
         }
         _ => return false,
     };
     let rest = &field[header_len..];
     // pack_header() は任意のsystem_header()を含み得る（表2-40）。
-    // 固定部の構造と全長を確認し、再多重化に使う各streamの内容は解釈しない。
     if rest.is_empty() {
         return true;
     }
     let Some(header) = rest.get(..12) else {
         return false;
     };
-    rest.starts_with(&[0, 0, 1, 0xbb])
-        && rest.len() == 6 + usize::from(u16::from_be_bytes([header[4], header[5]]))
-        && header[6] & 0x80 != 0
-        && header[8] & 1 != 0
-        && header[10] & 0x20 != 0
-        && header[11] & 0x7f == 0x7f
+    let rate_bound = (u32::from(header[6] & 0x7f) << 15)
+        | (u32::from(header[7]) << 7)
+        | u32::from(header[8] >> 1);
+    if !rest.starts_with(&[0, 0, 1, 0xbb])
+        || rest.len() != 6 + usize::from(u16::from_be_bytes([header[4], header[5]]))
+        || header[6] & 0x80 == 0
+        || header[8] & 1 == 0
+        || header[10] & 0x20 == 0
+        || header[11] & 0x7f != 0x7f
+        || rate_bound < mux_rate
+        || header[9] >> 2 > 32
+        || header[10] & 0x1f > 16
+    {
+        return false;
+    }
+    // 同一packの構文だけを検査し、再多重化のための値や過去のpack状態は保持しない。
+    let mut entries = &rest[12..];
+    while let Some(&stream_id) = entries.first() {
+        let length = if mpeg2 && stream_id == 0xb7 { 6 } else { 3 };
+        let Some(entry) = entries.get(..length) else {
+            return false;
+        };
+        if !(stream_id >= 0xbc || matches!(stream_id, 0xb8 | 0xb9) || (mpeg2 && stream_id == 0xb7))
+        {
+            return false;
+        }
+        if length == 6 && (entry[1] != 0xc0 || entry[2] & 0x80 != 0 || entry[3] != 0xb6) {
+            return false;
+        }
+        let bound = entry[length - 2];
+        if bound & 0xc0 != 0xc0 {
+            return false;
+        }
+        // §2.5.3.6: 音声は128バイト単位、映像は1024バイト単位。
+        if (matches!(stream_id, 0xb8 | 0xc0..=0xdf) && bound & 0x20 != 0)
+            || (matches!(stream_id, 0xb9 | 0xe0..=0xef) && bound & 0x20 == 0)
+        {
+            return false;
+        }
+        entries = &entries[length..];
+    }
+    true
 }
 
 fn pes_private_data_presence(stream_id: u8, flags2: u8, optional_header: &[u8]) -> Option<bool> {
@@ -272,7 +313,17 @@ fn pes_private_data_presence(stream_id: u8, flags2: u8, optional_header: &[u8]) 
     }
     let is_private_data = (extension_flags & 0x80) != 0;
     if is_private_data {
+        let start = cursor;
         advance_optional_field(&mut cursor, 16, optional_header.len())?;
+        // §2.4.3.7: 隣接するヘッダー欄も含め、private dataにかかる開始符号の模倣だけを拒否する。
+        let adjacent =
+            &optional_header[start.saturating_sub(2)..(cursor + 2).min(optional_header.len())];
+        if adjacent
+            .windows(3)
+            .any(|window| window == PES_START_CODE_PREFIX)
+        {
+            return None;
+        }
     }
     if (extension_flags & 0x40) != 0 {
         let pack_header_len = usize::from(*optional_header.get(cursor)?);
