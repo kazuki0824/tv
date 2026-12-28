@@ -117,6 +117,15 @@ pub(crate) struct RecordEventState {
 }
 
 impl RecordEventState {
+    pub(crate) fn clear_after_filter_flush(&mut self) {
+        // Filter単独のflushは組立・未配送通知を破棄するが、DVRの録画済み範囲は変えない。
+        *self = Self {
+            origin: self.origin,
+            last_input_committed: self.last_input_committed,
+            ..Self::default()
+        };
+    }
+
     fn prepare_input(&mut self, origin: crate::TsInputOrigin, duplicate: bool) {
         // 直前の未commit入力は同一originの有効な再送でしか回収できない。
         // それ以外の入力が来た時点で旧断片の欠落が確定する。
@@ -170,17 +179,7 @@ impl RecordEventState {
     ) -> Vec<TsRecordEventData> {
         std::mem::take(&mut self.ready_sc_indexes)
             .into_iter()
-            .filter_map(|(position, pts, info)| {
-                Some(TsRecordEventData {
-                    pid,
-                    ts_index_mask: 0,
-                    sc_index_type,
-                    sc_index_mask_bits: info.mask,
-                    byte_number: i64::try_from(position).ok()?,
-                    pts: pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
-                    first_mb_in_slice: info.first_mb_in_slice,
-                })
-            })
+            .filter_map(|index| sc_record_event_data(pid, sc_index_type, index))
             .collect()
     }
 
@@ -785,26 +784,14 @@ pub(crate) fn build_ts_record_event_data_from_validated(
             events.push(pending);
         }
     }
-    let make_event = |position, ts_index_mask, sc_index_mask_bits, first_mb_in_slice, pts| {
-        Some(TsRecordEventData {
-            pid: packet_view.packet_pid(),
-            ts_index_mask,
-            sc_index_type,
-            sc_index_mask_bits,
-            byte_number: i64::try_from(position).ok()?,
-            pts,
-            first_mb_in_slice,
-        })
-    };
-    for (position, sc_pts, info) in previous_sc_indexes.into_iter().chain(sc_indexes) {
-        events.extend(make_event(
-            position,
-            0,
-            info.mask,
-            info.first_mb_in_slice,
-            sc_pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
-        ));
-    }
+    events.extend(
+        previous_sc_indexes
+            .into_iter()
+            .chain(sc_indexes)
+            .filter_map(|index| {
+                sc_record_event_data(packet_view.packet_pid(), sc_index_type, index)
+            }),
+    );
     let ts_index_mask = observed_ts_index & configured_ts_index_mask;
     if ts_index_mask != 0 {
         let ts_pts = if packet_view.payload_unit_start() {
@@ -812,13 +799,17 @@ pub(crate) fn build_ts_record_event_data_from_validated(
         } else {
             RECORD_INDEX_PTS_ABSENT
         };
-        let event = make_event(
-            cumulative_bytes,
-            ts_index_mask,
-            SC_INDEX_MASK_ABSENT,
-            INVALID_FIRST_MB_IN_SLICE,
-            ts_pts,
-        );
+        let event = i64::try_from(cumulative_bytes)
+            .ok()
+            .map(|byte_number| TsRecordEventData {
+                pid: packet_view.packet_pid(),
+                ts_index_mask,
+                sc_index_type,
+                sc_index_mask_bits: SC_INDEX_MASK_ABSENT,
+                byte_number,
+                pts: ts_pts,
+                first_mb_in_slice: INVALID_FIRST_MB_IN_SLICE,
+            });
         if packet_view.payload_unit_start() && header_pending {
             record_state.pending_start_index = event;
         } else {
@@ -827,6 +818,22 @@ pub(crate) fn build_ts_record_event_data_from_validated(
     }
     events.sort_unstable_by_key(|event| event.byte_number);
     events
+}
+
+fn sc_record_event_data(
+    pid: PacketPid,
+    sc_index_type: i32,
+    (position, pts, info): (u64, Option<i64>, RecordStartCodeInfo),
+) -> Option<TsRecordEventData> {
+    Some(TsRecordEventData {
+        pid,
+        ts_index_mask: 0,
+        sc_index_type,
+        sc_index_mask_bits: info.mask,
+        byte_number: i64::try_from(position).ok()?,
+        pts: pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
+        first_mb_in_slice: info.first_mb_in_slice,
+    })
 }
 
 fn looks_like_record_index_pes_stream(stream_id: u8) -> bool {

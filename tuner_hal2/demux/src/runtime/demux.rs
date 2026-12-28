@@ -3938,7 +3938,8 @@ impl DemuxRuntime {
         if !self.filters.contains_key(&sink_filter_id) {
             return Err(DemuxRuntimeError::filter_missing(sink_filter_id));
         }
-        self.pipeline.clear_filter_state_after_flush(sink_filter_id);
+        self.pipeline
+            .clear_filter_state_for_source_boundary(sink_filter_id);
         self.invalidate_pcr_clock_anchor(sink_filter_id);
         if let Some(filter) = self.filters.get(&sink_filter_id) {
             if filter.open_kind() == PipelineOpenKind::Raw {
@@ -4040,7 +4041,8 @@ impl DemuxRuntime {
             .take_pending_events()
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
         self.discard_undelivered_filter_events(sink_filter_id, pending_events)?;
-        self.pipeline.clear_filter_state_after_flush(sink_filter_id);
+        self.pipeline
+            .clear_filter_state_for_source_boundary(sink_filter_id);
         #[cfg(test)]
         if let Some(queue) = self.filter_queue_mirror.get_mut(&sink_filter_id) {
             queue.clear();

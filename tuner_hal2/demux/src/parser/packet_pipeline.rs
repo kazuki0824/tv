@@ -1485,10 +1485,8 @@ impl PacketPipeline {
             let section_already_assembled = preflight_duplicate
                 && self
                     .section_assemblers
-                    .iter()
-                    .any(|((source, packet_pid, _), state)| {
-                        *source == origin && *packet_pid == pid && !state.missed_candidate
-                    });
+                    .range((origin, pid, i32::MIN)..=(origin, pid, i32::MAX))
+                    .any(|(_, state)| !state.missed_candidate);
             let section_generation = if view.payload_unit_start && !section_already_assembled {
                 self.bump_section_generation(origin, pid)
             } else {
@@ -1542,10 +1540,8 @@ impl PacketPipeline {
         } else if !preflight_duplicate
             && !self
                 .section_assemblers
-                .iter()
-                .any(|((source, packet_pid, _), state)| {
-                    *source == origin && *packet_pid == pid && state.missed_candidate
-                })
+                .range((origin, pid, i32::MIN)..=(origin, pid, i32::MAX))
+                .any(|(_, state)| state.missed_candidate)
         {
             self.drop_generations_for_pid_origin(origin, pid, true, false);
         }
@@ -1570,10 +1566,8 @@ impl PacketPipeline {
             let pes_already_assembled = preflight_duplicate
                 && self
                     .pes_assemblers
-                    .iter()
-                    .any(|((source, packet_pid, _), state)| {
-                        *source == origin && *packet_pid == pid && !state.missed_candidate
-                    });
+                    .range((origin, pid, i32::MIN)..=(origin, pid, i32::MAX))
+                    .any(|(_, state)| !state.missed_candidate);
             let pes_generation = if view.payload_unit_start && !pes_already_assembled {
                 self.bump_pes_generation(origin, pid)
             } else {
@@ -1687,10 +1681,8 @@ impl PacketPipeline {
         } else if !preflight_duplicate
             && !self
                 .pes_assemblers
-                .iter()
-                .any(|((source, packet_pid, _), state)| {
-                    *source == origin && *packet_pid == pid && state.missed_candidate
-                })
+                .range((origin, pid, i32::MIN)..=(origin, pid, i32::MAX))
+                .any(|(_, state)| state.missed_candidate)
         {
             self.drop_generations_for_pid_origin(origin, pid, false, true);
         }
@@ -1731,6 +1723,10 @@ impl PacketPipeline {
             .retain(|(_, _, stored_filter_id), _| *stored_filter_id != filter_id);
         self.pes_assemblers
             .retain(|(_, _, stored_filter_id), _| *stored_filter_id != filter_id);
+        self.clear_filter_flush_generations(filter_id);
+    }
+
+    fn clear_filter_flush_generations(&mut self, filter_id: i32) {
         self.filter_section_flush_generations
             .retain(|(_, id, _), _| *id != filter_id);
         self.filter_pes_flush_generations
@@ -2121,6 +2117,25 @@ impl PacketPipeline {
     }
 
     pub(crate) fn clear_filter_state_after_flush(&mut self, filter_id: i32) {
+        // Filter単独flushは入力元の再送候補を失効しない。
+        // 既存assemblerの解析断片だけを消し、候補の受理有無を維持する。
+        for ((_, _, id), state) in &mut self.section_assemblers {
+            if *id == filter_id {
+                state.inner = Default::default();
+            }
+        }
+        for ((_, _, id), state) in &mut self.pes_assemblers {
+            if *id == filter_id {
+                state.inner = Default::default();
+            }
+        }
+        self.clear_filter_flush_generations(filter_id);
+        if let Some(state) = self.record_event_states.get_mut(&filter_id) {
+            state.clear_after_filter_flush();
+        }
+    }
+
+    pub(crate) fn clear_filter_state_for_source_boundary(&mut self, filter_id: i32) {
         self.clear_filter_state(filter_id);
         self.reset_record_index_state(filter_id);
     }
