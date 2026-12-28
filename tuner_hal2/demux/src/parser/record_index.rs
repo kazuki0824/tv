@@ -114,14 +114,15 @@ pub(crate) struct RecordEventState {
 impl RecordEventState {
     pub(crate) fn observe_origin(&mut self, origin: crate::TsInputOrigin) {
         if self.origin.is_some_and(|previous| previous != origin) {
-            self.reset_partial_state();
+            self.reset_payload_state();
         }
         self.origin = Some(origin);
     }
 
     pub(crate) fn reset_if_origin(&mut self, origin: crate::TsInputOrigin) {
         if self.origin == Some(origin) {
-            self.reset_partial_state();
+            // 録画済みTSの比較値は入力元の組立状態ではない。
+            self.reset_payload_state();
             self.origin = None;
         }
     }

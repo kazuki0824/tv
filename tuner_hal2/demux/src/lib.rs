@@ -5362,6 +5362,110 @@ mod tests {
     }
 
     #[test]
+    fn playback_input_boundaries_preserve_committed_record_scrambling_index() {
+        let dvr_id = 87;
+        let mask = DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED
+            | DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED
+            | DEMUX_TS_INDEX_CHANGE_TO_ODD_SCRAMBLED;
+        for raw in [false, true] {
+            for boundary in [0, 1, 2, 3] {
+                for (next_scrambling, next_index) in [
+                    (0, DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED),
+                    (2, 0),
+                    (3, DEMUX_TS_INDEX_CHANGE_TO_ODD_SCRAMBLED),
+                ] {
+                    let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_NONE, 0);
+                    demux.stop_filter_runtime(74).unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            74,
+                            FilterPipelineConfig {
+                                tpid: Some(0x100),
+                                raw: false,
+                                record_index: Some(RecordIndexSettings {
+                                    ts_index_mask: mask,
+                                    sc_index_type: RECORD_SC_TYPE_NONE,
+                                    sc_index_mask: 0,
+                                }),
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(74).unwrap();
+                    if raw {
+                        connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
+                    }
+                    demux
+                        .register_dvr(DemuxRuntime::open_dvr_runtime(
+                            dvr_id,
+                            1,
+                            DvrKind::Playback,
+                            8192,
+                            true,
+                        ))
+                        .unwrap();
+                    demux.configure_dvr_runtime(dvr_id).unwrap();
+                    demux.start_dvr_runtime(dvr_id).unwrap();
+                    let mut first = raw_ts_packet(0x100, 4, &[1, 2, 3]);
+                    first[3] |= 2 << 6;
+                    let mut next = raw_ts_packet(0x100, 5, &[4, 5, 6]);
+                    next[3] |= next_scrambling << 6;
+                    let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| -> Vec<_> {
+                        assert_eq!(
+                            demux
+                                .write_playback_dvr_queue_bytes_for_test(dvr_id, packet)
+                                .unwrap(),
+                            188
+                        );
+                        let report = demux.consume_playback_dvr_queue_for_test(dvr_id).unwrap();
+                        assert_eq!(report.completed_packets, 1);
+                        report
+                            .packet_reports
+                            .into_iter()
+                            .flat_map(|report| report.generated_events)
+                            .collect()
+                    };
+                    let mut events = feed(&mut demux, &first);
+                    match boundary {
+                        1 => demux.flush_dvr_runtime(dvr_id).unwrap(),
+                        2 => {
+                            demux.stop_dvr_runtime(dvr_id).unwrap();
+                            demux.start_dvr_runtime(dvr_id).unwrap();
+                        }
+                        3 => demux.stop_dvr_runtime(dvr_id).unwrap(),
+                        _ => {}
+                    }
+                    events.extend(if boundary == 3 {
+                        demux
+                            .push_ts_packet_from_origin(&next, TsInputOrigin::frontend(1))
+                            .generated_events
+                    } else {
+                        feed(&mut demux, &next)
+                    });
+                    let indices: Vec<_> = events
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            PipelineGeneratedEvent::RecordIndex {
+                                filter_id: 74,
+                                data,
+                            } => Some((data.byte_number, data.ts_index_mask)),
+                            _ => None,
+                        })
+                        .collect();
+                    let mut expected = vec![(0, DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED)];
+                    if next_index != 0 {
+                        expected.push((188, next_index));
+                    }
+                    assert_eq!(indices, expected);
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                        [first, next].concat()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn optional_pes_markers_gate_shared_demux_and_record_index() {
         let payload = [
             0, 0, 1, 0xb3, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
