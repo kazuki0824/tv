@@ -5544,7 +5544,8 @@ mod tests {
                     })
             };
             // 準備済み録画FMQを188バイトpacketで満たして1個の未commitを生じさせる。
-            let capacity_packets = 8192 / maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
+            let capacity_packets = usize::try_from(demux.dvr(75).unwrap().buffer_size()).unwrap()
+                / maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
             for i in 0..capacity_packets {
                 let mut packet = raw_ts_packet(0x100, (i & 0x0f) as u8, &[i as u8]);
                 packet[3] |= 2 << 6;
@@ -5710,7 +5711,8 @@ mod tests {
         let origin = TsInputOrigin::frontend(1);
         let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
         let packet = |i| exact_pes_ts(0x100, (i & 0x0f) as u8, true, false, &pes);
-        let capacity_packets = 8192 / maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
+        let capacity_packets = usize::try_from(demux.dvr(75).unwrap().buffer_size()).unwrap()
+            / maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
         let mut written = Vec::new();
         for i in 0..capacity_packets {
             let ts = packet(i);
@@ -6922,6 +6924,115 @@ mod tests {
         demux.set_filter_source_non_null(sink, source).1.unwrap();
         demux.start_filter_runtime(source).unwrap();
         demux.start_filter_runtime(sink).unwrap();
+    }
+
+    #[test]
+    fn retransmission_reaches_only_assemblers_that_missed_original_input() {
+        let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for (kind, pid, expected) in [
+            (FilterOpenType::TsSection, 0x14, tdt.as_slice()),
+            (FilterOpenType::TsPes, 0x100, pes.as_slice()),
+        ] {
+            for (raw, stop_target, same_origin_sibling) in [
+                (false, None, false),
+                (false, Some(73), false),
+                (true, None, false),
+                (true, Some(72), false),
+                (true, Some(73), false),
+                (true, Some(73), true),
+                (true, Some(72), true),
+            ] {
+                for playback in [false, true] {
+                    for split in [false, true] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        for id in [73, 74] {
+                            demux
+                                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                                .unwrap();
+                            demux
+                                .configure_filter_runtime(
+                                    id,
+                                    FilterPipelineConfig {
+                                        tpid: Some(pid),
+                                        raw: false,
+                                        record_index: None,
+                                    },
+                                )
+                                .unwrap();
+                            demux.start_filter_runtime(id).unwrap();
+                        }
+                        if raw {
+                            connect_raw_source_for_stop_test(&mut demux, 72, 73, pid);
+                            if same_origin_sibling {
+                                demux.stop_filter_runtime(74).unwrap();
+                                demux.set_filter_source_non_null(74, 72).1.unwrap();
+                                demux.start_filter_runtime(74).unwrap();
+                                // 別枝も入力消費を継続する。
+                                demux
+                                    .register_filter(open_filter_runtime_with_queue(
+                                        71,
+                                        1,
+                                        FilterOpenType::TsRaw,
+                                        None,
+                                    ))
+                                    .unwrap();
+                                demux
+                                    .configure_filter_runtime(
+                                        71,
+                                        FilterPipelineConfig {
+                                            tpid: Some(pid),
+                                            raw: true,
+                                            record_index: None,
+                                        },
+                                    )
+                                    .unwrap();
+                                demux.start_filter_runtime(71).unwrap();
+                            }
+                        }
+                        let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| {
+                            if playback {
+                                feed_record_test_playback(demux, 87, packet)
+                            } else {
+                                demux
+                                    .push_ts_packet_from_origin(packet, TsInputOrigin::frontend(1))
+                                    .generated_events
+                            }
+                        };
+                        if playback {
+                            start_record_test_playback(&mut demux, 87);
+                        }
+                        if let Some(id) = stop_target {
+                            demux.stop_filter_runtime(id).unwrap();
+                        }
+                        let middle = if split { 6 } else { expected.len() };
+                        let first_payload = if kind == FilterOpenType::TsSection {
+                            [&[0], &expected[..middle]].concat()
+                        } else {
+                            expected[..middle].to_vec()
+                        };
+                        let first = exact_pes_ts(pid as u16, 4, true, false, &first_payload);
+                        feed(&mut demux, &first);
+                        if let Some(id) = stop_target {
+                            demux.start_filter_runtime(id).unwrap();
+                        }
+                        feed(&mut demux, &first);
+                        if split {
+                            let tail =
+                                exact_pes_ts(pid as u16, 5, false, false, &expected[middle..]);
+                            feed(&mut demux, &tail);
+                        }
+                        for id in [73, 74] {
+                            assert_eq!(
+                                demux.read_filter_fmq_bytes_for_test(id).unwrap(),
+                                expected,
+                                "kind={kind:?} raw={raw} stop={stop_target:?} sibling={same_origin_sibling} playback={playback} split={split} id={id}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

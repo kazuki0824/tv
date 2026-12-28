@@ -1387,22 +1387,45 @@ impl PacketPipeline {
             return report;
         }
         if preflight_duplicate || preflight_counter_collision {
-            report.delivery_actions.retain(|action| {
+            // 入力側の再送でも、停止中にその入力を失ったassemblerは未配送。
+            // 既存assemblerは入力を受理済みで、再送を二重投入しない。
+            let allow_section = |filter_id| {
+                preflight_duplicate
+                    && !preflight_counter_collision
+                    && !self
+                        .section_assemblers
+                        .contains_key(&(origin, pid, filter_id))
+            };
+            let allow_pes = |filter_id| {
+                preflight_duplicate
+                    && !preflight_counter_collision
+                    && !self.pes_assemblers.contains_key(&(origin, pid, filter_id))
+            };
+            report.delivery_actions.retain(|action| match *action {
+                PipelineDeliveryAction::RawPacket { .. }
+                | PipelineDeliveryAction::RecordPacket { .. }
+                | PipelineDeliveryAction::DvrMirror { .. } => true,
+                PipelineDeliveryAction::SectionPayload { filter_id } => allow_section(filter_id),
+                PipelineDeliveryAction::PesPayload { filter_id }
+                | PipelineDeliveryAction::AvPayload { filter_id } => allow_pes(filter_id),
+            });
+            report.generated_events.retain(|event| match *event {
+                PipelineGeneratedEvent::DataReady { .. }
+                | PipelineGeneratedEvent::Record { .. } => true,
+                PipelineGeneratedEvent::Section { filter_id, .. } => allow_section(filter_id),
+                PipelineGeneratedEvent::Pes { filter_id, .. } => allow_pes(filter_id),
+                _ => false,
+            });
+            if !report.delivery_actions.iter().any(|action| {
                 matches!(
                     action,
-                    PipelineDeliveryAction::RawPacket { .. }
-                        | PipelineDeliveryAction::RecordPacket { .. }
-                        | PipelineDeliveryAction::DvrMirror { .. }
+                    PipelineDeliveryAction::SectionPayload { .. }
+                        | PipelineDeliveryAction::PesPayload { .. }
+                        | PipelineDeliveryAction::AvPayload { .. }
                 )
-            });
-            report.generated_events.retain(|event| {
-                matches!(
-                    event,
-                    PipelineGeneratedEvent::DataReady { .. }
-                        | PipelineGeneratedEvent::Record { .. }
-                )
-            });
-            return report;
+            }) {
+                return report;
+            }
         }
         let Some(payload) = view.payload else {
             return report;
@@ -1441,7 +1464,12 @@ impl PacketPipeline {
                 .iter()
                 .map(|(filter_id, _)| *filter_id)
                 .collect::<Vec<_>>();
-            let section_generation = if view.payload_unit_start {
+            let section_already_assembled = preflight_duplicate
+                && self
+                    .section_assemblers
+                    .keys()
+                    .any(|(source, packet_pid, _)| *source == origin && *packet_pid == pid);
+            let section_generation = if view.payload_unit_start && !section_already_assembled {
                 self.bump_section_generation(origin, pid)
             } else {
                 Some(self.current_section_generation(origin, pid))
@@ -1491,7 +1519,7 @@ impl PacketPipeline {
                 });
                 self.reset_assembly_for_origin_pid(origin, pid);
             }
-        } else {
+        } else if !preflight_duplicate {
             self.drop_generations_for_pid_origin(origin, pid, true, false);
         }
 
@@ -1512,7 +1540,12 @@ impl PacketPipeline {
                     _ => None,
                 })
                 .collect();
-            let pes_generation = if view.payload_unit_start {
+            let pes_already_assembled = preflight_duplicate
+                && self
+                    .pes_assemblers
+                    .keys()
+                    .any(|(source, packet_pid, _)| *source == origin && *packet_pid == pid);
+            let pes_generation = if view.payload_unit_start && !pes_already_assembled {
                 self.bump_pes_generation(origin, pid)
             } else {
                 Some(self.current_pes_generation(origin, pid))
@@ -1622,7 +1655,7 @@ impl PacketPipeline {
                 }
                 report.generated_events.extend(packets.map(packet_event));
             }
-        } else {
+        } else if !preflight_duplicate {
             self.drop_generations_for_pid_origin(origin, pid, false, true);
         }
 
@@ -3169,48 +3202,57 @@ mod record_raw_passthrough_policy_tests {
     }
 
     #[test]
-    fn duplicate_packet_passes_record_but_not_assembly_path() {
+    fn duplicate_packet_passes_record_and_only_unreceived_assembly_path() {
         let packet = payload_packet(0x0100, 0);
-        let mut pipeline = PacketPipeline::default();
-        assert_eq!(
-            pipeline
-                .push_ts_packet(
-                    &packet,
-                    PipelineInputKind::Frontend {
-                        frontend_generation: 1,
-                    },
-                )
-                .accepted_packets,
-            1
-        );
-        let preflight = pipeline.push_ts_packet(
-            &packet,
-            PipelineInputKind::Frontend {
-                frontend_generation: 1,
-            },
-        );
-        assert_eq!(preflight.accepted_packets, 1);
-        assert!(preflight
-            .assembly_suppression_reasons
-            .contains(&PipelineAssemblySuppressionReason::DuplicatePacket));
-        let validated = match pipeline.inspect_ts_packet(&packet) {
-            Some(packet) => packet,
-            None => return,
-        };
-        let report = pipeline.plan_and_assemble_ts_packet_report_after_preflight(
-            &validated,
-            crate::TsInputOrigin::frontend(1),
-            &[record_filter(1), section_filter(2)],
-            &preflight.assembly_suppression_reasons,
-            None,
-        );
-
-        assert!(report
-            .delivery_actions
-            .contains(&PipelineDeliveryAction::RecordPacket { filter_id: 1 }));
-        assert!(!report
-            .delivery_actions
-            .contains(&PipelineDeliveryAction::SectionPayload { filter_id: 2 }));
+        for originally_delivered in [false, true] {
+            let mut pipeline = PacketPipeline::default();
+            let original = pipeline.push_ts_packet(
+                &packet,
+                PipelineInputKind::Frontend {
+                    frontend_generation: 1,
+                },
+            );
+            assert_eq!(original.accepted_packets, 1);
+            let validated = pipeline.inspect_ts_packet(&packet).unwrap();
+            if originally_delivered {
+                let report = pipeline.plan_and_assemble_ts_packet_report_after_preflight(
+                    &validated,
+                    crate::TsInputOrigin::frontend(1),
+                    &[record_filter(1), section_filter(2)],
+                    &original.assembly_suppression_reasons,
+                    None,
+                );
+                assert!(report
+                    .delivery_actions
+                    .contains(&PipelineDeliveryAction::SectionPayload { filter_id: 2 }));
+            }
+            let preflight = pipeline.push_ts_packet(
+                &packet,
+                PipelineInputKind::Frontend {
+                    frontend_generation: 1,
+                },
+            );
+            assert_eq!(preflight.accepted_packets, 1);
+            assert!(preflight
+                .assembly_suppression_reasons
+                .contains(&PipelineAssemblySuppressionReason::DuplicatePacket));
+            let report = pipeline.plan_and_assemble_ts_packet_report_after_preflight(
+                &validated,
+                crate::TsInputOrigin::frontend(1),
+                &[record_filter(1), section_filter(2)],
+                &preflight.assembly_suppression_reasons,
+                None,
+            );
+            assert!(report
+                .delivery_actions
+                .contains(&PipelineDeliveryAction::RecordPacket { filter_id: 1 }));
+            assert_eq!(
+                report
+                    .delivery_actions
+                    .contains(&PipelineDeliveryAction::SectionPayload { filter_id: 2 }),
+                !originally_delivered
+            );
+        }
     }
 
     #[test]
