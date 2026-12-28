@@ -886,14 +886,34 @@ enum GateState {
 }
 
 #[derive(Debug)]
+enum PendingFilterEvents {
+    Single(PipelineGeneratedEvent),
+    // 一回の録画TS commitに対応する索引を一枠に収める。
+    RecordPacket(Vec<PipelineGeneratedEvent>),
+}
+
+#[derive(Debug)]
 struct GateData {
     state: GateState,
     filter_delivery_generation: u64,
     parser_state_generation: u64,
     admitted_producer_count: usize,
-    pending_events: VecDeque<PipelineGeneratedEvent>,
+    pending_events: VecDeque<PendingFilterEvents>,
     pending_event_capacity: usize,
     record_output_byte_offset: u64,
+}
+
+impl GateData {
+    fn drain_pending_events(&mut self) -> Vec<PipelineGeneratedEvent> {
+        let mut events = Vec::new();
+        for pending in self.pending_events.drain(..) {
+            match pending {
+                PendingFilterEvents::Single(event) => events.push(event),
+                PendingFilterEvents::RecordPacket(packet_events) => events.extend(packet_events),
+            }
+        }
+        events
+    }
 }
 
 #[derive(Debug)]
@@ -1114,7 +1134,7 @@ impl FilterProducerDrainGate {
         self.inner.check_cleanup()?;
         let mut data = self.inner.lock_data()?;
         match data.state {
-            GateState::Open => Ok(data.pending_events.drain(..).collect()),
+            GateState::Open => Ok(data.drain_pending_events()),
             GateState::Draining => Ok(Vec::new()),
             GateState::Closed => Err(gate_error(
                 "イベント取得中にfilter producer gateが閉じられました",
@@ -1126,7 +1146,7 @@ impl FilterProducerDrainGate {
         self.inner.check_cleanup()?;
         let mut data = self.inner.lock_data()?;
         data.state = GateState::Closed;
-        let pending = data.pending_events.drain(..).collect();
+        let pending = data.drain_pending_events();
         self.inner.drained.notify_all();
         Ok(pending)
     }
@@ -1150,7 +1170,7 @@ impl FilterProducerPermit {
     pub(crate) fn commit_record_output(
         mut self,
         committed_bytes: usize,
-        event: Option<PipelineGeneratedEvent>,
+        events: Vec<PipelineGeneratedEvent>,
     ) -> Result<(), QueueRuntimeError> {
         self.inner.check_cleanup()?;
         if !self.active || committed_bytes == 0 {
@@ -1167,12 +1187,11 @@ impl FilterProducerPermit {
             .checked_add(committed_bytes)
             .ok_or_else(|| gate_error("録画出力のバイト位置を更新できません"))?;
         let event_queue_full =
-            event.is_some() && data.pending_events.len() >= data.pending_event_capacity;
+            !events.is_empty() && data.pending_events.len() >= data.pending_event_capacity;
         data.record_output_byte_offset = next_offset;
-        if !event_queue_full {
-            if let Some(event) = event {
-                data.pending_events.push_back(event);
-            }
+        if !event_queue_full && !events.is_empty() {
+            data.pending_events
+                .push_back(PendingFilterEvents::RecordPacket(events));
         }
         let gate_state = data.state;
         data.admitted_producer_count = data
@@ -1216,7 +1235,8 @@ impl FilterProducerPermit {
         })();
         match admission {
             Ok(mut data) => {
-                data.pending_events.push_back(event);
+                data.pending_events
+                    .push_back(PendingFilterEvents::Single(event));
                 Ok(())
             }
             Err(error) => Err(Box::new((error, event))),
@@ -1299,7 +1319,7 @@ impl FilterDrainTxn {
                 "イベント排出前にfilter producerの状態が変化しました",
             ));
         }
-        Ok(data.pending_events.drain(..).collect())
+        Ok(data.drain_pending_events())
     }
 
     pub(crate) fn commit(mut self) -> Result<(), QueueRuntimeError> {
@@ -1341,7 +1361,7 @@ impl FilterDrainTxn {
                 "確定前にfilter producerの排出状態が変化しました",
             ));
         }
-        let pending_events = data.pending_events.drain(..).collect();
+        let pending_events = data.drain_pending_events();
         data.filter_delivery_generation = self.next_delivery_generation;
         data.parser_state_generation = self.next_parser_generation;
         data.state = GateState::Open;

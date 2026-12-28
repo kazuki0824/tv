@@ -10,6 +10,7 @@ pub enum ContinuityOutcome {
     FirstPacket,
     InOrder,
     Duplicate,
+    DuplicatePcrUpdated,
     CounterCollision,
     Discontinuity,
 }
@@ -25,6 +26,29 @@ pub struct ContinuityTracker {
     states: BTreeMap<PacketPid, ContinuityState>,
 }
 
+// H.222.0 2.4.3.3: 再送はPCRの有効値だけを更新できる。
+fn duplicate_packet_matches(
+    previous: &[u8; TS_PACKET_SIZE],
+    packet: &[u8; TS_PACKET_SIZE],
+) -> bool {
+    if previous == packet {
+        return true;
+    }
+    // AFC=3、adaptation長とPCR flagを含む先頭6バイトが一致する場合だけ、直後のPCRを比較対象から除く。
+    if previous[..6] != packet[..6]
+        || packet[3] & 0x30 != 0x30
+        || packet[4] < 7
+        || packet[5] & 0x10 == 0
+    {
+        return false;
+    }
+    let valid_pcr = |bytes: &[u8; TS_PACKET_SIZE]| {
+        let extension = (u16::from(bytes[10] & 1) << 8) | u16::from(bytes[11]);
+        bytes[10] & 0x7e == 0x7e && extension < 300
+    };
+    valid_pcr(previous) && valid_pcr(packet) && previous[12..] == packet[12..]
+}
+
 impl ContinuityTracker {
     pub fn observe(
         &mut self,
@@ -34,6 +58,10 @@ impl ContinuityTracker {
         packet: &[u8; TS_PACKET_SIZE],
     ) -> ContinuityOutcome {
         if !has_payload {
+            if let Some(state) = self.states.get_mut(&pid) {
+                // 同じPIDの別packetを挟むと再送候補だけを失効させる。
+                state.last_packet = None;
+            }
             return ContinuityOutcome::InOrder;
         }
         let state = self.states.entry(pid).or_default();
@@ -43,10 +71,16 @@ impl ContinuityTracker {
             return ContinuityOutcome::FirstPacket;
         };
         if continuity_counter == last_counter {
-            if state.last_packet.as_ref() == Some(packet) {
-                return ContinuityOutcome::Duplicate;
+            // 同一PIDで連続する2個まで。認識後の3個目を再送にしない。
+            if let Some(previous) = state.last_packet.take() {
+                if duplicate_packet_matches(&previous, packet) {
+                    return if &previous == packet {
+                        ContinuityOutcome::Duplicate
+                    } else {
+                        ContinuityOutcome::DuplicatePcrUpdated
+                    };
+                }
             }
-            state.last_packet = Some(*packet);
             return ContinuityOutcome::CounterCollision;
         }
         let expected = (last_counter + 1) & 0x0f;
@@ -57,6 +91,13 @@ impl ContinuityTracker {
         } else {
             ContinuityOutcome::Discontinuity
         }
+    }
+
+    pub(crate) fn is_duplicate(&self, pid: PacketPid, packet: &[u8; TS_PACKET_SIZE]) -> bool {
+        self.states
+            .get(&pid)
+            .and_then(|state| state.last_packet.as_ref())
+            .is_some_and(|previous| duplicate_packet_matches(previous, packet))
     }
 
     pub fn reset_pid(&mut self, pid: PacketPid) {
@@ -133,11 +174,34 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
 
     for (flag, length) in [(0x20, 6), (0x10, 3), (0x08, 1), (0x04, 1), (0x02, 2)] {
         if (flags2 & flag) != 0 {
+            let start = cursor;
             advance_optional_field(&mut cursor, length, optional_header.len())?;
+            let field = &optional_header[start..cursor];
+            // H.222.0 表2-21の必須マーカーを長さの検査と同じ位置で確認する。
+            let markers_valid = match flag {
+                0x20 => {
+                    field[0] & 0xc0 == 0xc0
+                        && field[0] & 0x04 != 0
+                        && field[2] & 0x04 != 0
+                        && field[4] & 0x04 != 0
+                        && field[5] & 0x01 != 0
+                        && ((u16::from(field[4] & 0x03) << 7) | u16::from(field[5] >> 1)) < 300
+                }
+                0x10 => {
+                    field[0] & 0x80 != 0
+                        && field[2] & 0x01 != 0
+                        && (field[0] & 0x7f != 0 || field[1] != 0 || field[2] & 0xfe != 0)
+                }
+                0x04 => field[0] & 0x80 != 0,
+                _ => true,
+            };
+            if !markers_valid {
+                return None;
+            }
         }
     }
     if (flags2 & 0x01) == 0 {
-        return Some(false);
+        return valid_pes_stuffing(&optional_header[cursor..]).then_some(false);
     }
 
     let extension_flags = *optional_header.get(cursor)?;
@@ -155,10 +219,18 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
         advance_optional_field(&mut cursor, pack_header_len, optional_header.len())?;
     }
     if (extension_flags & 0x20) != 0 {
+        let start = cursor;
         advance_optional_field(&mut cursor, 2, optional_header.len())?;
+        if optional_header[start] & 0x80 == 0 || optional_header[start + 1] & 0x80 == 0 {
+            return None;
+        }
     }
     if (extension_flags & 0x10) != 0 {
+        let start = cursor;
         advance_optional_field(&mut cursor, 2, optional_header.len())?;
+        if optional_header[start] & 0xc0 != 0x40 {
+            return None;
+        }
     }
     if (extension_flags & 0x01) != 0 {
         let extension_length = *optional_header.get(cursor)?;
@@ -166,13 +238,42 @@ fn pes_private_data_presence(flags2: u8, optional_header: &[u8]) -> Option<bool>
             return None;
         }
         cursor = cursor.checked_add(1)?;
+        let start = cursor;
         advance_optional_field(
             &mut cursor,
             usize::from(extension_length & 0x7f),
             optional_header.len(),
         )?;
+        // H.222.0 表2-21の拡張欄は宣言長内で必須項目を検証する。予約bitは2.1.111に従う。
+        let extension = &optional_header[start..cursor];
+        let selector = *extension.first()?;
+        let mut used = 1;
+        if selector & 0x80 != 0 {
+            if selector & 0x7e != 0x7e {
+                return None;
+            }
+            if selector & 0x01 == 0 {
+                let tref = extension.get(1..6)?;
+                if tref[0] & 0xf0 != 0xf0
+                    || tref[0] & 1 == 0
+                    || tref[2] & 1 == 0
+                    || tref[4] & 1 == 0
+                {
+                    return None;
+                }
+                used += tref.len();
+            }
+        }
+        if extension[used..].iter().any(|&byte| byte != 0xff) {
+            return None;
+        }
     }
-    Some(is_private_data)
+    valid_pes_stuffing(&optional_header[cursor..]).then_some(is_private_data)
+}
+
+fn valid_pes_stuffing(bytes: &[u8]) -> bool {
+    // H.222.0 §2.4.3.7: 外側のPESヘッダーのstuffing_byteは最大32個の0xff。
+    bytes.len() <= 32 && bytes.iter().all(|&byte| byte == 0xff)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,13 +291,13 @@ pub enum PesHeaderError {
     PidChanged,
 }
 
-enum PesHeaderParseStatus {
+pub(crate) enum PesHeaderParseStatus {
     Incomplete,
     Malformed(PesHeaderError),
     Complete(PesHeaderSummary),
 }
 
-fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
+pub(crate) fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
     if bytes.len() < 6 {
         return PesHeaderParseStatus::Incomplete;
     }
@@ -317,6 +418,7 @@ pub enum PesDropReason {
     },
     InterruptedPes {
         discarded_pts_90khz: Option<u64>,
+        discarded_payload: bool,
     },
     OversizedPes,
     AllocationFailed,
@@ -324,6 +426,17 @@ pub enum PesDropReason {
 }
 
 impl PesDropReason {
+    pub(crate) fn invalidates_timestamp(self) -> bool {
+        self.counts_against_delivery()
+            || matches!(
+                self,
+                Self::InterruptedPes {
+                    discarded_payload: true,
+                    ..
+                }
+            )
+    }
+
     pub(crate) fn counts_against_delivery(self) -> bool {
         !matches!(
             self,
@@ -358,20 +471,40 @@ fn reached_short_pes_length(bytes: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-std::thread_local! {
-    static FAIL_NEXT_PES_PAYLOAD_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum PesReservationForTest {
+    Payload,
+    NextHeader,
 }
 
 #[cfg(test)]
-pub(super) fn with_failed_next_pes_payload_reservation_for_test<T>(run: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
+std::thread_local! {
+    static FAIL_NEXT_PES_RESERVATION: std::cell::Cell<Option<PesReservationForTest>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_failed_next_pes_reservation_for_test<T>(
+    reservation: PesReservationForTest,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<PesReservationForTest>);
     impl Drop for Restore {
         fn drop(&mut self) {
-            FAIL_NEXT_PES_PAYLOAD_RESERVATION.set(self.0);
+            FAIL_NEXT_PES_RESERVATION.set(self.0);
         }
     }
-    let _restore = Restore(FAIL_NEXT_PES_PAYLOAD_RESERVATION.replace(true));
+    let _restore = Restore(FAIL_NEXT_PES_RESERVATION.replace(Some(reservation)));
     run()
+}
+
+#[cfg(test)]
+fn fail_pes_reservation_for_test(reservation: PesReservationForTest) -> bool {
+    if FAIL_NEXT_PES_RESERVATION.get() == Some(reservation) {
+        FAIL_NEXT_PES_RESERVATION.set(None);
+        true
+    } else {
+        false
+    }
 }
 
 impl PesAssembler {
@@ -433,10 +566,11 @@ impl PesAssembler {
                     let reason = if reached_short_pes_length(&self.buf) {
                         PesDropReason::MalformedBufferedPes(PesHeaderError::PacketLength)
                     } else {
-                        let discarded_pts_90khz =
-                            parse_pes_header_summary(&self.buf).and_then(|pes| pes.pts_90khz);
+                        let summary = parse_pes_header_summary(&self.buf);
                         PesDropReason::InterruptedPes {
-                            discarded_pts_90khz,
+                            discarded_pts_90khz: summary.and_then(|pes| pes.pts_90khz),
+                            discarded_payload: summary
+                                .is_some_and(|pes| self.buf.len() > pes.payload_offset),
                         }
                     };
                     self.reset_with_drop(reason);
@@ -455,6 +589,14 @@ impl PesAssembler {
             // 次のPESヘッダーが分割されても、検証前に旧PESを完成へ昇格しない。
             // 固定9バイトと最大255バイトの追加ヘッダーだけを別に保持する。
             let copied = (264 - header.len()).min(payload.len());
+            #[cfg(test)]
+            let force_failure = fail_pes_reservation_for_test(PesReservationForTest::NextHeader);
+            #[cfg(not(test))]
+            let force_failure = false;
+            if force_failure || header.try_reserve(copied).is_err() {
+                self.reset_with_drop(PesDropReason::AllocationFailed);
+                return out;
+            }
             header.extend_from_slice(&payload[..copied]);
             match parse_pes_header_status(&header) {
                 PesHeaderParseStatus::Incomplete => {
@@ -600,7 +742,7 @@ impl PesAssembler {
         let payload_bytes = &raw_bytes[summary.payload_offset.min(raw_bytes.len())..];
         let mut payload = Vec::new();
         #[cfg(test)]
-        let force_failure = FAIL_NEXT_PES_PAYLOAD_RESERVATION.replace(false);
+        let force_failure = fail_pes_reservation_for_test(PesReservationForTest::Payload);
         #[cfg(not(test))]
         let force_failure = false;
         if force_failure || payload.try_reserve_exact(payload_bytes.len()).is_err() {
@@ -710,7 +852,7 @@ mod tests {
     }
 
     #[test]
-    fn continuity_tracker_requires_full_packet_equality_for_duplicate() {
+    fn continuity_tracker_rejects_payload_change_without_pcr() {
         let mut tracker = ContinuityTracker::default();
         let first = make_packet(256, 5);
         let mut changed = first;
@@ -724,6 +866,35 @@ mod tests {
             tracker.observe(packet_pid(256), 5, true, &changed),
             ContinuityOutcome::CounterCollision
         );
+    }
+
+    #[test]
+    fn continuity_tracker_does_not_exempt_opcr_from_duplicate_comparison() {
+        let pid = packet_pid(256);
+        let mut original = make_packet(256, 5);
+        original[3] = 0x35;
+        original[4] = 13;
+        original[5] = 0x18; // PCRとOPCRを両方含む。
+        original[6..18].copy_from_slice(&[0, 0, 0, 1, 0x7e, 0, 0, 0, 0, 2, 0x7e, 0]);
+        let mut pcr_updated = original;
+        pcr_updated[11] = 150;
+        let mut opcr_updated = pcr_updated;
+        opcr_updated[17] = 150;
+        for (candidate, expected) in [
+            (pcr_updated, ContinuityOutcome::DuplicatePcrUpdated),
+            (opcr_updated, ContinuityOutcome::CounterCollision),
+        ] {
+            let mut tracker = ContinuityTracker::default();
+            assert_eq!(
+                tracker.observe(pid, 5, true, &original),
+                ContinuityOutcome::FirstPacket
+            );
+            assert_eq!(
+                tracker.is_duplicate(pid, &candidate),
+                expected == ContinuityOutcome::DuplicatePcrUpdated
+            );
+            assert_eq!(tracker.observe(pid, 5, true, &candidate), expected);
+        }
     }
 
     #[test]
@@ -1120,7 +1291,8 @@ mod pes_boundary_tests {
                 assembler.take_drop_diagnostic(),
                 Some((
                     PesDropReason::InterruptedPes {
-                        discarded_pts_90khz: pts
+                        discarded_pts_90khz: pts,
+                        discarded_payload: false,
                     },
                     u64::MAX,
                 ))
@@ -1150,6 +1322,7 @@ mod pes_boundary_tests {
                 } else {
                     PesDropReason::InterruptedPes {
                         discarded_pts_90khz: None,
+                        discarded_payload: false,
                     }
                 };
                 assert_eq!(assembler.take_drop_diagnostic(), Some((expected, 1)));

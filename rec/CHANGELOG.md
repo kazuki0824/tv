@@ -1,3 +1,7 @@
+# 2026-12-27 共通Section通知の引数に録画準備コードを追従（#344）
+
+- RecordingPipelineのSection通知を現行の3引数契約に合わせる。録画・予約は引き続きr53準備領域であり、製品への追加や録画動作の変更はしない。他の未実装録画経路、Soong／実機検証は対象外。
+
 # 2026-11-11 予約優先度比較の公開範囲を限定
 
 - ReservationPolicy.comparePriorityをinternalへ限定する。既存MaleicacidRecScopeTestsは実装ソースと試験ソースを同一moduleでコンパイルするため、比較動作と試験呼出元を維持する。

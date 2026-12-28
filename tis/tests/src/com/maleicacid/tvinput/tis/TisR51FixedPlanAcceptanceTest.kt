@@ -155,6 +155,7 @@ class TisR51FixedPlanAcceptanceTest {
                     },
                     open = { error("lost tune must not open") },
                     isOpen = { handles[it]?.isOpen == true },
+                    reclaim = { SectionFilterPolicy.reclaimInactiveFilter(it, handles) },
                 )
 
             fun lost() =
@@ -292,6 +293,7 @@ class TisR51FixedPlanAcceptanceTest {
                         }.isOpen
                 },
                 isOpen = { handles[it]?.isOpen == true },
+                reclaim = { SectionFilterPolicy.reclaimInactiveFilter(it, handles) },
             )
         repeat(2) {
             var casStopped = false
@@ -348,6 +350,7 @@ class TisR51FixedPlanAcceptanceTest {
                     close = { if (it == first) throw failure else laterClose = true },
                     open = { error("must not open on close failure") },
                     isOpen = { true },
+                    reclaim = {},
                 )
             }.exceptionOrNull() === failure,
         )
@@ -489,6 +492,7 @@ class TisR51FixedPlanAcceptanceTest {
                             true
                         },
                         isOpen = { it in current },
+                        reclaim = {},
                     )
                 }
             }
@@ -2011,8 +2015,13 @@ class TisR51FixedPlanAcceptanceTest {
                 listOf(high.copy(version = revised.source.version)),
                 mapOf(key to semanticFacts().copy(eitLayerFlags = 4)),
             )
-        check(after.windows.single().windowStartMillis == prior.startTimeMillis)
-        check(after.windows.single().windowEndMillis == revised.startTimeMillis + revised.durationMillis)
+        check(
+            after.windows.map { it.windowStartMillis to it.windowEndMillis } ==
+                listOf(
+                    prior.startTimeMillis to prior.startTimeMillis + prior.durationMillis,
+                    revised.startTimeMillis to revised.startTimeMillis + revised.durationMillis,
+                ),
+        )
         check(after.authoritativeProgramKeysByService.keys == setOf(key))
     }
 
@@ -2188,13 +2197,216 @@ class TisR51FixedPlanAcceptanceTest {
                 listOf(complete.copy(version = version)),
                 mapOf(key to semanticFacts().copy(eitLayerFlags = 4)),
             ).windows
-            .single()
-        check(publish(1, 1000).windowStartMillis == 1000L)
-        check(publish(2, 2000).windowStartMillis == 1000L)
-        check(publish(2, 2000).windowStartMillis == 1000L)
-        val third = publish(3, 3000)
-        check(third.windowStartMillis == 2000L && third.windowEndMillis == 3100L)
+            .map { it.windowStartMillis to it.windowEndMillis }
+        check(publish(1, 1000) == listOf(1000L to 1100L))
+        val second = listOf(1000L to 1100L, 2000L to 2100L)
+        check(publish(2, 2000) == second)
+        check(publish(2, 2000) == second)
+        val third = listOf(2000L to 2100L, 3000L to 3100L)
         check(publish(3, 3000) == third)
+        check(publish(3, 3000) == third)
+        verifyPfDeletionPreservesGapProgram()
+    }
+
+    @Test
+    fun actualJniInterruptedLayerCompletionKeepsUnpublishedDeletionWindows() {
+        for (publishIntermediate in listOf(false, true)) {
+            verifyLayerWindowPublication(publishIntermediate)
+        }
+    }
+
+    private fun verifyLayerWindowPublication(publishIntermediate: Boolean) {
+        val target = ServiceKey(0x7fe0, 0x7fe0, 1)
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        check(
+            writer
+                .upsertChannels(
+                    listOf(
+                        ChannelRecord(
+                            target,
+                            1,
+                            "101",
+                            "試験局",
+                            FrequencyHz(473_142_857L),
+                            casFactsCanonicalJson = testCasFacts(),
+                        ),
+                    ),
+                ).failures
+                .isEmpty(),
+        )
+        NativeAribSiParser().use { parser ->
+            parser.setDiscoveryProfile(SiDiscoveryProfile.ISDB_T)
+            ingestWindowFixture(parser, TsPid.PAT, "00b0117fe0c100000000e0100001e100ac6d80b9")
+            ingestWindowFixture(parser, TsPid.SDT_BAT, "42f0187fe0c100007fe0ff0001f58007480501000254317f888281")
+            ingestWindowFixture(parser, TsPid.NIT, "40b01c7fe0c10000f004fe020300f00b7fe07fe0f005410300010172e96e16")
+            ingestWindowFixture(parser, TsPid(0x100), "02b0170001c10000e101f0001be101f0000fe102f0009e28c6dd")
+            val coordinator = ProgramPublishCoordinator(writer)
+            val initial = projectLayerZero(parser)
+            val start = initial.events.single().startTimeMillis
+            check(initial.updateWindows.map { it.windowStartMillis } == listOf(start))
+            publishWindowFixture(coordinator, initial, target)
+            check(storedWindowEventIds(store) == setOf(10))
+            val gap =
+                program(target).copy(
+                    eventId = 20,
+                    stableIdentity = ProviderDataBridge.buildProgramKey(target, 20),
+                    startTimeMillis = start + 45 * 60_000L,
+                    durationMillis = 10 * 60_000L,
+                    source = program(target).source.copy(tableId = 0x50),
+                )
+            check(writer.upsertPrograms(listOf(gap)).failures.isEmpty())
+            projectLayerTransition(parser, coordinator, start, publishIntermediate, store)
+            check(storedWindowEventIds(store) == setOf(11, 20))
+        }
+    }
+
+    private fun projectLayerZero(parser: NativeAribSiParser): com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot {
+        ingestWindowFixture(parser, TsPid.EIT, "4ef01b0001c100017fe07fe0014e000aee001000000030008000e4168ef3")
+        ingestWindowFixture(parser, TsPid.EIT, "4ef00f0001c101017fe07fe0014e86d371fa")
+        ingestWindowFixture(parser, TsPid.L_EIT, "4ef00f0001c100017fe07fe0014edd72ad30")
+        ingestWindowFixture(parser, TsPid.L_EIT, "4ef00f0001c101017fe07fe0014e86d371fa")
+        return parser.takeProgramPublishSnapshot()
+    }
+
+    private fun projectLayerTransition(
+        parser: NativeAribSiParser,
+        coordinator: ProgramPublishCoordinator,
+        start: Long,
+        publishIntermediate: Boolean,
+        store: FakeStore,
+    ) {
+        ingestWindowFixture(parser, TsPid.EIT, "4ef01b0001c300017fe07fe0014e000cee001200000030008000c08e9b42")
+        ingestWindowFixture(parser, TsPid.EIT, "4ef00f0001c301017fe07fe0014e66133881")
+        ingestWindowFixture(parser, TsPid.L_EIT, "4ef00f0001c300017fe07fe0014e3db2e44b")
+        val incomplete = parser.takeProgramPublishSnapshot()
+        val target = incomplete.events.single().serviceKey
+        check(incomplete.events.single().eventId == 12)
+        check(incomplete.updateWindows.isEmpty())
+        publishWindowFixture(coordinator, incomplete, target)
+        check(storedWindowEventIds(store) == setOf(10, 12, 20))
+        if (publishIntermediate) {
+            ingestWindowFixture(parser, TsPid.L_EIT, "4ef00f0001c301017fe07fe0014e66133881")
+            val complete = parser.takeProgramPublishSnapshot()
+            check(complete.updateWindows.map { it.windowStartMillis } == listOf(start, start + 7_200_000L))
+            publishWindowFixture(coordinator, complete, target)
+            check(storedWindowEventIds(store) == setOf(12, 20))
+        }
+        ingestWindowFixture(parser, TsPid.EIT, "4ef01b0001c500017fe07fe0014e000bee0011000000300080005dbfc63e")
+        ingestWindowFixture(parser, TsPid.EIT, "4ef00f0001c501017fe07fe0014e4392febb")
+        ingestWindowFixture(parser, TsPid.L_EIT, "4ef00f0001c301017fe07fe0014e66133881")
+        val final = parser.takeProgramPublishSnapshot()
+        val starts =
+            if (publishIntermediate) {
+                listOf(start + 3_600_000L, start + 7_200_000L)
+            } else {
+                listOf(start, start + 3_600_000L, start + 7_200_000L)
+            }
+        val expected = starts.map { it to it + 1_800_000L }
+        check(final.updateWindows.map { it.windowStartMillis to it.windowEndMillis } == expected)
+        publishWindowFixture(coordinator, final, target)
+    }
+
+    private fun storedWindowEventIds(store: FakeStore): Set<Int> =
+        store.programs.values
+            .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+            .toSet()
+
+    private fun ingestWindowFixture(
+        parser: NativeAribSiParser,
+        pid: TsPid,
+        hex: String,
+    ) {
+        val bytes = hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        check(parser.ingestSection(pid, bytes) == SiStatus.OK)
+    }
+
+    private fun publishWindowFixture(
+        coordinator: ProgramPublishCoordinator,
+        snapshot: com.maleicacid.tvinput.aribsi.ProgramPublishSnapshot,
+        target: ServiceKey,
+    ) {
+        val result =
+            coordinator.publishWithUpdates(
+                mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
+                allPrograms =
+                    EventModelMapper().toProgramRecords(
+                        snapshot.events,
+                        snapshot.discoveryProfile,
+                        snapshot.semanticFactsByServiceKey,
+                    ),
+                updateWindows = snapshot.updateWindows.map(ProgramPublishCoordinator::EpgUpdateWindow),
+                allowedServiceKeys = setOf(target),
+            )
+        check(result.failures.isEmpty()) { result.failures.toString() }
+    }
+
+    private fun verifyPfDeletionPreservesGapProgram() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        check(
+            writer
+                .upsertChannels(
+                    listOf(
+                        ChannelRecord(
+                            key,
+                            1,
+                            "101",
+                            "試験局",
+                            FrequencyHz(473_142_857L),
+                            casFactsCanonicalJson = testCasFacts(),
+                        ),
+                    ),
+                ).failures
+                .isEmpty(),
+        )
+        val start = 1_700_000_000_000L
+
+        fun schedule(
+            id: Int,
+            minute: Int,
+        ) = program(key).copy(
+            eventId = id,
+            stableIdentity = ProviderDataBridge.buildProgramKey(key, id),
+            startTimeMillis = start + minute * 60_000L,
+            durationMillis = 600_000L,
+            source = program(key).source.copy(tableId = 0x50),
+        )
+        check(writer.upsertPrograms(listOf(schedule(105, 40), schedule(106, 10))).failures.isEmpty())
+        val present =
+            aribEvent().let {
+                it.copy(durationMillis = 1_200_000L, source = it.source.copy(version = 1, lastSectionNumber = 1))
+            }
+        val following =
+            present.copy(
+                eventId = 2,
+                stableIdentity = ProviderDataBridge.buildProgramKey(key, 2),
+                startTimeMillis = start + 3_600_000L,
+                durationMillis = 600_000L,
+                source = present.source.copy(sectionNumber = 1),
+            )
+        val facts = mapOf(key to semanticFacts().copy(eitLayerFlags = 4))
+        val projected =
+            EpgPublicationPolicy().project(
+                SiDiscoveryProfile.ISDB_T,
+                listOf(present, following),
+                listOf(eitInstance(key)),
+                facts,
+            )
+        val result =
+            ProgramPublishCoordinator(writer).publishWithUpdates(
+                mode = ChannelScanController.PublishMode.LIVE_TUNE_REFRESH,
+                allPrograms = EventModelMapper().toProgramRecords(projected.events, SiDiscoveryProfile.ISDB_T, facts),
+                updateWindows = projected.windows.map(ProgramPublishCoordinator::EpgUpdateWindow),
+                allowedServiceKeys = setOf(key),
+            )
+        check(result.failures.isEmpty()) { result.failures.toString() }
+        check(result.deleted == 1)
+        check(
+            store.programs.values
+                .map { it.getAsInteger(TvContract.Programs.COLUMN_EVENT_ID) }
+                .toSet() == setOf(1, 2, 105),
+        )
     }
 
     // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
@@ -2916,21 +3128,8 @@ class TisR51FixedPlanAcceptanceTest {
             channelId: Long,
             windowStartMs: Long,
             windowEndMs: Long,
-        ): Result<Map<String, List<TvProviderWriter.ExistingProgramIndexEntry>>> =
-            Result.success(
-                programs.entries
-                    .mapNotNull { (id, values) ->
-                        if (values.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) return@mapNotNull null
-                        val start = values.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
-                        val end = values.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
-                        if (end <= windowStartMs || start >= windowEndMs) return@mapNotNull null
-                        val key =
-                            TvProviderWriter.parseProgramKey(
-                                values.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
-                            ) ?: return@mapNotNull null
-                        key to TvProviderWriter.ExistingProgramIndexEntry(id, start, end)
-                    }.groupBy({ it.first }, { it.second }),
-            )
+        ): Result<TvProviderWriter.ExistingProgramIndex> =
+            Result.success(testIndexExistingProgramEntriesForWindow(programs, channelId, windowStartMs, windowEndMs))
 
         override fun deleteObsoletePrograms(
             channelId: Long,

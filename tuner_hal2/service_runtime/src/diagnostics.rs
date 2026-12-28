@@ -236,6 +236,10 @@ impl<T> BoundedDiagnosticStore<T> {
     }
 
     pub fn push(&mut self, record: T) {
+        self.push_with(|| record);
+    }
+
+    pub fn push_with(&mut self, record: impl FnOnce() -> T) {
         if self.limit == 0 {
             self.increment_dropped_count();
             return;
@@ -244,7 +248,7 @@ impl<T> BoundedDiagnosticStore<T> {
             self.records.remove(0);
             self.increment_dropped_count();
         }
-        self.records.push(record);
+        self.records.push(record());
     }
 
     fn increment_dropped_count(&mut self) {
@@ -1920,6 +1924,29 @@ mod counter_saturation_tests {
     use super::*;
 
     #[test]
+    fn disabled_diagnostic_store_does_not_call_record_factory() {
+        for limit in [0, 2] {
+            let mut records = BoundedDiagnosticStore::new(limit);
+            let mut sampled = 0;
+            for value in 1..=3 {
+                records.push_with(|| {
+                    sampled += 1;
+                    value
+                });
+            }
+            if limit == 0 {
+                assert_eq!(sampled, 0);
+                assert_eq!(records.dropped_count(), 3);
+                assert!(records.is_empty());
+            } else {
+                assert_eq!(sampled, 3);
+                assert_eq!(records.dropped_count(), 1);
+                assert_eq!(records.as_slice(), &[2, 3]);
+            }
+        }
+    }
+
+    #[test]
     fn saturated_drop_count_does_not_stop_record_replacement() {
         let mut records = BoundedDiagnosticStore::new(1);
         records.push(1);
@@ -1982,7 +2009,8 @@ mod backend_observation_tests {
         use maleicacid_tuner_hal2_device::{
             FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendWorkerKind,
         };
-        let mut frontend = FrontendRuntime::new(7, FrontendBackendKind::LinuxDvb);
+        let mut frontend =
+            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::LinuxDvb, None);
         frontend.fence_for_worker_replacement(1).unwrap();
         frontend
             .install_live_reader_for_fenced_worker_generation(
@@ -2053,7 +2081,7 @@ mod backend_observation_tests {
                 "/dev/dvb/adapter0/frontend0",
             ),
         ] {
-            let mut frontend = FrontendRuntime::new(7, backend);
+            let mut frontend = FrontendRuntime::new_with_px4_control_fd(7, backend, None);
             let generation = frontend.generation();
             let primary = HalError::IoctlFailed {
                 backend: name,

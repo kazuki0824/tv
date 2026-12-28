@@ -1,6 +1,6 @@
 {
   "schema": "maleicacid.tv.program",
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "programKey": {
     "kind": "arib-event-v1",
     "originalNetworkId": 4,

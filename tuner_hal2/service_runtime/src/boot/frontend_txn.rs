@@ -1,15 +1,20 @@
-#[cfg(test)]
-use super::FrontendRuntimeSnapshot;
 use super::{
     live_reader_descriptor_for_frontend_entry, DemuxRuntimeId, DemuxRuntimeRollbackToken,
     FrontendLivePumpProgress, FrontendLivePumpReport, FrontendSignalState, FrontendTuneRequest,
     FrontendWorkerCancelReason, FrontendWorkerContext, FrontendWorkerKind,
-    FrontendWorkerStartError, FrontendWorkerStopOutcome, HalError, HalInternalKind,
-    HalInvalidStateKind, PipelineBoundaryReason, StreamBoundaryReport, TunerServiceRuntime,
+    FrontendWorkerStartError, HalError, HalInternalKind, HalInvalidStateKind,
+    PipelineBoundaryReason, StreamBoundaryReport, TunerServiceRuntime,
 };
+#[cfg(test)]
+use super::{FrontendRuntimeSnapshot, FrontendWorkerStopOutcome};
+#[cfg(test)]
 use crate::frontend_ops::{FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance};
+#[cfg(test)]
 use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCase;
-use crate::frontend_worker_txn::record_reaped_frontend_operation_failure;
+#[cfg(test)]
+use crate::frontend_worker_txn::{
+    record_reaped_frontend_operation_failure, take_registry_completed_fixture,
+};
 use maleicacid_tuner_hal2_common::FrontendScanRequest;
 use maleicacid_tuner_hal2_demux::{
     DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest,
@@ -577,29 +582,26 @@ impl<'a> FrontendTxn<'a> {
         )
     }
 
-    fn prepare_frontend_worker_generation_with_running_policy(
+    #[cfg(test)]
+    pub(crate) fn prepare_frontend_worker_generation(
         &mut self,
         frontend_id: i32,
         kind: FrontendWorkerKind,
-        allow_running_replacement: bool,
     ) -> Result<u64, HalError> {
-        // 稼働確認で終端結果を取得する場合があるため、取得済みの結果はその後で回収する。
-        if !allow_running_replacement
-            && self
-                .runtime
-                .frontend_workers
-                .running_generation(frontend_id, kind)
-                .is_some()
+        // 試験用の単一ワーカー準備では稼働中の置換を許可しない。
+        if self
+            .runtime
+            .frontend_workers
+            .running_generation(frontend_id, kind)
+            .is_some()
         {
             return Err(HalError::invalid_state(
                 maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
                 "frontend worker is already running",
             ));
         }
-        if let Some(outcome @ FrontendWorkerStopOutcome::Completed { result: Err(_), .. }) = self
-            .runtime
-            .frontend_workers
-            .take_completed(frontend_id, kind)
+        if let Some(outcome @ FrontendWorkerStopOutcome::Completed { result: Err(_), .. }) =
+            take_registry_completed_fixture(&mut self.runtime.frontend_workers, frontend_id, kind)
         {
             // 終端受理済み・旧世代の操作結果は現行状態に再適用しない。
             // 物理回収の未完義務は引き続きworker registryが所有する。
@@ -612,26 +614,7 @@ impl<'a> FrontendTxn<'a> {
                 }
             }
         }
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.checked_next_generation()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_frontend_worker_generation(
-        &mut self,
-        frontend_id: i32,
-        kind: FrontendWorkerKind,
-    ) -> Result<u64, HalError> {
-        self.prepare_frontend_worker_generation_with_running_policy(frontend_id, kind, false)
+        self.prepare_frontend_worker_replacement_generation(frontend_id)
     }
 
     pub(crate) fn is_frontend_worker_running_for_generation(
@@ -649,9 +632,18 @@ impl<'a> FrontendTxn<'a> {
     pub(crate) fn prepare_frontend_worker_replacement_generation(
         &mut self,
         frontend_id: i32,
-        kind: FrontendWorkerKind,
     ) -> Result<u64, HalError> {
-        self.prepare_frontend_worker_generation_with_running_policy(frontend_id, kind, true)
+        // 置換前の回収は既存停止票へ移し、共通ロック内では世代だけを計算する。
+        self.runtime
+            .registry
+            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for advertised frontend",
+                )
+            })?
+            .checked_next_generation()
     }
 
     #[cfg(test)]
@@ -1051,7 +1043,7 @@ impl<'a> FrontendTxn<'a> {
     }
 
     pub(crate) fn has_frontend_cleanup_obligations(
-        &mut self,
+        &self,
         frontend_id: i32,
         proven_generation: Option<u64>,
     ) -> bool {

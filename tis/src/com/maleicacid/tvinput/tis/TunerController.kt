@@ -163,6 +163,7 @@ class TunerController(
         val generation: Long,
     ) : SectionFilterHandle {
         @Volatile private var closing = false
+        val isStale: Boolean get() = closing || generation != tuneGeneration
         val isClosed: Boolean get() = artifacts.isEmpty()
         override val isOpen: Boolean get() = !closing && artifacts.isNotEmpty() && artifacts.all { it.started }
 
@@ -620,13 +621,13 @@ class TunerController(
 
     fun tuneForLive(
         channelUri: Uri,
-        afterOldSectionFiltersClosed: (() -> Unit)? = null,
+        afterOldSectionFiltersClosed: ((ResolvedChannel) -> Unit)? = null,
     ): TuneOutcome = callOnController { tuneForLiveOnController(channelUri, afterOldSectionFiltersClosed) }
 
     @Suppress("ReturnCount")
     private fun tuneForLiveOnController(
         channelUri: Uri,
-        afterOldSectionFiltersClosed: (() -> Unit)?,
+        afterOldSectionFiltersClosed: ((ResolvedChannel) -> Unit)?,
     ): TuneOutcome {
         if (tunerCloseFailure != null) {
             return TuneOutcome(
@@ -646,7 +647,7 @@ class TunerController(
         return tuneResolvedChannel(
             resolved,
             eitPfActualOnly = false,
-            afterOldSectionFiltersClosed = afterOldSectionFiltersClosed,
+            afterOldSectionFiltersClosed = afterOldSectionFiltersClosed?.let { initialize -> { initialize(resolved) } },
         )
     }
 
@@ -1325,8 +1326,22 @@ class TunerController(
                     optionalSatelliteEit && pid !in eitLayerPids && sectionFilterHandles[it]?.isOpen == true
                 }
             }
-        lower?.let(::closeSectionFilterOnController)
-        return lower != null
+        return lower?.let(::closeEitForReturn) == true
+    }
+
+    // Android SDKの異なる例外型を既存close境界から受け取り、返却済みかどうかで処理を分ける。
+    @Suppress("TooGenericExceptionCaught")
+    private fun closeEitForReturn(pid: TsPid): Boolean {
+        val handle = sectionFilterHandles[pid] as? TunerSectionFilterHandle
+        val owned = handle != null && !handle.isClosed
+        try {
+            closeSectionFilterOnController(pid)
+        } catch (error: RuntimeException) {
+            // stop失敗でも全artifactのclose成功なら返却成立。解放未完了の失敗は伝播する。
+            if (pid in sectionFilterHandles) throw error
+            Log.w(LogTags.TIS, "低優先EITのstopに失敗しましたが全Filterを返却しました inputId=$inputId pid=$pid", error)
+        }
+        return owned && pid !in sectionFilterHandles
     }
 
     private fun openSectionFilterObject(
@@ -1464,6 +1479,7 @@ class TunerController(
         val length = event.dataLength.toLong()
         when (SectionFilterPolicy.dataLengthDecision(length)) {
             SectionFilterPolicy.DataLengthDecision.MALFORMED -> {
+                if (handle.isStale) return
                 runCatching {
                     postOnControllerData {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
@@ -1474,6 +1490,7 @@ class TunerController(
 
             SectionFilterPolicy.DataLengthDecision.OVERSIZED -> {
                 val drained = drainSectionEventPayload(filter, length)
+                if (handle.isStale) return
                 runCatching {
                     postOnControllerData {
                         if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
@@ -1504,6 +1521,7 @@ class TunerController(
         val section = ByteArray(length.toInt())
         val readResult = runCatching { filter.read(section, 0, section.size.toLong()) }
         if (readResult.isFailure) {
+            if (handle.isStale) return
             runCatching {
                 postOnControllerData {
                     if (!isCurrentSectionFilter(pid, generation, filter)) return@postOnControllerData
@@ -1531,6 +1549,7 @@ class TunerController(
     ) {
         val pid = handle.pid
         val generation = handle.generation
+        if (handle.isStale) return
         val ingest = sectionIngestController
         val tableId = if (read == section.size) section.firstOrNull()?.toUByte()?.toInt() else null
         val actual =
@@ -1704,24 +1723,45 @@ class TunerController(
         generation: Long = tuneGeneration,
     ) {
         if (!tuneAccepted || generation != tuneGeneration) return
+        // Filterの所有単位は用途ではなくPID。用途が移るだけなら同じ受信資源を維持する。
+        val requestedPids = initialSectionPids + pmtPids + ecmPids + emmPids
+        lastCheckedCaptionPmt?.let { checked ->
+            if (checked.pid in dynamicPmtPids && checked.pid !in pmtPids) {
+                lastCheckedCaptionPmt = CaptionPmt(checked.pid, null, checked.sources)
+            }
+        }
+        // 用途移管先へ既存handleの回収責任を先に登録する。別PIDの返却失敗でも所有を失わない。
+        dynamicPmtPids += pmtPids.intersect(sectionFilterHandles.keys)
+        dynamicEcmPids += ecmPids.intersect(sectionFilterHandles.keys)
+        dynamicEmmPids += emmPids.intersect(sectionFilterHandles.keys)
+        // 全用途で不要になったFilterを先に返却してから、新規PIDを取得する。
         var releasedFilter = false
         SectionFilterPolicy.completeCleanup(
             {
-                if (replaceDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids, ::openProgramMapFilter)) {
+                if (retireDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids, requestedPids)) {
                     releasedFilter = true
                 }
             },
             {
-                if (replaceDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids, ::openEcmFilter)) {
+                if (retireDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids, requestedPids)) {
                     releasedFilter = true
                 }
             },
             {
-                if (replaceDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids, ::openEmmFilter)) {
+                if (retireDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids, requestedPids)) {
                     releasedFilter = true
                 }
             },
         )
+        SectionFilterPolicy.completeCleanup(
+            { acquireDynamicPidSet(dynamicPmtPids, failedDynamicPmtPids, pmtPids, ::openProgramMapFilter) },
+            { acquireDynamicPidSet(dynamicEcmPids, failedDynamicEcmPids, ecmPids, ::openEcmFilter) },
+            { acquireDynamicPidSet(dynamicEmmPids, failedDynamicEmmPids, emmPids, ::openEmmFilter) },
+        )
+        // 他用途が取得した同じPIDのFilterを、失敗記録が残る用途にも登録する。
+        registerOpenDynamicPids(dynamicPmtPids, failedDynamicPmtPids, pmtPids)
+        registerOpenDynamicPids(dynamicEcmPids, failedDynamicEcmPids, ecmPids)
+        registerOpenDynamicPids(dynamicEmmPids, failedDynamicEmmPids, emmPids)
         if (frontendLeaseType == FrontendSettings.TYPE_ISDBT || optionalSatelliteEit) {
             if (releasedFilter) failedEitPids.removeAll(sectionPidsDeniedByTuner)
             updateEitFilters(generation)
@@ -1788,7 +1828,15 @@ class TunerController(
         SectionFilterPolicy.replaceDynamicPids(
             current = installed.toMutableSet(),
             next = requestedEitPids.toSet(),
-            close = ::closeSectionFilterOnController,
+            close = { pid ->
+                if (frontendLeaseType == FrontendSettings.TYPE_ISDBT) {
+                    if (closeEitForReturn(pid)) {
+                        failedEitPids.removeAll { it in requestedEitPids && it in sectionPidsDeniedByTuner }
+                    }
+                } else {
+                    closeSectionFilterOnController(pid)
+                }
+            },
             open = { pid ->
                 SectionFilterPolicy
                     .openOwnedFilter(pid, sectionFilterHandles) {
@@ -1797,6 +1845,7 @@ class TunerController(
             },
             isOpen = { sectionFilterHandles[it]?.isOpen == true },
             failedWhileRequested = failedEitPids,
+            reclaim = { pid -> SectionFilterPolicy.reclaimInactiveFilter(pid, sectionFilterHandles) },
         )
     }
 
@@ -1829,9 +1878,12 @@ class TunerController(
                     commitFilters = { result ->
                         try {
                             updateDynamicSectionFiltersOnController(pmtPids, result.ecmPids, result.emmPids, generation)
-                            check((pmtPids + result.ecmPids + result.emmPids).all { sectionFilterHandles[it]?.isOpen == true }) {
-                                "CAS/SI filter集合を開始できません"
-                            }
+                            val registered =
+                                dynamicPmtPids == pmtPids && dynamicEcmPids == result.ecmPids && dynamicEmmPids == result.emmPids
+                            check(
+                                registered &&
+                                    (pmtPids + result.ecmPids + result.emmPids).all { sectionFilterHandles[it]?.isOpen == true },
+                            ) { "CAS/SI filter集合を開始できません" }
                             if (!casDecisionReady) playbackPipeline.stopIfActive()
                         } catch (failure: RuntimeException) {
                             failedEcmRequestsToRetain += failedDynamicEcmPids.intersect(result.ecmPids)
@@ -1873,29 +1925,54 @@ class TunerController(
                 casController?.isServiceDescramblingReady(serviceKey, generation) == true
         }
 
-    private fun replaceDynamicPidSet(
+    private fun registerOpenDynamicPids(
+        current: MutableSet<TsPid>,
+        failedWhileRequested: MutableSet<TsPid>,
+        requested: Set<TsPid>,
+    ) {
+        for (pid in requested) {
+            if (sectionFilterHandles[pid]?.isOpen == true) {
+                current += pid
+                failedWhileRequested.remove(pid)
+            }
+        }
+    }
+
+    private fun retireDynamicPidSet(
         current: MutableSet<TsPid>,
         failedWhileRequested: MutableSet<TsPid>,
         next: Set<TsPid>,
-        opener: (TsPid) -> SectionFilterHandle,
+        requestedPids: Set<TsPid>,
     ): Boolean {
         var released = false
-        SectionFilterPolicy.replaceDynamicPids(
+        retireDynamicPids(
             current,
             next,
             close = { pid ->
-                if (pid !in initialSectionPids) {
+                if (pid !in requestedPids) {
                     val owned = pid in sectionFilterHandles
                     closeSectionFilterOnController(pid)
                     if (owned && pid !in sectionFilterHandles) released = true
                 }
             },
-            open = { pid -> opener(pid).isOpen },
-            isOpen = { pid -> sectionFilterHandles[pid]?.isOpen == true },
             failedWhileRequested = failedWhileRequested,
         )
         return released
     }
+
+    private fun acquireDynamicPidSet(
+        current: MutableSet<TsPid>,
+        failedWhileRequested: MutableSet<TsPid>,
+        next: Set<TsPid>,
+        opener: (TsPid) -> SectionFilterHandle,
+    ) = acquireDynamicPids(
+        current,
+        next,
+        reclaim = { pid -> SectionFilterPolicy.reclaimInactiveFilter(pid, sectionFilterHandles) },
+        open = { pid -> opener(pid).isOpen },
+        isOpen = { sectionFilterHandles[it]?.isOpen == true },
+        failedWhileRequested = failedWhileRequested,
+    )
 
     @Suppress("unused")
     internal fun onSection(

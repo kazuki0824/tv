@@ -4,6 +4,7 @@
 package com.maleicacid.tvinput.tis
 
 import android.media.tv.tuner.filter.Filter
+import android.media.tv.tuner.filter.FilterEvent
 import android.media.tv.tuner.filter.SectionEvent
 import com.maleicacid.tvinput.aribsi.AribSiEngine
 import com.maleicacid.tvinput.aribsi.SectionIngestController
@@ -12,12 +13,14 @@ import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.TsPid
 import com.maleicacid.tvinput.db.ChannelRecord
 import com.maleicacid.tvinput.tis.TunerController.SectionFilterHandle
+import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeFilter
 import com.maleicacid.tvinput.tis.TunerFrontendLeaseTransitionTest.NativeTuner
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
 import org.robolectric.util.ReflectionHelpers
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
@@ -46,6 +49,37 @@ class TunerSectionSourceDiagnosticTest {
 
     @Test
     fun oldGenerationCannotIncrementInputDeliveryLoss() = checkDeliveryLoss(retune = true)
+
+    @Test
+    fun readFailureAfterEcmReplacementDoesNotUseLastDataSlot() = checkLateReadFailure(retune = false)
+
+    @Test
+    fun readFailureAfterEcmRetuneDoesNotUseLastDataSlot() = checkLateReadFailure(retune = true)
+
+    private fun checkLateReadFailure(retune: Boolean) {
+        Fixture(retune, pid = TsPid(0x123)).use { fixture ->
+            val slots = ReflectionHelpers.getField<Semaphore>(fixture.executor, "pendingDataSlots")
+            val occupied = slots.availablePermits() - 1
+            check(occupied > 0 && slots.tryAcquire(occupied))
+            val rejected = fixture.executor.dataCapacityRejectionCount()
+            try {
+                fixture
+                    .executor
+                    .submitControl {
+                        fixture.sdkLateReadFailure(retune)
+                        check(slots.availablePermits() == 1)
+                        fixture.sdkCurrentReadFailure()
+                        check(slots.availablePermits() == 0)
+                    }.get(5, TimeUnit.SECONDS)
+            } finally {
+                slots.release(occupied)
+            }
+            fixture.awaitData()
+            fixture.checkReadErrors(1)
+            check(fixture.executor.dataCapacityRejectionCount() == rejected)
+            check(fixture.ingest.inputDeliveryLossCount == 0)
+        }
+    }
 
     private fun checkEvents(retune: Boolean) {
         Fixture(retune).use { fixture ->
@@ -89,8 +123,8 @@ class TunerSectionSourceDiagnosticTest {
 
     private class Fixture(
         retune: Boolean,
+        private val pid: TsPid = WellKnownSectionPid.SDT_BAT,
     ) : AutoCloseable {
-        private val pid = WellKnownSectionPid.SDT_BAT
         private val engine = AribSiEngine(RuntimeEnvironment.getApplication())
         val ingest = SectionIngestController(engine)
         private val controller: TunerController
@@ -109,16 +143,78 @@ class TunerSectionSourceDiagnosticTest {
             val candidate =
                 ScanCandidate(ChannelRecord.DELIVERY_SYSTEM_ISDB_T, FrequencyHz(473_142_857L), displayChannel = "13")
             check(controller.tuneForScan(candidate).success)
+            if (pid != WellKnownSectionPid.SDT_BAT) check(controller.openEcmFilter(pid).isOpen)
             stale = source()
-            if (retune) {
-                check(controller.tuneForScan(candidate).success)
-            } else {
-                controller.closeSectionFilter(pid)
-                check(controller.openSectionFilter(pid).isOpen)
-            }
+            replace(retune)
             current = source()
             check(stale.filter !== current.filter)
             check((stale.generation != current.generation) == retune)
+        }
+
+        private fun replace(retune: Boolean) {
+            if (retune) {
+                val candidate =
+                    ScanCandidate(
+                        ChannelRecord.DELIVERY_SYSTEM_ISDB_T,
+                        FrequencyHz(473_142_857L),
+                        displayChannel = "13",
+                    )
+                check(controller.tuneForScan(candidate).success)
+                if (pid != WellKnownSectionPid.SDT_BAT) check(controller.openEcmFilter(pid).isOpen)
+            } else {
+                controller.closeSectionFilter(pid)
+                val opened =
+                    if (pid == WellKnownSectionPid.SDT_BAT) {
+                        controller.openSectionFilter(pid)
+                    } else {
+                        controller.openEcmFilter(pid)
+                    }
+                check(opened.isOpen)
+            }
+        }
+
+        fun sdkLateReadFailure(retune: Boolean) {
+            val original = source()
+            sdkReadFailure(original) { replace(retune) }
+            val replacement = source()
+            check(replacement.filter !== original.filter)
+            check((replacement.generation != original.generation) == retune)
+        }
+
+        fun sdkCurrentReadFailure() = sdkReadFailure(source()) {}
+
+        private fun sdkReadFailure(
+            source: Source,
+            afterRead: () -> Unit,
+        ) {
+            val sdk = Shadow.extract<NativeFilter>(source.filter)
+            sdk.offer(byteArrayOf(0x82.toByte()))
+            sdk.afterRead = { _, count ->
+                check(count == 1)
+                afterRead()
+                error("読取り例外")
+            }
+            try {
+                val event =
+                    ReflectionHelpers.callConstructor(
+                        SectionEvent::class.java,
+                        ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                        ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                        ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, 0),
+                        ReflectionHelpers.ClassParameter.from(Long::class.javaPrimitiveType, 1L),
+                    )
+                checkNotNull(NativeTuner.current)
+                    .filterCallbacks
+                    .getValue(source.filter)
+                    .onFilterEvent(source.filter, arrayOf<FilterEvent>(event))
+            } finally {
+                sdk.afterRead = null
+            }
+        }
+
+        fun checkReadErrors(expected: Int) {
+            val counters = ReflectionHelpers.getField<Map<TsPid, Int>>(controller, "sectionReadErrorCounters")
+            check(counters[pid] == expected)
         }
 
         private fun source(): Source {

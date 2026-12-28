@@ -1006,12 +1006,15 @@ fn provider_result_json(result: provider_data_api::ProviderDataResult) -> String
     )
 }
 
-fn provider_jni_failure(error: jni::errors::Error) -> provider_data_api::ProviderDataResult {
+fn provider_jni_failure(
+    error: jni::errors::Error,
+    schema_version: i64,
+) -> provider_data_api::ProviderDataResult {
     provider_data_api::ProviderDataResult {
         success: false,
         description_merge: None,
         json: String::new(),
-        schema_version: 1,
+        schema_version,
         truncated: false,
         diagnostics_dropped_count: 0,
         error_code: "JNI_ERROR".to_string(),
@@ -1019,12 +1022,22 @@ fn provider_jni_failure(error: jni::errors::Error) -> provider_data_api::Provide
     }
 }
 
-fn provider_input_failure(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> jstring {
+fn provider_input_failure(
+    env: &mut JNIEnv<'_>,
+    error: jni::errors::Error,
+    schema_version: i64,
+) -> jstring {
     // VMの保留例外がある場合は結果文字列を作らず、その例外を呼出元へ返す。
     if !matches!(env.exception_check(), Ok(false)) {
         return ptr::null_mut();
     }
-    java_string(env, Ok(provider_result_json(provider_jni_failure(error))))
+    java_string(
+        env,
+        Ok(provider_result_json(provider_jni_failure(
+            error,
+            schema_version,
+        ))),
+    )
 }
 
 fn program_key_result_json(result: provider_data_api::ProgramKeyResult) -> String {
@@ -1047,7 +1060,13 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 ) -> jstring {
     let result = match env.get_string(&request_json) {
         Ok(request) => provider_data_api::build_channel_provider_data(&String::from(request)),
-        Err(error) => return provider_input_failure(&mut env, error),
+        Err(error) => {
+            return provider_input_failure(
+                &mut env,
+                error,
+                provider_data_api::CHANNEL_SCHEMA_VERSION,
+            )
+        }
     };
     java_string(&mut env, Ok(provider_result_json(result)))
 }
@@ -1078,14 +1097,26 @@ pub extern "system" fn Java_com_maleicacid_tvinput_aribsi_NativeAribSiParser_nat
 ) -> jstring {
     let request = match env.get_string(&request_json).map(String::from) {
         Ok(request) => request,
-        Err(error) => return provider_input_failure(&mut env, error),
+        Err(error) => {
+            return provider_input_failure(
+                &mut env,
+                error,
+                provider_data_api::PROGRAM_SCHEMA_VERSION,
+            )
+        }
     };
     let existing = if existing.is_null() {
         None
     } else {
         match env.convert_byte_array(existing) {
             Ok(bytes) => Some(bytes),
-            Err(error) => return provider_input_failure(&mut env, error),
+            Err(error) => {
+                return provider_input_failure(
+                    &mut env,
+                    error,
+                    provider_data_api::PROGRAM_SCHEMA_VERSION,
+                )
+            }
         }
     };
     let result = provider_data_api::build_program_provider_data(&request, existing.as_deref());
@@ -1864,6 +1895,36 @@ mod tests {
     fn si_retention_limit_preserves_current_service_and_allows_repetition() {
         let mut state = populated_live_parser();
         let before = build_bulk_snapshot(&mut state);
+        let invalid_sections = [
+            (
+                0x10,
+                section_with_crc(vec![
+                    0x40, 0xf0, 0x0d, 0x7f, 0xe0, 0xc1, 0, 0, 0xf0, 0, 0xf0, 1,
+                ]),
+            ),
+            (
+                0x10,
+                section_with_crc(vec![
+                    0x41, 0xf0, 0x0d, 0x7f, 0xe0, 0xc1, 0, 0, 0xf0, 0, 0xf0, 1,
+                ]),
+            ),
+            (
+                0x11,
+                section_with_crc(vec![0x42, 0xf0, 0x0b, 0x40, 0, 0xc1, 0, 0, 0, 0x22]),
+            ),
+            (
+                0x11,
+                section_with_crc(vec![0x46, 0xf0, 0x0b, 0x40, 0, 0xc1, 0, 0, 0, 0x22]),
+            ),
+        ];
+        let initial_storage = state.collector.section_storage();
+        for (pid, section) in &invalid_sections {
+            assert_eq!(
+                state.ingest_section(*pid, section),
+                STATUS_MALFORMED_DESCRIPTOR
+            );
+            assert_eq!(state.collector.section_storage(), initial_storage);
+        }
         let mut rejected = false;
         for transport_id in 100u16..=8291 {
             let status = state.ingest_section(0x11, &empty_other_sdt(transport_id, 0));
@@ -1881,6 +1942,17 @@ mod tests {
             .parser_diagnostics
             .iter()
             .any(|d| d.code == "COLLECTION_LIMIT_EXCEEDED"));
+        for (pid, section) in &invalid_sections {
+            assert_eq!(
+                state.ingest_section(*pid, section),
+                STATUS_MALFORMED_DESCRIPTOR
+            );
+            assert_eq!(state.collector.section_storage(), storage);
+        }
+        assert_eq!(
+            state.ingest_section(0x11, &empty_other_sdt(0x4000, 0)),
+            STATUS_COLLECTION_LIMIT_EXCEEDED
+        );
         for version in [0, 1] {
             assert_eq!(
                 state.ingest_section(0x11, &empty_other_sdt(100, version)),

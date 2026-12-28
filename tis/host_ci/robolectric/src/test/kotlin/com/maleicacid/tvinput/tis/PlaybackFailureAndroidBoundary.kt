@@ -88,12 +88,14 @@ class FailureTuner {
         callback: FilterCallback,
     ): Filter? {
         openFilterCalls++
-        nextFilter?.let { Shadow.extract<FailureFilter>(it).callback = callback }
-        return nextFilter
+        val filter = if (openFilterOverride == null) nextFilter else openFilterOverride?.invoke()
+        filter?.let { Shadow.extract<FailureFilter>(it).callback = callback }
+        return filter
     }
 
     companion object {
         var nextFilter: Filter? = null
+        var openFilterOverride: (() -> Filter?)? = null
         var openFilterCalls = 0
         var sectionFilterCount = 16
 
@@ -111,7 +113,13 @@ class FailureFilter {
 
     @JvmField var startFailure = 0
 
+    @JvmField var stopFailure = 0
+
     @JvmField var rejectClose = false
+
+    @JvmField var closeFailuresRemaining = 0
+
+    @JvmField var closed = false
 
     @JvmField var configurations = 0
 
@@ -156,13 +164,18 @@ class FailureFilter {
     }
 
     @Implementation
-    fun stop(): Int = 0
+    fun stop(): Int = stopFailure
 
     @Implementation
     fun close() {
         callback = null
         closes++
         check(!rejectClose) { "注入したフィルター閉鎖失敗" }
+        if (closeFailuresRemaining > 0) {
+            closeFailuresRemaining--
+            error("注入したフィルター閉鎖失敗")
+        }
+        closed = true
     }
 }
 

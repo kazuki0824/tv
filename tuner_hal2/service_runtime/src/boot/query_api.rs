@@ -855,7 +855,7 @@ impl<'a> RuntimeQuery<'a> {
             .pcr_clock_time_90khz(filter_id)
     }
 
-    pub(crate) fn ensure_frontend_demux_sink_ready(
+    pub(crate) fn frontend_demux_delivery_targets(
         &self,
         frontend_id: i32,
     ) -> Result<Vec<DemuxRuntimeId>, HalError> {
@@ -865,13 +865,6 @@ impl<'a> RuntimeQuery<'a> {
                 "frontend id is not available for live TS delivery",
             ));
         }
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_key);
-        if demux_ids.is_empty() {
-            return Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "frontend has no bound demux for live TS delivery",
-            ));
-        }
-        Ok(demux_ids)
+        Ok(self.registry.frontend_bound_demux_ids(frontend_key))
     }
 }

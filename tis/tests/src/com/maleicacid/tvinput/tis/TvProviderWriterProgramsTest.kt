@@ -132,6 +132,128 @@ class TvProviderWriterProgramsTest {
     }
 
     @Test
+    fun oldProgramV1IsReplacedByNormalAuthoritativePublication() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        val blob = TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA
+        val old = store.programs.values.single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == first.title }
+        val v1 = org.json.JSONObject(old.getAsByteArray(blob).toString(Charsets.UTF_8)).put("schemaVersion", 1)
+        old.put(blob, v1.toString().toByteArray())
+        check(ProviderDataBridge.extractProgramKeyResult(old.getAsByteArray(blob)) == null)
+        val window =
+            ProgramPublishCoordinator.EpgUpdateWindow(
+                key,
+                first.startTimeMillis,
+                first.startTimeMillis + first.durationMillis,
+                setOf(ProviderDataBridge.buildProgramKey(first)),
+                deletionAuthoritative = true,
+            )
+        val result = writer.upsertProgramsForWindows(listOf(first.copy(title = "更新済み")), listOf(window))
+        check(result.failures.isEmpty() && result.inserted == 1 && result.deleted == 1) { result.toString() }
+        val current = store.programs.values.single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "更新済み" }
+        check(org.json.JSONObject(current.getAsByteArray(blob).toString(Charsets.UTF_8)).getInt("schemaVersion") == 2)
+        check(store.programs.size == 2)
+        check(store.programs.values.any { it.getAsString(TvContract.Programs.COLUMN_TITLE) == second.title })
+    }
+
+    @Test
+    fun extendedScheduleWaitsForBasicWhenOnlyInvalidOccurrenceExists() {
+        for (table in listOf(0x58, 0x68)) {
+            for (legacy in listOf(true, false)) {
+                val store = FakeStore()
+                val writer = TvProviderWriter("input.test", store, testOnly = true)
+                val (seed, _) = seedPresentFollowing(writer)
+                store.programs.clear()
+                val basic = seed.copy(source = seed.source.copy(tableId = 0x50), title = "基本番組")
+                check(writer.upsertProgramsForWindows(listOf(basic), emptyList()).inserted == 1)
+                val id = store.programs.keys.single()
+                val old = store.programs.getValue(id)
+                val blob = TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA
+                if (legacy) {
+                    val v1 = JSONObject(old.getAsByteArray(blob).toString(Charsets.UTF_8)).put("schemaVersion", 1)
+                    old.put(blob, v1.toString().toByteArray())
+                }
+                val original = old.getAsByteArray(blob).copyOf()
+                val detailItem = AribExtendedItem("jpn", "制作", "長形式の詳細")
+                val detail =
+                    basic.copy(
+                        title = "",
+                        description = "",
+                        shortDescription = "",
+                        descriptors = ProgramDescriptors(extendedItems = listOf(detailItem)),
+                        source = basic.source.copy(tableId = table),
+                    )
+                repeat(2) {
+                    val result = writer.upsertProgramsForWindows(listOf(detail), emptyList())
+                    check(result.failures.isEmpty() && result.inserted == 0 && result.deleted == 0) {
+                        result.toString()
+                    }
+                    check((key in result.succeededServiceKeys) != legacy) { result.toString() }
+                    check(store.programs.keys == setOf(id))
+                    val row = store.programs.getValue(id)
+                    check(row.getAsString(TvContract.Programs.COLUMN_TITLE) == "基本番組")
+                    if (legacy) {
+                        check(row.getAsByteArray(blob).contentEquals(original))
+                    } else {
+                        check(row.getAsByteArray(blob).utf8Contains("長形式の詳細"))
+                    }
+                }
+                val complete = basic.copy(descriptors = detail.descriptors)
+                val result = writer.upsertProgramsForWindows(listOf(complete), emptyList())
+                check(result.failures.isEmpty() && key in result.succeededServiceKeys) { result.toString() }
+                check(store.programs.size == 1)
+                val row = store.programs.values.single()
+                check(row.getAsString(TvContract.Programs.COLUMN_TITLE) == "基本番組")
+                check(JSONObject(row.getAsByteArray(blob).toString(Charsets.UTF_8)).getInt("schemaVersion") == 2)
+                check(row.getAsByteArray(blob).utf8Contains("長形式の詳細"))
+            }
+        }
+    }
+
+    @Test
+    fun scheduleOnlyReplacesInvalidSameOccurrenceWithCorrectedEndAndRetriesCleanup() {
+        val store = FakeStore()
+        val writer = TvProviderWriter("input.test", store, testOnly = true)
+        val (first, second) = seedPresentFollowing(writer)
+        val blob = TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA
+        val firstId =
+            store.programs.entries
+                .single { it.value.getAsString(TvContract.Programs.COLUMN_TITLE) == first.title }
+                .key
+        val old = store.programs.getValue(firstId)
+        val v1 = org.json.JSONObject(old.getAsByteArray(blob).toString(Charsets.UTF_8)).put("schemaVersion", 1)
+        old.put(blob, v1.toString().toByteArray())
+        old.put(TvContract.Programs.COLUMN_CONTENT_RATING, "old.rating")
+        val duplicate = ContentValues(old)
+        store.programs[10_000L] = duplicate
+        store.programs[10_001L] = ContentValues(old).apply { put(TvContract.Programs.COLUMN_EVENT_ID, second.eventId) }
+        store.programs[10_002L] =
+            ContentValues(old).apply {
+                put(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS, first.startTimeMillis - 1L)
+            }
+        val schedule =
+            first.copy(
+                title = "schedule",
+                contentRatings = emptyList(),
+                durationMillis = first.durationMillis - 1L,
+                source = first.source.copy(tableId = 0x50),
+            )
+        store.failInvalidCleanupOnce = true
+        val failed = writer.upsertProgramsForWindows(listOf(schedule), emptyList())
+        check(failed.failures.single().operation == "program-replace-invalid")
+        check(failed.inserted == 1 && failed.deleted == 0)
+        val retried = writer.upsertProgramsForWindows(listOf(schedule), emptyList())
+        check(retried.failures.isEmpty() && retried.inserted == 0 && retried.deleted == 2) { retried.toString() }
+        check(firstId !in store.programs && 10_000L !in store.programs)
+        check(10_001L in store.programs && 10_002L in store.programs)
+        val current = store.programs.values.single { it.getAsString(TvContract.Programs.COLUMN_TITLE) == "schedule" }
+        check(current.getAsString(TvContract.Programs.COLUMN_CONTENT_RATING) == null)
+        val end = current.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
+        check(end == first.startTimeMillis + schedule.durationMillis)
+    }
+
+    @Test
     fun concurrentLiveAndDailyPublicationKeepsOnePresentRow() {
         val store = FakeStore()
         val live = TvProviderWriter("input.test", store, testOnly = true)
@@ -939,7 +1061,7 @@ class TvProviderWriterProgramsTest {
             store
                 .indexExistingProgramEntriesForWindow(channelId, time, time + 1)
                 .getOrThrow()
-                .values
+                .entries.values
                 .flatten()
                 .singleOrNull()
 
@@ -2364,23 +2486,21 @@ class TvProviderWriterProgramsTest {
             channelId: Long,
             windowStartMs: Long,
             windowEndMs: Long,
-        ): Result<Map<String, List<TvProviderWriter.ExistingProgramIndexEntry>>> {
+        ): Result<TvProviderWriter.ExistingProgramIndex> {
             programWindowQueryCount++
-            val out = linkedMapOf<String, MutableList<TvProviderWriter.ExistingProgramIndexEntry>>()
-            programs.entries.forEach { (id, values) ->
-                if (values.getAsLong(TvContract.Programs.COLUMN_CHANNEL_ID) != channelId) return@forEach
-                val start = values.getAsLong(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
-                val end = values.getAsLong(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
-                if (end <= windowStartMs || start >= windowEndMs) return@forEach
-                val key =
-                    ProviderDataBridge.extractProgramKeyResult(
-                        values.getAsByteArray(TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA),
-                    ) ?: return@forEach
-                out.getOrPut(key.key) { mutableListOf() } +=
-                    TvProviderWriter.ExistingProgramIndexEntry(id, start, end, values, key.tableId)
-            }
+            val index = testIndexExistingProgramEntriesForWindow(programs, channelId, windowStartMs, windowEndMs)
             afterProgramIndex?.invoke()
-            return Result.success(out)
+            return Result.success(index)
+        }
+
+        var failInvalidCleanupOnce = false
+
+        override fun deleteReplacedInvalidPrograms(programIds: Set<Long>): Result<Int> {
+            if (failInvalidCleanupOnce) {
+                failInvalidCleanupOnce = false
+                return Result.failure(IllegalStateException("cleanup failure"))
+            }
+            return Result.success(programIds.count { programs.remove(it) != null })
         }
 
         // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。

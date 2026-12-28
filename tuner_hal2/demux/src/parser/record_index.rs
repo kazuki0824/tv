@@ -4,67 +4,8 @@
 
 use super::bitstream::{nal_to_rbsp, BitReader};
 use crate::packet_pipeline::{PacketPid, ValidatedTsPacket};
-use crate::ts_core::parse_pes_header_summary;
-
-#[derive(Clone, Debug)]
-pub(crate) struct RecordIndexParser {
-    processed_packets: u64,
-}
-
-impl RecordIndexParser {
-    pub(crate) fn new() -> Self {
-        Self {
-            processed_packets: 0,
-        }
-    }
-
-    #[cfg(test)]
-    fn processed_packets(&self) -> u64 {
-        self.processed_packets
-    }
-
-    #[cfg(test)]
-    fn push_ts_packet(
-        &mut self,
-        packet: &[u8],
-        cumulative_bytes: u64,
-        configured_ts_index_mask: i32,
-        sc_index_type: i32,
-        configured_sc_index_mask_bits: i32,
-        record_state: &mut RecordEventState,
-    ) -> Option<TsRecordEventData> {
-        self.processed_packets = self.processed_packets.saturating_add(1);
-        let validated_packet = ValidatedTsPacket::validate(packet).ok()?;
-        build_ts_record_event_data_from_validated(
-            &validated_packet,
-            cumulative_bytes,
-            configured_ts_index_mask,
-            sc_index_type,
-            configured_sc_index_mask_bits,
-            record_state,
-        )
-    }
-
-    pub(crate) fn push_validated_ts_packet(
-        &mut self,
-        packet: &ValidatedTsPacket<'_>,
-        cumulative_bytes: u64,
-        configured_ts_index_mask: i32,
-        sc_index_type: i32,
-        configured_sc_index_mask_bits: i32,
-        record_state: &mut RecordEventState,
-    ) -> Option<TsRecordEventData> {
-        self.processed_packets = self.processed_packets.saturating_add(1);
-        build_ts_record_event_data_from_validated(
-            packet,
-            cumulative_bytes,
-            configured_ts_index_mask,
-            sc_index_type,
-            configured_sc_index_mask_bits,
-            record_state,
-        )
-    }
-}
+use crate::ts_core::{parse_pes_header_status, PesHeaderParseStatus};
+use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct RecordStartCodeInfo {
@@ -115,76 +56,379 @@ pub const DEMUX_TS_INDEX_SPLICING_POINT: i32 = 1 << 10;
 pub const DEMUX_TS_INDEX_PRIVATE_DATA: i32 = 1 << 11;
 pub const DEMUX_TS_INDEX_ADAPTATION_EXTENSION: i32 = 1 << 12;
 
+#[derive(Clone, Copy, Debug)]
+struct PositionedByte {
+    value: u8,
+    offset: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RecordPayload<'a> {
+    bytes: &'a [u8],
+    offset: u64,
+    pts: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default)]
+enum PayloadState {
+    #[default]
+    Raw,
+    Header {
+        bytes: Vec<u8>,
+        // raw ESと判明するまでの最長3byteの位置だけを保持する。
+        first_offsets: [u64; 3],
+        previous_video_stream_id: Option<u8>,
+    },
+    Pes {
+        stream_id: u8,
+        remaining: Option<usize>,
+    },
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AccessUnitPts {
+    pts: Option<i64>,
+    boundary_seen: bool,
+    body_offset: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RecordEventState {
     last_transport_scrambling_control: Option<u8>,
-    // scanner/parserはTS payload境界をまたいで状態を保持する。
-    sc_prefix_carry: Vec<u8>,
-    pes_header_carry: Vec<u8>,
+    // 未判定の開始符号またはprefix末尾だけを保持する。
+    sc_prefix_carry: Vec<PositionedByte>,
+    payload_state: PayloadState,
+    // PES先頭のTS索引はヘッダーの成否が判明するまで一件だけ確定を保留する。
+    pending_start_index: Option<TsRecordEventData>,
+    // PESの明示時刻は先頭の画像にだけ対応させる。
+    sc_pts_anchor: Option<AccessUnitPts>,
+    // 旧AUがPESを跨ぐ間だけ、新しいPESの時刻候補を別に持つ。
+    next_sc_pts_anchor: Option<AccessUnitPts>,
 }
 
 impl RecordEventState {
     pub(crate) fn reset_payload_state(&mut self) {
-        self.sc_prefix_carry.clear();
-        self.pes_header_carry.clear();
+        self.reset_sc_state();
+        self.payload_state = PayloadState::Raw;
     }
 
-    fn payload_with_sc_carry(&mut self, payload: &[u8]) -> Vec<u8> {
-        let mut merged = Vec::with_capacity(self.sc_prefix_carry.len() + payload.len());
-        merged.extend_from_slice(&self.sc_prefix_carry);
-        merged.extend_from_slice(payload);
-        let keep = merged.len().min(3);
+    fn reset_sc_state(&mut self) {
         self.sc_prefix_carry.clear();
-        if keep > 0 {
-            self.sc_prefix_carry
-                .extend_from_slice(&merged[merged.len() - keep..]);
+        self.sc_pts_anchor = None;
+        self.next_sc_pts_anchor = None;
+    }
+
+    pub(crate) fn reset_partial_state(&mut self) {
+        self.last_transport_scrambling_control = None;
+        self.reset_payload_state();
+    }
+
+    pub(crate) fn take_pending_start_index(&mut self) -> Option<TsRecordEventData> {
+        self.pending_start_index.take()
+    }
+
+    fn observe_payload<'a>(
+        &mut self,
+        payload: &'a [u8],
+        payload_unit_start: bool,
+        payload_offset: u64,
+        index_start_codes: bool,
+    ) -> RecordPayload<'a> {
+        if payload_unit_start {
+            // 完結した同一映像streamのESだけを次の妥当なPESへ連結できる。
+            let previous_video_stream_id = match self.payload_state {
+                PayloadState::Pes {
+                    stream_id,
+                    remaining: None | Some(0),
+                } if (0xe0..=0xef).contains(&stream_id) => Some(stream_id),
+                _ => None,
+            };
+            if previous_video_stream_id.is_none() {
+                self.reset_sc_state();
+            }
+            self.payload_state = PayloadState::Header {
+                bytes: Vec::new(),
+                first_offsets: [0; 3],
+                previous_video_stream_id,
+            };
         }
-        merged
-    }
-
-    fn observe_pts(&mut self, payload: &[u8], payload_unit_start: bool) -> Option<i64> {
-        if payload_unit_start || payload.starts_with(&[0x00, 0x00, 0x01]) {
-            self.pes_header_carry.clear();
-            if payload.starts_with(&[0x00, 0x00, 0x01]) {
-                self.pes_header_carry
-                    .extend_from_slice(&payload[..payload.len().min(19)]);
-                if let Some(pts) = record_packet_pts(payload) {
-                    self.pes_header_carry.clear();
-                    return Some(pts);
+        let body = |start, end, pts| RecordPayload {
+            bytes: if index_start_codes {
+                &payload[start..end]
+            } else {
+                &[]
+            },
+            offset: payload_offset + start as u64,
+            pts,
+        };
+        match &mut self.payload_state {
+            PayloadState::Raw => body(0, payload.len(), None),
+            PayloadState::Rejected => body(0, 0, None),
+            PayloadState::Pes { remaining, .. } => {
+                let length = payload.len().min(remaining.unwrap_or(payload.len()));
+                if let Some(remaining) = remaining {
+                    *remaining -= length;
                 }
-                return None;
+                body(0, length, None)
             }
-            if is_pes_start_prefix_fragment(payload) {
-                self.pes_header_carry.extend_from_slice(payload);
+            PayloadState::Header {
+                bytes,
+                first_offsets,
+                previous_video_stream_id,
+            } => {
+                let prior_len = bytes.len();
+                // 通常の単一TSに収まるヘッダーは借用し、分割時だけ一時連結する。
+                if prior_len > 0 {
+                    bytes.extend_from_slice(payload);
+                }
+                let input = if prior_len == 0 {
+                    payload
+                } else {
+                    bytes.as_slice()
+                };
+                let prefix = [0, 0, 1];
+                let prefix_len = input.len().min(prefix.len());
+                if input[..prefix_len] != prefix[..prefix_len]
+                    || input
+                        .get(3)
+                        .is_some_and(|id| !looks_like_record_index_pes_stream(*id))
+                {
+                    // 新しいraw ES開始は前のPESと連結しない。
+                    self.sc_prefix_carry.clear();
+                    self.sc_pts_anchor = None;
+                    self.next_sc_pts_anchor = None;
+                    if index_start_codes {
+                        // 以前の入力をPESと断定していない場合にだけraw prefixを引き継ぐ。
+                        self.sc_prefix_carry.extend(
+                            bytes[..prior_len]
+                                .iter()
+                                .zip(first_offsets)
+                                .map(|(&value, &mut offset)| PositionedByte { value, offset }),
+                        );
+                    }
+                    self.payload_state = PayloadState::Raw;
+                    return body(0, payload.len(), None);
+                }
+                match parse_pes_header_status(input) {
+                    PesHeaderParseStatus::Incomplete => {
+                        for (index, position) in first_offsets
+                            .iter_mut()
+                            .enumerate()
+                            .skip(prior_len)
+                            .take(payload.len())
+                        {
+                            *position = payload_offset + (index - prior_len) as u64;
+                        }
+                        if prior_len == 0 {
+                            bytes.extend_from_slice(payload);
+                        }
+                        body(0, 0, None)
+                    }
+                    PesHeaderParseStatus::Malformed(_) => {
+                        self.reset_sc_state();
+                        self.payload_state = PayloadState::Rejected;
+                        body(0, 0, None)
+                    }
+                    PesHeaderParseStatus::Complete(summary) => {
+                        let end = summary.expected_len.unwrap_or(input.len()).min(input.len());
+                        let continuous_video = *previous_video_stream_id == Some(summary.stream_id);
+                        self.payload_state = PayloadState::Pes {
+                            stream_id: summary.stream_id,
+                            remaining: summary.expected_len.map(|length| length - end),
+                        };
+                        let pts = summary.pts_90khz.map(|pts| pts as i64);
+                        if !continuous_video {
+                            self.reset_sc_state();
+                        }
+                        if index_start_codes {
+                            let anchor = AccessUnitPts {
+                                pts,
+                                boundary_seen: false,
+                                body_offset: payload_offset
+                                    + (summary.payload_offset - prior_len) as u64,
+                            };
+                            // 既にPESのPTSを消費していても、旧本文の未分類prefixに新PTSを流用しない。
+                            if self.sc_pts_anchor.is_none() {
+                                self.sc_pts_anchor =
+                                    self.sc_prefix_carry.first().map(|first| AccessUnitPts {
+                                        pts: None,
+                                        boundary_seen: false,
+                                        body_offset: first.offset,
+                                    });
+                            }
+                            // 未分類prefixが直前PESで始まった場合は、それ以前の未確認時刻を継承しない。
+                            if self.next_sc_pts_anchor.is_some_and(|next| {
+                                self.sc_prefix_carry
+                                    .first()
+                                    .is_some_and(|first| first.offset >= next.body_offset)
+                            }) && !self.sc_pts_anchor.is_some_and(|old| old.boundary_seen)
+                            {
+                                self.sc_pts_anchor = self.next_sc_pts_anchor.take();
+                            }
+                            // 旧AUの開始根拠または未分類のES先頭があるときだけ旧候補を保持する。
+                            let keep_previous = self.sc_pts_anchor.is_some_and(|previous| {
+                                previous.boundary_seen || !self.sc_prefix_carry.is_empty()
+                            });
+                            if keep_previous {
+                                self.next_sc_pts_anchor = Some(anchor);
+                            } else {
+                                self.sc_pts_anchor = Some(anchor);
+                                self.next_sc_pts_anchor = None;
+                            }
+                        }
+                        body(summary.payload_offset - prior_len, end - prior_len, pts)
+                    }
+                }
             }
-            return None;
         }
-        if self.pes_header_carry.is_empty() {
-            return None;
-        }
-        self.pes_header_carry
-            .extend_from_slice(&payload[..payload.len().min(19)]);
-        if !starts_with_complete_or_partial_pes_prefix(&self.pes_header_carry) {
-            self.pes_header_carry.clear();
-            return None;
-        }
-        if self.pes_header_carry.len() > 32 {
-            self.pes_header_carry.truncate(32);
-        }
-        let pts = record_packet_pts(&self.pes_header_carry);
-        if pts.is_some() || self.pes_header_carry.len() >= 19 {
-            self.pes_header_carry.clear();
-        }
-        pts
     }
-}
 
-fn is_pes_start_prefix_fragment(payload: &[u8]) -> bool {
-    matches!(payload, [0x00] | [0x00, 0x00])
-}
-
-fn starts_with_complete_or_partial_pes_prefix(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0x00, 0x00, 0x01]) || is_pes_start_prefix_fragment(bytes)
+    fn scan_start_codes(
+        &mut self,
+        payload: RecordPayload<'_>,
+        sc_index_type: i32,
+        configured_mask: i32,
+    ) -> Vec<(u64, Option<i64>, RecordStartCodeInfo)> {
+        if sc_index_type == RECORD_SC_TYPE_NONE || configured_mask == 0 || payload.bytes.is_empty()
+        {
+            return Vec::new();
+        }
+        let carry = std::mem::take(&mut self.sc_prefix_carry);
+        let combined;
+        let bytes = if carry.is_empty() {
+            payload.bytes
+        } else {
+            combined = carry
+                .iter()
+                .map(|byte| byte.value)
+                .chain(payload.bytes.iter().copied())
+                .collect::<Vec<_>>();
+            combined.as_slice()
+        };
+        let positioned = |index| {
+            if index < carry.len() {
+                carry[index]
+            } else {
+                PositionedByte {
+                    value: bytes[index],
+                    offset: payload.offset + (index - carry.len()) as u64,
+                }
+            }
+        };
+        let mut result = Vec::new();
+        let mut offset = 0;
+        // prefixに続く分類用フィールドが揃わない最後の候補だけを再評価する。
+        // AVCのue(v) 2個はBitReaderのu32上限まで。2個のzeroごとに最大1個の防止byteを考慮する。
+        let ue_bits = 2 * (u32::BITS as usize - 1) + 1;
+        let rbsp_bytes = (2 * ue_bits).div_ceil(8);
+        let max_nal_header = match sc_index_type {
+            RECORD_SC_TYPE_SC_AVC => 1 + rbsp_bytes + rbsp_bytes / 2,
+            // VCLでは時刻を付ける場合だけslice開始flagまで必要となる。
+            RECORD_SC_TYPE_SC_HEVC | RECORD_SC_TYPE_SC_VVC => 3,
+            _ => 3,
+        };
+        let annex_b = sc_index_type != RECORD_SC_TYPE_SC;
+        while let Some((relative, prefix_len)) = find_sc_prefix(&bytes[offset..], annex_b) {
+            let start = offset + relative;
+            let nal_start = start + prefix_len;
+            let next = find_sc_prefix(&bytes[nal_start..], annex_b)
+                .map(|(relative, _)| nal_start + relative);
+            let nal_end = next.unwrap_or(bytes.len());
+            let nal = &bytes[nal_start..nal_end.min(nal_start + max_nal_header)];
+            let info = match sc_index_type {
+                RECORD_SC_TYPE_SC => parse_generic_sc_index(nal),
+                RECORD_SC_TYPE_SC_AVC => parse_avc_sc_index(nal),
+                RECORD_SC_TYPE_SC_HEVC => parse_hevc_sc_index(nal),
+                RECORD_SC_TYPE_SC_VVC => parse_vvc_sc_index(nal),
+                _ => None,
+            };
+            let picture = is_picture_code(sc_index_type, nal);
+            let needs_slice_flag = self.sc_pts_anchor.is_some()
+                && picture
+                && matches!(
+                    sc_index_type,
+                    RECORD_SC_TYPE_SC_HEVC | RECORD_SC_TYPE_SC_VVC
+                )
+                && nal.len() < 3;
+            if next.is_none() && nal.len() < max_nal_header && (info.is_none() || needs_slice_flag)
+            {
+                self.sc_prefix_carry
+                    .extend((start..bytes.len()).map(positioned));
+                return result;
+            }
+            let start_offset = positioned(start).offset;
+            if self
+                .next_sc_pts_anchor
+                .is_some_and(|next| start_offset >= next.body_offset)
+                && !self.sc_pts_anchor.is_some_and(|old| old.boundary_seen)
+            {
+                self.sc_pts_anchor = self.next_sc_pts_anchor.take();
+            }
+            // PTSを既に消費したPESでも、別AUの開始根拠は次PESで最初のsliceを区別するために必要。
+            if self.sc_pts_anchor.is_none() && is_access_unit_marker(sc_index_type, nal) {
+                self.sc_pts_anchor = Some(AccessUnitPts {
+                    pts: None,
+                    boundary_seen: true,
+                    body_offset: start_offset,
+                });
+            }
+            let mut proven_start = false;
+            let pts = self.sc_pts_anchor.as_mut().and_then(|anchor| {
+                // PESを跨いだprefixの開始位置が新しい時刻候補より前なら対応しない。
+                if start_offset < anchor.body_offset {
+                    return None;
+                }
+                if !picture {
+                    // H.222.0 2.4.3.7: H.262の時刻対応はpicture startで決まる。
+                    // sequence索引は同じPESの明示PTSを参照できるが、旧AU開始とはみなさない。
+                    if sc_index_type == RECORD_SC_TYPE_SC {
+                        return (nal.first() == Some(&0xb3)).then_some(anchor.pts).flatten();
+                    }
+                    anchor.boundary_seen |= is_access_unit_marker(sc_index_type, nal);
+                    return anchor.boundary_seen.then_some(anchor.pts).flatten();
+                }
+                // 前画像の継続sliceに新しいPES時刻を付けない。開始を根拠付きで認識する。
+                proven_start = is_access_unit_start(sc_index_type, nal, info, anchor.boundary_seen);
+                proven_start.then_some(anchor.pts).flatten()
+            });
+            if picture
+                && self.sc_pts_anchor.is_some_and(|anchor| {
+                    // AVCのfirst_mb=0はAU開始の候補であり、開始を証明できなくても
+                    // 後続AUへ時刻を転用しない。分類不能のsliceも継続と断定しない。
+                    // 要求mask外でも同じ判定を行う。
+                    let unproven_avc_start = sc_index_type == RECORD_SC_TYPE_SC_AVC
+                        && !info.is_some_and(|info| info.first_mb_in_slice > 0);
+                    start_offset >= anchor.body_offset
+                        && (proven_start
+                            || anchor.boundary_seen
+                            || sc_index_type == RECORD_SC_TYPE_SC
+                            || unproven_avc_start)
+                })
+            {
+                self.sc_pts_anchor = self.next_sc_pts_anchor.take();
+            }
+            if let Some(mut info) = info {
+                info.mask &= configured_mask;
+                if info.mask != 0 {
+                    result.push((positioned(start).offset, pts, info));
+                }
+            }
+            offset = nal_end;
+            if offset == bytes.len() {
+                break;
+            }
+        }
+        let trailing_zeros = bytes
+            .iter()
+            .rev()
+            .take(if annex_b { 3 } else { 2 })
+            .take_while(|&&byte| byte == 0)
+            .count();
+        self.sc_prefix_carry
+            .extend((bytes.len() - trailing_zeros..bytes.len()).map(positioned));
+        result
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -262,21 +506,36 @@ fn build_ts_record_event_data(
         configured_sc_index_mask_bits,
         record_state,
     )
+    .into_iter()
+    .next()
 }
 
-fn build_ts_record_event_data_from_validated(
+pub(crate) fn build_ts_record_event_data_from_validated(
     validated_packet: &ValidatedTsPacket<'_>,
     cumulative_bytes: u64,
     configured_ts_index_mask: i32,
     sc_index_type: i32,
     configured_sc_index_mask_bits: i32,
     record_state: &mut RecordEventState,
-) -> Option<TsRecordEventData> {
+) -> Vec<TsRecordEventData> {
     let packet_view = validated_packet.view();
-    if packet_view.transport_error_indicator() {
-        return None;
+    // 出力末尾まで表現可能な場合だけpacket内の位置を導出する。
+    if packet_view.transport_error_indicator()
+        || cumulative_bytes
+            .checked_add(TS_PACKET_SIZE as u64)
+            .is_none()
+    {
+        return Vec::new();
     }
     let packet_payload = packet_view.payload().unwrap_or(&[]);
+    let mut events = Vec::new();
+    if packet_view.payload_unit_start()
+        || packet_view.discontinuity_indicator()
+        || packet_view.scrambling_control() != 0
+        || !matches!(record_state.payload_state, PayloadState::Header { .. })
+    {
+        events.extend(record_state.take_pending_start_index());
+    }
     let mut observed_ts_index = 0i32;
     if cumulative_bytes == 0 {
         observed_ts_index |= DEMUX_TS_INDEX_FIRST_PACKET;
@@ -330,143 +589,139 @@ fn build_ts_record_event_data_from_validated(
         }
         _ => {}
     }
-    let (pts, sc_info) = if packet_view.scrambling_control() == 0 {
-        let pts = record_state
-            .observe_pts(packet_payload, packet_view.payload_unit_start())
-            .unwrap_or(RECORD_INDEX_PTS_ABSENT);
-        let sc_payload = record_state.payload_with_sc_carry(packet_payload);
+    let (pts, sc_indexes) = if packet_view.scrambling_control() == 0 {
+        let payload_offset = cumulative_bytes + (TS_PACKET_SIZE - packet_payload.len()) as u64;
+        let es_payload = record_state.observe_payload(
+            packet_payload,
+            packet_view.payload_unit_start(),
+            payload_offset,
+            sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0,
+        );
         (
-            pts,
-            record_sc_info(&sc_payload, sc_index_type, configured_sc_index_mask_bits),
+            es_payload.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
+            record_state.scan_start_codes(es_payload, sc_index_type, configured_sc_index_mask_bits),
         )
     } else {
         record_state.reset_payload_state();
-        (RECORD_INDEX_PTS_ABSENT, None)
+        (RECORD_INDEX_PTS_ABSENT, Vec::new())
     };
-    let first_mb_in_slice = sc_info
-        .map(|info| info.first_mb_in_slice)
-        .unwrap_or(INVALID_FIRST_MB_IN_SLICE);
+    // ヘッダーの確定PTSは開始TSの索引に戻し、現在の継続TSには付けない。
+    let header_pending = matches!(record_state.payload_state, PayloadState::Header { .. });
+    if !header_pending {
+        if let Some(mut pending) = record_state.take_pending_start_index() {
+            pending.pts = pts;
+            events.push(pending);
+        }
+    }
+    let make_event = |position, ts_index_mask, sc_index_mask_bits, first_mb_in_slice, pts| {
+        Some(TsRecordEventData {
+            pid: packet_view.packet_pid(),
+            ts_index_mask,
+            sc_index_type,
+            sc_index_mask_bits,
+            byte_number: i64::try_from(position).ok()?,
+            pts,
+            first_mb_in_slice,
+        })
+    };
+    for (position, sc_pts, info) in sc_indexes {
+        events.extend(make_event(
+            position,
+            0,
+            info.mask,
+            info.first_mb_in_slice,
+            sc_pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
+        ));
+    }
     let ts_index_mask = observed_ts_index & configured_ts_index_mask;
-    let sc_index_mask_bits = sc_info
-        .map(|info| info.mask & configured_sc_index_mask_bits)
-        .unwrap_or(SC_INDEX_MASK_ABSENT);
-    if ts_index_mask == 0 && sc_index_mask_bits == 0 {
-        return None;
-    }
-    Some(TsRecordEventData {
-        pid: packet_view.packet_pid(),
-        ts_index_mask,
-        sc_index_type,
-        sc_index_mask_bits,
-        byte_number: i64::try_from(cumulative_bytes).ok()?,
-        pts,
-        first_mb_in_slice,
-    })
-}
-
-pub(crate) fn record_packet_pts(payload: &[u8]) -> Option<i64> {
-    if payload.starts_with(&[0x00, 0x00, 0x01]) {
-        pes_time_fields(payload).0.map(|value| value as i64)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn record_sc_info(
-    payload: &[u8],
-    sc_index_type: i32,
-    configured_mask: i32,
-) -> Option<RecordStartCodeInfo> {
-    if sc_index_type == RECORD_SC_TYPE_NONE || configured_mask == 0 {
-        return None;
-    }
-    let es_payload = match pes_payload_kind(payload) {
-        PesPayloadKind::ElementaryStream(bytes) => bytes,
-        PesPayloadKind::NotPes => payload,
-        PesPayloadKind::MalformedPes => return None,
-    };
-    let mut offset = 0usize;
-    let mut observed_mask = 0i32;
-    let mut first_mb = INVALID_FIRST_MB_IN_SLICE;
-    while let Some((relative, prefix_len)) = find_sc_prefix(&es_payload[offset..]) {
-        let nal_start = offset + relative + prefix_len;
-        let nal = &es_payload[nal_start..];
-        let parsed = match sc_index_type {
-            RECORD_SC_TYPE_SC => parse_generic_sc_index(nal),
-            RECORD_SC_TYPE_SC_AVC => parse_avc_sc_index(nal),
-            RECORD_SC_TYPE_SC_HEVC => parse_hevc_sc_index(nal),
-            RECORD_SC_TYPE_SC_VVC => parse_vvc_sc_index(nal),
-            _ => None,
+    if ts_index_mask != 0 {
+        let ts_pts = if packet_view.payload_unit_start() {
+            pts
+        } else {
+            RECORD_INDEX_PTS_ABSENT
         };
-        if let Some(info) = parsed {
-            observed_mask |= info.mask;
-            if first_mb == INVALID_FIRST_MB_IN_SLICE && (info.mask & configured_mask) != 0 {
-                first_mb = info.first_mb_in_slice;
-            }
-        }
-        offset = nal_start.saturating_add(1);
-        if offset >= es_payload.len() {
-            break;
+        let event = make_event(
+            cumulative_bytes,
+            ts_index_mask,
+            SC_INDEX_MASK_ABSENT,
+            INVALID_FIRST_MB_IN_SLICE,
+            ts_pts,
+        );
+        if packet_view.payload_unit_start() && header_pending {
+            record_state.pending_start_index = event;
+        } else {
+            events.extend(event);
         }
     }
-    (observed_mask != 0).then_some(RecordStartCodeInfo {
-        mask: observed_mask,
-        first_mb_in_slice: first_mb,
-    })
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PesPayloadKind<'a> {
-    NotPes,
-    MalformedPes,
-    ElementaryStream(&'a [u8]),
+    events.sort_unstable_by_key(|event| event.byte_number);
+    events
 }
 
 fn looks_like_record_index_pes_stream(stream_id: u8) -> bool {
-    matches!(
-        stream_id,
-        0xbc | 0xbd | 0xbe | 0xbf | 0xf0 | 0xf1 | 0xf2 | 0xf8 | 0xff | 0xc0..=0xdf | 0xe0..=0xef
-    )
+    // H.222.0 表2-22のPES stream_id範囲。映像・音声以外も共用ヘッダー判定へ渡す。
+    (0xbc..=0xff).contains(&stream_id)
 }
 
-fn pes_payload_kind(payload: &[u8]) -> PesPayloadKind<'_> {
-    if !payload.starts_with(&[0x00, 0x00, 0x01]) {
-        return PesPayloadKind::NotPes;
-    }
-    let Some(stream_id) = payload.get(3).copied() else {
-        return PesPayloadKind::NotPes;
-    };
-    if !looks_like_record_index_pes_stream(stream_id) {
-        return PesPayloadKind::NotPes;
-    }
-    let Some(summary) = parse_pes_header_summary(payload) else {
-        return PesPayloadKind::MalformedPes;
-    };
-    if let Some(expected_len) = summary.expected_len {
-        if payload.len() < expected_len {
-            return PesPayloadKind::MalformedPes;
-        }
-    }
-    match payload.get(summary.payload_offset..) {
-        Some(bytes) => PesPayloadKind::ElementaryStream(bytes),
-        None => PesPayloadKind::MalformedPes,
-    }
-}
-
-fn find_sc_prefix(bytes: &[u8]) -> Option<(usize, usize)> {
+fn find_sc_prefix(bytes: &[u8], annex_b: bool) -> Option<(usize, usize)> {
     let mut i = 0usize;
-    while i + 3 < bytes.len() {
+    while i + 2 < bytes.len() {
         if bytes[i] == 0x00 && bytes[i + 1] == 0x00 {
             if bytes[i + 2] == 0x01 {
                 return Some((i, 3));
             }
-            if i + 4 < bytes.len() && bytes[i + 2] == 0x00 && bytes[i + 3] == 0x01 {
+            if annex_b && i + 3 < bytes.len() && bytes[i + 2] == 0x00 && bytes[i + 3] == 0x01 {
                 return Some((i, 4));
             }
         }
         i += 1;
     }
     None
+}
+
+fn is_picture_code(sc_index_type: i32, nal: &[u8]) -> bool {
+    match sc_index_type {
+        RECORD_SC_TYPE_SC => nal.first() == Some(&0x00),
+        RECORD_SC_TYPE_SC_AVC => nal
+            .first()
+            .is_some_and(|header| matches!(header & 0x1f, 1 | 2 | 5)),
+        RECORD_SC_TYPE_SC_HEVC => nal.len() >= 2 && (nal[0] >> 1) & 0x3f <= 31,
+        RECORD_SC_TYPE_SC_VVC => nal.get(1).is_some_and(|header| (header >> 3) & 0x1f <= 11),
+        _ => false,
+    }
+}
+
+fn is_access_unit_marker(sc_index_type: i32, nal: &[u8]) -> bool {
+    match sc_index_type {
+        // AUD/SPS/PPSが先行する製品AVCのVCL境界。first_mb単独は境界と認定しない。
+        RECORD_SC_TYPE_SC_AVC => nal
+            .first()
+            .is_some_and(|header| matches!(header & 0x1f, 7..=9)),
+        RECORD_SC_TYPE_SC_HEVC => nal.len() >= 2 && matches!((nal[0] >> 1) & 0x3f, 32..=35),
+        // 独立picture header、AUDは後続pictureの開始を示す。
+        RECORD_SC_TYPE_SC_VVC => nal
+            .get(1)
+            .is_some_and(|header| matches!((header >> 3) & 0x1f, 19 | 20)),
+        _ => false,
+    }
+}
+
+fn is_access_unit_start(
+    sc_index_type: i32,
+    nal: &[u8],
+    info: Option<RecordStartCodeInfo>,
+    boundary_seen: bool,
+) -> bool {
+    match sc_index_type {
+        RECORD_SC_TYPE_SC => info.is_some(),
+        RECORD_SC_TYPE_SC_AVC => {
+            boundary_seen && info.is_some_and(|info| info.first_mb_in_slice == 0)
+        }
+        // H.265 first_slice_segment_in_pic_flag。
+        RECORD_SC_TYPE_SC_HEVC => nal.get(2).is_some_and(|flags| flags & 0x80 != 0),
+        // VVCのslice内PH flagだけでは単slice画像の証拠にならない。独立PH/AUDを使う。
+        RECORD_SC_TYPE_SC_VVC => boundary_seen && nal.len() >= 3,
+        _ => false,
+    }
 }
 
 fn parse_generic_sc_index(nal: &[u8]) -> Option<RecordStartCodeInfo> {
@@ -493,13 +748,17 @@ fn parse_generic_sc_index(nal: &[u8]) -> Option<RecordStartCodeInfo> {
 fn parse_avc_sc_index(nal: &[u8]) -> Option<RecordStartCodeInfo> {
     let header = *nal.first()?;
     let nal_type = header & 0x1f;
-    if !(1..=5).contains(&nal_type) {
+    if !matches!(nal_type, 1 | 2 | 5) {
         return None;
     }
     let rbsp = nal_to_rbsp(&nal[1..]).ok()?;
     let mut reader = BitReader::new(&rbsp);
-    let first_mb = reader.read_ue()? as i32;
-    let slice_type = (reader.read_ue()? % 5) as u8;
+    let first_mb = i32::try_from(reader.read_ue()?).ok()?;
+    let slice_type = reader.read_ue()?;
+    if slice_type > 9 {
+        return None;
+    }
+    let slice_type = slice_type % 5;
     let mask = match slice_type {
         0 => AVC_SC_P_SLICE,
         1 => AVC_SC_B_SLICE,
@@ -545,10 +804,10 @@ fn parse_vvc_sc_index(nal: &[u8]) -> Option<RecordStartCodeInfo> {
         14 => VVC_SC_VPS,
         15 => VVC_SC_SPS,
         20 => VVC_SC_AUD,
-        7 => VVC_SC_GDR,
-        8 => VVC_SC_IDR_W_RADL,
-        9 => VVC_SC_IDR_N_LP,
-        10 => VVC_SC_CRA,
+        7 => VVC_SC_IDR_W_RADL,
+        8 => VVC_SC_IDR_N_LP,
+        9 => VVC_SC_CRA,
+        10 => VVC_SC_GDR,
         _ => 0,
     };
     (mask != 0).then_some(RecordStartCodeInfo {
@@ -557,22 +816,10 @@ fn parse_vvc_sc_index(nal: &[u8]) -> Option<RecordStartCodeInfo> {
     })
 }
 
-pub(crate) fn pes_time_fields(payload: &[u8]) -> (Option<u64>, Option<u64>) {
-    let Some(summary) = parse_pes_header_summary(payload) else {
-        return (None, None);
-    };
-    if let Some(expected_len) = summary.expected_len {
-        if payload.len() < expected_len {
-            return (None, None);
-        }
-    }
-    (summary.pts_90khz, summary.dts_90khz)
-}
-
 #[cfg(test)]
 mod adaptation_field_contract_tests {
     use super::{
-        RecordEventState, RecordIndexParser, DEMUX_TS_INDEX_ADAPTATION_EXTENSION,
+        build_ts_record_event_data, RecordEventState, DEMUX_TS_INDEX_ADAPTATION_EXTENSION,
         DEMUX_TS_INDEX_OPCR, DEMUX_TS_INDEX_PCR, DEMUX_TS_INDEX_PRIVATE_DATA,
         DEMUX_TS_INDEX_SPLICING_POINT, RECORD_SC_TYPE_NONE,
     };
@@ -583,7 +830,7 @@ mod adaptation_field_contract_tests {
         packet[0] = 0x47;
         packet[1] = 0x01;
         packet[2] = 0x00;
-        packet[3] = 0x20;
+        packet[3] = 0x30;
         packet[4] = (1 + body.len()) as u8;
         packet[5] = flags;
         packet[6..6 + body.len()].copy_from_slice(body);
@@ -591,19 +838,17 @@ mod adaptation_field_contract_tests {
     }
 
     fn event_mask(packet: &[u8; TS_PACKET_SIZE], mask: i32) -> i32 {
-        let mut parser = RecordIndexParser::new();
         let mut state = RecordEventState::default();
-        parser
-            .push_ts_packet(
-                packet,
-                TS_PACKET_SIZE as u64,
-                mask,
-                RECORD_SC_TYPE_NONE,
-                0,
-                &mut state,
-            )
-            .map(|event| event.ts_index_mask)
-            .unwrap_or(0)
+        build_ts_record_event_data(
+            packet,
+            TS_PACKET_SIZE as u64,
+            mask,
+            RECORD_SC_TYPE_NONE,
+            0,
+            &mut state,
+        )
+        .map(|event| event.ts_index_mask)
+        .unwrap_or(0)
     }
 
     #[test]
@@ -675,15 +920,15 @@ mod record_start_code_boundary_tests {
 
     #[test]
     fn start_code_prefix_carry_crosses_ts_payload_boundary() {
-        let mut parser = RecordIndexParser::new();
         let mut state = RecordEventState::default();
         let first = payload_packet(0x0100, 0, &[0x00, 0x00]);
-        assert!(parser
-            .push_ts_packet(&first, 0, 0, RECORD_SC_TYPE_SC, 1 << 3, &mut state)
-            .is_none());
+        assert!(
+            build_ts_record_event_data(&first, 0, 0, RECORD_SC_TYPE_SC, 1 << 3, &mut state)
+                .is_none()
+        );
 
         let second = payload_packet(0x0100, 1, &[0x01, 0xb3]);
-        let event = parser.push_ts_packet(
+        let event = build_ts_record_event_data(
             &second,
             TS_PACKET_SIZE as u64,
             0,
@@ -699,12 +944,17 @@ mod record_start_code_boundary_tests {
     #[test]
     fn start_code_prefix_carry_survives_three_payload_fragments() {
         let mut state = RecordEventState::default();
-        assert_eq!(state.payload_with_sc_carry(&[0x00]), vec![0x00]);
-        assert_eq!(state.payload_with_sc_carry(&[0x00]), vec![0x00, 0x00]);
-        let merged = state.payload_with_sc_carry(&[0x01, 0xb3]);
+        for (offset, payload) in [(187, &[0][..]), (375, &[0][..])] {
+            let payload = state.observe_payload(payload, false, offset, true);
+            assert!(state
+                .scan_start_codes(payload, RECORD_SC_TYPE_SC, 1 << 3)
+                .is_empty());
+        }
+        let payload = state.observe_payload(&[1, 0xb3], false, 562, true);
+        let indexes = state.scan_start_codes(payload, RECORD_SC_TYPE_SC, 1 << 3);
         assert!(matches!(
-            record_sc_info(&merged, RECORD_SC_TYPE_SC, 1 << 3),
-            Some(RecordStartCodeInfo { mask, .. }) if mask == (1 << 3)
+            indexes.as_slice(),
+            [(187, None, RecordStartCodeInfo { mask, .. })] if *mask == (1 << 3)
         ));
     }
 }
@@ -719,8 +969,11 @@ mod record_pts_boundary_tests {
         let first = [0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80];
         let second = [0x05, 0x21, 0x00, 0x01, 0x00, 0x01];
 
-        assert_eq!(state.observe_pts(&first, true), None);
-        assert_eq!(state.observe_pts(&second, false), Some(0));
+        assert_eq!(state.observe_payload(&first, true, 0, true).pts, None);
+        assert_eq!(
+            state.observe_payload(&second, false, 188, true).pts,
+            Some(0)
+        );
     }
 
     #[test]
@@ -731,20 +984,35 @@ mod record_pts_boundary_tests {
             0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x00, 0x01,
         ];
 
-        assert_eq!(state.observe_pts(&first, true), None);
-        assert_eq!(state.observe_pts(&second, false), Some(0));
+        assert_eq!(state.observe_payload(&first, true, 0, true).pts, None);
+        assert_eq!(
+            state.observe_payload(&second, false, 188, true).pts,
+            Some(0)
+        );
     }
 
     #[test]
     fn malformed_prefix_fragment_is_cleared_without_pts() {
         let mut state = RecordEventState::default();
-        assert_eq!(state.observe_pts(&[0x00, 0x00], true), None);
-        assert_eq!(state.observe_pts(&[0x02, 0xe0, 0x00, 0x00], false), None);
         assert_eq!(
-            state.observe_pts(
-                &[0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x00, 0x01],
-                false
-            ),
+            state.observe_payload(&[0x00, 0x00], true, 0, true).pts,
+            None
+        );
+        assert_eq!(
+            state
+                .observe_payload(&[0x02, 0xe0, 0x00, 0x00], false, 188, true)
+                .pts,
+            None
+        );
+        assert_eq!(
+            state
+                .observe_payload(
+                    &[0x01, 0xe0, 0x00, 0x00, 0x80, 0x80, 0x05, 0x21, 0x00, 0x01, 0x00, 0x01],
+                    false,
+                    376,
+                    true,
+                )
+                .pts,
             None
         );
     }
@@ -756,28 +1024,31 @@ mod record_pes_payload_tests {
 
     #[test]
     fn pes_payload_offset_uses_validated_header_layout() {
+        let mut state = RecordEventState::default();
         let optional_header_missing = [0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x80];
-        assert!(matches!(
-            pes_payload_kind(&optional_header_missing),
-            PesPayloadKind::MalformedPes
-        ));
+        assert!(state
+            .observe_payload(&optional_header_missing, true, 0, true)
+            .bytes
+            .is_empty());
+        assert!(matches!(state.payload_state, PayloadState::Header { .. }));
 
         let malformed_flags = [0x00, 0x00, 0x01, 0xe0, 0x00, 0x03, 0x00, 0x80, 0x00];
-        assert!(matches!(
-            pes_payload_kind(&malformed_flags),
-            PesPayloadKind::MalformedPes
-        ));
+        assert!(state
+            .observe_payload(&malformed_flags, true, 188, true)
+            .bytes
+            .is_empty());
+        assert!(matches!(state.payload_state, PayloadState::Rejected));
 
         let optional_header_too_large = [0x00, 0x00, 0x01, 0xe0, 0x00, 0x03, 0x80, 0x80, 0x10];
-        assert!(matches!(
-            pes_payload_kind(&optional_header_too_large),
-            PesPayloadKind::MalformedPes
-        ));
+        assert!(state
+            .observe_payload(&optional_header_too_large, true, 376, true)
+            .bytes
+            .is_empty());
+        assert!(matches!(state.payload_state, PayloadState::Rejected));
 
         let private_stream_2 = [0x00, 0x00, 0x01, 0xbf, 0x00, 0x02, 0xaa, 0xbb];
-        assert!(
-            matches!(pes_payload_kind(&private_stream_2), PesPayloadKind::ElementaryStream(bytes) if bytes == &private_stream_2[6..])
-        );
+        let body = state.observe_payload(&private_stream_2, true, 564, true);
+        assert_eq!(body.bytes, &private_stream_2[6..]);
     }
 
     #[test]
@@ -785,28 +1056,32 @@ mod record_pes_payload_tests {
         let malformed_pes_with_embedded_avc_slice = [
             0x00, 0x00, 0x01, 0xe0, 0x00, 0x03, 0x00, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x33,
         ];
-        assert!(matches!(
-            pes_payload_kind(&malformed_pes_with_embedded_avc_slice),
-            PesPayloadKind::MalformedPes
-        ));
-        assert!(record_sc_info(
-            &malformed_pes_with_embedded_avc_slice,
-            RECORD_SC_TYPE_SC_AVC,
-            AVC_SC_I_SLICE,
-        )
-        .is_none());
+        let mut state = RecordEventState::default();
+        let body = state.observe_payload(&malformed_pes_with_embedded_avc_slice, true, 0, true);
+        assert!(matches!(state.payload_state, PayloadState::Rejected));
+        assert!(state
+            .scan_start_codes(body, RECORD_SC_TYPE_SC_AVC, AVC_SC_I_SLICE)
+            .is_empty());
     }
 
     #[test]
     fn raw_elementary_stream_start_code_is_still_scanned() {
         let raw_avc_slice = [0x00, 0x00, 0x01, 0x65, 0x33];
+        let mut state = RecordEventState::default();
+        let body = state.observe_payload(&raw_avc_slice, true, 0, true);
+        assert!(matches!(state.payload_state, PayloadState::Raw));
+        let info = state.scan_start_codes(body, RECORD_SC_TYPE_SC_AVC, AVC_SC_I_SLICE);
         assert!(matches!(
-            pes_payload_kind(&raw_avc_slice),
-            PesPayloadKind::NotPes
+            info.as_slice(),
+            [(
+                0,
+                None,
+                RecordStartCodeInfo {
+                    mask: AVC_SC_I_SLICE,
+                    ..
+                }
+            )]
         ));
-        let info = record_sc_info(&raw_avc_slice, RECORD_SC_TYPE_SC_AVC, AVC_SC_I_SLICE)
-            .expect("raw ES AVC slice should still be indexed");
-        assert_eq!(info.mask & AVC_SC_I_SLICE, AVC_SC_I_SLICE);
     }
 }
 
@@ -822,17 +1097,20 @@ mod record_start_code_mask_tests {
         payload.extend_from_slice(&unmatched_p_slice);
         payload.extend_from_slice(&matched_i_slice);
 
-        let info = record_sc_info(&payload, RECORD_SC_TYPE_SC_AVC, AVC_SC_I_SLICE);
+        let mut state = RecordEventState::default();
+        let body = state.observe_payload(&payload, true, 0, true);
+        let info = state.scan_start_codes(body, RECORD_SC_TYPE_SC_AVC, AVC_SC_I_SLICE);
         assert!(matches!(
-            info,
-            Some(RecordStartCodeInfo {
-                first_mb_in_slice: 5,
-                ..
-            })
+            info.as_slice(),
+            [(
+                5,
+                None,
+                RecordStartCodeInfo {
+                    first_mb_in_slice: 5,
+                    mask: AVC_SC_I_SLICE
+                }
+            )]
         ));
-        if let Some(RecordStartCodeInfo { mask, .. }) = info {
-            assert_eq!(mask & AVC_SC_I_SLICE, AVC_SC_I_SLICE);
-        }
     }
     #[test]
     fn record_byte_number_never_negative() {
@@ -884,15 +1162,17 @@ mod record_start_code_mask_tests {
         packet[2] = 0x20;
         packet[3] = 0x10;
         packet[4..13].copy_from_slice(&[0x00, 0x00, 0x01, 0xe0, 0x00, 0x00, 0x80, 0x00, 0x00]);
-        assert!(build_ts_record_event_data(
-            &packet,
-            (i64::MAX as u64).saturating_add(1),
-            DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
-            RECORD_SC_TYPE_NONE,
-            0,
-            &mut state,
-        )
-        .is_none());
+        for offset in [(i64::MAX as u64) + 1, u64::MAX - 187, u64::MAX] {
+            assert!(build_ts_record_event_data(
+                &packet,
+                offset,
+                DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                RECORD_SC_TYPE_NONE,
+                0,
+                &mut state,
+            )
+            .is_none());
+        }
     }
 }
 
@@ -916,7 +1196,6 @@ mod scrambled_record_policy_tests {
     #[test]
     fn scrambled_record_packet_emits_only_ts_scrambling_metadata() {
         let mut state = RecordEventState::default();
-        let mut parser = RecordIndexParser::new();
         let packet = payload_packet(
             0x0100,
             2,
@@ -926,7 +1205,7 @@ mod scrambled_record_policy_tests {
             ],
         );
         let mask = DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED | DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
-        let event = parser.push_ts_packet(
+        let event = build_ts_record_event_data(
             &packet,
             0,
             mask,
@@ -1005,9 +1284,8 @@ mod validated_packet_boundary_tests {
         packet[3] = 0x10;
         let validated = ValidatedTsPacket::validate(&packet).expect("packet validates once");
         let mut state = RecordEventState::default();
-        let mut parser = RecordIndexParser::new();
 
-        let event = parser.push_validated_ts_packet(
+        let event = build_ts_record_event_data_from_validated(
             &validated,
             0,
             DEMUX_TS_INDEX_FIRST_PACKET | DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
@@ -1016,8 +1294,7 @@ mod validated_packet_boundary_tests {
             &mut state,
         );
 
-        assert!(event.is_some());
-        assert_eq!(parser.processed_packets(), 1);
+        assert_eq!(event.len(), 1);
     }
 
     #[test]

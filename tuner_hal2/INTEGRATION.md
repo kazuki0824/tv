@@ -276,6 +276,8 @@ VTS用静的XMLは手編集正本にせず、単一`VtsEnvironmentProfile`ファ
 
 build-time compiler / validatorは、静的なHAL product contractとAOSP VTS契約の整合を検証する。起動時probeで初めて確定するfrontendの実在性、公開frontend ID、hardware info、実信号のLOCKED到達、PID上の実データ到来はbuild-timeに捏造しない。
 
+`resolve-device`は同じdevice agent sessionで`ITuner.getFrontendIds()`が実際に返した公開Frontend台数を、観測値`target.frontend_count`としてprofileに保存する。これは個数を変更する設定値ではなく、製品の`CapabilitySnapshot::compose_for_frontends`に与える静的照合用の入力である。観測台数に応じてFMQ等の依存閉包を再計算する。未採取profileでは従来どおり事前生成を許可するが、製品静的上限だけの照合である旨を明示し、実機構成に対する資源閉包成立とはみなさない。実機・probe構成を変更した場合は再度`resolve-device`を実施する。
+
 実機がある場合、`resolve-device`はprofileの未解決な受信候補とTS内識別値を具体化するためにpublic Tuner AIDLを使用する。具体値の解決後、VTS実行前には同じくpublic Tuner AIDLだけを使用するdevice preflightを行い、生成済みVTS構成が要求するfrontend種別、公開`FrontendInfo` / `DemuxCapabilities`、解決済み信号のLOCKED到達、対象PIDのdata pathが実機上で成立することを確認する。
 
 実機反復は次の順序で行う。

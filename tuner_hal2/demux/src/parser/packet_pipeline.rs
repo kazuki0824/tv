@@ -4,7 +4,9 @@
 
 use crate::av::AvSharedBackingError;
 use crate::config::{ConfigInputPid, RecordIndexSettings};
-use crate::parser::record_index::{RecordEventState, RecordIndexParser, TsRecordEventData};
+use crate::parser::record_index::{
+    build_ts_record_event_data_from_validated, RecordEventState, TsRecordEventData,
+};
 use crate::runtime::DemuxRuntimeError;
 use crate::ts_core::PesDropReason;
 use maleicacid_tuner_hal2_common::{
@@ -290,14 +292,16 @@ impl<'a> TsPacketView<'a> {
                 return Err(TsPacketValidationError::InvalidAdaptationLength);
             }
             let adaptation_len = packet[offset] as usize;
-            if offset + 1 + adaptation_len > packet.len() {
+            let adaptation_end = offset + 1 + adaptation_len;
+            if (adaptation_control == 2 && adaptation_end != packet.len())
+                || (adaptation_control == 3 && adaptation_end >= packet.len())
+            {
                 return Err(TsPacketValidationError::InvalidAdaptationLength);
             }
             if adaptation_len > 0 {
                 let flags = packet[offset + 1];
                 discontinuity_indicator = (flags & 0x80) != 0;
                 random_access_indicator = (flags & 0x40) != 0;
-                let adaptation_end = offset + 1 + adaptation_len;
                 let mut cursor = offset + 2;
                 // adaptation field の flag は MPEG-TS の構造境界である。
                 // flag が立っているのに対応する byte 数が不足する packet は malformed として拒否する。
@@ -503,7 +507,6 @@ pub struct PacketPipeline {
         BTreeMap<(crate::TsInputOrigin, i32, PacketPid), u64>,
     pub(crate) filter_pes_flush_generations: BTreeMap<(crate::TsInputOrigin, i32, PacketPid), u64>,
     pub(crate) continuity_trackers: BTreeMap<crate::TsInputOrigin, PipelineContinuityState>,
-    pub(crate) record_index_parsers: BTreeMap<i32, RecordIndexParser>,
     pub(crate) record_event_states: BTreeMap<i32, RecordEventState>,
     pub(crate) record_index_settings: BTreeMap<i32, RecordIndexSettings>,
     pub(crate) resync: PipelineResyncState,
@@ -600,6 +603,7 @@ pub enum PipelineDropReason {
 pub enum PipelineAssemblySuppressionReason {
     TransportErrorIndicator,
     DuplicatePacket,
+    DuplicatePacketPcrUpdated,
     ContinuityCounterCollision,
     NoPayload,
     KeylessScrambledWithoutDescrambler,
@@ -941,7 +945,15 @@ impl PipelineFilterView {
         pid: PacketPid,
         origin: crate::TsInputOrigin,
     ) -> bool {
-        if !self.started || !pid.matches_config_tpid(self.tpid) {
+        self.started && self.matches_packet_pid_from_origin(pid, origin)
+    }
+
+    pub(crate) fn matches_packet_pid_from_origin(
+        self,
+        pid: PacketPid,
+        origin: crate::TsInputOrigin,
+    ) -> bool {
+        if !pid.matches_config_tpid(self.tpid) {
             return false;
         }
         match origin {
@@ -1063,7 +1075,13 @@ impl PacketPipeline {
                 .diagnostics
                 .push(PipelineDiagnostic::TeiAssemblySuppressed { pid });
         }
-        if view.discontinuity_indicator && !null_packet {
+        let repeated_boundary = view.discontinuity_indicator
+            && view.payload.is_some()
+            && self
+                .continuity_trackers
+                .get(&origin)
+                .is_some_and(|state| state.inner.is_duplicate(pid, validated.packet_bytes()));
+        if view.discontinuity_indicator && !null_packet && !repeated_boundary {
             self.diagnostic_counters.note_continuity_discontinuity();
             report
                 .diagnostics
@@ -1082,11 +1100,19 @@ impl PacketPipeline {
                 validated.packet_bytes(),
             )
         };
-        if matches!(continuity, crate::ts_core::ContinuityOutcome::Duplicate) {
+        if matches!(
+            continuity,
+            crate::ts_core::ContinuityOutcome::Duplicate
+                | crate::ts_core::ContinuityOutcome::DuplicatePcrUpdated
+        ) {
             self.diagnostic_counters.note_duplicate();
-            report
-                .assembly_suppression_reasons
-                .push(PipelineAssemblySuppressionReason::DuplicatePacket);
+            report.assembly_suppression_reasons.push(
+                if continuity == crate::ts_core::ContinuityOutcome::Duplicate {
+                    PipelineAssemblySuppressionReason::DuplicatePacket
+                } else {
+                    PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
+                },
+            );
             report
                 .diagnostics
                 .push(PipelineDiagnostic::DuplicatePacketAssemblySuppressed { pid });
@@ -1305,9 +1331,13 @@ impl PacketPipeline {
                 PipelineAssemblySuppressionReason::TransportErrorIndicator
             )
         });
-        let preflight_duplicate = preflight_suppression_reasons
-            .iter()
-            .any(|reason| matches!(reason, PipelineAssemblySuppressionReason::DuplicatePacket));
+        let preflight_duplicate = preflight_suppression_reasons.iter().any(|reason| {
+            matches!(
+                reason,
+                PipelineAssemblySuppressionReason::DuplicatePacket
+                    | PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
+            )
+        });
         let preflight_counter_collision = preflight_suppression_reasons.iter().any(|reason| {
             matches!(
                 reason,
@@ -1563,13 +1593,10 @@ impl PacketPipeline {
         self.clear_filter_state(filter_id);
         if let Some(settings) = config.record_index {
             self.record_index_settings.insert(filter_id, settings);
-            self.record_index_parsers
-                .insert(filter_id, RecordIndexParser::new());
             self.record_event_states
                 .insert(filter_id, RecordEventState::default());
         } else {
             self.record_index_settings.remove(&filter_id);
-            self.record_index_parsers.remove(&filter_id);
             self.record_event_states.remove(&filter_id);
         }
         Ok(())
@@ -1582,7 +1609,6 @@ impl PacketPipeline {
     }
     pub fn remove_filter(&mut self, filter_id: i32) -> Result<(), PipelineError> {
         self.clear_filter_state(filter_id);
-        self.record_index_parsers.remove(&filter_id);
         self.record_event_states.remove(&filter_id);
         self.record_index_settings.remove(&filter_id);
         Ok(())
@@ -1598,54 +1624,49 @@ impl PacketPipeline {
             .retain(|(_, id, _), _| *id != filter_id);
     }
 
-    pub(crate) fn record_index_event_after_record_commit(
+    pub(crate) fn record_index_events_after_record_commit(
         &mut self,
         filter_id: i32,
         packet: &ValidatedTsPacket<'_>,
         byte_number: u64,
-    ) -> Option<PipelineGeneratedEvent> {
-        let settings = self.record_index_settings.get(&filter_id)?.clone();
-        let data = self
-            .record_index_parsers
-            .entry(filter_id)
-            .or_insert_with(RecordIndexParser::new)
-            .push_validated_ts_packet(
-                packet,
-                byte_number,
-                settings.ts_index_mask,
-                settings.sc_index_type,
-                settings.sc_index_mask,
-                self.record_event_states.entry(filter_id).or_default(),
-            );
-        data.map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
+    ) -> Vec<PipelineGeneratedEvent> {
+        let Some(settings) = self.record_index_settings.get(&filter_id) else {
+            return Vec::new();
+        };
+        let data = build_ts_record_event_data_from_validated(
+            packet,
+            byte_number,
+            settings.ts_index_mask,
+            settings.sc_index_type,
+            settings.sc_index_mask,
+            self.record_event_states.entry(filter_id).or_default(),
+        );
+        data.into_iter()
+            .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
+            .collect()
     }
 
     pub(crate) fn reset_record_index_without_parsing(
         &mut self,
         filter_id: i32,
-        reset_partial_state: bool,
-    ) {
-        if !self.record_index_settings.contains_key(&filter_id) {
-            return;
-        }
-        if reset_partial_state {
-            self.reset_record_index_partial_state(filter_id);
-        }
+    ) -> Vec<PipelineGeneratedEvent> {
+        self.reset_record_index_partial_state(filter_id);
+        self.record_event_states
+            .get_mut(&filter_id)
+            .and_then(RecordEventState::take_pending_start_index)
+            .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
+            .into_iter()
+            .collect()
     }
 
     pub(crate) fn reset_record_index_partial_state(&mut self, filter_id: i32) {
-        if self.record_index_settings.contains_key(&filter_id) {
-            self.record_index_parsers
-                .insert(filter_id, RecordIndexParser::new());
-            self.record_event_states
-                .insert(filter_id, RecordEventState::default());
+        if let Some(state) = self.record_event_states.get_mut(&filter_id) {
+            state.reset_partial_state();
         }
     }
 
     pub(crate) fn reset_record_index_state(&mut self, filter_id: i32) {
-        if self.record_index_settings.contains_key(&filter_id) {
-            self.reset_record_index_partial_state(filter_id);
-        }
+        self.record_event_states.remove(&filter_id);
     }
 
     pub(crate) fn reset_origin(&mut self, origin: crate::TsInputOrigin) {
@@ -1662,6 +1683,20 @@ impl PacketPipeline {
         self.filter_pes_flush_generations
             .retain(|(stored_origin, _, _), _| *stored_origin != origin);
         self.continuity_trackers.remove(&origin);
+    }
+
+    pub(crate) fn discard_assembly_for_filter(
+        &mut self,
+        origin: crate::TsInputOrigin,
+        pid: PacketPid,
+        filter_id: i32,
+    ) {
+        self.section_assemblers.remove(&(origin, pid, filter_id));
+        self.filter_section_flush_generations
+            .remove(&(origin, filter_id, pid));
+        self.pes_assemblers.remove(&(origin, pid, filter_id));
+        self.filter_pes_flush_generations
+            .remove(&(origin, filter_id, pid));
     }
 
     pub(crate) fn reset_assembly_for_origin_pid(
@@ -1902,7 +1937,7 @@ impl PacketPipeline {
             .copied()
             .collect::<Vec<_>>();
         for filter_id in record_filter_ids {
-            self.reset_record_index_partial_state(filter_id);
+            self.reset_record_index_state(filter_id);
         }
         self.resync = PipelineResyncState::default();
         PipelineResetReport {
@@ -3263,7 +3298,10 @@ mod keyless_scrambled_policy_tests {
             .generated_events
             .iter()
             .all(|event| !matches!(event, PipelineGeneratedEvent::RecordIndex { .. })));
-        let event = pipeline.record_index_event_after_record_commit(1, &validated, 0);
+        let event = pipeline
+            .record_index_events_after_record_commit(1, &validated, 0)
+            .into_iter()
+            .next();
         assert!(matches!(
             event,
             Some(PipelineGeneratedEvent::RecordIndex { filter_id: 1, data })
@@ -3426,6 +3464,16 @@ mod pes_observation_tests {
         packet: &[u8; TS_PACKET_SIZE],
         enabled: bool,
     ) -> PipelineReport {
+        feed_filter(pipeline, generation, packet, enabled, PipelineOpenKind::Pes)
+    }
+
+    fn feed_filter(
+        pipeline: &mut PacketPipeline,
+        generation: u64,
+        packet: &[u8; TS_PACKET_SIZE],
+        enabled: bool,
+        open_kind: PipelineOpenKind,
+    ) -> PipelineReport {
         let validated = ValidatedTsPacket::validate(packet).unwrap();
         let preflight = pipeline.push_validated_ts_packet(
             &validated,
@@ -3441,7 +3489,7 @@ mod pes_observation_tests {
                 tpid: Some(0x0100),
                 started: true,
                 source_filter: None,
-                open_kind: PipelineOpenKind::Pes,
+                open_kind,
                 section_raw: false,
                 pes_raw: false,
                 wants_record_index: false,
@@ -3544,8 +3592,81 @@ mod pes_observation_tests {
     }
 
     #[test]
+    fn next_pes_header_reservation_failure_reports_overflow_and_recovers() {
+        use crate::ts_core::{with_failed_next_pes_reservation_for_test, PesReservationForTest};
+
+        for kind in [PipelineOpenKind::Pes, PipelineOpenKind::Av] {
+            for split in [false, true] {
+                let old = packet(0x100, 3, true, &[0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55]);
+                let valid = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x64];
+                let mut pipeline = PacketPipeline::default();
+                let mut feed = |packet: &[u8; TS_PACKET_SIZE]| {
+                    feed_filter(&mut pipeline, 1, packet, true, kind)
+                };
+                assert!(feed(&old).diagnostics.is_empty());
+                if split {
+                    assert!(feed(&packet(0x100, 4, true, &valid[..2]))
+                        .diagnostics
+                        .is_empty());
+                }
+                let detected_cc = if split { 5 } else { 4 };
+                let next = packet(
+                    0x100,
+                    detected_cc,
+                    !split,
+                    if split { &valid[2..] } else { &valid },
+                );
+                let report = with_failed_next_pes_reservation_for_test(
+                    PesReservationForTest::NextHeader,
+                    || feed(&next),
+                );
+                assert_eq!(report.dropped_packets, 1);
+                assert_eq!(
+                    report.drop_reasons,
+                    vec![PipelineDropReason::PesAssemblerOverflow]
+                );
+                assert!(report.diagnostics.iter().any(|diagnostic| matches!(
+                    diagnostic,
+                    PipelineDiagnostic::PesAssemblerDrop {
+                        filter_id: 1,
+                        reason: PesDropReason::AllocationFailed,
+                        ..
+                    }
+                )));
+                let observed = boundary(&report).expect("確保失敗の破棄境界");
+                assert_eq!(observed.start.unwrap().input.cc, 3);
+                assert_eq!(observed.next_start.unwrap().input.cc, 4);
+                assert_eq!(observed.detected.input.cc, detected_cc);
+                assert_eq!(
+                    report
+                        .generated_events
+                        .iter()
+                        .filter(|event| matches!(
+                            event,
+                            PipelineGeneratedEvent::FilterStatus {
+                                filter_id: 1,
+                                status: crate::runtime::FilterStatusEvent::Overflow
+                            }
+                        ))
+                        .count(),
+                    1
+                );
+                assert!(!report
+                    .generated_events
+                    .iter()
+                    .any(|event| matches!(event, PipelineGeneratedEvent::PesPacketReady { .. })));
+                let recovered = feed(&packet(0x100, detected_cc + 1, true, &valid));
+                assert!(recovered.diagnostics.is_empty());
+                assert!(recovered.generated_events.iter().any(|event| matches!(event,
+                    PipelineGeneratedEvent::PesPacketReady { packet, .. } if packet.raw_bytes == valid
+                )));
+            }
+        }
+    }
+
+    #[test]
     fn old_pes_allocation_failure_preserves_next_start_boundary_and_delivery() {
-        use crate::ts_core::with_failed_next_pes_payload_reservation_for_test;
+        use crate::ts_core::{with_failed_next_pes_reservation_for_test, PesReservationForTest};
 
         for split in [false, true] {
             let mut outcomes = Vec::new();
@@ -3567,9 +3688,10 @@ mod pes_observation_tests {
                     !split,
                     if split { &valid[2..] } else { &valid },
                 );
-                let mut report = with_failed_next_pes_payload_reservation_for_test(|| {
-                    feed(&mut pipeline, 1, &tail, enabled)
-                });
+                let mut report = with_failed_next_pes_reservation_for_test(
+                    PesReservationForTest::Payload,
+                    || feed(&mut pipeline, 1, &tail, enabled),
+                );
                 let observation = report
                     .diagnostics
                     .iter_mut()

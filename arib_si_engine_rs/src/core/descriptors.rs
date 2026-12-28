@@ -642,7 +642,15 @@ fn parse_short_event(
         if satellite {
             decode_arib_string_lossy(bytes)
         } else {
-            decode_event_text(bytes, byte_count, standard_chars, usize::MAX)
+            decode_arib_string_lossy_with_limits(
+                bytes,
+                AribTextLimits {
+                    byte_count,
+                    standard_chars,
+                    omit_width_clipped_xcs_diagnostic: true,
+                    ..AribTextLimits::default()
+                },
+            )
         }
     };
     let title = record_descriptor_text_replacements(
@@ -1367,6 +1375,12 @@ fn parse_component_descriptor(
     ))
 }
 
+pub(crate) fn audio_component_fixed_length(body: &[u8]) -> Option<usize> {
+    let flags = *body.get(5)?;
+    let length = if flags & 0x80 != 0 { 12 } else { 9 };
+    (body.len() >= length).then_some(length)
+}
+
 fn parse_audio_component_descriptor(
     body: &[u8],
     out: &mut EventDescriptors,
@@ -1374,22 +1388,16 @@ fn parse_audio_component_descriptor(
     offset: usize,
     declared_length: usize,
 ) -> Result<AudioComponentDescriptor, DescriptorParseStatus> {
-    if body.len() < 9 {
-        return Err(DescriptorParseStatus::MalformedLength);
-    }
+    let cursor =
+        audio_component_fixed_length(body).ok_or(DescriptorParseStatus::MalformedLength)?;
     let flags = body[5];
     let second_language = (flags & 0x80) != 0;
-    let mut cursor = 9usize;
-    if second_language && body.len() < 12 {
-        return Err(DescriptorParseStatus::MalformedLength);
-    }
     let stream_content = body[0] & 0x0f;
     let stream_type = body[3];
     if stream_content != 2 || stream_type != 0x0f {
         return Err(DescriptorParseStatus::UnsupportedValue);
     }
     let lang2 = if second_language {
-        cursor = 12;
         Some(validated_language(&body[9..12])?)
     } else {
         None
@@ -2780,6 +2788,51 @@ mod r51_descriptor_coverage_tests {
         let mut out = vec![0x1b, b'(', b'B'];
         out.extend_from_slice(text);
         out
+    }
+
+    #[test]
+    fn terrestrial_short_event_omits_only_xcs_alternatives_that_exceed_width() {
+        for (prefix_len, title_field) in [(39, true), (79, false)] {
+            for (tail, suffix, diagnosed) in [
+                (b"\xf4".as_slice(), "A", false),
+                (b"\xf4\x9b0 f\xa2\x9b1 f".as_slice(), "A", false),
+                (b"\xf4\x9b0 f\x89\x0eB\x9b1 f".as_slice(), "AB", true),
+            ] {
+                let mut field = vec![0xa2; prefix_len];
+                field.extend_from_slice(b"\x89\x0eA\x8a");
+                field.extend_from_slice(tail);
+                let (title, text) = if title_field {
+                    (field.as_slice(), b"\x0eT".as_slice())
+                } else {
+                    (b"\x0eT".as_slice(), field.as_slice())
+                };
+                let mut body = b"jpn".to_vec();
+                body.push(title.len() as u8);
+                body.extend_from_slice(title);
+                body.push(text.len() as u8);
+                body.extend_from_slice(text);
+                let parsed = parse_event_descriptors(&descriptor(0x4d, &body), 0x7fe0);
+                let expected = format!("{}{suffix}", "あ".repeat(prefix_len));
+                if title_field {
+                    assert_eq!(parsed.title, expected);
+                    assert_eq!(parsed.description, "T");
+                } else {
+                    assert_eq!(parsed.description, expected);
+                    assert_eq!(parsed.title, "T");
+                }
+                assert_eq!(parsed.diagnostics.len(), usize::from(diagnosed));
+                if diagnosed {
+                    let diagnostic = &parsed.diagnostics[0];
+                    assert_eq!(diagnostic.descriptor_tag, 0x4d);
+                    assert!(diagnostic.message.contains("reason=unassigned_graphic"));
+                    assert!(diagnostic.message.contains(if title_field {
+                        "field=eventName"
+                    } else {
+                        "field=text"
+                    }));
+                }
+            }
+        }
     }
 
     #[test]

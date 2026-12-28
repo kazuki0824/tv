@@ -429,7 +429,7 @@ atest \
 ### 仕様カバレッジ
 
 ```text
-- provider-data JSON v1、descriptor 診断、未対応 codec 試験データは maleicacid_arib_si_engine_rs_test と MaleicacidTvInputAcceptanceTests で確認する。
+- provider-data現行JSON（Program v2 / Channel v1）、descriptor 診断、未対応 codec 試験データは maleicacid_arib_si_engine_rs_test と MaleicacidTvInputAcceptanceTests で確認する。
 - TvProvider 標準列投影、字幕トラック、視聴年齢制限、CAS 仮実装境界、設定、scan、チャンネル登録は MaleicacidTvInputAcceptanceTests の対象とする。
 - 録画・予約の確認対象は `../開発規則.md` のrelease境界から導出し、未有効化releaseでは `MaleicacidRecScopeTests` を通常gateへ含めない。
 ```

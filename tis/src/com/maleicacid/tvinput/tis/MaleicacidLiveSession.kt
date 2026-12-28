@@ -527,8 +527,14 @@ class MaleicacidLiveSession(
         if (channelUri == null) return false
         prepareSessionForTune(channelUri)
         val outcome =
-            tunerController.tuneForLive(channelUri) {
-                aribSiEngine.reset()
+            tunerController.tuneForLive(channelUri) { channel ->
+                aribSiEngine.reset(
+                    when {
+                        channel.deliverySystem == ChannelRecord.DELIVERY_SYSTEM_ISDB_T -> SiDiscoveryProfile.ISDB_T
+                        channel.satelliteBand == "110CS" -> SiDiscoveryProfile.CS110
+                        else -> SiDiscoveryProfile.BS
+                    },
+                )
                 sectionIngestController.resetForTune()
             }
         if (!outcome.success || outcome.channel == null) {
@@ -537,13 +543,6 @@ class MaleicacidLiveSession(
             return false
         }
         currentService = outcome.channel.serviceKey
-        aribSiEngine.setDiscoveryProfile(
-            when {
-                outcome.channel.deliverySystem == ChannelRecord.DELIVERY_SYSTEM_ISDB_T -> SiDiscoveryProfile.ISDB_T
-                outcome.channel.satelliteBand == "110CS" -> SiDiscoveryProfile.CS110
-                else -> SiDiscoveryProfile.BS
-            },
-        )
         currentRatingProfile = AribRatingMapper.profileForDeliverySystem(outcome.channel.deliverySystem)
         currentGeneration = outcome.generation
         tracePlaybackGate(
@@ -816,11 +815,14 @@ class MaleicacidLiveSession(
             tracePlaybackGate("INVALID_PLAYBACK_SIGNATURE")
             return false
         }
-        val stateBeforeAttempt =
-            PlaybackStartTransitions.reconcileAudioComponent(playbackState, signature) { generation ->
-                tunerController.refreshEquivalentAudioComponent(selection, generation)
-            }
-        playbackState = stateBeforeAttempt
+        val audioUpdateCandidate = PlaybackStartTransitions.audioComponentUpdateCandidate(playbackState, signature)
+        val updateGeneration = audioUpdateCandidate?.let(PlaybackStartTransitions::pipelineGeneration)
+        if (audioUpdateCandidate != null && updateGeneration != null &&
+            tunerController.refreshEquivalentAudioComponent(selection, updateGeneration)
+        ) {
+            playbackState = audioUpdateCandidate
+        }
+        val stateBeforeAttempt = playbackState
         if (!PlaybackStartTransitions.shouldAttempt(stateBeforeAttempt, signature)) {
             tracePlaybackGate("START_SKIPPED state=$stateBeforeAttempt")
             if (stateBeforeAttempt is PlaybackStartState.Started ||
@@ -1669,9 +1671,11 @@ class MaleicacidLiveSession(
 
             ContentAccessDecision.Allow -> {
                 notifyAllowedContent(unblockResponse)
-                latestService?.let { service ->
-                    playbackState = PlaybackStartTransitions.allowRetry(playbackState)
-                    maybeStartPlayback(service)
+                if (playbackRetryTask == null) {
+                    latestService?.let { service ->
+                        playbackState = PlaybackStartTransitions.allowRetry(playbackState)
+                        maybeStartPlayback(service)
+                    }
                 }
             }
 

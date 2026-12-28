@@ -120,7 +120,8 @@ impl LnbRuntime {
         self.public_voltage_requested.is_some()
     }
 
-    pub fn has_confirmed_public_voltage(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn has_confirmed_public_voltage(&self) -> bool {
         self.state == LnbRuntimeState::Open
             && self.public_voltage_requested == Some(self.registry_state.voltage)
     }

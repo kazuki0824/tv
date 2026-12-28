@@ -320,6 +320,12 @@ class PlaybackPipeline(
         }
     }
 
+    private sealed interface MediaSampleResult {
+        data object InputLost : MediaSampleResult
+
+        data object ContractRejected : MediaSampleResult
+    }
+
     private data class MediaSample(
         val event: MediaEvent,
         val block: MediaCodec.LinearBlock,
@@ -327,7 +333,7 @@ class PlaybackPipeline(
         val size: Int,
         val presentationTimeUs: Long,
         val isAudio: Boolean,
-    ) {
+    ) : MediaSampleResult {
         // キューの寿命に閉じた映像診断。開始時刻だけをworkerから完了前のownerへ公開する。
         var pendingSinceNs = 0L
             private set
@@ -1007,11 +1013,15 @@ class PlaybackPipeline(
     private fun sameDecoderInput(
         previous: AribElementaryStream?,
         next: AribElementaryStream?,
+    ): Boolean = previous?.elementaryPid == next?.elementaryPid && sameDecoderConfiguration(previous, next)
+
+    private fun sameDecoderConfiguration(
+        previous: AribElementaryStream?,
+        next: AribElementaryStream?,
     ): Boolean {
         val previousConfiguration = previous?.let { DecoderConfigurationIdentity.from(it) }
         val nextConfiguration = next?.let { DecoderConfigurationIdentity.from(it) }
-        return previous?.elementaryPid == next?.elementaryPid && previous?.streamType == next?.streamType &&
-            previousConfiguration == nextConfiguration
+        return previous?.streamType == next?.streamType && previousConfiguration == nextConfiguration
     }
 
     fun switchAudio(
@@ -1039,10 +1049,9 @@ class PlaybackPipeline(
         val previous = activeSelection
         val sameVideoClock =
             previous != null && previous.serviceKey == selection.serviceKey &&
-                previous.pcrPid == selection.pcrPid && previous.video == selection.video
+                previous.pcrPid == selection.pcrPid && sameDecoderInput(previous.video, selection.video)
         val sameAudioCodec =
-            previous?.audio?.streamType == audio.streamType &&
-                previous.audio.codecFacts == audio.codecFacts && previous.dualMonoPresentation == selection.dualMonoPresentation
+            sameDecoderConfiguration(previous?.audio, audio) && previous?.dualMonoPresentation == selection.dualMonoPresentation
         val sameAudioFormat =
             sameAudioCodec && previous?.audioChannelConfiguration == selection.audioChannelConfiguration &&
                 previous?.audioDualMono == selection.audioDualMono
@@ -1059,6 +1068,8 @@ class PlaybackPipeline(
                 closeFilter(oldFilter)
                 resourceCleanup.requireComplete()
                 createAndStartAvFilter(tuner, audio, isAudio = true).getOrThrow()
+                // 新しい実入力の最初のPTSは現在の共有基準へjoinする。映像と共有基準は維持する。
+                ptsEpochCoordinator.resetTrack(PtsTrack.AUDIO)
                 // 開始成功した実入力と同時に選択を確定する。失敗時は同じ選択から再取得できる。
                 activeSelection = selection.copy(subtitle = previous?.subtitle, superimpose = previous?.superimpose)
                 AudioSwitchResult(true, listOf("AUDIO_PID_SWITCHED_VIDEO_PRESERVED"))
@@ -1094,20 +1105,20 @@ class PlaybackPipeline(
     ): Result<Filter> =
         runCatching {
             val pid = stream.elementaryPid
-            val pidValue = pid.value
-            val subtype = if (isAudio) Filter.SUBTYPE_AUDIO else Filter.SUBTYPE_VIDEO
             val filterGeneration = playbackGeneration
-            val targetAudioDecoder = audioDecoder
-            val targetVideoDecoder = videoDecoder
+            val target = if (isAudio) audioDecoder else videoDecoder
             val pendingCapacityLoss = AtomicLong(-1L)
             val isHevcVideo = !isAudio && stream.streamType == VideoCodecKind.HEVC.streamType
             val isMpeg2Video = !isAudio && stream.streamType == VideoCodecKind.MPEG2.streamType
-            val fenceOnCapacityLoss = isHevcVideo || isMpeg2Video
+            val isMpegAudio =
+                isAudio && AudioCodecKind.fromStreamType(stream.streamType)?.mime == MediaFormat.MIMETYPE_AUDIO_MPEG
+            val resetHeaderOnLoss = isMpeg2Video || isMpegAudio
+            val fenceOnCapacityLoss = isHevcVideo || resetHeaderOnLoss
             // MediaEventは個別に解放できる。flush実行中は閉じ、成功後だけ次の受付へ進む。
             val inputIdentity = AtomicReference(Any())
             // 同じ入力世代で重複するOVERFLOW通知は、次の有効sampleまで一度のflushへ集約する。
             val overflowRecoveryActive = AtomicBoolean(false)
-            (if (isAudio) targetAudioDecoder else targetVideoDecoder)?.onInputAccepted = {
+            target?.onInputAccepted = {
                 overflowRecoveryActive.set(false)
             }
 
@@ -1116,25 +1127,25 @@ class PlaybackPipeline(
                 acceptedIdentity: Any?,
             ) {
                 val rejectedAt = SystemClock.elapsedRealtime()
-                // HEVCは既存の停止を維持。MPEG-2は旧受付だけを失効させ、ownerの探査リセット完了まで受付を止める。
+                // HEVCは既存の停止を維持。MPEG-2 Video / MPEG Audioは旧受付を失効させ、ownerの探査リセット完了まで受付を止める。
                 if (isHevcVideo) inputIdentity.set(null)
-                if (isMpeg2Video && inputIdentity.get() !== acceptedIdentity) return
+                if (resetHeaderOnLoss && inputIdentity.get() !== acceptedIdentity) return
                 if (!pendingCapacityLoss.compareAndSet(-1L, rejectedAt)) return
-                if (isMpeg2Video) inputIdentity.compareAndSet(acceptedIdentity, Any())
+                if (resetHeaderOnLoss) inputIdentity.compareAndSet(acceptedIdentity, Any())
                 enqueuePlaybackControl {
                     if (isHevcVideo) inputIdentity.set(null)
                     val firstRejectedAt =
-                        if (isMpeg2Video) pendingCapacityLoss.get() else pendingCapacityLoss.getAndSet(-1L)
+                        if (resetHeaderOnLoss) pendingCapacityLoss.get() else pendingCapacityLoss.getAndSet(-1L)
                     try {
                         val current =
                             filterGeneration == playbackGeneration && !released.get() &&
                                 (if (isAudio) audioFilter else videoFilter) === source
                         if (current) {
-                            (if (isAudio) targetAudioDecoder else targetVideoDecoder)
+                            target
                                 ?.inputAdmissionRejected(firstRejectedAt)
                         }
                     } finally {
-                        if (isMpeg2Video) pendingCapacityLoss.set(-1L)
+                        if (resetHeaderOnLoss) pendingCapacityLoss.set(-1L)
                     }
                 }
             }
@@ -1145,7 +1156,7 @@ class PlaybackPipeline(
             val filter =
                 tuner.openFilter(
                     Filter.TYPE_TS,
-                    subtype,
+                    if (isAudio) Filter.SUBTYPE_AUDIO else Filter.SUBTYPE_VIDEO,
                     AV_FILTER_BUFFER_BYTES,
                     filterCallbackExecutor,
                     object : FilterCallback {
@@ -1173,11 +1184,10 @@ class PlaybackPipeline(
                                             val event = events[nextEvent++]
                                             if (event is RestartEvent) {
                                                 if (inputIsCurrent()) {
-                                                    val target = if (isAudio) targetAudioDecoder else targetVideoDecoder
                                                     if (target?.hasConfiguredCodec() == true) {
                                                         stopAfterCompressedInputLoss(
                                                             filterGeneration,
-                                                            "RESTART_EVENT isAudio=$isAudio pid=$pidValue",
+                                                            "RESTART_EVENT isAudio=$isAudio pid=${pid.value}",
                                                         )
                                                     } else {
                                                         target?.discardPendingInput()
@@ -1201,15 +1211,23 @@ class PlaybackPipeline(
                                                                 throw error
                                                             }
                                                             Log.w(LogTags.TIS, "HEVC MediaEvent materialize に失敗しました", error)
-                                                            null
+                                                            MediaSampleResult.InputLost
                                                         }
-                                                if (sample == null) {
+                                                if (sample !is MediaSample) {
                                                     if (event.dataLength > 0L && inputIsCurrent()) {
-                                                        if (isHevcVideo) {
+                                                        if (sample == MediaSampleResult.InputLost &&
+                                                            target?.hasConfiguredCodec() == true
+                                                        ) {
                                                             inputIdentity.set(null)
-                                                            targetVideoDecoder?.failHevcInputLoss("MEDIA_EVENT_MATERIALIZATION_FAILED")
-                                                        } else if (isMpeg2Video) {
-                                                            targetVideoDecoder?.discardUnconfiguredMpeg2Input()
+                                                            stopAfterCompressedInputLoss(
+                                                                filterGeneration,
+                                                                "MEDIA_EVENT_MATERIALIZATION_FAILED isAudio=$isAudio pid=${pid.value}",
+                                                            )
+                                                        } else if (isHevcVideo) {
+                                                            inputIdentity.set(null)
+                                                            target?.failHevcInputLoss("MEDIA_EVENT_MATERIALIZATION_FAILED")
+                                                        } else if (isMpeg2Video || (isMpegAudio && sample == MediaSampleResult.InputLost)) {
+                                                            target?.discardUnconfiguredHeaderInput()
                                                         }
                                                     }
                                                     continue
@@ -1217,10 +1235,10 @@ class PlaybackPipeline(
                                                 materializedSample = sample
                                                 if (!inputIsCurrent()) continue
                                                 dataPathProgress.record(PlaybackDataPathProgress.Stage.VALID_SAMPLE, isAudio)
-                                                val target = (if (isAudio) targetAudioDecoder else targetVideoDecoder) ?: continue
+                                                val decoder = target ?: continue
                                                 // queueは受理・拒否とも入力を所有し、自身の失敗時にも解放を保持する。
                                                 decoderOwnsEvent = true
-                                                target.queue(sample)
+                                                decoder.queue(sample)
                                             } finally {
                                                 if (!decoderOwnsEvent) {
                                                     val pending = materializedSample
@@ -1236,7 +1254,9 @@ class PlaybackPipeline(
                                         }
                                     }
                                 }.onFailure { error ->
-                                    if (isMpeg2Video) targetVideoDecoder?.discardUnconfiguredMpeg2Input()
+                                    if (resetHeaderOnLoss) {
+                                        target?.discardUnconfiguredHeaderInput()
+                                    }
                                     if (isAudio) {
                                         logAudioUnavailable(PlaybackUnavailableReason.AUDIO_UNAVAILABLE, error.message.orEmpty())
                                     } else {
@@ -1267,11 +1287,10 @@ class PlaybackPipeline(
                                 )
                                 dataPathProgress.record(PlaybackDataPathProgress.Stage.OVERFLOW, isAudio)
                                 inputIdentity.set(null)
-                                val target = if (isAudio) targetAudioDecoder else targetVideoDecoder
                                 if (target?.hasConfiguredCodec() == true) {
                                     stopAfterCompressedInputLoss(
                                         filterGeneration,
-                                        "FILTER_OVERFLOW isAudio=$isAudio pid=$pidValue status=$status",
+                                        "FILTER_OVERFLOW isAudio=$isAudio pid=${pid.value} status=$status",
                                     )
                                     return@enqueuePlaybackControl
                                 }
@@ -1306,7 +1325,7 @@ class PlaybackPipeline(
                     val config =
                         TsFilterConfiguration
                             .builder()
-                            .setTpid(pidValue)
+                            .setTpid(pid.value)
                             .setSettings(settingsBuilder.build())
                             .build()
                     val configureResult = filter.configure(config)
@@ -2049,33 +2068,38 @@ class PlaybackPipeline(
         }
     }
 
-    // 入力・資源寿命を保ちながら、既存の入力拒否を発生点で返す。
-    @Suppress("LongMethod", "MaxLineLength", "ReturnCount", "CyclomaticComplexMethod")
+    // 入力・資源寿命を保ちながら、既存の入力拒否を発生点で返す。SDKの取得例外は型を限定せず取得箇所で扱う。
+    @Suppress("LongMethod", "MaxLineLength", "ReturnCount", "CyclomaticComplexMethod", "TooGenericExceptionCaught")
     private fun sampleFromEvent(
         event: MediaEvent,
         isAudio: Boolean,
-    ): MediaSample? {
+    ): MediaSampleResult {
         val offset = event.offset
         val length = event.dataLength
         val rangeDecision = mediaEventBoundsDecision(offset, length, Long.MAX_VALUE)
         if (rangeDecision == MediaEventBoundsDecision.MALFORMED) {
             malformedSamplesDropped++
             Log.w(LogTags.TIS, "MediaEvent の offset/length が不正なため破棄します offset=$offset length=$length malformed=$malformedSamplesDropped")
-            return null
+            return MediaSampleResult.InputLost
         }
         if (rangeDecision == MediaEventBoundsDecision.OVERSIZED) {
             oversizedSamplesDropped++
             Log.w(LogTags.TIS, "MediaEvent range をblock modelのInt範囲へ安全にnarrowできません offset=$offset length=$length")
-            return null
+            return MediaSampleResult.InputLost
         }
         if (event.isSecureMemory) {
             rejectSecureMediaEvent(isAudio)
-            return null
+            return MediaSampleResult.ContractRejected
         }
         val block =
-            event.linearBlock ?: run {
+            try {
+                event.linearBlock
+            } catch (error: RuntimeException) {
+                Log.w(LogTags.TIS, "MediaEvent LinearBlock の取得に失敗しました", error)
+                null
+            } ?: run {
                 dataPathProgress.record(PlaybackDataPathProgress.Stage.MISSING_LINEAR_BLOCK, isAudio)
-                return null
+                return MediaSampleResult.InputLost
             }
         var transferred = false
         try {
@@ -2087,11 +2111,11 @@ class PlaybackPipeline(
                         .capacity()
                         .toLong()
                 }.onFailure { Log.w(LogTags.TIS, "MediaEvent LinearBlock の map に失敗しました", it) }
-                    .getOrNull() ?: return null
+                    .getOrNull() ?: return MediaSampleResult.InputLost
             if (mediaEventBoundsDecision(offset, length, capacity) == MediaEventBoundsDecision.OUT_OF_BOUNDS) {
                 malformedSamplesDropped++
                 Log.w(LogTags.TIS, "MediaEvent が LinearBlock 範囲外です offset=$offset length=$length capacity=$capacity")
-                return null
+                return MediaSampleResult.InputLost
             }
             val rawPts = event.pts
             if (!isAuthoritativePtsValid(rawPts)) {
@@ -2105,7 +2129,7 @@ class PlaybackPipeline(
                 } else {
                     emitUnavailable(PlaybackUnavailableReason.INVALID_MEDIA_TIMESTAMP, detail)
                 }
-                return null
+                return MediaSampleResult.ContractRejected
             }
             val track = if (isAudio) PtsTrack.AUDIO else PtsTrack.VIDEO
             val presentationTimeUs = ptsEpochCoordinator.normalize(track, rawPts)
@@ -2222,7 +2246,7 @@ class PlaybackPipeline(
                     } else if (configurationProbeKind == CodecHeaderProbe.Kind.HEVC) {
                         failHevcInputLoss("SAMPLE_TOO_LARGE size=${sample.size}")
                     } else {
-                        discardUnconfiguredMpeg2Input()
+                        discardUnconfiguredHeaderInput()
                     }
                     return
                 }
@@ -2277,7 +2301,7 @@ class PlaybackPipeline(
                 failHevcInputLoss(detail)
                 return
             }
-            discardUnconfiguredMpeg2Input()
+            discardUnconfiguredHeaderInput()
             val nowMs = SystemClock.elapsedRealtime()
             val startedAtMs = backpressureStartedAtMs ?: nowMs.also { backpressureStartedAtMs = it }
             val deadlineMs =
@@ -2887,7 +2911,7 @@ class PlaybackPipeline(
                 failHevcInputLoss("OWNER_INPUT_FULL rejectedAtMs=$rejectedAtMs")
                 return
             }
-            discardUnconfiguredMpeg2Input()
+            discardUnconfiguredHeaderInput()
             val nowMs = SystemClock.elapsedRealtime()
             val startedAtMs = backpressureStartedAtMs ?: rejectedAtMs.also { backpressureStartedAtMs = it }
             val deadlineMs =
@@ -2905,9 +2929,14 @@ class PlaybackPipeline(
 
         fun hasConfiguredCodec(): Boolean = codec != null
 
-        // 実入力を失った時点で未構成MPEG-2の連続末尾は再利用できない。
-        fun discardUnconfiguredMpeg2Input() {
-            if (codec == null && configurationProbeKind == CodecHeaderProbe.Kind.MPEG2_VIDEO) {
+        // 実入力を失った時点で未構成MPEG-2 Video / MPEG Audioの連続末尾は再利用できない。
+        fun discardUnconfiguredHeaderInput() {
+            if (codec == null &&
+                (
+                    configurationProbeKind == CodecHeaderProbe.Kind.MPEG2_VIDEO ||
+                        configurationProbeKind == CodecHeaderProbe.Kind.MPEG_AUDIO
+                )
+            ) {
                 clearPending()
                 configurationProbe.reset()
             }
@@ -3662,6 +3691,10 @@ class PlaybackPipeline(
         fun reset() {
             tracks.clear()
             sharedReference = null
+        }
+
+        fun resetTrack(track: PtsTrack) {
+            tracks.remove(track)
         }
 
         // この処理の規格値・ビット幅・単位換算・固定上限をリテラルのまま照合できる形に保つ。

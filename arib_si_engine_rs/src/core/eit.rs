@@ -541,11 +541,11 @@ mod eit_scope_contract_tests {
         for (is_title, limit) in [(true, 40), (false, 80)] {
             for outside in [0xa3, 0xa4] {
                 for (mut text, visible, expected_prefix) in [
-                    (b"?M".repeat(limit - 1), "あ", "f49b302066a2"),
+                    (b"?M".repeat(limit - 1), "あ", Some("f49b302066a2")),
                     (
                         [vec![0xa2; limit - 1], b"\x89\x0eA\x8a\x0f".to_vec()].concat(),
                         "A",
-                        "f49b302066",
+                        None,
                     ),
                 ] {
                     text.extend_from_slice(b"\xf4\x9b0 f");
@@ -564,12 +564,16 @@ mod eit_scope_contract_tests {
                     let [event] = &parse_eit_section_facts(H_EIT_PID, &section).events[..] else {
                         panic!("番組情報は1件");
                     };
-                    let [diagnostic] = event.descriptors.diagnostics.as_slice() else {
-                        panic!("未割当の診断は1件");
-                    };
-                    assert!(diagnostic
-                        .message
-                        .contains(&format!("input_prefix_hex:{expected_prefix} code:GR")));
+                    if let Some(expected_prefix) = expected_prefix {
+                        let [diagnostic] = event.descriptors.diagnostics.as_slice() else {
+                            panic!("表示された代替の未割当診断は1件");
+                        };
+                        assert!(diagnostic
+                            .message
+                            .contains(&format!("input_prefix_hex:{expected_prefix} code:GR")));
+                    } else {
+                        assert!(event.descriptors.diagnostics.is_empty());
+                    }
                     let fields = event_provider_fields(&event.descriptors);
                     let decoded = if is_title {
                         fields.title
@@ -739,6 +743,51 @@ mod eit_scope_contract_tests {
                 let decoded = decode(&wire);
                 assert_eq!(decoded.unknown_extended_language, unknown_language);
                 assert_eq!(decoded.extended_items.len(), expected_count);
+            }
+        }
+    }
+
+    #[test]
+    fn extended_item_internal_length_is_structural_but_missing_continuation_is_not() {
+        use crate::{descriptors::extended_item, eit_instances::EitInstances};
+        use std::time::Instant;
+        let english = extended_item(0, b"eng", b"\x0eA", b"\x0eB");
+        let missing = extended_item(0, b"jpn", b"", b"\x0eC");
+        let mut broken = extended_item(0, b"jpn", b"\x0eA", b"\x0eB");
+        broken[10] = 3; // item_length: 2 -> 3, 外枠・項目領域長・text_length は変更しない。
+        for onid in [4, 0x7fe0] {
+            for (japanese, expected_safe) in [(&broken, false), (&missing, true)] {
+                for order in [[japanese, &english], [&english, japanese]] {
+                    let descriptors = [order[0].as_slice(), order[1].as_slice()].concat();
+                    let mut section = extended_event_section(onid, &descriptors);
+                    section.truncate(section.len() - 4);
+                    let mut next = extended_event_section(onid, b"\x4d\x07jpn\x02\x0eD\x00");
+                    next[14..16].copy_from_slice(&[0x12, 0x35]);
+                    section.extend_from_slice(&next[14..next.len() - 4]);
+                    let section_length = 0xf000 | (section.len() as u16 + 1);
+                    section[1..3].copy_from_slice(&section_length.to_be_bytes());
+                    section.extend_from_slice(&crc32_mpeg(&section).to_be_bytes());
+                    let facts = parse_eit_section_facts(H_EIT_PID, &section);
+                    assert_eq!(facts.events.len(), 2);
+                    assert_eq!(
+                        facts.events[0].descriptors.extended_items[0].language_code,
+                        "eng"
+                    );
+                    assert_eq!(facts.events[1].descriptors.title, "D");
+                    assert_eq!(
+                        facts.events[0]
+                            .diagnostics
+                            .iter()
+                            .any(|d| d.parse_status == DescriptorParseStatus::MalformedLength),
+                        !expected_safe
+                    );
+                    let mut store = EitInstances::default();
+                    store.ingest_at(H_EIT_PID, &section, Instant::now(), 0);
+                    assert_eq!(
+                        store.states()[0].safe_sections,
+                        if expected_safe { vec![0] } else { vec![] }
+                    );
+                }
             }
         }
     }

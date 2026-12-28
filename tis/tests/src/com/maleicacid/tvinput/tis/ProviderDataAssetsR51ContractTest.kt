@@ -61,21 +61,23 @@ class ProviderDataAssetsR51ContractTest {
                 .put("diagnosticsDroppedCount", 0)
                 .put("errorCode", "INVALID")
                 .put("errorMessage", "invalid input")
-        check((bridge.parseResult(failure.toString()) as com.maleicacid.tvinput.aribsi.ProviderDataBridge.Failure).errorCode == "INVALID")
+        check(
+            (bridge.parseResult(failure.toString(), 1) as com.maleicacid.tvinput.aribsi.ProviderDataBridge.Failure).errorCode == "INVALID",
+        )
         failure.put("bytes", "{}")
         check(
-            (bridge.parseResult(failure.toString()) as com.maleicacid.tvinput.aribsi.ProviderDataBridge.Failure).errorCode ==
+            (bridge.parseResult(failure.toString(), 1) as com.maleicacid.tvinput.aribsi.ProviderDataBridge.Failure).errorCode ==
                 "PROVIDER_DATA_RESULT_INVALID",
         )
         failure.put("bytes", "").put("unknown", 1)
         check(
-            (bridge.parseResult(failure.toString()) as com.maleicacid.tvinput.aribsi.ProviderDataBridge.Failure).errorCode ==
+            (bridge.parseResult(failure.toString(), 1) as com.maleicacid.tvinput.aribsi.ProviderDataBridge.Failure).errorCode ==
                 "PROVIDER_DATA_RESULT_INVALID",
         )
     }
 
     @Test fun sharedBoundaryCorpusAgreesThroughTheProductionJniBridge() {
-        val cases = org.json.JSONArray(assetText("provider_data_boundary_v1/cases.json"))
+        val cases = org.json.JSONArray(assetText("provider_data_boundary/cases.json"))
         for (index in 0 until cases.length()) {
             val case = cases.getJSONObject(index)
             val data = case.getString("data")
@@ -106,11 +108,11 @@ class ProviderDataAssetsR51ContractTest {
         }
     }
 
-    @Test fun minimalProviderDataFixtureKeepsProgramProviderDataV1Shape() {
+    @Test fun minimalProviderDataFixtureKeepsProgramProviderDataV2Shape() {
         val providerData = providerDataAsset("minimal_clear_program.json")
 
         check(providerData.getString("schema") == "maleicacid.tv.program")
-        check(providerData.getInt("schemaVersion") == 1)
+        check(providerData.getInt("schemaVersion") == 2)
         check(providerData.getJSONObject("programKey").getString("kind") == "arib-event-v1")
         check(providerData.getJSONObject("programKey").getInt("serviceId") == 101)
         check(!providerData.has("serviceKey"))
@@ -158,7 +160,7 @@ class ProviderDataAssetsR51ContractTest {
         check(!diagnostic.has("diagnostics"))
     }
 
-    private fun providerDataAsset(name: String): JSONObject = JSONObject(assetText("program_provider_data_v1/$name"))
+    private fun providerDataAsset(name: String): JSONObject = JSONObject(assetText("program_provider_data_v2/$name"))
 
     private fun assetText(path: String): String {
         val hostAssets = System.getProperty("maleicacid.tis.testAssetsRoot")

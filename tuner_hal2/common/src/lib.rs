@@ -542,6 +542,7 @@ pub enum HalInvalidStateKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HalInternalKind {
     InvariantViolation,
+    WorkerPanicOrJoinFailure,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

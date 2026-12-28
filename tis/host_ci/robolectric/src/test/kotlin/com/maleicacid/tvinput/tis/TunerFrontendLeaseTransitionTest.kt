@@ -974,6 +974,7 @@ class TunerFrontendLeaseTransitionTest {
 
         var closes = 0
         var rejectClose = false
+        var stopResult = Tuner.RESULT_SUCCESS
         var onClose: (() -> Unit)? = null
         private val pending = ArrayDeque<Byte>()
 
@@ -1000,7 +1001,7 @@ class TunerFrontendLeaseTransitionTest {
         }
 
         @Implementation
-        fun nativeStopFilter(): Int = Tuner.RESULT_SUCCESS
+        fun nativeStopFilter(): Int = stopResult
 
         var afterRead: ((ByteArray, Int) -> Unit)? = null
 

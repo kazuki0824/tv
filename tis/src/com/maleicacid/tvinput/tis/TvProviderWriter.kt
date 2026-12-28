@@ -26,8 +26,13 @@ import java.util.concurrent.TimeUnit
 class TvProviderWriter private constructor(
     private val inputId: String,
     private val channelStore: ChannelStore,
+    private val programWriteAllowed: () -> Boolean = { true },
 ) {
-    constructor(context: Context, inputId: String) : this(inputId, AndroidTvProviderChannelStore(context, inputId))
+    constructor(
+        context: Context,
+        inputId: String,
+        programWriteAllowed: () -> Boolean = { true },
+    ) : this(inputId, AndroidTvProviderChannelStore(context, inputId, programWriteAllowed), programWriteAllowed)
 
     constructor(
         inputId: String,
@@ -69,6 +74,17 @@ class TvProviderWriter private constructor(
         val endTimeMillis: Long,
         val values: ContentValues? = null,
         val sourceTableId: Int = -1,
+    )
+
+    data class InvalidProgramRow(
+        val programId: Long,
+        val eventId: Int,
+        val startTimeMillis: Long,
+    )
+
+    data class ExistingProgramIndex(
+        val entries: Map<String, List<ExistingProgramIndexEntry>> = emptyMap(),
+        val invalidRows: List<InvalidProgramRow> = emptyList(),
     )
 
     data class ProgramUpsertRequest(
@@ -115,7 +131,7 @@ class TvProviderWriter private constructor(
             channelId: Long,
             windowStartMs: Long,
             windowEndMs: Long,
-        ): Result<Map<String, List<ExistingProgramIndexEntry>>> =
+        ): Result<ExistingProgramIndex> =
             Result.failure(
                 UnsupportedOperationException(
                     "この store は時刻付き program index に対応しません",
@@ -145,6 +161,9 @@ class TvProviderWriter private constructor(
             windowStartMs: Long,
             windowEndMs: Long,
         ): Result<Int> = Result.failure(UnsupportedOperationException("この store はobsolete program削除に対応しません"))
+
+        fun deleteReplacedInvalidPrograms(programIds: Set<Long>): Result<Int> =
+            Result.failure(UnsupportedOperationException("この store は形式不適合Program置換に対応しません"))
 
         fun listExistingChannels(): Result<List<ChannelRecord>> = Result.failure(UnsupportedOperationException("未実装です"))
     }
@@ -435,6 +454,7 @@ class TvProviderWriter private constructor(
         val succeededActualPfServiceKeys = linkedSetOf<ServiceKey>()
         val storedActualScheduleServiceKeys = linkedSetOf<ServiceKey>()
         publication.services.forEach { service ->
+            if (!programWriteAllowed()) return@forEach
             val serviceStartedAtNs = System.nanoTime()
             val serviceKey = service.serviceKey
             val channelId = service.channelId
@@ -452,9 +472,9 @@ class TvProviderWriter private constructor(
                 // 完成した空EITでも区間を捏造しない。所有channelとProgram問い合わせだけを確認し、既存行を保持する。
             }
             val sortedPrograms = service.programs.sortedBy { it.first.startTimeMillis }
-            val existingPrograms: Map<String, List<ExistingProgramIndexEntry>>? =
+            val existingIndex: ExistingProgramIndex? =
                 if (sortedPrograms.isEmpty()) {
-                    emptyMap()
+                    ExistingProgramIndex()
                 } else {
                     val guardStart =
                         sortedPrograms.minOf { (program, _) ->
@@ -480,7 +500,11 @@ class TvProviderWriter private constructor(
                         indexResult.getOrThrow()
                     }
                 }
-            if (existingPrograms != null) {
+            if (existingIndex != null) {
+                val existingPrograms = existingIndex.entries
+                val invalidRowsByOccurrence = existingIndex.invalidRows.groupBy { it.eventId to it.startTimeMillis }
+                val replacedInvalidIds = linkedSetOf<Long>()
+
                 data class PendingWrite(
                     val values: ContentValues,
                     val existingId: Long?,
@@ -565,6 +589,13 @@ class TvProviderWriter private constructor(
                                 }
                         val extendedSchedule = EpgSectionPolicy.isExtendedSchedule(program.source.tableId)
                         val detailOnly = blocked || extendedSchedule
+                        val invalidDetailTarget =
+                            detailOnly && sameOccurrence == null &&
+                                invalidRowsByOccurrence[program.eventId to program.startTimeMillis].orEmpty().isNotEmpty()
+                        if (invalidDetailTarget) {
+                            allProgramsStored = false
+                            return@mapNotNull null
+                        }
                         if (blocked) allProgramsStored = false
                         val missingDetailTarget = sameOccurrence == null && (blocked || existingEntry != null)
                         val mayRemoveDetails = sameOccurrence != null && (extendedSchedule || program.observedScheduleDetails.isNotEmpty())
@@ -612,6 +643,13 @@ class TvProviderWriter private constructor(
                         if (!blocked && program.source.tableId == EpgSectionPolicy.SCHEDULE_ACTUAL_FIRST) {
                             confirmedActualScheduleRows++
                         }
+                        // 現行EITが確定した同一event ID・開始時刻の基本行だけを置換する。
+                        // 形式不適合行のBLOB・列値を現行の番組情報として再利用しない。
+                        if (!detailOnly) {
+                            invalidRowsByOccurrence[program.eventId to program.startTimeMillis]
+                                .orEmpty()
+                                .forEach { replacedInvalidIds += it.programId }
+                        }
                         // Provider通知後も実際の保存値が同じなら再書込みせず、自己通知の連鎖を止める。
                         if (existingEntry?.values?.let { programValuesMatch(writeValues, it) } == true) {
                             skippedUnchanged++
@@ -619,7 +657,7 @@ class TvProviderWriter private constructor(
                         }
                         PendingWrite(writeValues, existingEntry?.programId)
                     }
-                if (failures.size == failureCountBeforeService) {
+                if (programWriteAllowed() && failures.size == failureCountBeforeService) {
                     val batchStartedAtNs = System.nanoTime()
                     val batch =
                         channelStore.upsertProgramsBatch(
@@ -661,7 +699,7 @@ class TvProviderWriter private constructor(
                                     genreTargets[programId] = write.values
                                 }
                             }
-                            if (genreTargets.isNotEmpty()) {
+                            if (genreTargets.isNotEmpty() && programWriteAllowed()) {
                                 val readback = channelStore.readCanonicalGenres(channelId, genreTargets.keys)
                                 genreTargets.forEach { (programId, values) ->
                                     val directlySet = values.getAsString(TvContract.Programs.COLUMN_CANONICAL_GENRE)
@@ -678,9 +716,19 @@ class TvProviderWriter private constructor(
                         }
                     }
                 }
+                val replacementReady = !preparationFailed && failures.size == failureCountBeforeService
+                if (programWriteAllowed() && replacementReady && replacedInvalidIds.isNotEmpty()) {
+                    val result = channelStore.deleteReplacedInvalidPrograms(replacedInvalidIds)
+                    if (result.isFailure) {
+                        failures += Diagnostic(serviceKey, "program-replace-invalid", result.exceptionOrNull()?.message.orEmpty())
+                    } else {
+                        deleted += result.getOrThrow()
+                    }
+                }
             }
             if (!preparationFailed && failures.size == failureCountBeforeService) {
-                serviceWindows.filter { it.deletionAuthoritative }.forEach { window ->
+                serviceWindows.filter { it.deletionAuthoritative }.forEach windowLoop@{ window ->
+                    if (!programWriteAllowed()) return@windowLoop
                     val deleteResult =
                         channelStore.deleteObsoletePrograms(
                             channelId,
@@ -695,7 +743,7 @@ class TvProviderWriter private constructor(
                     }
                 }
             }
-            if (!preparationFailed && failures.size == failureCountBeforeService) {
+            if (programWriteAllowed() && !preparationFailed && failures.size == failureCountBeforeService) {
                 if (allProgramsStored) succeededServiceKeys += serviceKey
                 if (confirmedActualScheduleRows > 0 &&
                     confirmedActualScheduleRows ==
@@ -1110,6 +1158,7 @@ class TvProviderWriter private constructor(
     private class AndroidTvProviderChannelStore(
         private val context: Context,
         private val inputId: String,
+        private val programWriteAllowed: () -> Boolean,
     ) : ChannelStore {
         private companion object {
             const val CHANNEL_ID_COLUMN_INDEX = 0
@@ -1327,7 +1376,7 @@ class TvProviderWriter private constructor(
             channelId: Long,
             windowStartMs: Long,
             windowEndMs: Long,
-        ): Result<Map<String, List<ExistingProgramIndexEntry>>> =
+        ): Result<ExistingProgramIndex> =
             runCatching {
                 val projection =
                     (
@@ -1349,39 +1398,48 @@ class TvProviderWriter private constructor(
                         "${TvContract.Programs._ID} DESC",
                     ) ?: error("TvProvider program index queryがnull cursorを返しました")
                 val out = linkedMapOf<String, MutableList<ExistingProgramIndexEntry>>()
+                val invalidRows = mutableListOf<InvalidProgramRow>()
                 cursor.use { rows ->
                     val ownerIndex = rows.getColumnIndexOrThrow(TvContract.Programs.COLUMN_PACKAGE_NAME)
+                    val eventIdIndex = rows.getColumnIndexOrThrow(TvContract.Programs.COLUMN_EVENT_ID)
                     while (rows.moveToNext()) {
-                        val key =
-                            if (rows.getString(ownerIndex) == context.packageName) {
-                                val data = providerDataBytes(rows, PROGRAM_PROVIDER_DATA_COLUMN_INDEX)
-                                ProviderDataBridge.extractProgramKeyResult(data)
-                            } else {
-                                null
+                        if (rows.getString(ownerIndex) != context.packageName) continue
+                        val data = providerDataBytes(rows, PROGRAM_PROVIDER_DATA_COLUMN_INDEX)
+                        val key = ProviderDataBridge.extractProgramKeyResult(data)
+                        if (key == null) {
+                            if (!rows.isNull(eventIdIndex) && !rows.isNull(PROGRAM_START_TIME_COLUMN_INDEX)) {
+                                invalidRows +=
+                                    InvalidProgramRow(
+                                        rows.getLong(PROGRAM_ID_COLUMN_INDEX),
+                                        rows.getInt(eventIdIndex),
+                                        rows.getLong(PROGRAM_START_TIME_COLUMN_INDEX),
+                                    )
                             }
-                        if (key == null) continue
-                        val hasDefinedTiming =
-                            !rows.isNull(PROGRAM_START_TIME_COLUMN_INDEX) &&
-                                !rows.isNull(PROGRAM_END_TIME_COLUMN_INDEX)
-                        check(hasDefinedTiming) {
-                            "TvProvider program index rowの時刻が未定義です " +
-                                "id=${rows.getLong(PROGRAM_ID_COLUMN_INDEX)}"
+                        } else {
+                            out.getOrPut(key.key) { mutableListOf() } += existingProgramIndexEntry(rows, key.tableId)
                         }
-                        out.getOrPut(key.key) { mutableListOf() } +=
-                            ExistingProgramIndexEntry(
-                                programId = rows.getLong(PROGRAM_ID_COLUMN_INDEX),
-                                sourceTableId = key.tableId,
-                                startTimeMillis = rows.getLong(PROGRAM_START_TIME_COLUMN_INDEX),
-                                endTimeMillis = rows.getLong(PROGRAM_END_TIME_COLUMN_INDEX),
-                                values =
-                                    ContentValues().also { values ->
-                                        android.database.DatabaseUtils.cursorRowToContentValues(rows, values)
-                                    },
-                            )
                     }
                 }
-                out
+                ExistingProgramIndex(out, invalidRows)
             }
+
+        private fun existingProgramIndexEntry(
+            rows: android.database.Cursor,
+            tableId: Int,
+        ): ExistingProgramIndexEntry {
+            val hasDefinedTiming =
+                !rows.isNull(PROGRAM_START_TIME_COLUMN_INDEX) && !rows.isNull(PROGRAM_END_TIME_COLUMN_INDEX)
+            check(hasDefinedTiming) {
+                "TvProvider program index rowの時刻が未定義です id=${rows.getLong(PROGRAM_ID_COLUMN_INDEX)}"
+            }
+            return ExistingProgramIndexEntry(
+                programId = rows.getLong(PROGRAM_ID_COLUMN_INDEX),
+                sourceTableId = tableId,
+                startTimeMillis = rows.getLong(PROGRAM_START_TIME_COLUMN_INDEX),
+                endTimeMillis = rows.getLong(PROGRAM_END_TIME_COLUMN_INDEX),
+                values = ContentValues().also { android.database.DatabaseUtils.cursorRowToContentValues(rows, it) },
+            )
+        }
 
         override fun indexExistingProgramsForService(channelId: Long): Result<Map<String, Long>> =
             runCatching {
@@ -1434,6 +1492,7 @@ class TvProviderWriter private constructor(
                 programOperationBatches(operations, context.attributionSource).forEach { batch ->
                     val chunk = requests.subList(nextRequest, nextRequest + batch.size)
                     nextRequest += batch.size
+                    check(programWriteAllowed()) { "EPG公開世代が失効しました" }
                     val results =
                         context.contentResolver.applyBatch(
                             TvContract.AUTHORITY,
@@ -1483,6 +1542,31 @@ class TvProviderWriter private constructor(
                 out
             }
 
+        override fun deleteReplacedInvalidPrograms(programIds: Set<Long>): Result<Int> =
+            runCatching {
+                deleteProgramRows(programIds)
+            }
+
+        private fun deleteProgramRows(programIds: Collection<Long>): Int {
+            var deleted = 0
+            val operations =
+                programIds.map { id ->
+                    ContentProviderOperation
+                        .newDelete(ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, id))
+                        .build()
+                }
+            programOperationBatches(operations, context.attributionSource).forEach { batch ->
+                check(programWriteAllowed()) { "EPG公開世代が失効しました" }
+                val results =
+                    context.contentResolver.applyBatch(
+                        TvContract.AUTHORITY,
+                        ArrayList(batch),
+                    )
+                deleted += results.sumOf { it.count ?: 0 }
+            }
+            return deleted
+        }
+
         // 標準整形後に残る型・式・診断の長さだけを、この宣言で許容する。
         @Suppress("MaxLineLength")
         override fun deleteObsoletePrograms(
@@ -1498,6 +1582,8 @@ class TvProviderWriter private constructor(
                         TvContract.Programs._ID,
                         TvContract.Programs.COLUMN_PACKAGE_NAME,
                         TvContract.Programs.COLUMN_INTERNAL_PROVIDER_DATA,
+                        TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS,
+                        TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS,
                     )
                 val uri = TvContract.buildProgramsUriForChannel(channelId, windowStartMs, windowEndMs)
                 val cursor =
@@ -1505,7 +1591,14 @@ class TvProviderWriter private constructor(
                         ?: error("TvProvider obsolete program queryがnull cursorを返しました")
                 val deleteIds = mutableListOf<Long>()
                 cursor.use { cursor ->
+                    val startIndex = cursor.getColumnIndexOrThrow(TvContract.Programs.COLUMN_START_TIME_UTC_MILLIS)
+                    val endIndex = cursor.getColumnIndexOrThrow(TvContract.Programs.COLUMN_END_TIME_UTC_MILLIS)
                     while (cursor.moveToNext()) {
+                        // TvProviderの時刻照会は両端を含むため、削除根拠の半開区間との重なりを再確認する。
+                        val hasDefinedTiming = !cursor.isNull(startIndex) && !cursor.isNull(endIndex)
+                        if (!hasDefinedTiming || cursor.getLong(startIndex) >= windowEndMs || cursor.getLong(endIndex) <= windowStartMs) {
+                            continue
+                        }
                         val id = cursor.getLong(0)
                         val ownerPackage = cursor.getString(1)
                         val key = parseProgramKey(providerDataBytes(cursor, 2))
@@ -1525,20 +1618,8 @@ class TvProviderWriter private constructor(
                         }
                     }
                 }
-                val operations =
-                    deleteIds.map { id ->
-                        ContentProviderOperation
-                            .newDelete(ContentUris.withAppendedId(TvContract.Programs.CONTENT_URI, id))
-                            .build()
-                    }
-                programOperationBatches(operations, context.attributionSource).forEach { batch ->
-                    val results =
-                        context.contentResolver.applyBatch(
-                            TvContract.AUTHORITY,
-                            ArrayList(batch),
-                        )
-                    deleted += results.sumOf { it.count ?: 0 }
-                }
+                deleted += deleteProgramRows(deleteIds)
+
                 deleted
             }
     }

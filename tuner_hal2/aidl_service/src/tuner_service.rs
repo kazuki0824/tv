@@ -929,6 +929,7 @@ mod tests {
         let mut sink = FrontendDemuxPacketSink::new(
             service.context.runtime(),
             7,
+            0,
             Arc::new(DiscardFilterEvents),
         );
         for counter in 0..3u8 {

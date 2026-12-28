@@ -1148,7 +1148,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .unwrap();
             if !public_before_fixed {
                 // 同じ15Vが適用済みでも、明示的な公開要求は固定給電と独立に確定する。
-                assert!(!runtime.registry().rail_has_confirmed_public_voltage(lnb_id));
+                assert!(!runtime.registry().rail_has_public_voltage_demand(lnb_id));
                 let prepared = runtime
                     .lnb_control_txn()
                     .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
@@ -1163,7 +1163,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .lnb_control_txn()
                 .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
                 .is_err());
-            assert!(runtime.registry().rail_has_confirmed_public_voltage(lnb_id));
+            assert!(runtime.registry().rail_has_public_voltage_demand(lnb_id));
+            let lnb = runtime.registry().lnb_runtime(lnb_id).unwrap();
+            assert_eq!(lnb.state(), LnbRuntimeState::Open);
+            assert_eq!(lnb.registry_state().voltage, LnbVoltage::Voltage15V);
+            assert_eq!(
+                lnb.backend_committed_state().voltage,
+                LnbVoltage::Voltage15V
+            );
             let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
             FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                 &runtime,
@@ -1173,7 +1180,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .unwrap();
             let mut guard = runtime.lock().unwrap();
             assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
-            assert!(guard.registry().rail_has_confirmed_public_voltage(lnb_id));
+            assert!(guard.registry().rail_has_public_voltage_demand(lnb_id));
+            let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+            assert_eq!(lnb.state(), LnbRuntimeState::Open);
+            assert_eq!(
+                lnb.backend_committed_state().voltage,
+                LnbVoltage::Voltage15V
+            );
             assert_eq!(
                 guard
                     .registry()
@@ -1192,7 +1205,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .lnb_control_txn()
                 .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
                 .unwrap();
-            assert!(!guard.registry().rail_has_confirmed_public_voltage(lnb_id));
+            assert!(!guard.registry().rail_has_public_voltage_demand(lnb_id));
             assert_eq!(
                 guard
                     .registry()
@@ -1245,7 +1258,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .finish_lnb_close(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
                 .unwrap();
             guard.registry_mut_for_test().reopen_lnb(lnb_id).unwrap();
-            assert!(!guard.registry().rail_has_confirmed_public_voltage(lnb_id));
+            assert!(!guard.registry().rail_has_public_voltage_demand(lnb_id));
             assert_eq!(
                 guard
                     .registry()
@@ -1288,7 +1301,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .lnb_control_txn()
                 .finish(prepared.complete_for_test(failure))
                 .is_err());
-            assert!(!runtime.registry().rail_has_confirmed_public_voltage(lnb_id));
+            assert!(!runtime.registry().rail_has_public_voltage_demand(lnb_id));
             let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
             // /dev/nullはOFFを拒否する。公開要求の成功と誤認して解放成功にしない。
             assert!(
@@ -1312,7 +1325,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     fn public_power_demand_is_scoped_to_the_existing_physical_rail() {
-        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let original = runtime
             .registry()
@@ -1349,13 +1362,20 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .unwrap();
         assert!(runtime
             .registry()
-            .rail_has_confirmed_public_voltage(LnbRuntimeId(10001)));
+            .rail_has_public_voltage_demand(LnbRuntimeId(10001)));
         assert!(runtime
             .registry()
-            .rail_has_confirmed_public_voltage(LnbRuntimeId(10002)));
+            .rail_has_public_voltage_demand(LnbRuntimeId(10002)));
         assert!(!runtime
             .registry()
-            .rail_has_confirmed_public_voltage(LnbRuntimeId(10003)));
+            .rail_has_public_voltage_demand(LnbRuntimeId(10003)));
+        let source = runtime.registry().lnb_runtime(LnbRuntimeId(10002)).unwrap();
+        assert_eq!(source.state(), LnbRuntimeState::Open);
+        assert_eq!(source.registry_state().voltage, LnbVoltage::Voltage15V);
+        assert_eq!(
+            source.backend_committed_state().voltage,
+            LnbVoltage::Voltage15V
+        );
     }
 
     #[test]

@@ -777,6 +777,373 @@ class PlaybackFailureCallbacksTest {
         }
     }
 
+    @Test(timeout = 60_000)
+    fun sharedSectionPidSurvivesCasRoleChangesUntilLastOwnerLeaves() {
+        LiveSiFixture().use { live ->
+            live.ingestInitialTables()
+            live.refresh()
+            val pmt = TsPid(0x100)
+            val shared = TsPid(0x123)
+            val sharedFilter = live.playback.create(Filter::class.java)
+            val shadow = Shadow.extract<FailureFilter>(sharedFilter)
+            val cat =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(null, 5, null, shared, null)
+            val program =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(live.key, 5, shared, null, TsPid(0x101))
+            // ECMの実open拒否ではCAS更新を拒否し、同じ要求だけで再取得しない。
+            FailureTuner.nextFilter = null
+            FailureTuner.openFilterCalls = 0
+            repeat(2) {
+                val rejected =
+                    runCatching { live.controller.updateCasMetadataAndFilters(listOf(program), setOf(pmt), 7L, true) }
+                check(rejected.isFailure)
+                check(live.dynamicPids("failedDynamicEcmPids") == setOf(shared))
+                check(live.dynamicPids("dynamicEcmPids").isEmpty())
+                check(FailureTuner.openFilterCalls == 1)
+            }
+            // EMMとして取得できたFilterをECMにも登録し、以降のECM単独要求でも保持する。
+            FailureTuner.nextFilter = sharedFilter
+            val roleChanges =
+                listOf(
+                    listOf(cat, program),
+                    listOf(program),
+                    listOf(cat),
+                    listOf(cat, program),
+                    listOf(cat),
+                    listOf(program),
+                )
+            for (metadata in roleChanges) {
+                val result = checkNotNull(live.controller.updateCasMetadataAndFilters(metadata, setOf(pmt), 7L, true))
+                check(result.diagnostics.isEmpty())
+                check(live.dynamicPids("dynamicPmtPids") == setOf(pmt))
+                check(live.dynamicPids("dynamicEcmPids") == result.ecmPids)
+                check(live.dynamicPids("dynamicEmmPids") == result.emmPids)
+                check(shadow.starts == 1 && shadow.closes == 0)
+                check(FailureTuner.openFilterCalls == 2)
+                check(live.dynamicPids("failedDynamicEcmPids").isEmpty())
+                FailureMediaCas.Faults.calls.clear()
+                // ECM処理後のkey取得は別契約。ここでは実CAS配送先の切替を観測する。
+                FailureMediaCas.Faults.argumentFailureAt = FailureMediaCas.Operation.ECM
+                live.controller.onSection(shared, byteArrayOf(1), 7L)
+                val calls = FailureMediaCas.Faults.calls
+                check(calls.count { it == FailureMediaCas.Operation.ECM } == if (program in metadata) 1 else 0)
+                check(calls.count { it == FailureMediaCas.Operation.EMM } == if (cat in metadata) 1 else 0)
+                FailureMediaCas.Faults.argumentFailureAt = null
+            }
+            // ECMからPMTへ移っても最後の用途が消えるまでは同じFilter。
+            live.controller.updatePmtFilters(setOf(pmt, shared), 7L)
+            check(live.dynamicPids("dynamicPmtPids") == setOf(pmt, shared))
+            check(shadow.starts == 1 && shadow.closes == 0)
+            live.controller.updatePmtFilters(setOf(pmt), 7L)
+            check(shadow.closes == 1)
+            check(Shadow.extract<FailureFilter>(live.filter).closes == 0)
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun obsoleteCasFilterReturnsBeforeReplacementAcrossRoles() {
+        LiveSiFixture().use { live ->
+            live.ingestInitialTables()
+            live.refresh()
+            val pmt = TsPid(0x100)
+            val shared = TsPid(0x120)
+            val obsolete = TsPid(0x130)
+            val replacement = TsPid(0x140)
+            val sharedFilter = live.playback.create(Filter::class.java)
+            val obsoleteFilter = live.playback.create(Filter::class.java)
+            val replacementFilter = live.playback.create(Filter::class.java)
+            val candidates = ArrayDeque(listOf(sharedFilter, obsoleteFilter, replacementFilter))
+            val filters =
+                listOf(live.filter, sharedFilter, obsoleteFilter, replacementFilter).map {
+                    Shadow.extract<FailureFilter>(it)
+                }
+
+            fun program(pid: TsPid) =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(live.key, 5, pid, null, TsPid(0x101))
+
+            fun cat(pid: TsPid) =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(null, 5, null, pid, null)
+            FailureTuner.openFilterCalls = 0
+            FailureTuner.openFilterOverride = {
+                // PMTを含め実際に開始中のfilterが3本に達したら、次のopenを拒否する。
+                if (filters.count { it.starts > 0 && it.closes == 0 } >= 3) null else candidates.removeFirstOrNull()
+            }
+            try {
+                val initial =
+                    checkNotNull(
+                        live.controller.updateCasMetadataAndFilters(
+                            listOf(program(shared), cat(obsolete)),
+                            setOf(pmt),
+                            7L,
+                            true,
+                        ),
+                    )
+                check(initial.ecmPids == setOf(shared) && initial.emmPids == setOf(obsolete))
+                check(filters.count { it.starts > 0 && it.closes == 0 } == 3)
+                val requested = listOf(program(replacement), cat(shared))
+                repeat(2) {
+                    val result =
+                        checkNotNull(live.controller.updateCasMetadataAndFilters(requested, setOf(pmt), 7L, true))
+                    check(result.ecmPids == setOf(replacement) && result.emmPids == setOf(shared))
+                    check(live.dynamicPids("dynamicEcmPids") == setOf(replacement))
+                    check(live.dynamicPids("dynamicEmmPids") == setOf(shared))
+                    check(live.dynamicPids("failedDynamicEcmPids").isEmpty())
+                }
+                check(FailureTuner.openFilterCalls == 3 && candidates.isEmpty())
+                check(filters[1].starts == 1 && filters[1].closes == 0)
+                check(filters[2].closes == 1 && filters[3].starts == 1)
+                live.controller.updateCasMetadataAndFilters(emptyList(), setOf(pmt), 7L, true)
+                check(filters[1].closes == 1 && filters[3].closes == 1)
+            } finally {
+                FailureTuner.openFilterOverride = null
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun failedObsoleteCasStopReturnsMigratingPidBeforeUnrelatedRequest() {
+        checkFailedObsoleteCasStop(ecmToEmm = true)
+        checkFailedObsoleteCasStop(ecmToEmm = false)
+    }
+
+    private fun checkFailedObsoleteCasStop(ecmToEmm: Boolean) {
+        LiveSiFixture().use { live ->
+            live.ingestInitialTables()
+            live.refresh()
+            val pmt = TsPid(0x100)
+            val shared = TsPid(0x120)
+            val obsolete = TsPid(0x130)
+            val replacement = TsPid(0x140)
+            val candidates = List(4) { live.playback.create(Filter::class.java) }
+            val filters = candidates.map { Shadow.extract<FailureFilter>(it) }
+            val available = ArrayDeque(candidates)
+
+            fun program(pid: TsPid) =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(live.key, 5, pid, null, TsPid(0x101))
+
+            fun cat(pid: TsPid) =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(null, 5, null, pid, null)
+            // ECM先行openなので、逆方向ではobsoleteが先に取得される。
+            val sharedShadow = filters[if (ecmToEmm) 0 else 1]
+            val obsoleteShadow = filters[if (ecmToEmm) 1 else 0]
+            FailureTuner.openFilterOverride = {
+                if (filters.count { it.starts > 0 && it.closes == 0 } >= 2) null else available.removeFirstOrNull()
+            }
+            try {
+                val initial =
+                    if (ecmToEmm) {
+                        listOf(program(shared), cat(obsolete))
+                    } else {
+                        listOf(program(obsolete), cat(shared))
+                    }
+                live.controller.updateCasMetadataAndFilters(initial, setOf(pmt), 7L, true)
+                check(sharedShadow.starts == 1 && obsoleteShadow.starts == 1)
+                obsoleteShadow.stopFailure = 1
+                val requested =
+                    if (ecmToEmm) {
+                        listOf(program(replacement), cat(shared))
+                    } else {
+                        listOf(program(shared), cat(replacement))
+                    }
+                val rejected =
+                    runCatching { live.controller.updateCasMetadataAndFilters(requested, setOf(pmt), 7L, true) }
+                check(rejected.isFailure)
+                check(sharedShadow.closes == 1 && obsoleteShadow.closes == 1)
+                check(live.dynamicPids("dynamicPmtPids") == setOf(pmt))
+                check(live.dynamicPids("dynamicEcmPids").isEmpty() && live.dynamicPids("dynamicEmmPids").isEmpty())
+                check(Shadow.extract<FailureFilter>(live.filter).closes == 0)
+                val unrelated = listOf(program(TsPid(0x150)), cat(TsPid(0x160)))
+                repeat(2) {
+                    val result =
+                        checkNotNull(live.controller.updateCasMetadataAndFilters(unrelated, setOf(pmt), 7L, true))
+                    check(result.ecmPids == setOf(TsPid(0x150)) && result.emmPids == setOf(TsPid(0x160)))
+                    check(live.dynamicPids("dynamicEcmPids") == result.ecmPids)
+                    check(live.dynamicPids("dynamicEmmPids") == result.emmPids)
+                }
+                check(available.isEmpty())
+                live.controller.updateCasMetadataAndFilters(emptyList(), setOf(pmt), 7L, true)
+                check(filters.all { it.closes == 1 })
+            } finally {
+                FailureTuner.openFilterOverride = null
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun migratingCasCloseFailuresDoNotSuppressFirstNewOpen() {
+        checkMigratingCasCloseFailures(ecmToEmm = true)
+        checkMigratingCasCloseFailures(ecmToEmm = false)
+    }
+
+    private fun checkMigratingCasCloseFailures(ecmToEmm: Boolean) {
+        LiveSiFixture().use { live ->
+            live.ingestInitialTables()
+            live.refresh()
+            val pmt = TsPid(0x100)
+            val shared = TsPid(0x120)
+            val obsolete = TsPid(0x130)
+            val replacement = TsPid(0x140)
+            val candidates = List(5) { live.playback.create(Filter::class.java) }
+            val filters = candidates.map { Shadow.extract<FailureFilter>(it) }
+            val available = ArrayDeque(candidates)
+
+            fun program(pid: TsPid) =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(live.key, 5, pid, null, TsPid(0x101))
+
+            fun cat(pid: TsPid) =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(null, 5, null, pid, null)
+            val (sharedShadow, obsoleteShadow) = if (ecmToEmm) filters[0] to filters[1] else filters[1] to filters[0]
+            val (expectedEcm, expectedEmm) = if (ecmToEmm) replacement to shared else shared to replacement
+            FailureTuner.openFilterOverride = {
+                if (filters.count { it.starts > 0 && !it.closed } >= 2) null else available.removeFirstOrNull()
+            }
+            try {
+                val initial =
+                    if (ecmToEmm) {
+                        listOf(program(shared), cat(obsolete))
+                    } else {
+                        listOf(program(obsolete), cat(shared))
+                    }
+                live.controller.updateCasMetadataAndFilters(initial, setOf(pmt), 7L, true)
+                obsoleteShadow.stopFailure = 1
+                sharedShadow.closeFailuresRemaining = 2
+                val requested = listOf(program(expectedEcm), cat(expectedEmm))
+
+                fun update() = live.controller.updateCasMetadataAndFilters(requested, setOf(pmt), 7L, true)
+                check(runCatching { update() }.isFailure)
+                check(sharedShadow.closes == 1 && !sharedShadow.closed && obsoleteShadow.closed)
+                check(runCatching { update() }.isFailure)
+                check(sharedShadow.closes == 3 && sharedShadow.closed)
+                check(live.dynamicPids("dynamicPmtPids") == setOf(pmt))
+                check(live.dynamicPids("dynamicEcmPids").isEmpty() && live.dynamicPids("dynamicEmmPids").isEmpty())
+                check(Shadow.extract<FailureFilter>(live.filter).closes == 0)
+                repeat(2) {
+                    val result = checkNotNull(update())
+                    check(result.ecmPids == setOf(expectedEcm))
+                    check(result.emmPids == setOf(expectedEmm))
+                    check(live.dynamicPids("dynamicEcmPids") == result.ecmPids)
+                    check(live.dynamicPids("dynamicEmmPids") == result.emmPids)
+                }
+                check(available.isEmpty())
+                live.controller.updateCasMetadataAndFilters(emptyList(), setOf(pmt), 7L, true)
+                check(filters.all { it.closed })
+            } finally {
+                FailureTuner.openFilterOverride = null
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun failedNewPmtCleanupRetainsOwnershipAfterRequestRemoval() {
+        LiveSiFixture().use { live ->
+            live.ingestInitialTables()
+            live.refresh()
+            val pmt = TsPid(0x100)
+            val oldPid = TsPid(0x120)
+            val newPid = TsPid(0x130)
+            val candidates = List(3) { live.playback.create(Filter::class.java) }
+            val (old, failed, replacement) = candidates.map { Shadow.extract<FailureFilter>(it) }
+            val available = ArrayDeque(candidates)
+            val allocated = mutableListOf<FailureFilter>()
+            FailureTuner.openFilterOverride = {
+                if (allocated.any { !it.closed }) {
+                    null
+                } else {
+                    available.removeFirstOrNull()?.also { allocated += Shadow.extract<FailureFilter>(it) }
+                }
+            }
+            try {
+                live.controller.updatePmtFilters(setOf(pmt, oldPid), 7L)
+                check(old.starts == 1)
+                old.closeFailuresRemaining = 1
+                check(runCatching { live.controller.updatePmtFilters(setOf(pmt, newPid), 7L) }.isFailure)
+                check(old.closes == 1 && !old.closed)
+                failed.configureFailure = 1
+                failed.closeFailuresRemaining = 2
+                check(runCatching { live.controller.updatePmtFilters(setOf(pmt, oldPid), 7L) }.isFailure)
+                check(old.closed && failed.configurations == 1 && !failed.closed)
+                check(runCatching { live.controller.updatePmtFilters(setOf(pmt, newPid), 7L) }.isFailure)
+                check(failed.closes == 2 && !failed.closed)
+                check(live.dynamicPids("failedDynamicPmtPids").isEmpty())
+                repeat(2) {
+                    live.controller.updatePmtFilters(setOf(pmt, newPid), 7L)
+                    check(live.dynamicPids("dynamicPmtPids") == setOf(pmt, newPid))
+                }
+                check(failed.closes == 3 && failed.closed && replacement.starts == 1 && available.isEmpty())
+                check(Shadow.extract<FailureFilter>(live.filter).closes == 0)
+                live.controller.updatePmtFilters(setOf(pmt), 7L)
+                check(replacement.closed)
+            } finally {
+                FailureTuner.openFilterOverride = null
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun newSharedCasHandleCleanupFailureDoesNotSuppressOtherRole() {
+        LiveSiFixture().use { live ->
+            live.ingestInitialTables()
+            live.refresh()
+            val pmt = TsPid(0x100)
+            val shared = TsPid(0x120)
+            val replacement = TsPid(0x140)
+            val candidates = List(3) { live.playback.create(Filter::class.java) }
+            val (failed, nextEcm, nextEmm) = candidates.map { Shadow.extract<FailureFilter>(it) }
+            val available = ArrayDeque(candidates)
+            val allocated = mutableListOf<FailureFilter>()
+            FailureTuner.openFilterOverride = {
+                if (allocated.count { !it.closed } >= 2) {
+                    null
+                } else {
+                    available.removeFirstOrNull()?.also { allocated += Shadow.extract<FailureFilter>(it) }
+                }
+            }
+
+            fun program(pid: TsPid) =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(live.key, 5, pid, null, TsPid(0x101))
+
+            fun cat(pid: TsPid) =
+                com.maleicacid.tvinput.aribsi
+                    .CaMetadata(null, 5, null, pid, null)
+            try {
+                failed.configureFailure = 1
+                failed.closeFailuresRemaining = 2
+                val sharedRequest = listOf(program(shared), cat(shared))
+                check(
+                    runCatching {
+                        live.controller.updateCasMetadataAndFilters(sharedRequest, setOf(pmt), 7L, true)
+                    }.isFailure,
+                )
+                check(failed.closes == 3 && failed.closed && allocated.size == 1)
+                check(live.dynamicPids("failedDynamicEcmPids") == setOf(shared))
+                check(live.dynamicPids("failedDynamicEmmPids").isEmpty())
+                val requested = listOf(program(replacement), cat(shared))
+                repeat(2) {
+                    val result =
+                        checkNotNull(live.controller.updateCasMetadataAndFilters(requested, setOf(pmt), 7L, true))
+                    check(result.ecmPids == setOf(replacement) && result.emmPids == setOf(shared))
+                    check(live.dynamicPids("dynamicEcmPids") == result.ecmPids)
+                    check(live.dynamicPids("dynamicEmmPids") == result.emmPids)
+                }
+                check(nextEcm.starts == 1 && nextEmm.starts == 1 && available.isEmpty())
+                check(Shadow.extract<FailureFilter>(live.filter).closes == 0)
+                live.controller.updateCasMetadataAndFilters(emptyList(), setOf(pmt), 7L, true)
+                check(nextEcm.closed && nextEmm.closed)
+            } finally {
+                FailureTuner.openFilterOverride = null
+            }
+        }
+    }
+
     // 既存の初回SI試験と失効試験で同じ実JNI・controller fixtureを共用する。
     // Android通知は正規生成したSessionの保留listで観測し、字幕ownerは正常に閉じる。
     private class LiveSiFixture : AutoCloseable {

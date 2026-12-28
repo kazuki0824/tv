@@ -114,7 +114,11 @@ impl WorkerFailureClassifier {
 
     fn classify_runtime_failure(error: &HalError) -> WorkerFailureCategory {
         match error.primary_error() {
-            HalError::WorkerReaperPanicked => WorkerFailureCategory::Join,
+            HalError::WorkerReaperPanicked
+            | HalError::Internal {
+                kind: maleicacid_tuner_hal2_common::HalInternalKind::WorkerPanicOrJoinFailure,
+                ..
+            } => WorkerFailureCategory::Join,
             HalError::IoctlFailed { .. } | HalError::Io { .. } => {
                 WorkerFailureCategory::BackendControl
             }
@@ -188,6 +192,10 @@ mod tests {
         };
         let cases = [
             (HalError::WorkerReaperPanicked, WorkerFailureCategory::Join),
+            (
+                HalError::internal(HalInternalKind::WorkerPanicOrJoinFailure, "failure"),
+                WorkerFailureCategory::Join,
+            ),
             (backend, WorkerFailureCategory::BackendControl),
             (
                 HalError::callback_failed("onEvent", "failure"),

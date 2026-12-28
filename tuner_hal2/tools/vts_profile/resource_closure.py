@@ -5,10 +5,11 @@ import os
 import re
 import subprocess
 import tempfile
+import warnings
 from pathlib import Path
 from typing import Any
 
-from .model import ProfileError, RECORD_FILTER_FMQ_PROBE_VARIANT
+from .model import ProfileError, RECORD_FILTER_FMQ_PROBE_VARIANT, validate_frontend_count
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _HOST_CI = _REPO_ROOT / "tuner_hal2/host_ci"
@@ -98,6 +99,18 @@ def _program(
     playback = bool(flows["playback"]["enabled"])
     canonical = profile["vts"].get("variant", "") != RECORD_FILTER_FMQ_PROBE_VARIANT
     flow_blocks: list[str] = []
+    if "frontend_count" in profile["target"]:
+        frontend_count = validate_frontend_count(profile["target"]["frontend_count"])
+        snapshot_expression = f"""{{
+        let ids: Vec<i32> = (0..{frontend_count}).collect();
+        let (snapshot, selected) = CapabilitySnapshot::compose_for_frontends(&ids).map_err(debug_error)?;
+        if selected.len() != ids.len() {{
+            return Err("published frontend count exceeds product capacity".to_string());
+        }}
+        snapshot
+    }}"""
+    else:
+        snapshot_expression = "CapabilitySnapshot::product_default()"
 
     if record:
         filter_bytes = _i32_buffer(queues["record_filter_bytes"], "queues.record_filter_bytes")
@@ -210,7 +223,7 @@ fn require_published_coverage(capability: i32, covered: bool, name: &str) -> Res
 }}
 
 fn run() -> Result<(), String> {{
-    let snapshot = CapabilitySnapshot::product_default();
+    let snapshot = {snapshot_expression};
     snapshot.validate_dependency_closures().map_err(debug_error)?;
 {coverage}
     let demux_count = snapshot.public_demuxes().map_err(debug_error)?.len();
@@ -249,6 +262,11 @@ def validate_resource_closure(
     ):
         if not source.is_file():
             raise ProfileError(f"{label} source is missing: {source}")
+    if "frontend_count" not in profile["target"]:
+        warnings.warn(
+            "VTS resource closure checks the static product upper bound only; published device frontend count is unknown",
+            stacklevel=2,
+        )
     pes_max = _pes_max_bytes(pes_source)
     with tempfile.TemporaryDirectory(prefix="tuner-hal2-vts-closure-") as directory:
         directory_path = Path(directory)

@@ -411,20 +411,20 @@ struct NitServices {
     listed_transports: BTreeSet<(u16, u16)>,
     transport_facts: BTreeMap<(u16, u16), NitTransportFacts>,
     satellite_network: bool,
-    network_name: NitNetworkName,
+    network_name: NitNameEvidence,
     system_management: SystemManagementFacts,
 }
 
 #[derive(Clone, Debug, Default)]
-struct NitNetworkName {
+struct NitNameEvidence {
     name: Option<DecodedSiText>,
     conflict: bool,
     diagnostics: Vec<SiTextDiagnostic>,
 }
 
-impl NitNetworkName {
-    fn observe(&mut self, bytes: &[u8]) {
-        let name = decode_si_text_lossy(SiTextField::Network, bytes);
+impl NitNameEvidence {
+    fn observe(&mut self, field: SiTextField, bytes: &[u8]) {
+        let name = decode_si_text_lossy(field, bytes);
         retain_text_decode_diagnostic(&mut self.diagnostics, name.diagnostic.clone());
         if self.conflict {
             return;
@@ -491,8 +491,9 @@ impl NitServices {
 
 #[derive(Clone, Debug, Default)]
 struct NitTransportFacts {
-    metadata: DiscoveredTransport,
-    satellite_network_name: NitNetworkName,
+    ts_name: NitNameEvidence,
+    remote_control_key_id: ObservedByte,
+    satellite_network_name: NitNameEvidence,
     partial_services: BTreeSet<u16>,
     satellite_delivery: bool,
 }
@@ -710,16 +711,19 @@ impl ServiceDiscoveryEngine {
                 });
             }
             (0x0000, 0x00) => {
-                self.pat_programs.clear();
-                self.unresolved_pmts_by_pat.clear();
-                self.pending_pmts.clear();
-                for service in self.services.values_mut() {
+                self.pat_programs
+                    .retain(|(tsid, _), _| *tsid != table_extension);
+                self.unresolved_pmts_by_pat
+                    .retain(|(tsid, _, _), _| *tsid != table_extension);
+                self.pending_pmts
+                    .retain(|(_, tsid, _, _), _| *tsid != table_extension);
+                for service in self
+                    .services
+                    .values_mut()
+                    .filter(|service| service.transport_stream_id == table_extension)
+                {
                     service.pmt_pid = None;
-                    service.pmt_parsed = false;
-                    service.pcr_pid = None;
-                    service.streams.clear();
-                    service.program_ca_descriptors.clear();
-                    service.es_ca_descriptors.clear();
+                    Self::clear_pmt_state(service);
                 }
             }
             (_, 0x02) => {
@@ -1059,7 +1063,9 @@ impl ServiceDiscoveryEngine {
         let mut service_es_ca_descriptors = Vec::new();
         let mut cursor = program_info_end;
         let mut streams = Vec::new();
-        while cursor + 5 <= body_end {
+        // TR-B14 表30-3-1-4・TR-B15 表30-17: 1サービスで採用するESは最大32件。
+        const MAX_PMT_ES_COUNT: usize = 32;
+        while cursor + 5 <= body_end && streams.len() < MAX_PMT_ES_COUNT {
             let stream_type = section[cursor];
             let elementary_pid =
                 (((section[cursor + 1] & 0x1f) as u16) << 8) | section[cursor + 2] as u16;
@@ -1166,31 +1172,39 @@ impl ServiceDiscoveryEngine {
         }
     }
 
+    fn invalidate_nit_and_retire_unobserved_transports(
+        &mut self,
+        subtable: NitSubtable,
+        has_sdt_scope: impl Fn((u16, u16)) -> bool,
+    ) {
+        let Some(nit) = self.nit_members.get(&subtable) else {
+            return;
+        };
+        let previous_transports: Vec<_> = nit.transport_facts.keys().copied().collect();
+        self.invalidate_table(0x10, subtable.0, subtable.1);
+        // NIT・SDTに根拠のないTSは退役する。BATの所属はsnapshotで別に投影する。
+        for scope in previous_transports {
+            if !self
+                .nit_members
+                .values()
+                .any(|nit| nit.transport_facts.contains_key(&scope))
+                && !has_sdt_scope(scope)
+            {
+                self.transports.remove(&scope);
+            }
+        }
+    }
+
     fn reproject_terrestrial_nit<'a>(
         &mut self,
         subtable: NitSubtable,
         sections: impl Iterator<Item = &'a [u8]>,
         has_sdt_scope: impl Fn((u16, u16)) -> bool,
     ) {
-        let Some(nit) = self.nit_members.get(&subtable) else {
-            return;
-        };
         // 未完成時の所属を一旦退役し、既存のPMT対応再評価を通して完成表から構成し直す。
-        let previous_transports: Vec<_> = nit.transport_facts.keys().copied().collect();
-        self.invalidate_table(0x10, subtable.0, subtable.1);
+        self.invalidate_nit_and_retire_unobserved_transports(subtable, has_sdt_scope);
         for section in sections {
             self.parse_nit(section, true);
-        }
-        // NIT・SDTに根拠のないTSは退役する。BATの所属はsnapshotで別に投影する。
-        for (tsid, onid) in previous_transports {
-            if ![0x40, 0x41].into_iter().any(|table| {
-                self.nit_members
-                    .get(&(table, onid))
-                    .is_some_and(|nit| nit.transport_facts.contains_key(&(tsid, onid)))
-            }) && !has_sdt_scope((tsid, onid))
-            {
-                self.transports.remove(&(tsid, onid));
-            }
         }
     }
 
@@ -1259,32 +1273,11 @@ impl ServiceDiscoveryEngine {
                 .or_default()
                 .transport_facts
                 .entry((tsid, onid))
-                .or_insert_with(|| NitTransportFacts {
-                    metadata: DiscoveredTransport {
-                        transport_stream_id: tsid,
-                        original_network_id: onid,
-                        ..DiscoveredTransport::default()
-                    },
-                    ..NitTransportFacts::default()
-                });
+                .or_default();
             let metadata = parse_nit_transport_metadata(
                 &section[desc_start..desc_end],
                 satellite_network || is_satellite_original_network(onid),
-                &mut facts.satellite_network_name,
-            );
-            let transport = &mut facts.metadata;
-            if transport.ts_name.is_none() {
-                transport.ts_name = metadata
-                    .ts_name
-                    .as_ref()
-                    .map(|decoded| decoded.value.clone());
-            }
-            if transport.remote_control_key_id.is_none() {
-                transport.remote_control_key_id = metadata.remote_control_key_id;
-            }
-            retain_text_decode_diagnostic(
-                &mut transport.text_decode_diagnostics,
-                metadata.ts_name.and_then(|decoded| decoded.diagnostic),
+                facts,
             );
             facts.satellite_delivery |= metadata.satellite_delivery;
             let accepts_partial = !satellite_network && !facts.satellite_delivery;
@@ -1535,7 +1528,8 @@ impl ServiceDiscoveryCollector {
             return true;
         }
         let total = self.section_storage();
-        total.0 - old.0 + new.0 <= limits.0 && total.1 - old.1 + new.1 <= limits.1
+        (total.0 - old.0 + new.0 <= limits.0 && total.1 - old.1 + new.1 <= limits.1)
+            || !discovery_structure_retained(pid, section)
     }
 
     pub fn section_storage(&self) -> (usize, usize) {
@@ -1612,10 +1606,8 @@ impl ServiceDiscoveryCollector {
         if !valid_current_section(section) {
             return false;
         }
-        match (pid, section[0]) {
-            (0x10, 0x40 | 0x41) if validate_nit_transport_loop(section).is_none() => return false,
-            (0x11, 0x42 | 0x46) if !sdt_service_loop_complete(section) => return false,
-            _ => {}
+        if !discovery_structure_retained(pid, section) {
+            return false;
         }
         // 期限境界を跨いでも版判定・派生fact失効・証拠置換を一致させる。
         if !self.accepts_section_version(pid, section, now) {
@@ -1627,13 +1619,14 @@ impl ServiceDiscoveryCollector {
         if !self.track_section(pid, section, now) {
             if let Some(header) = parse_section_header(section) {
                 if let Some(extension) = header.table_id_extension {
-                    if header.table_id == 0x02
+                    if (header.table_id == 0x02 || (pid == 0x0001 && header.table_id == 0x01))
                         && self
                             .section_trackers
-                            .get(&(pid, 0x02, extension, TRACKER_GLOBAL_SCOPE))
+                            .get(&(pid, header.table_id, extension, TRACKER_GLOBAL_SCOPE))
                             .is_some_and(|tracker| tracker.inconsistent)
                     {
-                        self.engine.invalidate_table(pid, 0x02, extension);
+                        self.engine
+                            .invalidate_table(pid, header.table_id, extension);
                     }
                 }
             }
@@ -1777,14 +1770,14 @@ impl ServiceDiscoveryCollector {
                     transport.network_name = nit
                         .transport_network_name(facts, key.1)
                         .map(|name| name.value.clone());
-                    transport.ts_name.clone_from(&facts.metadata.ts_name);
-                    transport.remote_control_key_id = facts.metadata.remote_control_key_id;
+                    transport.ts_name = facts.ts_name.name.as_ref().map(|name| name.value.clone());
+                    transport.remote_control_key_id = facts.remote_control_key_id.resolved();
                     transport
                         .system_management
                         .clone_from(&nit.system_management);
                     transport
                         .text_decode_diagnostics
-                        .clone_from(&facts.metadata.text_decode_diagnostics);
+                        .clone_from(&facts.ts_name.diagnostics);
                     for diagnostic in &nit.network_name.diagnostics {
                         retain_text_decode_diagnostic(
                             &mut transport.text_decode_diagnostics,
@@ -1817,8 +1810,8 @@ impl ServiceDiscoveryCollector {
                 service.network_name = nit
                     .transport_network_name(facts, onid)
                     .map(|name| name.value.clone());
-                service.ts_name.clone_from(&facts.metadata.ts_name);
-                service.remote_control_key_id = facts.metadata.remote_control_key_id;
+                service.ts_name = facts.ts_name.name.as_ref().map(|name| name.value.clone());
+                service.remote_control_key_id = facts.remote_control_key_id.resolved();
                 service.system_management.clone_from(&nit.system_management);
                 service.partial_reception = facts.partial_services.contains(&sid);
             }
@@ -2245,6 +2238,16 @@ impl ServiceDiscoveryCollector {
                     self.sdt_other_transport_scopes.remove(&(tsid, onid));
                 }
             }
+            (0x0010, 0x40 | 0x41) => {
+                self.engine.invalidate_nit_and_retire_unobserved_transports(
+                    (header.table_id, table_extension),
+                    |scope| {
+                        self.sdt_actual_transport_scopes.contains(&scope)
+                            || self.sdt_other_transport_scopes.contains(&scope)
+                    },
+                );
+                return;
+            }
             (0x0011, 0x4a) => {
                 self.bat_transport_scopes.remove(&table_extension);
             }
@@ -2493,6 +2496,15 @@ fn sdt_transport_scope(header: &SectionHeader, section: &[u8]) -> Option<(u16, u
     Some((tsid, onid))
 }
 
+// 保持対象となる表構造の判定は容量予測と実際の受理で共通にする。
+fn discovery_structure_retained(pid: u16, section: &[u8]) -> bool {
+    match (pid, section.first().copied()) {
+        (0x10, Some(0x40 | 0x41)) => validate_nit_transport_loop(section).is_some(),
+        (0x11, Some(0x42 | 0x46)) => sdt_service_loop_complete(section),
+        _ => true,
+    }
+}
+
 fn sdt_service_loop_complete(section: &[u8]) -> bool {
     let Some(body_end) = section.len().checked_sub(4) else {
         return false;
@@ -2570,7 +2582,7 @@ fn bat_transport_scopes_from_section(section: &[u8]) -> Option<BTreeSet<(u16, u1
     Some(scopes)
 }
 
-fn parse_network_names(descriptors: &[u8], names: &mut NitNetworkName) {
+fn parse_network_names(descriptors: &[u8], names: &mut NitNameEvidence) {
     let mut cursor = 0usize;
     while cursor + 2 <= descriptors.len() {
         let tag = descriptors[cursor];
@@ -2580,7 +2592,7 @@ fn parse_network_names(descriptors: &[u8], names: &mut NitNetworkName) {
             break;
         };
         if tag == 0x40 {
-            names.observe(&descriptors[body_start..body_end]);
+            names.observe(SiTextField::Network, &descriptors[body_start..body_end]);
         }
         cursor = body_end;
     }
@@ -2654,8 +2666,6 @@ fn parse_system_management_descriptor(descriptors: &[u8]) -> SystemManagementFac
 
 #[derive(Default)]
 struct NitTransportMetadata {
-    ts_name: Option<DecodedSiText>,
-    remote_control_key_id: Option<u8>,
     partial_reception_services: BTreeSet<u16>,
     satellite_delivery: bool,
 }
@@ -2663,7 +2673,7 @@ struct NitTransportMetadata {
 fn parse_nit_transport_metadata(
     descriptors: &[u8],
     satellite: bool,
-    network_name: &mut NitNetworkName,
+    facts: &mut NitTransportFacts,
 ) -> NitTransportMetadata {
     let mut metadata = NitTransportMetadata::default();
     let mut cursor = 0usize;
@@ -2675,7 +2685,9 @@ fn parse_nit_transport_metadata(
             break;
         };
         match tag {
-            0x40 => network_name.observe(&descriptors[body_start..body_end]),
+            0x40 => facts
+                .satellite_network_name
+                .observe(SiTextField::Network, &descriptors[body_start..body_end]),
             0xcd if len >= 2 => {
                 let control = descriptors[body_start + 1];
                 let type_count = control & 0x03;
@@ -2687,11 +2699,11 @@ fn parse_nit_transport_metadata(
                         .get(ts_name_end..body_end)
                         .is_some_and(|entries| ts_information_entries_fit(entries, type_count))
                 {
-                    metadata.remote_control_key_id = Some(descriptors[body_start]);
-                    metadata.ts_name = Some(decode_si_text_lossy(
+                    facts.remote_control_key_id.observe(descriptors[body_start]);
+                    facts.ts_name.observe(
                         SiTextField::TransportStream,
                         &descriptors[ts_name_start..ts_name_end],
-                    ));
+                    );
                 }
             }
             0x43 if len == 11 => metadata.satellite_delivery = true,
@@ -2747,7 +2759,7 @@ fn apply_es_descriptors(stream: &mut DiscoveredElementaryStream, descriptors: &[
                     }
                 }
             }
-            0xc4 if body.len() >= 9 => {
+            0xc4 if crate::descriptors::audio_component_fixed_length(body).is_some() => {
                 stream.stream_content = Some(body[0] & 0x0f);
                 stream.component_type = Some(body[1]);
                 stream.component_tag = Some(body[2]);
@@ -4630,6 +4642,151 @@ mod tests {
     }
 
     #[test]
+    fn nit_version_change_retires_only_old_transport_evidence() {
+        let pat = section_with_crc(vec![0, 0xb0, 13, 0x40, 0x10, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let pmt = section_with_crc(vec![
+            2, 0xb0, 0x12, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0,
+        ]);
+        let sdt = |table, tsid: u16, onid: u16, sid| {
+            let [th, tl] = tsid.to_be_bytes();
+            let [nh, nl] = onid.to_be_bytes();
+            section_with_crc(vec![
+                table, 0xf0, 0x18, th, tl, 0xc1, 0, 0, nh, nl, 0xff, 0, sid, 0xfc, 0xe0, 7, 0x48,
+                5, 1, 0, 2, b'?', b'M',
+            ])
+        };
+        let nit = |table,
+                   network: u16,
+                   version: u8,
+                   number,
+                   last,
+                   system: Option<u8>,
+                   transports: &[(u16, u16, u8)]| {
+            let [nh, nl] = network.to_be_bytes();
+            let mut body = vec![
+                table,
+                0xf0,
+                0,
+                nh,
+                nl,
+                0xc1 | version << 1,
+                number,
+                last,
+                0xf0,
+                0,
+            ];
+            if let Some(system) = system {
+                body[9] = 4;
+                body.extend([0xfe, 2, system, 0]);
+            }
+            body.extend([0xf0, (transports.len() * 11) as u8]);
+            for &(tsid, onid, sid) in transports {
+                let [th, tl] = tsid.to_be_bytes();
+                let [oh, ol] = onid.to_be_bytes();
+                body.extend([th, tl, oh, ol, 0xf0, 5, 0x41, 3, 0, sid, 1]);
+            }
+            body[2] = (body.len() + 1) as u8;
+            section_with_crc(body)
+        };
+        let actual_sdt = sdt(0x42, 0x4010, 4, 1);
+        let other_sdt = sdt(0x46, 0x4030, 4, 2);
+        let retained = [(0x4010, 4, 1), (0x4030, 4, 2)];
+        let all = [(0x4010, 4, 1), (0x4030, 4, 2), (0x4050, 4, 3)];
+        let old = nit(0x40, 4, 0, 0, 0, Some(2), &all);
+        let new = nit(0x40, 4, 1, 0, 0, Some(2), &retained);
+        let other_nit = nit(0x41, 4, 0, 0, 0, Some(2), &[(0x4050, 4, 3)]);
+        let stale_sdt = sdt(0x46, 0x4050, 4, 3);
+        let mut bat = bat_with_services(1, 0, &[3], b"");
+        bat.truncate(bat.len() - 4);
+        bat[14..18].copy_from_slice(&[0x40, 0x50, 0, 4]);
+        let bat = section_with_crc(bat);
+        for evidence in [
+            None,
+            Some((0x10, &other_nit)),
+            Some((0x11, &stale_sdt)),
+            Some((0x11, &bat)),
+        ] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.set_discovery_profile(DiscoveryProfile::Bs);
+            for (pid, section) in [
+                (0, &pat),
+                (0x100, &pmt),
+                (0x11, &actual_sdt),
+                (0x11, &other_sdt),
+                (0x10, &old),
+            ] {
+                collector.push_section(pid, section);
+            }
+            if let Some((pid, section)) = evidence {
+                collector.push_section(pid, section);
+            }
+            collector.push_section(0x10, &new);
+            collector.push_section(0x10, &new);
+            let state = collector.state();
+            assert_eq!(
+                state
+                    .snapshot
+                    .transports
+                    .iter()
+                    .any(|ts| ts.transport_stream_id == 0x4050),
+                evidence.is_some()
+            );
+            assert_eq!(
+                state
+                    .table_requirements
+                    .iter()
+                    .any(|row| row.component == "SDT-other"
+                        && row.transport_stream_id == Some(0x4050)
+                        && row.required),
+                evidence.is_some()
+            );
+            assert_eq!(
+                state.is_complete(),
+                evidence.is_none() || evidence == Some((0x11, &stale_sdt))
+            );
+        }
+
+        // 未完成旧版が先に余分なTSを仮観測し、新版受信の途中で旧版が後着する場合。
+        let current_nit = nit(0x40, 4, 0, 0, 0, Some(2), &[(0x4010, 4, 1)]);
+        let other = [(0x7fe0, 0x7fe0, 2)];
+        let old_other = [(0x7fe0, 0x7fe0, 2), (0x7fe1, 0x7fe0, 3)];
+        let initial_sdt = sdt(0x46, 0x7fe0, 0x7fe0, 2);
+        let old_first = nit(0x41, 0x7fe0, 0, 0, 1, Some(3), &[]);
+        let old_second = nit(0x41, 0x7fe0, 0, 1, 1, None, &old_other);
+        let new_first = nit(0x41, 0x7fe0, 1, 0, 1, Some(3), &[]);
+        let new_second = nit(0x41, 0x7fe0, 1, 1, 1, None, &other);
+        for new_first_arrives in [false, true] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.set_discovery_profile(DiscoveryProfile::Bs);
+            for (pid, section) in [
+                (0, &pat),
+                (0x100, &pmt),
+                (0x11, &actual_sdt),
+                (0x10, &current_nit),
+                (0x11, &initial_sdt),
+                (0x10, &old_second),
+            ] {
+                collector.push_section(pid, section);
+            }
+            let (first, second) = if new_first_arrives {
+                (&new_first, &new_second)
+            } else {
+                (&new_second, &new_first)
+            };
+            collector.push_section(0x10, first);
+            assert!(!collector.push_section_at(0x10, &old_first, std::time::Instant::now()));
+            collector.push_section(0x10, second);
+            let state = collector.state();
+            assert!(state.is_complete(), "new_first_arrives={new_first_arrives}");
+            assert!(state
+                .snapshot
+                .transports
+                .iter()
+                .all(|ts| ts.transport_stream_id != 0x7fe1));
+        }
+    }
+
+    #[test]
     fn empty_sdt_observes_transport_without_inventing_services() {
         let now = std::time::Instant::now();
         for table_id in [0x42, 0x46] {
@@ -5506,6 +5663,80 @@ mod tests {
         }
     }
 
+    #[test]
+    fn nit_transport_information_conflicts_are_order_independent_and_version_scoped() {
+        let onid = 0x7fe0;
+        let smd = [0xfe, 2, 3, 0];
+        let desc = |key, name| vec![0xcd, 8, key, 9, 0x0e, name, 0x0f, 1, 4, 0];
+        let list = [0x41, 3, 4, 0, 1];
+        for (second_key, second_name, expected_key, expected_name) in [
+            (2, b'B', None, None),
+            (1, b'A', Some(1), Some("A")),
+            (1, b'B', Some(1), None),
+            (2, b'A', None, Some("A")),
+        ] {
+            let a = [desc(1, b'A').as_slice(), &list].concat();
+            let b = [desc(second_key, second_name).as_slice(), &list].concat();
+            let sections = [
+                split_nit_section(onid, 0, 0, 2, &smd, Some(&a)),
+                split_nit_section(onid, 0, 1, 2, &[], Some(&b)),
+                split_nit_section(onid, 0, 2, 2, &[], Some(&a)),
+            ];
+            for known_terrestrial in [false, true] {
+                for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+                    let mut collector = ServiceDiscoveryCollector::default();
+                    if known_terrestrial {
+                        collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+                    }
+                    for index in order {
+                        assert!(collector.push_section_at(
+                            0x10,
+                            &sections[index],
+                            std::time::Instant::now()
+                        ));
+                    }
+                    let state = collector.state();
+                    let transport = &state.snapshot.transports[0];
+                    let service = &state.snapshot.services[0];
+                    assert_eq!(transport.ts_name.as_deref(), expected_name);
+                    assert_eq!(service.ts_name.as_deref(), expected_name);
+                    assert_eq!(transport.remote_control_key_id, expected_key);
+                    assert_eq!(service.remote_control_key_id, expected_key);
+                    assert_eq!(service.service_type, Some(1));
+                    let revised = [desc(3, b'C').as_slice(), &list].concat();
+                    collector.push_section(
+                        0x10,
+                        &split_nit_section(onid, 1, 0, 0, &smd, Some(&revised)),
+                    );
+                    let state = collector.state();
+                    assert_eq!(state.snapshot.transports[0].ts_name.as_deref(), Some("C"));
+                    assert_eq!(state.snapshot.transports[0].remote_control_key_id, Some(3));
+                    assert_eq!(state.snapshot.services[0].ts_name.as_deref(), Some("C"));
+                    assert_eq!(state.snapshot.services[0].remote_control_key_id, Some(3));
+                }
+            }
+            // 同一descriptor loop内の複数受信値も同じ規則で処理する。
+            for descriptors in [
+                [desc(1, b'A'), desc(second_key, second_name)],
+                [desc(second_key, second_name), desc(1, b'A')],
+            ] {
+                let joined = [descriptors[0].as_slice(), descriptors[1].as_slice(), &list].concat();
+                let mut collector = ServiceDiscoveryCollector::default();
+                collector
+                    .push_section(0x10, &split_nit_section(onid, 0, 0, 0, &smd, Some(&joined)));
+                let state = collector.state();
+                assert_eq!(
+                    state.snapshot.transports[0].ts_name.as_deref(),
+                    expected_name
+                );
+                assert_eq!(
+                    state.snapshot.transports[0].remote_control_key_id,
+                    expected_key
+                );
+            }
+        }
+    }
+
     fn bat_with_services(bouquet_id: u8, version: u8, sids: &[u8], name: &[u8]) -> Vec<u8> {
         let mut bytes = vec![
             0x4a,
@@ -6233,6 +6464,115 @@ mod tests {
     }
 
     #[test]
+    fn pat_version_change_preserves_other_transport_pmt_and_filter_candidates() {
+        let pat = |tsid_lo: u8, sid, pid, version: u8| {
+            section_with_crc(vec![
+                0,
+                0xb0,
+                13,
+                0x7f,
+                tsid_lo,
+                0xc1 | version << 1,
+                0,
+                0,
+                0,
+                sid,
+                0xe1,
+                pid,
+            ])
+        };
+        let sdt = |tsid_lo, sid| {
+            section_with_crc(vec![
+                0x42, 0xf0, 0x18, 0x7f, tsid_lo, 0xc1, 0, 0, 0x7f, tsid_lo, 0xff, 0, sid, 0xfc,
+                0xe0, 7, 0x48, 5, 1, 0, 2, b'?', b'M',
+            ])
+        };
+        let pmt = |sid, pid, version: u8| {
+            section_with_crc(vec![
+                2,
+                0xb0,
+                0x12,
+                0,
+                sid,
+                0xc1 | version << 1,
+                0,
+                0,
+                0xe1,
+                pid,
+                0xf0,
+                0,
+                0x1b,
+                0xe1,
+                pid,
+                0xf0,
+                0,
+            ])
+        };
+        for changed in [1u8, 2] {
+            let unchanged = 3 - changed;
+            let mut collector = ServiceDiscoveryCollector::default();
+            collector.set_discovery_profile(DiscoveryProfile::IsdbT);
+            for sid in [1, 2] {
+                let tsid_lo = 0xdf + sid;
+                collector.push_section(0, &pat(tsid_lo, sid, sid, 0));
+                collector.push_section(0x11, &sdt(tsid_lo, sid));
+                collector.push_section(0x100 + u16::from(sid), &pmt(sid, sid, 0));
+            }
+            assert_eq!(collector.pmt_pids_for_section_filters(), [0x101, 0x102]);
+            assert!(collector
+                .state()
+                .snapshot
+                .services
+                .iter()
+                .all(|service| service.pmt_parsed));
+            let changed_pid = changed + 2;
+            collector.push_section(0, &pat(0xdf + changed, changed, changed_pid, 1));
+            assert!(!collector.push_section_at(
+                0,
+                &pat(0xdf + unchanged, unchanged, unchanged, 0),
+                std::time::Instant::now()
+            ));
+            let state = collector.state();
+            let unaffected = state
+                .snapshot
+                .services
+                .iter()
+                .find(|s| s.service_id == u16::from(unchanged))
+                .unwrap();
+            assert_eq!(unaffected.pmt_pid, Some(0x100 + u16::from(unchanged)));
+            assert!(unaffected.pmt_parsed);
+            assert_eq!(unaffected.pcr_pid, Some(0x100 + u16::from(unchanged)));
+            let updated = state
+                .snapshot
+                .services
+                .iter()
+                .find(|s| s.service_id == u16::from(changed))
+                .unwrap();
+            assert_eq!(updated.pmt_pid, Some(0x100 + u16::from(changed_pid)));
+            assert!(!updated.pmt_parsed);
+            assert_eq!(
+                collector.pmt_pids_for_section_filters(),
+                [0x100 + u16::from(unchanged), 0x100 + u16::from(changed_pid)]
+            );
+            assert!(collector.push_section_at(
+                0x100 + u16::from(unchanged),
+                &pmt(unchanged, unchanged, 1),
+                std::time::Instant::now()
+            ));
+            collector.push_section(
+                0x100 + u16::from(changed_pid),
+                &pmt(changed, changed_pid, 0),
+            );
+            assert!(collector
+                .state()
+                .snapshot
+                .services
+                .iter()
+                .all(|service| service.pmt_parsed));
+        }
+    }
+
+    #[test]
     fn collector_reports_complete_only_after_pat_nit_sdt_and_required_pmts() {
         let pat = section_with_crc(vec![
             0x00, 0xb0, 0x0d, 0x00, 0x11, 0xc1, 0x00, 0x00, 0x00, 0x01, 0xe1, 0x00,
@@ -6453,10 +6793,11 @@ mod semantic_facts_coverage_tests {
 
         let canonical = serde_json::to_string(&CasFactsV1::from(facts)).unwrap();
         let mut program: serde_json::Value = serde_json::from_str(include_str!(
-            "../../testdata/program_provider_data_v1/minimal_clear_program.json"
+            "../../testdata/program_provider_data_v2/minimal_clear_program.json"
         ))
         .unwrap();
         program["schema"] = serde_json::json!("maleicacid.tv.programRequest");
+        program["schemaVersion"] = serde_json::json!(1);
         program.as_object_mut().unwrap().remove("casFacts");
         program["casFactsCanonicalJson"] = serde_json::json!(canonical);
         program["cas"]["requiresCas"] = serde_json::json!(facts.requires_cas);
@@ -7074,6 +7415,95 @@ mod ca_metadata_tests {
     }
 
     #[test]
+    fn conflicting_cat_retires_ca_metadata_in_both_orders_until_recovery() {
+        let cat = |version: u8, pid_low: u8| {
+            section_with_crc(vec![
+                0x01,
+                0xb0,
+                0x0f,
+                0,
+                1,
+                0xc1 | (version << 1),
+                0,
+                0,
+                0x09,
+                0x04,
+                0,
+                5,
+                0xe1,
+                pid_low,
+            ])
+        };
+        for (first, second) in [(0x23, 0x24), (0x24, 0x23)] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            let now = std::time::Instant::now();
+            assert!(collector.push_section_at(1, &cat(1, first), now));
+            assert_eq!(
+                collector.state().snapshot.cat_ca.descriptors[0].ca_pid,
+                0x100 | u16::from(first)
+            );
+            let key = (1, 1, 1, TRACKER_GLOBAL_SCOPE);
+            assert!(collector.section_trackers[&key].is_complete());
+            for pid in [second, first, second] {
+                assert!(!collector.push_section_at(1, &cat(1, pid), now));
+                assert!(!collector.section_trackers[&key].is_complete());
+                assert!(collector.state().snapshot.cat_ca.descriptors.is_empty());
+            }
+            assert!(collector.push_section_at(1, &cat(2, 0x25), now));
+            assert!(collector.section_trackers[&key].is_complete());
+            assert_eq!(
+                collector.state().snapshot.cat_ca.descriptors[0].ca_pid,
+                0x125
+            );
+        }
+    }
+
+    #[test]
+    fn pmt_adopts_at_most_32_es_and_ca_metadata_on_reacquisition() {
+        let pat = section_with_crc(vec![0, 0xb0, 0x0d, 0, 0x11, 0xc1, 0, 0, 0, 1, 0xe1, 0]);
+        let sdt = section_with_crc(vec![
+            0x42, 0xf0, 0x18, 0, 0x11, 0xc1, 0, 0, 0, 0x22, 0, 0, 1, 0xfc, 0xf0, 7, 0x48, 5, 1, 0,
+            2, b'T', b'1',
+        ]);
+        let pmt = |count: u8, ca_index: u8| {
+            let mut bytes = vec![2, 0xb0, 0, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0];
+            for index in 1..=count {
+                let ca = if index == ca_index { 6 } else { 0 };
+                bytes.extend([0x0f, 0xe1, index, 0xf0, ca]);
+                if ca != 0 {
+                    bytes.extend([9, 4, 0, 5, 0xe1, 0x80]);
+                }
+            }
+            bytes[2] = (bytes.len() + 1) as u8;
+            section_with_crc(bytes)
+        };
+        for (count, ca_index, expected) in [(32, 32, true), (33, 32, true), (33, 33, false)] {
+            let mut collector = ServiceDiscoveryCollector::default();
+            let now = std::time::Instant::now();
+            assert!(collector.push_section_at(0, &pat, now));
+            assert!(collector.push_section_at(0x11, &sdt, now));
+            let initial = pmt(count, ca_index);
+            assert!(collector.push_section_at(0x100, &initial, now));
+            let state = collector.state();
+            let facts = &state.semantic_facts_by_service[0];
+            assert_eq!(facts.elementary_streams.len(), 32);
+            assert_eq!(facts.requires_cas, expected);
+            assert_eq!(facts.es_ca_descriptors.len(), usize::from(expected));
+            let updated = pmt(33, if expected { 33 } else { 32 });
+            assert!(collector.push_section_at(
+                0x100,
+                &updated,
+                now + crate::sections::TABLE_REACQUISITION_AGE
+            ));
+            let updated = collector.state();
+            let facts = &updated.semantic_facts_by_service[0];
+            assert_eq!(facts.elementary_streams.len(), 32);
+            assert_eq!(facts.requires_cas, !expected);
+            assert_eq!(facts.es_ca_descriptors.len(), usize::from(!expected));
+        }
+    }
+
+    #[test]
     fn cat_multiple_sections_are_merged_for_same_version() {
         let cat_sec0 = section_with_crc(vec![
             0x01, 0xb0, 0x0f, 0x00, 0x01, 0xc3, 0x00, 0x01, 0x09, 0x04, 0x00, 0x05, 0xe1, 0x23,
@@ -7186,13 +7616,13 @@ mod service_scoped_ca_metadata_tests {
 
 #[cfg(test)]
 mod section_tracker_consistency_tests {
-    use super::{parse_nit_transport_metadata, NitNetworkName, SectionTracker};
+    use super::{parse_nit_transport_metadata, NitTransportFacts, SectionTracker};
 
     #[test]
     fn partial_reception_descriptor_exposes_only_listed_service_ids() {
         let descriptors = [0xfb, 4, 0x01, 0x01, 0x01, 0x02];
         let metadata =
-            parse_nit_transport_metadata(&descriptors, false, &mut NitNetworkName::default());
+            parse_nit_transport_metadata(&descriptors, false, &mut NitTransportFacts::default());
         assert_eq!(
             metadata
                 .partial_reception_services
@@ -7203,7 +7633,7 @@ mod section_tracker_consistency_tests {
 
         let malformed = [0xfb, 3, 0x01, 0x01, 0xff];
         assert!(
-            parse_nit_transport_metadata(&malformed, false, &mut NitNetworkName::default())
+            parse_nit_transport_metadata(&malformed, false, &mut NitTransportFacts::default())
                 .partial_reception_services
                 .is_empty()
         );

@@ -35,6 +35,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.Surface
+import com.maleicacid.tvinput.aribsi.AribAvcSignaling
 import com.maleicacid.tvinput.aribsi.AribCodecFacts
 import com.maleicacid.tvinput.aribsi.AribComponentEntry
 import com.maleicacid.tvinput.aribsi.AribComponents
@@ -663,6 +664,76 @@ class PlaybackFilterAdmissionTest {
         }
     }
 
+    @Suppress("LongMethod")
+    @Test
+    @Config(shadows = [CurrentProgramIdentity::class, PlaybackStartupCleanupTest.NativeMediaSync::class])
+    fun parentalReevaluationPreservesPendingRecoveryUnlessBlocked() {
+        for (block in listOf(false, true)) {
+            var controlsEnabled = false
+            val context = parentalControlsContext { controlsEnabled }
+            RetryFixture(context = context).use { fixture ->
+                val session = fixture.session
+                val key = fixture.signature.serviceKey
+                val controller = ReflectionHelpers.getField<TunerController>(session, "tunerController")
+                fixture.executor.callControl(5_000L) {
+                    val channel =
+                        TunerController.ResolvedChannel(
+                            null,
+                            "retry",
+                            key,
+                            1,
+                            "test",
+                            "1",
+                            "ISDB_T",
+                            FrequencyHz(473_000_000L),
+                            StreamSelector.NONE,
+                            null,
+                            null,
+                        )
+                    ReflectionHelpers.setField(session, "currentService", key)
+                    ReflectionHelpers.setField(controller, "currentTune", channel)
+                    ReflectionHelpers.setField(controller, "tuneAccepted", true)
+                    ReflectionHelpers.setField(controller, "tuneGeneration", 1L)
+                    controller.setSurface(ReflectionHelpers.getField<Surface>(session, "surface"))
+                    val resolver =
+                        CurrentProgramRatingResolver { _, projection, _, _, _ ->
+                            MatrixCursor(projection).apply {
+                                val now = System.currentTimeMillis()
+                                val rating = TvContentRating.createRating("test", "test", "blocked")
+                                addRow(arrayOf(1L, 1, now - 1_000L, now + 60_000L, rating.flattenToString(), byteArrayOf(1)))
+                            }
+                        }
+                    ReflectionHelpers.setField(session, "currentProgramRatingResolver", resolver)
+                    ReflectionHelpers.setField(session, "currentChannelUri", TvContract.buildChannelUri(1L))
+                    // 許可状態が既に確定している失敗世代を用いる。開始処理をここでは発火しない。
+                    reevaluateParentalControls(session)
+                    ReflectionHelpers.setField(session, "latestLiveSnapshot", liveRatingTestSnapshot(key))
+                }
+                fixture.reportFailure(7L)
+                val failed = fixture.state()
+                assertTrue(failed is PlaybackStartState.Failed)
+                val reservation = fixture.pendingTimer()
+                controlsEnabled = block
+                context.sendBroadcast(Intent(TvInputManager.ACTION_PARENTAL_CONTROLS_ENABLED_CHANGED))
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                drainRatingData(fixture.executor)
+                if (block) {
+                    assertFalse(fixture.hasReservation())
+                    assertEquals(PlaybackStartState.Stopped, fixture.state())
+                    reservation.run()
+                    drainRatingData(fixture.executor)
+                    assertEquals(PlaybackStartState.Stopped, fixture.state())
+                } else {
+                    assertEquals(failed, fixture.state())
+                    assertTrue(reservation === fixture.pendingTimer())
+                    fixture.runReservation()
+                    assertFalse(fixture.hasReservation())
+                    assertTrue(fixture.state() is PlaybackStartState.WaitingFirstOutput)
+                }
+            }
+        }
+    }
+
     @Test
     fun videoRecoveryRequiresValidSurfaceBothWhenScheduledAndWhenRun() {
         RetryFixture(surfaceReady = false).use { fixture ->
@@ -1220,38 +1291,56 @@ class PlaybackFilterAdmissionTest {
     }
 
     @Test
-    fun hevcNonEmptyMaterializationLossInvalidatesOldInputBeforeAndAfterConfiguration() {
-        for (configured in listOf(false, true)) {
-            val missing = mediaEvent(2L)
-            val unmappable =
-                mappedMediaEvent(byteArrayOf(1, 2)).also {
-                    Shadow
-                        .extract<NativeLinearBlock>(requireNotNull(Shadow.extract<NativeMediaEvent>(it).block))
-                        .mapFailure = IllegalStateException("injected map failure")
-                }
-            val outOfBounds =
-                mappedMediaEvent(byteArrayOf(1, 2)).also {
-                    Shadow
-                        .extract<NativeLinearBlock>(requireNotNull(Shadow.extract<NativeMediaEvent>(it).block))
-                        .data = byteArrayOf(1)
-                }
-            for (rejected in listOf(missing, unmappable, outOfBounds)) {
-                assertHevcMaterializationLossStops(configured, rejected)
+    fun avNonEmptyMaterializationLossInvalidatesConfiguredInputAndHevcStartup() {
+        for (kind in PlaybackPipeline.VideoCodecKind.entries) {
+            for (rejected in materializationFailures()) {
+                assertVideoMaterializationLossStops(kind, configured = true, rejected)
             }
         }
+        for (rejected in materializationFailures()) {
+            assertVideoMaterializationLossStops(PlaybackPipeline.VideoCodecKind.HEVC, configured = false, rejected)
+        }
+        for (rejected in materializationFailures()) assertAudioMaterializationLossStops(rejected)
+        assertMpeg2ContractRejectionDoesNotRequestInputLossRecovery()
     }
 
-    private fun assertHevcMaterializationLossStops(
+    private fun materializationFailures(): List<MediaEvent> {
+        val getterFailure =
+            mediaEvent(2L).also {
+                Shadow.extract<NativeMediaEvent>(it).onBlockRead = { throw IllegalStateException("injected LinearBlock getter failure") }
+            }
+        val missing = mediaEvent(2L)
+        val unmappable =
+            mappedMediaEvent(byteArrayOf(1, 2)).also {
+                Shadow
+                    .extract<NativeLinearBlock>(requireNotNull(Shadow.extract<NativeMediaEvent>(it).block))
+                    .mapFailure = IllegalStateException("injected map failure")
+            }
+        val outOfBounds =
+            mappedMediaEvent(byteArrayOf(1, 2)).also {
+                Shadow
+                    .extract<NativeLinearBlock>(requireNotNull(Shadow.extract<NativeMediaEvent>(it).block))
+                    .data = byteArrayOf(1)
+            }
+        return listOf(getterFailure, missing, unmappable, outOfBounds)
+    }
+
+    private fun assertVideoMaterializationLossStops(
+        kind: PlaybackPipeline.VideoCodecKind,
         configured: Boolean,
         rejected: MediaEvent,
     ) {
         Fixture().use { fixture ->
-            val kind = PlaybackPipeline.VideoCodecKind.HEVC
+            ShadowMediaCodecList.reset()
             fixture.decoder(videoKind = kind)
             val filter = fixture.avFilter(false, kind)
             val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
-            val prefix = hevcHeaders().reduce(ByteArray::plus) + byteArrayOf(0, 0, 1, 0x46, 1, 0x10)
-            val headers = if (configured) null else mappedMediaEvent(prefix)
+            val headers =
+                if (configured) {
+                    null
+                } else {
+                    mappedMediaEvent(hevcHeaders().reduce(ByteArray::plus) + byteArrayOf(0, 0, 1, 0x46, 1, 0x10))
+                }
             val empty = mediaEvent(0L)
             if (headers == null) {
                 fixture.attachCodec(videoKind = kind)
@@ -1282,10 +1371,72 @@ class PlaybackFilterAdmissionTest {
             val events = listOfNotNull(headers, empty, rejected, late)
             fixture.assertStoppedVideo(decoder, filter, events)
             assertEquals(0, Shadow.extract<NativeMediaEvent>(late).blockReads)
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(rejected).blockReads)
             val failedBlock = Shadow.extract<NativeMediaEvent>(rejected).block
             if (failedBlock != null) assertEquals(1, Shadow.extract<NativeLinearBlock>(failedBlock).recycles)
-            val delegate = ReflectionHelpers.getField<Lazy<CodecHeaderProbe>>(decoder, "configurationProbe\$delegate")
-            assertNull(delegate.value.findHevc(ByteBuffer.wrap(byteArrayOf(0, 0, 1, 0x26, 1, 0xbf.toByte(), 0xff.toByte()))))
+            if (kind == PlaybackPipeline.VideoCodecKind.HEVC) {
+                val delegate = ReflectionHelpers.getField<Lazy<CodecHeaderProbe>>(decoder, "configurationProbe\$delegate")
+                assertNull(delegate.value.findHevc(ByteBuffer.wrap(byteArrayOf(0, 0, 1, 0x26, 1, 0xbf.toByte(), 0xff.toByte()))))
+            }
+        }
+    }
+
+    private fun assertAudioMaterializationLossStops(rejected: MediaEvent) {
+        Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
+            fixture.decoder(audio = true)
+            fixture.attachCodec(audio = true)
+            val filter = fixture.avFilter(true)
+            val empty = mediaEvent(0L)
+            deliver(filter, empty)
+            fixture.drain()
+            assertTrue(fixture.unavailable.isEmpty())
+            val late = mappedMediaEvent()
+            deliver(filter, arrayOf(rejected, late))
+            fixture.drain()
+            val failure = fixture.unavailable.single()
+            assertEquals(PlaybackPipeline.PlaybackUnavailableReason.COMPRESSED_INPUT_LOSS, failure.reason)
+            assertEquals(7L, failure.generation)
+            assertTrue(failure.detail.contains("MEDIA_EVENT_MATERIALIZATION_FAILED"))
+            assertNull(ReflectionHelpers.getField<Any?>(fixture.pipeline, "audioDecoder"))
+            assertNull(ReflectionHelpers.getField<Any?>(fixture.pipeline, "audioFilter"))
+            assertEquals(1, Shadow.extract<NativeFilter>(filter).closes)
+            assertEquals(0, Shadow.extract<NativeMediaEvent>(late).blockReads)
+            val stale = mappedMediaEvent()
+            deliver(filter, stale)
+            fixture.drain()
+            assertEquals(0, Shadow.extract<NativeMediaEvent>(stale).blockReads)
+            listOf(empty, rejected, late, stale).forEach {
+                assertEquals(1, Shadow.extract<NativeMediaEvent>(it).releases)
+            }
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(rejected).blockReads)
+            Shadow.extract<NativeMediaEvent>(rejected).block?.let {
+                assertEquals(1, Shadow.extract<NativeLinearBlock>(it).recycles)
+            }
+        }
+    }
+
+    private fun assertMpeg2ContractRejectionDoesNotRequestInputLossRecovery() {
+        Fixture().use { fixture ->
+            ShadowMediaCodecList.reset()
+            val kind = PlaybackPipeline.VideoCodecKind.MPEG2
+            fixture.decoder(videoKind = kind)
+            fixture.attachCodec(videoKind = kind)
+            val filter = fixture.avFilter(false, kind)
+            val invalid = mappedMediaEvent(pts90k = -1L)
+            val secure = mediaEvent(1L, secure = true)
+            deliver(filter, arrayOf(invalid, secure))
+            fixture.drain()
+            assertEquals(
+                listOf(
+                    PlaybackPipeline.PlaybackUnavailableReason.INVALID_MEDIA_TIMESTAMP,
+                    PlaybackPipeline.PlaybackUnavailableReason.VIDEO_CODEC_ERROR,
+                ),
+                fixture.unavailable.map { it.reason },
+            )
+            assertStartupEventReturned(invalid)
+            assertEquals(0, Shadow.extract<NativeMediaEvent>(secure).blockReads)
+            assertEquals(1, Shadow.extract<NativeMediaEvent>(secure).releases)
         }
     }
 
@@ -1592,11 +1743,11 @@ class PlaybackFilterAdmissionTest {
             val rejected = mappedMediaEvent()
             fixture.whileOwnerBlocked {
                 deliver(video, accepted)
-                // 1-byte eventの3 slot以外を既存permitで予約し、本番callbackの拒否を起こす。
+                // 次のcallbackに必要な3枠は残さず、試験のdrain marker用1枠だけを残す。
                 fixture.executor.executeCallback(
                     isReleased = { false },
                     onFailure = { throw it },
-                    dataSlots = 16 * 1024 - 3,
+                    dataSlots = 16 * 1024 - 4,
                 ) {}
                 deliver(video, rejected)
             }
@@ -2189,7 +2340,7 @@ class PlaybackFilterAdmissionTest {
     fun mpeg2StartupRejectsAHeaderSpanningMaterializationOrSampleLoss() {
         val kind = PlaybackPipeline.VideoCodecKind.MPEG2
         registerTestDecoder(kind.mime, false, kind)
-        for (gap in listOf(mediaEvent(1L), mappedMediaEvent(ByteArray(6 * 1024 * 1024 + 1) { 0x55 }))) {
+        for (gap in materializationFailures() + mappedMediaEvent(ByteArray(6 * 1024 * 1024 + 1) { 0x55 })) {
             Fixture().use { fixture ->
                 fixture.decoder(videoKind = kind)
                 val filter = fixture.avFilter(false, videoKind = kind)
@@ -2201,6 +2352,8 @@ class PlaybackFilterAdmissionTest {
                 fixture.drain()
                 assertStartupEventReturned(prefix)
                 assertEquals(1, Shadow.extract<NativeMediaEvent>(gap).releases)
+                assertTrue(fixture.unavailable.isEmpty())
+                assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
                 deliver(filter, suffix)
                 fixture.drain()
                 val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "videoDecoder")
@@ -2231,11 +2384,11 @@ class PlaybackFilterAdmissionTest {
             fixture.drain()
             fixture.whileOwnerBlocked {
                 deliver(filter, queued)
-                // 4byteのcallbackが使う3 slot以外を予約し、次のcallbackを実際の入口で拒否する。
+                // 次のcallbackに必要な3枠は残さず、試験のdrain marker用1枠だけを残す。
                 fixture.executor.executeCallback(
                     isReleased = { false },
                     onFailure = { throw it },
-                    dataSlots = 16 * 1024 - 3,
+                    dataSlots = 16 * 1024 - 4,
                 ) {}
                 deliver(filter, rejected)
             }
@@ -2259,6 +2412,68 @@ class PlaybackFilterAdmissionTest {
             assertTrue(ReflectionHelpers.getField<Any?>(decoder, "codec") is MediaCodec)
             fixture.pipeline.stop()
             listOf(suffix, fresh).forEach(::assertStartupEventReturned)
+        }
+    }
+
+    @Test
+    @Config(shadows = [AvailableDecoder::class])
+    fun mpegAudioStartupHeaderMustNotCrossCallbackCapacityLoss() {
+        registerTestDecoder(MediaFormat.MIMETYPE_AUDIO_MPEG, true, PlaybackPipeline.VideoCodecKind.MPEG2)
+        for (lost in listOf(false, true)) verifyMpegAudioStartupHeader(lost)
+    }
+
+    private fun verifyMpegAudioStartupHeader(lost: Boolean) {
+        Fixture().use { fixture ->
+            fixture.decoder(audio = true)
+            val filter = fixture.avFilter(true)
+            val prefix = mappedMediaEvent(byteArrayOf(0xff.toByte(), 0xfb.toByte()))
+            deliver(filter, prefix)
+            fixture.drain()
+            val decoder = ReflectionHelpers.getField<Any>(fixture.pipeline, "audioDecoder")
+            assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
+            if (lost) {
+                val queued = mappedMediaEvent(byteArrayOf(0xff.toByte(), 0xfb.toByte()))
+                val rejected = mappedMediaEvent(byteArrayOf(0x55))
+                fixture.whileOwnerBlocked {
+                    deliver(filter, queued)
+                    // 次のcallbackに必要な3枠は残さず、試験のdrain marker用1枠だけを残す。
+                    fixture.executor.executeCallback(
+                        isReleased = { false },
+                        onFailure = { throw it },
+                        dataSlots = 16 * 1024 - 4,
+                    ) {}
+                    deliver(filter, rejected)
+                }
+                fixture.executor.callControl(5_000L) { Unit }
+                fixture.drain()
+                assertStartupEventReturned(prefix)
+                listOf(queued, rejected).forEach {
+                    val native = Shadow.extract<NativeMediaEvent>(it)
+                    assertEquals(1, native.releases)
+                    assertEquals(0, native.blockReads)
+                }
+            }
+            val suffix = mappedMediaEvent(byteArrayOf(0x90.toByte(), 0x64))
+            deliver(filter, suffix)
+            fixture.drain()
+            if (lost) {
+                assertEquals(null, ReflectionHelpers.getField<Any?>(decoder, "codec"))
+                assertEquals(listOf(suffix), fixture.pendingEvents(true))
+                val fresh = mappedMediaEvent(byteArrayOf(0xff.toByte(), 0xfb.toByte(), 0x94.toByte(), 0xc4.toByte()))
+                deliver(filter, fresh)
+                fixture.drain()
+                assertTrue(ReflectionHelpers.getField<Any?>(decoder, "codec") is MediaCodec)
+                assertEquals(48_000, ReflectionHelpers.getField<Int>(decoder, "outputSampleRate"))
+                assertEquals(1, ReflectionHelpers.getField<Int>(decoder, "outputChannels"))
+                fixture.pipeline.stop()
+                listOf(suffix, fresh).forEach(::assertStartupEventReturned)
+            } else {
+                assertTrue(ReflectionHelpers.getField<Any?>(decoder, "codec") is MediaCodec)
+                assertEquals(44_100, ReflectionHelpers.getField<Int>(decoder, "outputSampleRate"))
+                assertEquals(2, ReflectionHelpers.getField<Int>(decoder, "outputChannels"))
+                fixture.pipeline.stop()
+                listOf(prefix, suffix).forEach(::assertStartupEventReturned)
+            }
         }
     }
 
@@ -2953,8 +3168,24 @@ class PlaybackFilterAdmissionTest {
             val pipeline = ReflectionHelpers.getField<PlaybackPipeline>(controller, "playbackPipeline")
             val key = fixture.signature.serviceKey
             val snapshot = liveRatingTestSnapshot(key)
-            val audio = AribElementaryStream(TsPid(0x102), 0x0f, 0x10, null, null, codec = "AAC")
-            val service = snapshot.services.single().let { it.copy(streams = it.streams + audio) }
+            val audio =
+                AribElementaryStream(
+                    TsPid(0x102),
+                    0x0f,
+                    0x10,
+                    null,
+                    null,
+                    codec = "AAC",
+                    codecFacts = AribCodecFacts(profileLevel = "0x50", rawDescriptorsHex = "1c0150"),
+                )
+            val service =
+                snapshot.services.single().let { current ->
+                    val video =
+                        current.streams.single().copy(
+                            codecFacts = AribCodecFacts(avc = AribAvcSignaling(0x64, 0, 0x28), rawDescriptorsHex = "28046400281f"),
+                        )
+                    current.copy(streams = listOf(video, audio))
+                }
             val facts = mapOf(key to snapshot.semanticFactsByServiceKey.getValue(key).copy(elementaryStreams = service.streams))
             val base =
                 snapshot.copy(
@@ -3078,6 +3309,31 @@ class PlaybackFilterAdmissionTest {
                 assertEquals("2/0", ReflectionHelpers.getField<String>(decoder, "channelConfiguration"))
                 assertTrue(track === ReflectionHelpers.getField<AudioTrack>(pipeline, "audioTrack"))
                 assertTrue(sync === ReflectionHelpers.getField<MediaSync>(pipeline, "mediaSync"))
+                // 再選択は通常のSession入口から行い、PMTの表示用情報だけが変更された場合も資源を維持する。
+                val oldVideo = service.streams.first()
+                val changedAudio = audio.copy(codecFacts = audio.codecFacts.copy(profileLevel = "0x51", rawDescriptorsHex = "1c0151"))
+                val changedVideo = oldVideo.copy(codecFacts = oldVideo.codecFacts.copy(rawDescriptorsHex = "28046400289f"))
+                val metadataVariants =
+                    listOf(
+                        service.copy(streams = listOf(oldVideo, changedAudio)),
+                        service.copy(streams = listOf(changedVideo, audio)),
+                    )
+                for (updated in metadataVariants) {
+                    val changed = refined.copy(services = listOf(updated))
+                    ReflectionHelpers.setField(session, "latestLiveSnapshot", changed)
+                    assertTrue(
+                        ReflectionHelpers.callInstanceMethod<Boolean>(
+                            session,
+                            "onSelectTrackOnSessionExecutor",
+                            ReflectionHelpers.ClassParameter.from(Int::class.javaPrimitiveType, TvTrackInfo.TYPE_AUDIO),
+                            ReflectionHelpers.ClassParameter.from(String::class.java, TunerSelectionPolicy.trackIdForAudio(audio)),
+                        ),
+                    )
+                    assertEquals(PlaybackStartState.Started(waiting.signature, generation), fixture.state())
+                    assertTrue(video === ReflectionHelpers.getField<Filter>(pipeline, "videoFilter"))
+                    assertTrue(filter === ReflectionHelpers.getField<Filter>(pipeline, "audioFilter"))
+                    assertTrue(sync === ReflectionHelpers.getField<MediaSync>(pipeline, "mediaSync"))
+                }
                 evaluate(audioComponentSnapshot(base, audio, "3/1", false))
                 val layoutChanged = ReflectionHelpers.getField<PlaybackStartState.WaitingFirstOutput>(session, "playbackState")
                 assertTrue(layoutChanged.pipelineGeneration > generation)
@@ -3430,6 +3686,61 @@ class PlaybackFilterAdmissionTest {
                 assertTrue(fixture.selectAudio(session, newTrack), stage)
                 assertEquals(next, ReflectionHelpers.getField<Any>(fixture.pipeline, "activeSelection"), stage)
             }
+        }
+    }
+
+    @Suppress("LongMethod")
+    @Test
+    fun recoveredAudioPidJoinsCurrentVideoEpochAfterLongInputGap() {
+        Fixture().use { fixture ->
+            fixture.decoder(false)
+            fixture.decoder(true)
+            val video = fixture.avFilter(false)
+            val oldAudio = fixture.avFilter(true)
+            ShadowMediaCodecList.reset()
+            val videoCodec = fixture.attachCodec()
+            ShadowMediaCodecList.reset()
+            val audioCodec = fixture.attachCodec(audio = true)
+            val selection = fixture.audioSelection()
+            val next = selection.copy(audio = selection.audio!!.copy(elementaryPid = TsPid(0x111)))
+            val session = fixture.audioSession(selection, next)
+            val newTrack = TunerSelectionPolicy.trackIdForAudio(next.audio!!)
+
+            fun queue(
+                filter: Filter,
+                codec: MediaCodec,
+                rawPts: Long,
+            ): Long {
+                val sample = mappedMediaEvent(pts90k = rawPts)
+                deliver(filter, sample)
+                fixture.drain()
+                val native = Shadow.extract<NativeCodec>(codec)
+                // 最初のindexは通知し、以降は返却済みの同じindexへ投入する。
+                if (native.inputQueued.count != 0L) postCodecCallback(codec, 1, 0, null)
+                assertTrue(native.inputQueued.await(5, TimeUnit.SECONDS))
+                fixture.drain()
+                val pts = native.lastInputPtsUs
+                assertTrue(native.lastInputBlock === Shadow.extract<NativeMediaEvent>(sample).block)
+                returnCodecInputAndAwaitEventRelease(codec, sample)
+                fixture.drain()
+                return pts
+            }
+            val seed = queue(video, videoCodec, 0L)
+            assertEquals(seed, queue(oldAudio, audioCodec, 0L))
+            Shadow.extract<NativeTuner>(fixture.tuner).failNextOpenAt = "open"
+            assertFalse(fixture.selectAudio(session, newTrack))
+            // 映像は半周期未満の差で進め、半周期以上に到達してから音声を再取得する。
+            queue(video, videoCodec, 1L shl 31)
+            val now = (1L shl 32) + 90_000L
+            val videoPts = queue(video, videoCodec, now)
+            assertEquals(((1L shl 32) + now) * 1_000_000L / 90_000L, videoPts)
+            assertTrue(fixture.selectAudio(session, newTrack))
+            val recovered = ReflectionHelpers.getField<Filter>(fixture.pipeline, "audioFilter")
+            assertEquals(videoPts, queue(recovered, audioCodec, now))
+            assertEquals(0, Shadow.extract<NativeFilter>(video).closes)
+            assertEquals(7L, fixture.pipeline.currentPlaybackGenerationForTest())
+            assertEquals(videoPts + 1_000_000L, queue(video, videoCodec, now + 90_000L))
+            assertEquals(videoPts + 1_000_000L, queue(recovered, audioCodec, now + 90_000L))
         }
     }
 
@@ -5109,6 +5420,7 @@ class PlaybackFilterAdmissionTest {
         length: Long,
         pts90k: Long = 0L,
         offset: Long = 0L,
+        secure: Boolean = false,
     ): MediaEvent =
         MediaEvent::class.java.declaredConstructors
             .single { it.parameterCount == 15 }
@@ -5122,7 +5434,7 @@ class PlaybackFilterAdmissionTest {
                 length,
                 offset,
                 null,
-                false,
+                secure,
                 0L,
                 0,
                 false,

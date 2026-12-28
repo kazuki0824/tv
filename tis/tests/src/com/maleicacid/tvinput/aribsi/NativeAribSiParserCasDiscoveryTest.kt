@@ -3,7 +3,11 @@
 
 package com.maleicacid.tvinput.aribsi
 
+import com.maleicacid.tvinput.common.FrequencyHz
 import com.maleicacid.tvinput.common.TsPid
+import com.maleicacid.tvinput.db.ChannelRecord
+import com.maleicacid.tvinput.tis.ChannelNumberingPolicy
+import com.maleicacid.tvinput.tis.ScanCandidate
 import com.maleicacid.tvinput.tis.TunerSelectionPolicy
 import org.json.JSONArray
 import org.json.JSONObject
@@ -740,6 +744,8 @@ class NativeAribSiParserCasDiscoveryTest {
     fun updatedSdtExcludesPreviouslyDeclaredEitLayer() {
         verifyUnannouncedEitRequiresReacquisition()
         verifyStoppedScheduleKeepsActualPfHistory()
+        verifyPfSectionsKeepDisjointIntervals(0x12)
+        verifyPfSectionsKeepDisjointIntervals(0x13)
         for (completeLow in listOf(false, true)) {
             NativeAribSiParser().use { parser ->
                 announcePfLayers(parser, 5)
@@ -795,6 +801,74 @@ class NativeAribSiParserCasDiscoveryTest {
         }
     }
 
+    @Test
+    fun unfinishedLowPfBoundsRetireOverflowedHistoryWithoutWideningDeletion() {
+        for ((updates, retainedFrom) in listOf(513 to 0, 514 to 513, 1024 to 513)) {
+            verifyHistoryWindowBound(updates, retainedFrom)
+        }
+    }
+
+    private fun verifyHistoryWindowBound(
+        updates: Int,
+        retainedFrom: Int,
+    ) {
+        NativeAribSiParser().use { parser ->
+            announcePfLayers(parser, 5)
+
+            fun emptyLow(number: Int) =
+                eitWithDescriptors(emptyList())
+                    .take(14)
+                    .toMutableList()
+                    .also {
+                        it[6] = number
+                        it[7] = 1
+                        setSectionLength(it, 0xf0)
+                    }.toIntArray()
+
+            check(parser.ingestSection(TsPid.L_EIT, section(emptyLow(0))) == SiStatus.OK)
+            var start = 0L
+            for (index in 0 until updates) {
+                val hour = index / 60
+                val minute = index % 60
+                val high =
+                    eitWithDescriptors(emptyList()).apply {
+                        this[5] = 0xc1 or ((index % 32) shl 1)
+                        this[18] = (hour / 10 shl 4) or (hour % 10)
+                        this[19] = (minute / 10 shl 4) or (minute % 10)
+                        this[21] = 0
+                        this[22] = 0
+                        this[23] = 0x30
+                    }
+                check(parser.ingestSection(TsPid.EIT, section(high)) == SiStatus.OK)
+                val snapshot = parser.takeProgramPublishSnapshot()
+                val event = snapshot.events.single()
+                if (index == 0) start = event.startTimeMillis
+                check(event.startTimeMillis == start + index * 60_000L)
+                check(snapshot.updateWindows.isEmpty())
+                check(snapshot.authoritativeProgramKeysByService.isEmpty())
+            }
+            check(parser.ingestSection(TsPid.L_EIT, section(emptyLow(1))) == SiStatus.OK)
+            val expected =
+                (retainedFrom until updates).map { index ->
+                    val begin = start + index * 60_000L
+                    begin to begin + 30_000L
+                }
+            repeat(2) {
+                val completed = parser.takeProgramPublishSnapshot()
+                check(completed.events.size == 1)
+                check(
+                    completed.authoritativeProgramKeysByService.values
+                        .single()
+                        .size == 1,
+                )
+                check(completed.updateWindows.all { it.deletionAuthoritative })
+                check(completed.updateWindows.map { it.windowStartMillis to it.windowEndMillis } == expected) {
+                    "updates=$updates expected=${expected.size} actual=${completed.updateWindows.size}"
+                }
+            }
+        }
+    }
+
     private fun verifyStoppedScheduleKeepsActualPfHistory() {
         NativeAribSiParser().use { parser ->
             val sdt = SDT_SCRAMBLED_SERVICE_BODY.copyOf().also { it[13] = 0xf3 }
@@ -820,10 +894,50 @@ class NativeAribSiParserCasDiscoveryTest {
             sdt[13] = 0xf1
             check(parser.ingestSection(TsPid(PID_SDT), section(sdt)) == SiStatus.OK)
             val updated = parser.takeProgramPublishSnapshot()
-            val window = updated.updateWindows.single()
+            val windows = updated.updateWindows
             check(updated.eitInstances.none { it.tableId == 0x50 })
-            check(window.deletionAuthoritative && window.windowStartMillis == initial.windowStartMillis)
-            check(window.windowEndMillis - window.windowStartMillis == 5_400_000L)
+            check(windows.all { it.deletionAuthoritative })
+            check(
+                windows.map { it.windowStartMillis to it.windowEndMillis } ==
+                    listOf(
+                        initial.windowStartMillis to initial.windowEndMillis,
+                        (initial.windowStartMillis + 3_600_000L) to (initial.windowEndMillis + 3_600_000L),
+                    ),
+            )
+        }
+    }
+
+    private fun verifyPfSectionsKeepDisjointIntervals(nextHour: Int) {
+        // 実際のCRC付き同版p/f・同一PIDを受信し、現在と次番組の間隔だけを変える。
+        NativeAribSiParser().use { parser ->
+            announcePfLayers(parser, 4)
+            val present =
+                eitWithDescriptors(emptyList()).apply {
+                    this[7] = 1
+                    this[22] = 0x20
+                }
+            val following =
+                present.copyOf().apply {
+                    this[6] = 1
+                    this[15] = 0x35
+                    this[18] = nextHour
+                    this[19] = if (nextHour == 0x12) 0x20 else 0
+                    this[22] = 0x10
+                }
+            check(parser.ingestSection(TsPid.EIT, section(present)) == SiStatus.OK)
+            check(parser.takeProgramPublishSnapshot().updateWindows.isEmpty())
+            check(parser.ingestSection(TsPid.EIT, section(following)) == SiStatus.OK)
+            val snapshot = parser.takeProgramPublishSnapshot()
+            val start = snapshot.events.single { it.eventId == 0x1234 }.startTimeMillis
+            val expected =
+                if (nextHour == 0x12) {
+                    listOf(start to start + 1_800_000L)
+                } else {
+                    listOf(start to start + 1_200_000L, start + 3_600_000L to start + 4_200_000L)
+                }
+            check(snapshot.updateWindows.map { it.windowStartMillis to it.windowEndMillis } == expected)
+            check(snapshot.updateWindows.all { it.deletionAuthoritative })
+            check(snapshot.updateWindows.all { it.validProgramStableIdentities.size == 2 })
         }
     }
 
@@ -939,6 +1053,135 @@ class NativeAribSiParserCasDiscoveryTest {
             val newer = parser.serviceRegistrationSnapshot().eitInstances.first()
             check(newer.version == 0 && !newer.complete)
             check(parser.takeProgramPublishSnapshot().updateWindows.isEmpty())
+        }
+    }
+
+    @Test
+    fun incompleteMultilingualAudioDescriptorDoesNotOverrideValidComponentTag() {
+        for ((validTag, badTag) in listOf(0x10 to 0x40, 0x40 to 0x10)) {
+            val good = listOf(0x52, 1, validTag)
+            val bad = listOf(0xc4, 9, 0xf2, 2, badTag, 0x0f, 0xff, 0xc1, 0x6a, 0x70, 0x6e)
+            for (descriptors in listOf(good + bad, bad + good)) {
+                verifyAudioDescriptorRegistration(descriptors, validTag, emptyList())
+            }
+        }
+        val good = listOf(0x52, 1, 0x10)
+        val complete = listOf(0xc4, 12, 0xf2, 2, 0x10, 0x0f, 0xff, 0xc1, 0x6a, 0x70, 0x6e, 0x65, 0x6e, 0x67)
+        for (descriptors in listOf(good + complete, complete + good)) {
+            verifyAudioDescriptorRegistration(descriptors, 0x10, listOf("jpn", "eng"))
+        }
+    }
+
+    private fun verifyAudioDescriptorRegistration(
+        descriptors: List<Int>,
+        validTag: Int,
+        languages: List<String>,
+    ) {
+        val pat =
+            PAT_BODY.copyOf().also {
+                it[3] = 0x7f
+                it[4] = 0xe0
+            }
+        val sdt =
+            SDT_SCRAMBLED_SERVICE_BODY.copyOf().also {
+                it[3] = 0x7f
+                it[4] = 0xe0
+                it[8] = 0x7f
+                it[9] = 0xe0
+                it[14] = 0xe0
+                it[18] = 2
+            }
+        val nit = audioDescriptorNitBody()
+        val pmt =
+            (
+                listOf(2, 0xb0, 0, 0, 1, 0xc1, 0, 0, 0xe1, 2, 0xf0, 0, 0x0f, 0xe1, 2, 0xf0, descriptors.size) +
+                    descriptors
+            ).toMutableList()
+        setSectionLength(pmt, 0xb0)
+        NativeAribSiParser().use { parser ->
+            parser.setDiscoveryProfile(SiDiscoveryProfile.ISDB_T)
+            val sections = listOf(PID_PAT to pat, PID_SDT to sdt, 0x10 to nit, PID_PMT to pmt.toIntArray())
+            for ((pid, body) in sections) {
+                check(parser.ingestSection(TsPid(pid), section(body)) == SiStatus.OK)
+            }
+            val facts =
+                parser
+                    .serviceRegistrationSnapshot()
+                    .semanticFactsByServiceKey.values
+                    .single()
+            val audio = facts.elementaryStreams.single()
+            check(audio.componentTag == validTag)
+            check(audio.languageCodes == languages)
+            val expectedPid = if (validTag == 0x10) TsPid(0x102) else null
+            check(TunerSelectionPolicy.selectAudio(facts.elementaryStreams)?.elementaryPid == expectedPid)
+            val decision = ServicePolicyEvaluator.evaluate(facts, expectedSmdBroadcastSystem = BroadcastSystem.ISDB_T)
+            check(decision.registrationReady == (validTag == 0x10)) { decision.reasons.toString() }
+        }
+    }
+
+    private fun audioDescriptorNitBody(): IntArray {
+        val nit =
+            mutableListOf(
+                0x40,
+                0xf0,
+                0,
+                0x7f,
+                0xe0,
+                0xc1,
+                0,
+                0,
+                0xf0,
+                4,
+                0xfe,
+                2,
+                3,
+                0,
+                0xf0,
+                11,
+                0x7f,
+                0xe0,
+                0x7f,
+                0xe0,
+                0xf0,
+                5,
+                0x41,
+                3,
+                0,
+                1,
+                2,
+            )
+        setSectionLength(nit, 0xf0)
+        return nit.toIntArray()
+    }
+
+    @Test
+    fun inconsistentCatRetiresEmmPidFromBothSnapshotsInEitherOrder() {
+        for ((first, second) in listOf(0x23 to 0x24, 0x24 to 0x23)) {
+            NativeAribSiParser().use { parser ->
+                fun ingestCat(
+                    version: Int,
+                    pidLow: Int,
+                ) {
+                    val body =
+                        CAT_BODY.copyOf().also {
+                            it[5] = version
+                            it[13] = pidLow
+                        }
+                    check(parser.ingestSection(TsPid(PID_CAT), section(body)) == SiStatus.OK)
+                }
+                ingestCat(0xc3, first)
+                check(parser.casDiscoverySnapshot().catEmmPids == listOf(TsPid(0x100 or first)))
+                check(parser.livePlaybackSnapshot().catEmmPids == listOf(TsPid(0x100 or first)))
+                for (pid in listOf(second, first, second)) {
+                    ingestCat(0xc3, pid)
+                    check(parser.casDiscoverySnapshot().catEmmPids.isEmpty())
+                    check(parser.livePlaybackSnapshot().catEmmPids.isEmpty())
+                    check(parser.casDiscoverySnapshot().caMetadata.none { it.source == CaMetadataSource.CAT })
+                }
+                ingestCat(0xc5, 0x25)
+                check(parser.casDiscoverySnapshot().catEmmPids == listOf(TsPid(0x125)))
+                check(parser.livePlaybackSnapshot().catEmmPids == listOf(TsPid(0x125)))
+            }
         }
     }
 
@@ -1162,6 +1405,78 @@ class NativeAribSiParserCasDiscoveryTest {
             check(transport.sdtActual)
         } finally {
             parser.close()
+        }
+    }
+
+    @Suppress("LongMethod")
+    @Test
+    fun conflictingNitTransportInformationNeverSelectsArrivalOrderDisplayNumber() {
+        fun nit(
+            version: Int,
+            number: Int,
+            last: Int,
+            remote: Int,
+            name: Char,
+        ): ByteArray {
+            val network = if (number == 0) listOf(0xfe, 2, 3, 0) else emptyList()
+            val descriptors = listOf(0xcd, 8, remote, 9, 0x0e, name.code, 0x0f, 1, 4, 0, 0x41, 3, 4, 0, 1)
+            val transport = listOf(0x7f, 0xe0, 0x7f, 0xe0, 0xf0, descriptors.size) + descriptors
+            val body =
+                (
+                    listOf(0x40, 0xf0, 0, 0x7f, 0xe0, 0xc1 or (version shl 1), number, last, 0xf0, network.size) +
+                        network + listOf(0xf0, transport.size) + transport
+                ).toMutableList()
+            setSectionLength(body, 0xf0)
+            return section(body.toIntArray())
+        }
+
+        val sdt =
+            SDT_SCRAMBLED_SERVICE_BODY.copyOf().also {
+                it[3] = 0x7f
+                it[4] = 0xe0
+                it[8] = 0x7f
+                it[9] = 0xe0
+                it[11] = 4
+                it[12] = 0
+            }
+        val candidate =
+            ScanCandidate(
+                ChannelRecord.DELIVERY_SYSTEM_ISDB_T,
+                FrequencyHz(473_142_857L),
+                displayChannel = "13",
+                physicalChannel = 13,
+            )
+        for ((conflict, reverse) in listOf(false to false, false to true, true to false, true to true)) {
+            val first = nit(0, 0, 1, 1, 'A')
+            val second = nit(0, 1, 1, if (conflict) 2 else 1, if (conflict) 'B' else 'A')
+            val order = if (reverse) listOf(second, first) else listOf(first, second)
+            NativeAribSiParser().use { parser ->
+                parser.setDiscoveryProfile(SiDiscoveryProfile.ISDB_T)
+                check(parser.ingestSection(TsPid.SDT_BAT, section(sdt)) == SiStatus.OK)
+                order.forEach { check(parser.ingestSection(TsPid.NIT, it) == SiStatus.OK) }
+                val completed = parser.serviceRegistrationSnapshot()
+                val transport = completed.actualTransportMetadata.single()
+                check(transport.transportStreamName == if (conflict) null else "A")
+                check(transport.remoteControlKeyId == if (conflict) null else 1)
+                val display =
+                    ChannelNumberingPolicy.displayNumber(
+                        completed.services.single(),
+                        transport.remoteControlKeyId,
+                        candidate,
+                    )
+                check(display == if (conflict) "1024" else "011")
+                check(parser.ingestSection(TsPid.NIT, nit(1, 0, 0, 3, 'C')) == SiStatus.OK)
+                val recovered = parser.serviceRegistrationSnapshot()
+                val recoveredTransport = recovered.actualTransportMetadata.single()
+                check(recoveredTransport.transportStreamName == "C" && recoveredTransport.remoteControlKeyId == 3)
+                check(
+                    ChannelNumberingPolicy.displayNumber(
+                        recovered.services.single(),
+                        recoveredTransport.remoteControlKeyId,
+                        candidate,
+                    ) == "031",
+                )
+            }
         }
     }
 

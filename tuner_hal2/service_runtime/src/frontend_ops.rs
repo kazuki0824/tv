@@ -49,10 +49,11 @@ pub struct FrontendWorkerTerminalEvent {
     worker_kind: FrontendWorkerKind,
     terminal_result: WorkerTerminalResult<()>,
     cleanup_succeeded: bool,
+    terminal_diagnostic_receipt: std::sync::Arc<std::sync::OnceLock<()>>,
 }
 
 impl FrontendWorkerTerminalEvent {
-    pub const fn new(
+    pub fn new(
         frontend_id: i32,
         owner_generation: u64,
         worker_kind: FrontendWorkerKind,
@@ -65,7 +66,16 @@ impl FrontendWorkerTerminalEvent {
             worker_kind,
             terminal_result,
             cleanup_succeeded,
+            terminal_diagnostic_receipt: std::sync::Arc::default(),
         }
+    }
+
+    pub(crate) fn terminal_diagnostic_receipt(&self) -> std::sync::Arc<std::sync::OnceLock<()>> {
+        std::sync::Arc::clone(&self.terminal_diagnostic_receipt)
+    }
+
+    pub(crate) fn claim_terminal_diagnostic(&self) -> bool {
+        self.terminal_diagnostic_receipt.set(()).is_ok()
     }
 
     pub const fn frontend_id(&self) -> i32 {
@@ -78,6 +88,10 @@ impl FrontendWorkerTerminalEvent {
 
     pub const fn worker_kind(&self) -> FrontendWorkerKind {
         self.worker_kind
+    }
+
+    pub(crate) fn completed_normally(&self) -> bool {
+        self.cleanup_succeeded && matches!(self.terminal_result, WorkerTerminalResult::Normal(()))
     }
 
     pub fn into_terminal_result(self) -> WorkerTerminalResult<()> {
@@ -102,18 +116,6 @@ impl FrontendWorkerTerminalEvent {
                 },
                 failure.cleanup_result().is_ok(),
             )),
-            FrontendWorkerStopOutcome::CancelRequested {
-                frontend_id,
-                kind,
-                generation,
-                ..
-            } => Some(Self::new(
-                *frontend_id,
-                *generation,
-                *kind,
-                WorkerTerminalResult::StopRequested,
-                false,
-            )),
             FrontendWorkerStopOutcome::StopRequestFailed {
                 frontend_id,
                 kind,
@@ -133,27 +135,30 @@ impl FrontendWorkerTerminalEvent {
                 generation,
                 result,
                 exit,
+                terminal_diagnostic_receipt,
                 cleanup_result,
-            } => Some(Self::new(
-                *frontend_id,
-                *generation,
-                *kind,
-                match (exit, result) {
+            } => Some(Self {
+                frontend_id: *frontend_id,
+                owner_generation: *generation,
+                worker_kind: *kind,
+                terminal_result: match (exit, result) {
                     (WorkerExit::PanicOrJoinFailure, _) => WorkerTerminalResult::PanicOrJoinFailure,
                     (_, Err(error)) => WorkerTerminalResult::RuntimeFailure(error.clone()),
                     (WorkerExit::StopRequested(_), Ok(())) => WorkerTerminalResult::StopRequested,
                     (_, Ok(())) => WorkerTerminalResult::Normal(()),
                 },
-                cleanup_result.is_ok(),
-            )),
+                cleanup_succeeded: cleanup_result.is_ok(),
+                terminal_diagnostic_receipt: std::sync::Arc::clone(terminal_diagnostic_receipt),
+            }),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FrontendWorkerTerminalEventAcceptance {
     Accepted,
     DiscardedStale,
+    AcceptedFixedPowerFailure(HalError),
 }
 
 /// frontend tune/scan orchestrationを所有する唯一のcall-local owner。
@@ -366,17 +371,28 @@ impl FrontendTuneScanTxn {
         let frontend_id = FrontendRuntimeId(event.frontend_id());
         let generation = event.owner_generation();
         let cleanup_succeeded = event.cleanup_succeeded;
-        let acceptance = {
-            let mut guard = TunerServiceRuntime::lock_shared(
-                runtime.as_ref(),
-                "frontendワーカー終端受付中にservice runtimeのロックが汚染されました",
-            )?;
-            FrontendWorkerTerminationUseCase::accept_worker_terminal(&mut guard, event)?
-        };
+        let acceptance = Self::accept_worker_terminal_state(runtime, event)?;
         if cleanup_succeeded && acceptance == FrontendWorkerTerminalEventAcceptance::Accepted {
-            Self::release_frontend_fixed_power_for_generation(runtime, frontend_id, generation)?;
+            if let Err(error) =
+                Self::release_frontend_fixed_power_for_generation(runtime, frontend_id, generation)
+            {
+                // 終端受理と物理worker回収は完了済み。給電の回復義務だけが残る。
+                return Ok(FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(error));
+            }
         }
         Ok(acceptance)
+    }
+
+    /// 回収票の再受理では終端状態だけを確定する。給電解放はstop/close txnが所有する。
+    pub(crate) fn accept_worker_terminal_state(
+        runtime: &SharedFrontendRuntime,
+        event: FrontendWorkerTerminalEvent,
+    ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
+        let mut guard = TunerServiceRuntime::lock_shared(
+            runtime.as_ref(),
+            "frontendワーカー終端受付中にservice runtimeのロックが汚染されました",
+        )?;
+        FrontendWorkerTerminationUseCase::accept_worker_terminal(&mut guard, event)
     }
 
     fn restore_fixed_power_lease_after_failure(
@@ -1146,6 +1162,7 @@ mod terminal_tests {
                 exit,
                 cleanup_result: result.clone(),
                 result,
+                terminal_diagnostic_receipt: std::sync::Arc::default(),
             };
             let event = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome).unwrap();
             assert_eq!(event.frontend_id(), 1);
@@ -1241,6 +1258,122 @@ mod fixed_power_begin_tests {
     }
 
     #[test]
+    fn failed_begin_does_not_join_thread_local_teardown_under_service_lock() {
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+        struct Teardown(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for Teardown {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                self.1.recv().unwrap();
+            }
+        }
+        thread_local! {
+            static TEARDOWN: std::cell::RefCell<Option<Teardown>> = const { std::cell::RefCell::new(None) };
+        }
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for accepted in [false, true] {
+                let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+                let frontend_id = FrontendRuntimeId(1);
+                let lnb_id = LnbRuntimeId(10001);
+                let registry = service.registry_mut_for_test();
+                registry
+                    .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                    .unwrap();
+                registry.reserve_fixed_power_begin(frontend_id).unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let worker_runtime = runtime.clone();
+                let (entered_tx, entered_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                start_frontend_worker_fixture(
+                    &mut runtime.lock().unwrap(),
+                    frontend_id.0,
+                    kind,
+                    0,
+                    move |_| {
+                        if accepted {
+                            FrontendTuneScanTxn::accept_worker_terminal(
+                                &worker_runtime,
+                                FrontendWorkerTerminalEvent::new(
+                                    frontend_id.0,
+                                    0,
+                                    kind,
+                                    WorkerTerminalResult::Normal(()),
+                                    true,
+                                ),
+                            )
+                            .unwrap();
+                        }
+                        TEARDOWN.with(|slot| {
+                            *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx))
+                        });
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let failure_runtime = runtime.clone();
+                let (result_tx, result_rx) = mpsc::channel();
+                let begin = std::thread::spawn(move || {
+                    result_tx
+                        .send(FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                            &failure_runtime,
+                            FrontendFixedPowerPreparation {
+                                frontend_id,
+                                fixed_power: true,
+                            },
+                            Err(HalError::Unsupported("injected begin failure")),
+                        ))
+                        .unwrap();
+                });
+                // TLS破棄を止めたまま失敗応答を観測する。失敗時も先にworkerを解放する。
+                let result = result_rx.recv_timeout(Duration::from_secs(2));
+                let before = runtime
+                    .try_lock()
+                    .ok()
+                    .map(|guard| guard.registry().frontend_fixed_power_lnb(frontend_id));
+                release_tx.send(()).unwrap();
+                begin.join().unwrap();
+                assert_eq!(
+                    result.unwrap(),
+                    Err(HalError::Unsupported("injected begin failure"))
+                );
+                assert_eq!(before, Some(if accepted { None } else { Some(lnb_id) }));
+                let ticket = runtime
+                    .lock()
+                    .unwrap()
+                    .frontend_txn()
+                    .request_worker_stop_for_join(
+                        frontend_id.0,
+                        kind,
+                        FrontendWorkerCancelReason::StopRequested,
+                    );
+                assert!(matches!(
+                    ticket.complete(),
+                    FrontendWorkerStopOutcome::Completed {
+                        cleanup_result: Ok(()),
+                        ..
+                    }
+                ));
+                FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    &runtime,
+                    frontend_id,
+                    0,
+                )
+                .unwrap();
+                assert_eq!(
+                    runtime
+                        .lock()
+                        .unwrap()
+                        .registry()
+                        .frontend_fixed_power_lnb(frontend_id),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
     fn failed_begin_keeps_fixed_power_until_old_worker_cleanup_is_proven() {
         for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
             for cleanup_failed in [false, true] {
@@ -1274,6 +1407,7 @@ mod fixed_power_begin_tests {
                         } else {
                             Ok(())
                         },
+                        terminal_diagnostic_receipt: std::sync::Arc::default(),
                     }
                 })
                 .unwrap();
