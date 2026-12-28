@@ -449,7 +449,7 @@ impl PipelinePesState {
             .push_observed(pid, payload_unit_start, payload, av, observation)
     }
 
-    fn take_drop_diagnostic(&mut self) -> Option<(PesDropReason, u64, Option<PesDropBoundary>)> {
+    fn take_drop_diagnostic(&mut self) -> Option<crate::ts_core::PesAssemblyDrop> {
         self.inner.take_drop_diagnostic_with_boundary()
     }
 
@@ -653,6 +653,10 @@ pub enum PipelineGeneratedEvent {
         generation: u64,
         raw: bool,
         bytes: Vec<u8>,
+    },
+    // 組立済みPESと同じ順序で内部AV処理にだけ渡す。Demuxで消費し公開配送しない。
+    PesAssemblyGap {
+        filter_id: i32,
     },
     PesPacketReady {
         filter_id: i32,
@@ -1530,32 +1534,54 @@ impl PacketPipeline {
                 processed: PacketHeaderObservation::from_validated(packet),
             });
             for filter_id in pes_filter_ids {
-                let packets = self.assemble_pes_for_filter(
-                    origin,
+                let av = report.delivery_actions.iter().any(|action| {
+                    matches!(action, PipelineDeliveryAction::AvPayload { filter_id: id } if *id == filter_id)
+                });
+                let mut packets = self
+                    .assemble_pes_for_filter(origin, filter_id, view, payload, observation, av)
+                    .into_iter();
+                let raw = filters
+                    .iter()
+                    .find(|filter| filter.filter_id == filter_id)
+                    .is_some_and(|filter| filter.pes_raw);
+                let packet_event = |packet| PipelineGeneratedEvent::PesPacketReady {
                     filter_id,
-                    view,
-                    payload,
-                    observation,
-                    report.delivery_actions.iter().any(|action| {
-                        matches!(action, PipelineDeliveryAction::AvPayload { filter_id: id } if *id == filter_id)
-                    }),
-                );
+                    pid,
+                    generation: pes_generation,
+                    raw,
+                    packet,
+                };
                 if let Some(state) = self.pes_assemblers.get_mut(&(origin, pid, filter_id)) {
-                    let mut counted_drop = None;
-                    while let Some((reason, drop_generation, boundary)) =
-                        state.take_drop_diagnostic()
-                    {
-                        if reason.counts_against_delivery() {
-                            counted_drop = Some(reason);
+                    let mut counted_drop = false;
+                    let mut overflow = false;
+                    let mut allocation_failed = false;
+                    let mut emitted = 0;
+                    while let Some(drop) = state.take_drop_diagnostic() {
+                        let reason = drop.reason;
+                        let before = drop.completed_before.saturating_sub(emitted);
+                        report
+                            .generated_events
+                            .extend(packets.by_ref().take(before).map(packet_event));
+                        emitted = drop.completed_before;
+                        if av && reason.invalidates_timestamp() {
+                            report
+                                .generated_events
+                                .push(PipelineGeneratedEvent::PesAssemblyGap { filter_id });
                         }
+                        counted_drop |= reason.counts_against_delivery();
+                        overflow |= matches!(
+                            reason,
+                            PesDropReason::OversizedPes | PesDropReason::AllocationFailed
+                        );
+                        allocation_failed |= reason == PesDropReason::AllocationFailed;
                         report
                             .diagnostics
                             .push(PipelineDiagnostic::PesAssemblerDrop {
                                 pid,
                                 filter_id,
                                 reason,
-                                drop_generation,
-                                boundary,
+                                drop_generation: drop.generation,
+                                boundary: drop.boundary,
                             });
                     }
                     if state.take_drop_generation_saturation() {
@@ -1565,18 +1591,14 @@ impl PacketPipeline {
                             "diagnostic_counter_saturated counter=pes_drop_generation owner=PesAssembler pid={pid:?} filter_id={filter_id} origin={origin:?}"
                         );
                     }
-                    if let Some(reason) = counted_drop {
+                    if counted_drop {
                         report.dropped_packets += 1;
-                        let overflow = matches!(
-                            reason,
-                            PesDropReason::OversizedPes | PesDropReason::AllocationFailed
-                        );
                         report.drop_reasons.push(if overflow {
                             PipelineDropReason::PesAssemblerOverflow
                         } else {
                             PipelineDropReason::AssemblyDrop
                         });
-                        if reason == PesDropReason::AllocationFailed {
+                        if allocation_failed {
                             report
                                 .generated_events
                                 .push(PipelineGeneratedEvent::FilterStatus {
@@ -1586,21 +1608,7 @@ impl PacketPipeline {
                         }
                     }
                 }
-                for packet in packets {
-                    report
-                        .generated_events
-                        .push(PipelineGeneratedEvent::PesPacketReady {
-                            filter_id,
-                            pid,
-                            generation: pes_generation,
-                            raw: filters
-                                .iter()
-                                .find(|filter| filter.filter_id == filter_id)
-                                .map(|filter| filter.pes_raw)
-                                .unwrap_or(false),
-                            packet,
-                        });
-                }
+                report.generated_events.extend(packets.map(packet_event));
             }
         } else {
             self.drop_generations_for_pid_origin(origin, pid, false, true);

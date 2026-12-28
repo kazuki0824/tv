@@ -648,6 +648,14 @@ impl PesDropReason {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PesAssemblyDrop {
+    pub(crate) reason: PesDropReason,
+    pub(crate) generation: u64,
+    pub(crate) boundary: Option<PesDropBoundary>,
+    pub(crate) completed_before: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PesAssembler {
     pid: Option<PacketPid>,
@@ -656,7 +664,7 @@ pub struct PesAssembler {
     next_header: Option<Vec<u8>>,
     drop_generation: u64,
     drop_generation_saturation_reported: bool,
-    drop_diagnostics: [Option<(PesDropReason, u64, Option<PesDropBoundary>)>; 2],
+    drop_diagnostics: [Option<PesAssemblyDrop>; 3],
     start_observation: Option<PesPacketObservation>,
     next_start_observation: Option<PesPacketObservation>,
     detected_observation: Option<PesPacketObservation>,
@@ -749,7 +757,7 @@ impl PesAssembler {
                         parse_pes_header_at_boundary(header, true)
                     {
                         if let Some(header) = self.next_header.take() {
-                            out.extend(self.promote_next_header(pid, header, summary));
+                            out.extend(self.promote_next_header(pid, header, summary, out.len()));
                         }
                     }
                 } else if self.header_summary.is_none() {
@@ -773,20 +781,23 @@ impl PesAssembler {
                     .header_summary
                     .filter(|summary| summary.expected_len.is_none())
                 {
-                    self.reset_with_drop(PesDropReason::MalformedNextPes {
-                        cause: if self.pid != Some(pid) {
-                            PesHeaderError::PidChanged
-                        } else if self
-                            .next_header
-                            .as_deref()
-                            .is_some_and(reached_short_pes_length)
-                        {
-                            PesHeaderError::PacketLength
-                        } else {
-                            PesHeaderError::InterruptedByStart
+                    self.reset_with_drop(
+                        PesDropReason::MalformedNextPes {
+                            cause: if self.pid != Some(pid) {
+                                PesHeaderError::PidChanged
+                            } else if self
+                                .next_header
+                                .as_deref()
+                                .is_some_and(reached_short_pes_length)
+                            {
+                                PesHeaderError::PacketLength
+                            } else {
+                                PesHeaderError::InterruptedByStart
+                            },
+                            discarded_pts_90khz: previous.pts_90khz,
                         },
-                        discarded_pts_90khz: previous.pts_90khz,
-                    });
+                        out.len(),
+                    );
                 } else if !self.buf.is_empty() {
                     let reason = if reached_short_pes_length(&self.buf) {
                         PesDropReason::MalformedBufferedPes(PesHeaderError::PacketLength)
@@ -806,7 +817,7 @@ impl PesAssembler {
                                 .is_some_and(|pes| self.buf.len() > pes.payload_offset),
                         }
                     };
-                    self.reset_with_drop(reason);
+                    self.reset_with_drop(reason, out.len());
                 } else {
                     self.reset_state_only();
                 }
@@ -814,7 +825,7 @@ impl PesAssembler {
                 self.start_observation = observation;
             }
         } else if self.pid != Some(pid) {
-            self.reset_with_drop(PesDropReason::ContinuationWithoutStart);
+            self.reset_with_drop(PesDropReason::ContinuationWithoutStart, out.len());
             return out;
         }
 
@@ -827,7 +838,7 @@ impl PesAssembler {
             #[cfg(not(test))]
             let force_failure = false;
             if force_failure || header.try_reserve(copied).is_err() {
-                self.reset_with_drop(PesDropReason::AllocationFailed);
+                self.reset_with_drop(PesDropReason::AllocationFailed, out.len());
                 return out;
             }
             header.extend_from_slice(&payload[..copied]);
@@ -837,16 +848,19 @@ impl PesAssembler {
                     return out;
                 }
                 PesHeaderParseStatus::Malformed(cause) => {
-                    self.reset_with_drop(PesDropReason::MalformedNextPes {
-                        cause,
-                        discarded_pts_90khz: self.header_summary.and_then(|pes| pes.pts_90khz),
-                    });
+                    self.reset_with_drop(
+                        PesDropReason::MalformedNextPes {
+                            cause,
+                            discarded_pts_90khz: self.header_summary.and_then(|pes| pes.pts_90khz),
+                        },
+                        out.len(),
+                    );
                     return out;
                 }
                 PesHeaderParseStatus::Complete(summary) => {
-                    out.extend(self.promote_next_header(pid, header, summary));
+                    out.extend(self.promote_next_header(pid, header, summary, out.len()));
                     if self.buf.try_reserve(payload.len() - copied).is_err() {
-                        self.reset_with_drop(PesDropReason::AllocationFailed);
+                        self.reset_with_drop(PesDropReason::AllocationFailed, out.len());
                         return out;
                     }
                     self.buf.extend_from_slice(&payload[copied..]);
@@ -854,7 +868,7 @@ impl PesAssembler {
             }
         } else {
             if self.buf.try_reserve(payload.len()).is_err() {
-                self.reset_with_drop(PesDropReason::AllocationFailed);
+                self.reset_with_drop(PesDropReason::AllocationFailed, out.len());
                 return out;
             }
             self.buf.extend_from_slice(payload);
@@ -866,18 +880,18 @@ impl PesAssembler {
                 }
                 PesHeaderParseStatus::Incomplete => {}
                 PesHeaderParseStatus::Malformed(cause) => {
-                    self.reset_with_drop(PesDropReason::MalformedPes(cause));
+                    self.reset_with_drop(PesDropReason::MalformedPes(cause), out.len());
                     return out;
                 }
             }
         }
         if max_bytes.is_some_and(|limit| self.buf.len() > limit) {
-            self.reset_with_drop(PesDropReason::OversizedPes);
+            self.reset_with_drop(PesDropReason::OversizedPes, out.len());
             return out;
         }
         if let Some(expected_len) = self.header_summary.and_then(|summary| summary.expected_len) {
             if self.buf.len() >= expected_len {
-                if let Some(packet) = self.take_completed() {
+                if let Some(packet) = self.take_completed(out.len()) {
                     out.push(packet);
                 }
             }
@@ -890,10 +904,11 @@ impl PesAssembler {
         pid: PacketPid,
         header: Vec<u8>,
         summary: PesHeaderSummary,
+        completed_before: usize,
     ) -> Option<PesPacket> {
         // 旧PESの完了割当が失敗しても、次の開始情報を破棄診断まで残す。
         let next_start = self.next_start_observation;
-        let completed = self.take_completed();
+        let completed = self.take_completed(completed_before);
         self.next_start_observation = None;
         self.pid = Some(pid);
         self.start_observation = next_start;
@@ -904,7 +919,7 @@ impl PesAssembler {
 
     #[cfg(test)]
     fn flush(&mut self) -> Option<PesPacket> {
-        self.reset_with_drop(PesDropReason::FlushDiscard);
+        self.reset_with_drop(PesDropReason::FlushDiscard, 0);
         None
     }
 
@@ -917,20 +932,22 @@ impl PesAssembler {
         self.next_start_observation = None;
     }
 
-    fn reset_with_drop(&mut self, reason: PesDropReason) {
+    fn reset_with_drop(&mut self, reason: PesDropReason, completed_before: usize) {
         if self.pid.is_some() || !self.buf.is_empty() || self.header_summary.is_some() {
             self.drop_generation = self.drop_generation.saturating_add(1);
-            // push内で発生する破棄は旧PESと新規PESの最大2件。各呼出し後に取り出す。
+            // 1入力で旧PESの取り出し失敗・中間PESの中断・新規PESの異常が最大各1件。各push後に取り出す。
             let boundary = self.detected_observation.map(|detected| PesDropBoundary {
                 start: self.start_observation,
                 next_start: self.next_start_observation,
                 detected,
             });
-            let diagnostic = Some((reason, self.drop_generation, boundary));
-            if self.drop_diagnostics[0].is_none() {
-                self.drop_diagnostics[0] = diagnostic;
-            } else {
-                self.drop_diagnostics[1] = diagnostic;
+            if let Some(slot) = self.drop_diagnostics.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(PesAssemblyDrop {
+                    reason,
+                    generation: self.drop_generation,
+                    boundary,
+                    completed_before,
+                });
             }
         }
         self.reset_state_only();
@@ -942,14 +959,13 @@ impl PesAssembler {
     #[cfg(test)]
     pub fn take_drop_diagnostic(&mut self) -> Option<(PesDropReason, u64)> {
         self.take_drop_diagnostic_with_boundary()
-            .map(|(reason, generation, _)| (reason, generation))
+            .map(|drop| (drop.reason, drop.generation))
     }
 
-    pub(crate) fn take_drop_diagnostic_with_boundary(
-        &mut self,
-    ) -> Option<(PesDropReason, u64, Option<PesDropBoundary>)> {
-        let next = self.drop_diagnostics[1].take();
-        std::mem::replace(&mut self.drop_diagnostics[0], next)
+    pub(crate) fn take_drop_diagnostic_with_boundary(&mut self) -> Option<PesAssemblyDrop> {
+        let diagnostic = self.drop_diagnostics[0].take();
+        self.drop_diagnostics.rotate_left(1);
+        diagnostic
     }
 
     pub fn take_drop_generation_saturation(&mut self) -> bool {
@@ -959,7 +975,7 @@ impl PesAssembler {
         reached_limit
     }
 
-    fn take_completed(&mut self) -> Option<PesPacket> {
+    fn take_completed(&mut self, completed_before: usize) -> Option<PesPacket> {
         let pid = self.pid?;
         let summary = self.header_summary?;
         if let Some(expected_len) = summary.expected_len {
@@ -978,7 +994,7 @@ impl PesAssembler {
         #[cfg(not(test))]
         let force_failure = false;
         if force_failure || payload.try_reserve_exact(payload_bytes.len()).is_err() {
-            self.reset_with_drop(PesDropReason::AllocationFailed);
+            self.reset_with_drop(PesDropReason::AllocationFailed, completed_before);
             return None;
         }
         payload.extend_from_slice(payload_bytes);

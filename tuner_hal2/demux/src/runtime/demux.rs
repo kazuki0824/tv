@@ -4585,10 +4585,15 @@ impl DemuxRuntime {
             origin,
             &report.diagnostics,
         );
-        let mut av_payloads = Vec::new();
         let generated_events = std::mem::take(&mut report.generated_events);
         for event in generated_events {
-            match event {
+            let (filter_id, pid, packet) = match event {
+                PipelineGeneratedEvent::PesAssemblyGap { filter_id } => {
+                    if let Some(filter) = self.filters.get_mut(&filter_id) {
+                        filter.reset_av_timestamp_association_for_origin(origin);
+                    }
+                    continue;
+                }
                 PipelineGeneratedEvent::PesPacketReady {
                     filter_id,
                     pid,
@@ -4599,12 +4604,13 @@ impl DemuxRuntime {
                     .get(&filter_id)
                     .is_some_and(|filter| filter.open_kind() == PipelineOpenKind::Av) =>
                 {
-                    av_payloads.push((filter_id, pid, packet));
+                    (filter_id, pid, packet)
                 }
-                event => report.generated_events.push(event),
-            }
-        }
-        for (filter_id, pid, packet) in av_payloads {
+                event => {
+                    report.generated_events.push(event);
+                    continue;
+                }
+            };
             let Some(filter) = self.filters.get_mut(&filter_id) else {
                 continue;
             };
@@ -4850,15 +4856,8 @@ impl DemuxRuntime {
                     } if *diagnostic_pid == pid
             )
         });
-        for (filter_id, filter) in &mut self.filters {
-            // 同じPIDでも汎用PES filterの局所失敗でAVの時刻対応を失効させない。
-            let assembly_gap = diagnostics.iter().any(|diagnostic| {
-                matches!(diagnostic, PipelineDiagnostic::PesAssemblerDrop {
-                    pid: diagnostic_pid, filter_id: diagnostic_filter, reason, ..
-                } if *diagnostic_pid == pid && diagnostic_filter == filter_id
-                    && reason.invalidates_timestamp())
-            });
-            if (timeline_gap || assembly_gap)
+        for filter in self.filters.values_mut() {
+            if timeline_gap
                 && filter
                     .pipeline_view()
                     .accepts_packet_pid_from_origin(pid, origin)
@@ -5452,6 +5451,7 @@ impl DemuxRuntime {
                     _ => None,
                 };
             let (filter_id, pid, payload, callback_event) = match &event {
+                PipelineGeneratedEvent::PesAssemblyGap { .. } => continue,
                 PipelineGeneratedEvent::FilterStatus { .. } => {
                     committed_events.push(event);
                     continue;
