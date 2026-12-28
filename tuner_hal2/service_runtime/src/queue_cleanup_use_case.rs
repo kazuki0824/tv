@@ -346,9 +346,9 @@ fn record_dvr_post_commit_demux_results(
     runtime_state_result: Result<(), DemuxRuntimeError>,
     playback_pipeline_reset: bool,
     playback_pcr_invalidated: bool,
-    record_index_reset: bool,
+    record_index_reset: Result<bool, DemuxRuntimeError>,
 ) -> Option<DvrQueueCleanupFailure> {
-    let first_failure = match runtime_state_result {
+    let mut first_failure = match runtime_state_result {
         Ok(()) => {
             report.succeeded(DvrQueueCleanupStep::RuntimeStateCommit);
             None
@@ -375,13 +375,18 @@ fn record_dvr_post_commit_demux_results(
             DvrQueueCleanupSkipReason::PlaybackOnly,
         );
     }
-    if record_index_reset {
-        report.succeeded(DvrQueueCleanupStep::RecordIndexReset);
-    } else {
-        report.skipped(
+    match record_index_reset {
+        Ok(true) => report.succeeded(DvrQueueCleanupStep::RecordIndexReset),
+        Ok(false) => report.skipped(
             DvrQueueCleanupStep::RecordIndexReset,
             DvrQueueCleanupSkipReason::RecordOnly,
-        );
+        ),
+        Err(error) => {
+            report.failed(DvrQueueCleanupStep::RecordIndexReset, error.kind);
+            if first_failure.is_none() {
+                first_failure = Some((DvrQueueCleanupStep::RecordIndexReset, error));
+            }
+        }
     }
 
     first_failure
@@ -559,6 +564,29 @@ mod tests {
     use maleicacid_tuner_hal2_demux::DvrQueueCleanupStepOutcome;
 
     #[test]
+    fn record_notification_cleanup_failure_is_reported_after_dvr_queue_commit() {
+        let mut report = DvrQueueCleanupReport::new(71);
+        let record_error = DemuxRuntimeError::filter_missing(72);
+        let first_failure = record_dvr_post_commit_demux_results(
+            &mut report,
+            Ok(()),
+            false,
+            false,
+            Err(record_error),
+        );
+        assert_eq!(
+            first_failure,
+            Some((DvrQueueCleanupStep::RecordIndexReset, record_error))
+        );
+        assert!(report
+            .steps()
+            .contains(&DvrQueueCleanupStepOutcome::Failed {
+                step: DvrQueueCleanupStep::RecordIndexReset,
+                error: record_error.kind,
+            }));
+    }
+
+    #[test]
     fn post_commit_failure_still_aggregates_every_later_demux_phase() {
         let mut report = DvrQueueCleanupReport::new(71);
         let runtime_error = DemuxRuntimeError::dvr_missing(71);
@@ -568,7 +596,7 @@ mod tests {
             Err(runtime_error),
             true,
             true,
-            false,
+            Ok(false),
         );
 
         assert_eq!(

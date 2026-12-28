@@ -142,6 +142,11 @@ impl RecordEventState {
         self.last_input_committed = true;
     }
 
+    pub(crate) fn note_committed_retransmission(&mut self, scrambling_control: u8) {
+        // 再送の索引は発行しないが、次回の比較対象は最後に録画できたTSとする。
+        self.last_transport_scrambling_control = Some(scrambling_control);
+    }
+
     pub(crate) fn duplicate_already_committed(&self, origin: crate::TsInputOrigin) -> bool {
         self.origin == Some(origin) && self.last_input_committed
     }

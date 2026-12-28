@@ -11,9 +11,10 @@ use crate::av::{
     AvHandleReleaseDescriptor, AvHandleReleaseInput, AvHandleReleaseKind, AvHandleReleaseOutcome,
     AvHandleReleaseTxn, AvPayloadDeliveryOutcome, AvSharedBacking, AvSharedHandleExport,
 };
+#[cfg(test)]
+use crate::config::ConfigInputPid;
 use crate::config::{
-    AvStreamTypeConfig, ConfigInputPid, FilterDelayHint, FilterDelayReadiness, FilterOpenType,
-    OpenFilterRequest,
+    AvStreamTypeConfig, FilterDelayHint, FilterDelayReadiness, FilterOpenType, OpenFilterRequest,
 };
 use crate::packet_pipeline::{
     FilterPipelineConfig, PacketPipeline, PipelineBoundaryReason, PipelineDeliveryAction,
@@ -1855,6 +1856,28 @@ impl DemuxRuntime {
         Ok(())
     }
 
+    fn clear_record_output_boundary(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
+        let gate = self
+            .filter_producer_gates
+            .get(&filter_id)
+            .cloned()
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
+        // 録画TSはDVRへ書く。Filter側の未配送通知だけを失効し、累積録画位置は維持する。
+        let result = gate
+            .begin_drain(FilterDrainBoundary::Reconfigure)
+            .and_then(|drain| drain.commit());
+        if let Err(error) = result {
+            self.quarantine_filter_runtime(filter_id);
+            return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+        }
+        self.filters
+            .get_mut(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
+            .clear_queued_payload_state();
+        self.pipeline.clear_record_index_parser(filter_id);
+        Ok(())
+    }
+
     pub(crate) fn clear_existing_filter_queue(
         &mut self,
         filter_id: i32,
@@ -2693,15 +2716,7 @@ impl DemuxRuntime {
     }
 
     pub fn flush_filter_pipeline_for_queue_cleanup(&mut self, plan: &FilterQueueCleanupPlan) {
-        if let (Some(origin), Some(tpid)) = (
-            plan.snapshot.source.source_filter_origin(),
-            plan.snapshot.tpid.and_then(ConfigInputPid::validate_tpid),
-        ) {
-            let origins = [(origin, tpid)];
-            self.pipeline.flush_filter(plan.filter_id, &origins);
-        } else {
-            self.pipeline.clear_filter_state_after_flush(plan.filter_id);
-        }
+        self.pipeline.clear_filter_state_after_flush(plan.filter_id);
     }
 
     pub fn clear_filter_fmq_for_queue_cleanup(
@@ -3062,7 +3077,7 @@ impl DemuxRuntime {
         let commit_fault = prepared.commit_fault;
         let dvr = self
             .dvrs
-            .get_mut(&dvr_id)
+            .get(&dvr_id)
             .ok_or(DemuxRuntimeError::dvr_missing(dvr_id))?;
         if dvr.record_filter_relation_state() != RecordDvrFilterRelationState::Healthy
             || dvr.record_filter_relation_generation() != expected_generation
@@ -3077,14 +3092,18 @@ impl DemuxRuntime {
         if commit_fault == Some(RecordDvrFilterRelationCommitFault::RejectBeforeCommit) {
             return Err(DemuxRuntimeError::pipeline_failed());
         }
+        if reset_record_index {
+            self.clear_record_output_boundary(filter_id)?;
+        }
+        let dvr = self
+            .dvrs
+            .get_mut(&dvr_id)
+            .ok_or(DemuxRuntimeError::dvr_missing(dvr_id))?;
         dvr.commit_record_filter_relation(next_generation, next_filters);
         #[cfg(test)]
         if commit_fault == Some(RecordDvrFilterRelationCommitFault::UnknownAfterApply) {
             dvr.quarantine_record_filter_relation();
             return Err(DemuxRuntimeError::relation_commit_unknown(dvr_id));
-        }
-        if reset_record_index {
-            self.pipeline.clear_record_index_parser(filter_id);
         }
         Ok(())
     }
@@ -3381,14 +3400,16 @@ impl DemuxRuntime {
     pub fn reset_dvr_record_index_for_queue_cleanup(
         &mut self,
         committed: &CommittedDvrQueueCleanup,
-    ) -> bool {
+    ) -> Result<bool, DemuxRuntimeError> {
         if committed.kind != DvrKind::Record {
-            return false;
+            return Ok(false);
         }
+        let mut failures = FirstErrorCollector::new();
         for filter_id in &committed.attached_record_filters {
-            self.pipeline.clear_record_index_parser(*filter_id);
+            failures.push_result(self.clear_record_output_boundary(*filter_id));
         }
-        true
+        failures.into_result()?;
+        Ok(true)
     }
 
     #[cfg(test)]
@@ -3400,7 +3421,7 @@ impl DemuxRuntime {
         self.commit_dvr_runtime_state_for_queue_cleanup(&committed)?;
         self.reset_dvr_playback_pipeline_for_queue_cleanup(&committed);
         self.invalidate_dvr_playback_pcr_for_queue_cleanup(&committed);
-        self.reset_dvr_record_index_for_queue_cleanup(&committed);
+        self.reset_dvr_record_index_for_queue_cleanup(&committed)?;
         Ok(())
     }
 

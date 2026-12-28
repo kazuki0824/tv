@@ -3,7 +3,9 @@
 //! TEI / adaptation field / discontinuity / payload有無を1か所で決定する。
 
 use crate::av::AvSharedBackingError;
-use crate::config::{ConfigInputPid, RecordIndexSettings};
+#[cfg(test)]
+use crate::config::ConfigInputPid;
+use crate::config::RecordIndexSettings;
 use crate::parser::record_index::{
     build_ts_record_event_data_from_validated, RecordEventState, TsRecordEventData,
 };
@@ -104,6 +106,7 @@ impl PacketPid {
         Self(pid.to_transport_stream_pid_for_packet_pid_bridge())
     }
 
+    #[cfg(test)]
     pub(crate) const fn from_config_pid(pid: ConfigInputPid) -> Self {
         Self(pid.transport_stream_pid())
     }
@@ -507,9 +510,6 @@ pub struct PacketPipeline {
     pub(crate) pes_assemblers: BTreeMap<(crate::TsInputOrigin, PacketPid, i32), PipelinePesState>,
     pub(crate) section_assembler_generations: BTreeMap<(crate::TsInputOrigin, PacketPid), u64>,
     pub(crate) pes_assembler_generations: BTreeMap<(crate::TsInputOrigin, PacketPid), u64>,
-    pub(crate) filter_section_flush_generations:
-        BTreeMap<(crate::TsInputOrigin, i32, PacketPid), u64>,
-    pub(crate) filter_pes_flush_generations: BTreeMap<(crate::TsInputOrigin, i32, PacketPid), u64>,
     pub(crate) continuity_trackers: BTreeMap<crate::TsInputOrigin, PipelineContinuityState>,
     pub(crate) record_event_states: BTreeMap<i32, RecordEventState>,
     pub(crate) record_index_settings: BTreeMap<i32, RecordIndexSettings>,
@@ -1723,14 +1723,6 @@ impl PacketPipeline {
             .retain(|(_, _, stored_filter_id), _| *stored_filter_id != filter_id);
         self.pes_assemblers
             .retain(|(_, _, stored_filter_id), _| *stored_filter_id != filter_id);
-        self.clear_filter_flush_generations(filter_id);
-    }
-
-    fn clear_filter_flush_generations(&mut self, filter_id: i32) {
-        self.filter_section_flush_generations
-            .retain(|(_, id, _), _| *id != filter_id);
-        self.filter_pes_flush_generations
-            .retain(|(_, id, _), _| *id != filter_id);
     }
 
     pub(crate) fn record_index_events_after_record_commit(
@@ -1749,7 +1741,10 @@ impl PacketPipeline {
             mode == RecordIndexCommitMode::Duplicate && state.duplicate_already_committed(origin);
         state.note_committed_origin(origin, mode == RecordIndexCommitMode::Duplicate);
         let mut data = match mode {
-            RecordIndexCommitMode::Duplicate if duplicate_already_committed => Vec::new(),
+            RecordIndexCommitMode::Duplicate if duplicate_already_committed => {
+                state.note_committed_retransmission(packet.view().scrambling_control());
+                Vec::new()
+            }
             RecordIndexCommitMode::ResetAndAdvance => {
                 state.reset_partial_state();
                 state.take_pending_start_index().into_iter().collect()
@@ -1838,10 +1833,6 @@ impl PacketPipeline {
             .retain(|(stored_origin, _), _| *stored_origin != origin);
         self.pes_assembler_generations
             .retain(|(stored_origin, _), _| *stored_origin != origin);
-        self.filter_section_flush_generations
-            .retain(|(stored_origin, _, _), _| *stored_origin != origin);
-        self.filter_pes_flush_generations
-            .retain(|(stored_origin, _, _), _| *stored_origin != origin);
         self.continuity_trackers.remove(&origin);
         for state in self.record_event_states.values_mut() {
             state.reset_if_origin(origin);
@@ -1894,11 +1885,7 @@ impl PacketPipeline {
         filter_id: i32,
     ) {
         self.section_assemblers.remove(&(origin, pid, filter_id));
-        self.filter_section_flush_generations
-            .remove(&(origin, filter_id, pid));
         self.pes_assemblers.remove(&(origin, pid, filter_id));
-        self.filter_pes_flush_generations
-            .remove(&(origin, filter_id, pid));
     }
 
     pub(crate) fn reset_assembly_for_origin_pid(
@@ -1922,14 +1909,6 @@ impl PacketPipeline {
             });
         self.pes_assembler_generations
             .retain(|(stored_origin, stored_pid), _| {
-                *stored_origin != origin || *stored_pid != pid
-            });
-        self.filter_section_flush_generations
-            .retain(|(stored_origin, _, stored_pid), _| {
-                *stored_origin != origin || *stored_pid != pid
-            });
-        self.filter_pes_flush_generations
-            .retain(|(stored_origin, _, stored_pid), _| {
                 *stored_origin != origin || *stored_pid != pid
             });
     }
@@ -2003,18 +1982,10 @@ impl PacketPipeline {
                 .retain(|(stored_origin, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
                 });
-            self.filter_section_flush_generations
-                .retain(|(stored_origin, _, stored_pid), _| {
-                    !(*stored_origin == origin && *stored_pid == pid)
-                });
         }
         if pes {
             self.pes_assembler_generations
                 .retain(|(stored_origin, stored_pid), _| {
-                    !(*stored_origin == origin && *stored_pid == pid)
-                });
-            self.filter_pes_flush_generations
-                .retain(|(stored_origin, _, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
                 });
         }
@@ -2070,58 +2041,6 @@ impl PacketPipeline {
         Some(next)
     }
 
-    fn current_section_generation_for_config_pid(
-        &self,
-        origin: crate::TsInputOrigin,
-        pid: ConfigInputPid,
-    ) -> u64 {
-        let pid = PacketPid::from_config_pid(pid);
-        self.section_assembler_generations
-            .get(&(origin, pid))
-            .copied()
-            .unwrap_or(PIPELINE_GENERATION_INITIAL)
-    }
-
-    fn current_pes_generation_for_config_pid(
-        &self,
-        origin: crate::TsInputOrigin,
-        pid: ConfigInputPid,
-    ) -> u64 {
-        let pid = PacketPid::from_config_pid(pid);
-        self.pes_assembler_generations
-            .get(&(origin, pid))
-            .copied()
-            .unwrap_or(PIPELINE_GENERATION_INITIAL)
-    }
-
-    fn mark_filter_flush_generation_for_origin(
-        &mut self,
-        filter_id: i32,
-        pid: ConfigInputPid,
-        origin: crate::TsInputOrigin,
-    ) {
-        let pipeline_pid = PacketPid::from_config_pid(pid);
-        self.filter_section_flush_generations.insert(
-            (origin, filter_id, pipeline_pid),
-            self.current_section_generation_for_config_pid(origin, pid),
-        );
-        self.filter_pes_flush_generations.insert(
-            (origin, filter_id, pipeline_pid),
-            self.current_pes_generation_for_config_pid(origin, pid),
-        );
-    }
-
-    pub(crate) fn flush_filter(
-        &mut self,
-        filter_id: i32,
-        origins: &[(crate::TsInputOrigin, ConfigInputPid)],
-    ) {
-        for (origin, pid) in origins.iter().copied() {
-            self.mark_filter_flush_generation_for_origin(filter_id, pid, origin);
-        }
-        self.clear_filter_state_after_flush(filter_id);
-    }
-
     pub(crate) fn clear_filter_state_after_flush(&mut self, filter_id: i32) {
         // Filter単独flushは入力元の再送候補を失効しない。
         // 既存assemblerの解析断片だけを消し、候補の受理有無を維持する。
@@ -2135,7 +2054,6 @@ impl PacketPipeline {
                 state.inner = Default::default();
             }
         }
-        self.clear_filter_flush_generations(filter_id);
         self.clear_record_index_parser(filter_id);
     }
 
@@ -2150,8 +2068,6 @@ impl PacketPipeline {
         self.pes_assemblers.clear();
         self.section_assembler_generations.clear();
         self.pes_assembler_generations.clear();
-        self.filter_section_flush_generations.clear();
-        self.filter_pes_flush_generations.clear();
         self.continuity_trackers.clear();
         let record_filter_ids = self
             .record_index_settings
@@ -2194,13 +2110,7 @@ mod test_support {
                         && *stored_pid == pid
                         && filter_ids.iter().any(|id| id == filter_id))
                 });
-            self.filter_section_flush_generations.retain(
-                |(stored_origin, filter_id, stored_pid), _| {
-                    !(*stored_origin == origin
-                        && *stored_pid == pid
-                        && filter_ids.iter().any(|id| id == filter_id))
-                },
-            );
+
             self.section_assembler_generations
                 .retain(|(stored_origin, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
@@ -2219,13 +2129,7 @@ mod test_support {
                         && *stored_pid == pid
                         && filter_ids.iter().any(|id| id == filter_id))
                 });
-            self.filter_pes_flush_generations.retain(
-                |(stored_origin, filter_id, stored_pid), _| {
-                    !(*stored_origin == origin
-                        && *stored_pid == pid
-                        && filter_ids.iter().any(|id| id == filter_id))
-                },
-            );
+
             self.pes_assembler_generations
                 .retain(|(stored_origin, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)

@@ -58,21 +58,6 @@ pub enum FilterSource {
     },
 }
 
-impl FilterSource {
-    pub const fn source_filter_origin(self) -> Option<TsInputOrigin> {
-        match self {
-            Self::DemuxInput => None,
-            Self::SourceFilter {
-                source_filter_id,
-                source_filter_generation,
-            } => Some(TsInputOrigin::SourceFilter {
-                source_filter_id,
-                source_filter_generation,
-            }),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SectionTableInstanceKey {
     origin: TsInputOrigin,
