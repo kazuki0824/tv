@@ -2,13 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+use crate::CleanupStep;
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, FirstErrorCollector, HalError, HalInvalidStateKind,
 };
 use maleicacid_tuner_hal2_domain_request::{
     AidlApi, AidlMethodAdapter, AidlMethodCall, AidlObjectGeneration, AidlObjectId, AidlObjectKind,
 };
-use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
 
 use crate::boot::OwnerCallbackCleanupArtifactCommand;
 use crate::cleanup_execution::{
@@ -1953,9 +1953,9 @@ pub(crate) fn quarantine_object_cascade(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LedgerId;
     use crate::{RuntimeObjectEntry, RuntimeOwnerRelation};
     use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlObjectKind};
-    use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
 
     #[test]
     fn failed_dvr_worker_can_prove_successful_join() {
@@ -2580,7 +2580,6 @@ mod tests {
                 object_id: AidlObjectId(1),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(1),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: crate::RuntimeObjectLifecycle::Live,
             })
@@ -2606,7 +2605,6 @@ mod tests {
                 object_id: AidlObjectId(2),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(2),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: crate::RuntimeObjectLifecycle::Live,
             })
@@ -2649,7 +2647,6 @@ mod tests {
                 object_id: AidlObjectId(object_id),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(object_id),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: crate::RuntimeObjectLifecycle::Live,
             })
@@ -2736,7 +2733,6 @@ mod tests {
                 object_id: demux_object_id,
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(i64::from(demux.id.0)),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: crate::RuntimeObjectLifecycle::Live,
             })
@@ -2749,7 +2745,6 @@ mod tests {
                 object_id: filter_object_id,
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(i64::from(filter.id.0)),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Demux {
                     demux: demux_object_id,
                     generation: AidlObjectGeneration(1),
@@ -3069,7 +3064,6 @@ mod tests {
                 object_id: AidlObjectId(17),
                 generation: AidlObjectGeneration(2),
                 ledger_id: LedgerId(17),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: crate::RuntimeObjectLifecycle::Quarantined,
             }],
@@ -3221,7 +3215,6 @@ mod tests {
                 object_id: AidlObjectId(3),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(3),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: crate::RuntimeObjectLifecycle::Live,
             })
@@ -3267,10 +3260,10 @@ mod frontend_root_reopen_tests {
         FrontendCapabilitySnapshot, FrontendRuntimeId, FrontendScalarCapability,
         SatellitePowerTopology,
     };
+    use crate::CleanupStep;
     use crate::RuntimeObjectLifecycleSnapshot;
     use maleicacid_tuner_hal2_common::{FrontendBackendKind, FrontendSystem};
     use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlObjectKind};
-    use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
 
     fn open_method() -> AidlMethodCall {
         AidlMethodCall::PublicApi {

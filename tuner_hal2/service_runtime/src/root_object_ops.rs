@@ -105,7 +105,7 @@ impl RootOpenTxn<'_> {
                 .object_table()
                 .active_entry_for_runtime(
                     AidlObjectKind::Frontend,
-                    maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(frontend_id)),
+                    crate::LedgerId(i64::from(frontend_id)),
                 )
                 .ok_or_else(|| {
                     HalError::internal(
@@ -275,9 +275,7 @@ impl RootOpenTxn<'_> {
             .runtime
             .object_table()
             .active_public_runtime_ids(AidlObjectKind::Lnb)
-            .contains(&maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(
-                lnb_id,
-            )))
+            .contains(&crate::LedgerId(i64::from(lnb_id)))
             || !self
                 .runtime
                 .registry()

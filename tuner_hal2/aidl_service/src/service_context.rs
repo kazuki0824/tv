@@ -311,7 +311,7 @@ impl AidlServiceContext {
     pub(crate) fn cleanup_dependency_for_handle(
         &self,
         handle: AidlObjectHandle,
-    ) -> Result<maleicacid_tuner_hal2_resource_ledger::CleanupStep, HalError> {
+    ) -> Result<maleicacid_tuner_hal2_service_runtime::CleanupStep, HalError> {
         let runtime = TunerServiceRuntime::lock_shared(
             &self.runtime,
             "後片付け依存関係の解決中にservice runtimeのロックが汚染されました",

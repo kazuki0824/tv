@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
 use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
 #[cfg(test)]
-use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
+use maleicacid_tuner_hal2_service_runtime::CleanupStep;
 use maleicacid_tuner_hal2_service_runtime::{AidlObjectCleanupDisposition, CapabilitySnapshot};
 
 use crate::object_handle::{AidlObjectHandle, AidlObjectKind};
@@ -522,7 +522,7 @@ impl CleanupReaperQueue {
             errno: error.raw_os_error(),
             detail: maleicacid_tuner_hal2_common::HalErrorDetail::new(error.to_string()),
         })?;
-        self.monitor_wake.set(worker.wake_handle()?).map_err(|_| {
+        self.monitor_wake.set(worker.wake_handle()).map_err(|_| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "cleanup受付監督の起床先が重複登録されました",

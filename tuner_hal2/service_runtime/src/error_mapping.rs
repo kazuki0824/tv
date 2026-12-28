@@ -98,7 +98,7 @@ mod tests {
     fn object_duplicate_runtime_binding_maps_to_invalid_state() {
         let error = object_table_error_to_hal(RuntimeObjectTableError::DuplicateRuntimeBinding {
             object_kind: maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
-            runtime_id: maleicacid_tuner_hal2_resource_ledger::LedgerId(7),
+            runtime_id: crate::LedgerId(7),
         });
 
         assert!(matches!(error, HalError::InvalidState { .. }));

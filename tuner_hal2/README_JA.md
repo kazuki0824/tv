@@ -20,7 +20,6 @@
 | `demux` | TS parser、packet pipeline、filter/DVR runtime、AV shared memory部品 |
 | `descrambler` | MULTI2 core、key token、session、PID claim |
 | `lnb` | LNB runtime、apply/lifecycle/operation guard |
-| `resource_ledger` | 汎用資源台帳 |
 | `binder_adapter` | AIDL公開method相当入力をdomain commandへ変換する前段部品 |
 | `service_runtime` | service状態、registry、object table、dispatch |
 | `aidl_service` | Binder service実装 |

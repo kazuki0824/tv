@@ -123,8 +123,8 @@ pub use object_method_use_case::{
 };
 pub(crate) use object_table::RuntimeObjectLifecycle;
 pub use object_table::{
-    RuntimeObjectDiagnosticSnapshot, RuntimeObjectEntry, RuntimeObjectLifecycleSnapshot,
-    RuntimeObjectTableError, RuntimeOwnerRelation,
+    CleanupStep, LedgerId, RuntimeObjectDiagnosticSnapshot, RuntimeObjectEntry,
+    RuntimeObjectLifecycleSnapshot, RuntimeObjectTableError, RuntimeOwnerRelation,
 };
 pub use registry::{
     FrontendCapabilitySnapshot, FrontendRuntimeId, FrontendScalarCapability,
@@ -142,8 +142,6 @@ pub use worker_runtime::{
     WorkerRuntimeSupervisorActiveEntry, WorkerRuntimeSupervisorReapingEntry,
     WorkerRuntimeSupervisorStartDisposition, WorkerRuntimeSupervisorStartOperation,
     WorkerRuntimeSupervisorStopDisposition, WorkerRuntimeWakeHandle, WorkerTerminalResult,
-    CLEANUP_RETRY_SCHEDULE_MS, CLEANUP_TERMINAL_DEADLINE_MS, WORKER_IO_DEADLINE_MS,
-    WORKER_REAPER_DEADLINE_MS,
 };
 #[cfg(test)]
 mod failure_injection_tests;
@@ -1804,10 +1802,10 @@ mod tests {
 
     #[test]
     fn runtime_object_table_rejects_duplicate_object_id() {
+        use crate::LedgerId;
         use maleicacid_tuner_hal2_domain_request::{
             AidlObjectGeneration, AidlObjectId, AidlObjectKind,
         };
-        use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
 
         let mut table = crate::object_table::RuntimeObjectTable::default();
         let first = RuntimeObjectEntry {
@@ -1816,7 +1814,6 @@ mod tests {
             object_id: AidlObjectId(10),
             generation: AidlObjectGeneration(1),
             ledger_id: LedgerId(10),
-            ledger_generation: LedgerGeneration(1),
             owner: RuntimeOwnerRelation::Root,
             lifecycle: RuntimeObjectLifecycle::Live,
         };
@@ -1841,10 +1838,10 @@ mod tests {
 
     #[test]
     fn runtime_object_table_rejects_duplicate_live_runtime_binding() {
+        use crate::LedgerId;
         use maleicacid_tuner_hal2_domain_request::{
             AidlObjectGeneration, AidlObjectId, AidlObjectKind,
         };
-        use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
 
         let mut table = crate::object_table::RuntimeObjectTable::default();
         table
@@ -1854,7 +1851,6 @@ mod tests {
                 object_id: AidlObjectId(100),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(7),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
@@ -1866,7 +1862,6 @@ mod tests {
                 object_id: AidlObjectId(101),
                 generation: AidlObjectGeneration(2),
                 ledger_id: LedgerId(7),
-                ledger_generation: LedgerGeneration(2),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
@@ -1884,10 +1879,10 @@ mod tests {
 
     #[test]
     fn runtime_object_table_reports_generation_mismatch() {
+        use crate::LedgerId;
         use maleicacid_tuner_hal2_domain_request::{
             AidlObjectGeneration, AidlObjectId, AidlObjectKind,
         };
-        use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
 
         let mut table = crate::object_table::RuntimeObjectTable::default();
         table
@@ -1897,7 +1892,6 @@ mod tests {
                 object_id: AidlObjectId(20),
                 generation: AidlObjectGeneration(4),
                 ledger_id: LedgerId(20),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
@@ -1917,10 +1911,10 @@ mod tests {
 
     #[test]
     fn closed_runtime_object_rejects_later_public_method_lookup() {
+        use crate::{CleanupStep, LedgerId};
         use maleicacid_tuner_hal2_domain_request::{
             AidlObjectGeneration, AidlObjectId, AidlObjectKind,
         };
-        use maleicacid_tuner_hal2_resource_ledger::{CleanupStep, LedgerGeneration, LedgerId};
 
         let mut table = crate::object_table::RuntimeObjectTable::default();
         table
@@ -1930,7 +1924,6 @@ mod tests {
                 object_id: AidlObjectId(44),
                 generation: AidlObjectGeneration(3),
                 ledger_id: LedgerId(44),
-                ledger_generation: LedgerGeneration(3),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
@@ -1963,10 +1956,10 @@ mod tests {
 
     #[test]
     fn runtime_object_table_rejects_child_when_owner_is_missing() {
+        use crate::LedgerId;
         use maleicacid_tuner_hal2_domain_request::{
             AidlObjectGeneration, AidlObjectId, AidlObjectKind,
         };
-        use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
 
         let mut table = crate::object_table::RuntimeObjectTable::default();
         let err = table
@@ -1976,7 +1969,6 @@ mod tests {
                 object_id: AidlObjectId(70),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(70),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Demux {
                     demux: AidlObjectId(7),
                     generation: AidlObjectGeneration(1),
@@ -1996,10 +1988,10 @@ mod tests {
 
     #[test]
     fn parent_close_cascades_to_child_object_table_entries() {
+        use crate::{CleanupStep, LedgerId};
         use maleicacid_tuner_hal2_domain_request::{
             AidlObjectGeneration, AidlObjectId, AidlObjectKind,
         };
-        use maleicacid_tuner_hal2_resource_ledger::{CleanupStep, LedgerGeneration, LedgerId};
 
         let mut table = crate::object_table::RuntimeObjectTable::default();
         table
@@ -2009,7 +2001,6 @@ mod tests {
                 object_id: AidlObjectId(80),
                 generation: AidlObjectGeneration(1),
                 ledger_id: LedgerId(80),
-                ledger_generation: LedgerGeneration(1),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })
@@ -2021,7 +2012,6 @@ mod tests {
                 object_id: AidlObjectId(81),
                 generation: AidlObjectGeneration(2),
                 ledger_id: LedgerId(81),
-                ledger_generation: LedgerGeneration(2),
                 owner: RuntimeOwnerRelation::Demux {
                     demux: AidlObjectId(80),
                     generation: AidlObjectGeneration(1),
@@ -2067,10 +2057,10 @@ mod tests {
 
     #[test]
     fn cleanup_failed_runtime_object_can_retry_close() {
+        use crate::{CleanupStep, LedgerId};
         use maleicacid_tuner_hal2_domain_request::{
             AidlObjectGeneration, AidlObjectId, AidlObjectKind,
         };
-        use maleicacid_tuner_hal2_resource_ledger::{CleanupStep, LedgerGeneration, LedgerId};
 
         let mut table = crate::object_table::RuntimeObjectTable::default();
         table
@@ -2080,7 +2070,6 @@ mod tests {
                 object_id: AidlObjectId(55),
                 generation: AidlObjectGeneration(7),
                 ledger_id: LedgerId(55),
-                ledger_generation: LedgerGeneration(7),
                 owner: RuntimeOwnerRelation::Root,
                 lifecycle: RuntimeObjectLifecycle::Live,
             })

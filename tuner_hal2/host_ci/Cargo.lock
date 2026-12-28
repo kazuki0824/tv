@@ -71,7 +71,6 @@ version = "0.0.0"
 dependencies = [
  "maleicacid-tuner-hal2-common-host-ci",
  "maleicacid-tuner-hal2-control-host-ci",
- "maleicacid-tuner-hal2-resource-ledger-host-ci",
 ]
 
 [[package]]
@@ -88,13 +87,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "maleicacid-tuner-hal2-resource-ledger-host-ci"
-version = "0.0.0"
-dependencies = [
- "maleicacid-tuner-hal2-common-host-ci",
-]
-
-[[package]]
 name = "maleicacid-tuner-hal2-service-runtime-host-ci"
 version = "0.0.0"
 dependencies = [
@@ -105,7 +97,6 @@ dependencies = [
  "maleicacid-tuner-hal2-device-host-ci",
  "maleicacid-tuner-hal2-domain-request-host-ci",
  "maleicacid-tuner-hal2-lnb-host-ci",
- "maleicacid-tuner-hal2-resource-ledger-host-ci",
  "static_assertions",
 ]
 

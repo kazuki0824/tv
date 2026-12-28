@@ -1,12 +1,23 @@
 use std::collections::BTreeMap;
 
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
-use maleicacid_tuner_hal2_resource_ledger::{CleanupStep, LedgerGeneration, LedgerId};
 
 use crate::object_close_txn::{
     CloseCleanupAttemptKey, CloseCleanupAttemptOutcome, CloseCleanupAuthorityKey, DvrNotifierStart,
     ObjectCloseTxn, ObjectCloseTxnStateError,
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct LedgerId(pub i64);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CleanupStep {
+    StopWorker,
+    ClearQueue,
+    UnregisterRuntime,
+    ReleaseBackend,
+    ReleaseLedger,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeOwnerRelation {
@@ -159,7 +170,6 @@ pub struct RuntimeObjectEntry {
     pub(crate) object_id: AidlObjectId,
     pub(crate) generation: AidlObjectGeneration,
     pub(crate) ledger_id: LedgerId,
-    pub(crate) ledger_generation: LedgerGeneration,
     pub(crate) owner: RuntimeOwnerRelation,
     pub(crate) lifecycle: RuntimeObjectLifecycle,
 }
@@ -1287,10 +1297,10 @@ impl RuntimeObjectTable {
 #[cfg(test)]
 mod qg_object_lifecycle_tests {
     use super::*;
+    use crate::LedgerId;
     use maleicacid_tuner_hal2_domain_request::{
         AidlObjectGeneration, AidlObjectId, AidlObjectKind,
     };
-    use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
 
     fn entry(
         object_kind: AidlObjectKind,
@@ -1304,7 +1314,6 @@ mod qg_object_lifecycle_tests {
             object_id: AidlObjectId(object_id),
             generation: AidlObjectGeneration(1),
             ledger_id: LedgerId(ledger_id),
-            ledger_generation: LedgerGeneration(1),
             owner,
             lifecycle: RuntimeObjectLifecycle::Live,
         }
