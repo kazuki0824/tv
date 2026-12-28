@@ -2854,6 +2854,7 @@ mod tests {
             Attach,
             DuplicateAttach,
             OtherGroupAttach,
+            OwnOtherGroupAttach,
             None,
         }
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
@@ -2872,6 +2873,9 @@ mod tests {
                     OwnerChange::OtherGroupAttach => {
                         assert!(pending.attach_to_group(&10, 12, 55).is_err());
                         assert!(pending.update_value(&10, 44).is_err());
+                    }
+                    OwnerChange::OwnOtherGroupAttach => {
+                        assert!(pending.attach_to_group(&10, 12, 55).unwrap());
                     }
                     OwnerChange::None => {}
                 }
@@ -2906,6 +2910,28 @@ mod tests {
                 .unwrap();
             queue.release_reservation(other).unwrap();
         }
+
+        // 別のrunner自身の追加は、先行groupの投入票に影響しない。
+        let first = queue.reserve_pending([(7, 11), (8, 11)]).unwrap();
+        let first_ticket = queue
+            .enqueue_with_reservation(OwnerChange::None, first)
+            .unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let other = queue.reserve_pending([(10, 44)]).unwrap();
+        let other_ticket = queue
+            .enqueue_with_reservation(OwnerChange::OwnOtherGroupAttach, other)
+            .unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(first_ticket.update(33).is_ok());
+        assert!(other_ticket.update(33).is_err());
+        for (key, value) in [(7, 33), (8, 33), (10, 44), (12, 55)] {
+            assert_eq!(queue.pending_value(&key).unwrap(), Some(value));
+        }
+        finish_tx.send(()).unwrap();
+        finish_tx.send(()).unwrap();
+        queue
+            .wait_until_released([&7, &8, &10, &12], Duration::from_secs(2))
+            .unwrap();
     }
 
     #[test]
