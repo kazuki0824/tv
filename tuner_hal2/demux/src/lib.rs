@@ -5288,7 +5288,9 @@ mod tests {
                             .collect::<Vec<_>>()
                     };
                     // Record側のflush後、初回commitで解析状態とoriginを再構成する。
+                    demux.stop_dvr_runtime(75).unwrap();
                     demux.flush_dvr_runtime(75).unwrap();
+                    demux.start_dvr_runtime(75).unwrap();
                     let mut events = feed(&mut demux, &first);
                     match boundary {
                         1 => demux.flush_dvr_runtime(dvr_id).unwrap(),

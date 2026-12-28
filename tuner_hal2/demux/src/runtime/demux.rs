@@ -4814,16 +4814,15 @@ impl DemuxRuntime {
                 source_filter_id,
                 source_filter_generation,
             };
-            if self
-                .pipeline
-                .raw_output_upstream_origin(output)
-                .is_some_and(|upstream| upstream != origin)
-            {
-                // 別入力の断片と連続性を共有しない。停止中も既存の観測経路と同じ寿命で保持する。
-                self.reset_raw_output_origins(source_filter_id, source_filter_generation);
+            let previous_origin = self.pipeline.raw_output_upstream_origin(output);
+            if previous_origin != Some(origin) {
+                if previous_origin.is_some() {
+                    // 別入力の断片と連続性を共有しない。停止中も既存の観測経路と同じ寿命で保持する。
+                    self.reset_raw_output_origins(source_filter_id, source_filter_generation);
+                }
+                self.pipeline
+                    .note_raw_output_upstream_origin(output, origin);
             }
-            self.pipeline
-                .note_raw_output_upstream_origin(output, origin);
             let downstream = self.push_validated_ts_packet_from_origin_inner(
                 validated,
                 output,
