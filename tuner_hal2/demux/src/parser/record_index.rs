@@ -562,11 +562,8 @@ pub(crate) fn build_ts_record_event_data_from_validated(
     }
     let packet_payload = packet_view.payload().unwrap_or(&[]);
     let mut events = Vec::new();
-    if packet_view.payload_unit_start()
-        && !packet_view.discontinuity_indicator()
-        && packet_view.scrambling_control() == 0
-    {
-        // 次PUSIの開始符号を前のprivate dataの隣接欄に含めない。
+    if packet_view.payload_unit_start() && !packet_view.discontinuity_indicator() {
+        // 次PUSIの暗号化状態によらず、前の平文PESの終端を確定する。後続payloadは解析しない。
         if let PayloadState::Header { ref bytes, .. } = record_state.payload_state {
             if matches!(parse_pes_header_at_boundary(bytes, true),
                 PesHeaderParseStatus::Complete(summary) if summary.expected_len.is_none())

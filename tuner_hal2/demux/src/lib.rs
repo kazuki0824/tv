@@ -4994,7 +4994,10 @@ mod tests {
                 &[(0, 1), (0, 2), (0, 4), (0, 7)],
                 false,
             ),
-            (0xe0, 0x08, &[0x21], &[], false),
+            (0xe0, 0x08, &[0x21], &[(0, 1)], false),
+            (0xe0, 0x08, &[0x81], &[(0, 1)], false),
+            (0xc0, 0x08, &[0x20], &[], false),
+            (0xc0, 0x08, &[0x80], &[], false),
             (0xc0, 0x08, &[0x50], &[], false),
             (
                 0xe0,
@@ -5234,7 +5237,14 @@ mod tests {
                 ];
                 pes.extend_from_slice(&optional);
                 pes.extend_from_slice(&payload);
-                for split in [None, Some(14), Some(pes.len() - 1)] {
+                let splits = if flag == 0x08 {
+                    std::iter::once(None)
+                        .chain((1..pes.len()).map(Some))
+                        .collect::<Vec<_>>()
+                } else {
+                    vec![None, Some(14), Some(pes.len() - 1)]
+                };
+                for split in splits {
                     for prior in [false, true] {
                         assert_shared_pes_validation(&pes, split, prior, invalid);
                     }
@@ -5588,6 +5598,77 @@ mod tests {
                     );
                     assert_eq!(sequence.len(), 1);
                     assert_eq!(sequence[0].pts, 90_000);
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                        input.concat()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clear_pes_index_survives_scrambled_next_start() {
+        let origin = TsInputOrigin::frontend(1);
+        let mut next = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
+        next.extend_from_slice(&pts_field(90_000));
+        next.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+        for unbounded in [false, true] {
+            for last_private_byte in [0, 0x55] {
+                for scrambling in [0, 2, 3] {
+                    let mut optional = pts_field(45_000).to_vec();
+                    optional.push(0x8e);
+                    optional.extend_from_slice(&[0x55; 15]);
+                    optional.push(last_private_byte);
+                    let length = if unbounded {
+                        0
+                    } else {
+                        (3 + optional.len() + 1) as u8
+                    };
+                    let mut short =
+                        vec![0, 0, 1, 0xe0, 0, length, 0x80, 0x81, optional.len() as u8];
+                    short.extend_from_slice(&optional);
+                    short.push(0);
+                    let first = exact_pes_ts(0x100, 0, true, false, &short);
+                    let mut second = exact_pes_ts(0x100, 1, true, false, &next);
+                    second[3] |= scrambling << 6;
+                    let input = [first, second];
+                    let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_SC, 1 << 3);
+                    let mut starts = Vec::new();
+                    let mut sequences = Vec::new();
+                    for ts in &input {
+                        for event in demux
+                            .push_ts_packet_from_origin(ts, origin)
+                            .generated_events
+                        {
+                            if let PipelineGeneratedEvent::RecordIndex {
+                                filter_id: 74,
+                                data,
+                            } = event
+                            {
+                                if data.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START {
+                                    starts.push((data.byte_number, data.pts));
+                                } else if data.sc_index_mask_bits == 1 << 3 {
+                                    sequences.push(data.pts);
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        starts,
+                        vec![
+                            (0, 45_000),
+                            (188, if scrambling == 0 { 90_000 } else { -1 })
+                        ]
+                    );
+                    assert_eq!(
+                        sequences,
+                        if scrambling == 0 {
+                            vec![90_000]
+                        } else {
+                            vec![]
+                        }
+                    );
                     assert_eq!(
                         demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
                         input.concat()

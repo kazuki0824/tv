@@ -332,10 +332,12 @@ fn pes_private_data_range(
                         && field[2] & 0x01 != 0
                         && (field[0] & 0x7f != 0 || field[1] != 0 || field[2] & 0xfe != 0)
                 }
-                // 表2-24: 映像freeze_frameに限り下位3bitは予約値111。
-                0x08 if (0xe0..=0xef).contains(&stream_id) && field[0] >> 5 == 0b010 => {
-                    field[0] & 7 == 7
-                }
+                // 表2-21/24: 映像のfreeze_frame予約値とslow motion/reverseの反復回数。
+                0x08 if (0xe0..=0xef).contains(&stream_id) => match field[0] >> 5 {
+                    0b010 => field[0] & 7 == 7,
+                    0b001 | 0b100 => field[0] & 0x1f != 0,
+                    _ => true,
+                },
                 0x04 => field[0] & 0x80 != 0,
                 _ => true,
             };
