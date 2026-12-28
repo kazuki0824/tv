@@ -20,6 +20,7 @@ struct FixedPowerLease {
     pending_begins: usize,
     deferred_release_generation: Option<u64>,
     rollback_available: bool,
+    reopened_closed: bool,
 }
 
 /// 新規固定給電leaseだけを適用前または明示拒否後に取り消せる一回限りの票。
@@ -49,7 +50,6 @@ struct FixedPowerLease {
 pub struct FixedPowerLeaseAcquisition {
     owner_identity: LnbOwnerIdentity,
     frontend_id: FrontendRuntimeId,
-    reopened_closed: bool,
 }
 
 /// 固定給電解放の判定。物理OFFが必要な間は既存leaseを保持する。
@@ -574,7 +574,16 @@ impl LnbRailRegistry {
             .runtimes
             .get_mut(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        runtime.reopen_after_public_open()
+        runtime.reopen_after_public_open()?;
+        // 公開openが成功したendpointは固定給電の一時再openではなくなる。
+        for lease in self
+            .fixed_power_leases
+            .values_mut()
+            .filter(|lease| lease.lnb_id.0 == id)
+        {
+            lease.reopened_closed = false;
+        }
+        Ok(())
     }
 
     pub fn set_callback_registered(
@@ -736,21 +745,20 @@ impl LnbRailRegistry {
                 pending_begins: 0,
                 deferred_release_generation: None,
                 rollback_available: true,
+                reopened_closed: false,
             },
         );
         Ok(Some(FixedPowerLeaseAcquisition {
             owner_identity,
             frontend_id,
-            reopened_closed: false,
         }))
     }
 
-    fn fixed_power_acquisition_lnb(
+    fn fixed_power_acquisition_lease(
         &self,
         acquisition: &FixedPowerLeaseAcquisition,
-    ) -> Result<LnbRuntimeId, HalError> {
-        let lease = self
-            .fixed_power_leases
+    ) -> Result<&FixedPowerLease, HalError> {
+        self.fixed_power_leases
             .get(&acquisition.frontend_id)
             .filter(|lease| {
                 lease.owner_identity == acquisition.owner_identity
@@ -762,17 +770,25 @@ impl LnbRailRegistry {
                     HalInvalidStateKind::InvalidLifecycle,
                     "fixed-power acquisition cannot be rolled back",
                 )
-            })?;
-        Ok(lease.lnb_id)
+            })
     }
 
     /// この取得票に属する一時再openだけを、適用前失敗時の取消対象とする。
     pub fn reopen_for_fixed_power_acquisition(
         &mut self,
-        acquisition: &mut FixedPowerLeaseAcquisition,
+        acquisition: &FixedPowerLeaseAcquisition,
     ) -> Result<(), HalError> {
-        let id = self.fixed_power_acquisition_lnb(acquisition)?;
+        let id = self.fixed_power_acquisition_lease(acquisition)?.lnb_id;
         self.ensure_rail_demand_change_allowed(id.0)?;
+        let lease = self
+            .fixed_power_leases
+            .get_mut(&acquisition.frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "fixed-power lease missing",
+                )
+            })?;
         let runtime = self.runtimes.get_mut(&id.0).ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -786,7 +802,7 @@ impl LnbRailRegistry {
                 "fixed-power LNB cannot reopen",
             )
         })?;
-        acquisition.reopened_closed |= was_closed;
+        lease.reopened_closed |= was_closed;
         Ok(())
     }
 
@@ -794,9 +810,11 @@ impl LnbRailRegistry {
         &mut self,
         acquisition: FixedPowerLeaseAcquisition,
     ) -> Result<(), HalError> {
-        let id = self.fixed_power_acquisition_lnb(&acquisition)?;
+        let lease = self.fixed_power_acquisition_lease(&acquisition)?;
+        let id = lease.lnb_id;
+        let reopened_closed = lease.reopened_closed;
         self.ensure_rail_demand_change_allowed(id.0)?;
-        if acquisition.reopened_closed {
+        if reopened_closed {
             if let Some(runtime) = self.runtimes.get_mut(&id.0) {
                 // 適用前の再openだけを取消す。物理結果不明などの隔離は残す。
                 if runtime.state() == crate::LnbRuntimeState::Open {
@@ -1421,15 +1439,17 @@ mod tests {
                 let old_state = rails.runtime(1).unwrap().state();
                 let old_voltage = rails.rail_committed_voltage(1);
                 let old_backend = rails.runtime(1).unwrap().backend_committed_state();
-                let mut acquisition = rails
+                let acquisition = rails
                     .retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(1))
                     .unwrap()
                     .unwrap();
                 rails
-                    .reopen_for_fixed_power_acquisition(&mut acquisition)
+                    .reopen_for_fixed_power_acquisition(&acquisition)
                     .unwrap();
                 if let Some(outcome) = outcome {
                     let apply = rails.prepare_state_apply(1, POWER_15V, false).unwrap();
+                    // 適用中の公開open拒否では一時再openの取消権は失効しない。
+                    assert!(rails.reopen(1).is_err());
                     assert_eq!(
                         rails.finish_state_apply(1, apply, outcome).is_ok(),
                         outcome == LnbBackendApplyOutcome::Applied

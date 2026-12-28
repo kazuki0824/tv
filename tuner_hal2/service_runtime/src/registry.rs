@@ -1018,7 +1018,7 @@ impl RuntimeRegistry {
 
     pub(crate) fn reopen_for_fixed_power_acquisition(
         &mut self,
-        acquisition: &mut FixedPowerLeaseAcquisition,
+        acquisition: &FixedPowerLeaseAcquisition,
     ) -> Result<(), HalError> {
         self.lnb_registry
             .rails

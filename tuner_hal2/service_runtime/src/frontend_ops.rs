@@ -453,7 +453,7 @@ impl FrontendTuneScanTxn {
                         "frontend fixed-power topology changed before rail preparation",
                     ));
                 }
-                let mut newly_retained = guard
+                let newly_retained = guard
                     .registry_mut()
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)?;
                 // 別IDのI/Oはこのendpointの過去の確定値を変更しない。
@@ -481,7 +481,7 @@ impl FrontendTuneScanTxn {
                 if guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
                     lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Closed
                 }) {
-                    let reopened = match newly_retained.as_mut() {
+                    let reopened = match newly_retained.as_ref() {
                         Some(acquisition) => guard
                             .registry_mut()
                             .reopen_for_fixed_power_acquisition(acquisition),
@@ -1321,6 +1321,96 @@ mod fixed_power_begin_tests {
                         guard.registry().lnb_committed_rail_voltage(b),
                         Some(LnbVoltage::None)
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_power_cancellation_preserves_successful_public_open() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use maleicacid_tuner_hal2_lnb::{LnbFailureKind, LnbLifecycleReason};
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for rejected in [false, true] {
+                for public_open in [None, Some(LnbRuntimeId(10001)), Some(LnbRuntimeId(10002))] {
+                    let mut service = shared_power_profile_runtime(profile);
+                    let a = LnbRuntimeId(10001);
+                    let frontend = FrontendRuntimeId(1);
+                    let close = service
+                        .lnb_mutation_context()
+                        .prepare_lnb_lifecycle_close(a.0, LnbLifecycleReason::PublicClose)
+                        .unwrap();
+                    service
+                        .lnb_mutation_context()
+                        .finish_lnb_lifecycle_close(
+                            close.complete_for_test(LnbBackendApplyOutcome::Applied),
+                        )
+                        .unwrap();
+                    let ticket = service
+                        .registry_mut()
+                        .retain_frontend_fixed_power_lease(frontend, a)
+                        .unwrap()
+                        .unwrap();
+                    service
+                        .registry_mut()
+                        .reopen_for_fixed_power_acquisition(&ticket)
+                        .unwrap();
+                    if rejected {
+                        let apply = service
+                            .lnb_control_txn()
+                            .prepare_internal_fixed_15v(a.0)
+                            .unwrap();
+                        assert!(service
+                            .lnb_control_txn()
+                            .finish(apply.complete_for_test(LnbBackendApplyOutcome::Rejected(
+                                LnbFailureKind::BackendApplyFailed
+                            )))
+                            .is_err());
+                    }
+                    let object = public_open.map(|id| {
+                        let object = service
+                            .root_open_txn()
+                            .open_lnb_root_object_for_id(
+                                id.0,
+                                AidlMethodCall::PublicApi {
+                                    object: AidlObjectKind::Tuner,
+                                    api: AidlApi::TunerOpenLnbById,
+                                },
+                            )
+                            .unwrap();
+                        service.commit_lnb_callback_registration(id.0).unwrap();
+                        (id, object)
+                    });
+                    service
+                        .registry_mut()
+                        .rollback_frontend_fixed_power_acquisition(ticket)
+                        .unwrap();
+                    assert_eq!(service.registry().frontend_fixed_power_lnb(frontend), None);
+                    assert_eq!(
+                        service.registry().lnb_runtime(a).unwrap().state(),
+                        if public_open == Some(a) {
+                            LnbRuntimeState::Open
+                        } else {
+                            LnbRuntimeState::Closed
+                        }
+                    );
+                    if let Some((id, object)) = object {
+                        let lnb = service.registry().lnb_runtime(id).unwrap();
+                        assert_eq!(lnb.state(), LnbRuntimeState::Open);
+                        assert!(lnb.callback_registered());
+                        assert_eq!(
+                            service
+                                .object_table()
+                                .entry(object.object_id())
+                                .unwrap()
+                                .lifecycle,
+                            crate::RuntimeObjectLifecycle::Live
+                        );
+                        service.commit_lnb_callback_registration(id.0).unwrap();
+                    }
                 }
             }
         }
