@@ -137,7 +137,13 @@ impl RecordEventState {
         payload_offset: u64,
         index_start_codes: bool,
     ) -> RecordPayload<'a> {
-        self.observe_pes_payload(payload, payload_unit_start, payload_offset, index_start_codes, false)
+        self.observe_pes_payload(
+            payload,
+            payload_unit_start,
+            payload_offset,
+            index_start_codes,
+            false,
+        )
     }
 
     fn observe_pes_payload<'a>(
@@ -253,10 +259,11 @@ impl RecordEventState {
                         let continuous_video = *previous_video_stream_id == Some(summary.stream_id);
                         // 共有parserは最大2byteの隣接確認を要求するため、先に受信済みの
                         // 本文は最大1byte。TS境界を跨いでもその元位置を索引へ渡す。
-                        let held_body = (prior_len > summary.payload_offset).then(|| PositionedByte {
-                            value: input[summary.payload_offset],
-                            offset: *last_offset,
-                        });
+                        let held_body =
+                            (prior_len > summary.payload_offset).then(|| PositionedByte {
+                                value: input[summary.payload_offset],
+                                offset: *last_offset,
+                            });
                         let body_start = summary.payload_offset.saturating_sub(prior_len);
                         self.payload_state = PayloadState::Pes {
                             stream_id: summary.stream_id,
@@ -270,7 +277,8 @@ impl RecordEventState {
                             let anchor = AccessUnitPts {
                                 pts,
                                 boundary_seen: false,
-                                body_offset: held_body.map_or(payload_offset + body_start as u64, |byte| byte.offset),
+                                body_offset: held_body
+                                    .map_or(payload_offset + body_start as u64, |byte| byte.offset),
                             };
                             // 既にPESのPTSを消費していても、旧本文の未分類prefixに新PTSを流用しない。
                             if self.sc_pts_anchor.is_none() {
@@ -564,7 +572,9 @@ pub(crate) fn build_ts_record_event_data_from_validated(
                 PesHeaderParseStatus::Complete(summary) if summary.expected_len.is_none())
             {
                 let body = record_state.observe_pes_payload(
-                    &[], false, cumulative_bytes,
+                    &[],
+                    false,
+                    cumulative_bytes,
                     sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0,
                     true,
                 );

@@ -4715,7 +4715,13 @@ mod tests {
             (0xe0, 0, &[0xff; 33], &[], true),
             (0xe0, 0x01, &[0x0f, 0x81, 0xff, 0xff], &[(3, 1)], false),
             (0xe0, 0x04, &[0x80], &[(0, 0x80)], false),
-            (0xe0, 0x08, &[0x57], &[(0, 1), (0, 2), (0, 4), (0, 7)], false),
+            (
+                0xe0,
+                0x08,
+                &[0x57],
+                &[(0, 1), (0, 2), (0, 4), (0, 7)],
+                false,
+            ),
             (0xe0, 0x08, &[0x21], &[], false),
             (0xc0, 0x08, &[0x50], &[], false),
             (
@@ -4965,20 +4971,10 @@ mod tests {
         }
     }
 
-
-    fn assert_shared_pes_validation(
-        pes: &[u8],
-        split: Option<usize>,
-        prior: bool,
-        invalid: bool,
-    ) {
+    fn assert_shared_pes_validation(pes: &[u8], split: Option<usize>, prior: bool, invalid: bool) {
         let origin = TsInputOrigin::frontend(1);
         let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
-        let mut demux = pusi_record_demux(
-            Some(FilterOpenType::TsPes),
-            RECORD_SC_TYPE_SC,
-            1 << 3,
-        );
+        let mut demux = pusi_record_demux(Some(FilterOpenType::TsPes), RECORD_SC_TYPE_SC, 1 << 3);
         let mut input = Vec::new();
         if prior {
             input.push(exact_pes_ts(0x100, 0, true, false, &previous));
@@ -5014,12 +5010,11 @@ mod tests {
                     diagnostic,
                     PipelineDiagnostic::PesAssemblerDrop {
                         filter_id: 73,
-                        reason: PesDropReason::MalformedPes(
-                            PesHeaderError::OptionalFields
-                        ) | PesDropReason::MalformedNextPes {
-                            cause: PesHeaderError::OptionalFields,
-                            ..
-                        },
+                        reason: PesDropReason::MalformedPes(PesHeaderError::OptionalFields)
+                            | PesDropReason::MalformedNextPes {
+                                cause: PesHeaderError::OptionalFields,
+                                ..
+                            },
                         ..
                     }
                 )
@@ -5043,9 +5038,7 @@ mod tests {
         assert_eq!(optional_error, invalid);
         let starts: Vec<_> = indices
             .iter()
-            .filter(|index| {
-                index.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START
-            })
+            .filter(|index| index.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START)
             .collect();
         assert_eq!(starts.len(), 1 + usize::from(prior));
         assert_eq!(
@@ -5060,12 +5053,20 @@ mod tests {
         if let Some(index) = sequence.first() {
             assert_eq!(index.pts, 90_000);
             assert_eq!(index.sc_index_mask_bits, 1 << 3);
-            let logical = pes.windows(4).rposition(|bytes| bytes == [0, 0, 1, 0xb3]).unwrap();
+            let logical = pes
+                .windows(4)
+                .rposition(|bytes| bytes == [0, 0, 1, 0xb3])
+                .unwrap();
             let (packet, start, size) = match split {
-                Some(split) if logical >= split => (usize::from(prior) + 1, split, pes.len() - split),
+                Some(split) if logical >= split => {
+                    (usize::from(prior) + 1, split, pes.len() - split)
+                }
                 _ => (usize::from(prior), 0, split.unwrap_or(pes.len())),
             };
-            assert_eq!(index.byte_number, (packet * 188 + 188 - size + logical - start) as i64);
+            assert_eq!(
+                index.byte_number,
+                (packet * 188 + 188 - size + logical - start) as i64
+            );
         }
         // 録画は検証済みTSを保持し、不正なPESヘッダーから索引だけを作らない。
         assert_eq!(
@@ -5108,18 +5109,57 @@ mod tests {
                 let mut optional = pts_field(90_000).to_vec();
                 let entries_len = first.len() + second.len();
                 optional.extend_from_slice(&[
-                    0x4e, (26 + entries_len) as u8,
-                    0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8,
-                    0, 0, 1, 0xbb, 0, (6 + entries_len) as u8, 0x80, 0, 3, 0, 0x20, 0x7f,
+                    0x4e,
+                    (26 + entries_len) as u8,
+                    0,
+                    0,
+                    1,
+                    0xba,
+                    0x44,
+                    0,
+                    4,
+                    0,
+                    4,
+                    1,
+                    0,
+                    0,
+                    7,
+                    0xf8,
+                    0,
+                    0,
+                    1,
+                    0xbb,
+                    0,
+                    (6 + entries_len) as u8,
+                    0x80,
+                    0,
+                    3,
+                    0,
+                    0x20,
+                    0x7f,
                 ]);
                 optional.extend_from_slice(first);
                 optional.extend_from_slice(second);
                 let body = [0, 0, 1, 0xb3, 0x55];
-                let mut pes = vec![0, 0, 1, 0xe0, 0, (3 + optional.len() + body.len()) as u8,
-                    0x80, 0x81, optional.len() as u8];
+                let mut pes = vec![
+                    0,
+                    0,
+                    1,
+                    0xe0,
+                    0,
+                    (3 + optional.len() + body.len()) as u8,
+                    0x80,
+                    0x81,
+                    optional.len() as u8,
+                ];
                 pes.extend_from_slice(&optional);
                 pes.extend_from_slice(&body);
-                for split in [None, Some(14), Some(9 + optional.len()), Some(pes.len() - 1)] {
+                for split in [
+                    None,
+                    Some(14),
+                    Some(9 + optional.len()),
+                    Some(pes.len() - 1),
+                ] {
                     for prior in [false, true] {
                         assert_shared_pes_validation(&pes, split, prior, invalid);
                     }
@@ -5148,11 +5188,25 @@ mod tests {
             } else {
                 body.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
             }
-            let mut pes = vec![0, 0, 1, 0xe0, 0, (3 + optional.len() + body.len()) as u8,
-                0x80, 0x81, optional.len() as u8];
+            let mut pes = vec![
+                0,
+                0,
+                1,
+                0xe0,
+                0,
+                (3 + optional.len() + body.len()) as u8,
+                0x80,
+                0x81,
+                optional.len() as u8,
+            ];
             pes.extend_from_slice(&optional);
             pes.extend_from_slice(&body);
-            for split in [None, Some(14), Some(9 + optional.len()), Some(10 + optional.len())] {
+            for split in [
+                None,
+                Some(14),
+                Some(9 + optional.len()),
+                Some(10 + optional.len()),
+            ] {
                 for prior in [false, true] {
                     assert_shared_pes_validation(&pes, split, prior, invalid);
                 }
@@ -5174,11 +5228,17 @@ mod tests {
                     optional.push(0x8e);
                     optional.extend_from_slice(&[0x55; 15]);
                     optional.push(0);
-                    let length = if unbounded { 0 } else { (3 + optional.len() + first_body.len()) as u8 };
-                    let mut short = vec![0, 0, 1, 0xe0, 0, length, 0x80, 0x81, optional.len() as u8];
+                    let length = if unbounded {
+                        0
+                    } else {
+                        (3 + optional.len() + first_body.len()) as u8
+                    };
+                    let mut short =
+                        vec![0, 0, 1, 0xe0, 0, length, 0x80, 0x81, optional.len() as u8];
                     short.extend_from_slice(&optional);
                     short.extend_from_slice(first_body);
-                    let mut demux = pusi_record_demux(Some(FilterOpenType::TsPes), RECORD_SC_TYPE_SC, 1 << 3);
+                    let mut demux =
+                        pusi_record_demux(Some(FilterOpenType::TsPes), RECORD_SC_TYPE_SC, 1 << 3);
                     let mut input = Vec::new();
                     if prior {
                         input.push(exact_pes_ts(0x100, 0, true, false, &previous));
@@ -5193,22 +5253,52 @@ mod tests {
                         let report = demux.push_ts_packet_from_origin(ts, origin);
                         for event in report.generated_events {
                             match event {
-                                PipelineGeneratedEvent::PesPacketReady { filter_id: 73, packet, .. } => packets.push(packet.raw_bytes),
-                                PipelineGeneratedEvent::RecordIndex { filter_id: 74, data } if data.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START => starts.push(data.pts),
-                                PipelineGeneratedEvent::RecordIndex { filter_id: 74, data } if data.sc_index_mask_bits == 1 << 3 => sequence.push(data),
-                                _ => {},
+                                PipelineGeneratedEvent::PesPacketReady {
+                                    filter_id: 73,
+                                    packet,
+                                    ..
+                                } => packets.push(packet.raw_bytes),
+                                PipelineGeneratedEvent::RecordIndex {
+                                    filter_id: 74,
+                                    data,
+                                } if data.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START => {
+                                    starts.push(data.pts)
+                                }
+                                PipelineGeneratedEvent::RecordIndex {
+                                    filter_id: 74,
+                                    data,
+                                } if data.sc_index_mask_bits == 1 << 3 => sequence.push(data),
+                                _ => {}
                             }
                         }
                     }
                     let mut expected = Vec::new();
-                    if prior { expected.push(previous.to_vec()); }
+                    if prior {
+                        expected.push(previous.to_vec());
+                    }
                     expected.extend([short, next.clone()]);
-                    assert_eq!(packets, expected, "unbounded={unbounded}, first_body={first_body:?}, prior={prior}");
-                    assert_eq!(demux.read_filter_fmq_bytes_for_test(73).unwrap(), expected.concat());
-                    assert_eq!(starts, if prior { vec![-1, 45_000, 90_000] } else { vec![45_000, 90_000] });
+                    assert_eq!(
+                        packets, expected,
+                        "unbounded={unbounded}, first_body={first_body:?}, prior={prior}"
+                    );
+                    assert_eq!(
+                        demux.read_filter_fmq_bytes_for_test(73).unwrap(),
+                        expected.concat()
+                    );
+                    assert_eq!(
+                        starts,
+                        if prior {
+                            vec![-1, 45_000, 90_000]
+                        } else {
+                            vec![45_000, 90_000]
+                        }
+                    );
                     assert_eq!(sequence.len(), 1);
                     assert_eq!(sequence[0].pts, 90_000);
-                    assert_eq!(demux.read_record_dvr_queue_bytes_for_test(75).unwrap(), input.concat());
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                        input.concat()
+                    );
                 }
             }
         }

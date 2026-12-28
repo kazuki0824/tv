@@ -265,8 +265,10 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
             let id = usize::from(stream_id);
             let overlap = match stream_id {
                 0xb8 => seen[0xc0..=0xdf].iter().any(|&value| value),
-                0xb9 => seen[0xe0..=0xef].iter().any(|&value| value)
-                    || seen_extended[0x10..=0x1f].iter().any(|&value| value),
+                0xb9 => {
+                    seen[0xe0..=0xef].iter().any(|&value| value)
+                        || seen_extended[0x10..=0x1f].iter().any(|&value| value)
+                }
                 0xc0..=0xdf => seen[0xb8],
                 0xe0..=0xef => seen[0xb9],
                 0xfd if mpeg2 => seen_extended.iter().any(|&value| value),
@@ -328,7 +330,9 @@ fn pes_private_data_range(
                         && (field[0] & 0x7f != 0 || field[1] != 0 || field[2] & 0xfe != 0)
                 }
                 // 表2-24: 映像freeze_frameに限り下位3bitは予約値111。
-                0x08 if (0xe0..=0xef).contains(&stream_id) && field[0] >> 5 == 0b010 => field[0] & 7 == 7,
+                0x08 if (0xe0..=0xef).contains(&stream_id) && field[0] >> 5 == 0b010 => {
+                    field[0] & 7 == 7
+                }
                 0x04 => field[0] & 0x80 != 0,
                 _ => true,
             };
@@ -447,7 +451,10 @@ pub(crate) fn parse_pes_header_status(bytes: &[u8]) -> PesHeaderParseStatus {
     parse_pes_header_at_boundary(bytes, false)
 }
 
-pub(crate) fn parse_pes_header_at_boundary(bytes: &[u8], end_of_packet: bool) -> PesHeaderParseStatus {
+pub(crate) fn parse_pes_header_at_boundary(
+    bytes: &[u8],
+    end_of_packet: bool,
+) -> PesHeaderParseStatus {
     if bytes.len() < 6 {
         return PesHeaderParseStatus::Incomplete;
     }
