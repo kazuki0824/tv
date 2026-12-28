@@ -150,12 +150,20 @@ pub struct PreparedLnbDiseqcCompletion {
 /// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
 /// LnbRailRegistry::default().release_assignment_reference(maleicacid_tuner_hal2_common::LnbRuntimeId(1));
 /// ```
+// 登録時の既定値と、実機適用で得た物理値を同じレール所有部分で区別する。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CommittedRailVoltage {
+    InitialOff,
+    Applied(crate::LnbVoltage),
+    Unknown,
+}
+
 #[derive(Debug, Default)]
 pub struct LnbRailRegistry {
     runtimes: BTreeMap<LnbRuntimeId, LnbRuntime>,
     physical_keys: BTreeMap<LnbRuntimeId, String>,
     // endpointの適用履歴とは別に、物理レール自身の最後の確定電圧を一つだけ保持する。
-    committed_voltages: BTreeMap<String, Option<crate::LnbVoltage>>,
+    committed_voltages: BTreeMap<String, CommittedRailVoltage>,
     fixed_power_leases: BTreeMap<FrontendRuntimeId, FixedPowerLease>,
 }
 
@@ -192,7 +200,7 @@ impl LnbRailRegistry {
         }
         self.committed_voltages
             .entry(physical_key.clone())
-            .or_insert(Some(crate::LnbVoltage::None));
+            .or_insert(CommittedRailVoltage::InitialOff);
         self.physical_keys.insert(id, physical_key);
         self.runtimes.insert(id, LnbRuntime::new(id.0));
         true
@@ -276,10 +284,11 @@ impl LnbRailRegistry {
         }) {
             return None;
         }
-        self.committed_voltages
-            .get(self.physical_keys.get(&id)?)
-            .copied()
-            .flatten()
+        match self.committed_voltages.get(self.physical_keys.get(&id)?)? {
+            CommittedRailVoltage::InitialOff => Some(crate::LnbVoltage::None),
+            CommittedRailVoltage::Applied(voltage) => Some(*voltage),
+            CommittedRailVoltage::Unknown => None,
+        }
     }
 
     pub fn rail_requested_voltage(&self, id: LnbRuntimeId) -> crate::LnbVoltage {
@@ -439,7 +448,7 @@ impl LnbRailRegistry {
         let result = finish_lnb_state_apply(runtime, prepared, outcome);
         match &result {
             Ok(state) => {
-                *voltage = Some(state.voltage);
+                *voltage = CommittedRailVoltage::Applied(state.voltage);
                 if let Some(frontend_id) = release_frontend {
                     self.fixed_power_leases.remove(&frontend_id);
                 }
@@ -448,7 +457,7 @@ impl LnbRailRegistry {
                 if failure.step != LnbFailureStep::ValidateState
                     && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_)) =>
             {
-                *voltage = None
+                *voltage = CommittedRailVoltage::Unknown
             }
             Err(_) => return result,
         }
@@ -515,15 +524,12 @@ impl LnbRailRegistry {
                 runtime.state(),
                 crate::LnbRuntimeState::Open | crate::LnbRuntimeState::Closing { logical: true }
             )
-            && runtime.generation() != 0
             && !runtime.has_public_voltage_demand()
             && self
                 .physical_keys
                 .get(&id)
                 .and_then(|key| self.committed_voltages.get(key))
-                .copied()
-                .flatten()
-                == Some(crate::LnbVoltage::None))
+                == Some(&CommittedRailVoltage::Applied(crate::LnbVoltage::None)))
     }
 
     /// 隔離済みendpointの後片付けが物理回収を必要とするかを既存需要から判定する。
@@ -584,12 +590,12 @@ impl LnbRailRegistry {
         let result = finish_lnb_close(runtime, prepared, outcome);
         if physical_close {
             match &result {
-                Ok(()) => *voltage = Some(crate::LnbVoltage::None),
+                Ok(()) => *voltage = CommittedRailVoltage::Applied(crate::LnbVoltage::None),
                 Err(failure)
                     if failure.step != LnbFailureStep::ValidateState
                         && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_)) =>
                 {
-                    *voltage = None
+                    *voltage = CommittedRailVoltage::Unknown
                 }
                 Err(_) => {}
             }
@@ -711,7 +717,7 @@ impl LnbRailRegistry {
                     .get(&id)
                     .and_then(|key| self.committed_voltages.get_mut(key))
                     .ok_or_else(|| Self::missing_runtime_failure(id))?;
-                *voltage = None;
+                *voltage = CommittedRailVoltage::Unknown;
                 let failure =
                     runtime.quarantine_indeterminate_backend(kind, LnbFailureStep::SendDiseqc);
                 self.invalidate_rail_acquisitions(id);
@@ -2983,11 +2989,19 @@ mod tests {
 
     #[test]
     fn owner_loss_uses_shared_rail_off_after_either_endpoint_releases_last() {
-        for (first, last) in [(LNB_1, LNB_2), (LNB_2, LNB_1)] {
+        for (first, last, first_powered) in [
+            (LNB_1, LNB_2, true),
+            (LNB_2, LNB_1, true),
+            (LNB_1, LNB_2, false),
+            (LNB_2, LNB_1, false),
+        ] {
             let mut rails = LnbRailRegistry::default();
             assert!(rails.register_endpoint(LNB_1, "rail".into()));
             assert!(rails.register_endpoint(LNB_2, "rail".into()));
-            for id in [LNB_1, LNB_2] {
+            for id in [first, last]
+                .into_iter()
+                .filter(|id| *id == last || first_powered)
+            {
                 rails
                     .retain_fixed_power_lease(FrontendRuntimeId(id.0), id)
                     .unwrap();
@@ -2997,7 +3011,11 @@ mod tests {
                 rails
                     .release_fixed_power_lease(FrontendRuntimeId(first.0))
                     .unwrap(),
-                FixedPowerLeaseRelease::Released
+                if first_powered {
+                    FixedPowerLeaseRelease::Released
+                } else {
+                    FixedPowerLeaseRelease::Absent
+                }
             );
             let off = rails
                 .prepare_fixed_power_off(last, FrontendRuntimeId(last.0))
@@ -3012,7 +3030,11 @@ mod tests {
                     .unwrap()
                     .backend_committed_state()
                     .voltage,
-                LnbVoltage::Voltage15V
+                if first_powered {
+                    LnbVoltage::Voltage15V
+                } else {
+                    LnbVoltage::None
+                }
             );
             let close = rails
                 .prepare_close(first, LnbLifecycleReason::OwnerLoss)

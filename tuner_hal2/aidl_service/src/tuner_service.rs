@@ -69,10 +69,10 @@ use maleicacid_tuner_hal2_service_runtime::{
     apply_lnb_satellite_position_object_use_case, apply_lnb_tone_object_use_case,
     apply_lnb_voltage_object_use_case, lnb_profile_supports_voltage_status,
     send_lnb_diseqc_object_use_case, set_frontend_lnb_object_use_case, FrontendTuneScanTxn,
-    LnbRootOpenRollback, ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType,
-    ObjectFrontendStatusValue, ObjectQueryRequest, ObjectQueryResponse, RootCommandRequest,
-    RootDemuxCapabilitiesSnapshot, RootDemuxInfoSnapshot, RootFrontendInfoSnapshot,
-    RootQueryRequest, RootQueryResponse, RuntimeObjectEntry, TunerServiceRuntime,
+    ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType, ObjectFrontendStatusValue,
+    ObjectQueryRequest, ObjectQueryResponse, RootCommandRequest, RootDemuxCapabilitiesSnapshot,
+    RootDemuxInfoSnapshot, RootFrontendInfoSnapshot, RootQueryRequest, RootQueryResponse,
+    RuntimeObjectEntry, TunerServiceRuntime,
 };
 
 use crate::child_object_open::{
@@ -341,13 +341,9 @@ impl TunerAidlService {
         }
     }
 
-    fn lnb_object_from_entry(
-        &self,
-        receipt: LnbRootOpenRollback,
-    ) -> BinderResult<Strong<dyn ILnb>> {
-        let object = LnbAidlObject::from_root_open(receipt, self.context.clone())
-            .map_err(status_from_hal_error)?;
-        Ok(BnLnb::new_binder(object, BinderFeatures::default()))
+    fn lnb_object_from_handle(&self, handle: AidlObjectHandle) -> Strong<dyn ILnb> {
+        let object = LnbAidlObject::from_root_open(handle, self.context.clone());
+        BnLnb::new_binder(object, BinderFeatures::default())
     }
 }
 
@@ -568,15 +564,22 @@ impl ITuner for TunerAidlService {
     }
 
     fn openLnbById(&self, lnb_id: i32) -> BinderResult<Strong<dyn ILnb>> {
-        let entry = self
+        let (_, handle) = self
             .lock_runtime()?
             .root_open_txn()
             .open_lnb_root_object_for_id(
                 lnb_id,
                 public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenLnbById, None),
+                |entry| {
+                    Ok(AidlObjectHandle::new(
+                        entry.object_kind(),
+                        entry.object_id(),
+                        entry.generation(),
+                    ))
+                },
             )
             .map_err(status_from_hal_error)?;
-        self.lnb_object_from_entry(entry)
+        Ok(self.lnb_object_from_handle(handle))
     }
 
     fn openLnbByName(
@@ -585,15 +588,22 @@ impl ITuner for TunerAidlService {
         lnb_id: &mut Vec<i32>,
     ) -> BinderResult<Strong<dyn ILnb>> {
         lnb_id.clear();
-        let (id, entry) = self
+        let (id, _, handle) = self
             .lock_runtime()?
             .root_open_txn()
             .open_lnb_root_object_by_name(
                 lnb_name,
                 public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenLnbByName, None),
+                |entry| {
+                    Ok(AidlObjectHandle::new(
+                        entry.object_kind(),
+                        entry.object_id(),
+                        entry.generation(),
+                    ))
+                },
             )
             .map_err(status_from_hal_error)?;
-        let object = self.lnb_object_from_entry(entry)?;
+        let object = self.lnb_object_from_handle(handle);
         lnb_id.push(id);
         Ok(object)
     }

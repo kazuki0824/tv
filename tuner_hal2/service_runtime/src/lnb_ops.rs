@@ -500,7 +500,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     fn lnb_root_open_rollback_preserves_preexisting_state_and_reservation() {
         use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
-        static_assertions::assert_not_impl_any!(crate::LnbRootOpenRollback: Clone, Copy);
 
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
@@ -538,21 +537,18 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     object: AidlObjectKind::Tuner,
                     api: AidlApi::TunerOpenLnbById,
                 };
-                let receipt = service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(lnb_id.0, open_method())
-                    .unwrap();
-                let old = receipt.entry().clone();
-                assert_eq!(service.object_table().entry(old.object_id()), Some(&old));
-                assert_eq!(
-                    service.registry().lnb_runtime(lnb_id).unwrap().state(),
-                    before
+                let mut old = None;
+                let failure = service.root_open_txn().open_lnb_root_object_for_id(
+                    lnb_id.0,
+                    open_method(),
+                    |entry| {
+                        assert_eq!(entry.lifecycle, crate::RuntimeObjectLifecycle::Prepared);
+                        old = Some(entry.clone());
+                        Err::<(), _>(HalError::Unsupported("injected handle preparation failure"))
+                    },
                 );
-                assert!(service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(lnb_id.0, open_method())
-                    .is_err());
-                receipt.rollback(&mut service).unwrap();
+                assert!(failure.is_err());
+                let old = old.unwrap();
                 assert!(service.object_table().entry(old.object_id()).is_none());
                 assert_eq!(
                     service.registry().lnb_runtime(lnb_id).unwrap().state(),
@@ -564,9 +560,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 );
                 let new = service
                     .root_open_txn()
-                    .open_lnb_root_object_for_id(lnb_id.0, open_method())
-                    .unwrap()
-                    .commit(&mut service)
+                    .open_lnb_root_object_for_id_committed_for_test(lnb_id.0, open_method())
                     .unwrap();
                 assert_ne!(new.generation(), old.generation());
                 assert_eq!(

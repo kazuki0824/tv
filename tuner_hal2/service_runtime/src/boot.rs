@@ -2578,6 +2578,16 @@ impl TunerServiceRuntime {
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
     ) -> Result<RuntimeObjectEntry, HalError> {
+        if self
+            .object_table
+            .entry(object_id)
+            .is_some_and(|entry| entry.owner == RuntimeOwnerRelation::Root)
+        {
+            return Err(HalError::invalid_state(
+                maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+                "root object cannot be committed by child open",
+            ));
+        }
         self.object_table
             .commit_prepared(object_id, generation)
             .map_err(object_table_error_to_hal)

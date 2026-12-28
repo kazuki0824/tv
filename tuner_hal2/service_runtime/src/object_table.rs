@@ -334,6 +334,23 @@ impl RuntimeObjectTable {
         Ok(entry.clone())
     }
 
+    pub(crate) fn cancel_prepared(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Result<RuntimeObjectEntry, RuntimeObjectTableError> {
+        let entry = self.entry_checked_any(object_id, generation)?;
+        if entry.lifecycle != RuntimeObjectLifecycle::Prepared {
+            return Err(RuntimeObjectTableError::InvalidLifecycle {
+                object_id,
+                lifecycle: entry.lifecycle,
+            });
+        }
+        self.entries
+            .remove(&object_id)
+            .ok_or(RuntimeObjectTableError::MissingObject { object_id })
+    }
+
     pub fn remove(
         &mut self,
         object_id: AidlObjectId,
