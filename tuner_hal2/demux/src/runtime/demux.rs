@@ -1102,7 +1102,8 @@ impl DemuxRuntime {
         source_filter_id: i32,
         source_filter_generation: u64,
         filter_generation_boundary: bool,
-    ) {
+    ) -> Vec<(i32, i32)> {
+        let mut record_sinks = Vec::new();
         let mut sources = vec![(source_filter_id, source_filter_generation)];
         while let Some((source_filter_id, source_filter_generation)) = sources.pop() {
             let origin = TsInputOrigin::SourceFilter {
@@ -1121,11 +1122,27 @@ impl DemuxRuntime {
                     PipelineOpenKind::Record if filter_generation_boundary => {
                         // 明示Filter世代境界では未配送索引ごと失効。公開済み出力位置は保持する。
                         self.pipeline.reset_record_index_state(sink_id);
+                        record_sinks.push((source_filter_id, sink_id));
                     }
                     _ => {}
                 }
             }
         }
+        record_sinks
+    }
+
+    fn reset_raw_filter_boundary(
+        &mut self,
+        filter_id: i32,
+        generation: u64,
+        direct_downstreams_reset_separately: bool,
+    ) -> Result<(), DemuxRuntimeError> {
+        for (source, sink) in self.reset_raw_output_origins(filter_id, generation, true) {
+            if !direct_downstreams_reset_separately || source != filter_id {
+                self.clear_existing_filter_queue(sink)?;
+            }
+        }
+        Ok(())
     }
 
     fn reset_playback_input_origin(&mut self, origin: TsInputOrigin) {
@@ -2435,7 +2452,7 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
         }
         if has_downstreams {
-            self.reset_raw_output_origins(filter_id, current_generation, true);
+            self.reset_raw_filter_boundary(filter_id, current_generation, true)?;
         }
         self.refresh_source_filter_downstreams(filter_id, next)?;
         self.unregister_av_sync_filter(filter_id);
@@ -2778,7 +2795,7 @@ impl DemuxRuntime {
         let Some((previous_generation, next_generation)) = committed.source_generation else {
             return Ok(false);
         };
-        self.reset_raw_output_origins(committed.filter_id, previous_generation, true);
+        self.reset_raw_filter_boundary(committed.filter_id, previous_generation, true)?;
         let Some(source_filter) = self.filters.get_mut(&committed.filter_id) else {
             return Err(DemuxRuntimeError::filter_missing(committed.filter_id));
         };
@@ -3922,7 +3939,7 @@ impl DemuxRuntime {
         self.invalidate_pcr_clock_anchor(sink_filter_id);
         if let Some(filter) = self.filters.get(&sink_filter_id) {
             if filter.open_kind() == PipelineOpenKind::Raw {
-                self.reset_raw_output_origins(sink_filter_id, filter.generation(), true);
+                self.reset_raw_filter_boundary(sink_filter_id, filter.generation(), false)?;
             }
         }
         Ok(PipelineResetReport {
@@ -4061,7 +4078,7 @@ impl DemuxRuntime {
             .commit()
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
         if detached_raw {
-            self.reset_raw_output_origins(sink_filter_id, generation, true);
+            self.reset_raw_filter_boundary(sink_filter_id, generation, false)?;
         }
         Ok(())
     }
@@ -4352,7 +4369,12 @@ impl DemuxRuntime {
         }
         if !downstream_ids.is_empty() {
             if let Some(source_generation) = source_generation {
-                self.reset_raw_output_origins(filter_id, source_generation, true);
+                if self
+                    .reset_raw_filter_boundary(filter_id, source_generation, true)
+                    .is_err()
+                {
+                    self.state = DemuxRuntimeState::Quarantined;
+                }
             }
         }
         self.invalidate_pcr_clock_anchor(filter_id);
@@ -5312,21 +5334,31 @@ impl DemuxRuntime {
                 }
             };
             let (origin, mode) = record_index_plan[&filter_id];
-            self.pipeline.note_record_index_origin(filter_id, origin);
             let events = match mode {
-                RecordIndexCommitMode::Parse => self
-                    .pipeline
-                    .record_index_events_after_record_commit(filter_id, packet, byte_number),
-                RecordIndexCommitMode::ResetThenParse => {
-                    self.pipeline.reset_record_index_partial_state(filter_id);
+                RecordIndexCommitMode::Parse => {
                     self.pipeline.record_index_events_after_record_commit(
                         filter_id,
                         packet,
                         byte_number,
+                        origin,
+                        false,
                     )
                 }
-                RecordIndexCommitMode::AdvanceOnly => Vec::new(),
+                RecordIndexCommitMode::ResetThenParse => {
+                    self.pipeline.record_index_events_after_record_commit(
+                        filter_id,
+                        packet,
+                        byte_number,
+                        origin,
+                        true,
+                    )
+                }
+                RecordIndexCommitMode::AdvanceOnly => {
+                    self.pipeline.note_record_index_origin(filter_id, origin);
+                    Vec::new()
+                }
                 RecordIndexCommitMode::ResetAndAdvance => {
+                    self.pipeline.note_record_index_origin(filter_id, origin);
                     self.pipeline.reset_record_index_without_parsing(filter_id)
                 }
             };

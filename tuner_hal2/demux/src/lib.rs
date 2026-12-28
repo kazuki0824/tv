@@ -852,7 +852,9 @@ mod tests {
                 demux.configure_dvr_runtime(dvr_id).unwrap();
                 if prior_playback {
                     demux.start_dvr_runtime(dvr_id).unwrap();
-                    let first = exact_pes_ts(0x100, 0, true, false, &pes[..10]);
+                    let mut playback_pes = pes;
+                    playback_pes[9] = 0x44;
+                    let first = exact_pes_ts(0x100, 0, true, false, &playback_pes[..10]);
                     demux
                         .write_playback_dvr_queue_bytes_for_test(dvr_id, &first)
                         .unwrap();
@@ -5976,6 +5978,73 @@ mod tests {
                 demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
                 packets.concat()
             );
+        }
+    }
+
+    #[test]
+    fn raw_ancestor_flush_discards_delivery_pending_record_index_and_delay_bytes() {
+        for depth in [1, 2, 3] {
+            for flush_ancestor in [false, true] {
+                let mut demux = pusi_record_demux(None, RECORD_SC_TYPE_NONE, 0);
+                let mut child = 74;
+                for raw in 83..83 + depth {
+                    connect_raw_source_for_stop_test(&mut demux, raw, child, 0x100);
+                    child = raw;
+                }
+                demux
+                    .set_filter_delay_hint(74, FilterDelayHint::DataSizeDelayBytes(376))
+                    .unwrap();
+                let mut pending = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x81, 22];
+                pending.extend_from_slice(&pts_field(90_000));
+                pending.push(0x8e);
+                pending.extend_from_slice(&[0x55; 15]);
+                pending.extend_from_slice(&[0, 0]);
+                let ordinary_pes = |pts| {
+                    let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
+                    pes.extend_from_slice(&pts_field(pts));
+                    pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+                    pes
+                };
+                let packets = [
+                    exact_pes_ts(0x100, 4, true, false, &pending),
+                    exact_pes_ts(0x100, 5, true, false, &ordinary_pes(96_006)),
+                    exact_pes_ts(0x100, 6, true, false, &ordinary_pes(102_012)),
+                    exact_pes_ts(0x100, 7, true, false, &ordinary_pes(108_018)),
+                ];
+                let origin = TsInputOrigin::frontend(1);
+                let feed = |demux: &mut DemuxRuntime, packet: &[u8]| -> Vec<_> {
+                    demux
+                        .push_ts_packet_from_origin(packet, origin)
+                        .generated_events
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            PipelineGeneratedEvent::RecordIndex {
+                                filter_id: 74,
+                                data,
+                            } => Some((data.byte_number, data.pts)),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                assert!(feed(&mut demux, &packets[0]).is_empty());
+                assert!(feed(&mut demux, &packets[1]).is_empty());
+                if flush_ancestor {
+                    demux.flush_filter_runtime(child).unwrap();
+                }
+                let third = feed(&mut demux, &packets[2]);
+                let fourth = feed(&mut demux, &packets[3]);
+                if flush_ancestor {
+                    assert!(third.is_empty());
+                    assert_eq!(fourth, [(376, 102_012), (564, 108_018)]);
+                } else {
+                    assert_eq!(third, [(0, 90_000), (188, 96_006), (376, 102_012)]);
+                    assert!(fourth.is_empty());
+                }
+                assert_eq!(
+                    demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                    packets.concat()
+                );
+            }
         }
     }
 

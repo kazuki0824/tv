@@ -1665,17 +1665,24 @@ impl PacketPipeline {
         filter_id: i32,
         packet: &ValidatedTsPacket<'_>,
         byte_number: u64,
+        origin: crate::TsInputOrigin,
+        reset_partial: bool,
     ) -> Vec<PipelineGeneratedEvent> {
         let Some(settings) = self.record_index_settings.get(&filter_id) else {
             return Vec::new();
         };
+        let state = self.record_event_states.entry(filter_id).or_default();
+        state.observe_origin(origin);
+        if reset_partial {
+            state.reset_partial_state();
+        }
         let data = build_ts_record_event_data_from_validated(
             packet,
             byte_number,
             settings.ts_index_mask,
             settings.sc_index_type,
             settings.sc_index_mask,
-            self.record_event_states.entry(filter_id).or_default(),
+            state,
         );
         data.into_iter()
             .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
@@ -3371,7 +3378,13 @@ mod keyless_scrambled_policy_tests {
             .iter()
             .all(|event| !matches!(event, PipelineGeneratedEvent::RecordIndex { .. })));
         let event = pipeline
-            .record_index_events_after_record_commit(1, &validated, 0)
+            .record_index_events_after_record_commit(
+                1,
+                &validated,
+                0,
+                crate::TsInputOrigin::frontend(1),
+                false,
+            )
             .into_iter()
             .next();
         assert!(matches!(
