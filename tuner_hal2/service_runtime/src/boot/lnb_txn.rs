@@ -1,6 +1,5 @@
 use maleicacid_tuner_hal2_common::{
-    compose_primary_cleanup_failure, HalError, HalInternalKind, HalInvalidArgumentKind,
-    HalInvalidStateKind,
+    HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind,
 };
 use maleicacid_tuner_hal2_domain_request::{
     LnbSetSatellitePositionRequest, LnbToneRequest, LnbVoltageRequest,
@@ -16,46 +15,8 @@ use super::TunerServiceRuntime;
 use crate::lnb_backend_adapter::{
     ServiceRuntimeLnbBackendSnapshot, ServiceRuntimeLnbProfileAdapter,
 };
-use crate::registry::{
-    FrontendRuntimeId, LnbPhysicalIoPermit, LnbRegistryProfile, LnbRuntimeId,
-    PreparedLnbAssignmentLease,
-};
+use crate::registry::{FrontendRuntimeId, LnbPhysicalIoPermit, LnbRegistryProfile, LnbRuntimeId};
 use crate::LnbBackendFailureDiagnosticRecord;
-
-#[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-
-pub(crate) enum PreparedFrontendLnbAssignment {
-    Unchanged,
-    Apply {
-        prepared_lease: PreparedLnbAssignmentLease,
-    },
-}
-
-#[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-
-pub(crate) enum ExecutedFrontendLnbAssignment {
-    Unchanged,
-    Apply {
-        prepared_lease: PreparedLnbAssignmentLease,
-    },
-}
-
-impl PreparedFrontendLnbAssignment {
-    pub(crate) fn execute(
-        self,
-        _permit: &LnbPhysicalIoPermit<'_>,
-    ) -> ExecutedFrontendLnbAssignment {
-        match self {
-            Self::Unchanged => ExecutedFrontendLnbAssignment::Unchanged,
-            Self::Apply { prepared_lease } => {
-                // FrontendLnbRelationTxnはrelation/lease mutationだけを所有する。
-                // setLnb()はここでelectrical-state backend I/Oを行わず、permitは既存caller向けの
-                // serialization fenceとして維持し、electrical-state ownerはLnbRegistry/LnbControlTxnだけとする。
-                ExecutedFrontendLnbAssignment::Apply { prepared_lease }
-            }
-        }
-    }
-}
 
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
 
@@ -152,11 +113,11 @@ impl TunerServiceRuntime {
 }
 
 impl<'a> LnbMutationContext<'a> {
-    pub(crate) fn prepare_frontend_lnb_assignment(
+    pub(crate) fn assign_frontend_lnb(
         &mut self,
         frontend_id: i32,
         lnb_id: i32,
-    ) -> Result<PreparedFrontendLnbAssignment, HalError> {
+    ) -> Result<(), HalError> {
         let frontend_key = FrontendRuntimeId(frontend_id);
         let lnb_key = LnbRuntimeId(lnb_id);
         if self.runtime.registry().frontend(frontend_key).is_none() {
@@ -180,82 +141,29 @@ impl<'a> LnbMutationContext<'a> {
                 .lnb_runtime(lnb_key)
                 .ok_or_else(missing_lnb_error)?,
         )?;
-        let Some(prepared_lease) = self
+        if self
             .runtime
-            .registry_mut()
-            .prepare_lnb_assignment_lease(frontend_key, lnb_key)?
-        else {
-            return Ok(PreparedFrontendLnbAssignment::Unchanged);
-        };
+            .registry()
+            .selected_lnb_for_frontend(frontend_key)
+            == Some(lnb_key)
+        {
+            return Ok(());
+        }
 
-        // setLnb()はfrontend-to-LNB relationとそのleaseだけを所有する。
-        // pending relationを選択backendで表現可能か検証するが、ここでLNB electrical stateを再適用しない。
-        // 永続electrical stateと物理I/OはLnbRegistry/LnbControlTxnが引き続き所有する。
-        if let Err(error) = ServiceRuntimeLnbBackendSnapshot::new_with_pending_frontend(
-            self.runtime.registry(),
-            lnb_key,
-            frontend_key,
-        ) {
-            if self
-                .runtime
-                .registry_mut()
-                .abort_prepared_lnb_assignment_lease(prepared_lease)
-            {
-                return Err(map_lnb_failure(LnbFailureRecord {
-                    lnb_id,
-                    kind: error,
-                    step: LnbFailureStep::ApplyBackend,
-                }));
-            }
-            return Err(compose_primary_cleanup_failure(
-                "LNB assignment backend validation failed and prepared lease abort failed",
+        // setLnb()は割当だけを変更する。外部I/Oを伴わないので接続条件の確認から
+        // 旧割当の解放を含む確定まで同一service lock内で完結する。
+        ServiceRuntimeLnbBackendSnapshot::new(self.runtime.registry(), lnb_key).map_err(
+            |kind| {
                 map_lnb_failure(LnbFailureRecord {
                     lnb_id,
-                    kind: error,
+                    kind,
                     step: LnbFailureStep::ApplyBackend,
-                }),
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "prepared LNB assignment lease disappeared before abort",
-                ),
-            ));
-        }
-
-        Ok(PreparedFrontendLnbAssignment::Apply { prepared_lease })
-    }
-
-    pub(crate) fn commit_frontend_lnb_assignment(
-        &mut self,
-        executed: ExecutedFrontendLnbAssignment,
-    ) -> Result<(), HalError> {
-        let ExecutedFrontendLnbAssignment::Apply { prepared_lease } = executed else {
-            return Ok(());
-        };
-        match self
-            .runtime
+                })
+            },
+        )?;
+        self.runtime
             .registry_mut()
-            .commit_prepared_lnb_assignment(prepared_lease)
-        {
-            Ok(()) => Ok(()),
-            Err(commit_error) => {
-                let (error, prepared_lease) = commit_error.into_parts();
-                if self
-                    .runtime
-                    .registry_mut()
-                    .abort_prepared_lnb_assignment_lease(prepared_lease)
-                {
-                    return Err(error);
-                }
-                Err(compose_primary_cleanup_failure(
-                    "LNB assignment composite commit failed and prepared lease abort failed",
-                    error,
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "prepared LNB assignment lease disappeared after commit failure",
-                    ),
-                ))
-            }
-        }
+            .commit_lnb_assignment(frontend_key, lnb_key)
     }
 
     pub(crate) fn prepare_lnb_diseqc(

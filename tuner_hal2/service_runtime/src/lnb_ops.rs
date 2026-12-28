@@ -22,13 +22,8 @@ impl TunerServiceRuntime {
             .registry()
             .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
             .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
-        authority.execute(|permit| {
-            let prepared = self
-                .lnb_mutation_context()
-                .prepare_frontend_lnb_assignment(frontend_id, lnb_id)?;
-            let executed = prepared.execute(&permit);
-            self.lnb_mutation_context()
-                .commit_frontend_lnb_assignment(executed)
+        authority.execute(|_permit| {
+            crate::frontend_ops::FrontendLnbRelationTxn::new(frontend_id, lnb_id).commit(self)
         })
     }
 
@@ -600,6 +595,34 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn closed_lnb_is_not_a_valid_assignment_target() {
+        let mut runtime = runtime_with_lnb(LnbRegistryProfile::NoPower);
+        let frontend = FrontendRuntimeId(1);
+        let lnb = LnbRuntimeId(10001);
+        let registry = runtime.registry_mut_for_test();
+        let prepared = registry
+            .prepare_lnb_close(
+                lnb,
+                maleicacid_tuner_hal2_lnb::LnbLifecycleReason::OwnerLoss,
+            )
+            .unwrap();
+        registry
+            .finish_lnb_close(
+                lnb,
+                prepared,
+                maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Applied,
+            )
+            .unwrap();
+        assert!(registry.commit_lnb_assignment(frontend, lnb).is_err());
+        assert_eq!(registry.selected_lnb_for_frontend(frontend), None);
+        assert_eq!(registry.lnb_registry().rail_reference_count(lnb), Some(0));
+        registry.reopen_lnb(lnb).unwrap();
+        registry.commit_lnb_assignment(frontend, lnb).unwrap();
+        assert_eq!(registry.selected_lnb_for_frontend(frontend), Some(lnb));
+        assert_eq!(registry.lnb_registry().rail_reference_count(lnb), Some(1));
+    }
+
+    #[test]
     fn replacing_assignment_releases_old_lease_in_same_commit() {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::NoPower);
         let first = LnbRuntimeId(10001);
@@ -638,11 +661,9 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         );
         // 割当owner自身の更新確定を検査する。製品の接続条件は変更しない。
         let registry = runtime.registry_mut_for_test();
-        let prepared = registry
-            .prepare_lnb_assignment_lease(frontend, replacement)
-            .unwrap()
+        registry
+            .commit_lnb_assignment(frontend, replacement)
             .unwrap();
-        registry.commit_prepared_lnb_assignment(prepared).unwrap();
         let registry = runtime.registry();
         assert_eq!(
             registry.selected_lnb_for_frontend(frontend),

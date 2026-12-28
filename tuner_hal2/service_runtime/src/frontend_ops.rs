@@ -800,22 +800,10 @@ impl FrontendLnbRelationTxn {
         }
     }
 
-    pub(crate) fn prepare(
-        self,
-        runtime: &mut TunerServiceRuntime,
-    ) -> Result<crate::boot::lnb_txn::PreparedFrontendLnbAssignment, HalError> {
+    pub(crate) fn commit(self, runtime: &mut TunerServiceRuntime) -> Result<(), HalError> {
         runtime
             .lnb_mutation_context()
-            .prepare_frontend_lnb_assignment(self.frontend_id, self.lnb_id)
-    }
-
-    pub(crate) fn finish(
-        runtime: &mut TunerServiceRuntime,
-        executed: crate::boot::lnb_txn::ExecutedFrontendLnbAssignment,
-    ) -> Result<(), HalError> {
-        runtime
-            .lnb_mutation_context()
-            .commit_frontend_lnb_assignment(executed)
+            .assign_frontend_lnb(self.frontend_id, self.lnb_id)
     }
 
     pub(crate) fn release(runtime: &mut TunerServiceRuntime, frontend_id: i32) {
@@ -856,33 +844,25 @@ pub fn set_frontend_lnb_object_use_case(
             .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
         (frontend_id, authority)
     };
-    authority.execute(|permit| {
-        let prepared = {
-            let mut guard = TunerServiceRuntime::lock_shared(
-                runtime.as_ref(),
-                "frontend LNB割当準備中にservice runtimeのロックが汚染されました",
-            )?;
-            dispatch.consume_for_object(
-                &mut guard,
-                object_id,
-                object_generation,
-                AidlObjectKind::Frontend,
-            )?;
-            let current = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
-            if current.id.0 != frontend_id {
-                return Err(HalError::internal(
-                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                    "frontend object changed runtime id before LNB assignment preparation",
-                ));
-            }
-            FrontendLnbRelationTxn::new(frontend_id, lnb_id).prepare(&mut guard)?
-        };
-        let executed = prepared.execute(&permit);
+    authority.execute(|_permit| {
         let mut guard = TunerServiceRuntime::lock_shared(
             runtime.as_ref(),
-            "frontend LNB割当の完了処理中にservice runtimeのロックが汚染されました",
+            "frontend LNB割当中にservice runtimeのロックが汚染されました",
         )?;
-        FrontendLnbRelationTxn::finish(&mut guard, executed)
+        dispatch.consume_for_object(
+            &mut guard,
+            object_id,
+            object_generation,
+            AidlObjectKind::Frontend,
+        )?;
+        let current = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+        if current.id.0 != frontend_id {
+            return Err(HalError::internal(
+                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                "frontend object changed runtime id before LNB assignment",
+            ));
+        }
+        FrontendLnbRelationTxn::new(frontend_id, lnb_id).commit(&mut guard)
     })
 }
 
@@ -1383,11 +1363,7 @@ mod fixed_power_begin_tests {
             ..LnbElectricalState::safe()
         };
         let registry = service.registry_mut_for_test();
-        let assignment = registry
-            .prepare_lnb_assignment_lease(frontend, own)
-            .unwrap()
-            .unwrap();
-        registry.commit_prepared_lnb_assignment(assignment).unwrap();
+        registry.commit_lnb_assignment(frontend, own).unwrap();
         let peer_demand = registry
             .prepare_public_lnb_voltage_apply(peer, target)
             .unwrap();

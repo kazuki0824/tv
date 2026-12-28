@@ -5901,12 +5901,12 @@ pub(crate) fn start_frontend_backend_tune_worker(
     }
 
     let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
-    let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let generation = guard
         .frontend_txn()
         .prepare_frontend_worker_replacement_generation(frontend_id)?;
     let reservation = reaper.reserve_replacement(frontend_id, kind, generation)?;
+    let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     if let Err(error) = guard
         .frontend_txn()
         .fence_frontend_worker_replacement_generation(frontend_id, generation)
@@ -6782,13 +6782,13 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
             session.phase() == FrontendScanPhase::LockedReported
                 && session.scan_request() == &scan_request
         });
-    let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let generation = guard
         .frontend_txn()
         .prepare_frontend_worker_replacement_generation(frontend_id)?;
     let reservation =
         reaper.reserve_replacement(frontend_id, FrontendWorkerKind::Scan, generation)?;
+    let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     if !is_locked_continuation
         && frontend_snapshot
             .scan_session
@@ -7974,6 +7974,120 @@ mod scan_contract_tests {
             .set_demux_frontend_data_source(demux.id.0, frontend_id)
             .unwrap();
         (object.object_id(), object.generation())
+    }
+
+    #[test]
+    fn full_replacement_queue_does_not_prepare_demux_rollback() {
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
+        let frontend_id = 1_000_014;
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let (object_id, object_generation) = open_stop_kind_test_frontend(&runtime, frontend_id);
+        let control = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        open_stop_kind_test_frontend(&control, frontend_id);
+        let expected_tokens = control
+            .lock()
+            .unwrap()
+            .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
+            .unwrap();
+        assert_eq!(expected_tokens.len(), 1);
+        let reaper = FrontendWorkerReaperHandle::start(
+            Arc::downgrade(&runtime),
+            1,
+            Duration::from_millis(20),
+            runtime
+                .lock()
+                .unwrap()
+                .frontend_worker_cleanup_diagnostic_sink(),
+        )
+        .unwrap();
+        runtime
+            .lock()
+            .unwrap()
+            .install_frontend_worker_reaper_handle(reaper.clone());
+        let reservation = reaper
+            .reserve_replacement(frontend_id + 1, FrontendWorkerKind::Tune, 1)
+            .unwrap();
+        for kind in [
+            FrontendWorkerKind::Tune,
+            FrontendWorkerKind::Scan,
+            FrontendWorkerKind::Tune,
+        ] {
+            let request = FrontendTuneRequest {
+                system: FrontendSystem::IsdbT,
+                frequency: 473_142_857,
+                end_frequency: None,
+                stream_id: None,
+                stream_id_kind: None,
+                bandwidth_hz: Some(6_000_000),
+                symbol_rate: None,
+                isdbt_layer_settings: Vec::new(),
+                partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+            };
+            let result = ObjectMethodUseCase::execute_shared_after_live(
+                &runtime,
+                object_id,
+                object_generation,
+                AidlObjectKind::Frontend,
+                || {
+                    Ok::<_, HalError>((
+                        match kind {
+                            FrontendWorkerKind::Tune => {
+                                AidlMethodCall::FrontendTune(request.clone())
+                            }
+                            FrontendWorkerKind::Scan => {
+                                AidlMethodCall::FrontendScan(request.clone())
+                            }
+                        },
+                        request,
+                    ))
+                },
+                |shared, token, request| match kind {
+                    FrontendWorkerKind::Tune => start_frontend_backend_tune_worker(
+                        shared,
+                        object_id,
+                        object_generation,
+                        request,
+                        kind,
+                        Arc::new(|_, _, _| Ok(())),
+                        token,
+                    ),
+                    FrontendWorkerKind::Scan => start_frontend_backend_scan_session_worker(
+                        shared,
+                        object_id,
+                        object_generation,
+                        request,
+                        FrontendScanMode::Auto,
+                        Arc::new(|_, _, _| Ok(())),
+                        token,
+                    ),
+                },
+            );
+            assert!(matches!(
+                result,
+                Err(ObjectMethodUseCaseBuildError::Runtime(
+                    HalError::Busy { .. }
+                ))
+            ));
+            assert!(!reaper.has_pending_frontend(frontend_id).unwrap());
+        }
+        // 同じ初期状態のDemuxが初めて発行する票と照合し、失敗時の余分な退避を検出する。
+        let mut guard = runtime.lock().unwrap();
+        let actual_tokens = guard
+            .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
+            .unwrap();
+        assert_eq!(actual_tokens, expected_tokens);
+        guard
+            .frontend_txn()
+            .commit_bound_demux_runtime_rollback_tokens(actual_tokens)
+            .unwrap();
+        control
+            .lock()
+            .unwrap()
+            .frontend_txn()
+            .commit_bound_demux_runtime_rollback_tokens(expected_tokens)
+            .unwrap();
+        reaper.release_replacement_reservation(reservation).unwrap();
     }
 
     fn stop_operation_for_test(

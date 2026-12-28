@@ -33,33 +33,12 @@ impl ServiceRuntimeLnbBackendSnapshot {
         registry: &RuntimeRegistry,
         target_lnb_id: LnbRuntimeId,
     ) -> Result<Self, LnbFailureKind> {
-        Self::new_with_optional_pending_frontend(registry, target_lnb_id, None)
-    }
-
-    pub(crate) fn new_with_pending_frontend(
-        registry: &RuntimeRegistry,
-        target_lnb_id: LnbRuntimeId,
-        pending_frontend_id: FrontendRuntimeId,
-    ) -> Result<Self, LnbFailureKind> {
-        Self::new_with_optional_pending_frontend(registry, target_lnb_id, Some(pending_frontend_id))
-    }
-
-    fn new_with_optional_pending_frontend(
-        registry: &RuntimeRegistry,
-        target_lnb_id: LnbRuntimeId,
-        pending_frontend_id: Option<FrontendRuntimeId>,
-    ) -> Result<Self, LnbFailureKind> {
         let entry = registry
             .lnb(target_lnb_id)
             .ok_or(LnbFailureKind::BackendApplyFailed)?;
         let mut frontend_ids = registry.selected_frontends_for_lnb(target_lnb_id);
         if !frontend_ids.contains(&entry.owner_frontend_id) {
             frontend_ids.push(entry.owner_frontend_id);
-        }
-        if let Some(frontend_id) = pending_frontend_id {
-            if !frontend_ids.contains(&frontend_id) {
-                frontend_ids.push(frontend_id);
-            }
         }
         let mut frontends = Vec::with_capacity(frontend_ids.len());
         for frontend_id in frontend_ids {
@@ -68,9 +47,7 @@ impl ServiceRuntimeLnbBackendSnapshot {
                     return Err(LnbFailureKind::BackendApplyFailed);
                 }
                 Some(_) => {}
-                None if pending_frontend_id != Some(frontend_id)
-                    && frontend_id != entry.owner_frontend_id =>
-                {
+                None if frontend_id != entry.owner_frontend_id => {
                     return Err(LnbFailureKind::BackendApplyFailed);
                 }
                 None => {}

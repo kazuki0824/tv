@@ -191,23 +191,15 @@ pub struct LnbRegistry {
     entries: BTreeMap<LnbRuntimeId, LnbRegistryEntry>,
     rails: LnbRailRegistry,
     physical_io: BTreeMap<String, LnbPhysicalIoAuthority>,
-    assignment_leases: BTreeMap<FrontendRuntimeId, LnbAssignmentLease>,
-    prepared_assignment_leases: BTreeMap<u64, (FrontendRuntimeId, LnbRuntimeId)>,
-    next_assignment_lease_token: u64,
+    assignment_leases: BTreeMap<FrontendRuntimeId, LnbRuntimeId>,
 }
 
 impl LnbRegistry {
     fn clear(&mut self) {
         self.entries.clear();
-        self.clear_assignment_state();
+        self.assignment_leases.clear();
         self.rails.clear();
         self.physical_io.clear();
-    }
-
-    fn clear_assignment_state(&mut self) {
-        self.assignment_leases.clear();
-        self.prepared_assignment_leases.clear();
-        self.next_assignment_lease_token = 0;
     }
 
     #[cfg(test)]
@@ -217,7 +209,7 @@ impl LnbRegistry {
         let assignment_count = self
             .assignment_leases
             .values()
-            .map(|lease| lease.lnb_id)
+            .copied()
             .filter(|lnb_id| self.rails.physical_key(lnb_id.0) == Some(key))
             .count();
         Some(fixed + assignment_count)
@@ -228,37 +220,6 @@ impl LnbRegistry {
             .name
             .clone()
             .unwrap_or_else(|| format!("lnb-endpoint-{}", entry.id.0))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LnbAssignmentLease {
-    lnb_id: LnbRuntimeId,
-    token: u64,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-#[must_use = "準備済みLNB割当leaseはcommitまたはabortで消費する必要があります"]
-pub(crate) struct PreparedLnbAssignmentLease {
-    frontend_id: FrontendRuntimeId,
-    lnb_id: LnbRuntimeId,
-    token: u64,
-    expected_lease: Option<LnbAssignmentLease>,
-}
-
-#[derive(Debug)]
-pub(crate) struct PreparedLnbAssignmentCommitError {
-    error: HalError,
-    prepared: PreparedLnbAssignmentLease,
-}
-
-impl PreparedLnbAssignmentCommitError {
-    fn new(error: HalError, prepared: PreparedLnbAssignmentLease) -> Self {
-        Self { error, prepared }
-    }
-
-    pub(crate) fn into_parts(self) -> (HalError, PreparedLnbAssignmentLease) {
-        (self.error, self.prepared)
     }
 }
 
@@ -582,8 +543,6 @@ pub enum RegistryCommitError {
 pub enum RuntimeRegistryKind {
     #[cfg(test)]
     Demux,
-    #[cfg(test)]
-    Lnb,
     Filter,
     Dvr,
     Descrambler,
@@ -1144,14 +1103,14 @@ impl RuntimeRegistry {
         self.lnb_registry
             .assignment_leases
             .get(&frontend_id)
-            .map(|lease| lease.lnb_id)
+            .copied()
     }
 
     pub fn selected_frontends_for_lnb(&self, lnb_id: LnbRuntimeId) -> Vec<FrontendRuntimeId> {
         self.lnb_registry
             .assignment_leases
             .iter()
-            .filter_map(|(frontend_id, lease)| (lease.lnb_id == lnb_id).then_some(*frontend_id))
+            .filter_map(|(frontend_id, lease)| (*lease == lnb_id).then_some(*frontend_id))
             .collect()
     }
 
@@ -1181,109 +1140,27 @@ impl RuntimeRegistry {
         Ok(())
     }
 
-    pub(crate) fn prepare_lnb_assignment_lease(
+    pub(crate) fn commit_lnb_assignment(
         &mut self,
         frontend_id: FrontendRuntimeId,
         lnb_id: LnbRuntimeId,
-    ) -> Result<Option<PreparedLnbAssignmentLease>, HalError> {
+    ) -> Result<(), HalError> {
         self.validate_lnb_assignment_target(frontend_id, lnb_id)?;
-        let current_lease = self
-            .lnb_registry
+        let runtime = self.lnb_registry.rails.runtime(lnb_id.0).ok_or_else(|| {
+            HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "LNB runtime is missing at assignment commit",
+            )
+        })?;
+        if runtime.state() != maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "LNB runtime is not open",
+            ));
+        }
+        self.lnb_registry
             .assignment_leases
-            .get(&frontend_id)
-            .copied();
-        if current_lease.is_some_and(|lease| lease.lnb_id == lnb_id) {
-            return Ok(None);
-        }
-        if self
-            .lnb_registry
-            .prepared_assignment_leases
-            .values()
-            .any(|(prepared_frontend, _)| *prepared_frontend == frontend_id)
-        {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend already has a prepared LNB assignment lease",
-            ));
-        }
-        let token = self
-            .lnb_registry
-            .next_assignment_lease_token
-            .checked_add(1)
-            .filter(|token| *token != 0)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "LNB assignment lease token exhausted",
-                )
-            })?;
-        self.lnb_registry.next_assignment_lease_token = token;
-        self.lnb_registry
-            .prepared_assignment_leases
-            .insert(token, (frontend_id, lnb_id));
-        Ok(Some(PreparedLnbAssignmentLease {
-            frontend_id,
-            lnb_id,
-            token,
-            expected_lease: current_lease,
-        }))
-    }
-
-    pub(crate) fn abort_prepared_lnb_assignment_lease(
-        &mut self,
-        prepared: PreparedLnbAssignmentLease,
-    ) -> bool {
-        if self
-            .lnb_registry
-            .prepared_assignment_leases
-            .get(&prepared.token)
-            .is_some_and(|entry| *entry == (prepared.frontend_id, prepared.lnb_id))
-        {
-            self.lnb_registry
-                .prepared_assignment_leases
-                .remove(&prepared.token);
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(crate) fn commit_prepared_lnb_assignment(
-        &mut self,
-        prepared: PreparedLnbAssignmentLease,
-    ) -> Result<(), PreparedLnbAssignmentCommitError> {
-        if self
-            .lnb_registry
-            .prepared_assignment_leases
-            .get(&prepared.token)
-            != Some(&(prepared.frontend_id, prepared.lnb_id))
-            || self
-                .lnb_registry
-                .assignment_leases
-                .get(&prepared.frontend_id)
-                .copied()
-                != prepared.expected_lease
-            || self.lnb_registry.rails.runtime(prepared.lnb_id.0).is_none()
-        {
-            return Err(PreparedLnbAssignmentCommitError::new(
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "prepared frontend/LNB assignment no longer matches its commit snapshot",
-                ),
-                prepared,
-            ));
-        }
-
-        self.lnb_registry
-            .prepared_assignment_leases
-            .remove(&prepared.token);
-        self.lnb_registry.assignment_leases.insert(
-            prepared.frontend_id,
-            LnbAssignmentLease {
-                lnb_id: prepared.lnb_id,
-                token: prepared.token,
-            },
-        );
+            .insert(frontend_id, lnb_id);
         Ok(())
     }
 
@@ -1309,18 +1186,9 @@ impl RuntimeRegistry {
                 lnb_id,
             });
         }
-        let token = self
-            .lnb_registry
-            .next_assignment_lease_token
-            .checked_add(1)
-            .filter(|token| *token != 0)
-            .ok_or(RegistryCommitError::RuntimeIdExhausted {
-                kind: RuntimeRegistryKind::Lnb,
-            })?;
-        self.lnb_registry.next_assignment_lease_token = token;
         self.lnb_registry
             .assignment_leases
-            .insert(frontend_id, LnbAssignmentLease { lnb_id, token });
+            .insert(frontend_id, lnb_id);
         Ok(())
     }
 

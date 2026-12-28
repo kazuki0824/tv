@@ -59,6 +59,17 @@ impl PreparedLnbStateApply {
         next_generation: u64,
         public_voltage: bool,
     ) -> Result<Self, LnbFailureRecord> {
+        if !public_voltage
+            && runtime
+                .public_voltage_demand()
+                .is_some_and(|voltage| voltage != target_state.voltage)
+        {
+            return Err(LnbFailureRecord {
+                lnb_id: runtime.lnb_id(),
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::ValidateState,
+            });
+        }
         runtime.begin_apply()?;
         if next_generation <= runtime.generation() {
             return Err(runtime.quarantine_generation_overflow());
@@ -339,6 +350,59 @@ mod tests {
                 runtime.has_confirmed_public_voltage(),
                 matches!(outcome, LnbBackendApplyOutcome::Rejected(_))
             );
+        }
+    }
+
+    #[test]
+    fn internal_apply_preserves_own_public_voltage_demand() {
+        for (requested, target, allowed) in [
+            (LnbVoltage::Voltage11V, LnbVoltage::Voltage15V, false),
+            (LnbVoltage::Voltage15V, LnbVoltage::None, false),
+            (LnbVoltage::Voltage15V, LnbVoltage::Voltage15V, true),
+            (LnbVoltage::Voltage11V, LnbVoltage::Voltage11V, true),
+            (LnbVoltage::None, LnbVoltage::Voltage15V, true),
+        ] {
+            for split in [false, true] {
+                let mut runtime = LnbRuntime::new(1);
+                let mut backend = TestBackend::new();
+                let public = LnbElectricalState {
+                    voltage: requested,
+                    ..LnbElectricalState::safe()
+                };
+                let candidate = LnbElectricalState {
+                    voltage: target,
+                    ..LnbElectricalState::safe()
+                };
+                let prepared = prepare_public_lnb_voltage_apply(&mut runtime, public).unwrap();
+                finish_lnb_state_apply(&mut runtime, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                let result = if split {
+                    prepare_lnb_state_apply(&mut runtime, candidate).and_then(|prepared| {
+                        let outcome = backend.apply_lnb_state(1, candidate);
+                        finish_lnb_state_apply(&mut runtime, prepared, outcome)
+                    })
+                } else {
+                    apply_lnb_state_with_txn(&mut runtime, &mut backend, candidate).result
+                };
+                if allowed {
+                    assert_eq!(result, Ok(candidate));
+                    assert_eq!(backend.applied, vec![candidate]);
+                    assert_eq!(runtime.generation(), 2);
+                } else {
+                    assert_eq!(result.unwrap_err().kind, LnbFailureKind::InvalidState);
+                    assert!(backend.applied.is_empty());
+                    assert_eq!(runtime.generation(), 1);
+                }
+                let expected = if allowed { candidate } else { public };
+                assert_eq!(runtime.registry_state(), expected);
+                assert_eq!(runtime.backend_committed_state(), expected);
+                assert_eq!(
+                    runtime.public_voltage_demand(),
+                    (requested != LnbVoltage::None).then_some(requested)
+                );
+                assert_eq!(runtime.state(), LnbRuntimeState::Open);
+                assert!(runtime.last_failure().is_none());
+            }
         }
     }
 
