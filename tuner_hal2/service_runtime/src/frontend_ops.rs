@@ -34,6 +34,9 @@ pub enum FrontendOperationEvent {
         notifier: FrontendScanNotifier,
         notification: FrontendScanNotification,
     },
+    ScanContinuationEnd {
+        notifier: FrontendScanNotifier,
+    },
     StreamIdList {
         stream_ids: Vec<i32>,
     },
@@ -329,6 +332,11 @@ impl FrontendTuneScanTxn {
                 notifier,
                 notification,
             } => notifier(frontend_id, operation_generation, notification),
+            FrontendOperationEvent::ScanContinuationEnd { notifier } => notifier(
+                frontend_id,
+                operation_generation,
+                FrontendScanNotification::End,
+            ),
             FrontendOperationEvent::StreamIdList { .. } => {
                 return Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
