@@ -846,17 +846,17 @@ impl FrontendTuneScanTxn {
                             "fixed-power lease lost its frontend",
                         ));
                     };
-                    let snapshot = frontend.snapshot();
+                    let generation = frontend.generation();
                     if !matches!(
-                        snapshot.state,
+                        frontend.state(),
                         FrontendRuntimeState::Idle
                             | FrontendRuntimeState::Closing
                             | FrontendRuntimeState::Failed
-                    ) || !release.matches_generation(snapshot.generation)
+                    ) || !release.matches_generation(generation)
                     {
                         return Ok(());
                     }
-                    snapshot.generation
+                    generation
                 };
                 // 取得寿命と現世代を同じgate内で照合する。精算後に別の継続が証跡を移譲・消費した場合は何もしない。
                 match &release {

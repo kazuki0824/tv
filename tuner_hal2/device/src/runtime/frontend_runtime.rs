@@ -285,8 +285,7 @@ impl FrontendRuntime {
     pub fn backend_kind(&self) -> FrontendBackendKind {
         self.backend_kind
     }
-    #[cfg(test)]
-    fn state(&self) -> FrontendRuntimeState {
+    pub fn state(&self) -> FrontendRuntimeState {
         self.state
     }
     pub fn generation(&self) -> u64 {

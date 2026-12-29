@@ -905,9 +905,15 @@ fn mark_frontend_replacement_wait_failure(
             // 予約は開始・closeを遮断しているため、次のfenceだけが一致する取消世代。
             let mark = guard
                 .query()
-                .frontend_runtime_snapshot(target.frontend_id())
-                .and_then(|snapshot| {
-                    if snapshot.generation == generation {
+                .frontend_runtime(FrontendRuntimeId(target.frontend_id()))
+                .map(|frontend| {
+                    (
+                        frontend.generation(),
+                        frontend.live_reader_descriptor().is_some(),
+                    )
+                })
+                .and_then(|(current_generation, has_reader)| {
+                    if current_generation == generation {
                         guard
                             .frontend_txn()
                             .mark_frontend_worker_stop_pending_failure(
@@ -915,10 +921,8 @@ fn mark_frontend_replacement_wait_failure(
                                 generation,
                                 public_error.clone(),
                             )
-                    } else if generation.checked_add(1) == Some(snapshot.generation)
-                        && snapshot.live_reader_descriptor.is_none()
-                    {
-                        cleanup_generation = snapshot.generation;
+                    } else if generation.checked_add(1) == Some(current_generation) && !has_reader {
+                        cleanup_generation = current_generation;
                         Ok(())
                     } else {
                         Err(HalError::internal(
@@ -5566,13 +5570,12 @@ fn handle_frontend_worker_reaper_deadline(
             runtime,
             "service runtime lock poisoned at frontend worker reaper deadline",
         )?;
-        let snapshot = guard
-            .query()
-            .frontend_runtime_snapshot(target.frontend_id())?;
+        let query = guard.query();
+        let frontend = query.frontend_runtime(FrontendRuntimeId(target.frontend_id()))?;
         let current_demux_generations =
             current_bound_demux_generation_snapshot(&guard, target.frontend_id())?;
-        let fenced = snapshot.generation >= fenced_generation
-            && snapshot.live_reader_descriptor.is_none()
+        let fenced = frontend.generation() >= fenced_generation
+            && frontend.live_reader_descriptor().is_none()
             && bound_demux_generations_are_fenced_at_or_after(
                 &current_demux_generations,
                 &expected_demux_generations,
@@ -5668,9 +5671,12 @@ fn finish_committed_tune_replacement(
             transition.object_generation,
             frontend_id,
         )?;
-        let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
-        if snapshot.generation > generation && snapshot.live_reader_descriptor.is_none() {
-            let stopped_generation = snapshot.generation;
+        let query = guard.query();
+        let frontend = query.frontend_runtime(FrontendRuntimeId(frontend_id))?;
+        let current_generation = frontend.generation();
+        let has_reader = frontend.live_reader_descriptor().is_some();
+        if current_generation > generation && !has_reader {
+            let stopped_generation = current_generation;
             drop(guard);
             let primary = HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -5691,7 +5697,7 @@ fn finish_committed_tune_replacement(
                 },
             );
         }
-        if snapshot.generation != generation || snapshot.live_reader_descriptor.is_some() {
+        if current_generation != generation || has_reader {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "frontend replacement fence changed before old worker exit",
@@ -5923,21 +5929,24 @@ pub(crate) fn start_frontend_backend_tune_worker(
         return Ok(());
     }
 
-    let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
+    let running_scan_generation = {
+        let query = guard.query();
+        let frontend = query.frontend_runtime(FrontendRuntimeId(frontend_id))?;
+        frontend
+            .active_scan_session()
+            .filter(|session| session.phase() == FrontendScanPhase::Running)
+            .map(|_| frontend.generation())
+    };
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let generation = guard
         .frontend_txn()
         .prepare_frontend_worker_replacement_generation(frontend_id)?;
     let reservation = reaper.reserve_replacement(frontend_id, kind, generation)?;
     let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
-    if frontend_snapshot
-        .scan_session
-        .as_ref()
-        .is_some_and(|session| session.phase() == FrontendScanPhase::Running)
-    {
+    if let Some(running_scan_generation) = running_scan_generation {
         if let Err(error) = guard.frontend_txn().cancel_frontend_scan_session(
             frontend_id,
-            frontend_snapshot.generation,
+            running_scan_generation,
             FrontendWorkerCancelReason::SupersededByNewRequest,
         ) {
             return match guard
@@ -7386,12 +7395,22 @@ fn stop_frontend_object_without_join(
         ready.send(()).unwrap();
         proceed.recv_timeout(Duration::from_secs(2)).unwrap();
     }
-    let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
+    let (current_generation, state, scan_session) = {
+        let query = guard.query();
+        let frontend = query.frontend_runtime(FrontendRuntimeId(frontend_id))?;
+        (
+            frontend.generation(),
+            frontend.state(),
+            frontend
+                .active_scan_session()
+                .map(|session| (session.generation(), session.phase())),
+        )
+    };
     // Idleに移った直後も現世代の別種ワーカーは終端通知・後片付けを行い得る。
     // 種別・世代の照合から停止対象の世代遮断まで同じ状態ロックで確定する。
     if let Some(generation) = replacement_generation {
         // 既に取り消した開始世代を再びfenceしない。予約には変更権限を取得しない。
-        if snapshot.generation != generation {
+        if current_generation != generation {
             return Ok(());
         }
     } else {
@@ -7405,14 +7424,14 @@ fn stop_frontend_object_without_join(
         {
             return Ok(());
         }
-        let other_operation_current = match (kind, snapshot.state) {
+        let other_operation_current = match (kind, state) {
             (FrontendWorkerKind::Tune, FrontendRuntimeState::Scanning { .. })
             | (FrontendWorkerKind::Scan, FrontendRuntimeState::Tuning { .. }) => true,
             (FrontendWorkerKind::Tune, FrontendRuntimeState::Idle) => {
-                snapshot.scan_session.as_ref().is_some_and(|session| {
-                    session.generation() == snapshot.generation
+                scan_session.is_some_and(|(generation, phase)| {
+                    generation == current_generation
                         && matches!(
-                            session.phase(),
+                            phase,
                             FrontendScanPhase::LockedReported | FrontendScanPhase::Completed
                         )
                 })
@@ -7431,14 +7450,11 @@ fn stop_frontend_object_without_join(
         .frontend_txn()
         .prepare_frontend_worker_replacement_generation(frontend_id)?;
     if kind == FrontendWorkerKind::Scan
-        && snapshot
-            .scan_session
-            .as_ref()
-            .is_some_and(|session| session.phase() == FrontendScanPhase::Running)
+        && scan_session.is_some_and(|(_, phase)| phase == FrontendScanPhase::Running)
     {
         guard.frontend_txn().cancel_frontend_scan_session(
             frontend_id,
-            snapshot.generation,
+            current_generation,
             reason,
         )?;
     }
@@ -7837,20 +7853,27 @@ fn close_frontend_workers_and_live_data_with_sink(
             &runtime,
             "service runtime lock poisoned while preparing frontend close reaping",
         )?;
-        let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
+        let cancel_scan_generation = {
+            let query = guard.query();
+            let frontend = query.frontend_runtime(FrontendRuntimeId(frontend_id))?;
+            frontend
+                .active_scan_session()
+                .filter(|session| {
+                    session.generation() == frontend.generation()
+                        && matches!(
+                            session.phase(),
+                            FrontendScanPhase::Running | FrontendScanPhase::LockedReported
+                        )
+                })
+                .map(|session| session.generation())
+        };
         let generation = guard
             .frontend_txn()
             .prepare_frontend_worker_replacement_generation(frontend_id)?;
-        if snapshot.scan_session.as_ref().is_some_and(|session| {
-            session.generation() == snapshot.generation
-                && matches!(
-                    session.phase(),
-                    FrontendScanPhase::Running | FrontendScanPhase::LockedReported
-                )
-        }) {
+        if let Some(cancel_scan_generation) = cancel_scan_generation {
             guard.frontend_txn().cancel_frontend_scan_session(
                 frontend_id,
-                snapshot.generation,
+                cancel_scan_generation,
                 reason,
             )?;
         }
