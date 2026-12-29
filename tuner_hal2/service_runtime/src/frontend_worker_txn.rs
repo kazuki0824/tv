@@ -8123,6 +8123,44 @@ mod scan_contract_tests {
     };
     use std::collections::VecDeque;
 
+    fn begin_auto_scan_for_test(
+        runtime: &SharedRuntime,
+        object_id: AidlObjectId,
+        object_generation: AidlObjectGeneration,
+        request: FrontendTuneRequest,
+        notifier: FrontendScanNotifier,
+    ) -> Result<(), crate::object_method_use_case::ObjectMethodUseCaseBuildError<HalError>> {
+        use crate::object_method_use_case::ObjectMethodUseCase;
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FrontendSettingsRequest};
+
+        ObjectMethodUseCase::execute_shared_after_live(
+            runtime,
+            object_id,
+            object_generation,
+            AidlObjectKind::Frontend,
+            || {
+                Ok::<_, HalError>((
+                    AidlMethodCall::FrontendScan(request.clone()),
+                    FrontendSettingsRequest {
+                        request,
+                        requested_settings: Vec::new(),
+                    },
+                ))
+            },
+            |shared, token, settings| {
+                FrontendTuneScanTxn::begin_scan(
+                    shared,
+                    object_id,
+                    object_generation,
+                    settings,
+                    FrontendScanMode::Auto,
+                    notifier,
+                    token,
+                )
+            },
+        )
+    }
+
     fn open_stop_kind_test_frontend(
         runtime: &SharedRuntime,
         frontend_id: i32,
@@ -8771,9 +8809,6 @@ mod scan_contract_tests {
 
     #[test]
     fn stop_tune_preserves_workerless_scan_continuation_end() {
-        use crate::object_method_use_case::ObjectMethodUseCase;
-        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FrontendSettingsRequest};
-
         for (stop_kind, before_delivery) in [
             (None, false),
             (Some(FrontendWorkerKind::Tune), true),
@@ -8850,45 +8885,26 @@ mod scan_contract_tests {
                         *barrier.borrow_mut() = Some((ready_tx, proceed_rx));
                     });
                 }
-                ObjectMethodUseCase::execute_shared_after_live(
+                begin_auto_scan_for_test(
                     &worker_runtime,
                     object_id,
                     object_generation,
-                    AidlObjectKind::Frontend,
-                    || {
-                        Ok::<_, HalError>((
-                            AidlMethodCall::FrontendScan(request.clone()),
-                            FrontendSettingsRequest {
-                                request,
-                                requested_settings: Vec::new(),
-                            },
-                        ))
-                    },
-                    |shared, token, request| {
-                        FrontendTuneScanTxn::begin_scan(
-                            shared,
-                            object_id,
-                            object_generation,
-                            request,
-                            FrontendScanMode::Auto,
-                            Arc::new(move |_, _, notification| {
-                                if !before_delivery {
-                                    if let Some(kind) = stop_kind {
-                                        stop_operation_for_test(
-                                            &callback_runtime,
-                                            object_id,
-                                            object_generation,
-                                            kind,
-                                        )
-                                        .unwrap();
-                                    }
-                                }
-                                notified.send(notification).unwrap();
-                                Ok(())
-                            }),
-                            token,
-                        )
-                    },
+                    request,
+                    Arc::new(move |_, _, notification| {
+                        if !before_delivery {
+                            if let Some(kind) = stop_kind {
+                                stop_operation_for_test(
+                                    &callback_runtime,
+                                    object_id,
+                                    object_generation,
+                                    kind,
+                                )
+                                .unwrap();
+                            }
+                        }
+                        notified.send(notification).unwrap();
+                        Ok(())
+                    }),
                 )
                 .unwrap();
             });
@@ -11626,11 +11642,8 @@ mod scan_contract_tests {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::{
             runtime_with_lnb, runtime_with_lnb_on_device, shared_power_profile_runtime,
         };
-        use crate::object_method_use_case::ObjectMethodUseCase;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
-        use maleicacid_tuner_hal2_domain_request::{
-            AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
-        };
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState, LnbVoltage};
 
         for profile in [
@@ -11797,34 +11810,15 @@ mod scan_contract_tests {
                         assert_eq!(cleanup.is_err(), cleanup_failed);
                     }
                     let (notified, notifications) = mpsc::channel();
-                    let begin = ObjectMethodUseCase::execute_shared_after_live(
+                    let begin = begin_auto_scan_for_test(
                         &runtime,
                         object.object_id(),
                         object.generation(),
-                        AidlObjectKind::Frontend,
-                        || {
-                            Ok::<_, HalError>((
-                                AidlMethodCall::FrontendScan(request.clone()),
-                                FrontendSettingsRequest {
-                                    request,
-                                    requested_settings: Vec::new(),
-                                },
-                            ))
-                        },
-                        |shared, token, request| {
-                            FrontendTuneScanTxn::begin_scan(
-                                shared,
-                                object.object_id(),
-                                object.generation(),
-                                request,
-                                FrontendScanMode::Auto,
-                                Arc::new(move |_, _, event| {
-                                    notified.send(event).unwrap();
-                                    Ok(())
-                                }),
-                                token,
-                            )
-                        },
+                        request,
+                        Arc::new(move |_, _, event| {
+                            notified.send(event).unwrap();
+                            Ok(())
+                        }),
                     );
                     if !old_worker_completed {
                         let (result, cleanup) =
@@ -11948,11 +11942,8 @@ mod scan_contract_tests {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::{
             runtime_with_lnb, shared_power_profile_runtime,
         };
-        use crate::object_method_use_case::ObjectMethodUseCase;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
-        use maleicacid_tuner_hal2_domain_request::{
-            AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
-        };
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState};
 
         for profile in [
@@ -12061,109 +12052,87 @@ mod scan_contract_tests {
                             });
                         }
                         let next_request = request.clone();
-                        ObjectMethodUseCase::execute_shared_after_live(
+                        begin_auto_scan_for_test(
                             &begin_runtime,
                             object_id,
                             object_generation,
-                            AidlObjectKind::Frontend,
-                            || {
-                                Ok::<_, HalError>((
-                                    AidlMethodCall::FrontendScan(request.clone()),
-                                    FrontendSettingsRequest {
-                                        request,
-                                        requested_settings: Vec::new(),
-                                    },
-                                ))
-                            },
-                            |shared, token, settings| {
-                                FrontendTuneScanTxn::begin_scan(
-                                    shared,
-                                    object_id,
-                                    object_generation,
-                                    settings,
-                                    FrontendScanMode::Auto,
-                                    Arc::new(move |_, generation, event| {
-                                        notified.send(event).unwrap();
-                                        if let Some((kind, ends)) = newer_operation {
-                                            // END callbackから、次要求が同じ固定leaseを予約し、
-                                            // 新世代を確定した後に旧準備の精算を行う場合。
-                                            let preparation = FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
-                                            &callback_runtime, object_id, object_generation, None,
-                                        ).unwrap();
-                                            let mut guard = callback_runtime.lock().unwrap();
-                                            let mut txn = guard.frontend_txn();
-                                            let next_generation = txn
-                                                .prepare_frontend_worker_replacement_generation(
-                                                    frontend_id.0,
-                                                )
-                                                .unwrap();
-                                            assert_eq!(next_generation, generation + 1);
-                                            txn.fence_frontend_worker_replacement_generation(
+                            request,
+                            Arc::new(move |_, generation, event| {
+                                notified.send(event).unwrap();
+                                if let Some((kind, ends)) = newer_operation {
+                                    // END callbackから、次要求が同じ固定leaseを予約し、
+                                    // 新世代を確定した後に旧準備の精算を行う場合。
+                                    let preparation = FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+                                    &callback_runtime, object_id, object_generation, None,
+                                ).unwrap();
+                                    let mut guard = callback_runtime.lock().unwrap();
+                                    let mut txn = guard.frontend_txn();
+                                    let next_generation = txn
+                                        .prepare_frontend_worker_replacement_generation(
+                                            frontend_id.0,
+                                        )
+                                        .unwrap();
+                                    assert_eq!(next_generation, generation + 1);
+                                    txn.fence_frontend_worker_replacement_generation(
+                                        frontend_id.0,
+                                        next_generation,
+                                    )
+                                    .unwrap();
+                                    match kind {
+                                        FrontendWorkerKind::Scan => txn
+                                            .commit_frontend_scan_after_fence(
                                                 frontend_id.0,
                                                 next_generation,
-                                            )
-                                            .unwrap();
-                                            match kind {
-                                                FrontendWorkerKind::Scan => txn
-                                                    .commit_frontend_scan_after_fence(
-                                                        frontend_id.0,
-                                                        next_generation,
-                                                        (
-                                                            FrontendScanMode::Auto,
-                                                            next_request.clone(),
-                                                        ),
-                                                        vec![next_request.clone()],
-                                                    ),
-                                                FrontendWorkerKind::Tune => txn
-                                                    .commit_frontend_tune_after_fence(
-                                                        frontend_id.0,
-                                                        next_generation,
-                                                        next_request.clone(),
-                                                    ),
-                                            }
-                                            .unwrap();
-                                            drop(guard);
-                                            FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                                                &callback_runtime,
-                                                preparation,
-                                                Ok(()),
-                                                None,
-                                            )
-                                            .unwrap();
-                                            if ends {
-                                                if kind == FrontendWorkerKind::Scan {
-                                                    callback_runtime
-                                                        .lock()
-                                                        .unwrap()
-                                                        .frontend_txn()
-                                                        .mark_frontend_scan_session_locked_reported(
-                                                            frontend_id.0,
-                                                            next_generation,
-                                                        )
-                                                        .unwrap();
-                                                }
-                                                // 後続要求自身の正常回収も旧準備中は保留される。
-                                                assert_eq!(
-                                                    FrontendTuneScanTxn::accept_worker_terminal(
-                                                        &callback_runtime,
-                                                        FrontendWorkerTerminalEvent::new(
-                                                            frontend_id.0,
-                                                            next_generation,
-                                                            kind,
-                                                            WorkerTerminalResult::Normal(()),
-                                                            true,
-                                                        ),
-                                                    )
-                                                    .unwrap(),
-                                                    FrontendWorkerTerminalEventAcceptance::Accepted,
-                                                );
-                                            }
+                                                (FrontendScanMode::Auto, next_request.clone()),
+                                                vec![next_request.clone()],
+                                            ),
+                                        FrontendWorkerKind::Tune => txn
+                                            .commit_frontend_tune_after_fence(
+                                                frontend_id.0,
+                                                next_generation,
+                                                next_request.clone(),
+                                            ),
+                                    }
+                                    .unwrap();
+                                    drop(guard);
+                                    FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                                        &callback_runtime,
+                                        preparation,
+                                        Ok(()),
+                                        None,
+                                    )
+                                    .unwrap();
+                                    if ends {
+                                        if kind == FrontendWorkerKind::Scan {
+                                            callback_runtime
+                                                .lock()
+                                                .unwrap()
+                                                .frontend_txn()
+                                                .mark_frontend_scan_session_locked_reported(
+                                                    frontend_id.0,
+                                                    next_generation,
+                                                )
+                                                .unwrap();
                                         }
-                                        Ok(())
-                                    }),
-                                    token,
-                                )
-                            },
+                                        // 後続要求自身の正常回収も旧準備中は保留される。
+                                        assert_eq!(
+                                            FrontendTuneScanTxn::accept_worker_terminal(
+                                                &callback_runtime,
+                                                FrontendWorkerTerminalEvent::new(
+                                                    frontend_id.0,
+                                                    next_generation,
+                                                    kind,
+                                                    WorkerTerminalResult::Normal(()),
+                                                    true,
+                                                ),
+                                            )
+                                            .unwrap(),
+                                            FrontendWorkerTerminalEventAcceptance::Accepted,
+                                        );
+                                    }
+                                }
+                                Ok(())
+                            }),
                         )
                     });
                     ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -12910,44 +12879,14 @@ mod scan_contract_tests {
                     });
                     // 開始票の精算前、または精算後かつ物理解放前のどちらかで停止する。
                     ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                    let begin =
-                        move |runtime: &SharedRuntime,
-                              request: FrontendTuneRequest,
-                              notifier: FrontendScanNotifier| {
-                            ObjectMethodUseCase::execute_shared_after_live(
-                                runtime,
-                                object_id,
-                                object_generation,
-                                AidlObjectKind::Frontend,
-                                || {
-                                    Ok::<_, HalError>((
-                                        AidlMethodCall::FrontendScan(request.clone()),
-                                        FrontendSettingsRequest {
-                                            request,
-                                            requested_settings: Vec::new(),
-                                        },
-                                    ))
-                                },
-                                |shared, token, settings| {
-                                    FrontendTuneScanTxn::begin_scan(
-                                        shared,
-                                        object_id,
-                                        object_generation,
-                                        settings,
-                                        FrontendScanMode::Auto,
-                                        notifier,
-                                        token,
-                                    )
-                                },
-                            )
-                            .unwrap();
-                        };
                     let (notified, notifications) = mpsc::channel();
                     let nested_runtime = runtime.clone();
                     let nested_request = request.clone();
                     let continue_scan = || {
-                        begin(
+                        begin_auto_scan_for_test(
                             &runtime,
+                            object_id,
+                            object_generation,
                             request,
                             Arc::new(move |_, _, event| {
                                 notified.send(event).unwrap();
@@ -12963,18 +12902,22 @@ mod scan_contract_tests {
                                         generation + 2
                                     );
                                     let nested_notified = notified.clone();
-                                    begin(
+                                    begin_auto_scan_for_test(
                                         &nested_runtime,
+                                        object_id,
+                                        object_generation,
                                         nested_request.clone(),
                                         Arc::new(move |_, _, event| {
                                             nested_notified.send(event).unwrap();
                                             Ok(())
                                         }),
-                                    );
+                                    )
+                                    .unwrap();
                                 }
                                 Ok(())
                             }),
                         )
+                        .unwrap()
                     };
                     let continuation_before_settlement =
                         !matches!(new_lease, Some(FixedPowerContinuationOrder::NoContinuation))
@@ -13262,34 +13205,15 @@ mod scan_contract_tests {
                 );
             }
             let (notified, notifications) = mpsc::channel();
-            let result = ObjectMethodUseCase::execute_shared_after_live(
+            let result = begin_auto_scan_for_test(
                 &runtime,
                 object.object_id(),
                 object.generation(),
-                AidlObjectKind::Frontend,
-                || {
-                    Ok::<_, HalError>((
-                        AidlMethodCall::FrontendScan(request.clone()),
-                        FrontendSettingsRequest {
-                            request: request.clone(),
-                            requested_settings: Vec::new(),
-                        },
-                    ))
-                },
-                |shared, token, request| {
-                    FrontendTuneScanTxn::begin_scan(
-                        shared,
-                        object.object_id(),
-                        object.generation(),
-                        request,
-                        FrontendScanMode::Auto,
-                        Arc::new(move |_, _, event| {
-                            notified.send(event).unwrap();
-                            Ok(())
-                        }),
-                        token,
-                    )
-                },
+                request.clone(),
+                Arc::new(move |_, _, event| {
+                    notified.send(event).unwrap();
+                    Ok(())
+                }),
             );
             if stopped && voltage == Some(LnbVoltageRequest::Voltage11V) {
                 assert!(matches!(

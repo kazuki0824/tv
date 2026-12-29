@@ -2029,6 +2029,20 @@ mod fixed_power_begin_tests {
         }
     }
 
+    const _: fn(&SharedFrontendRuntime, CommittedScanContinuation, bool) -> Result<(), HalError> =
+        FrontendTuneScanTxn::release_pending_frontend_fixed_power;
+    const _: fn(
+        &SharedFrontendRuntime,
+        FrontendFixedPowerPreparation,
+        Result<(), HalError>,
+        Option<CommittedScanContinuation>,
+    ) -> Result<(), HalError> = FrontendTuneScanTxn::finish_fixed_power_after_begin;
+    const _: fn(
+        &mut crate::registry::RuntimeRegistry,
+        FixedPowerReleaseUpdate,
+    ) -> Option<crate::registry::FixedPowerReleaseEvidence> =
+        crate::registry::RuntimeRegistry::apply_fixed_power_release_update;
+
     #[test]
     fn fixed_power_release_proof_is_monotone_and_bound_to_lease_lifetime() {
         use maleicacid_tuner_hal2_lnb::LnbFailureKind;
