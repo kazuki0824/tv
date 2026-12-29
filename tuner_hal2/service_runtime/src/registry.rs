@@ -34,9 +34,10 @@ use maleicacid_tuner_hal2_descrambler::{
 };
 use maleicacid_tuner_hal2_device::FrontendRuntime;
 use maleicacid_tuner_hal2_lnb::{
-    FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseRelease,
-    LnbBackendApplyOutcome, LnbElectricalState, LnbFailureRecord, LnbRailRegistry, LnbRuntime,
-    PreparedLnbClose, PreparedLnbDiseqcCompletion, PreparedLnbStateApply,
+    FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseIdentity,
+    FixedPowerLeaseRelease, LnbBackendApplyOutcome, LnbElectricalState, LnbFailureRecord,
+    LnbRailRegistry, LnbRuntime, PreparedLnbClose, PreparedLnbDiseqcCompletion,
+    PreparedLnbStateApply,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -199,6 +200,22 @@ impl LnbPhysicalIoAuthority {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FixedPowerReleaseEvidence {
+    pub(crate) lease: FixedPowerLeaseIdentity,
+    pub(crate) generation: u64,
+    pub(crate) continuation: bool,
+    pub(crate) attempted: bool,
+}
+
+#[derive(Debug)]
+struct FixedPowerReleaseState {
+    lease: FixedPowerLeaseIdentity,
+    // 同一Frontendの再取得時、旧操作の遅着終端を新leaseへ適用しない。
+    acquired_after: Option<u64>,
+    evidence: Option<FixedPowerReleaseEvidence>,
+}
+
 /// LNBの公開情報・割当と電気状態の正規owner。
 #[derive(Debug, Default)]
 pub struct LnbRegistry {
@@ -206,12 +223,14 @@ pub struct LnbRegistry {
     rails: LnbRailRegistry,
     physical_io: BTreeMap<String, LnbPhysicalIoAuthority>,
     assignment_leases: BTreeMap<FrontendRuntimeId, LnbRuntimeId>,
+    fixed_power_release: BTreeMap<FrontendRuntimeId, FixedPowerReleaseState>,
 }
 
 impl LnbRegistry {
     fn clear(&mut self) {
         self.entries.clear();
         self.assignment_leases.clear();
+        self.fixed_power_release.clear();
         self.rails.clear();
         self.physical_io.clear();
     }
@@ -1069,9 +1088,40 @@ impl RuntimeRegistry {
                 "LNB does not belong to the fixed-power frontend",
             ));
         }
-        self.lnb_registry
+        let acquisition = self
+            .lnb_registry
             .rails
-            .retain_fixed_power_lease(frontend_id, lnb_id)
+            .retain_fixed_power_lease(frontend_id, lnb_id)?;
+        if acquisition.is_some() {
+            let lease = self
+                .lnb_registry
+                .rails
+                .fixed_power_lease_identity(frontend_id)
+                .ok_or_else(|| {
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "fixed-power lease missing after acquisition",
+                    )
+                })?;
+            let acquired_after = self
+                .lnb_registry
+                .fixed_power_release
+                .contains_key(&frontend_id)
+                .then(|| {
+                    self.frontend_runtime(frontend_id)
+                        .map(|runtime| runtime.snapshot().generation)
+                })
+                .flatten();
+            self.lnb_registry.fixed_power_release.insert(
+                frontend_id,
+                FixedPowerReleaseState {
+                    lease,
+                    acquired_after,
+                    evidence: None,
+                },
+            );
+        }
+        Ok(acquisition)
     }
 
     pub(crate) fn reopen_for_fixed_power_acquisition(
@@ -1103,56 +1153,145 @@ impl RuntimeRegistry {
             .reserve_fixed_power_begin(frontend_id)
     }
 
-    pub(crate) fn finish_fixed_power_begin(
+    pub(crate) fn settle_fixed_power_begin(
         &mut self,
         reservation: FixedPowerBeginReservation,
-    ) -> Result<Option<u64>, HalError> {
+    ) -> Result<bool, HalError> {
         self.lnb_registry
             .rails
             .finish_fixed_power_begin(reservation)
             .map_err(|(error, _)| error)
     }
 
-    pub(crate) fn request_fixed_power_release(
+    #[cfg(test)]
+    pub(crate) fn finish_fixed_power_begin(
         &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-    ) -> bool {
-        self.lnb_registry
-            .rails
-            .request_fixed_power_release(frontend_id, generation)
+        reservation: FixedPowerBeginReservation,
+    ) -> Result<Option<u64>, HalError> {
+        let id = reservation.frontend_id();
+        Ok(if self.settle_fixed_power_begin(reservation)? {
+            self.fixed_power_release_evidence(id)
+                .filter(|proof| !proof.attempted)
+                .map(|proof| proof.generation)
+        } else {
+            None
+        })
     }
 
-    pub(crate) fn pending_fixed_power_release(
+    pub(crate) fn fixed_power_lease_identity(
         &self,
-        frontend_id: FrontendRuntimeId,
-    ) -> Option<u64> {
+        id: FrontendRuntimeId,
+    ) -> Option<FixedPowerLeaseIdentity> {
+        self.lnb_registry.rails.fixed_power_lease_identity(id)
+    }
+
+    pub(crate) fn fixed_power_begin_pending(&self, id: FrontendRuntimeId) -> bool {
+        self.lnb_registry.rails.fixed_power_begin_pending(id)
+    }
+
+    pub(crate) fn fixed_power_release_evidence(
+        &self,
+        id: FrontendRuntimeId,
+    ) -> Option<FixedPowerReleaseEvidence> {
+        let identity = self.fixed_power_lease_identity(id)?;
         self.lnb_registry
-            .rails
-            .pending_fixed_power_release(frontend_id)
+            .fixed_power_release
+            .get(&id)
+            .filter(|state| state.lease == identity)
+            .and_then(|state| state.evidence.clone())
+    }
+
+    /// 正規の終端受理または明示解放の入口からのみ記録する。旧世代の上書きや再試行済み証跡の復活は禁止。
+    pub(crate) fn note_fixed_power_release(
+        &mut self,
+        id: FrontendRuntimeId,
+        generation: u64,
+        continuation: bool,
+        terminal: bool,
+    ) -> Option<FixedPowerReleaseEvidence> {
+        let identity = self.fixed_power_lease_identity(id)?;
+        let state = self.lnb_registry.fixed_power_release.get_mut(&id)?;
+        if identity != state.lease
+            || (terminal
+                && state
+                    .acquired_after
+                    .is_some_and(|floor| generation <= floor))
+        {
+            return None;
+        }
+        if let Some(current) = &state.evidence {
+            if current.generation >= generation {
+                return (current.generation == generation && !current.attempted)
+                    .then(|| current.clone());
+            }
+        }
+        let proof = FixedPowerReleaseEvidence {
+            lease: identity,
+            generation,
+            continuation,
+            attempted: false,
+        };
+        state.evidence = Some(proof.clone());
+        Some(proof)
     }
 
     pub(crate) fn transfer_fixed_power_release(
         &mut self,
-        frontend_id: FrontendRuntimeId,
+        id: FrontendRuntimeId,
         previous_generation: u64,
         generation: u64,
     ) -> bool {
-        self.lnb_registry.rails.transfer_fixed_power_release(
-            frontend_id,
-            previous_generation,
-            generation,
-        )
+        if generation <= previous_generation
+            || !self
+                .fixed_power_release_evidence(id)
+                .is_some_and(|proof| !proof.attempted && proof.generation == previous_generation)
+        {
+            return false;
+        }
+        self.note_fixed_power_release(id, generation, true, false)
+            .is_some()
     }
 
-    pub(crate) fn defer_fixed_power_release_if_preparing(
+    /// 物理gateと状態lock内で、対応する未試行証跡だけを一回消費する。
+    pub(crate) fn claim_fixed_power_release(
         &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
+        id: FrontendRuntimeId,
+        proof: &FixedPowerReleaseEvidence,
     ) -> bool {
-        self.lnb_registry
-            .rails
-            .defer_fixed_power_release_if_preparing(frontend_id, generation)
+        if proof.attempted
+            || self.fixed_power_begin_pending(id)
+            || self.fixed_power_release_evidence(id).as_ref() != Some(proof)
+        {
+            return false;
+        }
+        let Some(state) = self.lnb_registry.fixed_power_release.get_mut(&id) else {
+            return false;
+        };
+        let Some(current) = state.evidence.as_mut() else {
+            return false;
+        };
+        current.attempted = true;
+        true
+    }
+
+    /// stop/closeの正規回復は試行済み証跡を再登録せず、新たな試行を認める。
+    pub(crate) fn mark_fixed_power_release_attempt(
+        &mut self,
+        id: FrontendRuntimeId,
+        generation: u64,
+    ) {
+        if let Some(identity) = self.fixed_power_lease_identity(id) {
+            if let Some(state) = self.lnb_registry.fixed_power_release.get_mut(&id) {
+                if state.lease == identity {
+                    state.evidence = Some(FixedPowerReleaseEvidence {
+                        lease: identity,
+                        generation,
+                        continuation: false,
+                        attempted: true,
+                    });
+                }
+            }
+        }
     }
 
     pub(crate) fn release_frontend_fixed_power_lease(

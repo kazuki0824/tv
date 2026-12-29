@@ -6605,18 +6605,11 @@ fn finish_committed_scan_replacement(
                         runtime,
                         FrontendRuntimeId(frontend_id),
                         generation,
+                        delivered.is_err(),
                     );
                     match (delivered, cleanup) {
                         (result, Ok(())) => result,
-                        (Ok(()), Err(error)) => {
-                            record_deferred_fixed_power_release_failure(
-                                &completion_diagnostic_sink,
-                                FrontendRuntimeId(frontend_id),
-                                generation,
-                                error,
-                            );
-                            Ok(())
-                        }
+                        (Ok(()), Err(error)) => Err(error),
                         (Err(primary), Err(cleanup)) => Err(compose_frontend_cleanup_error(
                             "frontend scan continuation and fixed-power release both failed",
                             primary,
@@ -12132,8 +12125,9 @@ mod scan_contract_tests {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::{
             runtime_with_lnb, shared_power_profile_runtime,
         };
-        use crate::object_method_use_case::ObjectMethodUseCase;
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use crate::StartupDiagnosticRecord;
         use maleicacid_tuner_hal2_domain_request::{
             AidlApi, AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
         };
@@ -12146,7 +12140,16 @@ mod scan_contract_tests {
             LnbRegistryProfile::Px4Device15VOnly,
         ] {
             for shared in [false, true] {
-                for public_voltage in [false, true] {
+                for (public_voltage, prior_kind, prior_busy) in [
+                    (false, FrontendWorkerKind::Tune, false),
+                    (false, FrontendWorkerKind::Scan, false),
+                    (false, FrontendWorkerKind::Tune, true),
+                    (false, FrontendWorkerKind::Scan, true),
+                    (true, FrontendWorkerKind::Tune, false),
+                    (true, FrontendWorkerKind::Scan, false),
+                    (true, FrontendWorkerKind::Tune, true),
+                    (true, FrontendWorkerKind::Scan, true),
+                ] {
                     let frontend_id = FrontendRuntimeId(1);
                     let lnb_id = LnbRuntimeId(10001);
                     let mut service = if shared {
@@ -12181,7 +12184,6 @@ mod scan_contract_tests {
                     registry
                         .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
                         .unwrap();
-                    let reservation = registry.reserve_fixed_power_begin(frontend_id).unwrap();
                     let request = FrontendTuneRequest {
                         system: FrontendSystem::IsdbS,
                         frequency: 1_049_480_000,
@@ -12198,8 +12200,10 @@ mod scan_contract_tests {
                     let runtime = Arc::new(Mutex::new(service));
                     let object_id = object.object_id();
                     let object_generation = object.generation();
-                    let complete_scan =
-                        move |runtime: &SharedRuntime, request: &FrontendTuneRequest| {
+                    let complete_operation =
+                        move |runtime: &SharedRuntime,
+                              request: &FrontendTuneRequest,
+                              kind: FrontendWorkerKind| {
                             let generation = {
                                 let mut guard = runtime.lock().unwrap();
                                 let mut txn = guard.frontend_txn();
@@ -12211,18 +12215,29 @@ mod scan_contract_tests {
                                     generation,
                                 )
                                 .unwrap();
-                                txn.commit_frontend_scan_after_fence(
-                                    frontend_id.0,
-                                    generation,
-                                    (FrontendScanMode::Auto, request.clone()),
-                                    vec![request.clone()],
-                                )
-                                .unwrap();
-                                txn.mark_frontend_scan_session_locked_reported(
-                                    frontend_id.0,
-                                    generation,
-                                )
-                                .unwrap();
+                                match kind {
+                                    FrontendWorkerKind::Tune => txn
+                                        .commit_frontend_tune_after_fence(
+                                            frontend_id.0,
+                                            generation,
+                                            request.clone(),
+                                        )
+                                        .unwrap(),
+                                    FrontendWorkerKind::Scan => {
+                                        txn.commit_frontend_scan_after_fence(
+                                            frontend_id.0,
+                                            generation,
+                                            (FrontendScanMode::Auto, request.clone()),
+                                            vec![request.clone()],
+                                        )
+                                        .unwrap();
+                                        txn.mark_frontend_scan_session_locked_reported(
+                                            frontend_id.0,
+                                            generation,
+                                        )
+                                        .unwrap();
+                                    }
+                                }
                                 generation
                             };
                             assert_eq!(
@@ -12231,7 +12246,7 @@ mod scan_contract_tests {
                                     FrontendWorkerTerminalEvent::new(
                                         frontend_id.0,
                                         generation,
-                                        FrontendWorkerKind::Scan,
+                                        kind,
                                         WorkerTerminalResult::Normal(()),
                                         true,
                                     )
@@ -12241,10 +12256,109 @@ mod scan_contract_tests {
                             );
                             generation
                         };
-                    let generation = complete_scan(&runtime, &request);
+                    let mut preparation = None;
+                    let prior_result = if prior_busy {
+                        // 本番と同じ開始処理に置換予約を拒否させ、開始票の精算だけ遅らせる。
+                        let reaper = FrontendWorkerReaperHandle::start(
+                            Arc::downgrade(&runtime),
+                            1,
+                            Duration::from_millis(20),
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .frontend_worker_cleanup_diagnostic_sink(),
+                        )
+                        .unwrap();
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .install_frontend_worker_reaper_handle(reaper.clone());
+                        let full = reaper
+                            .reserve_replacement(frontend_id.0 + 10, FrontendWorkerKind::Tune, 1)
+                            .unwrap();
+                        let result = ObjectMethodUseCase::execute_shared_after_live(
+                            &runtime,
+                            object_id,
+                            object_generation,
+                            AidlObjectKind::Frontend,
+                            || {
+                                Ok::<_, HalError>((
+                                    match prior_kind {
+                                        FrontendWorkerKind::Tune => {
+                                            AidlMethodCall::FrontendTune(request.clone())
+                                        }
+                                        FrontendWorkerKind::Scan => {
+                                            AidlMethodCall::FrontendScan(request.clone())
+                                        }
+                                    },
+                                    request.clone(),
+                                ))
+                            },
+                            |shared, token, req| match prior_kind {
+                                FrontendWorkerKind::Tune => {
+                                    preparation = Some(FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+                                &shared, object_id, object_generation, None,
+                            )?);
+                                    start_frontend_backend_tune_worker(
+                                        shared,
+                                        object_id,
+                                        object_generation,
+                                        req,
+                                        prior_kind,
+                                        Arc::new(|_, _, _| panic!("unexpected tune notification")),
+                                        token,
+                                    )
+                                }
+                                FrontendWorkerKind::Scan => {
+                                    start_frontend_backend_scan_session_worker_impl(
+                                        shared,
+                                        object_id,
+                                        object_generation,
+                                        req,
+                                        FrontendScanMode::Auto,
+                                        Arc::new(|_, _, _| panic!("unexpected scan notification")),
+                                        token,
+                                        &mut preparation,
+                                    )
+                                }
+                            },
+                        );
+                        reaper.release_replacement_reservation(full).unwrap();
+                        let Err(ObjectMethodUseCaseBuildError::Runtime(
+                            error @ HalError::Busy { .. },
+                        )) = result
+                        else {
+                            panic!("expected full reaper Busy, got {result:?}");
+                        };
+                        Err(error)
+                    } else {
+                        // /dev/nullでは物理探索を実行できないため、正常な開始・終端を本番txnで注入する。
+                        // それ以降は実際の開始票と解放入口を使用する。
+                        preparation = Some(
+                            FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+                                &runtime,
+                                object_id,
+                                object_generation,
+                                None,
+                            )
+                            .unwrap(),
+                        );
+                        let mut prior_request = request.clone();
+                        prior_request.frequency = 1_087_840_000;
+                        complete_operation(&runtime, &prior_request, prior_kind);
+                        Ok(())
+                    };
+                    let preparation = preparation.unwrap();
+                    assert!(matches!(
+                        &preparation,
+                        FrontendFixedPowerPreparation::Reserved(_)
+                    ));
+                    let generation =
+                        complete_operation(&runtime, &request, FrontendWorkerKind::Scan);
                     let finish_runtime = runtime.clone();
                     let (ready_tx, ready_rx) = mpsc::channel();
                     let (proceed_tx, proceed_rx) = mpsc::channel();
+                    let expected_prior_result = prior_result.clone();
                     let finish = std::thread::spawn(move || {
                         if already_settled {
                             FIXED_POWER_AFTER_BEGIN_SETTLEMENT.with(|barrier| {
@@ -12256,8 +12370,8 @@ mod scan_contract_tests {
                         }
                         FrontendTuneScanTxn::finish_fixed_power_after_begin(
                             &finish_runtime,
-                            FrontendFixedPowerPreparation::Reserved(reservation),
-                            Ok(()),
+                            preparation,
+                            prior_result,
                             None,
                         )
                     });
@@ -12306,7 +12420,11 @@ mod scan_contract_tests {
                             if nested {
                                 // 外側のEND受付中に後続scan自身が正常回収され、その継続ENDへ進む。
                                 assert_eq!(
-                                    complete_scan(&nested_runtime, &nested_request),
+                                    complete_operation(
+                                        &nested_runtime,
+                                        &nested_request,
+                                        FrontendWorkerKind::Scan
+                                    ),
                                     generation + 2
                                 );
                                 let nested_notified = notified.clone();
@@ -12326,12 +12444,35 @@ mod scan_contract_tests {
                         notifications.try_iter().collect::<Vec<_>>(),
                         vec![FrontendScanNotification::End; if nested { 2 } else { 1 }]
                     );
+                    // /dev/nullで物理OFFは失敗する。実backend診断で物理試行の回数を確認する。
+                    let off_attempts = |guard: &TunerServiceRuntime| {
+                        guard
+                            .startup_diagnostic_snapshot()
+                            .records()
+                            .iter()
+                            .filter(|entry| match entry {
+                                StartupDiagnosticRecord::LnbBackendFailure { record } => {
+                                    record.lnb_id == lnb_id.0
+                                }
+                                _ => false,
+                            })
+                            .count()
+                    };
+                    assert_eq!(
+                        off_attempts(&runtime.lock().unwrap()),
+                        usize::from(already_settled && !public_voltage)
+                    );
                     proceed_tx.send(()).unwrap();
-                    // ホストの/dev/nullで最後の実OFFを試行すると失敗する。
-                    // 精算後に継続側が回収する場合はEND成功を維持したまま診断へ分離する。
+                    // 継続世代のOFF結果を先行開始の正常結果/Busyへ混ぜない。
                     let result = finish.join().unwrap();
-                    assert_eq!(result.is_ok(), already_settled || public_voltage);
                     let mut guard = runtime.lock().unwrap();
+                    assert_eq!(
+                        off_attempts(&guard), usize::from(!public_voltage),
+                        "profile={profile:?} shared={shared} public_voltage={public_voltage} already_settled={already_settled} nested={nested} prior_kind={prior_kind:?} prior_busy={prior_busy}"
+                    );
+                    assert_eq!(result, expected_prior_result,
+                "profile={profile:?} shared={shared} public_voltage={public_voltage} already_settled={already_settled} nested={nested} prior_kind={prior_kind:?} prior_busy={prior_busy}");
+
                     let snapshot = guard
                         .query()
                         .frontend_runtime_snapshot(frontend_id.0)
@@ -12343,14 +12484,43 @@ mod scan_contract_tests {
                         FrontendScanPhase::Completed
                     );
                     assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id),
-                                (!public_voltage).then_some(lnb_id),
-                                "profile={profile:?} shared={shared} public_voltage={public_voltage} already_settled={already_settled} nested={nested}");
+                        (!public_voltage).then_some(lnb_id),
+                        "profile={profile:?} shared={shared} public_voltage={public_voltage} already_settled={already_settled} nested={nested}");
                     assert_eq!(
                         guard.registry().lnb_runtime(lnb_id).unwrap().state(),
                         if public_voltage {
                             LnbRuntimeState::Open
                         } else {
                             LnbRuntimeState::Quarantined
+                        }
+                    );
+                    let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
+                    let mut deferred_failures = Vec::new();
+                    for record in diagnostics.records() {
+                        for step in record.report().outcomes() {
+                            if let FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
+                                operation_generation,
+                                result,
+                                ..
+                            } = step
+                            {
+                                assert_eq!(
+                                    record.kind(),
+                                    FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease
+                                );
+                                assert!(frontend_cleanup_diagnostic_is_error(record));
+                                assert_eq!(record.public_error(), None);
+                                assert!(result.is_err());
+                                deferred_failures.push(*operation_generation);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        deferred_failures,
+                        if public_voltage {
+                            vec![]
+                        } else {
+                            vec![expected_generation]
                         }
                     );
                     if public_voltage {
@@ -12362,17 +12532,29 @@ mod scan_contract_tests {
                             .lnb_control_txn()
                             .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
                             .unwrap();
-                    } else if already_settled {
+                    } else {
+                        drop(guard);
+                        // 暗黙再試行は行わないが、明示stopによる既存の回復義務は残す。
+                        stop_operation_for_test(
+                            &runtime,
+                            object_id,
+                            object_generation,
+                            FrontendWorkerKind::Scan,
+                        )
+                        .unwrap();
+                        let guard = runtime.lock().unwrap();
+                        assert_eq!(off_attempts(&guard), 2);
+                        assert_eq!(
+                            guard.registry().frontend_fixed_power_lnb(frontend_id),
+                            Some(lnb_id)
+                        );
                         let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
-                        assert!(diagnostics.records().iter().any(|record| {
-                                    record.kind() == FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease
-                                        && record.public_error().is_none()
-                                        && record.report().outcomes().iter().any(|step| matches!(
-                                            step,
-                                            FrontendWorkerCleanupStepOutcome::ReleaseFixedPower { operation_generation, result: Err(_), .. }
-                                            if *operation_generation == expected_generation
-                                        ))
-                                }));
+                        let last = diagnostics.records().last().unwrap();
+                        assert_eq!(
+                            last.kind(),
+                            FrontendWorkerCleanupDiagnosticKind::WorkerReaperCompletion
+                        );
+                        assert!(last.public_error().is_some());
                     }
                 }
             }

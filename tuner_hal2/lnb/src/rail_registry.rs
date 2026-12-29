@@ -18,7 +18,6 @@ struct FixedPowerLease {
     owner_identity: LnbOwnerIdentity,
     lnb_id: LnbRuntimeId,
     pending_begins: usize,
-    pending_release_generation: Option<u64>,
     rollback_available: bool,
     reopened_closed: bool,
 }
@@ -58,6 +57,35 @@ struct FixedPowerLease {
 pub struct FixedPowerLeaseAcquisition {
     owner_identity: LnbOwnerIdentity,
     frontend_id: FrontendRuntimeId,
+}
+
+/// 固定給電leaseの寿命を比較する読み取り専用識別子。解放権限ではない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
+/// use maleicacid_tuner_hal2_lnb::FixedPowerLeaseIdentity;
+/// fn forge(identity: FixedPowerLeaseIdentity) {
+///     let _ = FixedPowerLeaseIdentity { frontend_id: FrontendRuntimeId(2), ..identity };
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
+/// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
+/// LnbRailRegistry::default().request_fixed_power_release(FrontendRuntimeId(1), 1);
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
+/// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
+/// LnbRailRegistry::default().transfer_fixed_power_release(FrontendRuntimeId(1), 2, 1);
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
+/// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
+/// LnbRailRegistry::default().defer_fixed_power_release_if_preparing(FrontendRuntimeId(1), 1);
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FixedPowerLeaseIdentity {
+    frontend_id: FrontendRuntimeId,
+    owner_identity: LnbOwnerIdentity,
 }
 
 /// 固定給電解放の判定。物理OFFが必要な間は既存leaseを保持する。
@@ -868,7 +896,6 @@ impl LnbRailRegistry {
                 owner_identity: owner_identity.clone(),
                 lnb_id,
                 pending_begins: 0,
-                pending_release_generation: None,
                 rollback_available: true,
                 reopened_closed: false,
             },
@@ -993,7 +1020,7 @@ impl LnbRailRegistry {
     pub fn finish_fixed_power_begin(
         &mut self,
         reservation: FixedPowerBeginReservation,
-    ) -> Result<Option<u64>, (HalError, FixedPowerBeginReservation)> {
+    ) -> Result<bool, (HalError, FixedPowerBeginReservation)> {
         let Some(lease) = self.fixed_power_leases.get_mut(&reservation.frontend_id) else {
             return Err((
                 HalError::internal(
@@ -1022,58 +1049,25 @@ impl LnbRailRegistry {
             ));
         };
         lease.pending_begins = remaining;
-        Ok(if lease.pending_begins == 0 {
-            lease.pending_release_generation
-        } else {
-            None
-        })
+        Ok(remaining == 0)
     }
 
-    /// 正常回収の証跡は実際の解放試行までleaseに残す。
-    pub fn request_fixed_power_release(
-        &mut self,
+    pub fn fixed_power_lease_identity(
+        &self,
         frontend_id: FrontendRuntimeId,
-        generation: u64,
-    ) -> bool {
-        let Some(lease) = self.fixed_power_leases.get_mut(&frontend_id) else {
-            return false;
-        };
-        lease.pending_release_generation = Some(generation);
-        true
-    }
-
-    pub fn pending_fixed_power_release(&self, frontend_id: FrontendRuntimeId) -> Option<u64> {
+    ) -> Option<FixedPowerLeaseIdentity> {
         self.fixed_power_leases
             .get(&frontend_id)
-            .and_then(|lease| lease.pending_release_generation)
+            .map(|lease| FixedPowerLeaseIdentity {
+                frontend_id,
+                owner_identity: lease.owner_identity.clone(),
+            })
     }
 
-    /// 物理探索を開始しない同一scanの継続確定にだけ使用する。
-    pub fn transfer_fixed_power_release(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        previous_generation: u64,
-        generation: u64,
-    ) -> bool {
-        self.pending_fixed_power_release(frontend_id) == Some(previous_generation)
-            && self.request_fixed_power_release(frontend_id, generation)
-    }
-
-    pub fn defer_fixed_power_release_if_preparing(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-    ) -> bool {
-        let Some(lease) = self.fixed_power_leases.get_mut(&frontend_id) else {
-            return false;
-        };
-        if lease.pending_begins == 0 {
-            // 一度試行したOFF失敗を継続scanが再試行しない。
-            lease.pending_release_generation = None;
-            return false;
-        }
-        lease.pending_release_generation = Some(generation);
-        true
+    pub fn fixed_power_begin_pending(&self, frontend_id: FrontendRuntimeId) -> bool {
+        self.fixed_power_leases
+            .get(&frontend_id)
+            .is_some_and(|lease| lease.pending_begins != 0)
     }
 
     fn fixed_power_release_plan(
@@ -2183,8 +2177,8 @@ mod tests {
         let first = rails
             .reserve_fixed_power_begin(FrontendRuntimeId(9))
             .unwrap();
-        assert!(rails.defer_fixed_power_release_if_preparing(FrontendRuntimeId(9), 11));
-        assert_eq!(rails.finish_fixed_power_begin(first).unwrap(), Some(11));
+        assert!(rails.fixed_power_begin_pending(FrontendRuntimeId(9)));
+        assert!(rails.finish_fixed_power_begin(first).unwrap());
         assert_eq!(
             rails
                 .release_fixed_power_lease(FrontendRuntimeId(9))
@@ -2212,7 +2206,7 @@ mod tests {
         let current = rails
             .reserve_fixed_power_begin(FrontendRuntimeId(9))
             .unwrap();
-        assert!(rails.defer_fixed_power_release_if_preparing(FrontendRuntimeId(9), 13));
+        assert!(rails.fixed_power_begin_pending(FrontendRuntimeId(9)));
         for (invalid, foreign_owner) in [(foreign, true), (stale, false)] {
             let Err((HalError::InvalidState { .. }, returned)) =
                 rails.finish_fixed_power_begin(invalid)
@@ -2220,7 +2214,7 @@ mod tests {
                 panic!("foreign begin must return reservation");
             };
             if foreign_owner {
-                assert!(other.finish_fixed_power_begin(returned).unwrap().is_none());
+                assert!(other.finish_fixed_power_begin(returned).unwrap());
                 assert_eq!(
                     other
                         .release_fixed_power_lease(FrontendRuntimeId(9))
@@ -2233,7 +2227,7 @@ mod tests {
                 .is_err());
             assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(9)), Some(LNB_2));
         }
-        assert_eq!(rails.finish_fixed_power_begin(current).unwrap(), Some(13));
+        assert!(rails.finish_fixed_power_begin(current).unwrap());
         assert_eq!(
             rails
                 .release_fixed_power_lease(FrontendRuntimeId(9))

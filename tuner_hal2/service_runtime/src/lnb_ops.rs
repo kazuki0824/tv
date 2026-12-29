@@ -1026,6 +1026,93 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn fixed_power_release_proof_is_monotone_and_bound_to_lease_lifetime() {
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbVoltage,
+        };
+        let frontend = FrontendRuntimeId(1);
+        let lnb = LnbRuntimeId(10001);
+        for outcome in [
+            LnbBackendApplyOutcome::Applied,
+            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+        ] {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            let registry = service.registry_mut_for_test();
+            registry
+                .retain_frontend_fixed_power_lease(frontend, lnb)
+                .unwrap();
+            let on = registry
+                .prepare_lnb_state_apply(
+                    lnb,
+                    LnbElectricalState {
+                        voltage: LnbVoltage::Voltage15V,
+                        ..LnbElectricalState::safe()
+                    },
+                )
+                .unwrap();
+            registry
+                .finish_lnb_state_apply(lnb, on, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            let begin = registry.reserve_fixed_power_begin(frontend).unwrap();
+            let old = registry
+                .note_fixed_power_release(frontend, 1, false, true)
+                .unwrap();
+            assert!(registry.transfer_fixed_power_release(frontend, 1, 2));
+            let current = registry.fixed_power_release_evidence(frontend).unwrap();
+            assert_eq!(current.generation, 2);
+            assert!(current.continuation);
+            assert!(!registry.transfer_fixed_power_release(frontend, 1, 3));
+            assert!(!registry.transfer_fixed_power_release(frontend, 2, 1));
+            assert!(registry
+                .note_fixed_power_release(frontend, 1, false, true)
+                .is_none());
+            assert!(!registry.claim_fixed_power_release(frontend, &current));
+            assert!(registry.settle_fixed_power_begin(begin).unwrap());
+            assert!(!registry.claim_fixed_power_release(frontend, &old));
+            assert!(registry.claim_fixed_power_release(frontend, &current));
+            assert!(!registry.claim_fixed_power_release(frontend, &current));
+            let off = registry.prepare_lnb_fixed_power_off(lnb, frontend).unwrap();
+            let completed = registry.finish_lnb_state_apply(lnb, off, outcome);
+            if matches!(outcome, LnbBackendApplyOutcome::Applied) {
+                completed.unwrap();
+                assert!(registry.fixed_power_release_evidence(frontend).is_none());
+            } else {
+                assert!(completed.is_err());
+                assert!(registry
+                    .note_fixed_power_release(frontend, 2, false, true)
+                    .is_none());
+                assert!(!registry.transfer_fixed_power_release(frontend, 2, 3));
+                // 明示回復の物理OFFは引き続き可能。
+                let retry = registry.prepare_lnb_fixed_power_off(lnb, frontend).unwrap();
+                registry
+                    .finish_lnb_state_apply(lnb, retry, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+            }
+            service
+                .frontend_txn()
+                .fence_frontend_worker_replacement_generation(frontend.0, 2)
+                .unwrap();
+            let registry = service.registry_mut_for_test();
+            registry
+                .retain_frontend_fixed_power_lease(frontend, lnb)
+                .unwrap();
+            assert_ne!(
+                registry.fixed_power_lease_identity(frontend).unwrap(),
+                current.lease
+            );
+            assert!(!registry.claim_fixed_power_release(frontend, &current));
+            assert!(!registry.transfer_fixed_power_release(frontend, 2, 3));
+            assert!(registry
+                .note_fixed_power_release(frontend, 2, false, true)
+                .is_none());
+            assert!(registry
+                .note_fixed_power_release(frontend, 3, false, true)
+                .is_some());
+        }
+    }
+
+    #[test]
     fn stop_power_release_waits_for_prepared_next_generation() {
         use crate::frontend_ops::FrontendTuneScanTxn;
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
