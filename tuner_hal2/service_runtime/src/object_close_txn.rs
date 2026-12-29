@@ -3689,6 +3689,19 @@ mod frontend_root_reopen_tests {
         }
     }
 
+    fn open_lnb(runtime: &mut TunerServiceRuntime, id: i32) -> RuntimeObjectEntry {
+        runtime
+            .root_open_txn()
+            .open_lnb_root_object_for_id(
+                id,
+                AidlMethodCall::PublicApi {
+                    object: AidlObjectKind::Tuner,
+                    api: AidlApi::TunerOpenLnbById,
+                },
+            )
+            .unwrap()
+    }
+
     fn runtime_with_frontend(frontend_id: i32) -> TunerServiceRuntime {
         let mut runtime = TunerServiceRuntime::new();
         assert_eq!(
@@ -4357,18 +4370,6 @@ mod frontend_root_reopen_tests {
                         .root_open_txn()
                         .open_frontend_root_object_for_id(2, open_method())
                         .unwrap();
-                    let open_lnb = |runtime: &mut TunerServiceRuntime, id| {
-                        runtime
-                            .root_open_txn()
-                            .open_lnb_root_object_for_id(
-                                id,
-                                AidlMethodCall::PublicApi {
-                                    object: AidlObjectKind::Tuner,
-                                    api: AidlApi::TunerOpenLnbById,
-                                },
-                            )
-                            .unwrap()
-                    };
                     let lnb = open_lnb(&mut runtime, 10001);
                     let peer = open_lnb(&mut runtime, 10002);
                     let root = if frontend_root { &frontend } else { &lnb };
@@ -4427,6 +4428,7 @@ mod frontend_root_reopen_tests {
                             (AidlObjectKind::Lnb, true) => {
                                 aidl_lnb_public_runtime_id_for_drop_leak(runtime, command)
                             }
+                            // この試験が生成・意図的に入れ替える物理回収指示はFrontendとLNBの2種に限定する。
                             _ => unreachable!(),
                         };
                     assert_eq!(
@@ -4494,18 +4496,6 @@ mod frontend_root_reopen_tests {
                 .root_open_txn()
                 .open_frontend_root_object_for_id(1, open_method())
                 .unwrap();
-            let open_lnb = |runtime: &mut TunerServiceRuntime, id| {
-                runtime
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(
-                        id,
-                        AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenLnbById,
-                        },
-                    )
-                    .unwrap()
-            };
             let lnb = open_lnb(&mut runtime, 10001);
             let peer = open_lnb(&mut runtime, 10002);
             assert_eq!(
@@ -4555,18 +4545,6 @@ mod frontend_root_reopen_tests {
             .root_open_txn()
             .open_frontend_root_object_for_id(1, open_method())
             .unwrap();
-        let open_lnb = |service: &mut TunerServiceRuntime, id| {
-            service
-                .root_open_txn()
-                .open_lnb_root_object_for_id(
-                    id,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenLnbById,
-                    },
-                )
-                .unwrap()
-        };
         let first = open_lnb(&mut service, 10001);
         let _peer = open_lnb(&mut service, 10002);
         let extra = open_lnb(&mut service, 10003);

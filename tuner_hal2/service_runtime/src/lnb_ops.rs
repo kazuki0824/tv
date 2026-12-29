@@ -2176,7 +2176,9 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             FrontendIsdbtPartialReceptionRequirement, FrontendScanMode, FrontendStreamIdKind,
             FrontendTuneRequest,
         };
-        use maleicacid_tuner_hal2_device::{FrontendWorkerCancelReason, FrontendWorkerKind};
+        use maleicacid_tuner_hal2_device::{
+            FrontendWorkerCancelReason, FrontendWorkerKind, FrontendWorkerStopOutcome,
+        };
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
@@ -2268,7 +2270,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         });
                         accepted.send(acceptance).unwrap();
                         // slotを回収せず、物理回収の受付だけが保持される状態にする。
-                        let _ = waiting.recv();
+                        waiting.recv().unwrap();
                         if cleanup == Some(false) {
                             Err(HalError::Unsupported("injected scan cleanup failure"))
                         } else {
@@ -2371,7 +2373,29 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 );
                 drop(guard);
                 release.send(()).unwrap();
-                let _ = ticket.complete();
+                let outcome = ticket.complete();
+                let FrontendWorkerStopOutcome::Completed {
+                    frontend_id,
+                    kind,
+                    generation: completed_generation,
+                    result,
+                    cleanup_result,
+                    ..
+                } = outcome
+                else {
+                    panic!("expected completed peer scan cleanup, got {outcome:?}");
+                };
+                assert_eq!(
+                    (frontend_id, kind, completed_generation),
+                    (peer, FrontendWorkerKind::Scan, generation)
+                );
+                let expected = if cleanup == Some(false) {
+                    Err(HalError::Unsupported("injected scan cleanup failure"))
+                } else {
+                    Ok(())
+                };
+                assert_eq!(result, expected);
+                assert_eq!(cleanup_result, expected);
             }
         }
     }
