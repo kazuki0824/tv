@@ -2071,13 +2071,8 @@ impl PacketPipeline {
         self.section_assembler_generations.clear();
         self.pes_assembler_generations.clear();
         self.continuity_trackers.clear();
-        let record_filter_ids = self
-            .record_index_settings
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        for filter_id in record_filter_ids {
-            self.reset_record_input_boundary(filter_id);
+        for state in self.record_event_states.values_mut() {
+            state.reset_input_boundary();
         }
         self.resync = PipelineResyncState::default();
         PipelineResetReport {

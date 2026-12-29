@@ -1739,6 +1739,8 @@ mod raw_filter_event_projection_tests {
         }
     }
 
+    // ホストのFMQ書込み用featureが依存先のDemuxにも有効なときだけ試験する。
+    #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn playback_batch_projects_each_pending_start_id_once_without_early_commit() {
         use crate::queue_cleanup_use_case::QueueCleanupUseCase;
