@@ -93,12 +93,12 @@ pub use runtime::{
     FilterRuntimeOperationStepOutcome, FilterRuntimeRegistrationRequest, FilterRuntimeSnapshot,
     FilterRuntimeState, FilterSourceConnectRequest, FilterSourceDisconnectRequest,
     FilterStatusEvent, PlaybackConsumeReport, PlaybackFlushDiagnostic, PlaybackQueueReadTxn,
-    PlaybackStats, PreparedStreamBoundary, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
+    PlaybackStats, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
     QueueDescriptorQueryError, QueueDescriptorSnapshot, QueueGrantorDescriptorSnapshot,
     QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind, RecordDvrFilterRelationState,
-    SourceBoundaryOutcome, SourceBoundaryReport, SourceBoundaryStep, StreamBoundaryReport,
-    ValidatedPacketIngressRequest, WatermarkClassifier, WatermarkDecision, WatermarkPolicy,
-    WatermarkQueueSnapshot,
+    SourceBoundaryOutcome, SourceBoundaryReport, SourceBoundaryStep, StreamBoundaryError,
+    StreamBoundaryReport, ValidatedPacketIngressRequest, WatermarkClassifier, WatermarkDecision,
+    WatermarkPolicy, WatermarkQueueSnapshot,
 };
 
 #[cfg(test)]
@@ -8985,15 +8985,12 @@ mod tests {
                             let before = demux.generation();
                             // 公開Frontend接続のDemuxFrontendSourceTxnと同じ型付き
                             // stream boundaryを確定してからFrontend入力を開始する。
-                            let prepared = demux
-                                .prepare_stream_boundary_from_typed_request(
+                            let report = demux
+                                .apply_stream_boundary_from_typed_request(
                                     DemuxStreamBoundaryRequest::new(
                                         PipelineBoundaryReason::TuneStart,
                                     ),
                                 )
-                                .unwrap();
-                            let report = demux
-                                .commit_stream_boundary_from_typed_request(prepared)
                                 .unwrap();
                             assert_eq!(report.reason, PipelineBoundaryReason::TuneStart);
                             assert_eq!(report.next_generation, DemuxStreamGeneration(before + 1));
@@ -9439,6 +9436,70 @@ mod tests {
                 assert_eq!(
                     demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
                     packets[1..3].concat()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_boundary_keeps_only_own_committed_scrambling_comparison() {
+        let mask = DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED | DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED;
+        for layers in [0, 2] {
+            for (prior, next, expected) in [
+                (0, 0, None),
+                (0, 2, Some(DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED)),
+                (2, 0, Some(DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED)),
+                (2, 2, None),
+            ] {
+                let new_demux =
+                    || record_output_test_demux(layers, None, mask, RECORD_SC_TYPE_NONE, 0);
+                let mut current = new_demux();
+                let mut other = new_demux();
+                let mut first = raw_ts_packet(0x100, 4, &[1, 2, 3]);
+                first[3] |= prior << 6;
+                let mut foreign_first = raw_ts_packet(0x100, 4, &[1, 2, 3]);
+                foreign_first[3] |= (2 - prior) << 6;
+                current.push_ts_packet_from_origin(&first, TsInputOrigin::frontend(1));
+                other.push_ts_packet_from_origin(&foreign_first, TsInputOrigin::frontend(1));
+                let request = DemuxStreamBoundaryRequest::new(PipelineBoundaryReason::TuneStart);
+                let generation = current.generation();
+                let report = current
+                    .apply_stream_boundary_from_typed_request(request)
+                    .unwrap();
+                assert_eq!(
+                    report.next_generation,
+                    DemuxStreamGeneration(generation + 1)
+                );
+                // 別Demuxでも同じIDの境界を確定するが、比較値はそれぞれの録画に由来する。
+                other
+                    .apply_stream_boundary_from_typed_request(DemuxStreamBoundaryRequest::new(
+                        PipelineBoundaryReason::TuneStart,
+                    ))
+                    .unwrap();
+                let mut next_packet = raw_ts_packet(0x100, 5, &[4, 5, 6]);
+                next_packet[3] |= next << 6;
+                let events: Vec<_> = current
+                    .push_ts_packet_from_origin(&next_packet, TsInputOrigin::frontend(2))
+                    .generated_events
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        PipelineGeneratedEvent::RecordIndex {
+                            filter_id: 74,
+                            data,
+                        } => Some((data.byte_number, data.ts_index_mask)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    events,
+                    expected
+                        .map(|mask| (188, mask))
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(
+                    current.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                    [first, next_packet].concat()
                 );
             }
         }

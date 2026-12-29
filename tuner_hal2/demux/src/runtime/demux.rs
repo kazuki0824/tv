@@ -4363,7 +4363,7 @@ impl DemuxRuntime {
         (source_boundary, result)
     }
 
-    pub(crate) fn prepare_stream_boundary(
+    pub(super) fn prepare_stream_boundary(
         &mut self,
         reason: PipelineBoundaryReason,
     ) -> Result<super::generation_boundary::PreparedStreamBoundary, DemuxRuntimeError> {
@@ -4413,14 +4413,7 @@ impl DemuxRuntime {
         })
     }
 
-    pub fn prepare_stream_boundary_from_typed_request(
-        &mut self,
-        request: DemuxStreamBoundaryRequest,
-    ) -> Result<super::generation_boundary::PreparedStreamBoundary, DemuxRuntimeError> {
-        self.prepare_stream_boundary(request.reason)
-    }
-
-    pub(crate) fn commit_stream_boundary(
+    fn commit_stream_boundary(
         &mut self,
         prepared: super::generation_boundary::PreparedStreamBoundary,
     ) -> Result<super::generation_boundary::StreamBoundaryReport, DemuxRuntimeError> {
@@ -4483,26 +4476,29 @@ impl DemuxRuntime {
         })
     }
 
-    pub fn commit_stream_boundary_from_typed_request(
-        &mut self,
-        prepared: super::generation_boundary::PreparedStreamBoundary,
-    ) -> Result<super::generation_boundary::StreamBoundaryReport, DemuxRuntimeError> {
-        self.commit_stream_boundary(prepared)
-    }
-
+    /// Stream boundary の準備済みpipelineとdrain権限を外部に渡さず、同じDemuxで消費する。
     pub fn apply_stream_boundary_from_typed_request(
         &mut self,
         request: DemuxStreamBoundaryRequest,
-    ) -> Result<super::generation_boundary::StreamBoundaryReport, DemuxRuntimeError> {
-        self.apply_stream_boundary(request.reason)
+    ) -> Result<
+        super::generation_boundary::StreamBoundaryReport,
+        super::generation_boundary::StreamBoundaryError,
+    > {
+        use super::generation_boundary::StreamBoundaryError;
+        let prepared = self
+            .prepare_stream_boundary(request.reason)
+            .map_err(StreamBoundaryError::Prepare)?;
+        self.commit_stream_boundary(prepared)
+            .map_err(StreamBoundaryError::Commit)
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_stream_boundary(
         &mut self,
         reason: PipelineBoundaryReason,
     ) -> Result<super::generation_boundary::StreamBoundaryReport, DemuxRuntimeError> {
-        let prepared = self.prepare_stream_boundary(reason)?;
-        self.commit_stream_boundary(prepared)
+        self.apply_stream_boundary_from_typed_request(DemuxStreamBoundaryRequest::new(reason))
+            .map_err(super::generation_boundary::StreamBoundaryError::error)
     }
 
     /// 旧frontendの世代を遮断した後、未解除の接続から古い出力が残らないことを照合する。

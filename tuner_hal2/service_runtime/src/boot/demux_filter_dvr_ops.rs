@@ -16,7 +16,8 @@ use crate::queue_cleanup_use_case::QueueCleanupUseCase;
 use maleicacid_tuner_hal2_demux::OpenFilterRequest;
 use maleicacid_tuner_hal2_demux::{
     DemuxRuntime, DemuxRuntimeError, DemuxStreamBoundaryRequest, DemuxStreamGeneration,
-    DvrFilterLinkRequest, PipelineBoundaryReason, PipelineResetReport, StreamBoundaryReport,
+    DvrFilterLinkRequest, PipelineBoundaryReason, PipelineResetReport, StreamBoundaryError,
+    StreamBoundaryReport,
 };
 use maleicacid_tuner_hal2_demux::{FilterConfig, FilterOpenType, FilterRuntimeState};
 #[cfg(test)]
@@ -268,7 +269,7 @@ impl DemuxFrontendSourceTxn {
             .registry
             .prepare_demux_frontend_binding_change(self.demux_id, next_frontend_id)?;
 
-        let prepared_result = runtime
+        let boundary_result = runtime
             .registry
             .demux_runtime_mut(self.demux_id)
             .ok_or_else(|| {
@@ -277,32 +278,17 @@ impl DemuxFrontendSourceTxn {
                     "demux runtime is missing",
                 )
             })?
-            .prepare_stream_boundary_from_typed_request(DemuxStreamBoundaryRequest::new(reason));
-        let prepared = prepared_result.map_err(|error| {
+            .apply_stream_boundary_from_typed_request(DemuxStreamBoundaryRequest::new(reason));
+        let report = boundary_result.map_err(|error| {
+            let (phase, error) = match error {
+                StreamBoundaryError::Prepare(error) => ("prepare", error),
+                StreamBoundaryError::Commit(error) => ("commit", error),
+            };
             map_demux_frontend_source_failure(
                 runtime,
                 self.demux_id,
                 related_frontend_id,
-                "prepare",
-                error,
-            )
-        })?;
-        let committed_result = runtime
-            .registry
-            .demux_runtime_mut(self.demux_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "demux runtime disappeared after stream-boundary prepare",
-                )
-            })?
-            .commit_stream_boundary_from_typed_request(prepared);
-        let report = committed_result.map_err(|error| {
-            map_demux_frontend_source_failure(
-                runtime,
-                self.demux_id,
-                related_frontend_id,
-                "commit",
+                phase,
                 error,
             )
         })?;
@@ -1229,10 +1215,13 @@ mod demux_frontend_source_diagnostic_tests {
             .registry
             .demux_runtime_mut(demux_id)
             .unwrap()
-            .prepare_stream_boundary_from_typed_request(DemuxStreamBoundaryRequest::new(
+            .apply_stream_boundary_from_typed_request(DemuxStreamBoundaryRequest::new(
                 PipelineBoundaryReason::FrontendClose,
             ))
             .expect_err("quarantined demux cannot prepare boundary");
+        let StreamBoundaryError::Prepare(error) = error else {
+            panic!("quarantined demux must fail during prepare");
+        };
         let diag = DemuxFrontendSourceFailureDiagnostic::capture(
             &runtime,
             demux_id,

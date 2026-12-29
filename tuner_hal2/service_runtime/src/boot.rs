@@ -1700,15 +1700,12 @@ mod raw_filter_event_projection_tests {
                                 .registry
                                 .demux_runtime_mut(DemuxRuntimeId(demux_id))
                                 .unwrap();
-                            let boundary = demux
-                                .prepare_stream_boundary_from_typed_request(
+                            demux
+                                .apply_stream_boundary_from_typed_request(
                                     DemuxStreamBoundaryRequest::new(
                                         PipelineBoundaryReason::TuneStart,
                                     ),
                                 )
-                                .unwrap();
-                            demux
-                                .commit_stream_boundary_from_typed_request(boundary)
                                 .unwrap();
                         }
                         Boundary::Disconnect => {

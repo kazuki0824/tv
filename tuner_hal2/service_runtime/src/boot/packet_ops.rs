@@ -53,7 +53,7 @@ impl TunerServiceRuntime {
                         PipelineBoundaryReason::TuneStart,
                     ),
                 )
-                .map_err(|error| (demux_runtime_error_to_hal(error), remaining))?;
+                .map_err(|error| (demux_runtime_error_to_hal(error.error()), remaining))?;
             remaining = rest;
         }
         Ok(())

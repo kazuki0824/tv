@@ -42,9 +42,7 @@ pub use dvr::{
     PlaybackFlushDiagnostic, PlaybackStats, RecordDvrFilterRelationState,
 };
 pub use filter::{FilterRuntimeSnapshot, FilterRuntimeState, FilterStatusEvent};
-pub use generation_boundary::{
-    DemuxStreamGeneration, PreparedStreamBoundary, StreamBoundaryReport,
-};
+pub use generation_boundary::{DemuxStreamGeneration, StreamBoundaryError, StreamBoundaryReport};
 pub use queue_runtime::{
     QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueDescriptorSnapshot,
     QueueGrantorDescriptorSnapshot, QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind,

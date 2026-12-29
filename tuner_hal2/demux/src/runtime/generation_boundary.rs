@@ -1,3 +1,4 @@
+use super::demux::DemuxRuntimeError;
 use super::filter_producer_drain_gate::FilterDrainTxn;
 use super::pcr_clock_anchor::PreparedPcrInvalidation;
 use crate::packet_pipeline::{PacketPipeline, PipelineBoundaryReason, PipelineResetReport};
@@ -10,6 +11,20 @@ pub struct StreamBoundaryReport {
     pub reason: PipelineBoundaryReason,
     pub reset: PipelineResetReport,
     pub next_generation: DemuxStreamGeneration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StreamBoundaryError {
+    Prepare(DemuxRuntimeError),
+    Commit(DemuxRuntimeError),
+}
+
+impl StreamBoundaryError {
+    pub const fn error(self) -> DemuxRuntimeError {
+        match self {
+            Self::Prepare(error) | Self::Commit(error) => error,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -26,7 +41,7 @@ pub(super) struct PreparedFilterSourceBoundary {
 
 #[must_use = "a prepared stream boundary must be committed or explicitly abandoned"]
 #[derive(Debug)]
-pub struct PreparedStreamBoundary {
+pub(super) struct PreparedStreamBoundary {
     pub(super) reason: PipelineBoundaryReason,
     pub(super) expected_generation: u64,
     pub(super) next_generation: DemuxStreamGeneration,
