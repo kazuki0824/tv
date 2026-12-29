@@ -6551,21 +6551,13 @@ fn finish_committed_scan_replacement(
             ));
         }
         if transition.locked_continuation {
-            guard
-                .frontend_txn()
-                .complete_locked_frontend_scan_continuation_after_fence(
-                    frontend_id,
-                    generation,
-                    transition.scan_request,
-                    transition.candidates,
-                )?;
-            let inherited_release = snapshot.scan_session.is_some_and(|session| {
-                guard.registry_mut().transfer_fixed_power_release(
-                    FrontendRuntimeId(frontend_id),
-                    session.generation(),
-                    generation,
-                )
-            });
+            let continuation = FrontendTuneScanTxn::complete_locked_scan_continuation(
+                &mut guard,
+                frontend_id,
+                generation,
+                transition.scan_request,
+                transition.candidates,
+            )?;
             if let Some(reservation) = reservation.take() {
                 reaper
                     .release_replacement_reservation(reservation)
@@ -6583,7 +6575,7 @@ fn finish_committed_scan_replacement(
                 proceed.recv_timeout(Duration::from_secs(2)).unwrap();
             }
             // 継続ENDは新しい物理探索の終端ではない。旧workerの解放未試行の
-            // 証跡だけを引き継ぎ、既に失敗したOFFを再試行しない。
+            // 証跡を引き継ぐ。試行済みの記録も保持し、失敗したOFFを再試行しない。
             let delivered = FrontendTuneScanTxn::accept_operation_event(
                 runtime,
                 frontend_id,
@@ -6598,13 +6590,12 @@ fn finish_committed_scan_replacement(
                     runtime,
                     preparation,
                     delivered,
-                    Some(generation),
+                    Some(continuation),
                 ),
-                None if inherited_release => {
+                None => {
                     let cleanup = FrontendTuneScanTxn::release_pending_frontend_fixed_power(
                         runtime,
-                        FrontendRuntimeId(frontend_id),
-                        generation,
+                        continuation,
                         delivered.is_err(),
                     );
                     match (delivered, cleanup) {
@@ -6617,7 +6608,6 @@ fn finish_committed_scan_replacement(
                         )),
                     }
                 }
-                None => delivered,
             };
         }
         let first_candidate = transition.candidates.first().cloned().ok_or_else(|| {
@@ -12107,27 +12097,50 @@ mod scan_contract_tests {
 
     #[test]
     fn fixed_power_release_follows_locked_scan_before_begin_settlement() {
-        verify_fixed_power_release_follows_locked_scan(false, false);
+        verify_fixed_power_release_follows_locked_scan(false, false, None);
     }
 
     #[test]
     fn fixed_power_release_follows_locked_scan_after_begin_settlement() {
-        verify_fixed_power_release_follows_locked_scan(true, false);
+        verify_fixed_power_release_follows_locked_scan(true, false, None);
     }
 
     #[test]
     fn fixed_power_release_follows_nested_locked_scan() {
-        verify_fixed_power_release_follows_locked_scan(false, true);
+        verify_fixed_power_release_follows_locked_scan(false, true, None);
     }
 
-    fn verify_fixed_power_release_follows_locked_scan(already_settled: bool, nested: bool) {
+    #[derive(Clone, Copy, Debug)]
+    enum RejectedOffContinuation {
+        BeforeSettlement,
+        AfterSettlement,
+        NoContinuation,
+    }
+
+    #[test]
+    fn rejected_fixed_power_off_is_not_retried_by_unrelated_busy_rollback() {
+        for order in [
+            RejectedOffContinuation::NoContinuation,
+            RejectedOffContinuation::AfterSettlement,
+            RejectedOffContinuation::BeforeSettlement,
+        ] {
+            verify_fixed_power_release_follows_locked_scan(false, false, Some(order));
+        }
+    }
+
+    fn verify_fixed_power_release_follows_locked_scan(
+        already_settled: bool,
+        nested: bool,
+        prior_rejected: Option<RejectedOffContinuation>,
+    ) {
         use crate::frontend_ops::FIXED_POWER_AFTER_BEGIN_SETTLEMENT;
         use crate::lnb_ops::wp_r11_lnb_apply_tests::{
-            runtime_with_lnb, shared_power_profile_runtime,
+            power_profile_pair_runtime_on_device, runtime_with_lnb, runtime_with_lnb_on_device,
+            shared_power_profile_runtime,
         };
         use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
-        use crate::StartupDiagnosticRecord;
+        use crate::{LnbBackendFailureClass, StartupDiagnosticRecord};
         use maleicacid_tuner_hal2_domain_request::{
             AidlApi, AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
         };
@@ -12150,12 +12163,21 @@ mod scan_contract_tests {
                     (true, FrontendWorkerKind::Tune, true),
                     (true, FrontendWorkerKind::Scan, true),
                 ] {
+                    if prior_rejected.is_some() && (!prior_busy || public_voltage) {
+                        continue;
+                    }
                     let frontend_id = FrontendRuntimeId(1);
                     let lnb_id = LnbRuntimeId(10001);
-                    let mut service = if shared {
-                        shared_power_profile_runtime(profile)
-                    } else {
-                        runtime_with_lnb(profile)
+                    let mut service = match (prior_rejected.is_some(), shared) {
+                        // 存在しないデバイスのopen失敗は明示拒否であり、15Vの確定済み状態を維持する。
+                        (true, true) => power_profile_pair_runtime_on_device(
+                            profile,
+                            "/dev/null/missing",
+                            "test-lnb",
+                        ),
+                        (true, false) => runtime_with_lnb_on_device(profile, "/dev/null/missing"),
+                        (false, true) => shared_power_profile_runtime(profile),
+                        (false, false) => runtime_with_lnb(profile),
                     };
                     let object = service
                         .root_open_txn()
@@ -12203,7 +12225,8 @@ mod scan_contract_tests {
                     let complete_operation =
                         move |runtime: &SharedRuntime,
                               request: &FrontendTuneRequest,
-                              kind: FrontendWorkerKind| {
+                              kind: FrontendWorkerKind,
+                              expect_rejected: bool| {
                             let generation = {
                                 let mut guard = runtime.lock().unwrap();
                                 let mut txn = guard.frontend_txn();
@@ -12240,22 +12263,62 @@ mod scan_contract_tests {
                                 }
                                 generation
                             };
-                            assert_eq!(
-                                FrontendTuneScanTxn::accept_worker_terminal(
-                                    runtime,
-                                    FrontendWorkerTerminalEvent::new(
-                                        frontend_id.0,
-                                        generation,
-                                        kind,
-                                        WorkerTerminalResult::Normal(()),
-                                        true,
-                                    )
-                                )
-                                .unwrap(),
-                                FrontendWorkerTerminalEventAcceptance::Accepted,
-                            );
+                            let acceptance = FrontendTuneScanTxn::accept_worker_terminal(
+                                runtime,
+                                FrontendWorkerTerminalEvent::new(
+                                    frontend_id.0,
+                                    generation,
+                                    kind,
+                                    WorkerTerminalResult::Normal(()),
+                                    true,
+                                ),
+                            )
+                            .unwrap();
+                            if expect_rejected {
+                                assert!(matches!(acceptance, FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(_)));
+                            } else {
+                                assert_eq!(
+                                    acceptance,
+                                    FrontendWorkerTerminalEventAcceptance::Accepted
+                                );
+                            }
                             generation
                         };
+                    let off_attempts = |guard: &TunerServiceRuntime| {
+                        guard
+                            .startup_diagnostic_snapshot()
+                            .records()
+                            .iter()
+                            .filter(|entry| match entry {
+                                StartupDiagnosticRecord::LnbBackendFailure { record } => {
+                                    if prior_rejected.is_some() {
+                                        assert_eq!(record.class, LnbBackendFailureClass::Rejected);
+                                        assert!(matches!(
+                                            record.error,
+                                            HalError::OpenFailed { .. }
+                                        ));
+                                    }
+                                    record.lnb_id == lnb_id.0
+                                }
+                                _ => false,
+                            })
+                            .count()
+                    };
+                    let prior_generation = prior_rejected.map(|_| {
+                        let generation =
+                            complete_operation(&runtime, &request, FrontendWorkerKind::Scan, true);
+                        let guard = runtime.lock().unwrap();
+                        assert_eq!(off_attempts(&guard), 1);
+                        assert_eq!(
+                            guard.registry().frontend_fixed_power_lnb(frontend_id),
+                            Some(lnb_id)
+                        );
+                        assert_eq!(
+                            guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                            LnbRuntimeState::Open
+                        );
+                        generation
+                    });
                     let mut preparation = None;
                     let prior_result = if prior_busy {
                         // 本番と同じ開始処理に置換予約を拒否させ、開始票の精算だけ遅らせる。
@@ -12276,6 +12339,10 @@ mod scan_contract_tests {
                         let full = reaper
                             .reserve_replacement(frontend_id.0 + 10, FrontendWorkerKind::Tune, 1)
                             .unwrap();
+                        let mut busy_request = request.clone();
+                        if prior_rejected.is_some() {
+                            busy_request.frequency = 1_087_840_000;
+                        }
                         let result = ObjectMethodUseCase::execute_shared_after_live(
                             &runtime,
                             object_id,
@@ -12285,13 +12352,13 @@ mod scan_contract_tests {
                                 Ok::<_, HalError>((
                                     match prior_kind {
                                         FrontendWorkerKind::Tune => {
-                                            AidlMethodCall::FrontendTune(request.clone())
+                                            AidlMethodCall::FrontendTune(busy_request.clone())
                                         }
                                         FrontendWorkerKind::Scan => {
-                                            AidlMethodCall::FrontendScan(request.clone())
+                                            AidlMethodCall::FrontendScan(busy_request.clone())
                                         }
                                     },
-                                    request.clone(),
+                                    busy_request.clone(),
                                 ))
                             },
                             |shared, token, req| match prior_kind {
@@ -12345,7 +12412,7 @@ mod scan_contract_tests {
                         );
                         let mut prior_request = request.clone();
                         prior_request.frequency = 1_087_840_000;
-                        complete_operation(&runtime, &prior_request, prior_kind);
+                        complete_operation(&runtime, &prior_request, prior_kind, false);
                         Ok(())
                     };
                     let preparation = preparation.unwrap();
@@ -12353,8 +12420,9 @@ mod scan_contract_tests {
                         &preparation,
                         FrontendFixedPowerPreparation::Reserved(_)
                     ));
-                    let generation =
-                        complete_operation(&runtime, &request, FrontendWorkerKind::Scan);
+                    let generation = prior_generation.unwrap_or_else(|| {
+                        complete_operation(&runtime, &request, FrontendWorkerKind::Scan, false)
+                    });
                     let finish_runtime = runtime.clone();
                     let (ready_tx, ready_rx) = mpsc::channel();
                     let (proceed_tx, proceed_rx) = mpsc::channel();
@@ -12412,59 +12480,83 @@ mod scan_contract_tests {
                     let (notified, notifications) = mpsc::channel();
                     let nested_runtime = runtime.clone();
                     let nested_request = request.clone();
-                    begin(
-                        &runtime,
-                        request,
-                        Arc::new(move |_, _, event| {
-                            notified.send(event).unwrap();
-                            if nested {
-                                // 外側のEND受付中に後続scan自身が正常回収され、その継続ENDへ進む。
-                                assert_eq!(
-                                    complete_operation(
+                    let continue_scan = || {
+                        begin(
+                            &runtime,
+                            request,
+                            Arc::new(move |_, _, event| {
+                                notified.send(event).unwrap();
+                                if nested {
+                                    // 外側のEND受付中に後続scan自身が正常回収され、その継続ENDへ進む。
+                                    assert_eq!(
+                                        complete_operation(
+                                            &nested_runtime,
+                                            &nested_request,
+                                            FrontendWorkerKind::Scan,
+                                            false,
+                                        ),
+                                        generation + 2
+                                    );
+                                    let nested_notified = notified.clone();
+                                    begin(
                                         &nested_runtime,
-                                        &nested_request,
-                                        FrontendWorkerKind::Scan
-                                    ),
-                                    generation + 2
-                                );
-                                let nested_notified = notified.clone();
-                                begin(
-                                    &nested_runtime,
-                                    nested_request.clone(),
-                                    Arc::new(move |_, _, event| {
-                                        nested_notified.send(event).unwrap();
-                                        Ok(())
-                                    }),
-                                );
-                            }
-                            Ok(())
-                        }),
+                                        nested_request.clone(),
+                                        Arc::new(move |_, _, event| {
+                                            nested_notified.send(event).unwrap();
+                                            Ok(())
+                                        }),
+                                    );
+                                }
+                                Ok(())
+                            }),
+                        )
+                    };
+                    let continuation_before_settlement = !matches!(
+                        prior_rejected,
+                        Some(
+                            RejectedOffContinuation::AfterSettlement
+                                | RejectedOffContinuation::NoContinuation
+                        )
+                    );
+                    let result = if continuation_before_settlement {
+                        continue_scan();
+                        assert_eq!(
+                            off_attempts(&runtime.lock().unwrap()),
+                            usize::from(
+                                prior_rejected.is_some() || (already_settled && !public_voltage)
+                            )
+                        );
+                        proceed_tx.send(()).unwrap();
+                        finish.join().unwrap()
+                    } else {
+                        proceed_tx.send(()).unwrap();
+                        let result = finish.join().unwrap();
+                        assert_eq!(off_attempts(&runtime.lock().unwrap()), 1);
+                        if matches!(
+                            prior_rejected,
+                            Some(RejectedOffContinuation::AfterSettlement)
+                        ) {
+                            continue_scan();
+                        }
+                        result
+                    };
+                    let continued = !matches!(
+                        prior_rejected,
+                        Some(RejectedOffContinuation::NoContinuation)
                     );
                     assert_eq!(
                         notifications.try_iter().collect::<Vec<_>>(),
-                        vec![FrontendScanNotification::End; if nested { 2 } else { 1 }]
+                        vec![
+                            FrontendScanNotification::End;
+                            if !continued {
+                                0
+                            } else if nested {
+                                2
+                            } else {
+                                1
+                            }
+                        ]
                     );
-                    // /dev/nullで物理OFFは失敗する。実backend診断で物理試行の回数を確認する。
-                    let off_attempts = |guard: &TunerServiceRuntime| {
-                        guard
-                            .startup_diagnostic_snapshot()
-                            .records()
-                            .iter()
-                            .filter(|entry| match entry {
-                                StartupDiagnosticRecord::LnbBackendFailure { record } => {
-                                    record.lnb_id == lnb_id.0
-                                }
-                                _ => false,
-                            })
-                            .count()
-                    };
-                    assert_eq!(
-                        off_attempts(&runtime.lock().unwrap()),
-                        usize::from(already_settled && !public_voltage)
-                    );
-                    proceed_tx.send(()).unwrap();
-                    // 継続世代のOFF結果を先行開始の正常結果/Busyへ混ぜない。
-                    let result = finish.join().unwrap();
                     let mut guard = runtime.lock().unwrap();
                     assert_eq!(
                         off_attempts(&guard), usize::from(!public_voltage),
@@ -12477,18 +12569,29 @@ mod scan_contract_tests {
                         .query()
                         .frontend_runtime_snapshot(frontend_id.0)
                         .unwrap();
-                    let expected_generation = generation + if nested { 3 } else { 1 };
+                    let expected_generation = generation
+                        + if !continued {
+                            0
+                        } else if nested {
+                            3
+                        } else {
+                            1
+                        };
                     assert_eq!(snapshot.generation, expected_generation);
                     assert_eq!(
                         snapshot.scan_session.unwrap().phase(),
-                        FrontendScanPhase::Completed
+                        if continued {
+                            FrontendScanPhase::Completed
+                        } else {
+                            FrontendScanPhase::LockedReported
+                        }
                     );
                     assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id),
                         (!public_voltage).then_some(lnb_id),
                         "profile={profile:?} shared={shared} public_voltage={public_voltage} already_settled={already_settled} nested={nested}");
                     assert_eq!(
                         guard.registry().lnb_runtime(lnb_id).unwrap().state(),
-                        if public_voltage {
+                        if public_voltage || prior_rejected.is_some() {
                             LnbRuntimeState::Open
                         } else {
                             LnbRuntimeState::Quarantined
@@ -12517,7 +12620,7 @@ mod scan_contract_tests {
                     }
                     assert_eq!(
                         deferred_failures,
-                        if public_voltage {
+                        if public_voltage || prior_rejected.is_some() {
                             vec![]
                         } else {
                             vec![expected_generation]

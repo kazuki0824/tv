@@ -1201,95 +1201,93 @@ impl RuntimeRegistry {
             .and_then(|state| state.evidence.clone())
     }
 
-    /// 正規の終端受理または明示解放の入口からのみ記録する。旧世代の上書きや再試行済み証跡の復活は禁止。
-    pub(crate) fn note_fixed_power_release(
+    /// Frontendの正規操作経路だけが発行する変更票を消費する。
+    pub(crate) fn apply_fixed_power_release_update(
         &mut self,
-        id: FrontendRuntimeId,
-        generation: u64,
-        continuation: bool,
-        terminal: bool,
+        update: crate::frontend_ops::FixedPowerReleaseUpdate,
     ) -> Option<FixedPowerReleaseEvidence> {
-        let identity = self.fixed_power_lease_identity(id)?;
-        let state = self.lnb_registry.fixed_power_release.get_mut(&id)?;
-        if identity != state.lease
-            || (terminal
-                && state
-                    .acquired_after
-                    .is_some_and(|floor| generation <= floor))
+        use crate::frontend_ops::FixedPowerReleaseAction;
+        let (id, lease, generation, action) = update.into_parts();
+        if self.fixed_power_lease_identity(id).as_ref() != Some(&lease)
+            || !self
+                .frontend_runtime(id)
+                .is_some_and(|runtime| runtime.generation() == generation)
         {
             return None;
         }
-        if let Some(current) = &state.evidence {
-            if current.generation >= generation {
-                return (current.generation == generation && !current.attempted)
-                    .then(|| current.clone());
-            }
-        }
-        let proof = FixedPowerReleaseEvidence {
-            lease: identity,
-            generation,
-            continuation,
-            attempted: false,
-        };
-        state.evidence = Some(proof.clone());
-        Some(proof)
-    }
-
-    pub(crate) fn transfer_fixed_power_release(
-        &mut self,
-        id: FrontendRuntimeId,
-        previous_generation: u64,
-        generation: u64,
-    ) -> bool {
-        if generation <= previous_generation
-            || !self
-                .fixed_power_release_evidence(id)
-                .is_some_and(|proof| !proof.attempted && proof.generation == previous_generation)
+        let begin_pending = self.fixed_power_begin_pending(id);
+        let state = self.lnb_registry.fixed_power_release.get_mut(&id)?;
+        if lease != state.lease
+            || state
+                .evidence
+                .as_ref()
+                .is_some_and(|current| current.generation > generation)
         {
-            return false;
+            return None;
         }
-        self.note_fixed_power_release(id, generation, true, false)
-            .is_some()
-    }
-
-    /// 物理gateと状態lock内で、対応する未試行証跡だけを一回消費する。
-    pub(crate) fn claim_fixed_power_release(
-        &mut self,
-        id: FrontendRuntimeId,
-        proof: &FixedPowerReleaseEvidence,
-    ) -> bool {
-        if proof.attempted
-            || self.fixed_power_begin_pending(id)
-            || self.fixed_power_release_evidence(id).as_ref() != Some(proof)
-        {
-            return false;
-        }
-        let Some(state) = self.lnb_registry.fixed_power_release.get_mut(&id) else {
-            return false;
-        };
-        let Some(current) = state.evidence.as_mut() else {
-            return false;
-        };
-        current.attempted = true;
-        true
-    }
-
-    /// stop/closeの正規回復は試行済み証跡を再登録せず、新たな試行を認める。
-    pub(crate) fn mark_fixed_power_release_attempt(
-        &mut self,
-        id: FrontendRuntimeId,
-        generation: u64,
-    ) {
-        if let Some(identity) = self.fixed_power_lease_identity(id) {
-            if let Some(state) = self.lnb_registry.fixed_power_release.get_mut(&id) {
-                if state.lease == identity {
-                    state.evidence = Some(FixedPowerReleaseEvidence {
-                        lease: identity,
-                        generation,
-                        continuation: false,
-                        attempted: true,
-                    });
+        match action {
+            FixedPowerReleaseAction::AdvanceContinuation {
+                previous_generation,
+            } => {
+                let proof = state.evidence.as_mut()?;
+                if proof.generation != previous_generation || generation <= previous_generation {
+                    return None;
                 }
+                // 新規の給電を取得しない継続は未試行・試行済みの両方を承継する。
+                // 試行済みの記録は解放権限ではなく、失敗した別の開始要求からの再試行も防止する。
+                proof.generation = generation;
+                proof.continuation = true;
+                Some(proof.clone())
+            }
+            FixedPowerReleaseAction::Claim(proof) => {
+                if begin_pending
+                    || proof.attempted
+                    || proof.generation != generation
+                    || state.evidence.as_ref() != Some(&proof)
+                {
+                    return None;
+                }
+                let current = state.evidence.as_mut()?;
+                current.attempted = true;
+                Some(current.clone())
+            }
+            FixedPowerReleaseAction::AttemptRecovery => {
+                if begin_pending {
+                    return None;
+                }
+                let proof = FixedPowerReleaseEvidence {
+                    lease,
+                    generation,
+                    continuation: false,
+                    attempted: true,
+                };
+                state.evidence = Some(proof.clone());
+                Some(proof)
+            }
+            note => {
+                let continuation = matches!(note, FixedPowerReleaseAction::Continuation);
+                let terminal_or_continuation =
+                    !matches!(note, FixedPowerReleaseAction::DeferRecovery);
+                if terminal_or_continuation
+                    && state
+                        .acquired_after
+                        .is_some_and(|floor| generation <= floor)
+                {
+                    return None;
+                }
+                if let Some(current) = &state.evidence {
+                    if current.generation == generation {
+                        return (!current.attempted).then(|| current.clone());
+                    }
+                }
+                let proof = FixedPowerReleaseEvidence {
+                    lease,
+                    generation,
+                    continuation,
+                    attempted: false,
+                };
+                state.evidence = Some(proof.clone());
+                Some(proof)
             }
         }
     }

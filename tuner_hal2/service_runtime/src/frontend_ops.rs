@@ -9,8 +9,8 @@ use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::registry::{FrontendRuntimeId, LnbRuntimeId, SatellitePowerTopology};
 use crate::worker_runtime::WorkerTerminalResult;
 use maleicacid_tuner_hal2_common::{
-    compose_primary_cleanup_failure, FrontendScanMode, FrontendScanRequest, HalError,
-    HalInternalKind,
+    compose_primary_cleanup_failure, FrontendScanMode, FrontendScanRequest, FrontendTuneRequest,
+    HalError, HalInternalKind,
 };
 use maleicacid_tuner_hal2_control_core::WorkerExit;
 use maleicacid_tuner_hal2_device::{
@@ -218,6 +218,65 @@ enum FixedPowerReleaseResultPolicy {
     EndAcceptanceFailed,
 }
 
+/// 実際に継続を確定した呼出しだけが精算・解放へ進める非複製票。
+#[must_use]
+pub(crate) struct CommittedScanContinuation {
+    frontend_id: FrontendRuntimeId,
+    generation: u64,
+    lease: Option<FixedPowerLeaseIdentity>,
+    inherited_release: bool,
+}
+
+/// 解放証跡の変更票は正規のFrontend操作確定経路だけが発行する。
+/// enum（操作内容）や読み取り用証跡だけではregistryを変更できない。
+#[must_use]
+pub(crate) struct FixedPowerReleaseUpdate {
+    id: FrontendRuntimeId,
+    lease: FixedPowerLeaseIdentity,
+    generation: u64,
+    action: FixedPowerReleaseAction,
+}
+
+pub(crate) enum FixedPowerReleaseAction {
+    Terminal,
+    Continuation,
+    DeferRecovery,
+    AdvanceContinuation { previous_generation: u64 },
+    Claim(crate::registry::FixedPowerReleaseEvidence),
+    AttemptRecovery,
+}
+
+impl FixedPowerReleaseUpdate {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        FrontendRuntimeId,
+        FixedPowerLeaseIdentity,
+        u64,
+        FixedPowerReleaseAction,
+    ) {
+        (self.id, self.lease, self.generation, self.action)
+    }
+}
+
+// 呼び出しは終端受理・継続確定・物理gate内の開始/解除に限定する。
+fn update_fixed_power_release(
+    runtime: &mut TunerServiceRuntime,
+    id: FrontendRuntimeId,
+    generation: u64,
+    action: FixedPowerReleaseAction,
+) -> Option<crate::registry::FixedPowerReleaseEvidence> {
+    let lease = runtime.registry().fixed_power_lease_identity(id)?;
+    runtime
+        .registry_mut()
+        .apply_fixed_power_release_update(FixedPowerReleaseUpdate {
+            id,
+            lease,
+            generation,
+            action,
+        })
+}
+
 impl FixedPowerRelease {
     fn matches_generation(&self, generation: u64) -> bool {
         match self {
@@ -407,11 +466,11 @@ impl FrontendTuneScanTxn {
                     .generation
                     == operation_generation
                 {
-                    guard.registry_mut().note_fixed_power_release(
+                    update_fixed_power_release(
+                        &mut guard,
                         id,
                         operation_generation,
-                        false,
-                        true,
+                        FixedPowerReleaseAction::Terminal,
                     )
                 } else {
                     None
@@ -446,9 +505,12 @@ impl FrontendTuneScanTxn {
             let pending_release = if cleanup_succeeded
                 && acceptance == FrontendWorkerTerminalEventAcceptance::Accepted
             {
-                guard
-                    .registry_mut()
-                    .note_fixed_power_release(frontend_id, generation, false, true)
+                update_fixed_power_release(
+                    &mut guard,
+                    frontend_id,
+                    generation,
+                    FixedPowerReleaseAction::Terminal,
+                )
             } else {
                 None
             };
@@ -661,17 +723,64 @@ impl FrontendTuneScanTxn {
         )
     }
 
+    pub(crate) fn complete_locked_scan_continuation(
+        runtime: &mut TunerServiceRuntime,
+        frontend_id: i32,
+        generation: u64,
+        scan_request: FrontendScanRequest,
+        candidates: Vec<FrontendTuneRequest>,
+    ) -> Result<CommittedScanContinuation, HalError> {
+        let snapshot = runtime.query().frontend_runtime_snapshot(frontend_id)?;
+        let previous_generation = snapshot
+            .scan_session
+            .as_ref()
+            .map(|session| session.generation());
+        runtime
+            .frontend_txn()
+            .complete_locked_frontend_scan_continuation_after_fence(
+                frontend_id,
+                generation,
+                scan_request,
+                candidates,
+            )?;
+        let frontend_id = FrontendRuntimeId(frontend_id);
+        let inherited_release = previous_generation.is_some_and(|previous_generation| {
+            update_fixed_power_release(
+                runtime,
+                frontend_id,
+                generation,
+                FixedPowerReleaseAction::AdvanceContinuation {
+                    previous_generation,
+                },
+            )
+            .is_some_and(|proof| !proof.attempted)
+        });
+        Ok(CommittedScanContinuation {
+            frontend_id,
+            generation,
+            lease: runtime.registry().fixed_power_lease_identity(frontend_id),
+            inherited_release,
+        })
+    }
+
     pub(crate) fn release_pending_frontend_fixed_power(
         runtime: &SharedFrontendRuntime,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
+        continuation: CommittedScanContinuation,
         preserve_end_failure: bool,
     ) -> Result<(), HalError> {
+        if !continuation.inherited_release {
+            return Ok(());
+        }
+        let frontend_id = continuation.frontend_id;
         let proof =
             TunerServiceRuntime::lock_shared(runtime.as_ref(), "pending fixed-power release")?
                 .registry()
                 .fixed_power_release_evidence(frontend_id)
-                .filter(|proof| proof.generation == generation && !proof.attempted);
+                .filter(|proof| {
+                    proof.generation == continuation.generation
+                        && !proof.attempted
+                        && continuation.lease.as_ref() == Some(&proof.lease)
+                });
         match proof {
             Some(proof) => Self::release_pending_evidence(
                 runtime,
@@ -819,11 +928,11 @@ impl FrontendTuneScanTxn {
                 }
                 if guard.registry().fixed_power_begin_pending(frontend_id) {
                     if !matches!(release, FixedPowerRelease::Pending(_)) {
-                        guard.registry_mut().note_fixed_power_release(
+                        update_fixed_power_release(
+                            &mut guard,
                             frontend_id,
                             generation,
-                            false,
-                            false,
+                            FixedPowerReleaseAction::DeferRecovery,
                         );
                     }
                     return match release {
@@ -836,16 +945,29 @@ impl FrontendTuneScanTxn {
                 }
                 match &release {
                     FixedPowerRelease::Pending(proof) => {
-                        if !guard
-                            .registry_mut()
-                            .claim_fixed_power_release(frontend_id, proof)
+                        if update_fixed_power_release(
+                            &mut guard,
+                            frontend_id,
+                            generation,
+                            FixedPowerReleaseAction::Claim(proof.clone()),
+                        )
+                        .is_none()
                         {
                             return Ok(());
                         }
                     }
-                    _ => guard
-                        .registry_mut()
-                        .mark_fixed_power_release_attempt(frontend_id, generation),
+                    _ => {
+                        if update_fixed_power_release(
+                            &mut guard,
+                            frontend_id,
+                            generation,
+                            FixedPowerReleaseAction::AttemptRecovery,
+                        )
+                        .is_none()
+                        {
+                            return Ok(());
+                        }
+                    }
                 }
                 match guard
                     .registry_mut()
@@ -917,7 +1039,7 @@ impl FrontendTuneScanTxn {
         runtime: &SharedFrontendRuntime,
         preparation: FrontendFixedPowerPreparation,
         result: Result<(), HalError>,
-        committed_continuation_generation: Option<u64>,
+        committed_continuation: Option<CommittedScanContinuation>,
     ) -> Result<(), HalError> {
         let FrontendFixedPowerPreparation::Reserved(reservation) = preparation else {
             return result;
@@ -927,16 +1049,23 @@ impl FrontendTuneScanTxn {
             let mut guard =
                 TunerServiceRuntime::lock_shared(runtime.as_ref(), "finish fixed-power begin")?;
             let last = guard.registry_mut().settle_fixed_power_begin(reservation)?;
+            let committed_continuation_generation = committed_continuation
+                .as_ref()
+                .filter(|commit| {
+                    commit.frontend_id == frontend_id
+                        && commit.lease == guard.registry().fixed_power_lease_identity(frontend_id)
+                })
+                .map(|commit| commit.generation);
             let current_generation = guard
                 .query()
                 .frontend_runtime_snapshot(frontend_id.0)?
                 .generation;
             if committed_continuation_generation == Some(current_generation) {
-                guard.registry_mut().note_fixed_power_release(
+                update_fixed_power_release(
+                    &mut guard,
                     frontend_id,
                     current_generation,
-                    true,
-                    false,
+                    FixedPowerReleaseAction::Continuation,
                 );
             }
             let evidence = guard
@@ -1670,6 +1799,228 @@ mod fixed_power_begin_tests {
     }
 
     #[test]
+    fn fixed_power_release_proof_is_monotone_and_bound_to_lease_lifetime() {
+        use maleicacid_tuner_hal2_lnb::LnbFailureKind;
+        use FixedPowerReleaseAction as Action;
+        static_assertions::assert_not_impl_any!(FixedPowerReleaseUpdate: Clone, Copy);
+        static_assertions::assert_not_impl_any!(CommittedScanContinuation: Clone, Copy);
+        let frontend = FrontendRuntimeId(1);
+        let lnb = LnbRuntimeId(10001);
+        for outcome in [
+            LnbBackendApplyOutcome::Applied,
+            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+        ] {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            let registry = service.registry_mut_for_test();
+            registry
+                .retain_frontend_fixed_power_lease(frontend, lnb)
+                .unwrap();
+            let on = registry
+                .prepare_lnb_state_apply(
+                    lnb,
+                    LnbElectricalState {
+                        voltage: LnbVoltage::Voltage15V,
+                        ..LnbElectricalState::safe()
+                    },
+                )
+                .unwrap();
+            registry
+                .finish_lnb_state_apply(lnb, on, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            let begin = registry.reserve_fixed_power_begin(frontend).unwrap();
+            service
+                .frontend_txn()
+                .fence_frontend_worker_replacement_generation(frontend.0, 1)
+                .unwrap();
+            let old =
+                update_fixed_power_release(&mut service, frontend, 1, Action::Terminal).unwrap();
+            service
+                .frontend_txn()
+                .fence_frontend_worker_replacement_generation(frontend.0, 2)
+                .unwrap();
+            let current = update_fixed_power_release(
+                &mut service,
+                frontend,
+                2,
+                Action::AdvanceContinuation {
+                    previous_generation: 1,
+                },
+            )
+            .unwrap();
+            assert_eq!(current.generation, 2);
+            assert!(current.continuation);
+            assert!(update_fixed_power_release(
+                &mut service,
+                frontend,
+                3,
+                Action::AdvanceContinuation {
+                    previous_generation: 1
+                }
+            )
+            .is_none());
+            assert!(update_fixed_power_release(
+                &mut service,
+                frontend,
+                1,
+                Action::AdvanceContinuation {
+                    previous_generation: 2
+                }
+            )
+            .is_none());
+            assert!(
+                update_fixed_power_release(&mut service, frontend, 1, Action::Terminal).is_none()
+            );
+            assert!(update_fixed_power_release(
+                &mut service,
+                frontend,
+                2,
+                Action::Claim(current.clone())
+            )
+            .is_none());
+            assert!(service
+                .registry_mut_for_test()
+                .settle_fixed_power_begin(begin)
+                .unwrap());
+            assert!(
+                update_fixed_power_release(&mut service, frontend, 2, Action::Claim(old)).is_none()
+            );
+            assert!(update_fixed_power_release(
+                &mut service,
+                frontend,
+                2,
+                Action::Claim(current.clone())
+            )
+            .is_some());
+            assert!(update_fixed_power_release(
+                &mut service,
+                frontend,
+                2,
+                Action::Claim(current.clone())
+            )
+            .is_none());
+            let registry = service.registry_mut_for_test();
+            let off = registry.prepare_lnb_fixed_power_off(lnb, frontend).unwrap();
+            let completed = registry.finish_lnb_state_apply(lnb, off, outcome);
+            if matches!(outcome, LnbBackendApplyOutcome::Applied) {
+                completed.unwrap();
+                assert!(registry.fixed_power_release_evidence(frontend).is_none());
+            } else {
+                assert!(completed.is_err());
+                assert!(update_fixed_power_release(
+                    &mut service,
+                    frontend,
+                    1,
+                    Action::AttemptRecovery
+                )
+                .is_none());
+                assert!(update_fixed_power_release(
+                    &mut service,
+                    frontend,
+                    2,
+                    Action::Continuation
+                )
+                .is_none());
+                assert!(update_fixed_power_release(
+                    &mut service,
+                    frontend,
+                    2,
+                    Action::Claim(current.clone())
+                )
+                .is_none());
+                service
+                    .frontend_txn()
+                    .fence_frontend_worker_replacement_generation(frontend.0, 3)
+                    .unwrap();
+                let attempted = update_fixed_power_release(
+                    &mut service,
+                    frontend,
+                    3,
+                    Action::AdvanceContinuation {
+                        previous_generation: 2,
+                    },
+                )
+                .unwrap();
+                assert!(attempted.attempted);
+                assert!(update_fixed_power_release(
+                    &mut service,
+                    frontend,
+                    3,
+                    Action::Continuation
+                )
+                .is_none());
+                // 明示の回復はその現世代の解放票によって許可される。
+                assert!(update_fixed_power_release(
+                    &mut service,
+                    frontend,
+                    3,
+                    Action::AttemptRecovery
+                )
+                .is_some());
+                let registry = service.registry_mut_for_test();
+                let retry = registry.prepare_lnb_fixed_power_off(lnb, frontend).unwrap();
+                registry
+                    .finish_lnb_state_apply(lnb, retry, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+            }
+            let generation = service
+                .registry()
+                .frontend_runtime(frontend)
+                .unwrap()
+                .generation();
+            let registry = service.registry_mut_for_test();
+            registry
+                .retain_frontend_fixed_power_lease(frontend, lnb)
+                .unwrap();
+            assert_ne!(
+                registry.fixed_power_lease_identity(frontend).unwrap(),
+                current.lease
+            );
+            let stale_update = FixedPowerReleaseUpdate {
+                id: frontend,
+                lease: current.lease.clone(),
+                generation,
+                action: Action::AttemptRecovery,
+            };
+            assert!(registry
+                .apply_fixed_power_release_update(stale_update)
+                .is_none());
+            assert!(update_fixed_power_release(
+                &mut service,
+                frontend,
+                generation,
+                Action::Claim(current)
+            )
+            .is_none());
+            assert!(update_fixed_power_release(
+                &mut service,
+                frontend,
+                generation,
+                Action::Terminal
+            )
+            .is_none());
+            assert!(update_fixed_power_release(
+                &mut service,
+                frontend,
+                generation,
+                Action::Continuation
+            )
+            .is_none());
+            service
+                .frontend_txn()
+                .fence_frontend_worker_replacement_generation(frontend.0, generation + 1)
+                .unwrap();
+            assert!(update_fixed_power_release(
+                &mut service,
+                frontend,
+                generation + 1,
+                Action::Terminal
+            )
+            .is_some());
+        }
+    }
+
+    #[test]
     fn committed_scan_continuation_preserves_acceptance_and_reservation_errors() {
         let profile = LnbRegistryProfile::Px4Device15VOnly;
         let frontend_id = FrontendRuntimeId(1);
@@ -1693,12 +2044,18 @@ mod fixed_power_begin_tests {
                     .unwrap();
             }
             let reservation = registry.reserve_fixed_power_begin(frontend_id).unwrap();
+            let continuation = CommittedScanContinuation {
+                frontend_id,
+                generation: 0,
+                lease: registry.fixed_power_lease_identity(frontend_id),
+                inherited_release: false,
+            };
             let runtime = std::sync::Arc::new(std::sync::Mutex::new(service));
             let error = FrontendTuneScanTxn::finish_fixed_power_after_begin(
                 &runtime,
                 FrontendFixedPowerPreparation::Reserved(reservation),
                 Err(primary.clone()),
-                Some(0),
+                Some(continuation),
             )
             .unwrap_err();
             assert_eq!(error.primary_error(), &primary);
@@ -1717,13 +2074,19 @@ mod fixed_power_begin_tests {
             .reserve_fixed_power_begin(frontend_id)
             .unwrap();
         let (receiver, _) = fixed_power_reentry_fixture(profile, false);
+        let continuation = CommittedScanContinuation {
+            frontend_id,
+            generation: 0,
+            lease: receiver.registry().fixed_power_lease_identity(frontend_id),
+            inherited_release: false,
+        };
         let runtime = std::sync::Arc::new(std::sync::Mutex::new(receiver));
         assert!(matches!(
             FrontendTuneScanTxn::finish_fixed_power_after_begin(
                 &runtime,
                 FrontendFixedPowerPreparation::Reserved(reservation),
                 Ok(()),
-                Some(0),
+                Some(continuation),
             ),
             Err(HalError::InvalidState { .. })
         ));
