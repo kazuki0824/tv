@@ -90,8 +90,8 @@ use crate::object_table::{
 };
 use crate::registry::{
     DemuxRuntimeId, DescramblerRuntimeId, DvrRuntimeId, FilterRuntimeId, FrontendRegistryEntry,
-    FrontendRuntimeId, LnbIdAllocator, LnbRegistryProfile, LnbRuntimeId, RegistryCommitError,
-    RuntimeRegistry, RuntimeRegistryKind, SatellitePowerTopology,
+    FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId, RegistryCommitError, RuntimeRegistry,
+    RuntimeRegistryKind, SatellitePowerTopology,
 };
 use crate::ServiceState;
 use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
@@ -3782,7 +3782,6 @@ impl TunerServiceRuntime {
         let mut physical_group_by_path: BTreeMap<PathBuf, (FrontendBackendKind, i32)> =
             BTreeMap::new();
         let mut px4_path_by_group: BTreeMap<i32, PathBuf> = BTreeMap::new();
-        let mut lnb_ids = LnbIdAllocator::default();
         for result in results {
             match result {
                 FrontendProbeOutcome::Available {
@@ -3827,11 +3826,10 @@ impl TunerServiceRuntime {
                         continue;
                     }
                     // 必要なLNBの検証・採番・確定が済んだ候補だけをfrontend選抜に含める。
-                    match self.registry.register_probe_candidate(
-                        entry,
-                        lnb_physical_key,
-                        &mut lnb_ids,
-                    ) {
+                    match self
+                        .registry
+                        .register_probe_candidate(entry, lnb_physical_key)
+                    {
                         Ok(()) => {
                             physical_group_by_path
                                 .insert(path.clone(), (backend, capability.exclusive_group_id));

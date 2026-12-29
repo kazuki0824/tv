@@ -596,22 +596,6 @@ impl ResolvedDescramblerPacketMaterial {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct LnbIdAllocator {
-    next: i32,
-}
-
-impl LnbIdAllocator {
-    fn allocate(&mut self) -> Option<LnbRuntimeId> {
-        if self.next > ANDROID15_TRM_RESOURCE_ID_MAX {
-            return None;
-        }
-        let id = LnbRuntimeId(self.next);
-        self.next = self.next.checked_add(1)?;
-        Some(id)
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RegistryCommitError {
     DuplicateFrontendId { id: FrontendRuntimeId },
@@ -651,7 +635,6 @@ pub struct RuntimeRegistry {
     av_data_id_allocator: Arc<AvDataIdAllocator>,
     #[cfg(test)]
     next_demux_id: i32,
-    next_lnb_id: i32,
     next_filter_id: i32,
     next_dvr_id: i32,
     next_descrambler_id: i32,
@@ -675,7 +658,6 @@ impl Default for RuntimeRegistry {
             av_data_id_allocator: Arc::new(AvDataIdAllocator::default()),
             #[cfg(test)]
             next_demux_id: 1,
-            next_lnb_id: 1,
             next_filter_id: 1,
             next_dvr_id: 1,
             next_descrambler_id: 1,
@@ -697,7 +679,6 @@ impl RuntimeRegistry {
         &mut self,
         entry: FrontendRegistryEntry,
         lnb_physical_key: Option<String>,
-        lnb_ids: &mut LnbIdAllocator,
     ) -> Result<(), RegistryCommitError> {
         if !entry.probe_lnb_power_is_consistent(lnb_physical_key.is_some()) {
             return Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id });
@@ -716,8 +697,13 @@ impl RuntimeRegistry {
         }
         let lnb = match lnb_physical_key {
             Some(key) => {
-                let id = lnb_ids
-                    .allocate()
+                let id = self
+                    .lnb_registry
+                    .entries
+                    .last_key_value()
+                    .map_or(Some(0), |(id, _)| id.0.checked_add(1))
+                    .filter(|id| *id <= ANDROID15_TRM_RESOURCE_ID_MAX)
+                    .map(LnbRuntimeId)
                     .ok_or(RegistryCommitError::RuntimeIdExhausted {
                         kind: RuntimeRegistryKind::Lnb,
                     })?;
@@ -807,7 +793,6 @@ impl RuntimeRegistry {
         self.frontend_runtimes.clear();
         self.frontend_demux_start_in_flight.clear();
         self.lnb_registry.clear();
-        self.next_lnb_id = 1;
     }
 
     pub fn clear_transient_objects(&mut self) {

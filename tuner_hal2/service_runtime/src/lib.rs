@@ -2204,7 +2204,7 @@ mod tests {
 
     #[test]
     fn probe_registration_derives_lnb_owner_and_allocates_only_valid_candidates() {
-        use crate::registry::{LnbIdAllocator, LnbRuntimeId, RegistryCommitError, RuntimeRegistry};
+        use crate::registry::{LnbRuntimeId, RegistryCommitError, RuntimeRegistry};
         for (backend, first_id, first_path, second_path, profile) in [
             (
                 FrontendBackendKind::LinuxDvb,
@@ -2234,12 +2234,11 @@ mod tests {
             );
             let first = service.frontend_entry(first_id).unwrap().clone();
             let mut registry = RuntimeRegistry::default();
-            let mut lnb_ids = LnbIdAllocator::default();
             registry
-                .register_probe_candidate(first.clone(), Some("rail".into()), &mut lnb_ids)
+                .register_probe_candidate(first.clone(), Some("rail".into()))
                 .unwrap();
             assert_eq!(
-                registry.register_probe_candidate(first.clone(), Some("rail".into()), &mut lnb_ids),
+                registry.register_probe_candidate(first.clone(), Some("rail".into())),
                 Err(RegistryCommitError::DuplicateFrontendId { id: first.id })
             );
             let mut entry = first.clone();
@@ -2247,7 +2246,7 @@ mod tests {
             // 同一nodeの異なるレールと、給電endpointのない候補は採番前に拒否する。
             for key in [None, Some("new-rail".into())] {
                 assert_eq!(
-                    registry.register_probe_candidate(entry.clone(), key, &mut lnb_ids),
+                    registry.register_probe_candidate(entry.clone(), key),
                     Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id })
                 );
             }
@@ -2255,7 +2254,7 @@ mod tests {
             assert_eq!(registry.lnb_ids(), [LnbRuntimeId(0)]);
             // 正規の共有レールと別nodeの新規レールの双方を登録できる。
             registry
-                .register_probe_candidate(entry.clone(), Some("rail".into()), &mut lnb_ids)
+                .register_probe_candidate(entry.clone(), Some("rail".into()))
                 .unwrap();
             let old = registry.lnb_for_frontend(first.id).unwrap();
             let shared = registry.lnb_for_frontend(entry.id).unwrap();
@@ -2265,8 +2264,9 @@ mod tests {
             assert_eq!(shared.profile, profile);
             entry.id = FrontendRuntimeId(first_id + 2);
             entry.device_path = path(second_path);
+            entry.capability.exclusive_group_id = first.capability.exclusive_group_id + 1;
             registry
-                .register_probe_candidate(entry.clone(), Some("new-rail".into()), &mut lnb_ids)
+                .register_probe_candidate(entry.clone(), Some("new-rail".into()))
                 .unwrap();
             let new = registry.lnb_for_frontend(entry.id).unwrap();
             assert_eq!(new.id, LnbRuntimeId(2));
@@ -2287,12 +2287,84 @@ mod tests {
                 };
                 let same_node = retained[0] == first_id;
                 assert_eq!(fd(retained[0]) == fd(retained[1]), same_node);
+                let group = |id| {
+                    selected
+                        .frontend(FrontendRuntimeId(id))
+                        .unwrap()
+                        .capability
+                        .exclusive_group_id
+                };
+                assert_eq!(group(retained[0]) == group(retained[1]), same_node);
                 assert_eq!(selected.lnb_physical_key(lnbs[0]), Some("rail"));
                 assert_eq!(
                     selected.lnb_physical_key(lnbs[1]),
                     Some(if same_node { "rail" } else { "new-rail" })
                 );
             }
+
+            // 他の登録簿や再構成後の登録簿へ採番状態を持ち込まず、欠番も詰めない。
+            let mut independent = RuntimeRegistry::default();
+            independent
+                .register_probe_candidate(first.clone(), Some("rail".into()))
+                .unwrap();
+            assert_eq!(independent.lnb_ids(), [LnbRuntimeId(0)]);
+            assert_eq!(
+                registry.lnb_ids(),
+                [LnbRuntimeId(0), LnbRuntimeId(1), LnbRuntimeId(2)]
+            );
+            let mut selected = registry
+                .selected_probe_registry(&[first_id, first_id + 2])
+                .unwrap();
+            let mut next = first.clone();
+            next.id = FrontendRuntimeId(first_id + 3);
+            selected
+                .register_probe_candidate(next, Some("rail".into()))
+                .unwrap();
+            assert_eq!(
+                selected.lnb_ids(),
+                [LnbRuntimeId(0), LnbRuntimeId(2), LnbRuntimeId(3)]
+            );
+            selected.clear_frontends_and_lnbs();
+            selected
+                .register_probe_candidate(first.clone(), Some("rail".into()))
+                .unwrap();
+            assert_eq!(selected.lnb_ids(), [LnbRuntimeId(0)]);
+
+            // 最大IDのみ選抜された登録簿でも、空きに見える低いIDへ戻らない。
+            let max_id = maleicacid_tuner_hal2_common::ANDROID15_TRM_RESOURCE_ID_MAX;
+            let mut max_registry = RuntimeRegistry::default();
+            max_registry.register_frontend(first.clone()).unwrap();
+            let mut max_lnb = registry.lnb_for_frontend(first.id).unwrap().clone();
+            max_lnb.id = LnbRuntimeId(max_id);
+            max_registry.register_lnb(max_lnb, "rail".into()).unwrap();
+            let mut selected_max = max_registry.selected_probe_registry(&[first_id]).unwrap();
+            let mut next = first.clone();
+            next.id = FrontendRuntimeId(first_id + 1);
+            assert_eq!(
+                selected_max.register_probe_candidate(first.clone(), Some("rail".into())),
+                Err(RegistryCommitError::DuplicateFrontendId { id: first.id })
+            );
+            assert_eq!(
+                selected_max.register_probe_candidate(next.clone(), Some("other-rail".into())),
+                Err(RegistryCommitError::InvalidFrontendLnbProfile { id: next.id })
+            );
+            assert_eq!(
+                selected_max.register_probe_candidate(next, Some("rail".into())),
+                Err(RegistryCommitError::RuntimeIdExhausted {
+                    kind: crate::registry::RuntimeRegistryKind::Lnb
+                })
+            );
+            assert_eq!(selected_max.frontend_ids(), [first.id]);
+            assert_eq!(selected_max.lnb_ids(), [LnbRuntimeId(max_id)]);
+            let mut unpowered = entry.clone();
+            unpowered.lnb_profile = None;
+            unpowered.satellite_power_topology =
+                crate::registry::SatellitePowerTopology::ExternalOrShared;
+            selected_max
+                .register_probe_candidate(unpowered, None)
+                .unwrap();
+            assert_eq!(selected_max.frontend_ids(), [first.id, entry.id]);
+            assert_eq!(selected_max.lnb_ids(), [LnbRuntimeId(max_id)]);
 
             // fixtureの個別登録でも同一nodeを別キーへ分割しない。
             let mut alias = first.clone();
