@@ -930,6 +930,17 @@ impl FilterRuntime {
         }
     }
 
+    pub(super) fn reconcile_callback_start_for_rollback(&mut self, current: &Self) -> bool {
+        if self.next_start_id != current.next_start_id {
+            return false;
+        }
+        // 同じ発行済みIDが現行ownerで消費された場合には、古いpendingを戻さない。
+        if current.pending_start_id.is_none() {
+            self.pending_start_id = None;
+        }
+        true
+    }
+
     pub(crate) fn commit_pending_start_id(&mut self, expected_start_id: i32) -> bool {
         if self.callback_start_id() != Some(expected_start_id) {
             return false;

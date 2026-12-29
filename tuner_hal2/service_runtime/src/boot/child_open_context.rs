@@ -690,6 +690,18 @@ impl TunerServiceRuntime {
         {
             return Ok(());
         }
+        if let Some(order) = snapshot.callback_order() {
+            if !order.claim_undelivered_media().map_err(|error| {
+                super::demux_runtime_error_to_hal(
+                    maleicacid_tuner_hal2_demux::DemuxRuntimeError::queue_runtime_error(
+                        snapshot.filter_id(),
+                        error,
+                    ),
+                )
+            })? {
+                return Ok(());
+            }
+        }
         self.release_filter_av_allocation(
             snapshot.filter_id(),
             maleicacid_tuner_hal2_demux::AvHandleReleaseDescriptor::Empty,

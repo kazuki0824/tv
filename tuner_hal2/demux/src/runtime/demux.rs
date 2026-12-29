@@ -1540,7 +1540,7 @@ impl DemuxRuntime {
 
     pub(crate) fn restore(
         &mut self,
-        snapshot: DemuxRuntimeSnapshot,
+        mut snapshot: DemuxRuntimeSnapshot,
     ) -> Result<(), DemuxRuntimeError> {
         // snapshotのgateは現行のArcを共有する。rollbackでは古い索引の複製を戻さず、
         // 現在の保留所有状態から派生索引を再構築する。
@@ -1551,6 +1551,21 @@ impl DemuxRuntime {
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(*filter_id, error))?
             {
                 deferred_callback_filters.insert(*filter_id);
+            }
+        }
+        // 同じ生存Filterの配送確定は外部作用なのでsnapshotで取り消さない。
+        // startId採番まで変化した古い票は別の再設定を含むため復元しない。
+        for (filter_id, saved) in &mut snapshot.filters {
+            if let (Some(current), Some(current_gate), Some(saved_gate)) = (
+                self.filters.get(filter_id),
+                self.filter_producer_gates.get(filter_id),
+                snapshot.filter_producer_gates.get(filter_id),
+            ) {
+                if current_gate.same_owner(saved_gate)
+                    && !saved.reconcile_callback_start_for_rollback(current)
+                {
+                    return Err(DemuxRuntimeError::invalid_state(*filter_id));
+                }
             }
         }
         let mut filter_av_backings = std::mem::take(&mut self.filter_av_backings);
@@ -2726,17 +2741,30 @@ impl DemuxRuntime {
         &self,
         filter_id: i32,
         permit: &mut FilterCallbackPermit,
+        orders: &[&FilterCallbackOrder],
     ) -> Result<bool, DemuxRuntimeError> {
         if !self.filter_callback_delivery_ready(filter_id, permit)? {
             return Ok(false);
         }
-        if !permit
-            .mark_started()
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?
-        {
+        if permit.started() {
             return Err(DemuxRuntimeError::invalid_state(filter_id));
         }
-        Ok(true)
+        permit
+            .mark_started_with_orders(orders)
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
+    }
+
+    /// Binder開始前に失敗したMediaはまだクライアント所有でない。
+    /// startIdや長さ通知は従来どおり後続通知の遮断権限を確定する。
+    pub fn fail_callback_before_call(
+        &self,
+        filter_id: i32,
+        mut permit: FilterCallbackPermit,
+    ) -> Result<bool, DemuxRuntimeError> {
+        if permit.is_media() {
+            return self.filter_callback_delivery_ready(filter_id, &permit);
+        }
+        self.begin_callback_delivery_call(filter_id, &mut permit, &[])
     }
 
     pub fn commit_callback_delivery(

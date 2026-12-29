@@ -931,7 +931,14 @@ impl CallbackKind {
 struct ProjectedCallback {
     revision: u64,
     kind: CallbackKind,
-    deferred: Option<Box<(i32, FilterCallbackEvent)>>,
+    deferred: Option<Box<DeferredCallback>>,
+}
+
+#[derive(Debug)]
+struct DeferredCallback {
+    filter_id: i32,
+    event: FilterCallbackEvent,
+    media_terminal: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug)]
@@ -972,7 +979,12 @@ impl GateData {
             let Some(deferred) = callback.deferred.take() else {
                 return true;
             };
-            if let (filter_id, FilterCallbackEvent::Media(descriptor)) = *deferred {
+            if let DeferredCallback {
+                filter_id,
+                event: FilterCallbackEvent::Media(descriptor),
+                ..
+            } = *deferred
+            {
                 events.push(PipelineGeneratedEvent::AvMedia {
                     filter_id,
                     descriptor,
@@ -1184,6 +1196,8 @@ struct CallbackOrderKey {
     generation: u64,
     sequence: u64,
     revision: u64,
+    // Mediaだけは配送開始か未配送回収の一方が成立した事実を、順序票退役後も保持する。
+    media_terminal: Option<Arc<AtomicBool>>,
 }
 impl Drop for CallbackOrderKey {
     fn drop(&mut self) {
@@ -1232,6 +1246,31 @@ impl FilterCallbackOrder {
     pub fn event(&self) -> &FilterCallbackEvent {
         &self.event
     }
+    /// Mediaの未配送回収を一度だけ確定し、同じ票からの配送開始を遮断する。
+    /// flushで古い世代になった未配送票も回収できる。
+    pub fn claim_undelivered_media(&self) -> Result<bool, QueueRuntimeError> {
+        let Some(terminal) = &self.key.media_terminal else {
+            return Ok(false);
+        };
+        let mut data = self.key.gate.lock_data()?;
+        if terminal.swap(true, Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if data.filter_delivery_generation == self.key.generation
+            && data
+                .projected_callback_orders
+                .get(&self.key.sequence)
+                .is_some_and(|entry| {
+                    entry.revision == self.key.revision && entry.deferred.is_none()
+                })
+        {
+            data.projected_callback_orders.remove(&self.key.sequence);
+        }
+        drop(data);
+        self.key.gate.drained.notify_all();
+        Ok(true)
+    }
+
     pub fn immediately_precedes(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.key.gate, &other.key.gate)
             && self.key.generation == other.key.generation
@@ -1291,6 +1330,7 @@ pub struct FilterCallbackAdmission {
     start_id: Option<i32>,
     order: u64,
     revision: u64,
+    media_terminal: Option<Arc<AtomicBool>>,
 }
 
 /// Binder配送中の一回性権限。producer permitではなく、drainは完了を待たない。
@@ -1302,6 +1342,7 @@ pub struct FilterCallbackPermit {
     order: u64,
     revision: u64,
     kind: CallbackKind,
+    media_terminal: Option<Arc<AtomicBool>>,
     started: bool,
     committed: bool,
 }
@@ -1343,6 +1384,7 @@ impl FilterCallbackAdmission {
                     order: self.order,
                     revision: self.revision,
                     kind,
+                    media_terminal: self.media_terminal,
                     started: false,
                     committed: false,
                 }));
@@ -1361,7 +1403,15 @@ impl FilterCallbackPermit {
         self.start_id
     }
 
+    #[cfg(test)]
     pub(super) fn mark_started(&mut self) -> Result<bool, QueueRuntimeError> {
+        self.mark_started_with_orders(&[])
+    }
+
+    pub(super) fn mark_started_with_orders(
+        &mut self,
+        orders: &[&FilterCallbackOrder],
+    ) -> Result<bool, QueueRuntimeError> {
         if self.started {
             return Ok(false);
         }
@@ -1372,8 +1422,46 @@ impl FilterCallbackPermit {
         {
             return Ok(false);
         }
+        // 変換で未配送回収した票がある場合、残る通知の正規の先頭から再受理する。
+        if !orders.is_empty() {
+            if self.start_id.is_some() {
+                return Ok(false);
+            }
+            let mut previous = None;
+            for order in orders {
+                let key = &order.key;
+                if !Arc::ptr_eq(&self.inner, &key.gate)
+                    || key.generation != self.delivery_generation
+                    || previous.map_or(
+                        key.sequence != self.order || key.revision != self.revision,
+                        |sequence: u64| sequence.checked_add(1) != Some(key.sequence),
+                    )
+                    || data
+                        .current_callback(key.generation, key.sequence, key.revision)
+                        .is_none()
+                    || key
+                        .media_terminal
+                        .as_ref()
+                        .is_some_and(|terminal| terminal.load(Ordering::Relaxed))
+                {
+                    return Ok(false);
+                }
+                previous = Some(key.sequence);
+            }
+        }
         if self.start_id.is_none() {
+            if let Some(terminal) = &self.media_terminal {
+                if terminal.swap(true, Ordering::Relaxed) {
+                    return Ok(false);
+                }
+            }
             data.projected_callback_orders.remove(&self.order);
+            for order in orders.iter().skip(1) {
+                if let Some(terminal) = &order.key.media_terminal {
+                    terminal.store(true, Ordering::Relaxed);
+                }
+                data.projected_callback_orders.remove(&order.key.sequence);
+            }
         }
         self.started = true;
         Ok(true)
@@ -1381,6 +1469,10 @@ impl FilterCallbackPermit {
 
     pub(super) fn mark_committed(&mut self) {
         self.committed = true;
+    }
+
+    pub(super) fn is_media(&self) -> bool {
+        self.media_terminal.is_some()
     }
 
     pub(super) fn started(&self) -> bool {
@@ -1492,6 +1584,7 @@ impl FilterProducerDrainGate {
             start_id: None,
             order: order.key.sequence,
             revision: order.key.revision,
+            media_terminal: order.key.media_terminal.clone(),
         })
     }
     pub(crate) fn callback_start_admission(
@@ -1504,6 +1597,7 @@ impl FilterProducerDrainGate {
             start_id: Some(start.start_id),
             order: start.sequence,
             revision: start.revision,
+            media_terminal: None,
         })
     }
     fn start_callback_receipt(
@@ -1603,7 +1697,11 @@ impl FilterProducerDrainGate {
             filter_id,
             event,
         } = order;
-        entry.deferred = Some(Box::new((filter_id, event)));
+        entry.deferred = Some(Box::new(DeferredCallback {
+            filter_id,
+            event,
+            media_terminal: key.media_terminal.clone(),
+        }));
         drop(data);
         // 旧revisionのDropが待機者を一度起こす。移管先の順序票は退役させない。
         drop(key);
@@ -1643,13 +1741,18 @@ impl FilterProducerDrainGate {
         // 遮断済み通知も既存の配送回収処理でMediaを解放できるよう一度返す。
         for (sequence, entry) in &mut data.projected_callback_orders {
             if let Some(deferred) = entry.deferred.take() {
-                let (filter_id, event) = *deferred;
+                let DeferredCallback {
+                    filter_id,
+                    event,
+                    media_terminal,
+                } = *deferred;
                 orders.push(FilterCallbackOrder {
                     key: CallbackOrderKey {
                         gate: Arc::clone(&self.inner),
                         generation,
                         sequence: *sequence,
                         revision: entry.revision,
+                        media_terminal,
                     },
                     filter_id,
                     event,
@@ -1657,6 +1760,10 @@ impl FilterProducerDrainGate {
             }
         }
         Ok(orders)
+    }
+
+    pub(super) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub(crate) fn owns_callback_permit(&self, permit: &FilterCallbackPermit) -> bool {
@@ -1718,6 +1825,8 @@ impl FilterProducerDrainGate {
                 generation: data.filter_delivery_generation,
                 sequence,
                 revision: 0,
+                media_terminal: matches!(&event, FilterCallbackEvent::Media(_))
+                    .then(|| Arc::new(AtomicBool::new(false))),
             },
             filter_id,
             event,

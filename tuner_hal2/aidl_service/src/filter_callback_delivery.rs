@@ -476,14 +476,13 @@ fn retry_current_callback_batch(
 // 並行configureで置換された通常通知は配送計画を再評価する。
 fn fail_before_callback_call(
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
-    mut permit: maleicacid_tuner_hal2_service_runtime::FilterCallbackDeliveryPermit,
+    permit: maleicacid_tuner_hal2_service_runtime::FilterCallbackDeliveryPermit,
     batch: &mut Vec<FilterEventDeliverySnapshot>,
     pending: &mut VecDeque<FilterEventDeliverySnapshot>,
 ) -> Result<bool, HalError> {
     let begun =
         TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback failure authority")?
-            .begin_filter_callback_delivery_call(&mut permit)?;
-    drop(permit);
+            .fail_filter_callback_before_call(permit)?;
     if begun {
         Ok(false)
     } else {
@@ -665,7 +664,13 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             // artifact取得とevent変換の間にflush等が確定しても旧eventを開始しない。
             let ready =
                 TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback開始直前")
-                    .and_then(|service| service.begin_filter_callback_delivery_call(&mut permit));
+                    .and_then(|service| match batch.first() {
+                        Some(first) if first.has_callback_order() => {
+                            service.begin_filter_callback_batch_call(&mut permit, &batch)
+                        }
+                        Some(_) => service.begin_filter_callback_delivery_call(&mut permit),
+                        None => Ok(false),
+                    });
             match ready {
                 Ok(true) => {}
                 Ok(false) => {

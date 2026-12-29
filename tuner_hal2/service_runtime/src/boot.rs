@@ -1451,7 +1451,60 @@ impl TunerServiceRuntime {
             return Ok(false);
         };
         demux
-            .begin_callback_delivery_call(permit.filter_id, &mut permit.gate)
+            .begin_callback_delivery_call(permit.filter_id, &mut permit.gate, &[])
+            .map_err(demux_runtime_error_to_hal)
+    }
+
+    /// 同一Filterの通常通知を一回のBinder呼出しで送る場合、全票を同じ開始確定に含める。
+    pub fn begin_filter_callback_batch_call(
+        &self,
+        permit: &mut FilterCallbackDeliveryPermit,
+        batch: &[FilterEventDeliverySnapshot],
+    ) -> Result<bool, HalError> {
+        let Some(demux) = self.filter_callback_delivery_demux(permit)? else {
+            return Ok(false);
+        };
+        if batch.iter().any(|snapshot| {
+            snapshot.object_id != permit.object_id
+                || snapshot.generation != permit.object_generation
+                || snapshot.filter_id != permit.filter_id
+        }) {
+            return Ok(false);
+        }
+        if let [snapshot] = batch {
+            let Some(order) = snapshot.callback_order() else {
+                return Ok(false);
+            };
+            return demux
+                .begin_callback_delivery_call(
+                    permit.filter_id,
+                    &mut permit.gate,
+                    std::slice::from_ref(&order),
+                )
+                .map_err(demux_runtime_error_to_hal);
+        }
+        let orders: Option<Vec<_>> = batch
+            .iter()
+            .map(FilterEventDeliverySnapshot::callback_order)
+            .collect();
+        match orders {
+            Some(orders) if !orders.is_empty() => demux
+                .begin_callback_delivery_call(permit.filter_id, &mut permit.gate, &orders)
+                .map_err(demux_runtime_error_to_hal),
+            _ => Ok(false),
+        }
+    }
+
+    /// 実Binder呼出し前の失敗は未配送Mediaの回収を妨げない。
+    pub fn fail_filter_callback_before_call(
+        &self,
+        permit: FilterCallbackDeliveryPermit,
+    ) -> Result<bool, HalError> {
+        let Some(demux) = self.filter_callback_delivery_demux(&permit)? else {
+            return Ok(false);
+        };
+        demux
+            .fail_callback_before_call(permit.filter_id, permit.gate)
             .map_err(demux_runtime_error_to_hal)
     }
 
@@ -2270,6 +2323,525 @@ mod raw_filter_event_projection_tests {
                 s.filter_id == filter_id && s.event().clone() == FilterEventDelivery::StartId(id)
             })
             .unwrap()
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn media_callback_transfer_and_discard_are_mutually_exclusive() {
+        use crate::queue_cleanup_use_case::QueueCleanupUseCase;
+        use maleicacid_tuner_hal2_demux::{AvHandleReleaseDescriptor, AvSettings};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Mode {
+            DiscardBeforeAdmission,
+            SingleCommitted,
+            BatchCommitted,
+            FlushBeforeAdmission,
+            FlushAfterBegin,
+            Deferred,
+            PrecallFailure,
+            DiscardAfterAdmission,
+            FirstConversionFailure,
+            MiddleConversionFailure,
+        }
+        for playback in [false, true] {
+            for depth in 0..=1 {
+                for mode in [
+                    Mode::DiscardBeforeAdmission,
+                    Mode::SingleCommitted,
+                    Mode::BatchCommitted,
+                    Mode::FlushBeforeAdmission,
+                    Mode::FlushAfterBegin,
+                    Mode::Deferred,
+                    Mode::PrecallFailure,
+                    Mode::DiscardAfterAdmission,
+                    Mode::FirstConversionFailure,
+                    Mode::MiddleConversionFailure,
+                ] {
+                    let config = FilterConfig {
+                        open_type: FilterOpenType::TsAudio,
+                        tpid: 0x100,
+                        kind: FilterConfigKind::TsAv(AvSettings {
+                            is_passthrough: false,
+                            is_secure_memory: false,
+                        }),
+                    };
+                    let (mut service, demux_id, filter_id) =
+                        configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+                    attach_test_raw_chain(&mut service, demux_id, filter_id, config.tpid, depth);
+                    let dvr = playback.then(|| open_callback_test_playback(&mut service, demux_id));
+                    let runtime = Arc::new(Mutex::new(service));
+                    // 48kHz AAC-LCの13byte ADTSを4個、PTS=90000の同じPESへ格納する。
+                    let mut pes = vec![0, 0, 1, 0xc0, 0, 60, 0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21];
+                    for _ in 0..4 {
+                        pes.extend_from_slice(&[
+                            0xff, 0xf8, 0x4c, 0x80, 1, 0xa0, 0, 0, 0, 1, 2, 3, 4,
+                        ]);
+                    }
+                    let mut media: Vec<_> = callback_test_payload(&runtime, demux_id, dvr, 0, &pes)
+                        .into_iter()
+                        .filter(|s| {
+                            s.filter_id == filter_id
+                                && matches!(s.event(), FilterEventDelivery::Media(_))
+                        })
+                        .collect();
+                    assert!(
+                        media.len() >= 2,
+                        "playback={playback} depth={depth} mode={mode:?}"
+                    );
+                    let ids: Vec<_> = media
+                        .iter()
+                        .filter_map(|s| {
+                            if let FilterEventDelivery::Media(e) = s.event() {
+                                Some(e.data_id.0)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    let client_owned = matches!(
+                        mode,
+                        Mode::SingleCommitted
+                            | Mode::BatchCommitted
+                            | Mode::FlushAfterBegin
+                            | Mode::Deferred
+                            | Mode::FirstConversionFailure
+                            | Mode::MiddleConversionFailure
+                    );
+                    let mut failed_id = None;
+                    match mode {
+                        Mode::DiscardBeforeAdmission => {
+                            // 破棄を先に確定した同じsnapshotから配送を開始できない。
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .discard_undelivered_filter_media(&media[0])
+                                .unwrap();
+                            assert!(TunerServiceRuntime::begin_filter_callback_delivery(
+                                &runtime, &media[0]
+                            )
+                            .unwrap()
+                            .is_none());
+                            for event in &media {
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .discard_undelivered_filter_media(event)
+                                    .unwrap();
+                            }
+                        }
+                        Mode::SingleCommitted | Mode::BatchCommitted | Mode::FlushAfterBegin => {
+                            // 1件ずつと実際のバッチの両入口で所有権を確定する。
+                            if !matches!(mode, Mode::SingleCommitted) {
+                                let mut permit =
+                                    TunerServiceRuntime::begin_filter_callback_delivery(
+                                        &runtime, &media[0],
+                                    )
+                                    .unwrap()
+                                    .unwrap();
+                                assert!(runtime
+                                    .lock()
+                                    .unwrap()
+                                    .begin_filter_callback_batch_call(&mut permit, &media)
+                                    .unwrap());
+                                if matches!(mode, Mode::FlushAfterBegin) {
+                                    QueueCleanupUseCase::filter(
+                                        &mut runtime.lock().unwrap(),
+                                        filter_id,
+                                    )
+                                    .execute()
+                                    .unwrap();
+                                    for event in &media {
+                                        runtime
+                                            .lock()
+                                            .unwrap()
+                                            .discard_undelivered_filter_media(event)
+                                            .unwrap();
+                                    }
+                                }
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .commit_filter_callback_delivery(permit)
+                                    .unwrap();
+                            } else {
+                                for event in &media {
+                                    complete_callback_for_test(&runtime, event);
+                                }
+                            }
+                            for event in media.drain(..) {
+                                // 確定済みの古いsnapshotを保留へ渡しても所有中のAVを回収しない。
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .defer_filter_callback_snapshot(event)
+                                    .unwrap();
+                            }
+                        }
+                        Mode::FlushBeforeAdmission => {
+                            QueueCleanupUseCase::filter(&mut runtime.lock().unwrap(), filter_id)
+                                .execute()
+                                .unwrap();
+                            for event in media.drain(..) {
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .defer_filter_callback_snapshot(event)
+                                    .unwrap();
+                            }
+                        }
+                        Mode::Deferred => {
+                            // 正常な保留移管・再投影でも同じ回収権限を使用する。
+                            {
+                                let mut service = runtime.lock().unwrap();
+                                service.transact_stop_filter_runtime(filter_id).unwrap();
+                                service
+                                    .configure_filter_runtime_request(filter_id, config.clone())
+                                    .unwrap();
+                                for event in media.drain(..) {
+                                    service.defer_filter_callback_snapshot(event).unwrap();
+                                }
+                                service.start_filter_runtime(filter_id).unwrap();
+                            }
+                            let (ready, _) = runtime
+                                .lock()
+                                .unwrap()
+                                .poll_filter_delay_delivery()
+                                .unwrap();
+                            let start = start_id_snapshot(&ready, filter_id, 1);
+                            complete_callback_for_test(&runtime, start);
+                            media = ready
+                                .into_iter()
+                                .filter(|s| matches!(s.event(), FilterEventDelivery::Media(_)))
+                                .collect();
+                            assert_eq!(media.len(), ids.len());
+                            let mut permit = TunerServiceRuntime::begin_filter_callback_delivery(
+                                &runtime, &media[0],
+                            )
+                            .unwrap()
+                            .unwrap();
+                            assert!(runtime
+                                .lock()
+                                .unwrap()
+                                .begin_filter_callback_batch_call(&mut permit, &media)
+                                .unwrap());
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .commit_filter_callback_delivery(permit)
+                                .unwrap();
+                            for event in &media {
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .discard_undelivered_filter_media(event)
+                                    .unwrap();
+                            }
+                        }
+                        Mode::PrecallFailure | Mode::DiscardAfterAdmission => {
+                            let mut permit = TunerServiceRuntime::begin_filter_callback_delivery(
+                                &runtime, &media[0],
+                            )
+                            .unwrap()
+                            .unwrap();
+                            if matches!(mode, Mode::PrecallFailure) {
+                                // Binder開始前の変換等の失敗であれば引き続き回収できる。
+                                assert!(runtime
+                                    .lock()
+                                    .unwrap()
+                                    .fail_filter_callback_before_call(permit)
+                                    .unwrap());
+                            } else {
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .discard_undelivered_filter_media(&media[0])
+                                    .unwrap();
+                                assert!(!runtime
+                                    .lock()
+                                    .unwrap()
+                                    .begin_filter_callback_delivery_call(&mut permit)
+                                    .unwrap());
+                                drop(permit);
+                            }
+                            for event in &media {
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .discard_undelivered_filter_media(event)
+                                    .unwrap();
+                            }
+                        }
+                        Mode::FirstConversionFailure | Mode::MiddleConversionFailure => {
+                            // AIDL変換で失敗した通知だけを回収して除く。先頭票の受理はまだ未開始。
+                            assert!(media.len() >= 3);
+                            let mut permit = TunerServiceRuntime::begin_filter_callback_delivery(
+                                &runtime, &media[0],
+                            )
+                            .unwrap()
+                            .unwrap();
+                            let failed = media
+                                .remove(usize::from(matches!(mode, Mode::MiddleConversionFailure)));
+                            if let FilterEventDelivery::Media(event) = failed.event() {
+                                failed_id = Some(event.data_id.0);
+                            }
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .discard_undelivered_filter_media(&failed)
+                                .unwrap();
+                            drop(failed);
+                            // 旧受理の先頭違いまたは連続性の穴を、開始確定前に検出する。
+                            assert!(!runtime
+                                .lock()
+                                .unwrap()
+                                .begin_filter_callback_batch_call(&mut permit, &media)
+                                .unwrap());
+                            drop(permit);
+                            assert!(matches!(
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .plan_filter_callback_dispatch(&media[0])
+                                    .unwrap(),
+                                FilterCallbackDispatchPlan::Ready
+                            ));
+                            // retryは残る通知を投影順に戻す。AIDLの次のbatch抽出は連続する票だけをまとめる。
+                            while !media.is_empty() {
+                                let count = 1 + media
+                                    .windows(2)
+                                    .take_while(|pair| pair[0].immediately_precedes(&pair[1]))
+                                    .count();
+                                let batch: Vec<_> = media.drain(..count).collect();
+                                let mut retry =
+                                    TunerServiceRuntime::begin_filter_callback_delivery(
+                                        &runtime, &batch[0],
+                                    )
+                                    .unwrap()
+                                    .unwrap();
+                                assert!(runtime
+                                    .lock()
+                                    .unwrap()
+                                    .begin_filter_callback_batch_call(&mut retry, &batch)
+                                    .unwrap());
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .commit_filter_callback_delivery(retry)
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    for id in ids {
+                        let result = runtime
+                            .lock()
+                            .unwrap()
+                            .release_filter_av_handle_for_any_lifecycle(
+                                AidlObjectId(20_000 + i64::from(filter_id)),
+                                AidlObjectGeneration(1),
+                                AvHandleReleaseDescriptor::Empty,
+                                id,
+                            );
+                        assert_eq!(result.is_ok(), client_owned && failed_id != Some(id), "playback={playback} depth={depth} mode={mode:?} id={id} result={result:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn rollback_preserves_committed_start_id_for_same_live_filter() {
+        use maleicacid_tuner_hal2_demux::{
+            DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest,
+            DemuxRuntimeRollbackTokenPrepareRequest,
+        };
+        #[derive(Clone, Copy, Debug)]
+        enum RollbackControl {
+            RestoreBeforeCommit,
+            RestoreAfterCommit,
+            CommitAfterDelivery,
+            StaleAfterNewConfigure,
+        }
+        for playback in [false, true] {
+            for depth in 0..=1 {
+                for section in [false, true] {
+                    for prepare_after_begin in [false, true] {
+                        for disposition in [
+                            RollbackControl::RestoreBeforeCommit,
+                            RollbackControl::RestoreAfterCommit,
+                            RollbackControl::CommitAfterDelivery,
+                            RollbackControl::StaleAfterNewConfigure,
+                        ] {
+                            let config = callback_test_config(section, false);
+                            let (mut service, demux_id, filter_id) = configured_raw_filter(
+                                config.open_type,
+                                config.tpid,
+                                config.kind.clone(),
+                            );
+                            attach_test_raw_chain(
+                                &mut service,
+                                demux_id,
+                                filter_id,
+                                config.tpid,
+                                depth,
+                            );
+                            restart_callback_test_filter(&mut service, filter_id, &config);
+                            let dvr = playback
+                                .then(|| open_callback_test_playback(&mut service, demux_id));
+                            let runtime = Arc::new(Mutex::new(service));
+                            let (data, _) = callback_test_data(section, false);
+                            let receipts = callback_test_payload(&runtime, demux_id, dvr, 0, &data);
+                            let start = start_id_snapshot(&receipts, filter_id, 1);
+                            let ordinary = receipts
+                                .iter()
+                                .find(|s| {
+                                    matches!(
+                                        s.event(),
+                                        FilterEventDelivery::Pes { .. }
+                                            | FilterEventDelivery::Section { .. }
+                                    )
+                                })
+                                .unwrap();
+                            let prepare = || {
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .registry
+                                    .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                                    .unwrap()
+                                    .rollback_token_from_typed_request(
+                                        DemuxRuntimeRollbackTokenPrepareRequest::new(demux_id),
+                                    )
+                                    .unwrap()
+                            };
+                            let mut token = (!prepare_after_begin).then(prepare);
+                            let mut permit = TunerServiceRuntime::begin_filter_callback_delivery(
+                                &runtime, start,
+                            )
+                            .unwrap()
+                            .unwrap();
+                            assert!(runtime
+                                .lock()
+                                .unwrap()
+                                .begin_filter_callback_delivery_call(&mut permit)
+                                .unwrap());
+                            if prepare_after_begin {
+                                token = Some(prepare());
+                            }
+                            if !matches!(disposition, RollbackControl::RestoreBeforeCommit) {
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .commit_filter_callback_delivery(permit)
+                                    .unwrap();
+                            } else {
+                                // 確定より前に復元した場合、同じ開始済みIDはまだpendingである。
+                                let mut service = runtime.lock().unwrap();
+                                let demux = service
+                                    .registry
+                                    .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                                    .unwrap();
+                                demux
+                                    .restore_from_rollback_request(
+                                        DemuxRuntimeRollbackRestoreRequest::new(
+                                            token.take().unwrap(),
+                                        ),
+                                    )
+                                    .unwrap();
+                                assert_eq!(
+                                    demux.pending_filter_start_id(filter_id).unwrap(),
+                                    Some(1)
+                                );
+                                service.commit_filter_callback_delivery(permit).unwrap();
+                            }
+                            if matches!(disposition, RollbackControl::StaleAfterNewConfigure) {
+                                complete_callback_for_test(&runtime, ordinary);
+                                restart_callback_test_filter(
+                                    &mut runtime.lock().unwrap(),
+                                    filter_id,
+                                    &config,
+                                );
+                                let mut service = runtime.lock().unwrap();
+                                let demux = service
+                                    .registry
+                                    .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                                    .unwrap();
+                                assert!(demux
+                                    .restore_from_rollback_request(
+                                        DemuxRuntimeRollbackRestoreRequest::new(
+                                            token.take().unwrap()
+                                        )
+                                    )
+                                    .is_err());
+                                assert_eq!(
+                                    demux.pending_filter_start_id(filter_id).unwrap(),
+                                    Some(2)
+                                );
+                                drop(service);
+                                let (fresh, _) = callback_test_data(section, true);
+                                let after =
+                                    callback_test_payload(&runtime, demux_id, dvr, 1, &fresh);
+                                assert_eq!(
+                                    start_id_snapshot(&after, filter_id, 2).event(),
+                                    &FilterEventDelivery::StartId(2)
+                                );
+                                continue;
+                            }
+                            {
+                                let mut service = runtime.lock().unwrap();
+                                let demux = service
+                                    .registry
+                                    .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                                    .unwrap();
+                                if let Some(token) = token {
+                                    if matches!(disposition, RollbackControl::RestoreAfterCommit) {
+                                        demux
+                                            .restore_from_rollback_request(
+                                                DemuxRuntimeRollbackRestoreRequest::new(token),
+                                            )
+                                            .unwrap();
+                                    } else {
+                                        demux
+                                            .commit_rollback_request(
+                                                DemuxRuntimeRollbackCommitRequest::new(token),
+                                            )
+                                            .unwrap();
+                                    }
+                                }
+                                assert_eq!(demux.pending_filter_start_id(filter_id).unwrap(), None, "playback={playback} depth={depth} section={section} phase={prepare_after_begin} disposition={disposition:?}");
+                                assert!(demux
+                                    .project_filter_callback_start(
+                                        ordinary.callback_order().unwrap()
+                                    )
+                                    .unwrap()
+                                    .is_none());
+                            }
+                            assert!(matches!(
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .plan_filter_callback_dispatch(ordinary)
+                                    .unwrap(),
+                                FilterCallbackDispatchPlan::Ready
+                            ));
+                            complete_callback_for_test(&runtime, ordinary);
+                            restart_callback_test_filter(
+                                &mut runtime.lock().unwrap(),
+                                filter_id,
+                                &config,
+                            );
+                            let (fresh, _) = callback_test_data(section, true);
+                            let after = callback_test_payload(&runtime, demux_id, dvr, 1, &fresh);
+                            assert_eq!(
+                                start_id_snapshot(&after, filter_id, 2).event(),
+                                &FilterEventDelivery::StartId(2)
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "test-playback-fmq")]
