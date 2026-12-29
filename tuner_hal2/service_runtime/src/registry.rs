@@ -1202,6 +1202,8 @@ impl RuntimeRegistry {
     }
 
     /// Frontendの正規操作経路だけが発行する変更票を消費する。
+    // packet-pathの独立試験crateはFrontend操作ownerを含まないため、変更入口を公開しない。
+    #[cfg(not(all(test, feature = "packet-path-test")))]
     pub(crate) fn apply_fixed_power_release_update(
         &mut self,
         update: crate::frontend_ops::FixedPowerReleaseUpdate,
