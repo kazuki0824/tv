@@ -26,6 +26,9 @@ use maleicacid_tuner_hal2_lnb::{
     FixedPowerLeaseRelease,
 };
 
+mod fixed_power_release_update;
+pub(crate) use fixed_power_release_update::{FixedPowerReleaseAction, FixedPowerReleaseUpdate};
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static FIXED_POWER_AFTER_BEGIN_SETTLEMENT: std::cell::RefCell<
@@ -225,38 +228,6 @@ pub(crate) struct CommittedScanContinuation {
     generation: u64,
     lease: Option<FixedPowerLeaseIdentity>,
     inherited_release: bool,
-}
-
-/// 解放証跡の変更票は正規のFrontend操作確定経路だけが発行する。
-/// enum（操作内容）や読み取り用証跡だけではregistryを変更できない。
-#[must_use]
-pub(crate) struct FixedPowerReleaseUpdate {
-    id: FrontendRuntimeId,
-    lease: FixedPowerLeaseIdentity,
-    generation: u64,
-    action: FixedPowerReleaseAction,
-}
-
-pub(crate) enum FixedPowerReleaseAction {
-    Terminal,
-    Continuation,
-    DeferRecovery,
-    AdvanceContinuation { previous_generation: u64 },
-    Claim(crate::registry::FixedPowerReleaseEvidence),
-    AttemptRecovery,
-}
-
-impl FixedPowerReleaseUpdate {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        FrontendRuntimeId,
-        FixedPowerLeaseIdentity,
-        u64,
-        FixedPowerReleaseAction,
-    ) {
-        (self.id, self.lease, self.generation, self.action)
-    }
 }
 
 // 呼び出しは終端受理・継続確定・物理gate内の開始/解除に限定する。

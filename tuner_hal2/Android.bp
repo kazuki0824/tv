@@ -223,6 +223,7 @@ rust_defaults {
         "service_runtime/src/descrambler_key_table.rs",
         "service_runtime/src/descrambler_session.rs",
         "service_runtime/src/frontend_ops.rs",
+        "service_runtime/src/frontend_ops/fixed_power_release_update.rs",
         "service_runtime/src/boot/packet_ops.rs",
         "service_runtime/src/root_object_ops.rs",
         "service_runtime/src/root_method_txn.rs",
@@ -604,6 +605,7 @@ rust_test {
         "service_runtime/src/descrambler_key_table.rs",
         "service_runtime/src/descrambler_session.rs",
         "service_runtime/src/frontend_ops.rs",
+        "service_runtime/src/frontend_ops/fixed_power_release_update.rs",
         "service_runtime/src/boot/packet_ops.rs",
         "service_runtime/src/root_object_ops.rs",
         "service_runtime/src/root_method_txn.rs",
@@ -671,6 +673,7 @@ rust_test {
     crate_root: "service_runtime/src/packet_path_host_tests.rs",
     srcs: [
         "service_runtime/src/packet_path_host_tests.rs",
+        "service_runtime/src/frontend_ops/fixed_power_release_update.rs",
         "service_runtime/src/descrambler_key_table.rs",
         "service_runtime/src/descrambler_session.rs",
         "service_runtime/src/diagnostics.rs",
@@ -678,7 +681,6 @@ rust_test {
         "service_runtime/src/registry.rs",
     ],
     edition: "2021",
-    features: ["packet-path-test"],
     rustlibs: [
         "libmaleicacid_tuner_hal2_common",
         "libmaleicacid_tuner_hal2_domain_request",

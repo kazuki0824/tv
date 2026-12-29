@@ -1202,8 +1202,7 @@ impl RuntimeRegistry {
     }
 
     /// Frontendの正規操作経路だけが発行する変更票を消費する。
-    // packet-pathの独立試験crateはFrontend操作ownerを含まないため、変更入口を公開しない。
-    #[cfg(not(all(test, feature = "packet-path-test")))]
+    // packet-pathの独立試験crateも同じ変更票の型を使用するが、発行元の操作ownerは含まない。
     pub(crate) fn apply_fixed_power_release_update(
         &mut self,
         update: crate::frontend_ops::FixedPowerReleaseUpdate,
@@ -1231,15 +1230,32 @@ impl RuntimeRegistry {
             FixedPowerReleaseAction::AdvanceContinuation {
                 previous_generation,
             } => {
-                let proof = state.evidence.as_mut()?;
-                if proof.generation != previous_generation || generation <= previous_generation {
+                if generation <= previous_generation {
                     return None;
                 }
-                // 新規の給電を取得しない継続は未試行・試行済みの両方を承継する。
-                // 試行済みの記録は解放権限ではなく、失敗した別の開始要求からの再試行も防止する。
-                proof.generation = generation;
-                proof.continuation = true;
-                Some(proof.clone())
+                if let Some(proof) = state.evidence.as_mut() {
+                    if proof.generation != previous_generation {
+                        return None;
+                    }
+                    // 新規の給電を取得しない継続は未試行・試行済みの両方を承継する。
+                    proof.generation = generation;
+                    proof.continuation = true;
+                    return Some(proof.clone());
+                }
+                // 旧scanの回収後、別の開始要求だけが取得した新しいleaseには旧証跡がない。
+                // 現世代を進める継続は物理探索なしで確定済みなので、その取得寿命の
+                // 解放を継続側が所有する。開始票が残る場合も既存の解放延期を用いる。
+                if state.acquired_after != Some(previous_generation) {
+                    return None;
+                }
+                let proof = FixedPowerReleaseEvidence {
+                    lease,
+                    generation,
+                    continuation: true,
+                    attempted: false,
+                };
+                state.evidence = Some(proof.clone());
+                Some(proof)
             }
             FixedPowerReleaseAction::Claim(proof) => {
                 if begin_pending

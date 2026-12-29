@@ -6521,9 +6521,19 @@ fn finish_committed_scan_replacement(
             transition.object_generation,
             frontend_id,
         )?;
-        let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
-        if snapshot.generation > generation && snapshot.live_reader_descriptor.is_none() {
-            let stopped_generation = snapshot.generation;
+        let current = guard
+            .registry()
+            .frontend_runtime(FrontendRuntimeId(frontend_id))
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing while completing scan replacement",
+                )
+            })?;
+        let current_generation = current.generation();
+        let has_reader = current.live_reader_descriptor().is_some();
+        if current_generation > generation && !has_reader {
+            let stopped_generation = current_generation;
             drop(guard);
             let primary = HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -6544,7 +6554,7 @@ fn finish_committed_scan_replacement(
                 },
             );
         }
-        if snapshot.generation != generation || snapshot.live_reader_descriptor.is_some() {
+        if current_generation != generation || has_reader {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "frontend scan fence changed before old worker exit",
@@ -12097,21 +12107,21 @@ mod scan_contract_tests {
 
     #[test]
     fn fixed_power_release_follows_locked_scan_before_begin_settlement() {
-        verify_fixed_power_release_follows_locked_scan(false, false, None);
+        verify_fixed_power_release_follows_locked_scan(false, false, None, None);
     }
 
     #[test]
     fn fixed_power_release_follows_locked_scan_after_begin_settlement() {
-        verify_fixed_power_release_follows_locked_scan(true, false, None);
+        verify_fixed_power_release_follows_locked_scan(true, false, None, None);
     }
 
     #[test]
     fn fixed_power_release_follows_nested_locked_scan() {
-        verify_fixed_power_release_follows_locked_scan(false, true, None);
+        verify_fixed_power_release_follows_locked_scan(false, true, None, None);
     }
 
     #[derive(Clone, Copy, Debug)]
-    enum RejectedOffContinuation {
+    enum FixedPowerContinuationOrder {
         BeforeSettlement,
         AfterSettlement,
         NoContinuation,
@@ -12120,18 +12130,35 @@ mod scan_contract_tests {
     #[test]
     fn rejected_fixed_power_off_is_not_retried_by_unrelated_busy_rollback() {
         for order in [
-            RejectedOffContinuation::NoContinuation,
-            RejectedOffContinuation::AfterSettlement,
-            RejectedOffContinuation::BeforeSettlement,
+            FixedPowerContinuationOrder::NoContinuation,
+            FixedPowerContinuationOrder::AfterSettlement,
+            FixedPowerContinuationOrder::BeforeSettlement,
         ] {
-            verify_fixed_power_release_follows_locked_scan(false, false, Some(order));
+            verify_fixed_power_release_follows_locked_scan(false, false, Some(order), None);
+        }
+    }
+
+    #[test]
+    fn newly_acquired_fixed_power_is_rolled_back_by_busy_begin_across_scan_continuation() {
+        for order in [
+            FixedPowerContinuationOrder::BeforeSettlement,
+            FixedPowerContinuationOrder::AfterSettlement,
+            FixedPowerContinuationOrder::NoContinuation,
+        ] {
+            verify_fixed_power_release_follows_locked_scan(
+                matches!(order, FixedPowerContinuationOrder::AfterSettlement),
+                false,
+                None,
+                Some(order),
+            );
         }
     }
 
     fn verify_fixed_power_release_follows_locked_scan(
         already_settled: bool,
         nested: bool,
-        prior_rejected: Option<RejectedOffContinuation>,
+        prior_rejected: Option<FixedPowerContinuationOrder>,
+        new_lease: Option<FixedPowerContinuationOrder>,
     ) {
         use crate::frontend_ops::FIXED_POWER_AFTER_BEGIN_SETTLEMENT;
         use crate::lnb_ops::wp_r11_lnb_apply_tests::{
@@ -12166,6 +12193,9 @@ mod scan_contract_tests {
                     if prior_rejected.is_some() && (!prior_busy || public_voltage) {
                         continue;
                     }
+                    if new_lease.is_some() && (!prior_busy || shared) {
+                        continue;
+                    }
                     let frontend_id = FrontendRuntimeId(1);
                     let lnb_id = LnbRuntimeId(10001);
                     let mut service = match (prior_rejected.is_some(), shared) {
@@ -12197,7 +12227,7 @@ mod scan_contract_tests {
                         voltage: LnbVoltage::Voltage15V,
                         ..LnbElectricalState::safe()
                     };
-                    let prepared = if public_voltage {
+                    let prepared = if public_voltage || new_lease.is_some() {
                         registry.prepare_public_lnb_voltage_apply(lnb_id, electrical)
                     } else {
                         registry.prepare_lnb_state_apply(lnb_id, electrical)
@@ -12319,6 +12349,39 @@ mod scan_contract_tests {
                         );
                         generation
                     });
+                    let prior_generation = if new_lease.is_some() {
+                        // 公開15Vを維持した状態で旧scanの正常終端がleaseのみを解放する。
+                        let generation =
+                            complete_operation(&runtime, &request, FrontendWorkerKind::Scan, false);
+                        let mut guard = runtime.lock().unwrap();
+                        assert_eq!(off_attempts(&guard), 0);
+                        assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+                        if !public_voltage {
+                            // Host fixtureでは実デバイスのON/OFF成功を注入する。新leaseの
+                            // Busy精算・継続と実際のOFF試行は本番入口で確認する。
+                            let off = guard
+                                .lnb_control_txn()
+                                .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
+                                .unwrap();
+                            guard
+                                .lnb_control_txn()
+                                .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
+                                .unwrap();
+                            let registry = guard.registry_mut_for_test();
+                            registry
+                                .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                                .unwrap();
+                            let on = registry
+                                .prepare_lnb_state_apply(lnb_id, electrical)
+                                .unwrap();
+                            registry
+                                .finish_lnb_state_apply(lnb_id, on, LnbBackendApplyOutcome::Applied)
+                                .unwrap();
+                        }
+                        Some(generation)
+                    } else {
+                        prior_generation
+                    };
                     let mut preparation = None;
                     let prior_result = if prior_busy {
                         // 本番と同じ開始処理に置換予約を拒否させ、開始票の精算だけ遅らせる。
@@ -12340,7 +12403,7 @@ mod scan_contract_tests {
                             .reserve_replacement(frontend_id.0 + 10, FrontendWorkerKind::Tune, 1)
                             .unwrap();
                         let mut busy_request = request.clone();
-                        if prior_rejected.is_some() {
+                        if prior_rejected.is_some() || new_lease.is_some() {
                             busy_request.frequency = 1_087_840_000;
                         }
                         let result = ObjectMethodUseCase::execute_shared_after_live(
@@ -12420,6 +12483,16 @@ mod scan_contract_tests {
                         &preparation,
                         FrontendFixedPowerPreparation::Reserved(_)
                     ));
+                    if new_lease.is_some() {
+                        assert_eq!(
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .registry()
+                                .frontend_fixed_power_lnb(frontend_id),
+                            Some(lnb_id)
+                        );
+                    }
                     let generation = prior_generation.unwrap_or_else(|| {
                         complete_operation(&runtime, &request, FrontendWorkerKind::Scan, false)
                     });
@@ -12511,13 +12584,15 @@ mod scan_contract_tests {
                             }),
                         )
                     };
-                    let continuation_before_settlement = !matches!(
-                        prior_rejected,
-                        Some(
-                            RejectedOffContinuation::AfterSettlement
-                                | RejectedOffContinuation::NoContinuation
-                        )
-                    );
+                    let continuation_before_settlement =
+                        !matches!(new_lease, Some(FixedPowerContinuationOrder::NoContinuation))
+                            && !matches!(
+                                prior_rejected,
+                                Some(
+                                    FixedPowerContinuationOrder::AfterSettlement
+                                        | FixedPowerContinuationOrder::NoContinuation
+                                )
+                            );
                     let result = if continuation_before_settlement {
                         continue_scan();
                         assert_eq!(
@@ -12531,18 +12606,21 @@ mod scan_contract_tests {
                     } else {
                         proceed_tx.send(()).unwrap();
                         let result = finish.join().unwrap();
-                        assert_eq!(off_attempts(&runtime.lock().unwrap()), 1);
+                        assert_eq!(
+                            off_attempts(&runtime.lock().unwrap()),
+                            usize::from(!public_voltage)
+                        );
                         if matches!(
                             prior_rejected,
-                            Some(RejectedOffContinuation::AfterSettlement)
+                            Some(FixedPowerContinuationOrder::AfterSettlement)
                         ) {
                             continue_scan();
                         }
                         result
                     };
                     let continued = !matches!(
-                        prior_rejected,
-                        Some(RejectedOffContinuation::NoContinuation)
+                        prior_rejected.or(new_lease),
+                        Some(FixedPowerContinuationOrder::NoContinuation)
                     );
                     assert_eq!(
                         notifications.try_iter().collect::<Vec<_>>(),
@@ -12562,8 +12640,17 @@ mod scan_contract_tests {
                         off_attempts(&guard), usize::from(!public_voltage),
                         "profile={profile:?} shared={shared} public_voltage={public_voltage} already_settled={already_settled} nested={nested} prior_kind={prior_kind:?} prior_busy={prior_busy}"
                     );
-                    assert_eq!(result, expected_prior_result,
-                "profile={profile:?} shared={shared} public_voltage={public_voltage} already_settled={already_settled} nested={nested} prior_kind={prior_kind:?} prior_busy={prior_busy}");
+                    if new_lease.is_some() && !public_voltage && !continued {
+                        let error = result.unwrap_err();
+                        assert_eq!(
+                            error.primary_error(),
+                            expected_prior_result.as_ref().unwrap_err()
+                        );
+                        assert!(error.cleanup_error().is_some());
+                    } else {
+                        assert_eq!(result, expected_prior_result,
+                    "profile={profile:?} shared={shared} public_voltage={public_voltage} already_settled={already_settled} nested={nested} prior_kind={prior_kind:?} prior_busy={prior_busy}");
+                    }
 
                     let snapshot = guard
                         .query()
@@ -12620,13 +12707,26 @@ mod scan_contract_tests {
                     }
                     assert_eq!(
                         deferred_failures,
-                        if public_voltage || prior_rejected.is_some() {
+                        if public_voltage
+                            || prior_rejected.is_some()
+                            || (new_lease.is_some() && !continued)
+                        {
                             vec![]
                         } else {
                             vec![expected_generation]
                         }
                     );
                     if public_voltage {
+                        if new_lease.is_some() {
+                            let on = guard
+                                .lnb_control_txn()
+                                .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
+                                .unwrap();
+                            guard
+                                .lnb_control_txn()
+                                .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
+                                .unwrap();
+                        }
                         let off = guard
                             .lnb_control_txn()
                             .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
