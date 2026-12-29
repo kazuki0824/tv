@@ -11,7 +11,8 @@ use maleicacid_tuner_hal2_lnb::{
 };
 
 use crate::registry::{
-    FrontendRuntimeId, LnbPhysicalIoPermit, LnbRegistryProfile, LnbRuntimeId, RuntimeRegistry,
+    FrontendRuntimeId, LnbPhysicalIoAuthority, LnbPhysicalIoPermit, LnbRegistryProfile,
+    LnbRuntimeId, RuntimeRegistry,
 };
 use crate::{LnbBackendFailureClass, LnbBackendFailureDiagnosticRecord};
 
@@ -24,14 +25,15 @@ struct LnbFrontendIoSnapshot {
 }
 
 #[derive(Debug)]
-pub(crate) struct ServiceRuntimeLnbBackendSnapshot {
+pub(super) struct ServiceRuntimeLnbBackendSnapshot {
     target_lnb_id: LnbRuntimeId,
     profile: LnbRegistryProfile,
     frontend: LnbFrontendIoSnapshot,
+    authority: LnbPhysicalIoAuthority,
 }
 
 impl ServiceRuntimeLnbBackendSnapshot {
-    pub(crate) fn new(
+    pub(super) fn new(
         registry: &RuntimeRegistry,
         target_lnb_id: LnbRuntimeId,
     ) -> Result<Self, LnbFailureKind> {
@@ -50,38 +52,45 @@ impl ServiceRuntimeLnbBackendSnapshot {
                 .frontend_runtime(frontend_entry.id)
                 .map(|runtime| runtime.frontend_control_fd()),
         };
+        let authority = registry
+            .lnb_physical_io_authority(target_lnb_id)
+            .ok_or(LnbFailureKind::BackendApplyFailed)?;
         Ok(Self {
             target_lnb_id,
             profile: entry.profile,
             frontend,
+            authority,
         })
     }
 
-    pub(crate) const fn supports_diseqc(&self) -> bool {
+    pub(super) const fn supports_diseqc(&self) -> bool {
         false
     }
 }
 
-pub(crate) struct ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
+pub(super) struct ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
     snapshot: ServiceRuntimeLnbBackendSnapshot,
     _permit: &'permit LnbPhysicalIoPermit<'gate>,
     failure_diagnostic: Option<LnbBackendFailureDiagnosticRecord>,
 }
 
 impl<'permit, 'gate> ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
-    pub(crate) fn new(
+    pub(super) fn new(
         snapshot: ServiceRuntimeLnbBackendSnapshot,
         permit: &'permit LnbPhysicalIoPermit<'gate>,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        if !snapshot.authority.matches_permit(permit) {
+            return None;
+        }
+        Some(Self {
             snapshot,
             _permit: permit,
             failure_diagnostic: None,
-        }
+        })
     }
 
     /// 同じFDの保持だけを照会する。電圧の確定値・省略可否は準備済み変更の所有者が扱う。
-    pub(crate) fn has_retained_dvb_power(
+    pub(super) fn has_retained_dvb_power(
         &self,
         lnb_id: i32,
         state: LnbElectricalState,
@@ -100,7 +109,7 @@ impl<'permit, 'gate> ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
             .map_or(Ok(false), FrontendControlFd::has_retained_power)
     }
 
-    pub(crate) fn record_rejected_control_error(
+    pub(super) fn record_rejected_control_error(
         &mut self,
         lnb_id: i32,
         error: HalError,
@@ -131,7 +140,7 @@ impl<'permit, 'gate> ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
         }
     }
 
-    pub(crate) fn take_failure_diagnostic(&mut self) -> Option<LnbBackendFailureDiagnosticRecord> {
+    pub(super) fn take_failure_diagnostic(&mut self) -> Option<LnbBackendFailureDiagnosticRecord> {
         self.failure_diagnostic.take()
     }
 }
@@ -242,7 +251,8 @@ mod tests {
                     let mut snapshot =
                         ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap();
                     snapshot.frontend.control_fd = None;
-                    let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit);
+                    let mut adapter =
+                        ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit).unwrap();
                     let state = LnbElectricalState::safe();
                     let outcome = adapter.apply_lnb_state(id.0, state);
                     let diagnostic = adapter.take_failure_diagnostic();
@@ -291,7 +301,7 @@ mod tests {
     }
 
     #[test]
-    fn unprepared_snapshot_never_reuses_confirmed_voltage_even_across_off_failure() {
+    fn adapter_never_reuses_confirmed_voltage_even_across_off_failure() {
         use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
 
         let id = LnbRuntimeId(10001);
@@ -350,7 +360,8 @@ mod tests {
                         ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap();
                     // 旧・新どちらの読取りsnapshotも準備済み変更ではない。実ioctlを省略しない。
                     for snapshot in [snapshot, fresh] {
-                        let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit);
+                        let mut adapter =
+                            ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit).unwrap();
                         assert_eq!(adapter.apply_lnb_state(id.0, nonzero), failed);
                         let diagnostic = adapter.take_failure_diagnostic().unwrap();
                         assert_eq!(diagnostic.class, LnbBackendFailureClass::Indeterminate);
@@ -464,5 +475,284 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wrong_rail_or_service_permit_never_applies_prepared_voltage_or_close() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
+        use maleicacid_tuner_hal2_lnb::{LnbLifecycleReason, LnbRuntimeState};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Operation {
+            Public15,
+            PublicOff,
+            Fixed15,
+            FixedOff,
+            Close(LnbLifecycleReason),
+        }
+        fn run(
+            service: &mut crate::TunerServiceRuntime,
+            permit: &LnbPhysicalIoPermit<'_>,
+            operation: Operation,
+        ) -> Result<(LnbBackendApplyOutcome, bool), HalError> {
+            let id = LnbRuntimeId(10001);
+            let frontend = FrontendRuntimeId(1);
+            if let Operation::Close(reason) = operation {
+                let executed = service
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(id, reason)?
+                    .execute(permit);
+                let outcome = executed.backend_result;
+                return Ok((
+                    outcome,
+                    service
+                        .lnb_mutation_context()
+                        .finish_lnb_lifecycle_close(executed)
+                        .is_ok(),
+                ));
+            }
+            let mut txn = service.lnb_control_txn();
+            let prepared = match operation {
+                Operation::Public15 => txn.prepare_voltage(id.0, LnbVoltageRequest::Voltage15V)?,
+                Operation::PublicOff => txn.prepare_voltage(id.0, LnbVoltageRequest::None)?,
+                Operation::Fixed15 => txn.prepare_internal_fixed_15v(id)?,
+                Operation::FixedOff => txn.prepare_internal_fixed_off(id, frontend)?,
+                // closeは上で処理済みで、ここには到達しない。
+                Operation::Close(_) => unreachable!(),
+            };
+            let completed = prepared.execute(permit);
+            let outcome = completed.backend_result();
+            Ok((outcome, service.lnb_control_txn().finish(completed).is_ok()))
+        }
+
+        let id = LnbRuntimeId(10001);
+        let peer = LnbRuntimeId(10002);
+        let frontend = FrontendRuntimeId(1);
+        let rejected = LnbBackendApplyOutcome::Rejected(LnbFailureKind::InvalidState);
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            for other_service in [false, true] {
+                for operation in [
+                    Operation::Public15,
+                    Operation::PublicOff,
+                    Operation::Fixed15,
+                    Operation::FixedOff,
+                    Operation::Close(LnbLifecycleReason::PublicClose),
+                    Operation::Close(LnbLifecycleReason::OwnerLoss),
+                ] {
+                    let mut service =
+                        power_profile_pair_runtime_on_device(profile, "/dev/null", "other-lnb");
+                    let authority = service.registry().lnb_physical_io_authority(id).unwrap();
+                    let wrong_authority = if other_service {
+                        runtime_with_lnb(profile)
+                            .registry()
+                            .lnb_physical_io_authority(id)
+                            .unwrap()
+                    } else {
+                        service.registry().lnb_physical_io_authority(peer).unwrap()
+                    };
+                    if matches!(operation, Operation::Fixed15 | Operation::FixedOff) {
+                        service
+                            .registry_mut_for_test()
+                            .retain_frontend_fixed_power_lease(frontend, id)
+                            .unwrap();
+                        let initial = service
+                            .lnb_control_txn()
+                            .prepare_internal_fixed_15v(id)
+                            .unwrap();
+                        service
+                            .lnb_control_txn()
+                            .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))
+                            .unwrap();
+                        if profile == LnbRegistryProfile::EarthPt1FixedLnb {
+                            let fd = service
+                                .registry()
+                                .frontend_runtime(frontend)
+                                .unwrap()
+                                .frontend_control_fd();
+                            assert_eq!(
+                                fd.retain_dvb_power_for_test(
+                                    std::fs::File::open("/dev/null").unwrap()
+                                ),
+                                FrontendBackendLnbApplyOutcome::Applied
+                            );
+                        }
+                    } else {
+                        confirm_public_voltage_for_test(
+                            &mut service,
+                            id,
+                            LnbVoltageRequest::Voltage15V,
+                            profile == LnbRegistryProfile::EarthPt1FixedLnb,
+                        )
+                        .unwrap();
+                    }
+
+                    assert_eq!(
+                        service.registry().lnb_committed_rail_voltage(id),
+                        Some(LnbVoltage::Voltage15V)
+                    );
+                    // 同じレールのgateを別threadに保持させ、別gateでは実行できないことを検査する。
+                    std::thread::scope(|scope| {
+                        let (held_tx, held_rx) = std::sync::mpsc::channel();
+                        let (release_tx, release_rx) = std::sync::mpsc::channel();
+                        let authority_ref = &authority;
+                        let holding = scope.spawn(move || {
+                            authority_ref.execute(|_| {
+                                held_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                                Ok(())
+                            })
+                        });
+                        held_rx.recv().unwrap();
+                        wrong_authority
+                            .execute(|permit| {
+                                assert_eq!(
+                                    run(&mut service, &permit, operation)?,
+                                    (rejected, false),
+                                    "{profile:?}/{operation:?}"
+                                );
+                                let registry = service.registry();
+                                assert_eq!(
+                                    registry.lnb_committed_rail_voltage(id),
+                                    Some(LnbVoltage::Voltage15V)
+                                );
+                                assert_ne!(
+                                    registry.lnb_runtime(id).unwrap().state(),
+                                    LnbRuntimeState::Quarantined
+                                );
+                                if matches!(operation, Operation::Fixed15 | Operation::FixedOff) {
+                                    assert_eq!(
+                                        registry.frontend_fixed_power_lnb(frontend),
+                                        Some(id)
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        registry.lnb_runtime(id).unwrap().public_voltage_demand(),
+                                        Some(LnbVoltage::Voltage15V)
+                                    );
+                                }
+                                Ok(())
+                            })
+                            .unwrap();
+                        release_tx.send(()).unwrap();
+                        holding.join().unwrap().unwrap();
+                    });
+
+                    // 元のgateでは再準備・実行可能であり、/dev/nullの実I/O失敗も消さない。
+                    authority
+                        .execute(|permit| {
+                            let same_retained = profile == LnbRegistryProfile::EarthPt1FixedLnb
+                                && matches!(operation, Operation::Public15 | Operation::Fixed15);
+                            assert_eq!(
+                                run(&mut service, &permit, operation)?,
+                                (
+                                    if same_retained {
+                                        LnbBackendApplyOutcome::Applied
+                                    } else {
+                                        LnbBackendApplyOutcome::Indeterminate
+                                    },
+                                    same_retained
+                                ),
+                                "{profile:?}/{operation:?}"
+                            );
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_rail_peer_permit_is_valid_for_voltage_and_logical_close() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use maleicacid_tuner_hal2_lnb::LnbLifecycleReason;
+        let a = LnbRuntimeId(10001);
+        let b = LnbRuntimeId(10002);
+        let mut service = shared_power_profile_runtime(LnbRegistryProfile::EarthPt1FixedLnb);
+        confirm_public_voltage_for_test(&mut service, a, LnbVoltageRequest::Voltage15V, true)
+            .unwrap();
+        let authority = service.registry().lnb_physical_io_authority(b).unwrap();
+        authority
+            .execute(|permit| {
+                let completed = service
+                    .lnb_control_txn()
+                    .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)?
+                    .execute(&permit);
+                assert_eq!(completed.backend_result(), LnbBackendApplyOutcome::Applied);
+                service.lnb_control_txn().finish(completed)?;
+                let completed = service
+                    .lnb_control_txn()
+                    .prepare_voltage(b.0, LnbVoltageRequest::Voltage15V)?
+                    .execute(&permit);
+                assert_eq!(completed.backend_result(), LnbBackendApplyOutcome::Applied);
+                service.lnb_control_txn().finish(completed)?;
+                Ok(())
+            })
+            .unwrap();
+        let wrong_authority = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb)
+            .registry()
+            .lnb_physical_io_authority(a)
+            .unwrap();
+        wrong_authority
+            .execute(|permit| {
+                let close = service
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(a, LnbLifecycleReason::PublicClose)?
+                    .execute(&permit);
+                assert_eq!(
+                    close.backend_result,
+                    LnbBackendApplyOutcome::Rejected(LnbFailureKind::InvalidState)
+                );
+                assert!(service
+                    .lnb_mutation_context()
+                    .finish_lnb_lifecycle_close(close)
+                    .is_err());
+                assert_eq!(
+                    service
+                        .registry()
+                        .lnb_runtime(a)
+                        .unwrap()
+                        .public_voltage_demand(),
+                    Some(LnbVoltage::Voltage15V)
+                );
+                Ok(())
+            })
+            .unwrap();
+        authority
+            .execute(|permit| {
+                let close = service
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(a, LnbLifecycleReason::PublicClose)?
+                    .execute(&permit);
+                assert_eq!(close.backend_result, LnbBackendApplyOutcome::Applied);
+                service
+                    .lnb_mutation_context()
+                    .finish_lnb_lifecycle_close(close)?;
+                assert_eq!(
+                    service
+                        .registry()
+                        .lnb_runtime(a)
+                        .unwrap()
+                        .public_voltage_demand(),
+                    None
+                );
+                assert_eq!(
+                    service
+                        .registry()
+                        .lnb_runtime(b)
+                        .unwrap()
+                        .public_voltage_demand(),
+                    Some(LnbVoltage::Voltage15V)
+                );
+                assert_eq!(
+                    service.registry().lnb_committed_rail_voltage(b),
+                    Some(LnbVoltage::Voltage15V)
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 }

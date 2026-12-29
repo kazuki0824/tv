@@ -14,10 +14,21 @@ mod issuer_privacy_probe {
         CommittedScanContinuation, FixedPowerReleaseAction, FixedPowerReleaseUpdate,
     };
     use crate::registry::FrontendRuntimeId;
+    use crate::boot::lnb_txn::lnb_control_txn::{
+        CompletedLnbControlTxn, PreparedLnbControlTxn,
+    };
     use crate::object_close_txn::ObjectCleanupExecutionFence;
     use crate::object_domain_cleanup::{ObjectDomainCleanupCommand, ObjectDomainCleanupKind};
     use maleicacid_tuner_hal2_domain_request::AidlObjectKind;
     use maleicacid_tuner_hal2_lnb::FixedPowerLeaseIdentity;
+
+    fn forbidden_lnb_preparation(prepared: PreparedLnbControlTxn) {
+        let _ = PreparedLnbControlTxn { reuse_confirmed_voltage: true, ..prepared };
+    }
+
+    fn forbidden_lnb_completion(completed: CompletedLnbControlTxn) {
+        let _ = CompletedLnbControlTxn { ..completed };
+    }
 
     fn forbidden_update(id: FrontendRuntimeId, lease: FixedPowerLeaseIdentity) {
         let update = FixedPowerReleaseUpdate {
@@ -84,6 +95,37 @@ mod issuer_privacy_probe {
 """
 
 
+LNB_PROBE = r"""
+#[cfg(test)]
+mod lnb_issuer_privacy_probe {
+    use crate::boot::lnb_txn::lnb_control_txn::{
+        CompletedLnbControlTxn, PreparedLnbControlTxn,
+    };
+    use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+    fn forbidden_lnb_reuse_write(mut prepared: PreparedLnbControlTxn) {
+        prepared.reuse_confirmed_voltage = true;
+    }
+    fn forbidden_lnb_result_write(mut completed: CompletedLnbControlTxn) {
+        completed.backend_result = LnbBackendApplyOutcome::Applied;
+    }
+    fn forbidden_lnb_raw_adapter(
+        registry: &crate::registry::RuntimeRegistry,
+        permit: &crate::registry::LnbPhysicalIoPermit<'_>,
+    ) {
+        use crate::boot::lnb_txn::lnb_backend_adapter::{
+            ServiceRuntimeLnbBackendSnapshot, ServiceRuntimeLnbProfileAdapter,
+        };
+        let id = crate::registry::LnbRuntimeId(10001);
+        let snapshot = ServiceRuntimeLnbBackendSnapshot::new(registry, id).unwrap();
+        let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, permit).unwrap();
+        <_ as maleicacid_tuner_hal2_lnb::LnbBackendOps>::apply_lnb_state(
+            &mut adapter, id.0, maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(),
+        );
+    }
+}
+"""
+
+
 def compile_probe(probe):
     # 検査中の編集や並行実行を妨げないよう、元の作業ツリーには書き込まない。
     with tempfile.TemporaryDirectory(prefix="tuner-hal2-issuer-privacy-") as temporary:
@@ -122,6 +164,8 @@ def main():
         "FixedPowerReleaseUpdate": {"id", "lease", "generation", "action"},
         "CommittedScanContinuation": {"frontend_id", "generation", "lease", "inherited_release"},
         "ObjectDomainCleanupCommand": {"fence", "object_kind", "cleanup_kind"},
+        "PreparedLnbControlTxn": {"lnb_key", "runtime_apply", "backend", "reuse_confirmed_voltage"},
+        "CompletedLnbControlTxn": {"lnb_key", "runtime_apply", "backend_result", "failure_diagnostic"},
     }
     actual = {}
     for error in errors:
@@ -146,6 +190,22 @@ def main():
     if result.returncode == 0 or len(errors) != len(expected_methods) or actual_methods != expected_methods:
         raise SystemExit(
             f"Expected only private issuer methods {expected_methods}; got {actual_methods}\n"
+            + "\n".join(error.get("rendered") or error["message"] for error in errors)
+            + result.stderr
+        )
+    result, errors = compile_probe(LNB_PROBE)
+    expected_lnb = [
+        ("E0603", "module `lnb_backend_adapter` is private"),
+        ("E0616", "field `backend_result` of struct `CompletedLnbControlTxn` is private"),
+        ("E0616", "field `reuse_confirmed_voltage` of struct `PreparedLnbControlTxn` is private"),
+    ]
+    actual_lnb = sorted(
+        ((error.get("code") or {}).get("code"), error["message"])
+        for error in errors
+    )
+    if result.returncode == 0 or actual_lnb != expected_lnb:
+        raise SystemExit(
+            f"Expected only private LNB gate errors {expected_lnb}; got {actual_lnb}\n"
             + "\n".join(error.get("rendered") or error["message"] for error in errors)
             + result.stderr
         )

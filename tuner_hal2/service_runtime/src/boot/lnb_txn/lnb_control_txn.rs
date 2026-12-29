@@ -2,13 +2,15 @@ use maleicacid_tuner_hal2_common::HalError;
 use maleicacid_tuner_hal2_domain_request::{
     LnbSetSatellitePositionRequest, LnbToneRequest, LnbVoltageRequest,
 };
-use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbBackendOps, PreparedLnbStateApply};
+use maleicacid_tuner_hal2_lnb::{
+    LnbBackendApplyOutcome, LnbBackendOps, LnbFailureKind, PreparedLnbStateApply,
+};
 
-use crate::boot::lnb_txn::{map_lnb_failure, missing_lnb_error, validate_voltage_for_profile};
-use crate::boot::TunerServiceRuntime;
-use crate::lnb_backend_adapter::{
+use super::lnb_backend_adapter::{
     ServiceRuntimeLnbBackendSnapshot, ServiceRuntimeLnbProfileAdapter,
 };
+use super::{map_lnb_failure, missing_lnb_error, validate_voltage_for_profile};
+use crate::boot::TunerServiceRuntime;
 use crate::registry::{FrontendRuntimeId, LnbPhysicalIoPermit, LnbRuntimeId};
 use crate::LnbBackendFailureDiagnosticRecord;
 
@@ -45,7 +47,15 @@ impl PreparedLnbControlTxn {
     }
 
     pub(crate) fn execute(self, permit: &LnbPhysicalIoPermit<'_>) -> CompletedLnbControlTxn {
-        let mut backend = ServiceRuntimeLnbProfileAdapter::new(self.backend, permit);
+        let Some(mut backend) = ServiceRuntimeLnbProfileAdapter::new(self.backend, permit) else {
+            // 不一致の物理gateではI/Oも同電圧省略も行わない。準備済み変更は明示拒否として戻す。
+            return CompletedLnbControlTxn {
+                lnb_key: self.lnb_key,
+                runtime_apply: self.runtime_apply,
+                backend_result: LnbBackendApplyOutcome::Rejected(LnbFailureKind::InvalidState),
+                failure_diagnostic: None,
+            };
+        };
         let lnb_id = self.runtime_apply.lnb_id();
         let target_state = self.runtime_apply.target_state();
         // Linux DVBのFE_SET_VOLTAGEは同値でもDISEQCへ遷移してRETUNEを上書きし得る。
@@ -239,4 +249,15 @@ impl LnbControlTxn<'_> {
                 && confirmed == Some(voltage),
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn control_preparation_and_completion_are_one_shot() {
+    static_assertions::assert_not_impl_any!(PreparedLnbControlTxn: Clone, Copy);
+    static_assertions::assert_not_impl_any!(CompletedLnbControlTxn: Clone, Copy);
+    let _: fn(PreparedLnbControlTxn, &LnbPhysicalIoPermit<'_>) -> CompletedLnbControlTxn =
+        PreparedLnbControlTxn::execute;
+    let _: fn(&mut LnbControlTxn<'static>, CompletedLnbControlTxn) -> Result<(), HalError> =
+        LnbControlTxn::<'static>::finish;
 }

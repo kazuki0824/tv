@@ -1,3 +1,6 @@
+mod lnb_backend_adapter;
+pub(crate) mod lnb_control_txn;
+
 use maleicacid_tuner_hal2_common::{
     HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind,
 };
@@ -8,10 +11,10 @@ use maleicacid_tuner_hal2_lnb::{
     LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose, PreparedLnbDiseqcCompletion,
 };
 
-use super::TunerServiceRuntime;
-use crate::lnb_backend_adapter::{
+use self::lnb_backend_adapter::{
     ServiceRuntimeLnbBackendSnapshot, ServiceRuntimeLnbProfileAdapter,
 };
+use super::TunerServiceRuntime;
 use crate::registry::{LnbPhysicalIoPermit, LnbRegistryProfile, LnbRuntimeId};
 use crate::LnbBackendFailureDiagnosticRecord;
 
@@ -35,8 +38,10 @@ pub(crate) struct ExecutedLnbDiseqc {
 
 impl PreparedLnbDiseqc {
     pub(crate) fn execute(self, permit: &LnbPhysicalIoPermit<'_>) -> ExecutedLnbDiseqc {
-        let mut backend = ServiceRuntimeLnbProfileAdapter::new(self.backend, permit);
-        let outcome = backend.send_diseqc_message(self.lnb_id, &self.message);
+        let outcome = ServiceRuntimeLnbProfileAdapter::new(self.backend, permit).map_or(
+            LnbBackendApplyOutcome::Rejected(LnbFailureKind::InvalidState),
+            |mut backend| backend.send_diseqc_message(self.lnb_id, &self.message),
+        );
         ExecutedLnbDiseqc {
             lnb_key: self.lnb_key,
             completion: self.completion,
@@ -77,14 +82,19 @@ impl PreparedLnbLifecycleClose {
     }
 
     pub(crate) fn execute(self, permit: &LnbPhysicalIoPermit<'_>) -> ExecutedLnbLifecycleClose {
-        let (backend_result, failure_diagnostic) = if self.runtime_close.requires_backend_io() {
-            let mut backend = ServiceRuntimeLnbProfileAdapter::new(self.backend, permit);
-            let result =
-                backend.apply_lnb_state(self.runtime_close.lnb_id(), LnbElectricalState::safe());
-            (result, backend.take_failure_diagnostic())
-        } else {
-            (LnbBackendApplyOutcome::Applied, None)
-        };
+        let (backend_result, failure_diagnostic) =
+            match ServiceRuntimeLnbProfileAdapter::new(self.backend, permit) {
+                Some(mut backend) if self.runtime_close.requires_backend_io() => {
+                    let result = backend
+                        .apply_lnb_state(self.runtime_close.lnb_id(), LnbElectricalState::safe());
+                    (result, backend.take_failure_diagnostic())
+                }
+                Some(_) => (LnbBackendApplyOutcome::Applied, None),
+                None => (
+                    LnbBackendApplyOutcome::Rejected(LnbFailureKind::InvalidState),
+                    None,
+                ),
+            };
         ExecutedLnbLifecycleClose {
             lnb_key: self.lnb_key,
             runtime_close: self.runtime_close,
@@ -283,7 +293,16 @@ impl<'a> LnbMutationContext<'a> {
                 executed.runtime_close,
                 executed.backend_result,
             )
-            .map_err(map_lnb_failure)
+            .map_err(map_lnb_failure)?;
+        // 既解放のcloseでも不一致のgateを成功扱いしない。
+        if let LnbBackendApplyOutcome::Rejected(kind) = executed.backend_result {
+            return Err(map_lnb_failure(LnbFailureRecord {
+                lnb_id: executed.lnb_key.0,
+                kind,
+                step: LnbFailureStep::ValidateState,
+            }));
+        }
+        Ok(())
     }
 
     pub(crate) fn record_lnb_drop_leak(&mut self, lnb_id: i32) -> Result<(), HalError> {

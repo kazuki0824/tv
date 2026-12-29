@@ -14,8 +14,6 @@ mod frontend_ops;
 mod frontend_request_txn;
 mod frontend_worker_termination_use_case;
 mod frontend_worker_txn;
-mod lnb_backend_adapter;
-mod lnb_control_txn;
 mod lnb_ops;
 mod method_dispatch;
 mod method_validation;

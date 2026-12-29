@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::lnb_control_txn::{LnbControlTxn, PreparedLnbControlTxn};
+use crate::boot::lnb_txn::lnb_control_txn::{LnbControlTxn, PreparedLnbControlTxn};
 use crate::object_domain_cleanup::ObjectDomainCleanupCommand;
 use crate::object_lifecycle::{
     aidl_lnb_public_runtime_id_for_close_command, aidl_lnb_public_runtime_id_for_drop_leak,

@@ -222,6 +222,7 @@ pub(crate) struct LnbPhysicalIoAuthority {
 }
 
 pub(crate) struct LnbPhysicalIoPermit<'a> {
+    gate: &'a Mutex<()>,
     _guard: MutexGuard<'a, ()>,
 }
 
@@ -238,6 +239,11 @@ impl LnbPhysicalIoAuthority {
         }
     }
 
+    /// 数値IDやキー名ではなく、実際にロックされたレールのgateを照合する。
+    pub(crate) fn matches_permit(&self, permit: &LnbPhysicalIoPermit<'_>) -> bool {
+        std::ptr::eq(self.gate.as_ref(), permit.gate)
+    }
+
     pub(crate) fn execute<T>(
         &self,
         execute: impl FnOnce(LnbPhysicalIoPermit<'_>) -> Result<T, HalError>,
@@ -248,7 +254,10 @@ impl LnbPhysicalIoAuthority {
                 "physical LNB I/O authority lock poisoned",
             )
         })?;
-        let result = execute(LnbPhysicalIoPermit { _guard: guard });
+        let result = execute(LnbPhysicalIoPermit {
+            gate: self.gate.as_ref(),
+            _guard: guard,
+        });
         #[cfg(test)]
         {
             let hook = AFTER_LNB_PHYSICAL_IO.with(|slot| slot.borrow_mut().take());
