@@ -2929,6 +2929,15 @@ mod raw_filter_event_projection_tests {
                 .unwrap()
                 .is_none());
             service.start_filter_runtime(filter_id).unwrap();
+        }
+        let started = callback_test_input(&runtime, demux_id, None, 1);
+        let explicit_start = start_id_snapshot(&started, filter_id, 1);
+        let started_data = started
+            .iter()
+            .find(|snapshot| matches!(snapshot.event, FilterEventDelivery::Pes { .. }))
+            .unwrap();
+        {
+            let mut service = runtime.lock().unwrap();
             service.transact_stop_filter_runtime(filter_id).unwrap();
             // 一度startした後のstopでは、未通知IDが保留データより後にならない。
             assert_eq!(
@@ -2945,15 +2954,10 @@ mod raw_filter_event_projection_tests {
                 .unwrap()
                 .is_none()
         );
-        let start = runtime
-            .lock()
-            .unwrap()
-            .required_filter_callback_start_id(old_data)
-            .unwrap()
-            .unwrap();
-        let mut permit = TunerServiceRuntime::begin_filter_callback_delivery(&runtime, &start)
-            .unwrap()
-            .unwrap();
+        let mut permit =
+            TunerServiceRuntime::begin_filter_callback_delivery(&runtime, explicit_start)
+                .unwrap()
+                .unwrap();
         assert!(runtime
             .lock()
             .unwrap()
@@ -2964,11 +2968,28 @@ mod raw_filter_event_projection_tests {
             .unwrap()
             .commit_filter_callback_delivery(permit)
             .unwrap();
-        assert!(
-            TunerServiceRuntime::begin_filter_callback_delivery(&runtime, old_data)
+        for snapshot in [old_data, started_data] {
+            let mut permit =
+                TunerServiceRuntime::begin_filter_callback_delivery(&runtime, snapshot)
+                    .unwrap()
+                    .unwrap();
+            assert!(runtime
+                .lock()
                 .unwrap()
-                .is_some()
-        );
+                .begin_filter_callback_delivery_call(&mut permit)
+                .unwrap());
+            runtime
+                .lock()
+                .unwrap()
+                .commit_filter_callback_delivery(permit)
+                .unwrap();
+        }
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .required_filter_callback_start_id(started_data)
+            .unwrap()
+            .is_none());
     }
 
     // ホストのFMQ書込み用featureが依存先のDemuxにも有効なときだけ試験する。
