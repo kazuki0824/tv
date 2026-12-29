@@ -3496,14 +3496,24 @@ mod tests {
         let demux = runtime.transact_allocate_demux_runtime().unwrap();
         let dvr_id = configured_playback_dvr(&mut runtime, demux.id.0);
         runtime.transact_start_dvr_runtime(dvr_id).unwrap();
+        let generation = |runtime: &TunerServiceRuntime| {
+            runtime
+                .registry()
+                .demux_runtime(demux.id)
+                .unwrap()
+                .generation()
+        };
+        let before = generation(&runtime);
 
         assert!(matches!(
             runtime.set_demux_frontend_data_source(demux.id.0, 1_000_000),
             Err(HalError::InvalidState { .. })
         ));
         assert_eq!(runtime.registry().frontend_bound_to_demux(demux.id), None);
+        assert_eq!(generation(&runtime), before);
 
         runtime.transact_stop_dvr_runtime(dvr_id).unwrap();
+        assert_eq!(generation(&runtime), before);
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
@@ -3511,6 +3521,8 @@ mod tests {
             runtime.registry().frontend_bound_to_demux(demux.id),
             Some(FrontendRuntimeId(1_000_000))
         );
+        // Playback停止後の公開Frontend接続はDemux全体のstream boundaryを確定する。
+        assert_eq!(generation(&runtime), before + 1);
     }
 
     #[test]
