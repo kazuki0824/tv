@@ -12276,30 +12276,13 @@ mod scan_contract_tests {
         use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::{
-            AidlApi, AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
+            AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
         };
-        use maleicacid_tuner_hal2_lnb::{
-            LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
-        };
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState};
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        let electrical = LnbElectricalState {
-            voltage: LnbVoltage::Voltage15V,
-            ..LnbElectricalState::safe()
-        };
-        let request = FrontendTuneRequest {
-            system: FrontendSystem::IsdbS,
-            frequency: 1_049_480_000,
-            end_frequency: None,
-            stream_id: Some(0x4010),
-            stream_id_kind: Some(
-                maleicacid_tuner_hal2_common::FrontendStreamIdKind::AbsoluteStreamId,
-            ),
-            bandwidth_hz: None,
-            symbol_rate: Some(28_860_000),
-            isdbt_layer_settings: Vec::new(),
-            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-        };
+        let electrical = fixed_15v_state_for_test();
+        let request = fixed_power_isdbs_request(Some(0x4010));
         let off_attempts = |guard: &TunerServiceRuntime| {
             guard.startup_diagnostic_snapshot().records().iter().filter(|entry| {
                 matches!(entry, crate::StartupDiagnosticRecord::LnbBackendFailure { record } if record.lnb_id == lnb_id.0)
@@ -12315,34 +12298,13 @@ mod scan_contract_tests {
                         // None: 未受理、Some(false): 回収失敗、Some(true): 正常回収済み。
                         for old_cleanup in [None, Some(false), Some(true)] {
                             let mut service = runtime_with_lnb(profile);
-                            let object = service
-                                .root_open_txn()
-                                .open_frontend_root_object_for_id(
-                                    frontend_id.0,
-                                    AidlMethodCall::PublicApi {
-                                        object: AidlObjectKind::Tuner,
-                                        api: AidlApi::TunerOpenFrontendById,
-                                    },
-                                )
-                                .unwrap();
-                            let registry = service.registry_mut_for_test();
-                            registry
-                                .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                                .unwrap();
                             // 正常な旧lease解放は公開15Vを使い、実機I/Oを要しない。
-                            let prepared = if public_voltage || old_cleanup == Some(true) {
-                                registry.prepare_public_lnb_voltage_apply(lnb_id, electrical)
-                            } else {
-                                registry.prepare_lnb_state_apply(lnb_id, electrical)
-                            }
-                            .unwrap();
-                            registry
-                                .finish_lnb_state_apply(
-                                    lnb_id,
-                                    prepared,
-                                    LnbBackendApplyOutcome::Applied,
-                                )
-                                .unwrap();
+                            let object = open_frontend_with_fixed_15v_for_test(
+                                &mut service,
+                                frontend_id,
+                                lnb_id,
+                                (public_voltage || old_cleanup == Some(true)).then_some(lnb_id),
+                            );
                             let generation = {
                                 let mut txn = service.frontend_txn();
                                 let generation = txn
@@ -12538,7 +12500,7 @@ mod scan_contract_tests {
                                 assert_eq!(
                                     guard
                                         .query()
-                                        .frontend_runtime_generation(frontend_id.0)
+                                        .frontend_runtime_generation(frontend_id)
                                         .unwrap(),
                                     generation
                                 );
