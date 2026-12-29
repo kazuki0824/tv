@@ -1158,6 +1158,15 @@ mod tests {
                     )),
                 ),
             )
+            .map_err(|error| {
+                use maleicacid_tuner_hal2_service_runtime::ObjectCleanupFinishError;
+                match error {
+                    ObjectCleanupFinishError::Failed(error) => error,
+                    ObjectCleanupFinishError::WrongOwner { .. } => {
+                        panic!("unexpected owner mismatch")
+                    }
+                }
+            })
         }
 
         let (runtime, parent, child) = open_demux_and_dvr();

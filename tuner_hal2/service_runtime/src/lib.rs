@@ -110,10 +110,10 @@ pub use object_close_txn::{
     DvrNotifierStart, DvrNotifierWorker, ObjectArtifactCleanupCommand,
     ObjectArtifactCleanupExecutor, ObjectArtifactCleanupKind, ObjectCleanupDiagnosticKind,
     ObjectCleanupDiagnosticRecord, ObjectCleanupDiagnosticSnapshot, ObjectCleanupExecutionKind,
-    ObjectCleanupExecutionReport, ObjectCleanupObjectTarget, ObjectCleanupStepOutcome,
-    ObjectCloseCleanupAttempt, ObjectCloseCleanupFailure, ObjectCloseRuntimeExecutor,
-    ObjectCloseTxn, ObjectCloseUseCasePlan, ObjectRuntimeCleanupCommand, ObjectRuntimeCleanupKind,
-    SharedObjectCleanupDiagnostics,
+    ObjectCleanupExecutionReport, ObjectCleanupFinishError, ObjectCleanupObjectTarget,
+    ObjectCleanupStepOutcome, ObjectCloseCleanupAttempt, ObjectCloseCleanupFailure,
+    ObjectCloseRuntimeExecutor, ObjectCloseTxn, ObjectCloseUseCasePlan,
+    ObjectRuntimeCleanupCommand, ObjectRuntimeCleanupKind, SharedObjectCleanupDiagnostics,
 };
 pub use object_domain_cleanup::{
     ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor, ObjectDomainCleanupKind,

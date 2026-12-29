@@ -290,6 +290,25 @@ impl RootOpenTxn<'_> {
                 "LNB id is not published by the capability snapshot",
             ));
         }
+        // OwnerLossの物理回収と公開世代の確定の間に次の公開世代を開かない。
+        if self
+            .runtime
+            .registry()
+            .lnb(lnb_key)
+            .and_then(|entry| {
+                self.runtime.object_table().active_entry_for_runtime(
+                    AidlObjectKind::Frontend,
+                    maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(
+                        entry.owner_frontend_id.0,
+                    )),
+                )
+            })
+            .is_some_and(|entry| !entry.lifecycle.is_live())
+        {
+            return Err(HalError::Unsupported(
+                "LNB owner frontend is closing or quarantined",
+            ));
+        }
         if self
             .runtime
             .object_table()

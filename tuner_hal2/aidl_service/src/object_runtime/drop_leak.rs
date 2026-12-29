@@ -112,7 +112,16 @@ pub(crate) fn quarantine_drop_leak_object(
     }
     let mut runtime = TunerServiceRuntime::lock_shared(&runtime_handle, "Drop漏れ後片付け完了確定")
         .map_err(status_from_hal_error)?;
-    let pending = report.finish(&mut runtime).map_err(status_from_hal_error)?;
+    let pending = report.finish(&mut runtime).map_err(|error| {
+        use maleicacid_tuner_hal2_service_runtime::ObjectCleanupFinishError;
+        match error {
+            ObjectCleanupFinishError::WrongOwner { error, .. } => {
+                runtime.mark_service_critical();
+                status_from_hal_error(error)
+            }
+            ObjectCleanupFinishError::Failed(error) => status_from_hal_error(error),
+        }
+    })?;
     Ok(if pending {
         DropLeakQuarantineOutcome::SupervisedPending
     } else {

@@ -405,13 +405,77 @@ impl RuntimeObjectTable {
         Ok(changed)
     }
 
+    fn frontend_owner_loss_entries(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        owned_lnbs: &[(AidlObjectId, AidlObjectGeneration)],
+    ) -> Result<Vec<RuntimeObjectEntry>, RuntimeObjectTableError> {
+        if owned_lnbs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root = self.entry_checked_any(object_id, generation)?;
+        if root.object_kind != AidlObjectKind::Frontend || root.lifecycle.is_terminal() {
+            return Err(RuntimeObjectTableError::InvalidLifecycle {
+                object_id,
+                lifecycle: root.lifecycle,
+            });
+        }
+        let mut entries = Vec::with_capacity(owned_lnbs.len());
+        for &(id, gen) in owned_lnbs {
+            let mut entry = self.entry_checked_any(id, gen)?.clone();
+            if entry.object_kind != AidlObjectKind::Lnb
+                || !(entry.owner == RuntimeOwnerRelation::Root
+                    || entry.owner.owns(object_id, generation))
+            {
+                return Err(RuntimeObjectTableError::InvalidLifecycle {
+                    object_id: id,
+                    lifecycle: entry.lifecycle,
+                });
+            }
+            entry.owner = RuntimeOwnerRelation::Frontend {
+                frontend: object_id,
+                generation,
+            };
+            entries.push(entry);
+        }
+        Ok(entries)
+    }
+
+    /// Drop隔離の前に、他のclose試行も含む既存cleanup依存を照合できるようにする。
+    pub(crate) fn link_frontend_owner_loss_lnbs(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        owned_lnbs: &[(AidlObjectId, AidlObjectGeneration)],
+    ) -> Result<(), RuntimeObjectTableError> {
+        for entry in self.frontend_owner_loss_entries(object_id, generation, owned_lnbs)? {
+            self.entries.insert(entry.object_id, entry);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn begin_close_cascade_with_cleanup_authority(
         &mut self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
         step: CleanupStep,
     ) -> Result<(Vec<RuntimeObjectEntry>, CloseCleanupAuthorityKey), RuntimeObjectTableError> {
-        let root_lifecycle = self.entry_checked_any(object_id, generation)?.lifecycle;
+        self.begin_close_cascade_with_owned_lnbs(object_id, generation, step, &[])
+    }
+
+    /// Frontend closeと同じ確定点で、物理ownerに属する公開LNBを世代付きcascadeへ加える。
+    /// 未完の独立cleanup義務は既存の子の回収義務として維持する。
+    pub(crate) fn begin_close_cascade_with_owned_lnbs(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        step: CleanupStep,
+        owned_lnbs: &[(AidlObjectId, AidlObjectGeneration)],
+    ) -> Result<(Vec<RuntimeObjectEntry>, CloseCleanupAuthorityKey), RuntimeObjectTableError> {
+        let root = self.entry_checked_any(object_id, generation)?;
+        let root_lifecycle = root.lifecycle;
         match root_lifecycle {
             RuntimeObjectLifecycle::Live
             | RuntimeObjectLifecycle::Closing { .. }
@@ -433,12 +497,22 @@ impl RuntimeObjectTable {
                 lifecycle: root_lifecycle,
             });
         }
+        let linked = self.frontend_owner_loss_entries(object_id, generation, owned_lnbs)?;
         let mut targets = self.descendant_object_keys(object_id, generation);
+        for entry in &linked {
+            let key = (entry.object_id, entry.generation);
+            if !targets.contains(&key) {
+                targets.push(key);
+            }
+        }
         targets.push((object_id, generation));
         let mut changed = Vec::with_capacity(targets.len());
         for (target_id, target_generation) in targets {
-            let mut entry = self
-                .entry_checked_any(target_id, target_generation)?
+            let attached = linked.iter().find(|entry| {
+                entry.object_id == target_id && entry.generation == target_generation
+            });
+            let mut entry = attached
+                .unwrap_or(self.entry_checked_any(target_id, target_generation)?)
                 .clone();
             let is_root = target_id == object_id && target_generation == generation;
             // 独立した子の回収義務を親のclose準備で書き換えない。
@@ -447,6 +521,9 @@ impl RuntimeObjectTable {
                     .object_close_txn
                     .has_outstanding_obligation(target_id, target_generation)
             {
+                if attached.is_some() {
+                    changed.push(entry);
+                }
                 continue;
             }
             match entry.lifecycle {

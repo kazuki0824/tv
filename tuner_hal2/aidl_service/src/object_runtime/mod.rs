@@ -1017,7 +1017,16 @@ fn finish_object_close_plan(
         ));
     let runtime = context.runtime();
     let finish_result = match lock_runtime(&runtime) {
-        Ok(mut guard) => finish_object_close_use_case(&mut guard, completion),
+        Ok(mut guard) => finish_object_close_use_case(&mut guard, completion).map_err(|error| {
+            use maleicacid_tuner_hal2_service_runtime::ObjectCleanupFinishError;
+            match error {
+                ObjectCleanupFinishError::WrongOwner { error, .. } => {
+                    guard.mark_service_critical();
+                    error
+                }
+                ObjectCleanupFinishError::Failed(error) => error,
+            }
+        }),
         Err(error) => Err(error),
     };
     match (finish_result, record_result) {
