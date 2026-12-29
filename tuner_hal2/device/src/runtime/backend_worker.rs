@@ -36,7 +36,8 @@ use crate::px4::{classify_tmcc_tsid_read, decode_tmcc_tsid_list, Px4TmccTsidList
 use crate::runtime::{FrontendSignalState, FrontendWorkerContext};
 
 /// PX4のopen file descriptionをfrontendの選局sessionとLNB給電で共有する。
-/// 電圧・leaseの正本はservice runtimeのLnbRegistryにあり、ここではFDの寿命だけを管理する。
+/// 電圧・leaseの正本はservice runtimeのLnbRegistryにあり、ここではFDの寿命と
+/// 当該FDのioctl成功を物理適用の証跡として使用できるかだけを管理する。
 #[derive(Clone, Debug)]
 pub struct Px4ControlFd(Arc<PoisonTrackedMutex<Px4ControlFdState>>);
 
@@ -54,6 +55,8 @@ struct Px4ControlFdState {
     file: Weak<File>,
     worker: Weak<BackendSessionFile>,
     retained_power: Option<Arc<File>>,
+    // PX4の失敗後はdriver内部のフラグと実電圧が一致するとは限らない。
+    px4_apply_uncertainty: Option<HalError>,
 }
 
 #[derive(Debug)]
@@ -127,6 +130,7 @@ impl Px4ControlFd {
 
     fn apply_voltage(
         &self,
+        backend: FrontendBackendKind,
         voltage: FrontendLnbVoltage,
         open: impl FnOnce() -> Result<File, HalError>,
         apply: impl FnOnce(&File) -> Result<(), HalError>,
@@ -140,6 +144,27 @@ impl Px4ControlFd {
         let mut state = match self.lock() {
             Ok(state) => state,
             Err(error) => return FrontendBackendLnbApplyOutcome::Indeterminate(error),
+        };
+        let result = if backend == FrontendBackendKind::Px4CharDevice {
+            match result {
+                Err(error) => {
+                    state
+                        .px4_apply_uncertainty
+                        .get_or_insert_with(|| error.clone());
+                    Err(error)
+                }
+                Ok(()) if voltage == FrontendLnbVoltage::None => {
+                    // pinned px4 driverはGPIO OFF失敗後もlnb_power=falseを確定する。
+                    // 同一FDへのOFF再要求はGPIOに触れず成功し得る。物理OFFの証跡にはしない。
+                    state.px4_apply_uncertainty.clone().map_or(Ok(()), Err)
+                }
+                Ok(()) => {
+                    state.px4_apply_uncertainty = None;
+                    Ok(())
+                }
+            }
+        } else {
+            result
         };
         state.retained_power = if result.is_ok() && voltage == FrontendLnbVoltage::None {
             None
@@ -1107,6 +1132,7 @@ pub fn apply_frontend_backend_lnb_voltage_classified(
             ));
         };
         return control_fd.apply_voltage(
+            plan.backend,
             plan.voltage,
             || open_rw(&plan.device_path),
             |file| {
@@ -1743,6 +1769,7 @@ mod tests {
         assert!(matches!(first, HalError::LockPoisoned(p)
             if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 1));
         let outcome = control.apply_voltage(
+            FrontendBackendKind::Px4CharDevice,
             FrontendLnbVoltage::Voltage15V,
             || panic!("poisoned FD must not open"),
             |_| panic!("poisoned FD must not apply"),
@@ -1785,45 +1812,89 @@ mod tests {
     }
 
     #[test]
-    fn px4_off_retry_reuses_retained_fd_until_success() {
+    fn px4_off_retry_does_not_accept_driver_noop_after_gpio_failure() {
+        // pinned px4_device.cの最後のOFFはGPIO失敗時も端子フラグとカウントを更新する。
+        // 初回のGPIO書込み自体は失敗、次回ioctlは同値判定で成功する。
         let control = Px4ControlFd::default();
         let mut fd = None;
+        let mut driver_enabled = false;
+        let mut gpio_writes = 0;
+        let error = HalError::IoctlFailed {
+            backend: "px4",
+            path: None,
+            op: "PTX_DISABLE_LNB_POWER",
+            errno: 5,
+        };
         assert_eq!(
             control.apply_voltage(
+                FrontendBackendKind::Px4CharDevice,
                 FrontendLnbVoltage::Voltage15V,
                 || Ok(File::open("/dev/null").unwrap()),
                 |file| {
                     fd = Some(file.as_raw_fd());
+                    driver_enabled = true;
+                    gpio_writes += 1;
                     Ok(())
                 },
             ),
             FrontendBackendLnbApplyOutcome::Applied
         );
-        for succeed in [false, false, true] {
-            let result = control.apply_voltage(
-                FrontendLnbVoltage::None,
-                || panic!("OFF retry must not reopen the powered device"),
-                |file| {
-                    assert_eq!(Some(file.as_raw_fd()), fd);
-                    if succeed {
-                        Ok(())
-                    } else {
-                        Err(HalError::Unsupported("injected OFF failure"))
-                    }
-                },
-            );
+        for _ in 0..3 {
             assert_eq!(
-                result,
+                control.apply_voltage(
+                    FrontendBackendKind::Px4CharDevice,
+                    FrontendLnbVoltage::None,
+                    || panic!("OFF retry must not reopen the powered device"),
+                    |file| {
+                        assert_eq!(Some(file.as_raw_fd()), fd);
+                        if driver_enabled {
+                            gpio_writes += 1;
+                            driver_enabled = false;
+                            Err(error.clone())
+                        } else {
+                            Ok(())
+                        }
+                    },
+                ),
+                FrontendBackendLnbApplyOutcome::Indeterminate(error.clone())
+            );
+            assert!(control.lock().unwrap().retained_power.is_some());
+            assert_eq!(gpio_writes, 2);
+        }
+    }
+
+    // Linux DVBは同じOFFでも実際にFE_SET_VOLTAGEを呼ぶ。driver no-opの
+    // PX4固有条件を持ち込まず、I/O成功なら従来通り確定・FD解放する。
+    #[test]
+    fn dvb_off_retry_can_confirm_new_apply() {
+        let control = Px4ControlFd::default();
+        let mut writes = 0;
+        for succeed in [false, true] {
+            assert_eq!(
+                control.apply_voltage(
+                    FrontendBackendKind::LinuxDvb,
+                    FrontendLnbVoltage::None,
+                    || Ok(File::open("/dev/null").unwrap()),
+                    |_| {
+                        writes += 1;
+                        if succeed {
+                            Ok(())
+                        } else {
+                            Err(HalError::Unsupported("injected OFF failure"))
+                        }
+                    },
+                ),
                 if succeed {
                     FrontendBackendLnbApplyOutcome::Applied
                 } else {
                     FrontendBackendLnbApplyOutcome::Indeterminate(HalError::Unsupported(
                         "injected OFF failure",
                     ))
-                },
+                }
             );
             assert_eq!(control.lock().unwrap().retained_power.is_some(), !succeed);
         }
+        assert_eq!(writes, 2);
         assert!(control.lock().unwrap().file.upgrade().is_none());
     }
 
@@ -1833,6 +1904,7 @@ mod tests {
         let mut opened = None;
         assert_eq!(
             control.apply_voltage(
+                FrontendBackendKind::Px4CharDevice,
                 FrontendLnbVoltage::Voltage15V,
                 || Ok(File::open("/dev/null").unwrap()),
                 |file| {
@@ -1861,6 +1933,7 @@ mod tests {
         replacement.close().unwrap();
         assert_eq!(
             control.apply_voltage(
+                FrontendBackendKind::Px4CharDevice,
                 FrontendLnbVoltage::None,
                 || panic!("off open"),
                 |file| {
@@ -1883,6 +1956,7 @@ mod tests {
         for voltage in [FrontendLnbVoltage::Voltage15V, FrontendLnbVoltage::None] {
             assert_eq!(
                 control.apply_voltage(
+                    FrontendBackendKind::Px4CharDevice,
                     voltage,
                     || panic!("second open"),
                     |file| {
@@ -1906,6 +1980,7 @@ mod tests {
         let error = HalError::Unsupported("test physical operation failed");
         assert_eq!(
             control.apply_voltage(
+                FrontendBackendKind::Px4CharDevice,
                 FrontendLnbVoltage::Voltage15V,
                 || Err(error.clone()),
                 |_| panic!("cannot apply without FD")
@@ -1917,6 +1992,7 @@ mod tests {
         for voltage in [FrontendLnbVoltage::Voltage15V, FrontendLnbVoltage::None] {
             assert_eq!(
                 control.apply_voltage(
+                    FrontendBackendKind::Px4CharDevice,
                     voltage,
                     || Ok(File::open("/dev/null").unwrap()),
                     |file| {
@@ -1933,6 +2009,7 @@ mod tests {
         }
         assert_eq!(
             control.apply_voltage(
+                FrontendBackendKind::Px4CharDevice,
                 FrontendLnbVoltage::None,
                 || panic!("cleanup retry open"),
                 |file| {
@@ -1940,9 +2017,9 @@ mod tests {
                     Ok(())
                 }
             ),
-            FrontendBackendLnbApplyOutcome::Applied
+            FrontendBackendLnbApplyOutcome::Indeterminate(error)
         );
-        assert!(control.lock().unwrap().file.upgrade().is_none());
+        assert!(control.lock().unwrap().file.upgrade().is_some());
     }
 
     #[test]

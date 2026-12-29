@@ -538,17 +538,16 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     api: AidlApi::TunerOpenLnbById,
                 };
                 let mut old = None;
-                let failure = service.root_open_txn().open_lnb_root_object_for_id(
-                    lnb_id.0,
-                    open_method(),
-                    |entry| {
-                        assert_eq!(entry.lifecycle, crate::RuntimeObjectLifecycle::Prepared);
-                        old = Some(entry.clone());
-                        Err::<(), _>(HalError::Unsupported("injected handle preparation failure"))
-                    },
-                );
+                let failure = service
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id_with_failed_preparation_for_test(
+                        lnb_id.0,
+                        open_method(),
+                        &mut old,
+                    );
                 assert!(failure.is_err());
                 let old = old.unwrap();
+                assert_eq!(old.lifecycle, crate::RuntimeObjectLifecycle::Prepared);
                 assert!(service.object_table().entry(old.object_id()).is_none());
                 assert_eq!(
                     service.registry().lnb_runtime(lnb_id).unwrap().state(),

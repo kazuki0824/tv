@@ -104,6 +104,13 @@ impl PreparedLnbStateApply {
         self.fixed_release.as_ref()
     }
 
+    pub(crate) fn matches_runtime(&self, runtime: &LnbRuntime) -> bool {
+        runtime.owner_identity() == &self.owner_identity
+            && runtime.lnb_id() == self.lnb_id
+            && runtime.generation() == self.expected_generation
+            && runtime.state() == LnbRuntimeState::Applying
+    }
+
     pub const fn lnb_id(&self) -> i32 {
         self.lnb_id
     }
@@ -168,11 +175,7 @@ pub fn finish_lnb_state_apply(
     prepared: PreparedLnbStateApply,
     backend_result: LnbBackendApplyOutcome,
 ) -> Result<LnbElectricalState, LnbFailureRecord> {
-    if runtime.owner_identity() != &prepared.owner_identity
-        || runtime.lnb_id() != prepared.lnb_id
-        || runtime.generation() != prepared.expected_generation
-        || runtime.state() != LnbRuntimeState::Applying
-    {
+    if !prepared.matches_runtime(runtime) {
         return Err(LnbFailureRecord {
             lnb_id: runtime.lnb_id(),
             kind: LnbFailureKind::InvalidState,

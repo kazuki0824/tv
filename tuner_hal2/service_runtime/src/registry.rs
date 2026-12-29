@@ -912,6 +912,7 @@ impl RuntimeRegistry {
         self.lnb_registry
             .rails
             .finish_state_apply(id, prepared, outcome)
+            .map_err(maleicacid_tuner_hal2_lnb::LnbCompletionFailure::into_failure)
     }
 
     pub(crate) fn lnb_close_requires_quarantine_recovery(
@@ -938,7 +939,10 @@ impl RuntimeRegistry {
         prepared: PreparedLnbClose,
         outcome: LnbBackendApplyOutcome,
     ) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry.rails.finish_close(id, prepared, outcome)
+        self.lnb_registry
+            .rails
+            .finish_close(id, prepared, outcome)
+            .map_err(maleicacid_tuner_hal2_lnb::LnbCompletionFailure::into_failure)
     }
 
     pub(crate) fn reopen_lnb(&mut self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
@@ -979,7 +983,10 @@ impl RuntimeRegistry {
         prepared: PreparedLnbDiseqcCompletion,
         outcome: LnbBackendApplyOutcome,
     ) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry.rails.finish_diseqc(id, prepared, outcome)
+        self.lnb_registry
+            .rails
+            .finish_diseqc(id, prepared, outcome)
+            .map_err(maleicacid_tuner_hal2_lnb::LnbCompletionFailure::into_failure)
     }
 
     pub(crate) fn lnb_physical_io_authority(
@@ -1060,6 +1067,7 @@ impl RuntimeRegistry {
         self.lnb_registry
             .rails
             .finish_fixed_power_begin(reservation)
+            .map_err(|(error, _)| error)
     }
 
     pub(crate) fn defer_fixed_power_release_if_preparing(

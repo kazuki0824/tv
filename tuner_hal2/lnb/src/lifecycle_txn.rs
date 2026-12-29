@@ -75,6 +75,20 @@ pub struct PreparedLnbClose {
 }
 
 impl PreparedLnbClose {
+    pub(crate) fn matches_runtime(&self, runtime: &LnbRuntime) -> bool {
+        runtime.owner_identity() == &self.owner_identity
+            && runtime.lnb_id() == self.lnb_id
+            && runtime.generation() == self.expected_generation
+            && if self.already_released {
+                runtime.state() == LnbRuntimeState::Closed || runtime.has_released_drop_leak()
+            } else {
+                runtime.state()
+                    == (LnbRuntimeState::Closing {
+                        logical: self.logical_close,
+                    })
+            }
+    }
+
     pub const fn lnb_id(&self) -> i32 {
         self.lnb_id
     }
@@ -108,8 +122,10 @@ pub(crate) fn prepare_lnb_close_for_rail(
     reason: LnbLifecycleReason,
     logical_close: bool,
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
-    let released_drop_cleanup =
-        reason == LnbLifecycleReason::OwnerLoss && runtime.has_released_drop_leak();
+    // レールの確定値・他需要を確認した論理closeの場合だけ既解放として扱う。
+    let released_drop_cleanup = logical_close
+        && reason == LnbLifecycleReason::OwnerLoss
+        && runtime.has_released_drop_leak();
     prepare_lnb_close_with_shared_rail(runtime, reason, logical_close, released_drop_cleanup)
 }
 
@@ -146,18 +162,7 @@ pub(crate) fn finish_lnb_close(
     prepared: PreparedLnbClose,
     backend_result: LnbBackendApplyOutcome,
 ) -> Result<(), LnbFailureRecord> {
-    if runtime.owner_identity() != &prepared.owner_identity
-        || runtime.lnb_id() != prepared.lnb_id
-        || runtime.generation() != prepared.expected_generation
-        || (prepared.already_released
-            && runtime.state() != LnbRuntimeState::Closed
-            && !runtime.has_released_drop_leak())
-        || (!prepared.already_released
-            && runtime.state()
-                != (LnbRuntimeState::Closing {
-                    logical: prepared.logical_close,
-                }))
-    {
+    if !prepared.matches_runtime(runtime) {
         return Err(LnbFailureRecord {
             lnb_id: runtime.lnb_id(),
             kind: LnbFailureKind::InvalidState,

@@ -564,16 +564,15 @@ impl ITuner for TunerAidlService {
     }
 
     fn openLnbById(&self, lnb_id: i32) -> BinderResult<Strong<dyn ILnb>> {
-        let (_, handle) = self
+        let entry = self
             .lock_runtime()?
             .root_open_txn()
             .open_lnb_root_object_for_id(
                 lnb_id,
                 public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenLnbById, None),
-                |entry| Ok(Self::handle_from_runtime_entry(entry)),
             )
             .map_err(status_from_hal_error)?;
-        Ok(self.lnb_object_from_handle(handle))
+        Ok(self.lnb_object_from_handle(Self::handle_from_runtime_entry(&entry)))
     }
 
     fn openLnbByName(

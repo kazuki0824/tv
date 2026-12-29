@@ -46,6 +46,14 @@ struct FixedPowerLease {
 ///     let _ = registry.rollback_fixed_power_acquisition(ticket);
 /// }
 /// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_lnb::{LnbRailRegistry, FixedPowerLeaseAcquisition};
+/// fn discard_returned(registry: &mut LnbRailRegistry, ticket: FixedPowerLeaseAcquisition) {
+///     registry.rollback_fixed_power_acquisition(ticket).unwrap_err().1;
+/// }
+/// ```
+#[must_use = "固定給電取得票は対応する取得または取消に使用する必要があります"]
 #[derive(Debug)]
 pub struct FixedPowerLeaseAcquisition {
     owner_identity: LnbOwnerIdentity,
@@ -126,6 +134,26 @@ pub struct PreparedLnbDiseqcCompletion {
     owner_identity: LnbOwnerIdentity,
     lnb_id: LnbRuntimeId,
     generation: u64,
+}
+
+/// 結果を受理できない完了では、一回限りの票と既知のbackend結果を返す。
+/// 受理済みのbackend失敗とは区別し、発行元での完了に再I/Oを要求しない。
+#[derive(Debug)]
+pub enum LnbCompletionFailure<P> {
+    Rejected {
+        failure: LnbFailureRecord,
+        prepared: P,
+        outcome: LnbBackendApplyOutcome,
+    },
+    Failed(LnbFailureRecord),
+}
+
+impl<P> LnbCompletionFailure<P> {
+    pub fn into_failure(self) -> LnbFailureRecord {
+        match self {
+            Self::Rejected { failure, .. } | Self::Failed(failure) => failure,
+        }
+    }
 }
 
 // 登録時の既定値と、実機適用で得た物理値を同じレール所有部分で区別する。
@@ -418,7 +446,19 @@ impl LnbRailRegistry {
         id: LnbRuntimeId,
         prepared: PreparedLnbStateApply,
         outcome: LnbBackendApplyOutcome,
-    ) -> Result<LnbElectricalState, LnbFailureRecord> {
+    ) -> Result<LnbElectricalState, LnbCompletionFailure<PreparedLnbStateApply>> {
+        let rejected = |prepared| LnbCompletionFailure::Rejected {
+            failure: Self::missing_runtime_failure(id),
+            prepared,
+            outcome,
+        };
+        if !self
+            .runtimes
+            .get(&id)
+            .is_some_and(|runtime| prepared.matches_runtime(runtime))
+        {
+            return Err(rejected(prepared));
+        }
         let release_frontend = if let Some((frontend_id, owner_identity)) = prepared.fixed_release()
         {
             if !self
@@ -430,21 +470,22 @@ impl LnbRailRegistry {
                         && lease.pending_begins == 0
                 })
             {
-                return Err(Self::missing_runtime_failure(id));
+                return Err(rejected(prepared));
             }
             Some(*frontend_id)
         } else {
             None
         };
-        let runtime = self
-            .runtimes
-            .get_mut(&id)
-            .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        let voltage = self
+        let Some(runtime) = self.runtimes.get_mut(&id) else {
+            return Err(rejected(prepared));
+        };
+        let Some(voltage) = self
             .physical_keys
             .get(&id)
             .and_then(|key| self.committed_voltages.get_mut(key))
-            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        else {
+            return Err(rejected(prepared));
+        };
         let result = finish_lnb_state_apply(runtime, prepared, outcome);
         match &result {
             Ok(state) => {
@@ -459,10 +500,10 @@ impl LnbRailRegistry {
             {
                 *voltage = CommittedRailVoltage::Unknown
             }
-            Err(_) => return result,
+            Err(_) => return result.map_err(LnbCompletionFailure::Failed),
         }
         self.invalidate_rail_acquisitions(id);
-        result
+        result.map_err(LnbCompletionFailure::Failed)
     }
 
     fn invalidate_rail_acquisitions(&mut self, id: LnbRuntimeId) {
@@ -520,10 +561,10 @@ impl LnbRailRegistry {
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         // 初期OFFは実適用の証跡ではない。確定済みの最後のOFFだけをOwnerLossで再利用する。
         Ok(reason == LnbLifecycleReason::OwnerLoss
-            && matches!(
+            && (matches!(
                 runtime.state(),
                 crate::LnbRuntimeState::Open | crate::LnbRuntimeState::Closing { logical: true }
-            )
+            ) || runtime.has_only_drop_leak())
             && !runtime.has_public_voltage_demand()
             && self
                 .physical_keys
@@ -545,10 +586,9 @@ impl LnbRailRegistry {
         if runtime.state() != crate::LnbRuntimeState::Quarantined {
             return Ok(false);
         }
-        let retain_shared_rail = self.close_retains_shared_rail(id)?;
         Ok(!(reason == LnbLifecycleReason::OwnerLoss
             && runtime.has_only_drop_leak()
-            && (runtime.has_released_drop_leak() || retain_shared_rail)))
+            && self.close_can_be_logical(id, reason)?))
     }
 
     pub fn prepare_close(
@@ -572,19 +612,31 @@ impl LnbRailRegistry {
         id: LnbRuntimeId,
         prepared: PreparedLnbClose,
         outcome: LnbBackendApplyOutcome,
-    ) -> Result<(), LnbFailureRecord> {
-        if prepared.is_logical_close() && !self.close_can_be_logical(id, prepared.reason())? {
-            return Err(Self::missing_runtime_failure(id));
-        }
-        let runtime = self
+    ) -> Result<(), LnbCompletionFailure<PreparedLnbClose>> {
+        let rejected = |prepared| LnbCompletionFailure::Rejected {
+            failure: Self::missing_runtime_failure(id),
+            prepared,
+            outcome,
+        };
+        if !self
             .runtimes
-            .get_mut(&id)
-            .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        let voltage = self
+            .get(&id)
+            .is_some_and(|runtime| prepared.matches_runtime(runtime))
+            || (prepared.is_logical_close()
+                && self.close_can_be_logical(id, prepared.reason()) != Ok(true))
+        {
+            return Err(rejected(prepared));
+        }
+        let Some(runtime) = self.runtimes.get_mut(&id) else {
+            return Err(rejected(prepared));
+        };
+        let Some(voltage) = self
             .physical_keys
             .get(&id)
             .and_then(|key| self.committed_voltages.get_mut(key))
-            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        else {
+            return Err(rejected(prepared));
+        };
         let physical_close = prepared.requires_backend_io();
         let logical_close = prepared.is_logical_close();
         let result = finish_lnb_close(runtime, prepared, outcome);
@@ -603,7 +655,7 @@ impl LnbRailRegistry {
         if logical_close && result.is_ok() {
             self.preserve_power_after_logical_release(id);
         }
-        result
+        result.map_err(LnbCompletionFailure::Failed)
     }
 
     pub fn reopen(&mut self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
@@ -686,17 +738,21 @@ impl LnbRailRegistry {
         id: LnbRuntimeId,
         prepared: PreparedLnbDiseqcCompletion,
         outcome: LnbBackendApplyOutcome,
-    ) -> Result<(), LnbFailureRecord> {
-        let runtime = self
-            .runtimes
-            .get_mut(&id)
-            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+    ) -> Result<(), LnbCompletionFailure<PreparedLnbDiseqcCompletion>> {
+        let rejected = |prepared| LnbCompletionFailure::Rejected {
+            failure: Self::missing_runtime_failure(id),
+            prepared,
+            outcome,
+        };
+        let Some(runtime) = self.runtimes.get_mut(&id) else {
+            return Err(rejected(prepared));
+        };
         if id != prepared.lnb_id
             || runtime.owner_identity() != &prepared.owner_identity
             || runtime.generation() != prepared.generation
             || runtime.state() != crate::LnbRuntimeState::Applying
         {
-            return Err(Self::missing_runtime_failure(id));
+            return Err(rejected(prepared));
         }
         match outcome {
             LnbBackendApplyOutcome::Applied => {
@@ -705,23 +761,25 @@ impl LnbRailRegistry {
             }
             LnbBackendApplyOutcome::Rejected(kind) => {
                 runtime.finish_diseqc_without_electrical_change();
-                Err(LnbFailureRecord {
+                Err(LnbCompletionFailure::Failed(LnbFailureRecord {
                     lnb_id: id.0,
                     kind,
                     step: LnbFailureStep::SendDiseqc,
-                })
+                }))
             }
             LnbBackendApplyOutcome::Indeterminate(kind) => {
-                let voltage = self
+                let Some(voltage) = self
                     .physical_keys
                     .get(&id)
                     .and_then(|key| self.committed_voltages.get_mut(key))
-                    .ok_or_else(|| Self::missing_runtime_failure(id))?;
+                else {
+                    return Err(rejected(prepared));
+                };
                 *voltage = CommittedRailVoltage::Unknown;
                 let failure =
                     runtime.quarantine_indeterminate_backend(kind, LnbFailureStep::SendDiseqc);
                 self.invalidate_rail_acquisitions(id);
-                Err(failure)
+                Err(LnbCompletionFailure::Failed(failure))
             }
         }
     }
@@ -904,28 +962,35 @@ impl LnbRailRegistry {
     pub fn finish_fixed_power_begin(
         &mut self,
         reservation: FixedPowerBeginReservation,
-    ) -> Result<Option<u64>, HalError> {
-        let lease = self
-            .fixed_power_leases
-            .get_mut(&reservation.frontend_id)
-            .ok_or_else(|| {
+    ) -> Result<Option<u64>, (HalError, FixedPowerBeginReservation)> {
+        let Some(lease) = self.fixed_power_leases.get_mut(&reservation.frontend_id) else {
+            return Err((
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "missing fixed-power lease for completion",
-                )
-            })?;
+                ),
+                reservation,
+            ));
+        };
         if lease.owner_identity != reservation.owner_identity {
-            return Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "fixed-power begin reservation does not belong to the current lease",
+            return Err((
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "fixed-power begin reservation does not belong to the current lease",
+                ),
+                reservation,
             ));
         }
-        lease.pending_begins = lease.pending_begins.checked_sub(1).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "fixed-power begin count underflow",
-            )
-        })?;
+        let Some(remaining) = lease.pending_begins.checked_sub(1) else {
+            return Err((
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "fixed-power begin count underflow",
+                ),
+                reservation,
+            ));
+        };
+        lease.pending_begins = remaining;
         Ok(if lease.pending_begins == 0 {
             lease.deferred_release_generation.take()
         } else {
@@ -2042,11 +2107,21 @@ mod tests {
             .reserve_fixed_power_begin(FrontendRuntimeId(9))
             .unwrap();
         assert!(rails.defer_fixed_power_release_if_preparing(FrontendRuntimeId(9), 13));
-        for invalid in [foreign, stale] {
-            assert!(matches!(
-                rails.finish_fixed_power_begin(invalid),
-                Err(HalError::InvalidState { .. })
-            ));
+        for (invalid, foreign_owner) in [(foreign, true), (stale, false)] {
+            let Err((HalError::InvalidState { .. }, returned)) =
+                rails.finish_fixed_power_begin(invalid)
+            else {
+                panic!("foreign begin must return reservation");
+            };
+            if foreign_owner {
+                assert!(other.finish_fixed_power_begin(returned).unwrap().is_none());
+                assert_eq!(
+                    other
+                        .release_fixed_power_lease(FrontendRuntimeId(9))
+                        .unwrap(),
+                    FixedPowerLeaseRelease::Released
+                );
+            }
             assert!(rails
                 .release_fixed_power_lease(FrontendRuntimeId(9))
                 .is_err());
@@ -2186,6 +2261,40 @@ mod tests {
     }
 
     #[test]
+    fn owner_loss_drop_initial_off_requires_physical_confirmation() {
+        for confirmed in [false, true] {
+            let mut rails = LnbRailRegistry::default();
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            if confirmed {
+                let ticket = rails
+                    .prepare_state_apply(LNB_1, LnbElectricalState::safe(), true)
+                    .unwrap();
+                rails
+                    .finish_state_apply(LNB_1, ticket, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+            }
+            rails.record_drop_leak(LNB_1).unwrap();
+            let reason = LnbLifecycleReason::OwnerLoss;
+            assert_eq!(
+                rails
+                    .close_requires_quarantine_recovery(LNB_1, reason)
+                    .unwrap(),
+                !confirmed
+            );
+            let ticket = rails.prepare_close(LNB_1, reason).unwrap();
+            assert_eq!(ticket.requires_backend_io(), !confirmed);
+            rails
+                .finish_close(LNB_1, ticket, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            assert!(rails.runtime(LNB_1).unwrap().has_released_drop_leak());
+            assert_eq!(
+                rails.committed_voltages.get("rail"),
+                Some(&CommittedRailVoltage::Applied(LnbVoltage::None))
+            );
+        }
+    }
+
+    #[test]
     fn known_shared_demand_cleanup_matrix_preserves_peer_and_releases_last() {
         for dropped in 0..4 {
             for demand in 0..4 {
@@ -2222,7 +2331,10 @@ mod tests {
                         };
                         let prepared = rails.prepare_close(LnbRuntimeId(id), reason).unwrap();
                         let io_required = peer_before.is_none()
-                            && !(dropped & bit(id) != 0 && demand & bit(id) == 0);
+                            && !(reason == LnbLifecycleReason::OwnerLoss
+                                && demand & bit(id) == 0
+                                && rails.committed_voltages.get("rail")
+                                    == Some(&CommittedRailVoltage::Applied(LnbVoltage::None)));
                         assert_eq!(prepared.requires_backend_io(), io_required);
                         if io_required && index == 1 {
                             assert!(rails
@@ -2459,9 +2571,14 @@ mod tests {
             };
             // 同じID・世代で準備済みでも、他ownerの票は状態を変えずに拒否する。
             let generation = target.runtime(LNB_1).unwrap().generation();
-            assert!(target
-                .finish_close(LNB_1, foreign, LnbBackendApplyOutcome::Applied)
-                .is_err());
+            let Err(LnbCompletionFailure::Rejected {
+                prepared: foreign,
+                outcome,
+                ..
+            }) = target.finish_close(LNB_1, foreign, LnbBackendApplyOutcome::Applied)
+            else {
+                panic!("foreign close must return completion");
+            };
             let runtime = target.runtime(LNB_1).unwrap();
             assert_eq!(runtime.generation(), generation);
             assert_eq!(
@@ -2499,6 +2616,16 @@ mod tests {
                     Some(LnbVoltage::Voltage15V)
                 );
             }
+            let issuer = if foreign_physical {
+                &mut sole
+            } else {
+                &mut shared
+            };
+            issuer.finish_close(LNB_1, foreign, outcome).unwrap();
+            assert_eq!(
+                issuer.runtime(LNB_1).unwrap().state(),
+                LnbRuntimeState::Closed
+            );
         }
     }
 
@@ -2591,9 +2718,14 @@ mod tests {
                 (&mut sole, high, low, LnbVoltage::Voltage11V)
             };
             let generation = target.runtime(LNB_1).unwrap().generation();
-            assert!(target
-                .finish_state_apply(LNB_1, foreign, LnbBackendApplyOutcome::Applied)
-                .is_err());
+            let Err(LnbCompletionFailure::Rejected {
+                prepared: foreign,
+                outcome,
+                ..
+            }) = target.finish_state_apply(LNB_1, foreign, LnbBackendApplyOutcome::Applied)
+            else {
+                panic!("foreign apply must return completion");
+            };
             let runtime = target.runtime(LNB_1).unwrap();
             assert_eq!(runtime.generation(), generation);
             assert_eq!(runtime.state(), LnbRuntimeState::Applying);
@@ -2632,6 +2764,12 @@ mod tests {
                     Some(LnbVoltage::Voltage15V)
                 );
             }
+            let issuer = if foreign_11v { &mut sole } else { &mut shared };
+            issuer.finish_state_apply(LNB_1, foreign, outcome).unwrap();
+            assert_eq!(
+                issuer.runtime(LNB_1).unwrap().state(),
+                LnbRuntimeState::Open
+            );
         }
     }
 
@@ -2765,7 +2903,7 @@ mod tests {
                 LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
             )
             .unwrap_err();
-        assert_eq!(error.step, LnbFailureStep::ValidateState);
+        assert_eq!(error.into_failure().step, LnbFailureStep::ValidateState);
         assert_eq!(
             rails.runtime(LNB_1).unwrap().state(),
             LnbRuntimeState::Applying
@@ -2791,7 +2929,19 @@ mod tests {
         let foreign = first.prepare_diseqc(LNB_1).unwrap();
         let own = second.prepare_diseqc(LNB_1).unwrap();
         let outcome = LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed);
-        assert!(second.finish_diseqc(LNB_1, foreign, outcome).is_err());
+        let Err(LnbCompletionFailure::Rejected {
+            prepared: foreign,
+            outcome,
+            ..
+        }) = second.finish_diseqc(LNB_1, foreign, outcome)
+        else {
+            panic!("foreign DiSEqC must return completion");
+        };
+        assert!(first.finish_diseqc(LNB_1, foreign, outcome).is_err());
+        assert_eq!(
+            first.runtime(LNB_1).unwrap().state(),
+            LnbRuntimeState::Quarantined
+        );
         assert_eq!(
             second.runtime(LNB_1).unwrap().state(),
             LnbRuntimeState::Applying

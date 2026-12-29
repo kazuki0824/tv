@@ -262,22 +262,26 @@ impl RootOpenTxn<'_> {
         }
     }
 
-    /// LNBの予約・公開準備・確定/取消しは同じRootOpenTxnとservice lock内で完結する。
-    /// 公開準備はhandleの構築に限定し、runtimeや予約票を外へ渡さない。
-    ///
-    /// ```compile_fail
-    /// use maleicacid_tuner_hal2_service_runtime::{RootOpenTxn, RuntimeObjectEntry};
-    /// use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
-    /// fn retain_reservation<'a>(txn: &mut RootOpenTxn<'a>, method: AidlMethodCall) -> &'a RuntimeObjectEntry {
-    ///     txn.open_lnb_root_object_for_id(1, method, |entry| Ok(entry)).unwrap().1
-    /// }
-    /// ```
-    pub fn open_lnb_root_object_for_id<T>(
+    /// LNBの予約・公開ID/世代の確定・確定/取消しは同じRootOpenTxnで完結する。
+    pub fn open_lnb_root_object_for_id(
         &mut self,
         lnb_id: i32,
         method: AidlMethodCall,
-        prepare_handle: impl FnOnce(&RuntimeObjectEntry) -> Result<T, HalError>,
-    ) -> Result<(RuntimeObjectEntry, T), HalError> {
+    ) -> Result<RuntimeObjectEntry, HalError> {
+        self.open_lnb_root_object_for_id_inner(
+            lnb_id,
+            method,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn open_lnb_root_object_for_id_inner(
+        &mut self,
+        lnb_id: i32,
+        method: AidlMethodCall,
+        #[cfg(test)] fail_prepared: Option<&mut Option<RuntimeObjectEntry>>,
+    ) -> Result<RuntimeObjectEntry, HalError> {
         preflight_root_method_dispatch(self.runtime, method)?;
         let lnb_key = crate::registry::LnbRuntimeId(lnb_id);
         if !self.runtime.has_lnb_id(lnb_id) {
@@ -317,15 +321,19 @@ impl RootOpenTxn<'_> {
                 RuntimeOwnerRelation::Root,
             )
             .map_err(object_table_error_to_hal)?;
-        let result = prepare_handle(&entry).and_then(|handle| {
+        let result = (|| {
+            #[cfg(test)]
+            if let Some(failed) = fail_prepared {
+                *failed = Some(entry.clone());
+                return Err(HalError::Unsupported("injected handle preparation failure"));
+            }
+            // Preparedで割り当てたkind/id/generationはcommitで変化しない。
             self.runtime.open_lnb_for_public_id(lnb_id)?;
-            let committed = self
-                .runtime
+            self.runtime
                 .object_table_mut()
                 .commit_prepared(entry.object_id, entry.generation)
-                .map_err(object_table_error_to_hal)?;
-            Ok((committed, handle))
-        });
+                .map_err(object_table_error_to_hal)
+        })();
         match result {
             Ok(committed) => Ok(committed),
             Err(primary) => match self
@@ -350,8 +358,17 @@ impl RootOpenTxn<'_> {
         lnb_id: i32,
         method: AidlMethodCall,
     ) -> Result<RuntimeObjectEntry, HalError> {
-        self.open_lnb_root_object_for_id(lnb_id, method, |_| Ok(()))
-            .map(|(entry, ())| entry)
+        self.open_lnb_root_object_for_id(lnb_id, method)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_lnb_root_object_for_id_with_failed_preparation_for_test(
+        &mut self,
+        lnb_id: i32,
+        method: AidlMethodCall,
+        failed: &mut Option<RuntimeObjectEntry>,
+    ) -> Result<RuntimeObjectEntry, HalError> {
+        self.open_lnb_root_object_for_id_inner(lnb_id, method, Some(failed))
     }
 
     pub fn open_lnb_root_object_by_name(
