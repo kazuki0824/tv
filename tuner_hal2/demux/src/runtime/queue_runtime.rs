@@ -2123,8 +2123,8 @@ mod dvr_queue_cleanup_tests {
         };
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
-            // 判定はgate lock内で行われる。先行票が残る間はworkerが許可を取れないため、
-            // 判定後に同じlockを取得できればCondvar待機に入ったことを確認できる。
+            // 判定はgate lock内で行われる。workerが許可を取れない条件を維持したまま
+            // 判定後に同じlockを取得できれば、Condvar待機に入ったことを確認できる。
             if gate.inner.data.lock().unwrap().first_ordered_calls.get() > previous_calls {
                 return;
             }
@@ -2408,7 +2408,9 @@ mod dvr_queue_cleanup_tests {
             .unwrap();
         let old_wait = gate.callback_admission(&old_order).unwrap();
         let (send_old, receive_old) = mpsc::channel();
+        let previous_calls = gate.inner.data.lock().unwrap().first_ordered_calls.get();
         let old_worker = thread::spawn(move || send_old.send(old_wait.acquire().unwrap()).unwrap());
+        wait_for_ordered_callback_wait(&gate, previous_calls);
 
         // callback進行中でもproducer排出は確定し、待機中の旧配送は失効する。
         gate.begin_drain(FilterDrainBoundary::Flush)
@@ -2425,7 +2427,9 @@ mod dvr_queue_cleanup_tests {
         let new_order = projected_notice(&gate);
         let new_wait = gate.callback_admission(&new_order).unwrap();
         let (send_new, receive_new) = mpsc::channel();
+        let previous_calls = gate.inner.data.lock().unwrap().first_ordered_calls.get();
         let new_worker = thread::spawn(move || send_new.send(new_wait.acquire().unwrap()).unwrap());
+        wait_for_ordered_callback_wait(&gate, previous_calls);
         // 旧callbackがまだ終わっていない状態でcloseしても待たない。
         gate.close().unwrap();
         assert!(receive_new
@@ -2442,15 +2446,14 @@ mod dvr_queue_cleanup_tests {
         let drain = gate.begin_drain(FilterDrainBoundary::Reconfigure).unwrap();
         let (send, receive) = mpsc::channel();
         let worker = thread::spawn(move || send.send(admission.acquire().unwrap()).unwrap());
-        assert!(receive.recv_timeout(Duration::from_millis(5)).is_err());
+        wait_for_ordered_callback_wait(&gate, 0);
         drop(drain);
-        assert!(receive
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap()
-            .is_current()
-            .unwrap());
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            gate.close().unwrap();
+        }
         worker.join().unwrap();
+        assert!(result.unwrap().unwrap().is_current().unwrap());
     }
 
     #[test]
