@@ -658,9 +658,9 @@ impl TunerServiceRuntime {
 
     pub fn discard_undelivered_filter_media(
         &mut self,
-        snapshot: crate::FilterEventDeliverySnapshot,
+        snapshot: &crate::FilterEventDeliverySnapshot,
     ) -> Result<(), HalError> {
-        let crate::FilterEventDelivery::Media(event) = snapshot.event else {
+        let crate::FilterEventDelivery::Media(event) = &snapshot.event else {
             return Ok(());
         };
         let entry = self.object_table.entry(snapshot.object_id).ok_or_else(|| {

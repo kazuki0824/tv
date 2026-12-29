@@ -37,9 +37,9 @@ use super::filter_producer_drain_gate::{
 };
 use super::pcr_clock_anchor::{PcrClockAnchorStore, PcrObservationOutcome};
 use super::queue_runtime::{
-    DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackPermit, FilterDrainTxn,
-    QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn, QueueRuntime,
-    QueueRuntimeError, QueueRuntimeErrorKind,
+    DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackOrder, FilterCallbackPermit,
+    FilterDrainTxn, QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn,
+    QueueRuntime, QueueRuntimeError, QueueRuntimeErrorKind,
 };
 use super::source_boundary::{
     apply_filter_source_boundary_change, connect_filter_source_boundary_change,
@@ -2214,8 +2214,8 @@ impl DemuxRuntime {
     }
 
     // 実FMQのread pointerを進める試験用読取り。mirrorではない。
-    #[cfg(test)]
-    pub(crate) fn read_filter_fmq_bytes_for_test(
+    #[cfg(any(test, feature = "test-playback-fmq"))]
+    pub fn read_filter_fmq_bytes_for_test(
         &self,
         filter_id: i32,
     ) -> Result<Vec<u8>, DemuxRuntimeError> {
@@ -2580,21 +2580,59 @@ impl DemuxRuntime {
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
     }
 
+    pub fn active_filter_callback_start_id(
+        &self,
+        filter_id: i32,
+    ) -> Result<Option<i32>, DemuxRuntimeError> {
+        let filter = self
+            .filters
+            .get(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
+        Ok(if filter.state().is_started() {
+            filter.pending_start_id()
+        } else {
+            None
+        })
+    }
+
+    pub fn is_filter_callback_order_current(
+        &self,
+        filter_id: i32,
+        order: &FilterCallbackOrder,
+    ) -> Result<bool, DemuxRuntimeError> {
+        let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
+            return Ok(false);
+        };
+        gate.is_callback_order_current(order)
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
+    }
+
+    pub fn project_filter_callback_order(
+        &self,
+        filter_id: i32,
+    ) -> Result<FilterCallbackOrder, DemuxRuntimeError> {
+        self.filter_producer_gates
+            .get(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
+            .project_callback_order()
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
+    }
+
     pub fn filter_callback_admission(
         &self,
         filter_id: i32,
         delivery_generation: u64,
         start_id: Option<i32>,
+        order: Option<&FilterCallbackOrder>,
     ) -> Result<Option<FilterCallbackAdmission>, DemuxRuntimeError> {
-        if self.pending_filter_start_id(filter_id)? != start_id {
+        if self.active_filter_callback_start_id(filter_id)? != start_id {
             return Ok(None);
         }
-        Ok(Some(
-            self.filter_producer_gates
-                .get(&filter_id)
-                .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
-                .callback_admission(delivery_generation, start_id),
-        ))
+        Ok(self
+            .filter_producer_gates
+            .get(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
+            .callback_admission(delivery_generation, start_id, order))
     }
 
     pub fn filter_callback_delivery_ready(
@@ -2611,7 +2649,7 @@ impl DemuxRuntime {
         Ok(permit
             .is_current()
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?
-            && self.pending_filter_start_id(filter_id)? == permit.start_id())
+            && self.active_filter_callback_start_id(filter_id)? == permit.start_id())
     }
 
     pub fn begin_callback_delivery_call(
@@ -2643,7 +2681,9 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::invalid_state(filter_id));
         }
         let Some(start_id) = permit.start_id() else {
-            return Ok(());
+            return permit
+                .complete_order()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error));
         };
         // callback開始後のflushでは既に配送を開始したIDを消費する。
         // 別のreconfigureで置換された予約IDは消費しない。
@@ -2653,7 +2693,7 @@ impl DemuxRuntime {
         Ok(())
     }
 
-    pub(crate) fn fence_callback_delivery_for_same_configure(
+    pub(crate) fn validate_callback_delivery_for_same_configure(
         &mut self,
         filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
@@ -2662,7 +2702,7 @@ impl DemuxRuntime {
             .get(&filter_id)
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))
             .and_then(|gate| {
-                gate.advance_callback_delivery_generation()
+                gate.validate_same_configure()
                     .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
             });
         if result.is_err() {
