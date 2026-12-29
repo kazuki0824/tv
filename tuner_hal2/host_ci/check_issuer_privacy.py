@@ -42,7 +42,9 @@ mod issuer_privacy_probe {
     fn forbidden_snapshot() {
         let _ = FilterEventDeliverySnapshot {
             object_id: AidlObjectId(1), generation: AidlObjectGeneration(1), filter_id: 1,
-            delivery_generation: 1, delivery: unreachable!(),
+            delivery_generation: 1,
+            // cargo check --tests による型検査専用で、関数は実行されない。
+            delivery: unreachable!(),
         };
     }
 }
@@ -56,25 +58,35 @@ mod issuer_privacy_probe {
 
     fn forbidden_admission() {
         let _ = FilterCallbackAdmission {
-            delivery_generation: 1, start_id: Some(1), order: 1, revision: 0, inner: unreachable!(),
+            delivery_generation: 1, start_id: Some(1), order: 1, revision: 0,
+            // cargo check --tests による型検査専用で、関数は実行されない。
+            inner: unreachable!(),
         };
     }
 
     fn forbidden_order() {
         let _ = FilterCallbackOrder {
-            filter_id: 1, event: FilterCallbackEvent::Status(FilterStatusEvent::DataReady), key: unreachable!(),
+            filter_id: 1, event: FilterCallbackEvent::Status(FilterStatusEvent::DataReady),
+            // cargo check --tests による型検査専用で、関数は実行されない。
+            key: unreachable!(),
         };
     }
 
     fn forbidden_start() {
         let _ = FilterCallbackStart {
-            generation: 1, sequence: 1, revision: 0, filter_id: 1, start_id: 1, gate: unreachable!(),
+            generation: 1, sequence: 1, revision: 0, filter_id: 1, start_id: 1,
+            // cargo check --tests による型検査専用で、関数は実行されない。
+            gate: unreachable!(),
         };
     }
 
     fn forbidden_permit() {
         let _ = FilterCallbackPermit {
-            delivery_generation: 1, start_id: Some(1), order: 1, revision: 0, kind: unreachable!(), started: true, committed: false, inner: unreachable!(),
+            delivery_generation: 1, start_id: Some(1), order: 1, revision: 0,
+            // cargo check --tests による型検査専用で、関数は実行されない。
+            kind: unreachable!(), started: true, committed: false,
+            // cargo check --tests による型検査専用で、関数は実行されない。
+            inner: unreachable!(),
         };
     }
 }
