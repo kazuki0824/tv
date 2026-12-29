@@ -11107,6 +11107,68 @@ mod scan_contract_tests {
         }
     }
 
+    fn fixed_15v_state_for_test() -> maleicacid_tuner_hal2_lnb::LnbElectricalState {
+        use maleicacid_tuner_hal2_lnb::{LnbElectricalState, LnbVoltage};
+        LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        }
+    }
+
+    fn open_frontend_with_fixed_15v_for_test(
+        service: &mut TunerServiceRuntime,
+        frontend_id: FrontendRuntimeId,
+        lnb_id: crate::registry::LnbRuntimeId,
+        public_id: Option<crate::registry::LnbRuntimeId>,
+    ) -> crate::RuntimeObjectEntry {
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+
+        let object = service
+            .root_open_txn()
+            .open_frontend_root_object_for_id(
+                frontend_id.0,
+                AidlMethodCall::PublicApi {
+                    object: AidlObjectKind::Tuner,
+                    api: AidlApi::TunerOpenFrontendById,
+                },
+            )
+            .unwrap();
+        let registry = service.registry_mut_for_test();
+        registry
+            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+            .unwrap();
+        let electrical = fixed_15v_state_for_test();
+        let prepared = match public_id {
+            Some(public_id) => registry.prepare_public_lnb_voltage_apply(public_id, electrical),
+            None => registry.prepare_lnb_state_apply(lnb_id, electrical),
+        }
+        .unwrap();
+        registry
+            .finish_lnb_state_apply(
+                public_id.unwrap_or(lnb_id),
+                prepared,
+                LnbBackendApplyOutcome::Applied,
+            )
+            .unwrap();
+        object
+    }
+
+    fn fixed_power_isdbs_request(stream_id: Option<u32>) -> FrontendTuneRequest {
+        FrontendTuneRequest {
+            system: FrontendSystem::IsdbS,
+            frequency: 1_049_480_000,
+            end_frequency: None,
+            stream_id,
+            stream_id_kind: stream_id
+                .map(|_| maleicacid_tuner_hal2_common::FrontendStreamIdKind::AbsoluteStreamId),
+            bandwidth_hz: None,
+            symbol_rate: Some(28_860_000),
+            isdbt_layer_settings: Vec::new(),
+            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+        }
+    }
+
     #[test]
     fn matching_stop_during_real_replacement_wait_preserves_cleanup_generation() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
@@ -11114,12 +11176,8 @@ mod scan_contract_tests {
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use crate::tests::start_frontend_worker_fixture;
         use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
-        use maleicacid_tuner_hal2_domain_request::{
-            AidlApi, AidlMethodCall, FrontendSettingsRequest,
-        };
-        use maleicacid_tuner_hal2_lnb::{
-            LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
-        };
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FrontendSettingsRequest};
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
 
         for (old_kind, replacement) in [
             (FrontendWorkerKind::Tune, FrontendWorkerKind::Tune),
@@ -11164,44 +11222,13 @@ mod scan_contract_tests {
                     },
                     "old worker did not exit before the replacement deadline",
                 );
-                let object = service
-                    .root_open_txn()
-                    .open_frontend_root_object_for_id(
-                        frontend_id.0,
-                        AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenFrontendById,
-                        },
-                    )
-                    .unwrap();
-                let registry = service.registry_mut_for_test();
-                registry
-                    .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                    .unwrap();
-                let electrical = LnbElectricalState {
-                    voltage: LnbVoltage::Voltage15V,
-                    ..LnbElectricalState::safe()
-                };
-                let prepared = if public_voltage {
-                    registry.prepare_public_lnb_voltage_apply(lnb_id, electrical)
-                } else {
-                    registry.prepare_lnb_state_apply(lnb_id, electrical)
-                }
-                .unwrap();
-                registry
-                    .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
-                    .unwrap();
-                let request = FrontendTuneRequest {
-                    system: FrontendSystem::IsdbS,
-                    frequency: 1_049_480_000,
-                    end_frequency: None,
-                    stream_id: None,
-                    stream_id_kind: None,
-                    bandwidth_hz: None,
-                    symbol_rate: Some(28_860_000),
-                    isdbt_layer_settings: Vec::new(),
-                    partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-                };
+                let object = open_frontend_with_fixed_15v_for_test(
+                    &mut service,
+                    frontend_id,
+                    lnb_id,
+                    public_voltage.then_some(lnb_id),
+                );
+                let request = fixed_power_isdbs_request(None);
                 // Scan workerに加え、実際の世代に属するRunning sessionも準備する。
                 let old_generation = if old_kind == FrontendWorkerKind::Scan {
                     let mut txn = service.frontend_txn();
@@ -11552,11 +11579,9 @@ mod scan_contract_tests {
         use crate::object_method_use_case::ObjectMethodUseCase;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::{
-            AidlApi, AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
+            AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
         };
-        use maleicacid_tuner_hal2_lnb::{
-            LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
-        };
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState, LnbVoltage};
 
         for profile in [
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -11582,52 +11607,13 @@ mod scan_contract_tests {
                     } else {
                         runtime_with_lnb(profile)
                     };
-                    let object = service
-                        .root_open_txn()
-                        .open_frontend_root_object_for_id(
-                            frontend_id.0,
-                            AidlMethodCall::PublicApi {
-                                object: AidlObjectKind::Tuner,
-                                api: AidlApi::TunerOpenFrontendById,
-                            },
-                        )
-                        .unwrap();
-                    let registry = service.registry_mut_for_test();
-                    registry
-                        .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                        .unwrap();
-                    let electrical = LnbElectricalState {
-                        voltage: LnbVoltage::Voltage15V,
-                        ..LnbElectricalState::safe()
-                    };
-                    let initial_public = public_id.filter(|_| !prior_off_rejected);
-                    let prepared = match initial_public {
-                        Some(public_id) => {
-                            registry.prepare_public_lnb_voltage_apply(public_id, electrical)
-                        }
-                        None => registry.prepare_lnb_state_apply(lnb_id, electrical),
-                    }
-                    .unwrap();
-                    registry
-                        .finish_lnb_state_apply(
-                            initial_public.unwrap_or(lnb_id),
-                            prepared,
-                            LnbBackendApplyOutcome::Applied,
-                        )
-                        .unwrap();
-                    let request = FrontendTuneRequest {
-                        system: FrontendSystem::IsdbS,
-                        frequency: 1_049_480_000,
-                        end_frequency: None,
-                        stream_id: Some(0x4010),
-                        stream_id_kind: Some(
-                            maleicacid_tuner_hal2_common::FrontendStreamIdKind::AbsoluteStreamId,
-                        ),
-                        bandwidth_hz: None,
-                        symbol_rate: Some(28_860_000),
-                        isdbt_layer_settings: Vec::new(),
-                        partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-                    };
+                    let object = open_frontend_with_fixed_15v_for_test(
+                        &mut service,
+                        frontend_id,
+                        lnb_id,
+                        public_id.filter(|_| !prior_off_rejected),
+                    );
+                    let request = fixed_power_isdbs_request(Some(0x4010));
                     let runtime = Arc::new(Mutex::new(service));
                     let commit_scan = |guard: &mut TunerServiceRuntime| {
                         let mut txn = guard.frontend_txn();
@@ -11687,7 +11673,7 @@ mod scan_contract_tests {
                         // 次の独立scanでは公開需要も存在する。新scanのLOCKED/回収までは旧証跡を残す。
                         let registry = guard.registry_mut_for_test();
                         let prepared = registry
-                            .prepare_public_lnb_voltage_apply(lnb_id, electrical)
+                            .prepare_public_lnb_voltage_apply(lnb_id, fixed_15v_state_for_test())
                             .unwrap();
                         registry
                             .finish_lnb_state_apply(
@@ -11915,11 +11901,9 @@ mod scan_contract_tests {
         use crate::object_method_use_case::ObjectMethodUseCase;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::{
-            AidlApi, AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
+            AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
         };
-        use maleicacid_tuner_hal2_lnb::{
-            LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
-        };
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState};
 
         for profile in [
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -11947,46 +11931,13 @@ mod scan_contract_tests {
                     } else {
                         runtime_with_lnb(profile)
                     };
-                    let object = service
-                        .root_open_txn()
-                        .open_frontend_root_object_for_id(
-                            frontend_id.0,
-                            AidlMethodCall::PublicApi {
-                                object: AidlObjectKind::Tuner,
-                                api: AidlApi::TunerOpenFrontendById,
-                            },
-                        )
-                        .unwrap();
-                    let registry = service.registry_mut_for_test();
-                    registry
-                        .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                        .unwrap();
-                    let electrical = LnbElectricalState {
-                        voltage: LnbVoltage::Voltage15V,
-                        ..LnbElectricalState::safe()
-                    };
-                    let prepared = if public_voltage {
-                        registry.prepare_public_lnb_voltage_apply(lnb_id, electrical)
-                    } else {
-                        registry.prepare_lnb_state_apply(lnb_id, electrical)
-                    }
-                    .unwrap();
-                    registry
-                        .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
-                        .unwrap();
-                    let request = FrontendTuneRequest {
-                        system: FrontendSystem::IsdbS,
-                        frequency: 1_049_480_000,
-                        end_frequency: None,
-                        stream_id: Some(0x4010),
-                        stream_id_kind: Some(
-                            maleicacid_tuner_hal2_common::FrontendStreamIdKind::AbsoluteStreamId,
-                        ),
-                        bandwidth_hz: None,
-                        symbol_rate: Some(28_860_000),
-                        isdbt_layer_settings: Vec::new(),
-                        partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-                    };
+                    let object = open_frontend_with_fixed_15v_for_test(
+                        &mut service,
+                        frontend_id,
+                        lnb_id,
+                        public_voltage.then_some(lnb_id),
+                    );
+                    let request = fixed_power_isdbs_request(Some(0x4010));
                     let old_generation = {
                         let mut txn = service.frontend_txn();
                         let generation = txn
@@ -12646,11 +12597,9 @@ mod scan_contract_tests {
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use crate::{LnbBackendFailureClass, StartupDiagnosticRecord};
         use maleicacid_tuner_hal2_domain_request::{
-            AidlApi, AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
+            AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
         };
-        use maleicacid_tuner_hal2_lnb::{
-            LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
-        };
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState, LnbVoltage};
 
         for profile in [
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -12686,46 +12635,13 @@ mod scan_contract_tests {
                         (false, true) => shared_power_profile_runtime(profile),
                         (false, false) => runtime_with_lnb(profile),
                     };
-                    let object = service
-                        .root_open_txn()
-                        .open_frontend_root_object_for_id(
-                            frontend_id.0,
-                            AidlMethodCall::PublicApi {
-                                object: AidlObjectKind::Tuner,
-                                api: AidlApi::TunerOpenFrontendById,
-                            },
-                        )
-                        .unwrap();
-                    let registry = service.registry_mut_for_test();
-                    registry
-                        .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                        .unwrap();
-                    let electrical = LnbElectricalState {
-                        voltage: LnbVoltage::Voltage15V,
-                        ..LnbElectricalState::safe()
-                    };
-                    let prepared = if public_voltage || new_lease.is_some() {
-                        registry.prepare_public_lnb_voltage_apply(lnb_id, electrical)
-                    } else {
-                        registry.prepare_lnb_state_apply(lnb_id, electrical)
-                    }
-                    .unwrap();
-                    registry
-                        .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
-                        .unwrap();
-                    let request = FrontendTuneRequest {
-                        system: FrontendSystem::IsdbS,
-                        frequency: 1_049_480_000,
-                        end_frequency: None,
-                        stream_id: Some(0x4010),
-                        stream_id_kind: Some(
-                            maleicacid_tuner_hal2_common::FrontendStreamIdKind::AbsoluteStreamId,
-                        ),
-                        bandwidth_hz: None,
-                        symbol_rate: Some(28_860_000),
-                        isdbt_layer_settings: Vec::new(),
-                        partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-                    };
+                    let object = open_frontend_with_fixed_15v_for_test(
+                        &mut service,
+                        frontend_id,
+                        lnb_id,
+                        (public_voltage || new_lease.is_some()).then_some(lnb_id),
+                    );
+                    let request = fixed_power_isdbs_request(Some(0x4010));
                     let runtime = Arc::new(Mutex::new(service));
                     let object_id = object.object_id();
                     let object_generation = object.generation();
@@ -12849,7 +12765,7 @@ mod scan_contract_tests {
                                 .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
                                 .unwrap();
                             let on = registry
-                                .prepare_lnb_state_apply(lnb_id, electrical)
+                                .prepare_lnb_state_apply(lnb_id, fixed_15v_state_for_test())
                                 .unwrap();
                             registry
                                 .finish_lnb_state_apply(lnb_id, on, LnbBackendApplyOutcome::Applied)
@@ -13269,18 +13185,7 @@ mod scan_contract_tests {
                     },
                 )
                 .unwrap();
-            let request = FrontendTuneRequest {
-                system: FrontendSystem::IsdbS,
-                frequency: 1_049_480_000,
-                end_frequency: None,
-                stream_id: voltage.map(|_| 0x4010),
-                stream_id_kind: voltage
-                    .map(|_| maleicacid_tuner_hal2_common::FrontendStreamIdKind::AbsoluteStreamId),
-                bandwidth_hz: None,
-                symbol_rate: Some(28_860_000),
-                isdbt_layer_settings: Vec::new(),
-                partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-            };
+            let request = fixed_power_isdbs_request(voltage.map(|_| 0x4010));
             let generation = {
                 let mut txn = service.frontend_txn();
                 let generation = txn

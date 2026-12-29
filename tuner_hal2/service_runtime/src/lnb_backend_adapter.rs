@@ -245,6 +245,30 @@ mod tests {
         }
     }
 
+    fn confirm_public_voltage_for_test(
+        service: &mut crate::TunerServiceRuntime,
+        id: LnbRuntimeId,
+        voltage: LnbVoltageRequest,
+        retain_fd: bool,
+    ) -> Result<FrontendControlFd, HalError> {
+        let initial = service.lnb_control_txn().prepare_voltage(id.0, voltage)?;
+        let control = service
+            .registry()
+            .frontend_runtime(FrontendRuntimeId(1))
+            .unwrap()
+            .frontend_control_fd();
+        if retain_fd {
+            assert_eq!(
+                control.retain_dvb_power_for_test(std::fs::File::open("/dev/null").unwrap()),
+                FrontendBackendLnbApplyOutcome::Applied
+            );
+        }
+        service
+            .lnb_control_txn()
+            .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))?;
+        Ok(control)
+    }
+
     #[test]
     fn confirmed_voltage_is_only_reusable_for_one_adapter_application() {
         let id = LnbRuntimeId(10001);
@@ -253,25 +277,12 @@ mod tests {
             let authority = service.registry().lnb_physical_io_authority(id).unwrap();
             authority
                 .execute(|permit| {
-                    let initial = service
-                        .lnb_control_txn()
-                        .prepare_voltage(id.0, LnbVoltageRequest::Voltage15V)?;
-                    let control = service
-                        .registry()
-                        .frontend_runtime(FrontendRuntimeId(1))
-                        .unwrap()
-                        .frontend_control_fd();
-                    if retain_fd {
-                        assert_eq!(
-                            control.retain_dvb_power_for_test(
-                                std::fs::File::open("/dev/null").unwrap()
-                            ),
-                            FrontendBackendLnbApplyOutcome::Applied
-                        );
-                    }
-                    service
-                        .lnb_control_txn()
-                        .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))?;
+                    let control = confirm_public_voltage_for_test(
+                        &mut service,
+                        id,
+                        LnbVoltageRequest::Voltage15V,
+                        retain_fd,
+                    )?;
                     let snapshot =
                         ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap();
                     let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit);
@@ -300,6 +311,69 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn retained_fd_reuses_only_the_exact_confirmed_voltage() {
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
+
+        let id = LnbRuntimeId(10001);
+        let voltages = [
+            (LnbVoltageRequest::Voltage11V, LnbVoltage::Voltage11V),
+            (LnbVoltageRequest::Voltage15V, LnbVoltage::Voltage15V),
+        ];
+        for (initial_request, initial_voltage) in voltages {
+            for (request, voltage) in voltages {
+                for retain_fd in [false, true] {
+                    let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
+                    let authority = service.registry().lnb_physical_io_authority(id).unwrap();
+                    authority
+                        .execute(|permit| {
+                            let control = confirm_public_voltage_for_test(
+                                &mut service,
+                                id,
+                                initial_request,
+                                retain_fd,
+                            )?;
+                            assert_eq!(control.has_retained_power()?, retain_fd);
+                            // 毎回新しいsnapshotで、適用済みの値と今回の要求を比較する。
+                            let completed = service
+                                .lnb_control_txn()
+                                .prepare_voltage(id.0, request)?
+                                .execute(&permit);
+                            let same_retained = retain_fd && initial_voltage == voltage;
+                            assert_eq!(
+                                completed.backend_result(),
+                                if same_retained {
+                                    LnbBackendApplyOutcome::Applied
+                                } else {
+                                    LnbBackendApplyOutcome::Indeterminate(
+                                        LnbFailureKind::BackendApplyFailed,
+                                    )
+                                }
+                            );
+                            assert_eq!(
+                                service.lnb_control_txn().finish(completed).is_ok(),
+                                same_retained
+                            );
+                            let registry = service.registry();
+                            let runtime = registry.lnb_runtime(id).unwrap();
+                            assert_eq!(runtime.public_voltage_demand(), Some(initial_voltage));
+                            assert_eq!(
+                                runtime.state(),
+                                if same_retained {
+                                    LnbRuntimeState::Open
+                                } else {
+                                    LnbRuntimeState::Quarantined
+                                }
+                            );
+                            assert!(control.has_retained_power()?);
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            }
         }
     }
 }
