@@ -851,14 +851,9 @@ impl TunerServiceRuntime {
                 }
             });
         }
-        // 既存の順序票を保留から取り直した場合だけ、同一Filter/配送世代の
-        // 同じconsume内の先行通知より前へ戻す。異なるFilter間に配送順の契約はない。
-        if events
-            .iter()
-            .any(super::FilterEventDeliverySnapshot::was_reprojected)
-        {
-            events.sort_unstable_by_key(super::FilterEventDeliverySnapshot::callback_sort_key);
-        }
+        // Merge the chronological TS projections using the same owner order as
+        // Frontend and delay poll, including re-extracted earlier notifications.
+        super::FilterEventDeliverySnapshot::order_delivery_batch(&mut events);
         Ok(events)
     }
 

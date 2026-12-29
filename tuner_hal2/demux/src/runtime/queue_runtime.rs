@@ -945,6 +945,8 @@ struct GateData {
     callback_length_blocked: bool,
     next_callback_order: u64,
     projected_callback_orders: BTreeMap<u64, ProjectedCallback>,
+    #[cfg(test)]
+    first_ordered_calls: std::cell::Cell<usize>,
     pending_events: VecDeque<PendingFilterEvents>,
     pending_event_capacity: usize,
     record_output_byte_offset: u64,
@@ -1003,6 +1005,8 @@ impl GateData {
     }
 
     fn first_ordered(&self) -> Option<(&u64, &ProjectedCallback)> {
+        #[cfg(test)]
+        self.first_ordered_calls.set(self.first_ordered_calls.get() + 1);
         self.projected_callback_orders.iter().find(|(_, entry)| {
             entry.kind != CallbackKind::Status && self.callback_allowed(entry.kind)
         })
@@ -1306,18 +1310,17 @@ impl FilterCallbackAdmission {
                 return Ok(None);
             };
             let kind = entry.kind;
-            let first_ordered = data.first_ordered();
-            if self.start_id.is_none()
-                && kind != CallbackKind::Status
-                && first_ordered.is_some_and(|(sequence, entry)| {
+            let first = if self.start_id.is_some() || kind == CallbackKind::Status {
+                true
+            } else {
+                let first_ordered = data.first_ordered();
+                if first_ordered.is_some_and(|(sequence, entry)| {
                     *sequence < self.order && entry.deferred.is_some()
-                })
-            {
-                return Ok(None);
-            }
-            let first = self.start_id.is_some()
-                || kind == CallbackKind::Status
-                || first_ordered.is_some_and(|(sequence, _)| *sequence == self.order);
+                }) {
+                    return Ok(None);
+                }
+                first_ordered.is_some_and(|(sequence, _)| *sequence == self.order)
+            };
             if data.state == GateState::Open && data.callback_in_flight.is_none() && first {
                 data.callback_in_flight = Some((self.delivery_generation, self.order));
                 return Ok(Some(FilterCallbackPermit {
@@ -1435,6 +1438,8 @@ impl FilterProducerDrainGate {
                     callback_length_blocked: false,
                     next_callback_order: 0,
                     projected_callback_orders: BTreeMap::new(),
+                    #[cfg(test)]
+                    first_ordered_calls: std::cell::Cell::new(0),
                     pending_events,
                     pending_event_capacity,
                     record_output_byte_offset: 0,
@@ -1558,8 +1563,9 @@ impl FilterProducerDrainGate {
         } = order;
         entry.deferred = Some(Box::new((filter_id, event)));
         drop(data);
-        drop(key); // stale revision cannot retire the transferred order
-        self.inner.drained.notify_all();
+        // Drop observes the stale revision and wakes waiters once; it cannot retire
+        // the returned order now owned by this gate.
+        drop(key);
         Ok(None)
     }
     pub(crate) fn has_deferred_callbacks(&self) -> Result<bool, QueueRuntimeError> {
@@ -2119,6 +2125,51 @@ mod dvr_queue_cleanup_tests {
             .is_some());
         gate.close().unwrap();
         assert!(!gate.is_callback_order_current(&fresh).unwrap());
+    }
+
+    #[test]
+    fn status_and_start_id_callback_admission_skip_ordered_notice_search() {
+        for count in [33, 65, 129, 257] {
+            let gate = FilterProducerDrainGate::new(64).unwrap();
+            let statuses: Vec<_> = (0..count).map(|_| gate.project_callback_order(
+                1, FilterCallbackEvent::Status(super::super::filter::FilterStatusEvent::DataReady)
+            ).unwrap().unwrap()).collect();
+            let start = gate.project_callback_start(&statuses[0], 1).unwrap().unwrap();
+            let mut permit = gate.callback_start_admission(&start).unwrap().acquire().unwrap().unwrap();
+            assert!(permit.is_current().unwrap());
+            assert!(permit.mark_started().unwrap());
+            permit.mark_committed();
+            drop(permit);
+            for status in statuses {
+                let mut permit = gate.callback_admission(&status).unwrap().acquire().unwrap().unwrap();
+                assert!(permit.is_current().unwrap());
+                assert!(permit.mark_started().unwrap());
+                permit.mark_committed();
+            }
+            assert_eq!(gate.inner.data.lock().unwrap().first_ordered_calls.get(), 0);
+        }
+    }
+
+    #[test]
+    fn callback_transfer_wakes_waiter_for_owner_held_predecessor() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let gate = FilterProducerDrainGate::new(64).unwrap();
+        let first = projected_notice(&gate);
+        let second = projected_notice(&gate);
+        let admission = gate.callback_admission(&second).unwrap();
+        let (send, receive) = mpsc::channel();
+        let worker = thread::spawn(move || send.send(admission.acquire().unwrap()).unwrap());
+        assert!(receive.recv_timeout(Duration::from_millis(5)).is_err());
+        assert!(gate.defer_callback_order(first).unwrap().is_none());
+        assert!(receive.recv_timeout(Duration::from_secs(2)).unwrap().is_none());
+        worker.join().unwrap();
+        let returned = gate.take_deferred_callback_orders().unwrap();
+        assert_eq!(returned.len(), 1);
+        let mut permit = gate.callback_admission(&returned[0]).unwrap().acquire().unwrap().unwrap();
+        assert!(permit.mark_started().unwrap());
+        permit.mark_committed();
+        drop(permit);
+        assert!(gate.callback_admission(&second).unwrap().acquire().unwrap().is_some());
     }
 
     #[test]

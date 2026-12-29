@@ -256,7 +256,7 @@ impl FilterEventDeliverySnapshot {
         self.callback_order().is_some()
     }
 
-    pub(crate) fn callback_sort_key(&self) -> (AidlObjectId, AidlObjectGeneration, u64, u64, u8) {
+    fn callback_sort_key(&self) -> (AidlObjectId, AidlObjectGeneration, u64, u64, u8) {
         let (sequence, phase) = match &self.delivery {
             FilterCallbackSnapshotDelivery::Ordinary(order) => (order.sequence(), 1),
             FilterCallbackSnapshotDelivery::Start { receipt, .. } => (receipt.sequence(), 0),
@@ -271,6 +271,15 @@ impl FilterEventDeliverySnapshot {
             phase,
         )
     }
+    // Every callback executor can wait for the same per-Filter FIFO. A common
+    // owner order prevents two mixed-Filter batches from waiting on each other.
+    fn order_delivery_batch(events: &mut [Self]) {
+        if events.windows(2).any(|pair| pair[0].callback_sort_key() > pair[1].callback_sort_key()) {
+            events.sort_unstable_by_key(Self::callback_sort_key);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn was_reprojected(&self) -> bool {
         match &self.delivery {
             FilterCallbackSnapshotDelivery::Ordinary(order) => order.was_reprojected(),
@@ -426,7 +435,7 @@ impl FrontendDemuxPacketSink {
 
 impl FrontendLivePacketSink for FrontendDemuxPacketSink {
     fn deliver_ts_packet(&mut self, packet: &[u8; TS_PACKET_SIZE]) -> Result<(), HalError> {
-        let events = {
+        let mut events = {
             let mut runtime = TunerServiceRuntime::lock_shared(
                 self.runtime.as_ref(),
                 "frontend TS packet配送中にservice runtimeのロックが汚染されました",
@@ -460,6 +469,7 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
             }
             runtime.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new())?
         };
+        FilterEventDeliverySnapshot::order_delivery_batch(&mut events);
         let wake_result = self.dispatcher.wake();
         let delivery_result = if events.is_empty() {
             Ok(())
