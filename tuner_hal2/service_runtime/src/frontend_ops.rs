@@ -14,7 +14,8 @@ use maleicacid_tuner_hal2_common::{
 };
 use maleicacid_tuner_hal2_control_core::WorkerExit;
 use maleicacid_tuner_hal2_device::{
-    FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerKind, FrontendWorkerStopOutcome,
+    FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerContext, FrontendWorkerKind,
+    FrontendWorkerStopOutcome,
 };
 use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, FrontendSettingsRequest,
@@ -444,10 +445,27 @@ impl FrontendTuneScanTxn {
         runtime: &SharedFrontendRuntime,
         event: FrontendWorkerTerminalEvent,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
+        Self::accept_worker_terminal_with_context(runtime, event, None)
+    }
+
+    pub(crate) fn accept_worker_terminal_with_context(
+        runtime: &SharedFrontendRuntime,
+        event: FrontendWorkerTerminalEvent,
+        worker_context: Option<&FrontendWorkerContext>,
+    ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
+        if worker_context.is_some_and(|context| {
+            context.frontend_id() != event.frontend_id()
+                || context.kind() != event.worker_kind()
+                || context.generation() != event.owner_generation()
+        }) {
+            return Err(HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend terminal event does not match its worker context",
+            ));
+        }
         let frontend_id = FrontendRuntimeId(event.frontend_id());
         let generation = event.owner_generation();
         let cleanup_succeeded = event.cleanup_succeeded;
-        let worker_kind = event.worker_kind();
         let (acceptance, pending_release) = {
             let mut guard = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
@@ -458,11 +476,11 @@ impl FrontendTuneScanTxn {
             let pending_release = if cleanup_succeeded
                 && acceptance == FrontendWorkerTerminalEventAcceptance::Accepted
             {
-                guard.frontend_txn().accept_frontend_physical_cleanup(
-                    frontend_id,
-                    worker_kind,
-                    generation,
-                );
+                if let Some(context) = worker_context {
+                    guard
+                        .frontend_txn()
+                        .accept_frontend_physical_cleanup(context);
+                }
                 update_fixed_power_release(
                     &mut guard,
                     frontend_id,

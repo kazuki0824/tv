@@ -167,7 +167,8 @@ fn finish_frontend_worker_execution(
         cleanup_proof.is_ok(),
     );
     let terminal_diagnostic_receipt = event.terminal_diagnostic_receipt();
-    let acceptance = FrontendTuneScanTxn::accept_worker_terminal(runtime, event);
+    let acceptance =
+        FrontendTuneScanTxn::accept_worker_terminal_with_context(runtime, event, Some(ctx));
     let cleanup_result = match (cleanup_proof, &acceptance) {
         (result, Ok(_)) => result,
         (Ok(()), Err(error)) => Err(error.clone()),

@@ -939,19 +939,18 @@ impl FrontendWorkerRegistry {
             })
     }
 
-    /// 正規の終端受付後、対応するslotの物理回収成功だけを記録する。
-    pub fn accept_frontend_physical_cleanup(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        kind: FrontendWorkerKind,
-        generation: u64,
-    ) {
+    /// 正規の終端受付後、発行済みworker contextと同じslotの物理回収成功だけを記録する。
+    pub fn accept_frontend_physical_cleanup(&mut self, context: &FrontendWorkerContext) {
         let key = FrontendWorkerKey {
-            frontend_id: frontend_id.0,
-            kind,
+            frontend_id: context.frontend_id,
+            kind: context.kind,
         };
         if let Some(slot) = self.slots.get_mut(&key) {
-            if slot.generation == generation {
+            // 数値ID・世代だけでは別Registryの同じ値を持つslotを認証できない。
+            // 既存のslot固有context資源を照合し、新たなauthorityは発行しない。
+            if slot.generation == context.generation
+                && Arc::ptr_eq(&slot.quarantined_live_pump, &context.quarantined_live_pump)
+            {
                 slot.physical_cleanup_accepted = true;
             }
         }
@@ -2193,23 +2192,35 @@ mod tests {
         let kind = FrontendWorkerKind::Tune;
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         registry
-            .start(id.0, kind, 1, move |_| {
-                done_tx.send(()).unwrap();
+            .start(id.0, kind, 1, move |context| {
+                done_tx.send(context).unwrap();
                 Ok(())
             })
             .unwrap();
-        done_rx
+        let context = done_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();
-        registry.accept_frontend_physical_cleanup(FrontendRuntimeId(2), kind, 1);
-        registry.accept_frontend_physical_cleanup(id, FrontendWorkerKind::Scan, 1);
-        registry.accept_frontend_physical_cleanup(id, kind, 2);
+        let mut foreign = FrontendWorkerRegistry::default();
+        foreign.start(id.0, kind, 1, |_| Ok(())).unwrap();
+        // 別RegistryでID/kind/世代がすべて同じでも、同じcontext資源ではない。
+        foreign.accept_frontend_physical_cleanup(&context);
+        assert!(foreign.has_frontend_cleanup_obligations(id, None));
+        assert!(matches!(
+            foreign
+                .request_stop_for_join(id.0, kind, FrontendWorkerCancelReason::FrontendClosing)
+                .complete(),
+            FrontendWorkerStopOutcome::Completed {
+                cleanup_result: Ok(()),
+                ..
+            }
+        ));
         assert!(registry.has_frontend_cleanup_obligations(id, None));
-        registry.accept_frontend_physical_cleanup(id, kind, 1);
+        registry.accept_frontend_physical_cleanup(&context);
         assert!(!registry.has_frontend_cleanup_obligations(id, None));
 
         let ticket =
             registry.request_stop_for_join(id.0, kind, FrontendWorkerCancelReason::FrontendClosing);
+        registry.accept_frontend_physical_cleanup(&context);
         assert!(registry.has_frontend_cleanup_obligations(id, Some(1)));
         assert!(matches!(
             ticket.complete(),
@@ -2221,7 +2232,7 @@ mod tests {
         assert!(!registry.has_frontend_cleanup_obligations(id, None));
 
         registry.start(id.0, kind, 2, |_| Ok(())).unwrap();
-        registry.accept_frontend_physical_cleanup(id, kind, 1);
+        registry.accept_frontend_physical_cleanup(&context);
         assert!(registry.has_frontend_cleanup_obligations(id, Some(1)));
         assert!(registry.has_frontend_cleanup_obligations(id, None));
         assert!(matches!(
