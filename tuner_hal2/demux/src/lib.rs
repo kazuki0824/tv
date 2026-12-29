@@ -8366,13 +8366,15 @@ mod tests {
         StoppedFlush,
         RemoveReopen,
         Switch,
+        FrontendSwitch,
         StopStart,
         Reconfigure,
         UnusedDvrFlush,
     }
 
     #[test]
-    fn playback_boundary_resets_table_target_only_for_affected_input() {
+    fn playback_boundary_preserves_section_oneshot_completion_and_resets_incomplete_target() {
+        use crate::config::SectionConditionKind;
         use PlaybackTableBoundary::*;
         let v3_0 = section_table_test_pat(3, 0);
         let v3_1 = section_table_test_pat(3, 1);
@@ -8380,36 +8382,46 @@ mod tests {
         let v4_1 = section_table_test_pat(4, 1);
         let packet =
             |cc, section: &[u8]| exact_pes_ts(0, cc, true, false, &[&[0], section].concat());
+        let mut bits_config = section_table_test_config();
+        bits_config.condition.kind = SectionConditionKind::SectionBits;
+        bits_config.condition.table_id = None;
         for depth in 0..=3 {
             for operation in [
                 Flush,
                 StoppedFlush,
                 RemoveReopen,
                 Switch,
+                FrontendSwitch,
                 StopStart,
                 Reconfigure,
                 UnusedDvrFlush,
             ] {
-                for complete in [false, true] {
-                    let reset = matches!(operation, Flush | StoppedFlush | RemoveReopen | Switch);
-                    let mut demux = raw_ancestor_test_demux(
-                        FilterOpenType::TsSection,
-                        0,
-                        depth,
-                        Some(section_table_test_config()),
-                    );
+                for (config, complete) in [
+                    (section_table_test_config(), false),
+                    (section_table_test_config(), true),
+                    (bits_config.clone(), true),
+                ] {
+                    let reset = !complete
+                        && matches!(
+                            operation,
+                            Flush | StoppedFlush | RemoveReopen | Switch | FrontendSwitch
+                        );
+                    let complete_table =
+                        complete && config.condition.kind == SectionConditionKind::TableInfo;
+                    let mut demux =
+                        raw_ancestor_test_demux(FilterOpenType::TsSection, 0, depth, Some(config));
                     start_record_test_playback(&mut demux, 87);
                     feed_record_test_playback(&mut demux, 87, &packet(3, &v3_0));
                     for id in [73, 74] {
                         assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), v3_0);
                     }
-                    if complete {
+                    if complete_table {
                         feed_record_test_playback(&mut demux, 87, &packet(4, &v3_1));
                         for id in [73, 74] {
                             assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), v3_1);
                         }
                     }
-                    let mut next_dvr = 87;
+                    let mut next_dvr = Some(87);
                     match operation {
                         Flush => demux.flush_dvr_runtime(87).unwrap(),
                         StoppedFlush => {
@@ -8424,7 +8436,11 @@ mod tests {
                         Switch => {
                             demux.stop_dvr_runtime(87).unwrap();
                             start_record_test_playback(&mut demux, 88);
-                            next_dvr = 88;
+                            next_dvr = Some(88);
+                        }
+                        FrontendSwitch => {
+                            demux.stop_dvr_runtime(87).unwrap();
+                            next_dvr = None;
                         }
                         StopStart => {
                             demux.stop_dvr_runtime(87).unwrap();
@@ -8440,18 +8456,31 @@ mod tests {
                             demux.flush_dvr_runtime(88).unwrap();
                         }
                     }
-                    let first_cc = if complete { 5 } else { 4 };
+                    let first_cc = if complete_table { 5 } else { 4 };
                     for (cc, data, deliver) in [
                         (first_cc, &v4_0, reset),
                         (first_cc + 1, &v4_1, reset),
                         (first_cc + 2, &v3_1, !reset && !complete),
                     ] {
-                        feed_record_test_playback(&mut demux, next_dvr, &packet(cc, data));
+                        feed_test_input(&mut demux, next_dvr, &packet(cc, data));
                         for id in [73, 74] {
                             assert_eq!(
                                 demux.read_filter_fmq_bytes_for_test(id).unwrap(),
                                 if deliver { data.as_slice() } else { &[][..] },
                                 "depth={depth} operation={operation:?} complete={complete} cc={cc} id={id}"
+                            );
+                        }
+                    }
+                    // 満了後もFilter自身をflushすれば次のtargetを取得できる。
+                    if complete {
+                        for id in [73, 74] {
+                            demux.flush_filter_runtime(id).unwrap();
+                        }
+                        feed_test_input(&mut demux, next_dvr, &packet(first_cc + 3, &v4_0));
+                        for id in [73, 74] {
+                            assert_eq!(
+                                demux.read_filter_fmq_bytes_for_test(id).unwrap(), v4_0,
+                                "depth={depth} operation={operation:?} complete_table={complete_table} id={id}"
                             );
                         }
                     }

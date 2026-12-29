@@ -593,20 +593,23 @@ impl FilterRuntime {
     }
 
     pub(crate) fn reset_section_delivery_state_for_origin(&mut self, origin: TsInputOrigin) {
-        if self
-            .section_delivery_state
-            .target
-            .is_some_and(|target| target.origin == origin)
+        // origin単位の失効は未完のtargetだけを対象とし、満了したone-shot配送を再開しない。
+        if !self.section_delivery_state.completed
+            && self
+                .section_delivery_state
+                .target
+                .is_some_and(|target| target.origin == origin)
         {
             self.reset_section_delivery_state();
         }
     }
 
     pub(crate) fn reset_section_delivery_state_on_input_switch(&mut self, origin: TsInputOrigin) {
-        if self
-            .section_delivery_state
-            .target
-            .is_some_and(|target| target.origin != origin)
+        if !self.section_delivery_state.completed
+            && self
+                .section_delivery_state
+                .target
+                .is_some_and(|target| target.origin != origin)
         {
             self.reset_section_delivery_state();
         }
