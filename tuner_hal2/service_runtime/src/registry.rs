@@ -18,7 +18,7 @@ use crate::diagnostics::{DescramblerDiagnosticKind, DescramblerDiagnosticRecord}
 use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 use maleicacid_tuner_hal2_common::{
     FrontendBackendKind, FrontendDevicePath, FrontendSystem, HalError, HalInternalKind,
-    HalInvalidArgumentKind, HalInvalidStateKind,
+    HalInvalidArgumentKind, HalInvalidStateKind, ANDROID15_TRM_RESOURCE_ID_MAX,
 };
 pub use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbRuntimeId};
 use maleicacid_tuner_hal2_demux::{
@@ -94,7 +94,7 @@ pub struct FrontendRegistryEntry {
 }
 
 impl FrontendRegistryEntry {
-    pub(crate) fn probe_lnb_power_is_consistent(&self, has_rail_key: bool) -> bool {
+    fn probe_lnb_power_is_consistent(&self, has_rail_key: bool) -> bool {
         match (self.system, self.satellite_power_topology, self.lnb_profile) {
             (
                 FrontendSystem::IsdbS,
@@ -587,6 +587,22 @@ impl ResolvedDescramblerPacketMaterial {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct LnbIdAllocator {
+    next: i32,
+}
+
+impl LnbIdAllocator {
+    fn allocate(&mut self) -> Option<LnbRuntimeId> {
+        if self.next > ANDROID15_TRM_RESOURCE_ID_MAX {
+            return None;
+        }
+        let id = LnbRuntimeId(self.next);
+        self.next = self.next.checked_add(1)?;
+        Some(id)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RegistryCommitError {
     DuplicateFrontendId { id: FrontendRuntimeId },
@@ -603,6 +619,7 @@ pub enum RegistryCommitError {
 pub enum RuntimeRegistryKind {
     #[cfg(test)]
     Demux,
+    Lnb,
     Filter,
     Dvr,
     Descrambler,
@@ -658,34 +675,45 @@ impl Default for RuntimeRegistry {
 }
 
 impl RuntimeRegistry {
-    pub fn register_frontend(
+    #[cfg(test)]
+    pub(crate) fn register_frontend(
         &mut self,
         entry: FrontendRegistryEntry,
     ) -> Result<(), RegistryCommitError> {
         self.register_frontend_with_lnb(entry, None)
     }
 
-    /// 起動時候補はFrontend IDと付随LNBの登録を検証してからFrontendを確定する。
+    /// 起動時候補はFrontend IDと付随LNBの登録を検証してから採番・確定する。
     pub(crate) fn register_probe_candidate(
         &mut self,
         entry: FrontendRegistryEntry,
-        lnb: Option<(LnbRuntimeId, String)>,
+        lnb_physical_key: Option<String>,
+        lnb_ids: &mut LnbIdAllocator,
     ) -> Result<(), RegistryCommitError> {
-        if !entry.probe_lnb_power_is_consistent(lnb.is_some()) {
+        if !entry.probe_lnb_power_is_consistent(lnb_physical_key.is_some()) {
             return Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id });
         }
-        let lnb = match lnb {
-            Some((id, key)) => {
+        if let Some(key) = lnb_physical_key.as_deref() {
+            let profile = entry
+                .lnb_profile
+                .ok_or(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id })?;
+            if !self.lnb_probe_is_compatible(entry.backend, &entry.device_path, key, profile) {
+                return Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id });
+            }
+        }
+        // 重複または不適合の候補はLNB IDを消費しない。
+        if self.frontends.contains_key(&entry.id) {
+            return Err(RegistryCommitError::DuplicateFrontendId { id: entry.id });
+        }
+        let lnb = match lnb_physical_key {
+            Some(key) => {
+                let id = lnb_ids
+                    .allocate()
+                    .ok_or(RegistryCommitError::RuntimeIdExhausted {
+                        kind: RuntimeRegistryKind::Lnb,
+                    })?;
                 let lnb_entry = default_lnb_entry_for_frontend(&entry, id)
                     .ok_or(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id })?;
-                if !self.lnb_probe_is_compatible(
-                    entry.backend,
-                    &entry.device_path,
-                    &key,
-                    lnb_entry.profile,
-                ) {
-                    return Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id });
-                }
                 Some((lnb_entry, key))
             }
             None => None,
@@ -717,7 +745,7 @@ impl RuntimeRegistry {
         });
         let runtime = FrontendRuntime::new_with_frontend_control_fd(entry.id.0, control_fd);
         if let Some((lnb_entry, physical_key)) = lnb {
-            self.register_lnb(lnb_entry, physical_key)?;
+            self.register_verified_lnb(lnb_entry, physical_key)?;
         }
         // ここからのFrontend登録は失敗し得る操作を含まない。
         self.frontend_runtimes.insert(entry.id, runtime);
@@ -725,6 +753,44 @@ impl RuntimeRegistry {
             .insert(entry.id, Arc::new(AtomicBool::new(false)));
         self.frontends.insert(entry.id, entry);
         Ok(())
+    }
+
+    /// 検証済みprobe登録簿の選抜分から公開用registryを構成する。
+    /// ID・物理レールを呼出し元から受け取らず、同一の登録簿から移す。
+    pub(crate) fn selected_probe_registry(&self, retained_ids: &[i32]) -> Result<Self, HalError> {
+        let mut selected = Self::default();
+        for entry in self.frontends.values() {
+            if retained_ids.contains(&entry.id.0) {
+                selected
+                    .register_frontend_with_lnb(entry.clone(), None)
+                    .map_err(|_| {
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "選択済みfrontendを確定できません",
+                        )
+                    })?;
+            }
+        }
+        for entry in self.lnb_registry.entries.values() {
+            if !retained_ids.contains(&entry.owner_frontend_id.0) {
+                continue;
+            }
+            let physical_key = self.lnb_physical_key(entry.id).ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "選択済みLNBの物理レールがありません",
+                )
+            })?;
+            selected
+                .register_verified_lnb(entry.clone(), physical_key.to_owned())
+                .map_err(|_| {
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "選択済みLNBを確定できません",
+                    )
+                })?;
+        }
+        Ok(selected)
     }
 
     pub(crate) fn clear_frontends_and_lnbs(&mut self) {
@@ -1544,7 +1610,7 @@ impl RuntimeRegistry {
 
     /// 起動時の候補を検証する。同一control FDを別レールへ分割せず、
     /// 同一レールのprofileを既登録endpointと一致させる。
-    pub(crate) fn lnb_probe_is_compatible(
+    fn lnb_probe_is_compatible(
         &self,
         backend: FrontendBackendKind,
         path: &std::path::Path,
@@ -1562,8 +1628,32 @@ impl RuntimeRegistry {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn register_lnb(
+        &mut self,
+        entry: LnbRegistryEntry,
+        physical_key: String,
+    ) -> Result<(), RegistryCommitError> {
+        let owner = self.frontend(entry.owner_frontend_id).ok_or(
+            RegistryCommitError::InvalidFrontendLnbProfile {
+                id: entry.owner_frontend_id,
+            },
+        )?;
+        if !self.lnb_probe_is_compatible(
+            owner.backend,
+            &owner.device_path,
+            &physical_key,
+            entry.profile,
+        ) {
+            return Err(RegistryCommitError::InvalidFrontendLnbProfile {
+                id: entry.owner_frontend_id,
+            });
+        }
+        self.register_verified_lnb(entry, physical_key)
+    }
+
     /// probeで検証したレール識別子はLnbRailRegistryだけに保持する。
-    pub fn register_lnb(
+    fn register_verified_lnb(
         &mut self,
         entry: LnbRegistryEntry,
         physical_key: String,

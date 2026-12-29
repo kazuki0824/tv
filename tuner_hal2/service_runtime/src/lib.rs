@@ -2002,7 +2002,7 @@ mod tests {
                     )
                 });
                 let mut service = TunerServiceRuntime::new();
-                let outcome = service.boot_from_probe_results(probes);
+                let outcome = service.boot_from_probe_results(probes.clone());
                 if same_key {
                     assert_eq!(outcome, ServiceBootOutcome::Degraded);
                     assert_eq!(service.query().frontend_ids(), [ids[a]]);
@@ -2026,6 +2026,18 @@ mod tests {
                     assert_eq!(entry.profile, profiles[i]);
                     let lnb = entry.id;
                     acquire_probe_fixed_15v(&mut service, FrontendRuntimeId(ids[i]), lnb);
+                }
+                if same_key {
+                    // 不適合候補の後で同じFrontendを別レールへ登録し、連続IDを確認する。
+                    let compatible = probe_with_rail_key(probes[1].clone(), "rail-b");
+                    let mut service = TunerServiceRuntime::new();
+                    assert_eq!(
+                        service.boot_from_probe_results(probes.into_iter().chain([compatible])),
+                        ServiceBootOutcome::Degraded
+                    );
+                    assert_eq!(service.query().lnb_ids(), [0, 1]);
+                    assert_eq!(service.query().lnb_for_frontend_id(ids[a]).unwrap().id.0, 0);
+                    assert_eq!(service.query().lnb_for_frontend_id(ids[b]).unwrap().id.0, 1);
                 }
             }
         }
@@ -2193,40 +2205,112 @@ mod tests {
     }
 
     #[test]
-    fn probe_registration_derives_lnb_owner_from_new_frontend() {
-        use crate::registry::{LnbRuntimeId, RegistryCommitError};
-        let mut service = TunerServiceRuntime::new();
-        let path_name = "/dev/dvb/adapter0/frontend0";
-        let profile = LnbRegistryProfile::EarthPt1FixedLnb;
-        assert_eq!(
-            service.boot_from_probe_results([available(
-                2_000_001,
+    fn probe_registration_derives_lnb_owner_and_allocates_only_valid_candidates() {
+        use crate::registry::{LnbIdAllocator, LnbRuntimeId, RegistryCommitError, RuntimeRegistry};
+        for (backend, first_id, first_path, second_path, profile) in [
+            (
                 FrontendBackendKind::LinuxDvb,
-                FrontendSystem::IsdbS,
-                path_name,
-                Some(profile),
-            )]),
-            ServiceBootOutcome::Ready
-        );
-        let mut entry = service.frontend_entry(2_000_001).unwrap().clone();
-        entry.id = FrontendRuntimeId(2_000_002);
-        entry.device_path = path("/dev/dvb/adapter1/frontend0");
-        assert_eq!(
-            service
-                .registry_mut_for_test()
-                .register_probe_candidate(entry.clone(), None),
-            Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id })
-        );
-        service
-            .registry_mut_for_test()
-            .register_probe_candidate(entry.clone(), Some((LnbRuntimeId(1), "new-rail".into())))
-            .unwrap();
-        let old = service.query().lnb_for_frontend_id(2_000_001).unwrap();
-        let new = service.query().lnb_for_frontend_id(entry.id.0).unwrap();
-        assert_eq!(old.id, LnbRuntimeId(0));
-        assert_eq!(new.id, LnbRuntimeId(1));
-        assert_eq!(new.owner_frontend_id, entry.id);
-        assert_eq!(new.profile, profile);
+                2_000_001,
+                "/dev/dvb/adapter0/frontend0",
+                "/dev/dvb/adapter1/frontend0",
+                LnbRegistryProfile::EarthPt1FixedLnb,
+            ),
+            (
+                FrontendBackendKind::Px4CharDevice,
+                1_010_001,
+                "/dev/px4video0",
+                "/dev/px4video1",
+                LnbRegistryProfile::Px4Device15VOnly,
+            ),
+        ] {
+            let mut service = TunerServiceRuntime::new();
+            assert_eq!(
+                service.boot_from_probe_results([available(
+                    first_id,
+                    backend,
+                    FrontendSystem::IsdbS,
+                    first_path,
+                    Some(profile),
+                )]),
+                ServiceBootOutcome::Ready
+            );
+            let first = service.frontend_entry(first_id).unwrap().clone();
+            let mut registry = RuntimeRegistry::default();
+            let mut lnb_ids = LnbIdAllocator::default();
+            registry
+                .register_probe_candidate(first.clone(), Some("rail".into()), &mut lnb_ids)
+                .unwrap();
+            assert_eq!(
+                registry.register_probe_candidate(first.clone(), Some("rail".into()), &mut lnb_ids),
+                Err(RegistryCommitError::DuplicateFrontendId { id: first.id })
+            );
+            let mut entry = first.clone();
+            entry.id = FrontendRuntimeId(first_id + 1);
+            // 同一nodeの異なるレールと、給電endpointのない候補は採番前に拒否する。
+            for key in [None, Some("new-rail".into())] {
+                assert_eq!(
+                    registry.register_probe_candidate(entry.clone(), key, &mut lnb_ids),
+                    Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id })
+                );
+            }
+            assert_eq!(registry.frontend_ids(), [first.id]);
+            assert_eq!(registry.lnb_ids(), [LnbRuntimeId(0)]);
+            // 正規の共有レールと別nodeの新規レールの双方を登録できる。
+            registry
+                .register_probe_candidate(entry.clone(), Some("rail".into()), &mut lnb_ids)
+                .unwrap();
+            let old = registry.lnb_for_frontend(first.id).unwrap();
+            let shared = registry.lnb_for_frontend(entry.id).unwrap();
+            assert_eq!(old.id, LnbRuntimeId(0));
+            assert_eq!(shared.id, LnbRuntimeId(1));
+            assert_eq!(shared.owner_frontend_id, entry.id);
+            assert_eq!(shared.profile, profile);
+            entry.id = FrontendRuntimeId(first_id + 2);
+            entry.device_path = path(second_path);
+            registry
+                .register_probe_candidate(entry.clone(), Some("new-rail".into()), &mut lnb_ids)
+                .unwrap();
+            let new = registry.lnb_for_frontend(entry.id).unwrap();
+            assert_eq!(new.id, LnbRuntimeId(2));
+            assert_eq!(new.owner_frontend_id, entry.id);
+            assert_eq!(new.profile, profile);
+
+            // 選抜後の再構成でも元のID・キーを保ち、同一nodeだけが制御FDを共有する。
+            for retained in [[first_id, first_id + 1], [first_id + 1, first_id + 2]] {
+                let selected = registry.selected_probe_registry(&retained).unwrap();
+                let lnbs =
+                    retained.map(|id| selected.lnb_for_frontend(FrontendRuntimeId(id)).unwrap().id);
+                assert_eq!(lnbs.map(|id| id.0), retained.map(|id| id - first_id));
+                let fd = |id| {
+                    selected
+                        .frontend_runtime(FrontendRuntimeId(id))
+                        .unwrap()
+                        .frontend_control_fd()
+                };
+                let same_node = retained[0] == first_id;
+                assert_eq!(fd(retained[0]) == fd(retained[1]), same_node);
+                assert_eq!(selected.lnb_physical_key(lnbs[0]), Some("rail"));
+                assert_eq!(
+                    selected.lnb_physical_key(lnbs[1]),
+                    Some(if same_node { "rail" } else { "new-rail" })
+                );
+            }
+
+            // fixtureの個別登録でも同一nodeを別キーへ分割しない。
+            let mut alias = first.clone();
+            alias.id = FrontendRuntimeId(first_id + 3);
+            registry.register_frontend(alias.clone()).unwrap();
+            let mut lnb = registry.lnb_for_frontend(first.id).unwrap().clone();
+            lnb.owner_frontend_id = alias.id;
+            lnb.id = LnbRuntimeId(3);
+            assert_eq!(
+                registry.register_lnb(lnb.clone(), "other-rail".into()),
+                Err(RegistryCommitError::InvalidFrontendLnbProfile { id: alias.id })
+            );
+            assert!(registry.lnb_for_frontend(alias.id).is_none());
+            registry.register_lnb(lnb, "rail".into()).unwrap();
+            assert_eq!(registry.lnb_physical_key(LnbRuntimeId(3)), Some("rail"));
+        }
     }
 
     #[test]

@@ -442,7 +442,7 @@ Filter lifecycleと`startId`のcaller-visibleな保持・破棄境界、presence
 
 公開frontend IDのcaller-visible範囲・opaque性・TRM handle往復条件は`../TUNER_HAL_DESIGN_JA.md`だけを正本とする。`tuner_hal2`では`aidl_service/src/service_entry.rs::FrontendIdAllocator`が起動時probeの決定論的順序へ単一のID空間から割り当て、`service_runtime`は割当済みIDをopaqueな`FrontendRuntimeId`として保持する。公開値域は正本から導出し、backend種別、device family、unit、DVB tupleをfrontend IDから復元する実装を置かない。
 
-公開LNB IDの範囲・opaque性・TRM handle往復条件も`../TUNER_HAL_DESIGN_JA.md`だけを正本とする。`service_runtime/src/boot.rs::LnbIdAllocator`が公開LNB endpointへresource-type固有のIDを割り当て、`LnbRegistryEntry.owner_frontend_id`がfrontendとの対応を保持する。公開値域は正本から導出し、LNB IDをfrontend IDから算術導出する実装を置かない。
+公開LNB IDの範囲・opaque性・TRM handle往復条件も`../TUNER_HAL_DESIGN_JA.md`だけを正本とする。`service_runtime/src/registry.rs::LnbIdAllocator`を起動時の候補選別中だけ保持し、`RuntimeRegistry::register_probe_candidate()`が候補の整合性と重複を検証してから公開LNB endpointへresource-type固有のIDを割り当て、`LnbRegistryEntry.owner_frontend_id`がfrontendとの対応を保持する。公開値域は正本から導出し、LNB IDをfrontend IDから算術導出する実装を置かない。公開用registryの再構成は`RuntimeRegistry::selected_probe_registry()`が検証済みの登録簿から選抜分を移し、同一nodeのレール対応と採番済みIDを呼出し元による個別登録で変更しない。
 
 px4_drv character deviceのdelivery-system公開条件も`../TUNER_HAL_DESIGN_JA.md`だけを正本とする。`aidl_service/src/service_entry.rs::px4_frontend_systems`がdevice familyとminor番号を対象driverの`system_cap`契約へ写像し、probeは返されたsystemだけを`FrontendProbeOutcome::Available`へ変換する。既存nodeごとにISDB-T/ISDB-Sの両variantを無条件生成する実装を置かない。
 

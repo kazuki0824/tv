@@ -12,7 +12,7 @@ use crate::error_mapping::object_table_error_to_hal;
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, FirstErrorCollector, FrontendBackendKind, FrontendDevicePath,
     FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind, HalInvalidArgumentKind,
-    HalInvalidStateKind, ANDROID15_TRM_RESOURCE_ID_MAX, TS_PACKET_SIZE,
+    HalInvalidStateKind, TS_PACKET_SIZE,
 };
 use maleicacid_tuner_hal2_demux::config::{
     AvStreamKind, AvStreamTypeConfig, FilterConfig, FilterDelayHint, FilterOpenType,
@@ -90,8 +90,8 @@ use crate::object_table::{
 };
 use crate::registry::{
     DemuxRuntimeId, DescramblerRuntimeId, DvrRuntimeId, FilterRuntimeId, FrontendRegistryEntry,
-    FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId, RegistryCommitError, RuntimeRegistry,
-    SatellitePowerTopology,
+    FrontendRuntimeId, LnbIdAllocator, LnbRegistryProfile, LnbRuntimeId, RegistryCommitError,
+    RuntimeRegistry, RuntimeRegistryKind, SatellitePowerTopology,
 };
 use crate::ServiceState;
 use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
@@ -225,22 +225,6 @@ fn live_reader_descriptor_for_frontend_entry(
                 FrontendDevicePath::new(dvr_path),
             ))
         }
-    }
-}
-
-#[derive(Debug, Default)]
-struct LnbIdAllocator {
-    next: i32,
-}
-
-impl LnbIdAllocator {
-    fn allocate(&mut self) -> Option<LnbRuntimeId> {
-        if self.next > ANDROID15_TRM_RESOURCE_ID_MAX {
-            return None;
-        }
-        let id = LnbRuntimeId(self.next);
-        self.next = self.next.checked_add(1)?;
-        Some(id)
     }
 }
 
@@ -3830,15 +3814,7 @@ impl TunerServiceRuntime {
                         satellite_power_topology,
                         capability,
                     };
-                    let rail_is_compatible = match (lnb_profile, lnb_physical_key.as_deref()) {
-                        (Some(profile), Some(key)) => self
-                            .registry
-                            .lnb_probe_is_compatible(backend, &path, key, profile),
-                        _ => true,
-                    };
                     if !frontend_capability_is_consistent(backend, system, capability)
-                        || !entry.probe_lnb_power_is_consistent(lnb_physical_key.is_some())
-                        || !rail_is_compatible
                         || path_group_mismatch
                         || px4_group_collision
                     {
@@ -3850,30 +3826,12 @@ impl TunerServiceRuntime {
                             ));
                         continue;
                     }
-                    // 重複候補はLNBのID採番より先に除外する。
-                    if self.registry.frontend(id).is_some() {
-                        self.diagnostics
-                            .push(StartupDiagnosticRecord::duplicate_frontend_id(
-                                backend, path,
-                            ));
-                        continue;
-                    }
-                    let lnb = if let Some(physical_key) = lnb_physical_key {
-                        let Some(lnb_id) = lnb_ids.allocate() else {
-                            self.diagnostics
-                                .push(StartupDiagnosticRecord::capability_suppressed(
-                                    backend,
-                                    path,
-                                    CapabilitySuppressionReason::RuntimeCapacityExhausted,
-                                ));
-                            continue;
-                        };
-                        Some((lnb_id, physical_key))
-                    } else {
-                        None
-                    };
-                    // 必要なLNBの確定が済んだ候補だけをfrontend選抜に含める。
-                    match self.registry.register_probe_candidate(entry, lnb) {
+                    // 必要なLNBの検証・採番・確定が済んだ候補だけをfrontend選抜に含める。
+                    match self.registry.register_probe_candidate(
+                        entry,
+                        lnb_physical_key,
+                        &mut lnb_ids,
+                    ) {
                         Ok(()) => {
                             physical_group_by_path
                                 .insert(path.clone(), (backend, capability.exclusive_group_id));
@@ -3887,6 +3845,16 @@ impl TunerServiceRuntime {
                                     backend,
                                     path,
                                     CapabilitySuppressionReason::InvalidCapabilityProfile,
+                                ));
+                        }
+                        Err(RegistryCommitError::RuntimeIdExhausted {
+                            kind: RuntimeRegistryKind::Lnb,
+                        }) => {
+                            self.diagnostics
+                                .push(StartupDiagnosticRecord::capability_suppressed(
+                                    backend,
+                                    path,
+                                    CapabilitySuppressionReason::RuntimeCapacityExhausted,
                                 ));
                         }
                         Err(RegistryCommitError::DuplicateLnbId { .. }) => {
@@ -3959,71 +3927,33 @@ impl TunerServiceRuntime {
                 return (ServiceBootOutcome::Degraded, result);
             }
         };
-        let entries = probed_ids
-            .iter()
-            .filter_map(|id| self.registry.frontend(*id).cloned())
-            .collect::<Vec<_>>();
-        let commit_error = |message| {
-            let primary = HalError::internal(HalInternalKind::InvariantViolation, message);
-            match diagnostic_clear_result.clone() {
-                Ok(()) => primary,
-                Err(cleanup) => compose_primary_cleanup_failure(
-                    "起動能力の確定と診断初期化が失敗しました",
-                    primary,
-                    cleanup,
-                ),
+        for id in probed_ids {
+            if !retained_ids.contains(&id.0) {
+                if let Some(entry) = self.registry.frontend(id) {
+                    self.diagnostics
+                        .push(StartupDiagnosticRecord::capability_suppressed(
+                            entry.backend,
+                            entry.device_path.clone(),
+                            CapabilitySuppressionReason::RuntimeCapacityExhausted,
+                        ));
+                }
+            }
+        }
+        self.registry = match self.registry.selected_probe_registry(&retained_ids) {
+            Ok(registry) => registry,
+            Err(primary) => {
+                self.state = ServiceState::Degraded;
+                let error = match diagnostic_clear_result.clone() {
+                    Ok(()) => primary,
+                    Err(cleanup) => compose_primary_cleanup_failure(
+                        "起動能力の確定と診断初期化が失敗しました",
+                        primary,
+                        cleanup,
+                    ),
+                };
+                return (ServiceBootOutcome::Degraded, Err(error));
             }
         };
-        let mut registry = RuntimeRegistry::default();
-        for entry in entries {
-            if !retained_ids.contains(&entry.id.0) {
-                self.diagnostics
-                    .push(StartupDiagnosticRecord::capability_suppressed(
-                        entry.backend,
-                        entry.device_path,
-                        CapabilitySuppressionReason::RuntimeCapacityExhausted,
-                    ));
-                continue;
-            }
-            // この集合はprobe登録時にID一意性を検証済み。snapshot公開前に新registryへ一括移す。
-            if registry.register_frontend(entry).is_err() {
-                self.state = ServiceState::Degraded;
-                return (
-                    ServiceBootOutcome::Degraded,
-                    Err(commit_error("選択済みfrontendを確定できません")),
-                );
-            }
-        }
-        for id in self.registry.lnb_ids() {
-            let Some(lnb_entry) = self.registry.lnb(id) else {
-                self.state = ServiceState::Degraded;
-                return (
-                    ServiceBootOutcome::Degraded,
-                    Err(commit_error("選択済みLNBがありません")),
-                );
-            };
-            if !retained_ids.contains(&lnb_entry.owner_frontend_id.0) {
-                continue;
-            }
-            let Some(physical_key) = self.registry.lnb_physical_key(id) else {
-                self.state = ServiceState::Degraded;
-                return (
-                    ServiceBootOutcome::Degraded,
-                    Err(commit_error("選択済みLNBの物理レールがありません")),
-                );
-            };
-            if registry
-                .register_lnb(lnb_entry.clone(), physical_key.to_owned())
-                .is_err()
-            {
-                self.state = ServiceState::Degraded;
-                return (
-                    ServiceBootOutcome::Degraded,
-                    Err(commit_error("選択済みLNBを確定できません")),
-                );
-            }
-        }
-        self.registry = registry;
         self.capability_snapshot = snapshot;
 
         for system in [
