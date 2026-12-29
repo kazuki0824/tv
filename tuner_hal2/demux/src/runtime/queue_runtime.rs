@@ -947,6 +947,8 @@ struct GateData {
     projected_callback_orders: BTreeMap<u64, ProjectedCallback>,
     #[cfg(test)]
     first_ordered_calls: std::cell::Cell<usize>,
+    #[cfg(test)]
+    callback_order_wakes: usize,
     pending_events: VecDeque<PendingFilterEvents>,
     pending_event_capacity: usize,
     record_output_byte_offset: u64,
@@ -1185,18 +1187,25 @@ struct CallbackOrderKey {
 }
 impl Drop for CallbackOrderKey {
     fn drop(&mut self) {
-        if let Ok(mut data) = self.gate.lock_data() {
-            if data.filter_delivery_generation == self.generation
-                && data
-                    .projected_callback_orders
-                    .get(&self.sequence)
-                    .is_some_and(|entry| {
-                        entry.revision == self.revision && entry.deferred.is_none()
-                    })
-            {
-                data.projected_callback_orders.remove(&self.sequence);
-            }
+        // 退役済みの票はpermitまたは境界確定時に既に起床済み。
+        // 移管でrevisionが変わった票は削除せず、待機者を起こす。
+        let Ok(mut data) = self.gate.lock_data() else {
+            return;
+        };
+        if data.filter_delivery_generation != self.generation {
+            return;
         }
+        let Some(entry) = data.projected_callback_orders.get(&self.sequence) else {
+            return;
+        };
+        if entry.revision == self.revision && entry.deferred.is_none() {
+            data.projected_callback_orders.remove(&self.sequence);
+        }
+        #[cfg(test)]
+        {
+            data.callback_order_wakes += 1;
+        }
+        drop(data);
         self.gate.drained.notify_all();
     }
 }
@@ -1444,6 +1453,8 @@ impl FilterProducerDrainGate {
                     projected_callback_orders: BTreeMap::new(),
                     #[cfg(test)]
                     first_ordered_calls: std::cell::Cell::new(0),
+                    #[cfg(test)]
+                    callback_order_wakes: 0,
                     pending_events,
                     pending_event_capacity,
                     record_output_byte_offset: 0,
@@ -2105,6 +2116,26 @@ mod dvr_queue_cleanup_tests {
         .unwrap()
     }
 
+    fn wait_for_ordered_callback_wait(gate: &FilterProducerDrainGate, previous_calls: usize) {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // 判定はgate lock内で行われる。先行票が残る間はworkerが許可を取れないため、
+            // 判定後に同じlockを取得できればCondvar待機に入ったことを確認できる。
+            if gate.inner.data.lock().unwrap().first_ordered_calls.get() > previous_calls {
+                return;
+            }
+            if Instant::now() >= deadline {
+                gate.close().unwrap();
+                panic!("後続callbackが待機判定へ到達しませんでした");
+            }
+            thread::yield_now();
+        }
+    }
+
     #[test]
     fn callback_projected_order_retires_abandoned_and_flushed_notices() {
         use std::{sync::mpsc, thread, time::Duration};
@@ -2117,23 +2148,30 @@ mod dvr_queue_cleanup_tests {
         let waiting = gate.callback_admission(&second).unwrap();
         let (send, receive) = mpsc::channel();
         let worker = thread::spawn(move || send.send(waiting.acquire().unwrap()).unwrap());
+        wait_for_ordered_callback_wait(&gate, 0);
         // Abandoned original notice does not block subsequent notice.
         drop(first);
-        let mut permit = receive
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .unwrap();
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            gate.close().unwrap();
+        }
         worker.join().unwrap();
+        let mut permit = result.unwrap().unwrap();
+        assert_eq!(gate.inner.data.lock().unwrap().callback_order_wakes, 1);
         assert!(permit.mark_started().unwrap());
         permit.mark_committed();
         drop(permit);
         assert!(!gate.is_callback_order_current(&second).unwrap());
+        drop(second);
+        assert_eq!(gate.inner.data.lock().unwrap().callback_order_wakes, 1);
 
         let old = projected_notice(&gate);
         let later = projected_notice(&gate);
         let waiting = gate.callback_admission(&later).unwrap();
         let (send, receive) = mpsc::channel();
+        let previous_calls = gate.inner.data.lock().unwrap().first_ordered_calls.get();
         let worker = thread::spawn(move || send.send(waiting.acquire().unwrap()).unwrap());
+        wait_for_ordered_callback_wait(&gate, previous_calls);
         gate.begin_drain(FilterDrainBoundary::Flush)
             .unwrap()
             .commit()
@@ -2146,6 +2184,7 @@ mod dvr_queue_cleanup_tests {
         let fresh = projected_notice(&gate);
         drop(old);
         drop(later);
+        assert_eq!(gate.inner.data.lock().unwrap().callback_order_wakes, 1);
         assert!(gate.is_callback_order_current(&fresh).unwrap());
         assert!(gate
             .callback_admission(&fresh)
@@ -2262,7 +2301,10 @@ mod dvr_queue_cleanup_tests {
                 assert!(permit.mark_started().unwrap());
                 permit.mark_committed();
             }
-            assert_eq!(gate.inner.data.lock().unwrap().first_ordered_calls.get(), 0);
+            let data = gate.inner.data.lock().unwrap();
+            assert_eq!(data.first_ordered_calls.get(), 0);
+            // 33/65/129/257件とも、通常配送済みの順序票のDropで再度起床しない。
+            assert_eq!(data.callback_order_wakes, 0);
         }
     }
 
@@ -2275,13 +2317,16 @@ mod dvr_queue_cleanup_tests {
         let admission = gate.callback_admission(&second).unwrap();
         let (send, receive) = mpsc::channel();
         let worker = thread::spawn(move || send.send(admission.acquire().unwrap()).unwrap());
-        assert!(receive.recv_timeout(Duration::from_millis(5)).is_err());
+        wait_for_ordered_callback_wait(&gate, 0);
         assert!(gate.defer_callback_order(first).unwrap().is_none());
-        assert!(receive
-            .recv_timeout(Duration::from_secs(2))
-            .unwrap()
-            .is_none());
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            // 起床しない対照でも、gateを閉じてworkerを回収してから失敗とする。
+            gate.close().unwrap();
+        }
         worker.join().unwrap();
+        assert!(result.unwrap().is_none());
+        assert_eq!(gate.inner.data.lock().unwrap().callback_order_wakes, 1);
         let returned = gate.take_deferred_callback_orders().unwrap();
         assert_eq!(returned.len(), 1);
         let mut permit = gate
