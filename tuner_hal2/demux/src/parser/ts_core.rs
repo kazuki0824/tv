@@ -199,6 +199,7 @@ struct SystemHeaderStreamBounds {
     audio: Option<u32>,
     video: Option<u32>,
     auxiliary_video: Option<u32>,
+    video_bound_nonzero: bool,
 }
 
 struct PstdBufferSize {
@@ -302,7 +303,10 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
     let mut entries = &rest[12..];
     let mut seen = [false; 256];
     let mut seen_extended = [false; 128];
-    let mut bounds = SystemHeaderStreamBounds::default();
+    let mut bounds = SystemHeaderStreamBounds {
+        video_bound_nonzero: header[10] & 0x1f != 0,
+        ..SystemHeaderStreamBounds::default()
+    };
     while let Some(&stream_id) = entries.first() {
         let length = if mpeg2 && stream_id == 0xb7 { 6 } else { 3 };
         let entry = entries.get(..length)?;
@@ -384,11 +388,16 @@ fn valid_video_trick_mode(field: u8) -> bool {
     }
 }
 
-fn pes_private_data_range(
+struct PesOptionalFields {
+    private_data: Option<std::ops::Range<usize>>,
+    requires_empty_payload: bool,
+}
+
+fn parse_pes_optional_fields(
     stream_id: u8,
     flags2: u8,
     optional_header: &[u8],
-) -> Option<Option<std::ops::Range<usize>>> {
+) -> Option<PesOptionalFields> {
     let mut cursor = match (flags2 >> 6) & 0x03 {
         0b00 => 0,
         0b10 => 5,
@@ -434,7 +443,10 @@ fn pes_private_data_range(
     if (flags2 & 0x01) == 0 {
         return (valid_pes_stuffing(&optional_header[cursor..])
             && (!video || trick_mode.map_or(true, valid_video_trick_mode)))
-        .then_some(None);
+        .then_some(PesOptionalFields {
+            private_data: None,
+            requires_empty_payload: false,
+        });
     }
 
     let extension_flags = *optional_header.get(cursor)?;
@@ -537,6 +549,7 @@ fn pes_private_data_range(
     // 既知種別のPES自身の尺度と同一PES内のsystem headerの上限を照合する。
     // TS/PS変換後の個別ES番号の同一性やprivate streamの種別は仮定しない。
     let audio = (0xc0..=0xdf).contains(&stream_id);
+    let mut requires_empty_payload = false;
     if original_format == Some(PackFormat::Mpeg2) && (audio || video) {
         if pes_buffer
             .as_ref()
@@ -549,6 +562,11 @@ fn pes_private_data_range(
             ..
         }) = pack_header
         {
+            // §2.5.3.6: 映像ESデータがあればP-STDバッファは動作し、
+            // video_bound=0とは両立しない。ただし空PESだけでは矛盾を確定できない。
+            // audio_boundはC0..DFのうちMPEG-1/2 audioだけを数えるため、
+            // 音声codecを特定しないこの解析器では同じ判定を音声に適用しない。
+            requires_empty_payload = video && !bounds.video_bound_nonzero;
             let applicable = if audio {
                 bounds.audio
             } else if stream_id == 0xfd {
@@ -567,7 +585,10 @@ fn pes_private_data_range(
     }
     (valid_pes_stuffing(&optional_header[cursor..])
         && (!video || trick_mode.map_or(true, valid_video_trick_mode)))
-    .then_some(private_data)
+    .then_some(PesOptionalFields {
+        private_data,
+        requires_empty_payload,
+    })
 }
 
 fn valid_pes_stuffing(bytes: &[u8]) -> bool {
@@ -680,11 +701,25 @@ pub(crate) fn parse_pes_header_at_boundary(
     } else {
         Some(6 + packet_length)
     };
-    let private_data = match pes_private_data_range(stream_id, flags2, &bytes[9..payload_offset]) {
-        Some(value) => value,
-        None => return PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields),
+    let Some(optional_fields) =
+        parse_pes_optional_fields(stream_id, flags2, &bytes[9..payload_offset])
+    else {
+        return PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields);
     };
-    if let Some(range) = &private_data {
+    if optional_fields.requires_empty_payload {
+        match expected_len {
+            Some(end) if end > payload_offset => {
+                return PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields);
+            }
+            None if bytes.len() > payload_offset => {
+                return PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields);
+            }
+            // 無界PESは先頭本文byteまたはPUSI終端で空かを確認する。別状態は保持しない。
+            None if !end_of_packet => return PesHeaderParseStatus::Incomplete,
+            _ => {}
+        }
+    }
+    if let Some(range) = &optional_fields.private_data {
         // §2.4.3.7: private dataに重なる開始符号のみ、同一PES本文の先頭まで調べる。
         // 途中の候補は3byte揃うまで確定しない。宣言終端・次PUSIの外側は参照しない。
         let limit = expected_len.unwrap_or(usize::MAX);
@@ -704,7 +739,7 @@ pub(crate) fn parse_pes_header_at_boundary(
             }
         }
     }
-    let is_pes_private_data = private_data.is_some();
+    let is_pes_private_data = optional_fields.private_data.is_some();
     PesHeaderParseStatus::Complete(PesHeaderSummary {
         stream_id,
         payload_offset,

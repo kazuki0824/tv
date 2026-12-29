@@ -8248,7 +8248,7 @@ mod tests {
                 };
                 for split in splits {
                     for prior in [false, true] {
-                        assert_shared_pes_validation(&pes, split, prior, invalid);
+                        assert_shared_pes_validation(&pes, split, prior, invalid, true);
                     }
                 }
             }
@@ -8303,12 +8303,18 @@ mod tests {
     fn assert_shared_pes_validation_all_splits(pes: &[u8], invalid: bool) {
         for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
             for prior in [false, true] {
-                assert_shared_pes_validation(pes, split, prior, invalid);
+                assert_shared_pes_validation(pes, split, prior, invalid, true);
             }
         }
     }
 
-    fn assert_shared_pes_validation(pes: &[u8], split: Option<usize>, prior: bool, invalid: bool) {
+    fn assert_shared_pes_validation(
+        pes: &[u8],
+        split: Option<usize>,
+        prior: bool,
+        invalid: bool,
+        sequence_in_body: bool,
+    ) {
         let origin = TsInputOrigin::frontend(1);
         let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
         let mut demux = record_index_demux(
@@ -8391,7 +8397,7 @@ mod tests {
             .iter()
             .filter(|index| index.ts_index_mask == 0)
             .collect();
-        assert_eq!(sequence.len(), usize::from(!invalid));
+        assert_eq!(sequence.len(), usize::from(!invalid && sequence_in_body));
         if let Some(index) = sequence.first() {
             assert_eq!(index.pts, 90_000);
             assert_eq!(index.sc_index_mask_bits, 1 << 3);
@@ -8740,6 +8746,168 @@ mod tests {
     }
 
     #[test]
+    fn mpeg2_ps_video_payload_requires_nonzero_video_bound() {
+        let video = [0xe1, 0xe0, 8];
+        let all_video = [0xb9, 0xe0, 8];
+        let aux_video = [0xb7, 0xc0, 0x11, 0xb6, 0xe0, 8];
+        let all_extended = [0xfd, 0xe0, 8];
+        for (stream_id, extension, entry, sequence) in [
+            (0xe0, None, all_video.as_slice(), true),
+            (0xef, None, video.as_slice(), true),
+            (0xfd, Some(0x10), all_video.as_slice(), true),
+            (0xfd, Some(0x1f), aux_video.as_slice(), true),
+            (0xfd, Some(0x10), all_extended.as_slice(), true),
+            (0xe0, None, all_video.as_slice(), false),
+            (0xfd, Some(0x10), all_extended.as_slice(), false),
+        ] {
+            for bound in [0, 1, 16, 17] {
+                let mut pes =
+                    system_header_pes(stream_id, &[entry], sequence, extension, Some([0x60, 8]));
+                // fixture: system_header()先頭30、video_boundはmarkerに続く下位5bit。
+                pes[40] = (pes[40] & 0xe0) | bound;
+                let invalid = bound > 16 || (sequence && bound == 0);
+                assert_shared_pes_validation_all_splits(&pes, invalid);
+            }
+        }
+        // video_bound=0は非映像/種別不明で有効。audio_boundもC0のcodec不明では0を拒まない。
+        for (stream_id, extension, entry, p_std) in [
+            (0xc0, None, [0xb8, 0xc0, 8], [0x40, 8]),
+            (0xbd, None, [0xbd, 0xc0, 8], [0x40, 8]),
+            (0xfd, Some(0x40), [0xfd, 0xc0, 8], [0x40, 8]),
+        ] {
+            let mut pes = system_header_pes(stream_id, &[&entry], true, extension, Some(p_std));
+            pes[39] &= 0x03;
+            pes[40] &= 0xe0;
+            assert_shared_pes_validation_all_splits(&pes, false);
+        }
+        let mpeg1_system = [
+            &[0, 0, 1, 0xba, 0x21, 0, 1, 0, 1, 0x80, 0, 3][..],
+            &[
+                0, 0, 1, 0xbb, 0, 9, 0x80, 0, 3, 0, 0x20, 0xff, 0xe0, 0xe0, 8,
+            ],
+        ]
+        .concat();
+        let pes =
+            pes_with_pack_fields(0xe0, Some(&mpeg1_system), Some(0xc0), Some([0x60, 8]), None);
+        assert_shared_pes_validation_all_splits(&pes, false);
+    }
+
+    #[test]
+    fn mpeg2_ps_zero_video_bound_distinguishes_empty_and_nonempty_payload() {
+        use crate::ts_core::{parse_pes_header_at_boundary, PesHeaderParseStatus};
+        for (stream_id, extension) in [(0xe0, None), (0xfd, Some(0x10))] {
+            let mut pes = system_header_pes(
+                stream_id,
+                &[&[0xb9, 0xe0, 8]],
+                true,
+                extension,
+                Some([0x60, 8]),
+            );
+            pes[40] &= 0xe0;
+            let payload_offset = 9 + usize::from(pes[8]);
+            // 宣言長から空が確定する有界PESはFMQ、PTSを維持し、SC索引は生成しない。
+            let mut empty = pes[..payload_offset].to_vec();
+            empty[4..6].copy_from_slice(&((payload_offset - 6) as u16).to_be_bytes());
+            for split in std::iter::once(None).chain((1..empty.len()).map(Some)) {
+                for prior in [false, true] {
+                    assert_shared_pes_validation(&empty, split, prior, false, false);
+                }
+            }
+            if stream_id == 0xe0 {
+                // 無界映像PESを同じ条件で試し、先頭本文byteが到着して初めて拒否する。
+                pes[4..6].fill(0);
+                let header = &pes[..payload_offset];
+                assert!(matches!(
+                    parse_pes_header_at_boundary(header, false),
+                    PesHeaderParseStatus::Incomplete
+                ));
+                assert!(matches!(
+                    parse_pes_header_at_boundary(header, true),
+                    PesHeaderParseStatus::Complete(_)
+                ));
+                assert!(matches!(
+                    parse_pes_header_at_boundary(&pes[..payload_offset + 1], false),
+                    PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields)
+                ));
+                assert_shared_pes_validation_all_splits(&pes, true);
+            }
+        }
+    }
+
+    #[test]
+    fn mpeg2_ps_empty_unbounded_pes_completes_at_next_start() {
+        let mut empty = system_header_pes(0xe0, &[&[0xb9, 0xe0, 8]], true, None, Some([0x60, 8]));
+        empty[40] &= 0xe0;
+        empty[4..6].fill(0);
+        empty.truncate(9 + usize::from(empty[8]));
+        let next = video_sequence_pes(96_000);
+        let origin = TsInputOrigin::frontend(1);
+        for split in std::iter::once(None).chain((1..empty.len()).map(Some)) {
+            let mut demux = record_index_demux(
+                Some(FilterOpenType::TsPes),
+                DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                RECORD_SC_TYPE_SC,
+                1 << 3,
+            );
+            let mut input = if let Some(split) = split {
+                vec![
+                    exact_pes_ts(0x100, 0, true, false, &empty[..split]),
+                    exact_pes_ts(0x100, 1, false, false, &empty[split..]),
+                ]
+            } else {
+                vec![exact_pes_ts(0x100, 0, true, false, &empty)]
+            };
+            for ts in &input {
+                let report = demux.push_ts_packet_from_origin(ts, origin);
+                assert!(report.generated_events.iter().all(|event| !matches!(
+                    event,
+                    PipelineGeneratedEvent::PesPacketReady { .. }
+                        | PipelineGeneratedEvent::RecordIndex { .. }
+                )));
+            }
+            input.push(exact_pes_ts(0x100, input.len() as u8, true, false, &next));
+            let report = demux.push_ts_packet_from_origin(input.last().unwrap(), origin);
+            let mut pes_packets = Vec::new();
+            let mut starts = Vec::new();
+            let mut sequence = Vec::new();
+            for event in report.generated_events {
+                match event {
+                    PipelineGeneratedEvent::PesPacketReady {
+                        filter_id: 73,
+                        packet,
+                        ..
+                    } => pes_packets.push(packet.raw_bytes),
+                    PipelineGeneratedEvent::RecordIndex {
+                        filter_id: 74,
+                        data,
+                    } => {
+                        if data.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START {
+                            starts.push((data.byte_number, data.pts));
+                        } else if data.ts_index_mask == 0 {
+                            sequence.push(data.pts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(pes_packets, [empty.clone(), next.clone()]);
+            assert_eq!(
+                demux.read_filter_fmq_bytes_for_test(73).unwrap(),
+                [empty.as_slice(), next.as_slice()].concat()
+            );
+            assert_eq!(
+                starts,
+                [(0, 90_000), (((input.len() - 1) * 188) as i64, 96_000)]
+            );
+            assert_eq!(sequence, [96_000]);
+            assert_eq!(
+                demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                input.concat()
+            );
+        }
+    }
+
+    #[test]
     fn system_header_extended_video_bound_scale_matches_stream_type() {
         for (extension, video) in [(0x10, true), (0x1f, true), (0x40, false)] {
             for scale in [0xc0, 0xe0] {
@@ -8789,7 +8957,7 @@ mod tests {
                     Some(pes.len() - 1),
                 ] {
                     for prior in [false, true] {
-                        assert_shared_pes_validation(&pes, split, prior, invalid);
+                        assert_shared_pes_validation(&pes, split, prior, invalid, true);
                     }
                 }
             }
@@ -8836,7 +9004,7 @@ mod tests {
                 Some(10 + optional.len()),
             ] {
                 for prior in [false, true] {
-                    assert_shared_pes_validation(&pes, split, prior, invalid);
+                    assert_shared_pes_validation(&pes, split, prior, invalid, true);
                 }
             }
         }
