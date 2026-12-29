@@ -16,6 +16,9 @@ mod issuer_privacy_probe {
         CommittedScanContinuation, FixedPowerReleaseAction, FixedPowerReleaseUpdate,
     };
     use crate::registry::FrontendRuntimeId;
+    use crate::boot::lnb_txn::lnb_control_txn::{
+        CompletedLnbControlTxn, PreparedLnbControlTxn,
+    };
     use crate::object_close_txn::ObjectCleanupExecutionFence;
     use crate::object_domain_cleanup::{ObjectDomainCleanupCommand, ObjectDomainCleanupKind};
     use maleicacid_tuner_hal2_domain_request::AidlObjectKind;
@@ -23,6 +26,14 @@ mod issuer_privacy_probe {
     use maleicacid_tuner_hal2_demux::FilterCallbackPermit;
     use maleicacid_tuner_hal2_domain_request::{AidlObjectId, AidlObjectGeneration};
     use maleicacid_tuner_hal2_lnb::FixedPowerLeaseIdentity;
+
+    fn forbidden_lnb_preparation(prepared: PreparedLnbControlTxn) {
+        let _ = PreparedLnbControlTxn { reuse_confirmed_voltage: true, ..prepared };
+    }
+
+    fn forbidden_lnb_completion(completed: CompletedLnbControlTxn) {
+        let _ = CompletedLnbControlTxn { ..completed };
+    }
 
     fn forbidden_update(id: FrontendRuntimeId, lease: FixedPowerLeaseIdentity) {
         let update = FixedPowerReleaseUpdate {
@@ -137,10 +148,51 @@ mod issuer_privacy_probe {
         );
     }
 
+    fn forbidden_verified_registration(
+        registry: &mut crate::registry::RuntimeRegistry,
+        frontend: crate::registry::FrontendRegistryEntry,
+        lnb: crate::registry::LnbRegistryEntry,
+        key: String,
+    ) {
+        let _ = registry.register_frontend_with_lnb(frontend, None);
+        let _ = registry.register_verified_lnb(lnb, key);
+    }
+
     fn forbidden_drop(table: &RuntimeObjectTable) {
         let _ = ObjectDomainCleanupCommand::new(
             table, AidlObjectKind::Lnb, AidlObjectId(1), AidlObjectGeneration(1),
             ObjectDomainCleanupKind::LnbDropLeakRecord,
+        );
+    }
+}
+"""
+
+
+LNB_PROBE = r"""
+#[cfg(test)]
+mod lnb_issuer_privacy_probe {
+    use crate::boot::lnb_txn::lnb_control_txn::{
+        CompletedLnbControlTxn, PreparedLnbControlTxn,
+    };
+    use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+    fn forbidden_lnb_reuse_write(mut prepared: PreparedLnbControlTxn) {
+        prepared.reuse_confirmed_voltage = true;
+    }
+    fn forbidden_lnb_result_write(mut completed: CompletedLnbControlTxn) {
+        completed.backend_result = LnbBackendApplyOutcome::Applied;
+    }
+    fn forbidden_lnb_raw_adapter(
+        registry: &crate::registry::RuntimeRegistry,
+        permit: &crate::registry::LnbPhysicalIoPermit<'_>,
+    ) {
+        use crate::boot::lnb_txn::lnb_backend_adapter::{
+            ServiceRuntimeLnbBackendSnapshot, ServiceRuntimeLnbProfileAdapter,
+        };
+        let id = crate::registry::LnbRuntimeId(10001);
+        let snapshot = ServiceRuntimeLnbBackendSnapshot::new(registry, id).unwrap();
+        let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, permit).unwrap();
+        <_ as maleicacid_tuner_hal2_lnb::LnbBackendOps>::apply_lnb_state(
+            &mut adapter, id.0, maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(),
         );
     }
 }
@@ -187,6 +239,8 @@ def main():
                 "FixedPowerReleaseUpdate": {"id", "lease", "generation", "action"},
                 "CommittedScanContinuation": {"frontend_id", "generation", "lease", "inherited_release"},
                 "ObjectDomainCleanupCommand": {"fence", "object_kind", "cleanup_kind"},
+                "PreparedLnbControlTxn": {"lnb_key", "runtime_apply", "backend", "reuse_confirmed_voltage"},
+                "CompletedLnbControlTxn": {"lnb_key", "runtime_apply", "backend_result", "failure_diagnostic"},
                 "FilterCallbackDeliveryPermit": {"gate", "object_id", "object_generation", "filter_id"},
                 "FilterEventDeliverySnapshot": {"object_id", "generation", "filter_id", "delivery_generation", "delivery"},
             },
@@ -233,7 +287,7 @@ def main():
         )
     if crate == "service-runtime":
         result, errors = compile_probe(crate, directory, METHOD_PROBE)
-        expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new"]
+        expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "register_frontend_with_lnb", "register_verified_lnb"]
         actual_methods = sorted(
             match.group(1) for error in errors
             if (error.get("code") or {}).get("code") == "E0624"
@@ -242,6 +296,22 @@ def main():
         if result.returncode == 0 or len(errors) != len(expected_methods) or actual_methods != expected_methods:
             raise SystemExit(
                 f"Expected only private issuer methods {expected_methods}; got {actual_methods}\n"
+                + "\n".join(error.get("rendered") or error["message"] for error in errors)
+                + result.stderr
+            )
+        result, errors = compile_probe(crate, directory, LNB_PROBE)
+        expected_lnb = [
+            ("E0603", "module `lnb_backend_adapter` is private"),
+            ("E0616", "field `backend_result` of struct `CompletedLnbControlTxn` is private"),
+            ("E0616", "field `reuse_confirmed_voltage` of struct `PreparedLnbControlTxn` is private"),
+        ]
+        actual_lnb = sorted(
+            ((error.get("code") or {}).get("code"), error["message"])
+            for error in errors
+        )
+        if result.returncode == 0 or actual_lnb != expected_lnb:
+            raise SystemExit(
+                f"Expected only private LNB gate errors {expected_lnb}; got {actual_lnb}\n"
                 + "\n".join(error.get("rendered") or error["message"] for error in errors)
                 + result.stderr
             )
