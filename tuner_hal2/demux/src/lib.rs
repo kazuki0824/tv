@@ -8928,6 +8928,74 @@ mod tests {
     }
 
     #[test]
+    fn mpeg2_ps_known_direct_stream_requires_same_coding_candidate() {
+        let audio = [0xc0, 0xc0, 127];
+        let video = [0xe0, 0xe0, 127];
+        let auxiliary = [0xb7, 0xc0, 0x10, 0xb6, 0xe0, 127];
+        let text = [0xb7, 0xc0, 0x03, 0xb6, 0xe0, 127];
+        let extended = [0xfd, 0xe0, 127];
+        let private = [0xbd, 0xe0, 127];
+        let type_e = [0xf8, 0xe0, 127];
+        // 表2-22の非拡張の単一符号化種別。F8は任意PESヘッダーを持たない。
+        for stream_id in [0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xfa, 0xfb, 0xfc] {
+            let other_direct = [if stream_id == 0xfa { 0xfb } else { 0xfa }, 0xe0, 127];
+            for unrelated in [
+                audio.as_slice(),
+                video.as_slice(),
+                auxiliary.as_slice(),
+                text.as_slice(),
+                extended.as_slice(),
+                private.as_slice(),
+                type_e.as_slice(),
+                other_direct.as_slice(),
+            ] {
+                for p_std in [None, Some([0x40, 9])] {
+                    let pes = system_header_pes(stream_id, &[unrelated], true, None, p_std);
+                    assert_shared_pes_validation_all_splits(&pes, true);
+                }
+            }
+
+            for (scale, size) in [(0xc0, 8), (0xe0, 1)] {
+                let same = [stream_id, scale, size];
+                for (p_std, invalid) in [
+                    (None, false),
+                    (Some([0x40, 8]), false),
+                    (Some([0x40, 9]), true),
+                    (Some([0x60, 1]), false),
+                    (Some([0x60, 2]), true),
+                ] {
+                    let pes = system_header_pes(stream_id, &[&same], true, None, p_std);
+                    assert_shared_pes_validation_all_splits(&pes, invalid);
+                }
+                // 無関係な上限を併記しても同じ符号化種別の上限を救済しない。
+                for unrelated in [audio.as_slice(), text.as_slice()] {
+                    for entries in [[same.as_slice(), unrelated], [unrelated, same.as_slice()]] {
+                        for (p_std, invalid) in [([0x40, 8], false), ([0x40, 9], true)] {
+                            let pes =
+                                system_header_pes(stream_id, &entries, true, None, Some(p_std));
+                            assert_shared_pes_validation_all_splits(&pes, invalid);
+                        }
+                    }
+                }
+            }
+            // 原形式不明では候補を推測しない。
+            let unknown = system_header_pes(stream_id, &[&audio], false, None, Some([0x40, 9]));
+            assert_shared_pes_validation_all_splits(&unknown, false);
+        }
+
+        // FD一括と非拡張の指定が併記されても互いの上限を流用しない。
+        let direct = [0xfa, 0xe0, 127];
+        let extension = [0xfd, 0xc0, 8];
+        for entries in [
+            [direct.as_slice(), extension.as_slice()],
+            [extension.as_slice(), direct.as_slice()],
+        ] {
+            let pes = system_header_pes(0xfd, &entries, true, Some(0x02), Some([0x40, 9]));
+            assert_shared_pes_validation_all_splits(&pes, true);
+        }
+    }
+
+    #[test]
     fn mpeg2_ps_pes_buffer_scale_and_size_match_applicable_bounds() {
         let audio = [0xc1, 0xc0, 8];
         let video = [0xe1, 0xe0, 8];

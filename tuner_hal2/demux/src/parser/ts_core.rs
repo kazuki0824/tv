@@ -198,7 +198,7 @@ enum PackFormat {
 struct SystemHeaderStreamBounds {
     audio: Option<u32>,
     video: Option<u32>,
-    known_extended: [Option<u32>; KnownExtendedStreamKind::COUNT],
+    known_coding: [Option<u32>; KnownStreamCoding::COUNT],
     any: Option<u32>,
     non_ancillary: Option<u32>,
     video_bound_nonzero: bool,
@@ -321,8 +321,12 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
         }
         // §2.5.3.6: 同じstreamのP-STD境界は一つのsystem header内で一度だけ指定する。
         let extension = (length == 6).then(|| usize::from(entry[2]));
-        let known_extended = extension.and_then(KnownExtendedStreamKind::from_selector);
-        let auxiliary_video = known_extended == Some(KnownExtendedStreamKind::AuxiliaryVideo);
+        let known_coding = if let Some(selector) = extension {
+            KnownStreamCoding::from_selector(selector)
+        } else {
+            KnownStreamCoding::from_stream_id(stream_id)
+        };
+        let auxiliary_video = known_coding == Some(KnownStreamCoding::AuxiliaryVideo);
         let duplicate = if let Some(extension) = extension {
             let duplicate =
                 seen_extended[extension] || seen[0xfd] || (auxiliary_video && seen[0xb9]);
@@ -374,20 +378,20 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
             bounds.video = bounds.video.max(Some(bound.bytes));
         }
         if stream_id == 0xfd {
-            for candidate in &mut bounds.known_extended {
+            for candidate in &mut bounds.known_coding[..KnownStreamCoding::EXTENDED_COUNT] {
                 *candidate = (*candidate).max(Some(bound.bytes));
             }
-        } else if let Some(kind) = known_extended
-            .or((stream_id == 0xb9).then_some(KnownExtendedStreamKind::AuxiliaryVideo))
+        } else if let Some(kind) =
+            known_coding.or((stream_id == 0xb9).then_some(KnownStreamCoding::AuxiliaryVideo))
         {
-            let candidate = &mut bounds.known_extended[kind as usize];
+            let candidate = &mut bounds.known_coding[kind as usize];
             *candidate = (*candidate).max(Some(bound.bytes));
         }
         entries = &entries[length..];
     }
     // B9とFDは既知の補助映像が存在する場合に同じstreamを覆う。
     if seen[0xb9] && seen[0xfd] {
-        bounds.known_extended[KnownExtendedStreamKind::AuxiliaryVideo as usize] = None;
+        bounds.known_coding[KnownStreamCoding::AuxiliaryVideo as usize] = None;
     }
     Some(PackHeaderSummary {
         format,
@@ -397,18 +401,43 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
 
 const AUXILIARY_VIDEO_EXTENSIONS: std::ops::RangeInclusive<usize> = 0x10..=0x1f;
 
-// H.222.0 表2-27: stream codingが特定される拡張selectorのみ分類する。
+// H.222.0 表2-22/27: stream codingが特定される種別だけを分類する。
 // reserved/privateのcodecや原streamの個別番号は推定しない。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum KnownExtendedStreamKind {
+enum KnownStreamCoding {
     IpmpControl,
     Ipmp,
     Text,
     AuxiliaryVideo,
+    Iso13522,
+    H2221TypeA,
+    H2221TypeB,
+    H2221TypeC,
+    H2221TypeD,
+    SlPacketized,
+    M4Mux,
+    Metadata,
 }
 
-impl KnownExtendedStreamKind {
-    const COUNT: usize = 4;
+impl KnownStreamCoding {
+    // FD一括指定の対象は表2-27の拡張種別に限られる。
+    const EXTENDED_COUNT: usize = Self::AuxiliaryVideo as usize + 1;
+    const COUNT: usize = Self::Metadata as usize + 1;
+
+    fn from_stream_id(stream_id: u8) -> Option<Self> {
+        match stream_id {
+            0xf3 => Some(Self::Iso13522),
+            0xf4 => Some(Self::H2221TypeA),
+            0xf5 => Some(Self::H2221TypeB),
+            0xf6 => Some(Self::H2221TypeC),
+            0xf7 => Some(Self::H2221TypeD),
+            // F8は任意PESヘッダーを持たないため、ここで照合する種別に含めない。
+            0xfa => Some(Self::SlPacketized),
+            0xfb => Some(Self::M4Mux),
+            0xfc => Some(Self::Metadata),
+            _ => None,
+        }
+    }
 
     fn from_selector(selector: usize) -> Option<Self> {
         match selector {
@@ -451,7 +480,7 @@ fn parse_pes_optional_fields(
 
     let mut trick_mode = None;
     let mut video = (0xe0..=0xef).contains(&stream_id);
-    let mut known_extended = None;
+    let mut known_coding = KnownStreamCoding::from_stream_id(stream_id);
     for (flag, length) in [(0x20, 6), (0x10, 3), (0x08, 1), (0x04, 1), (0x02, 2)] {
         if (flags2 & flag) != 0 {
             let start = cursor;
@@ -583,8 +612,8 @@ fn parse_pes_optional_fields(
         } else if stream_id != 0xfd {
             return None;
         } else {
-            known_extended = KnownExtendedStreamKind::from_selector(usize::from(selector));
-            video = known_extended == Some(KnownExtendedStreamKind::AuxiliaryVideo);
+            known_coding = KnownStreamCoding::from_selector(usize::from(selector));
+            video = known_coding == Some(KnownStreamCoding::AuxiliaryVideo);
         }
         if extension[used..].iter().any(|&byte| byte != 0xff) {
             return None;
@@ -615,10 +644,10 @@ fn parse_pes_optional_fields(
             requires_empty_payload = video && !bounds.video_bound_nonzero;
             let applicable = if audio {
                 bounds.audio
-            } else if let Some(kind) = known_extended {
-                // §2.5.3.6: FD一括または同じstream codingのB7が該当し得る。
-                // TS側のselectorから原PSの個別ES番号の一致までは要求しない。
-                bounds.known_extended[kind as usize]
+            } else if let Some(kind) = known_coding {
+                // §2.5.3.6: 非拡張は同じstream coding、拡張はFD一括または同種のB7が該当する。
+                // TS側の識別子から原PSの個別ES番号の一致までは要求しない。
+                bounds.known_coding[kind as usize]
             } else if video {
                 bounds.video
             } else if stream_id == 0xf9 {
