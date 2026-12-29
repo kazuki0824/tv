@@ -4419,6 +4419,10 @@ mod frontend_root_reopen_tests {
                         .registry_mut_for_test()
                         .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), peer)
                         .unwrap();
+                    service
+                        .registry_mut_for_test()
+                        .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), lnb_id)
+                        .unwrap();
                     let runtime = Arc::new(Mutex::new(service));
                     for attempt_no in 0..=usize::from(fail_artifact_first) {
                         let mut attempt = {
@@ -4454,6 +4458,12 @@ mod frontend_root_reopen_tests {
                         assert_eq!(
                             guard.registry().lnb_runtime(lnb_id).unwrap().state(),
                             LnbRuntimeState::Closed
+                        );
+                        assert_eq!(
+                            guard
+                                .registry()
+                                .frontend_fixed_power_lnb(FrontendRuntimeId(1)),
+                            None
                         );
                         assert_eq!(
                             guard
