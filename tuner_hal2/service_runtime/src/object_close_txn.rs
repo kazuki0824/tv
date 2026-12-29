@@ -19,8 +19,8 @@ use crate::cleanup_execution::{
 use crate::error_mapping::object_table_error_to_hal;
 use crate::method_dispatch::plan_object_method_dispatch;
 use crate::object_domain_cleanup::{
-    ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor, ObjectDomainCleanupIdentity,
-    ObjectDomainCleanupKind, ObjectDomainCleanupOutcome,
+    ObjectDomainCleanupExecutor, ObjectDomainCleanupIdentity, ObjectDomainCleanupKind,
+    ObjectDomainCleanupOutcome,
 };
 use crate::object_lifecycle::{aidl_object_closeable, AidlObjectCloseability};
 use crate::{RuntimeObjectEntry, TunerServiceRuntime};
@@ -36,7 +36,7 @@ pub(crate) struct ObjectCleanupExecutionFence {
 }
 
 impl ObjectCleanupExecutionFence {
-    pub(crate) fn new(
+    fn new(
         table: &crate::object_table::RuntimeObjectTable,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
@@ -60,10 +60,8 @@ impl ObjectCleanupExecutionFence {
                 Some(attempt) => {
                     table.close_cleanup_attempt_is_current(self.object_id, self.generation, attempt)
                 }
-                None => {
-                    table.quarantine_cleanup_is_supervised(self.object_id, self.generation)
-                        == Some(false)
-                }
+                None => table
+                    .quarantine_cleanup_root_is_awaiting_report(self.object_id, self.generation),
             }
     }
 
@@ -83,6 +81,113 @@ impl ObjectCleanupExecutionFence {
             ));
         }
         Ok(())
+    }
+}
+
+/// 物理domain cleanupは既存のclose試行または隔離義務のrootだけが所有する。
+/// Frontendの所有LNBはFrontend cleanup内で処理するため、別の対象ID・世代を保持しない。
+#[must_use]
+#[derive(Debug, Eq, PartialEq)]
+pub struct ObjectDomainCleanupCommand {
+    fence: ObjectCleanupExecutionFence,
+    object_kind: AidlObjectKind,
+    cleanup_kind: ObjectDomainCleanupKind,
+}
+
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(ObjectDomainCleanupCommand: Clone, Copy);
+
+impl ObjectDomainCleanupCommand {
+    fn for_root(fence: ObjectCleanupExecutionFence, object_kind: AidlObjectKind) -> Option<Self> {
+        let cleanup_kind = if fence.is_close_attempt() {
+            ObjectDomainCleanupKind::close_for_object_kind(object_kind)
+        } else {
+            ObjectDomainCleanupKind::drop_leak_for_object_kind(object_kind)
+        }?;
+        Some(Self {
+            fence,
+            object_kind,
+            cleanup_kind,
+        })
+    }
+
+    #[cfg(test)]
+    fn new(
+        table: &crate::object_table::RuntimeObjectTable,
+        object_kind: AidlObjectKind,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        cleanup_kind: ObjectDomainCleanupKind,
+    ) -> Self {
+        Self {
+            fence: ObjectCleanupExecutionFence::new(table, object_id, generation, None),
+            object_kind,
+            cleanup_kind,
+        }
+    }
+
+    pub(crate) fn is_current(&self, table: &crate::object_table::RuntimeObjectTable) -> bool {
+        let close_kind = matches!(
+            self.cleanup_kind,
+            ObjectDomainCleanupKind::Frontend | ObjectDomainCleanupKind::Lnb
+        );
+        self.fence.is_close_attempt() == close_kind
+            && self.fence.is_current(table)
+            && table.entry(self.object_id()).is_some_and(|entry| {
+                entry.generation == self.generation()
+                    && entry.object_kind == self.object_kind
+                    && if close_kind {
+                        matches!(
+                            entry.lifecycle,
+                            crate::RuntimeObjectLifecycle::Closing { .. }
+                                | crate::RuntimeObjectLifecycle::CleanupPending { .. }
+                        )
+                    } else {
+                        entry.lifecycle == crate::RuntimeObjectLifecycle::Quarantined
+                    }
+            })
+    }
+
+    pub fn object_kind(&self) -> AidlObjectKind {
+        self.object_kind
+    }
+
+    pub fn object_id(&self) -> AidlObjectId {
+        self.fence.object_id
+    }
+
+    pub fn generation(&self) -> AidlObjectGeneration {
+        self.fence.generation
+    }
+
+    pub fn cleanup_kind(&self) -> ObjectDomainCleanupKind {
+        self.cleanup_kind
+    }
+
+    fn execute_with<E>(self, executor: &mut E) -> ObjectDomainCleanupOutcome
+    where
+        E: ObjectDomainCleanupExecutor,
+    {
+        let object_kind = self.object_kind;
+        let object_id = self.object_id();
+        let generation = self.generation();
+        let cleanup_kind = self.cleanup_kind;
+        let result = match cleanup_kind {
+            ObjectDomainCleanupKind::Frontend | ObjectDomainCleanupKind::FrontendQuarantine => {
+                executor.execute_frontend_cleanup(self)
+            }
+            ObjectDomainCleanupKind::Lnb => executor.execute_lnb_cleanup(self),
+            ObjectDomainCleanupKind::LnbDropLeakRecord => {
+                executor.execute_lnb_drop_leak_record(self)
+            }
+        };
+        ObjectDomainCleanupOutcome::completed(
+            object_kind,
+            object_id,
+            generation,
+            cleanup_kind,
+            result,
+        )
     }
 }
 
@@ -868,18 +973,21 @@ impl ObjectCloseUseCasePlan {
         }
         let domain_cleanup_commands = cascade_entries
             .iter()
-            // Frontendのdomain cleanupが物理ownerの全LNBをOwnerLossで回収する。
-            // 同じLNBへPublicCloseを重ねず、cascadeのartifact/完了処理だけ共用する。
-            .filter(|entry| !(target_is_frontend && entry.object_kind == AidlObjectKind::Lnb))
-            .filter_map(|entry| {
-                close_domain_cleanup_command_for_entry(
-                    runtime.object_table(),
-                    entry,
-                    authority.object_id,
-                    authority.generation,
-                    key,
+            .find(|entry| {
+                entry.object_id == authority.object_id && entry.generation == authority.generation
+            })
+            .and_then(|root| {
+                ObjectDomainCleanupCommand::for_root(
+                    ObjectCleanupExecutionFence::new(
+                        runtime.object_table(),
+                        authority.object_id,
+                        authority.generation,
+                        Some(key),
+                    ),
+                    root.object_kind,
                 )
             })
+            .into_iter()
             .collect();
         Ok(ObjectCloseCleanupAttempt {
             completion: CloseCleanupAttemptIdentity {
@@ -1259,40 +1367,6 @@ fn artifact_cleanup_commands_for_close_plan(
         }
     }
     commands
-}
-
-fn close_domain_cleanup_command_for_entry(
-    table: &crate::object_table::RuntimeObjectTable,
-    entry: &RuntimeObjectEntry,
-    root_id: AidlObjectId,
-    root_generation: AidlObjectGeneration,
-    attempt: CloseCleanupAttemptKey,
-) -> Option<ObjectDomainCleanupCommand> {
-    ObjectDomainCleanupKind::close_for_object_kind(entry.object_kind).map(|cleanup_kind| {
-        ObjectDomainCleanupCommand::for_close(
-            table,
-            entry.object_kind,
-            entry.object_id,
-            entry.generation,
-            cleanup_kind,
-            (root_id, root_generation, attempt),
-        )
-    })
-}
-
-fn drop_leak_domain_cleanup_command_for_entry(
-    table: &crate::object_table::RuntimeObjectTable,
-    entry: &RuntimeObjectEntry,
-) -> Option<ObjectDomainCleanupCommand> {
-    ObjectDomainCleanupKind::drop_leak_for_object_kind(entry.object_kind).map(|cleanup_kind| {
-        ObjectDomainCleanupCommand::new(
-            table,
-            entry.object_kind,
-            entry.object_id,
-            entry.generation,
-            cleanup_kind,
-        )
-    })
 }
 
 fn unregister_public_runtime_entries_for_close(
@@ -2133,69 +2207,23 @@ pub fn quarantine_object_drop_leak_use_case(
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
 ) -> Result<Option<ObjectDropLeakQuarantinePlan>, HalError> {
-    // 後片付けの物理owner 関係を公開世代の既存cascadeへ結び付ける。
-    // 別のclose試行が所有している場合は、その回収を待つ既存経路を利用する。
     let owned_lnbs = frontend_owner_loss_lnb_keys(runtime, object_id, generation)?;
-    if !owned_lnbs.is_empty() {
-        runtime
-            .object_table_mut()
-            .link_frontend_owner_loss_lnbs(object_id, generation, &owned_lnbs)
-            .map_err(object_table_error_to_hal)?;
-    }
-    // 通常closeはruntime lock外で物理cleanupを行う。ここで進行中の
-    // ObjectCloseTxnの実行権限を奪って別のcleanupを走らせてはならない。
-    // 確認とquarantine遷移は同じruntime lock内で実行される。
-    if runtime
-        .object_table()
-        .has_active_cleanup_attempt_in_cascade(object_id, generation)
-        .map_err(object_table_error_to_hal)?
-    {
-        // 競合を全体障害として報告しない。既存権限だけが物理cleanupを進める。
-        return Ok(None);
-    }
-    let adopted = runtime
-        .object_table()
-        .owner_loss_lnb_cleanup_obligations(object_id, generation);
-    if runtime
-        .object_table()
-        .has_related_outstanding_cleanup(object_id, generation, &adopted)
-        .map_err(object_table_error_to_hal)?
-    {
-        // 子孫の独立義務を先に処理する。自身に義務がなければ既存の親cascadeへ委譲する。
-        return Ok(None);
-    }
-    // artifact計画は読取り専用。失敗し得る権限発行より先に状態を変更しない。
-    let candidates = runtime
-        .object_table()
-        .quarantine_candidate_entries(object_id, generation)
-        .map_err(object_table_error_to_hal)?;
-    let fence = ObjectCleanupExecutionFence {
-        owner: runtime.object_table().domain_cleanup_identity().clone(),
-        object_id,
-        generation,
-        close_attempt: None,
-    };
-    let artifact_cleanup_commands =
-        artifact_cleanup_commands_for_drop_leak_plan(runtime, &candidates, &fence);
-    let notifier_candidates = artifact_cleanup_commands
-        .iter()
-        .filter(|command| command.kind == ObjectArtifactCleanupKind::DvrStatusNotifier)
-        .map(|command| (command.object_id, command.generation));
-    let cascade_entries = runtime
+    let Some(cascade_entries) = runtime
         .object_table_mut()
-        .begin_quarantine_cleanup(object_id, generation, notifier_candidates, &adopted)
-        .map_err(object_table_error_to_hal)?;
-    let target_is_frontend = cascade_entries.iter().any(|entry| {
-        entry.object_id == object_id
-            && entry.generation == generation
-            && entry.object_kind == AidlObjectKind::Frontend
-    });
+        .begin_quarantine_cleanup_with_owned_lnbs(object_id, generation, &owned_lnbs)
+        .map_err(object_table_error_to_hal)?
+    else {
+        return Ok(None);
+    };
+    let fence =
+        ObjectCleanupExecutionFence::new(runtime.object_table(), object_id, generation, None);
+    let artifact_cleanup_commands =
+        artifact_cleanup_commands_for_drop_leak_plan(runtime, &cascade_entries, &fence);
     let domain_cleanup_commands = cascade_entries
         .iter()
-        .filter(|entry| !(target_is_frontend && entry.object_kind == AidlObjectKind::Lnb))
-        .filter_map(|entry| {
-            drop_leak_domain_cleanup_command_for_entry(runtime.object_table(), entry)
-        })
+        .find(|entry| entry.object_id == object_id && entry.generation == generation)
+        .and_then(|root| ObjectDomainCleanupCommand::for_root(fence, root.object_kind))
+        .into_iter()
         .collect();
     Ok(Some(ObjectDropLeakQuarantinePlan {
         owner: runtime.object_table().domain_cleanup_identity().clone(),
@@ -4302,6 +4330,210 @@ mod frontend_root_reopen_tests {
             .unwrap();
             finish_simulated_close(&mut runtime.lock().unwrap(), attempt.completion, Ok(()))
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn domain_cleanup_authority_uses_only_validated_root_and_rejects_live_sibling() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::object_lifecycle::{
+            aidl_frontend_public_runtime_id_for_domain_cleanup,
+            aidl_lnb_public_runtime_id_for_close_command, aidl_lnb_public_runtime_id_for_drop_leak,
+        };
+        use crate::registry::LnbRegistryProfile;
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for frontend_root in [true, false] {
+                for drop_leak in [true, false] {
+                    let mut runtime = runtime_with_lnb(profile);
+                    register_independent_frontend_with_lnb(&mut runtime, 2, profile, "test-lnb");
+                    let frontend = runtime
+                        .root_open_txn()
+                        .open_frontend_root_object_for_id(1, open_method())
+                        .unwrap();
+                    let peer_frontend = runtime
+                        .root_open_txn()
+                        .open_frontend_root_object_for_id(2, open_method())
+                        .unwrap();
+                    let open_lnb = |runtime: &mut TunerServiceRuntime, id| {
+                        runtime
+                            .root_open_txn()
+                            .open_lnb_root_object_for_id(
+                                id,
+                                AidlMethodCall::PublicApi {
+                                    object: AidlObjectKind::Tuner,
+                                    api: AidlApi::TunerOpenLnbById,
+                                },
+                            )
+                            .unwrap()
+                    };
+                    let lnb = open_lnb(&mut runtime, 10001);
+                    let peer = open_lnb(&mut runtime, 10002);
+                    let root = if frontend_root { &frontend } else { &lnb };
+                    let commands = if drop_leak {
+                        let plan = quarantine_object_drop_leak_use_case(
+                            &mut runtime,
+                            root.object_id(),
+                            root.generation(),
+                        )
+                        .unwrap()
+                        .unwrap();
+                        // 同じ隔離義務から新しい指示を再発行しない。
+                        assert!(quarantine_object_drop_leak_use_case(
+                            &mut runtime,
+                            root.object_id(),
+                            root.generation(),
+                        )
+                        .map_or(true, |plan| plan.is_none()));
+                        plan.domain_cleanup_commands
+                    } else {
+                        let method = if frontend_root {
+                            AidlMethodCall::FrontendClose
+                        } else {
+                            AidlMethodCall::LnbClose
+                        };
+                        close_object_use_case(
+                            &mut runtime,
+                            root.object_id(),
+                            root.generation(),
+                            root.object_kind,
+                            method,
+                        )
+                        .unwrap()
+                        .begin_cleanup_attempt(&mut runtime)
+                        .unwrap()
+                        .domain_cleanup_commands
+                    };
+                    assert_eq!(commands.len(), 1);
+                    let command = &commands[0];
+                    assert_eq!(
+                        (command.object_id(), command.generation()),
+                        (root.object_id(), root.generation())
+                    );
+                    assert!(command.is_current(runtime.object_table()));
+                    let resolve =
+                        |runtime: &TunerServiceRuntime, command: &ObjectDomainCleanupCommand| match (
+                            command.object_kind(),
+                            drop_leak,
+                        ) {
+                            (AidlObjectKind::Frontend, _) => {
+                                aidl_frontend_public_runtime_id_for_domain_cleanup(runtime, command)
+                            }
+                            (AidlObjectKind::Lnb, false) => {
+                                aidl_lnb_public_runtime_id_for_close_command(runtime, command)
+                            }
+                            (AidlObjectKind::Lnb, true) => {
+                                aidl_lnb_public_runtime_id_for_drop_leak(runtime, command)
+                            }
+                            _ => unreachable!(),
+                        };
+                    assert_eq!(
+                        resolve(&runtime, command).unwrap(),
+                        if frontend_root { 1 } else { 10001 }
+                    );
+                    // 発行ownerの内部から不正なkindや別rootを試みても、現在の正規の試行として通らない。
+                    let wrong_kind = if frontend_root {
+                        AidlObjectKind::Lnb
+                    } else {
+                        AidlObjectKind::Frontend
+                    };
+                    let wrong =
+                        ObjectDomainCleanupCommand::for_root(command.fence.clone(), wrong_kind)
+                            .unwrap();
+                    assert!(resolve(&runtime, &wrong).is_err());
+                    for other in [&peer_frontend, &peer] {
+                        let wrong = ObjectDomainCleanupCommand::for_root(
+                            ObjectCleanupExecutionFence::new(
+                                runtime.object_table(),
+                                other.object_id(),
+                                other.generation(),
+                                command.fence.close_attempt,
+                            ),
+                            other.object_kind,
+                        )
+                        .unwrap();
+                        assert!(resolve(&runtime, &wrong).is_err());
+                        assert!(runtime
+                            .object_table()
+                            .entry(other.object_id())
+                            .unwrap()
+                            .lifecycle
+                            .is_live());
+                    }
+                    if frontend_root {
+                        // 実際の子LNBも個別のdomain cleanup対象としては発行されない。
+                        let wrong = ObjectDomainCleanupCommand::for_root(
+                            ObjectCleanupExecutionFence::new(
+                                runtime.object_table(),
+                                lnb.object_id(),
+                                lnb.generation(),
+                                command.fence.close_attempt,
+                            ),
+                            AidlObjectKind::Lnb,
+                        )
+                        .unwrap();
+                        assert!(resolve(&runtime, &wrong).is_err());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exhausted_frontend_drop_cleanup_preserves_live_public_lnb_owner() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use crate::registry::LnbRegistryProfile;
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            let mut runtime = shared_power_profile_runtime(profile);
+            let frontend = runtime
+                .root_open_txn()
+                .open_frontend_root_object_for_id(1, open_method())
+                .unwrap();
+            let open_lnb = |runtime: &mut TunerServiceRuntime, id| {
+                runtime
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id(
+                        id,
+                        AidlMethodCall::PublicApi {
+                            object: AidlObjectKind::Tuner,
+                            api: AidlApi::TunerOpenLnbById,
+                        },
+                    )
+                    .unwrap()
+            };
+            let lnb = open_lnb(&mut runtime, 10001);
+            let peer = open_lnb(&mut runtime, 10002);
+            assert_eq!(
+                frontend_owner_loss_lnb_keys(&runtime, frontend.object_id(), frontend.generation())
+                    .unwrap(),
+                [(lnb.object_id(), lnb.generation())]
+            );
+            for entry in [&frontend, &lnb, &peer] {
+                assert_eq!(entry.owner, crate::RuntimeOwnerRelation::Root);
+                assert!(entry.lifecycle.is_live());
+            }
+            runtime.object_table_mut().exhaust_cleanup_ids_for_test();
+            assert!(quarantine_object_drop_leak_use_case(
+                &mut runtime,
+                frontend.object_id(),
+                frontend.generation(),
+            )
+            .is_err());
+            for entry in [&frontend, &lnb, &peer] {
+                assert_eq!(runtime.object_table().entry(entry.object_id()), Some(entry));
+                assert!(related_cleanup_recovery_owners_use_case(
+                    &runtime,
+                    entry.object_id(),
+                    entry.generation()
+                )
+                .unwrap()
+                .is_empty());
+            }
         }
     }
 

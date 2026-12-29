@@ -263,6 +263,11 @@ impl Default for RuntimeObjectTable {
 }
 
 impl RuntimeObjectTable {
+    #[cfg(test)]
+    pub(crate) fn exhaust_cleanup_ids_for_test(&mut self) {
+        self.object_close_txn.exhaust_cleanup_ids_for_test();
+    }
+
     pub(crate) fn domain_cleanup_identity(
         &self,
     ) -> &crate::object_domain_cleanup::ObjectDomainCleanupIdentity {
@@ -442,17 +447,44 @@ impl RuntimeObjectTable {
         Ok(entries)
     }
 
-    /// Drop隔離の前に、他のclose試行も含む既存cleanup依存を照合できるようにする。
-    pub(crate) fn link_frontend_owner_loss_lnbs(
+    /// Drop隔離は既存の親子関係と物理owner loss候補を同一lock内で照合する。
+    /// 既存義務へ委譲する場合はリンクを維持し、権限発行に失敗した場合は今回のリンクを戻す。
+    pub(crate) fn begin_quarantine_cleanup_with_owned_lnbs(
         &mut self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
         owned_lnbs: &[(AidlObjectId, AidlObjectGeneration)],
-    ) -> Result<(), RuntimeObjectTableError> {
-        for entry in self.frontend_owner_loss_entries(object_id, generation, owned_lnbs)? {
-            self.entries.insert(entry.object_id, entry);
+    ) -> Result<Option<Vec<RuntimeObjectEntry>>, RuntimeObjectTableError> {
+        let linked = self.frontend_owner_loss_entries(object_id, generation, owned_lnbs)?;
+        let mut previous = Vec::with_capacity(linked.len());
+        for entry in linked {
+            // frontend_owner_loss_entriesで検証済み。元のownerだけを復元対象にする。
+            if let Some(old) = self.entries.insert(entry.object_id, entry) {
+                previous.push(old);
+            }
         }
-        Ok(())
+        let result = (|| {
+            if self.has_active_cleanup_attempt_in_cascade(object_id, generation)? {
+                return Ok(None);
+            }
+            let adopted = self.owner_loss_lnb_cleanup_obligations(object_id, generation);
+            if self.has_related_outstanding_cleanup(object_id, generation, &adopted)? {
+                return Ok(None);
+            }
+            let candidates = self.quarantine_candidate_entries(object_id, generation)?;
+            let notifier_candidates = candidates
+                .iter()
+                .filter(|entry| entry.object_kind == AidlObjectKind::Dvr)
+                .map(|entry| (entry.object_id, entry.generation));
+            self.begin_quarantine_cleanup(object_id, generation, notifier_candidates, &adopted)
+                .map(Some)
+        })();
+        if result.is_err() {
+            for entry in previous.into_iter().rev() {
+                self.entries.insert(entry.object_id, entry);
+            }
+        }
+        result
     }
 
     #[cfg(test)]
@@ -1200,6 +1232,19 @@ impl RuntimeObjectTable {
             .collect()
     }
 
+    /// 物理cleanup commandのfenceは祖先ではなく、発行元の隔離義務そのものを照合する。
+    pub(crate) fn quarantine_cleanup_root_is_awaiting_report(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> bool {
+        self.entry_checked_any(object_id, generation).is_ok()
+            && self
+                .object_close_txn
+                .quarantine_cleanup_is_supervised(object_id, generation)
+                == Some(false)
+    }
+
     pub(crate) fn quarantine_cleanup_is_supervised(
         &self,
         object_id: AidlObjectId,
@@ -1591,9 +1636,14 @@ mod qg_object_lifecycle_tests {
                     .begin_close_cleanup_attempt(id, generation, authority)
                     .unwrap();
                 if id == child {
-                    table
-                        .link_frontend_owner_loss_lnbs(parent, generation, &[(child, generation)])
-                        .unwrap();
+                    assert!(table
+                        .begin_quarantine_cleanup_with_owned_lnbs(
+                            parent,
+                            generation,
+                            &[(child, generation)]
+                        )
+                        .unwrap()
+                        .is_none());
                     assert!(table
                         .has_active_cleanup_attempt_in_cascade(parent, generation)
                         .unwrap());

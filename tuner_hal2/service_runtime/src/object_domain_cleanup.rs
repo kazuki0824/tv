@@ -3,7 +3,7 @@ use std::sync::Arc;
 use maleicacid_tuner_hal2_common::HalError;
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
 
-use crate::object_close_txn::{CloseCleanupAttemptKey, ObjectCleanupExecutionFence};
+pub use crate::object_close_txn::ObjectDomainCleanupCommand;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObjectDomainCleanupKind {
@@ -56,105 +56,6 @@ impl PartialEq for ObjectDomainCleanupIdentity {
 }
 
 impl Eq for ObjectDomainCleanupIdentity {}
-
-#[must_use]
-#[derive(Debug, Eq, PartialEq)]
-pub struct ObjectDomainCleanupCommand {
-    fence: ObjectCleanupExecutionFence,
-    object_kind: AidlObjectKind,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    cleanup_kind: ObjectDomainCleanupKind,
-}
-
-#[cfg(test)]
-static_assertions::assert_not_impl_any!(ObjectDomainCleanupCommand: Clone, Copy);
-
-impl ObjectDomainCleanupCommand {
-    pub(crate) fn new(
-        table: &crate::object_table::RuntimeObjectTable,
-        object_kind: AidlObjectKind,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        cleanup_kind: ObjectDomainCleanupKind,
-    ) -> Self {
-        Self {
-            fence: ObjectCleanupExecutionFence::new(table, object_id, generation, None),
-            object_kind,
-            object_id,
-            generation,
-            cleanup_kind,
-        }
-    }
-
-    pub(crate) fn for_close(
-        table: &crate::object_table::RuntimeObjectTable,
-        object_kind: AidlObjectKind,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        cleanup_kind: ObjectDomainCleanupKind,
-        close_attempt: (AidlObjectId, AidlObjectGeneration, CloseCleanupAttemptKey),
-    ) -> Self {
-        let (root_id, root_generation, attempt) = close_attempt;
-        Self {
-            fence: ObjectCleanupExecutionFence::new(table, root_id, root_generation, Some(attempt)),
-            object_kind,
-            object_id,
-            generation,
-            cleanup_kind,
-        }
-    }
-
-    pub(crate) fn is_current(&self, table: &crate::object_table::RuntimeObjectTable) -> bool {
-        let close_kind = matches!(
-            self.cleanup_kind,
-            ObjectDomainCleanupKind::Frontend | ObjectDomainCleanupKind::Lnb
-        );
-        self.fence.is_close_attempt() == close_kind && self.fence.is_current(table)
-    }
-
-    pub fn object_kind(&self) -> AidlObjectKind {
-        self.object_kind
-    }
-
-    pub fn object_id(&self) -> AidlObjectId {
-        self.object_id
-    }
-
-    pub fn generation(&self) -> AidlObjectGeneration {
-        self.generation
-    }
-
-    pub fn cleanup_kind(&self) -> ObjectDomainCleanupKind {
-        self.cleanup_kind
-    }
-
-    pub(crate) fn execute_with<E>(self, executor: &mut E) -> ObjectDomainCleanupOutcome
-    where
-        E: ObjectDomainCleanupExecutor,
-    {
-        let object_kind = self.object_kind;
-        let object_id = self.object_id;
-        let generation = self.generation;
-        let cleanup_kind = self.cleanup_kind;
-        let result = match cleanup_kind {
-            ObjectDomainCleanupKind::Frontend | ObjectDomainCleanupKind::FrontendQuarantine => {
-                executor.execute_frontend_cleanup(self)
-            }
-            ObjectDomainCleanupKind::Lnb => executor.execute_lnb_cleanup(self),
-            ObjectDomainCleanupKind::LnbDropLeakRecord => {
-                executor.execute_lnb_drop_leak_record(self)
-            }
-        };
-        ObjectDomainCleanupOutcome::completed(
-            object_kind,
-            object_id,
-            generation,
-            cleanup_kind,
-            result,
-        )
-    }
-}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectDomainCleanupOutcome {
