@@ -18,6 +18,7 @@ pub(crate) struct PreparedLnbControlTxn {
     lnb_key: LnbRuntimeId,
     runtime_apply: PreparedLnbStateApply,
     backend: ServiceRuntimeLnbBackendSnapshot,
+    reuse_confirmed_voltage: bool,
 }
 
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
@@ -45,10 +46,20 @@ impl PreparedLnbControlTxn {
 
     pub(crate) fn execute(self, permit: &LnbPhysicalIoPermit<'_>) -> CompletedLnbControlTxn {
         let mut backend = ServiceRuntimeLnbProfileAdapter::new(self.backend, permit);
-        let backend_result = backend.apply_lnb_state(
-            self.runtime_apply.lnb_id(),
-            self.runtime_apply.target_state(),
-        );
+        let lnb_id = self.runtime_apply.lnb_id();
+        let target_state = self.runtime_apply.target_state();
+        // Linux DVBのFE_SET_VOLTAGEは同値でもDISEQCへ遷移してRETUNEを上書きし得る。
+        // 省略はこの一回限りの準備済み変更でのみ、確定電圧と保持FDの両方が一致するときに行う。
+        let retained = if self.reuse_confirmed_voltage {
+            backend.has_retained_dvb_power(lnb_id, target_state)
+        } else {
+            Ok(false)
+        };
+        let backend_result = match retained {
+            Ok(true) => LnbBackendApplyOutcome::Applied,
+            Ok(false) => backend.apply_lnb_state(lnb_id, target_state),
+            Err(error) => backend.record_rejected_control_error(lnb_id, error),
+        };
         let failure_diagnostic = backend.take_failure_diagnostic();
         CompletedLnbControlTxn {
             lnb_key: self.lnb_key,
@@ -206,6 +217,9 @@ impl LnbControlTxn<'_> {
                 })
             })?;
         let registry = self.runtime.registry_mut();
+        // レールの確定値を変更予約と同じregistry借用内で取得する。Applying/Closing中は
+        // 同じレールへの後続の電圧変更・closeが拒否されるので、予約を跨ぐ旧snapshotは存在しない。
+        let confirmed = registry.lnb_committed_rail_voltage(lnb_key);
         let runtime_apply = match origin {
             ApplyOrigin::PublicVoltage => {
                 registry.prepare_public_lnb_voltage_apply(lnb_key, candidate)
@@ -216,10 +230,13 @@ impl LnbControlTxn<'_> {
             }
         }
         .map_err(map_lnb_failure)?;
+        let voltage = runtime_apply.target_state().voltage;
         Ok(PreparedLnbControlTxn {
             lnb_key,
             runtime_apply,
             backend,
+            reuse_confirmed_voltage: voltage != maleicacid_tuner_hal2_lnb::LnbVoltage::None
+                && confirmed == Some(voltage),
         })
     }
 }

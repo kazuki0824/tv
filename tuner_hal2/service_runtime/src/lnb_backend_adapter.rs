@@ -27,7 +27,6 @@ struct LnbFrontendIoSnapshot {
 pub(crate) struct ServiceRuntimeLnbBackendSnapshot {
     target_lnb_id: LnbRuntimeId,
     profile: LnbRegistryProfile,
-    confirmed_rail_voltage: Option<LnbVoltage>,
     frontend: LnbFrontendIoSnapshot,
 }
 
@@ -54,7 +53,6 @@ impl ServiceRuntimeLnbBackendSnapshot {
         Ok(Self {
             target_lnb_id,
             profile: entry.profile,
-            confirmed_rail_voltage: registry.lnb_committed_rail_voltage(target_lnb_id),
             frontend,
         })
     }
@@ -82,6 +80,59 @@ impl<'permit, 'gate> ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
         }
     }
 
+    /// 同じFDの保持だけを照会する。電圧の確定値・省略可否は準備済み変更の所有者が扱う。
+    pub(crate) fn has_retained_dvb_power(
+        &self,
+        lnb_id: i32,
+        state: LnbElectricalState,
+    ) -> Result<bool, HalError> {
+        if lnb_id != self.snapshot.target_lnb_id.0
+            || self.snapshot.frontend.backend != FrontendBackendKind::LinuxDvb
+            || state.voltage == LnbVoltage::None
+            || !profile_accepts_state(self.snapshot.profile, state)
+        {
+            return Ok(false);
+        }
+        self.snapshot
+            .frontend
+            .control_fd
+            .as_ref()
+            .map_or(Ok(false), FrontendControlFd::has_retained_power)
+    }
+
+    pub(crate) fn record_rejected_control_error(
+        &mut self,
+        lnb_id: i32,
+        error: HalError,
+    ) -> LnbBackendApplyOutcome {
+        self.record_backend_failure(lnb_id, LnbBackendFailureClass::Rejected, error)
+    }
+
+    fn record_backend_failure(
+        &mut self,
+        lnb_id: i32,
+        class: LnbBackendFailureClass,
+        error: HalError,
+    ) -> LnbBackendApplyOutcome {
+        let frontend = &self.snapshot.frontend;
+        self.failure_diagnostic = Some(LnbBackendFailureDiagnosticRecord {
+            lnb_id,
+            frontend_id: frontend.frontend_id.0,
+            backend: frontend.backend,
+            device_path: frontend.device_path.clone(),
+            class,
+            error,
+        });
+        match class {
+            LnbBackendFailureClass::Rejected => {
+                LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
+            }
+            LnbBackendFailureClass::Indeterminate => {
+                LnbBackendApplyOutcome::Indeterminate
+            }
+        }
+    }
+
     pub(crate) fn take_failure_diagnostic(&mut self) -> Option<LnbBackendFailureDiagnosticRecord> {
         self.failure_diagnostic.take()
     }
@@ -102,33 +153,15 @@ impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
         }
         if profile != LnbRegistryProfile::NoPower {
             let frontend = &self.snapshot.frontend;
-            // Linux DVBのFE_SET_VOLTAGEは同値でもDISEQCへ遷移し、非同期DTV_TUNEの
-            // RETUNEを上書きし得る。既存のレール確定値とcanonical FDの保持を同時に確認する。
-            // 確定値は今回の準備済み適用にだけ使用し、同じadapterで再利用しない。
-            let confirmed = self.snapshot.confirmed_rail_voltage.take();
             let outcome = if let Some(control_fd) = &frontend.control_fd {
-                let retained = if frontend.backend == FrontendBackendKind::LinuxDvb
-                    && state.voltage != LnbVoltage::None
-                    && confirmed == Some(state.voltage)
-                {
-                    control_fd.has_retained_power()
-                } else {
-                    Ok(false)
-                };
-                match retained {
-                    Ok(true) => FrontendBackendLnbApplyOutcome::Applied,
-                    Err(error) => FrontendBackendLnbApplyOutcome::Rejected(error),
-                    Ok(false) => {
-                        let plan = FrontendBackendLnbApplyPlan::new(
-                            frontend.frontend_id.0,
-                            frontend.backend,
-                            FrontendDevicePath::new(frontend.device_path.clone()),
-                            device_voltage(state.voltage),
-                            control_fd.clone(),
-                        );
-                        apply_frontend_backend_lnb_voltage_classified(&plan)
-                    }
-                }
+                let plan = FrontendBackendLnbApplyPlan::new(
+                    frontend.frontend_id.0,
+                    frontend.backend,
+                    FrontendDevicePath::new(frontend.device_path.clone()),
+                    device_voltage(state.voltage),
+                    control_fd.clone(),
+                );
+                apply_frontend_backend_lnb_voltage_classified(&plan)
             } else {
                 FrontendBackendLnbApplyOutcome::Rejected(HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -138,26 +171,18 @@ impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
             match outcome {
                 FrontendBackendLnbApplyOutcome::Applied => {}
                 FrontendBackendLnbApplyOutcome::Rejected(error) => {
-                    self.failure_diagnostic = Some(LnbBackendFailureDiagnosticRecord {
+                    return self.record_backend_failure(
                         lnb_id,
-                        frontend_id: frontend.frontend_id.0,
-                        backend: frontend.backend,
-                        device_path: frontend.device_path.clone(),
-                        class: LnbBackendFailureClass::Rejected,
+                        LnbBackendFailureClass::Rejected,
                         error,
-                    });
-                    return LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed);
+                    )
                 }
                 FrontendBackendLnbApplyOutcome::Indeterminate(error) => {
-                    self.failure_diagnostic = Some(LnbBackendFailureDiagnosticRecord {
+                    return self.record_backend_failure(
                         lnb_id,
-                        frontend_id: frontend.frontend_id.0,
-                        backend: frontend.backend,
-                        device_path: frontend.device_path.clone(),
-                        class: LnbBackendFailureClass::Indeterminate,
+                        LnbBackendFailureClass::Indeterminate,
                         error,
-                    });
-                    return LnbBackendApplyOutcome::Indeterminate;
+                    )
                 }
             }
         }
@@ -268,47 +293,118 @@ mod tests {
     }
 
     #[test]
-    fn confirmed_voltage_is_only_reusable_for_one_adapter_application() {
+    fn unprepared_snapshot_never_reuses_confirmed_voltage_even_across_off_failure() {
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
+
         let id = LnbRuntimeId(10001);
-        for retain_fd in [false, true] {
+        let nonzero = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let failed = LnbBackendApplyOutcome::Indeterminate;
+        for off_failure in [false, true] {
             let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
             let authority = service.registry().lnb_physical_io_authority(id).unwrap();
-            authority
-                .execute(|permit| {
+            let (control, snapshot) = authority
+                .execute(|_| {
                     let control = confirm_public_voltage_for_test(
                         &mut service,
                         id,
                         LnbVoltageRequest::Voltage15V,
-                        retain_fd,
+                        true,
                     )?;
-                    let snapshot =
-                        ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap();
-                    let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit);
-                    let nonzero = LnbElectricalState {
-                        voltage: LnbVoltage::Voltage15V,
-                        ..LnbElectricalState::safe()
-                    };
-                    let failed = LnbBackendApplyOutcome::Indeterminate;
-                    // 確定済みかつ保持中のFDだけを再利用する。/dev/nullへの電圧ioctlは失敗する。
-                    assert_eq!(
-                        adapter.apply_lnb_state(id.0, nonzero),
-                        if retain_fd {
-                            LnbBackendApplyOutcome::Applied
-                        } else {
-                            failed
-                        }
-                    );
-                    assert_eq!(
-                        adapter.apply_lnb_state(id.0, LnbElectricalState::safe()),
-                        failed
-                    );
-                    // OFFの失敗後も復旧用FDは保持されるが、消費済みの確定値は使わない。
                     assert!(control.has_retained_power()?);
-                    assert_eq!(adapter.apply_lnb_state(id.0, nonzero), failed);
+                    assert_eq!(
+                        service.registry().lnb_committed_rail_voltage(id),
+                        Some(LnbVoltage::Voltage15V)
+                    );
+                    Ok((
+                        control,
+                        ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap(),
+                    ))
+                })
+                .unwrap();
+
+            if off_failure {
+                // 物理I/O排他を解放した旧snapshotを保持したまま、正規のOFFを実行・確定する。
+                authority
+                    .execute(|permit| {
+                        let completed = service
+                            .lnb_control_txn()
+                            .prepare_voltage(id.0, LnbVoltageRequest::None)?
+                            .execute(&permit);
+                        assert_eq!(completed.backend_result(), failed);
+                        assert!(service.lnb_control_txn().finish(completed).is_err());
+                        assert_eq!(
+                            service.registry().lnb_runtime(id).unwrap().state(),
+                            LnbRuntimeState::Quarantined
+                        );
+                        assert_eq!(service.registry().lnb_committed_rail_voltage(id), None);
+                        assert!(control.has_retained_power()?);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+
+            authority
+                .execute(|permit| {
+                    let fresh =
+                        ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap();
+                    // 旧・新どちらの読取りsnapshotも準備済み変更ではない。実ioctlを省略しない。
+                    for snapshot in [snapshot, fresh] {
+                        let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit);
+                        assert_eq!(adapter.apply_lnb_state(id.0, nonzero), failed);
+                        let diagnostic = adapter.take_failure_diagnostic().unwrap();
+                        assert_eq!(diagnostic.class, LnbBackendFailureClass::Indeterminate);
+                        assert!(matches!(
+                            diagnostic.error,
+                            HalError::IoctlFailed { errno: 25, .. }
+                        ));
+                        assert!(control.has_retained_power()?);
+                    }
                     Ok(())
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn prepared_confirmed_voltage_cannot_be_overtaken_by_an_off_change() {
+        let id = LnbRuntimeId(10001);
+        let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
+        let authority = service.registry().lnb_physical_io_authority(id).unwrap();
+        let prepared = authority
+            .execute(|_| {
+                let control = confirm_public_voltage_for_test(
+                    &mut service,
+                    id,
+                    LnbVoltageRequest::Voltage15V,
+                    true,
+                )?;
+                assert!(control.has_retained_power()?);
+                service
+                    .lnb_control_txn()
+                    .prepare_voltage(id.0, LnbVoltageRequest::Voltage15V)
+            })
+            .unwrap();
+        assert_eq!(service.registry().lnb_committed_rail_voltage(id), None);
+        // 有効な準備済み変更がレールを占有しているため、別の正規物理変更は割り込めない。
+        authority
+            .execute(|permit| {
+                assert!(service
+                    .lnb_control_txn()
+                    .prepare_voltage(id.0, LnbVoltageRequest::None)
+                    .is_err());
+                let result = prepared.execute(&permit);
+                assert_eq!(result.backend_result(), LnbBackendApplyOutcome::Applied);
+                service.lnb_control_txn().finish(result)?;
+                assert_eq!(
+                    service.registry().lnb_committed_rail_voltage(id),
+                    Some(LnbVoltage::Voltage15V)
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
