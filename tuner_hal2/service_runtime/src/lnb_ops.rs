@@ -1915,6 +1915,99 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn owner_loss_closes_failed_endpoint_after_peer_confirms_off() {
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbFailureKind, LnbLifecycleReason, LnbVoltage,
+        };
+        use std::sync::{Arc, Mutex};
+
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for (first, peer) in [(1, 2), (2, 1)] {
+                for rejected_reason in [
+                    None,
+                    Some(LnbLifecycleReason::PublicClose),
+                    Some(LnbLifecycleReason::OwnerLoss),
+                ] {
+                    let mut service = shared_power_profile_runtime(profile);
+                    let a = LnbRuntimeId(10000 + first);
+                    let b = LnbRuntimeId(10000 + peer);
+                    let peer_frontend = FrontendRuntimeId(peer);
+                    service.set_frontend_lnb(first, a.0).unwrap();
+                    if let Some(reason) = rejected_reason {
+                        let initial = service
+                            .lnb_mutation_context()
+                            .prepare_lnb_lifecycle_close(a, reason)
+                            .unwrap();
+                        assert!(service
+                            .lnb_mutation_context()
+                            .finish_lnb_lifecycle_close(initial.complete_for_test(
+                                LnbBackendApplyOutcome::Rejected(
+                                    LnbFailureKind::BackendApplyFailed
+                                )
+                            ))
+                            .is_err());
+                        assert_eq!(
+                            service.registry().lnb_runtime(a).unwrap().state(),
+                            LnbRuntimeState::Failed
+                        );
+                    }
+                    service
+                        .registry_mut_for_test()
+                        .retain_frontend_fixed_power_lease(peer_frontend, b)
+                        .unwrap();
+                    let on = service
+                        .lnb_control_txn()
+                        .prepare_internal_fixed_15v(b)
+                        .unwrap();
+                    service
+                        .lnb_control_txn()
+                        .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
+                        .unwrap();
+                    let off = service
+                        .lnb_control_txn()
+                        .prepare_internal_fixed_off(b, peer_frontend)
+                        .unwrap();
+                    service
+                        .lnb_control_txn()
+                        .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
+                        .unwrap();
+                    assert_eq!(
+                        service.registry().lnb_committed_rail_voltage(a),
+                        Some(LnbVoltage::None)
+                    );
+                    // /dev/nullでは余分な物理OFFが失敗するので、確定済み同一レールOFFのみで完了すべき。
+                    let runtime = Arc::new(Mutex::new(service));
+                    assert_eq!(
+                        super::close_lnbs_from_frontend_owner_loss_report(
+                            Arc::clone(&runtime),
+                            FrontendRuntimeId(first)
+                        ),
+                        vec![(a.0, Ok(()))]
+                    );
+                    let guard = runtime.lock().unwrap();
+                    assert_eq!(
+                        guard.registry().lnb_runtime(a).unwrap().state(),
+                        LnbRuntimeState::Closed
+                    );
+                    assert_eq!(
+                        guard
+                            .registry()
+                            .selected_lnb_for_frontend(FrontendRuntimeId(first)),
+                        None
+                    );
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(b),
+                        Some(LnbVoltage::None)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn assignment_release_is_independent_for_shared_rail_endpoints() {
         let mut service = shared_power_profile_runtime(LnbRegistryProfile::EarthPt1FixedLnb);
         let a = LnbRuntimeId(10001);

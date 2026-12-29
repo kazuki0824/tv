@@ -578,7 +578,9 @@ impl LnbRailRegistry {
         Ok(reason == LnbLifecycleReason::OwnerLoss
             && (matches!(
                 runtime.state(),
-                crate::LnbRuntimeState::Open | crate::LnbRuntimeState::Closing { logical: true }
+                crate::LnbRuntimeState::Open
+                    | crate::LnbRuntimeState::Failed
+                    | crate::LnbRuntimeState::Closing { logical: true }
             ) || runtime.has_only_drop_leak())
             && !runtime.has_public_voltage_demand()
             && self
@@ -1860,26 +1862,69 @@ mod tests {
     fn fixed_power_off_completion_belongs_to_its_lease_and_runtime() {
         let frontend = FrontendRuntimeId(1);
         let lnb = LNB_1;
-        let mut first = LnbRailRegistry::default();
-        let mut second = LnbRailRegistry::default();
-        for rails in [&mut first, &mut second] {
-            assert!(rails.register_endpoint(LNB_1, "rail".into()));
-            rails.retain_fixed_power_lease(frontend, lnb).unwrap();
+        for expected in [
+            LnbBackendApplyOutcome::Applied,
+            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+        ] {
+            let mut first = LnbRailRegistry::default();
+            let mut second = LnbRailRegistry::default();
+            for rails in [&mut first, &mut second] {
+                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                rails.retain_fixed_power_lease(frontend, lnb).unwrap();
+                apply_internal_15v(rails, 1);
+            }
+            let foreign = first.prepare_fixed_power_off(lnb, frontend).unwrap();
+            let own = second.prepare_fixed_power_off(lnb, frontend).unwrap();
+            let Err(LnbCompletionFailure::Rejected {
+                failure,
+                prepared: foreign,
+                outcome,
+            }) = second.finish_state_apply(LNB_1, foreign, expected)
+            else {
+                panic!("foreign fixed OFF must return completion");
+            };
+            assert_eq!(failure.step, LnbFailureStep::ValidateState);
+            assert_eq!(outcome, expected);
+            for rails in [&first, &second] {
+                assert_eq!(rails.fixed_power_lnb(frontend), Some(lnb));
+                assert_eq!(rails.rail_committed_voltage(LNB_1), None);
+                assert_eq!(
+                    rails.runtime(LNB_1).unwrap().state(),
+                    LnbRuntimeState::Applying
+                );
+            }
+            second
+                .finish_state_apply(LNB_1, own, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            assert_eq!(second.fixed_power_lnb(frontend), None);
+            assert_eq!(second.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
 
-            apply_internal_15v(rails, 1);
+            let result = first.finish_state_apply(LNB_1, foreign, outcome);
+            let (state, lease, voltage) = match expected {
+                LnbBackendApplyOutcome::Applied => {
+                    assert_eq!(result.unwrap(), LnbElectricalState::safe());
+                    (LnbRuntimeState::Open, None, Some(LnbVoltage::None))
+                }
+                LnbBackendApplyOutcome::Rejected(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                        if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                    (
+                        LnbRuntimeState::Open,
+                        Some(lnb),
+                        Some(LnbVoltage::Voltage15V),
+                    )
+                }
+                LnbBackendApplyOutcome::Indeterminate(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                        if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                    (LnbRuntimeState::Quarantined, Some(lnb), None)
+                }
+            };
+            assert_eq!(first.runtime(LNB_1).unwrap().state(), state);
+            assert_eq!(first.fixed_power_lnb(frontend), lease);
+            assert_eq!(first.rail_committed_voltage(LNB_1), voltage);
         }
-        let foreign = first.prepare_fixed_power_off(lnb, frontend).unwrap();
-        let own = second.prepare_fixed_power_off(lnb, frontend).unwrap();
-        assert!(second
-            .finish_state_apply(LNB_1, foreign, LnbBackendApplyOutcome::Applied)
-            .is_err());
-        assert_eq!(second.fixed_power_lnb(frontend), Some(lnb));
-        assert_eq!(second.rail_committed_voltage(LNB_1), None);
-        second
-            .finish_state_apply(LNB_1, own, LnbBackendApplyOutcome::Applied)
-            .unwrap();
-        assert_eq!(second.fixed_power_lnb(frontend), None);
-        assert_eq!(second.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
     }
 
     #[test]
@@ -2574,7 +2619,18 @@ mod tests {
 
     #[test]
     fn close_ticket_is_bound_to_issuing_runtime_in_both_directions() {
-        for foreign_physical in [false, true] {
+        for (foreign_physical, expected_outcome) in [
+            (false, LnbBackendApplyOutcome::Applied),
+            (true, LnbBackendApplyOutcome::Applied),
+            (
+                true,
+                LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+            ),
+            (
+                true,
+                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            ),
+        ] {
             let mut sole = LnbRailRegistry::default();
             assert!(sole.register_endpoint(LNB_1, "rail".into()));
             request_15v(&mut sole, 1);
@@ -2604,10 +2660,11 @@ mod tests {
                 prepared: foreign,
                 outcome,
                 ..
-            }) = target.finish_close(LNB_1, foreign, LnbBackendApplyOutcome::Applied)
+            }) = target.finish_close(LNB_1, foreign, expected_outcome)
             else {
                 panic!("foreign close must return completion");
             };
+            assert_eq!(outcome, expected_outcome);
             let runtime = target.runtime(LNB_1).unwrap();
             assert_eq!(runtime.generation(), generation);
             assert_eq!(
@@ -2650,10 +2707,44 @@ mod tests {
             } else {
                 &mut shared
             };
-            issuer.finish_close(LNB_1, foreign, outcome).unwrap();
+            let result = issuer.finish_close(LNB_1, foreign, outcome);
+            let (expected_state, expected_voltage, expected_demand) = match expected_outcome {
+                LnbBackendApplyOutcome::Applied => {
+                    result.unwrap();
+                    (
+                        LnbRuntimeState::Closed,
+                        Some(if foreign_physical {
+                            LnbVoltage::None
+                        } else {
+                            LnbVoltage::Voltage15V
+                        }),
+                        None,
+                    )
+                }
+                LnbBackendApplyOutcome::Rejected(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                        if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                    (
+                        LnbRuntimeState::Failed,
+                        Some(LnbVoltage::Voltage15V),
+                        Some(LnbVoltage::Voltage15V),
+                    )
+                }
+                LnbBackendApplyOutcome::Indeterminate(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                        if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                    (
+                        LnbRuntimeState::Quarantined,
+                        None,
+                        Some(LnbVoltage::Voltage15V),
+                    )
+                }
+            };
+            assert_eq!(issuer.runtime(LNB_1).unwrap().state(), expected_state);
+            assert_eq!(issuer.rail_committed_voltage(LNB_1), expected_voltage);
             assert_eq!(
-                issuer.runtime(LNB_1).unwrap().state(),
-                LnbRuntimeState::Closed
+                issuer.runtime(LNB_1).unwrap().public_voltage_demand(),
+                expected_demand
             );
         }
     }
@@ -2721,7 +2812,15 @@ mod tests {
 
     #[test]
     fn apply_ticket_is_bound_to_issuing_runtime_in_both_directions() {
-        for foreign_11v in [false, true] {
+        for (foreign_11v, expected_outcome) in [false, true].into_iter().flat_map(|foreign_11v| {
+            [
+                LnbBackendApplyOutcome::Applied,
+                LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            ]
+            .into_iter()
+            .map(move |outcome| (foreign_11v, outcome))
+        }) {
             let mut sole = LnbRailRegistry::default();
             assert!(sole.register_endpoint(LNB_1, "rail".into()));
             request_15v(&mut sole, 1);
@@ -2751,10 +2850,11 @@ mod tests {
                 prepared: foreign,
                 outcome,
                 ..
-            }) = target.finish_state_apply(LNB_1, foreign, LnbBackendApplyOutcome::Applied)
+            }) = target.finish_state_apply(LNB_1, foreign, expected_outcome)
             else {
                 panic!("foreign apply must return completion");
             };
+            assert_eq!(outcome, expected_outcome);
             let runtime = target.runtime(LNB_1).unwrap();
             assert_eq!(runtime.generation(), generation);
             assert_eq!(runtime.state(), LnbRuntimeState::Applying);
@@ -2794,10 +2894,41 @@ mod tests {
                 );
             }
             let issuer = if foreign_11v { &mut sole } else { &mut shared };
-            issuer.finish_state_apply(LNB_1, foreign, outcome).unwrap();
+            let result = issuer.finish_state_apply(LNB_1, foreign, outcome);
+            let foreign_voltage = if foreign_11v {
+                LnbVoltage::Voltage11V
+            } else {
+                LnbVoltage::Voltage15V
+            };
+            let (expected_state, expected_voltage, expected_demand) = match expected_outcome {
+                LnbBackendApplyOutcome::Applied => {
+                    assert_eq!(result.unwrap().voltage, foreign_voltage);
+                    (
+                        LnbRuntimeState::Open,
+                        Some(foreign_voltage),
+                        foreign_voltage,
+                    )
+                }
+                LnbBackendApplyOutcome::Rejected(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                    if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                    (
+                        LnbRuntimeState::Open,
+                        Some(LnbVoltage::Voltage15V),
+                        LnbVoltage::Voltage15V,
+                    )
+                }
+                LnbBackendApplyOutcome::Indeterminate(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                    if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                    (LnbRuntimeState::Quarantined, None, LnbVoltage::Voltage15V)
+                }
+            };
+            assert_eq!(issuer.runtime(LNB_1).unwrap().state(), expected_state);
+            assert_eq!(issuer.rail_committed_voltage(LNB_1), expected_voltage);
             assert_eq!(
-                issuer.runtime(LNB_1).unwrap().state(),
-                LnbRuntimeState::Open
+                issuer.runtime(LNB_1).unwrap().public_voltage_demand(),
+                Some(expected_demand)
             );
         }
     }
@@ -2949,42 +3080,67 @@ mod tests {
 
     #[test]
     fn diseqc_completion_rejects_other_runtime_without_quarantine() {
-        let mut first = LnbRailRegistry::default();
-        let mut second = LnbRailRegistry::default();
-        for rails in [&mut first, &mut second] {
-            assert!(rails.register_endpoint(LNB_1, "rail".into()));
-            request_15v(rails, 1);
+        for expected in [
+            LnbBackendApplyOutcome::Applied,
+            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+        ] {
+            let mut first = LnbRailRegistry::default();
+            let mut second = LnbRailRegistry::default();
+            for rails in [&mut first, &mut second] {
+                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                request_15v(rails, 1);
+            }
+            let foreign = first.prepare_diseqc(LNB_1).unwrap();
+            let own = second.prepare_diseqc(LNB_1).unwrap();
+            let Err(LnbCompletionFailure::Rejected {
+                failure,
+                prepared: foreign,
+                outcome,
+            }) = second.finish_diseqc(LNB_1, foreign, expected)
+            else {
+                panic!("foreign DiSEqC must return completion");
+            };
+            assert_eq!(failure.step, LnbFailureStep::ValidateState);
+            assert_eq!(outcome, expected);
+            for rails in [&first, &second] {
+                assert_eq!(
+                    rails.runtime(LNB_1).unwrap().state(),
+                    LnbRuntimeState::Applying
+                );
+                assert!(rails.runtime(LNB_1).unwrap().last_failure().is_none());
+            }
+            let result = first.finish_diseqc(LNB_1, foreign, outcome);
+            let (state, voltage) = match expected {
+                LnbBackendApplyOutcome::Applied => {
+                    result.unwrap();
+                    (LnbRuntimeState::Open, Some(LnbVoltage::Voltage15V))
+                }
+                LnbBackendApplyOutcome::Rejected(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                        if failure.kind == kind && failure.step == LnbFailureStep::SendDiseqc));
+                    (LnbRuntimeState::Open, Some(LnbVoltage::Voltage15V))
+                }
+                LnbBackendApplyOutcome::Indeterminate(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                        if failure.kind == kind && failure.step == LnbFailureStep::SendDiseqc));
+                    (LnbRuntimeState::Quarantined, None)
+                }
+            };
+            assert_eq!(first.runtime(LNB_1).unwrap().state(), state);
+            assert_eq!(first.rail_committed_voltage(LNB_1), voltage);
+            second
+                .finish_diseqc(LNB_1, own, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            assert_eq!(
+                second.runtime(LNB_1).unwrap().state(),
+                LnbRuntimeState::Open
+            );
+            assert_eq!(
+                second.rail_committed_voltage(LNB_1),
+                Some(LnbVoltage::Voltage15V)
+            );
         }
-        let foreign = first.prepare_diseqc(LNB_1).unwrap();
-        let own = second.prepare_diseqc(LNB_1).unwrap();
-        let outcome = LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed);
-        let Err(LnbCompletionFailure::Rejected {
-            prepared: foreign,
-            outcome,
-            ..
-        }) = second.finish_diseqc(LNB_1, foreign, outcome)
-        else {
-            panic!("foreign DiSEqC must return completion");
-        };
-        assert!(first.finish_diseqc(LNB_1, foreign, outcome).is_err());
-        assert_eq!(
-            first.runtime(LNB_1).unwrap().state(),
-            LnbRuntimeState::Quarantined
-        );
-        assert_eq!(
-            second.runtime(LNB_1).unwrap().state(),
-            LnbRuntimeState::Applying
-        );
-        assert!(second.runtime(LNB_1).unwrap().last_failure().is_none());
-        assert!(second.finish_diseqc(LNB_1, own, outcome).is_err());
-        assert_eq!(
-            second.runtime(LNB_1).unwrap().state(),
-            LnbRuntimeState::Quarantined
-        );
-        assert_eq!(
-            second.runtime(LNB_1).unwrap().last_failure().unwrap().step,
-            LnbFailureStep::SendDiseqc
-        );
     }
 
     #[test]
@@ -3127,6 +3283,81 @@ mod tests {
             .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), None);
+    }
+
+    #[test]
+    fn failed_owner_loss_requires_current_confirmed_off_on_its_own_rail() {
+        let rejected = LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed);
+        for (same_rail, verify_off, uncertain_again) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+            (true, true, false),
+        ] {
+            for first_reason in [
+                LnbLifecycleReason::PublicClose,
+                LnbLifecycleReason::OwnerLoss,
+            ] {
+                let mut rails = LnbRailRegistry::default();
+                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                assert!(rails.register_endpoint(
+                    LNB_2,
+                    if same_rail {
+                        "rail".into()
+                    } else {
+                        "other".into()
+                    }
+                ));
+                let first = rails.prepare_close(LNB_1, first_reason).unwrap();
+                assert!(first.requires_backend_io());
+                assert!(matches!(
+                    rails.finish_close(LNB_1, first, rejected),
+                    Err(LnbCompletionFailure::Failed(_))
+                ));
+                assert_eq!(
+                    rails.runtime(LNB_1).unwrap().state(),
+                    LnbRuntimeState::Failed
+                );
+                if verify_off {
+                    let frontend = FrontendRuntimeId(2);
+                    rails.retain_fixed_power_lease(frontend, LNB_2).unwrap();
+                    apply_internal_15v(&mut rails, LNB_2.0);
+                    let off = rails.prepare_fixed_power_off(LNB_2, frontend).unwrap();
+                    rails
+                        .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                    if uncertain_again {
+                        let off = rails
+                            .prepare_state_apply(LNB_2, LnbElectricalState::safe(), true)
+                            .unwrap();
+                        assert!(rails
+                            .finish_state_apply(
+                                LNB_2,
+                                off,
+                                LnbBackendApplyOutcome::Indeterminate(
+                                    LnbFailureKind::BackendApplyFailed
+                                )
+                            )
+                            .is_err());
+                    }
+                }
+                let reason = LnbLifecycleReason::OwnerLoss;
+                let requires_io = !(same_rail && verify_off && !uncertain_again);
+                assert_eq!(
+                    rails.close_requires_backend_io(LNB_1, reason),
+                    Ok(requires_io)
+                );
+                let close = rails.prepare_close(LNB_1, reason).unwrap();
+                assert_eq!(close.requires_backend_io(), requires_io);
+                rails
+                    .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                assert_eq!(
+                    rails.runtime(LNB_1).unwrap().state(),
+                    LnbRuntimeState::Closed
+                );
+            }
+        }
     }
 
     #[test]

@@ -485,52 +485,90 @@ mod tests {
             voltage: LnbVoltage::Voltage15V,
             ..LnbElectricalState::safe()
         };
-        let mut a = LnbRuntime::new(id.0);
-        let mut b = LnbRuntime::new(id.0);
-        let a_ticket = prepare_lnb_state_apply(&mut a, target).unwrap();
-        let b_ticket = prepare_lnb_state_apply(&mut b, target).unwrap();
-        let LnbCompletionFailure::Rejected {
-            failure,
-            prepared,
-            outcome,
-        } = finish_lnb_state_apply(&mut b, a_ticket, LnbBackendApplyOutcome::Applied).unwrap_err()
-        else {
-            panic!("foreign standalone ticket must be returned")
-        };
-        assert_eq!(failure.step, LnbFailureStep::ValidateState);
-        assert_eq!(outcome, LnbBackendApplyOutcome::Applied);
-        assert_eq!(b.state(), LnbRuntimeState::Applying);
-        assert_eq!(b.generation(), 0);
-        assert_eq!(
-            finish_lnb_state_apply(&mut a, prepared, outcome).unwrap(),
-            target
-        );
+        for expected in [
+            LnbBackendApplyOutcome::Applied,
+            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+        ] {
+            let mut a = LnbRuntime::new(id.0);
+            let mut b = LnbRuntime::new(id.0);
+            let a_ticket = prepare_lnb_state_apply(&mut a, target).unwrap();
+            let b_ticket = prepare_lnb_state_apply(&mut b, target).unwrap();
+            let LnbCompletionFailure::Rejected {
+                failure,
+                prepared,
+                outcome,
+            } = finish_lnb_state_apply(&mut b, a_ticket, expected).unwrap_err()
+            else {
+                panic!("foreign standalone ticket must be returned")
+            };
+            assert_eq!(failure.step, LnbFailureStep::ValidateState);
+            assert_eq!(outcome, expected);
+            assert_eq!(a.state(), LnbRuntimeState::Applying);
+            assert_eq!(b.state(), LnbRuntimeState::Applying);
+            assert_eq!(b.generation(), 0);
+            let result = finish_lnb_state_apply(&mut a, prepared, outcome);
+            let (expected_state, expected_electrical) = match expected {
+                LnbBackendApplyOutcome::Applied => {
+                    assert_eq!(result.unwrap(), target);
+                    (LnbRuntimeState::Open, target)
+                }
+                LnbBackendApplyOutcome::Rejected(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                        if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                    (LnbRuntimeState::Open, LnbElectricalState::safe())
+                }
+                LnbBackendApplyOutcome::Indeterminate(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                        if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                    (LnbRuntimeState::Quarantined, LnbElectricalState::safe())
+                }
+            };
+            assert_eq!(a.state(), expected_state);
+            assert_eq!(a.registry_state(), expected_electrical);
+            assert_eq!(a.backend_committed_state(), expected_electrical);
 
-        let mut rail = LnbRailRegistry::default();
-        assert!(rail.register_endpoint(id, "rail".into()));
-        let rail_ticket = rail.prepare_state_apply(id, target, true).unwrap();
-        let LnbCompletionFailure::Rejected {
-            failure,
-            prepared,
-            outcome,
-        } = finish_lnb_state_apply(&mut b, rail_ticket, LnbBackendApplyOutcome::Applied)
-            .unwrap_err()
-        else {
-            panic!("foreign rail ticket must be returned")
-        };
-        assert_eq!(failure.step, LnbFailureStep::ValidateState);
-        assert_eq!(outcome, LnbBackendApplyOutcome::Applied);
-        assert_eq!(b.state(), LnbRuntimeState::Applying);
-        assert_eq!(b.generation(), 0);
-        assert_eq!(
-            rail.finish_state_apply(id, prepared, outcome).unwrap(),
-            target
-        );
-        assert_eq!(rail.runtime(id).unwrap().state(), LnbRuntimeState::Open);
-        assert_eq!(
-            finish_lnb_state_apply(&mut b, b_ticket, LnbBackendApplyOutcome::Applied).unwrap(),
-            target
-        );
+            let mut rail = LnbRailRegistry::default();
+            assert!(rail.register_endpoint(id, "rail".into()));
+            let rail_ticket = rail.prepare_state_apply(id, target, true).unwrap();
+            let LnbCompletionFailure::Rejected {
+                failure,
+                prepared,
+                outcome,
+            } = finish_lnb_state_apply(&mut b, rail_ticket, expected).unwrap_err()
+            else {
+                panic!("foreign rail ticket must be returned")
+            };
+            assert_eq!(failure.step, LnbFailureStep::ValidateState);
+            assert_eq!(outcome, expected);
+            assert_eq!(b.state(), LnbRuntimeState::Applying);
+            assert_eq!(b.generation(), 0);
+            let result = rail.finish_state_apply(id, prepared, outcome);
+            match expected {
+                LnbBackendApplyOutcome::Applied => assert_eq!(result.unwrap(), target),
+                LnbBackendApplyOutcome::Rejected(kind)
+                | LnbBackendApplyOutcome::Indeterminate(kind) => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                        if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend))
+                }
+            }
+            assert_eq!(rail.runtime(id).unwrap().state(), expected_state);
+            assert_eq!(
+                rail.runtime(id).unwrap().backend_committed_state(),
+                expected_electrical
+            );
+            assert_eq!(
+                rail.rail_committed_voltage(id),
+                match expected {
+                    LnbBackendApplyOutcome::Indeterminate(_) => None,
+                    _ => Some(expected_electrical.voltage),
+                }
+            );
+            assert_eq!(
+                finish_lnb_state_apply(&mut b, b_ticket, LnbBackendApplyOutcome::Applied).unwrap(),
+                target
+            );
+        }
     }
 
     #[test]
