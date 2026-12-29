@@ -2961,7 +2961,15 @@ mod raw_filter_event_projection_tests {
                             service
                                 .configure_filter_runtime_request(filter_id, config.clone())
                                 .unwrap();
+                            if acquired {
+                                // ID1 was admitted but not invoked. Two consecutive
+                                // successful same settings configurations reserve only ID3.
+                                service
+                                    .configure_filter_runtime_request(filter_id, config.clone())
+                                    .unwrap();
+                            }
                         }
+                        let expected_id = if acquired { 3 } else { 2 };
                         if let Some(mut permit) = before.take() {
                             assert!(!runtime
                                 .lock()
@@ -3018,7 +3026,7 @@ mod raw_filter_event_projection_tests {
                                 .unwrap()
                                 .poll_filter_delay_delivery()
                                 .unwrap();
-                            let start = start_id_snapshot(&ready, filter_id, 2);
+                            let start = start_id_snapshot(&ready, filter_id, expected_id);
                             complete_callback_for_test(&runtime, start);
                             for s in ready
                                 .iter()
@@ -3035,7 +3043,7 @@ mod raw_filter_event_projection_tests {
                         }
                         let fresh = callback_test_payload(&runtime, demux_id, dvr, 1, &b);
                         if !acquired {
-                            let start = start_id_snapshot(&fresh, filter_id, 2);
+                            let start = start_id_snapshot(&fresh, filter_id, expected_id);
                             complete_callback_for_test(&runtime, start);
                         }
                         lengths.extend(
@@ -3076,99 +3084,129 @@ mod raw_filter_event_projection_tests {
         for depth in 0..=3 {
             for section in [false, true] {
                 for flush in [false, true] {
-                    let config = callback_test_config(section, false);
-                    let (mut service, demux_id, filter_id) =
-                        configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
-                    let (top, _) = attach_test_raw_chain(
-                        &mut service,
-                        demux_id,
-                        filter_id,
-                        config.tpid,
-                        depth,
-                    );
-                    let dvr = Some(open_callback_test_playback(&mut service, demux_id));
-                    let runtime = Arc::new(Mutex::new(service));
-                    let (a, a_bytes) = callback_test_data(section, false);
-                    let (b, b_bytes) = callback_test_data(section, true);
-                    let old = callback_test_payload(&runtime, demux_id, dvr, 0, &a);
-                    restart_callback_test_filter(&mut runtime.lock().unwrap(), filter_id, &config);
-                    let old_data = old
-                        .iter()
-                        .find(|s| {
-                            s.filter_id == filter_id
-                                && matches!(
-                                    s.event,
-                                    FilterEventDelivery::Pes { .. }
-                                        | FilterEventDelivery::Section { .. }
-                                )
-                        })
-                        .unwrap();
-                    let FilterCallbackDispatchPlan::StartId(start) = runtime
-                        .lock()
-                        .unwrap()
-                        .plan_filter_callback_dispatch(old_data)
-                        .unwrap()
-                    else {
-                        panic!("missing synthesized start ID")
-                    };
-                    let mut permit =
-                        TunerServiceRuntime::begin_filter_callback_delivery(&runtime, &start)
-                            .unwrap()
+                    for projected in [false, true] {
+                        let config = callback_test_config(section, false);
+                        let (mut service, demux_id, filter_id) = configured_raw_filter(
+                            config.open_type,
+                            config.tpid,
+                            config.kind.clone(),
+                        );
+                        let (top, _) = attach_test_raw_chain(
+                            &mut service,
+                            demux_id,
+                            filter_id,
+                            config.tpid,
+                            depth,
+                        );
+                        let dvr = Some(open_callback_test_playback(&mut service, demux_id));
+                        let runtime = Arc::new(Mutex::new(service));
+                        let (a, a_bytes) = callback_test_data(section, false);
+                        let (b, b_bytes) = callback_test_data(section, true);
+                        if projected {
+                            restart_callback_test_filter(
+                                &mut runtime.lock().unwrap(),
+                                filter_id,
+                                &config,
+                            );
+                        }
+                        let old = callback_test_payload(&runtime, demux_id, dvr, 0, &a);
+                        if !projected {
+                            restart_callback_test_filter(
+                                &mut runtime.lock().unwrap(),
+                                filter_id,
+                                &config,
+                            );
+                        }
+                        let old_data = old
+                            .iter()
+                            .find(|s| {
+                                s.filter_id == filter_id
+                                    && matches!(
+                                        s.event,
+                                        FilterEventDelivery::Pes { .. }
+                                            | FilterEventDelivery::Section { .. }
+                                    )
+                            })
                             .unwrap();
-                    assert!(runtime
-                        .lock()
-                        .unwrap()
-                        .begin_filter_callback_delivery_call(&mut permit)
-                        .unwrap());
-                    runtime
-                        .lock()
-                        .unwrap()
-                        .block_filter_callback_generation(&start)
-                        .unwrap();
-                    drop(permit);
-                    assert!(matches!(
+                        let synthesized = if projected {
+                            None
+                        } else {
+                            let FilterCallbackDispatchPlan::StartId(start) = runtime
+                                .lock()
+                                .unwrap()
+                                .plan_filter_callback_dispatch(old_data)
+                                .unwrap()
+                            else {
+                                panic!("missing synthesized start ID")
+                            };
+                            Some(start)
+                        };
+                        let start = synthesized
+                            .as_ref()
+                            .unwrap_or_else(|| start_id_snapshot(&old, filter_id, 1));
+                        let mut permit =
+                            TunerServiceRuntime::begin_filter_callback_delivery(&runtime, start)
+                                .unwrap()
+                                .unwrap();
+                        assert!(runtime
+                            .lock()
+                            .unwrap()
+                            .begin_filter_callback_delivery_call(&mut permit)
+                            .unwrap());
                         runtime
                             .lock()
                             .unwrap()
-                            .plan_filter_callback_dispatch(old_data)
-                            .unwrap(),
-                        FilterCallbackDispatchPlan::Stale
-                    ));
-                    restart_callback_test_filter(&mut runtime.lock().unwrap(), filter_id, &config);
-                    if flush {
-                        QueueCleanupUseCase::filter(&mut runtime.lock().unwrap(), top)
-                            .execute()
+                            .block_filter_callback_generation(start)
                             .unwrap();
-                    }
-                    let fresh = callback_test_payload(&runtime, demux_id, dvr, 1, &b);
-                    if flush {
-                        let start = start_id_snapshot(&fresh, filter_id, 2);
-                        complete_callback_for_test(&runtime, start);
-                        for s in fresh
-                            .iter()
-                            .filter(|s| s.filter_id == filter_id && s.has_callback_order())
-                        {
-                            deliver_current_for_test(&runtime, s);
-                        }
-                    } else {
-                        assert!(fresh.iter().all(|s| s.filter_id != filter_id));
-                    }
-                    let bytes = runtime
-                        .lock()
-                        .unwrap()
-                        .registry
-                        .demux_runtime(DemuxRuntimeId(demux_id))
-                        .unwrap()
-                        .read_filter_fmq_bytes_for_test(filter_id)
-                        .unwrap();
-                    assert_eq!(
-                        bytes,
+                        drop(permit);
+                        assert!(matches!(
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .plan_filter_callback_dispatch(old_data)
+                                .unwrap(),
+                            FilterCallbackDispatchPlan::Stale
+                        ));
+                        restart_callback_test_filter(
+                            &mut runtime.lock().unwrap(),
+                            filter_id,
+                            &config,
+                        );
                         if flush {
-                            b_bytes
-                        } else {
-                            [a_bytes, b_bytes].concat()
+                            QueueCleanupUseCase::filter(&mut runtime.lock().unwrap(), top)
+                                .execute()
+                                .unwrap();
                         }
-                    );
+                        let fresh = callback_test_payload(&runtime, demux_id, dvr, 1, &b);
+                        if flush {
+                            let start = start_id_snapshot(&fresh, filter_id, 2);
+                            complete_callback_for_test(&runtime, start);
+                            for s in fresh
+                                .iter()
+                                .filter(|s| s.filter_id == filter_id && s.has_callback_order())
+                            {
+                                deliver_current_for_test(&runtime, s);
+                            }
+                        } else {
+                            assert!(fresh.iter().all(|s| s.filter_id != filter_id));
+                        }
+                        let bytes = runtime
+                            .lock()
+                            .unwrap()
+                            .registry
+                            .demux_runtime(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .read_filter_fmq_bytes_for_test(filter_id)
+                            .unwrap();
+                        assert_eq!(
+                            bytes,
+                            if flush {
+                                b_bytes
+                            } else {
+                                [a_bytes, b_bytes].concat()
+                            }
+                        );
+                    }
                 }
             }
         }
