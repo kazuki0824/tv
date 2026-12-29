@@ -9474,6 +9474,253 @@ mod tests {
         demux.start_filter_runtime(sink).unwrap();
     }
 
+    fn start_raw_gap_test_pes(demux: &mut DemuxRuntime, id: i32, pid: i32) {
+        demux
+            .register_filter(open_filter_runtime_with_queue(
+                id,
+                1,
+                FilterOpenType::TsPes,
+                None,
+            ))
+            .unwrap();
+        assert_eq!(
+            demux
+                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                    id,
+                    FilterConfig {
+                        open_type: FilterOpenType::TsPes,
+                        tpid: pid,
+                        kind: FilterConfigKind::TsPes(PesSettings {
+                            stream_id: PES_STREAM_ID_WILDCARD,
+                            raw: false
+                        }),
+                    },
+                ))
+                .1
+                .unwrap(),
+            FilterConfigureOutcome::Committed
+        );
+        demux
+            .start_filter_runtime_from_typed_request(FilterRuntimeOperationRequest::new(id))
+            .unwrap();
+    }
+
+    #[test]
+    fn raw_output_candidate_preserved_until_matching_input_skipped_or_raw_closed() {
+        for close_sink in [false, true] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            let pid = 0x100;
+            let origin = TsInputOrigin::frontend(1);
+            let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+
+            start_raw_gap_test_pes(&mut demux, 73, pid);
+            connect_raw_source_for_stop_test(&mut demux, 72, 73, pid);
+            let output = TsInputOrigin::SourceFilter {
+                source_filter_id: 72,
+                source_filter_generation: demux.filter(72).unwrap().generation(),
+            };
+            demux.stop_filter_runtime(73).unwrap();
+            let first = exact_pes_ts(pid as u16, 0, true, false, &pes);
+            demux.push_ts_packet_from_origin(&first, origin);
+            let sink = if close_sink {
+                demux
+                    .remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(73))
+                    .unwrap();
+                start_raw_gap_test_pes(&mut demux, 76, pid);
+                demux.stop_filter_runtime(76).unwrap();
+                76
+            } else {
+                demux
+                    .disconnect_filter_source_from_typed_request(
+                        FilterSourceDisconnectRequest::new(73),
+                    )
+                    .1
+                    .unwrap();
+                73
+            };
+            // 別PIDでは対象枝の観測を省いていない。
+            demux.push_ts_packet_from_origin(&exact_pes_ts(0x101, 1, true, false, &pes), origin);
+            assert_eq!(
+                demux.pipeline().raw_output_upstream_origin(output),
+                Some(origin)
+            );
+            demux
+                .set_filter_source_non_null_from_typed_request(FilterSourceConnectRequest::new(
+                    sink, 72,
+                ))
+                .1
+                .unwrap();
+            demux.start_filter_runtime(sink).unwrap();
+            // 旧TSを受理していない再接続先だけが合法な再送を初回配送に使う。
+            demux.push_ts_packet_from_origin(&first, origin);
+            assert_eq!(demux.read_filter_fmq_bytes_for_test(sink).unwrap(), pes);
+            demux.stop_filter_runtime(sink).unwrap();
+            demux
+                .disconnect_filter_source_from_typed_request(FilterSourceDisconnectRequest::new(
+                    sink,
+                ))
+                .1
+                .unwrap();
+            assert_eq!(
+                demux.pipeline().raw_output_upstream_origin(output),
+                Some(origin)
+            );
+            demux
+                .remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(72))
+                .unwrap();
+            // 最後の子を外した後に入力を観測しないままcloseしても履歴を残さない。
+            assert_eq!(demux.pipeline().raw_output_upstream_origin(output), None);
+        }
+    }
+
+    #[test]
+    fn raw_output_skipped_without_consumer_does_not_compare_previous_cc_wrap() {
+        let pid = 0x100;
+        let complete = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+        let split = [0, 0, 1, 0xe0, 0, 5, 0x80, 0, 0, 0x55, 0x66];
+        for stop_target in [72, 73] {
+            // 0: 接続維持、1: null切断/再接続、2: close/新規接続。
+            for relation in 0..=2 {
+                for playback in [None, Some(87)] {
+                    for split_pes in [false, true] {
+                        for sibling in [false, true] {
+                            let mut demux = DemuxRuntime::new(1, 1);
+
+                            start_raw_gap_test_pes(&mut demux, 73, pid);
+                            start_raw_gap_test_pes(&mut demux, 74, pid);
+                            connect_raw_source_for_stop_test(&mut demux, 72, 73, pid);
+                            if sibling {
+                                start_raw_gap_test_pes(&mut demux, 75, pid);
+                                demux.stop_filter_runtime(75).unwrap();
+                                demux
+                                    .set_filter_source_non_null_from_typed_request(
+                                        FilterSourceConnectRequest::new(75, 72),
+                                    )
+                                    .1
+                                    .unwrap();
+                                demux.start_filter_runtime(75).unwrap();
+                            }
+                            if let Some(id) = playback {
+                                start_record_test_playback(&mut demux, id);
+                            }
+                            let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| {
+                                feed_test_input(demux, playback, packet)
+                            };
+                            demux.stop_filter_runtime(stop_target).unwrap();
+                            let mut old_complete = complete;
+                            old_complete[9] = 0x44;
+                            let old_payload = if split_pes {
+                                &split[..10]
+                            } else {
+                                &old_complete[..]
+                            };
+                            feed(
+                                &mut demux,
+                                &exact_pes_ts(pid as u16, 0, true, false, old_payload),
+                            );
+                            // 別枝は最初の入力も正常配送を継続する。
+                            let old_expected = if split_pes {
+                                &[][..]
+                            } else {
+                                &old_complete[..]
+                            };
+                            assert_eq!(
+                                demux.read_filter_fmq_bytes_for_test(74).unwrap(),
+                                old_expected
+                            );
+                            if sibling {
+                                let expected = if stop_target == 72 {
+                                    &[][..]
+                                } else {
+                                    old_expected
+                                };
+                                assert_eq!(
+                                    demux.read_filter_fmq_bytes_for_test(75).unwrap(),
+                                    expected
+                                );
+                            }
+                            if stop_target == 72 {
+                                demux.start_filter_runtime(72).unwrap();
+                                demux.stop_filter_runtime(73).unwrap();
+                            }
+                            let sink = match relation {
+                                1 => {
+                                    demux
+                                        .disconnect_filter_source_from_typed_request(
+                                            FilterSourceDisconnectRequest::new(73),
+                                        )
+                                        .1
+                                        .unwrap();
+                                    73
+                                }
+                                2 => {
+                                    demux
+                                        .remove_filter_from_typed_request(
+                                            FilterRuntimeOperationRequest::new(73),
+                                        )
+                                        .unwrap();
+                                    76
+                                }
+                                _ => 73,
+                            };
+                            for cc in 1..=15 {
+                                feed(
+                                    &mut demux,
+                                    &exact_pes_ts(pid as u16, cc, true, false, &complete),
+                                );
+                            }
+                            assert_eq!(
+                                demux.read_filter_fmq_bytes_for_test(74).unwrap(),
+                                complete.repeat(15)
+                            );
+                            if sibling {
+                                assert_eq!(
+                                    demux.read_filter_fmq_bytes_for_test(75).unwrap(),
+                                    complete.repeat(15)
+                                );
+                            }
+                            if relation == 2 {
+                                start_raw_gap_test_pes(&mut demux, sink, pid);
+                                demux.stop_filter_runtime(sink).unwrap();
+                            }
+                            if relation != 0 {
+                                demux
+                                    .set_filter_source_non_null_from_typed_request(
+                                        FilterSourceConnectRequest::new(sink, 72),
+                                    )
+                                    .1
+                                    .unwrap();
+                            }
+                            demux.start_filter_runtime(sink).unwrap();
+                            let first_payload = if split_pes {
+                                &split[..10]
+                            } else {
+                                &complete[..]
+                            };
+                            let first = exact_pes_ts(pid as u16, 0, true, false, first_payload);
+                            feed(&mut demux, &first);
+                            feed(&mut demux, &first); // 一度だけ合法な再送。
+                            if split_pes {
+                                feed(
+                                    &mut demux,
+                                    &exact_pes_ts(pid as u16, 1, false, false, &split[10..]),
+                                );
+                            }
+                            let expected = if split_pes { &split[..] } else { &complete[..] };
+                            for id in [sink, 74].into_iter().chain(sibling.then_some(75)) {
+                                assert_eq!(
+                                    demux.read_filter_fmq_bytes_for_test(id).unwrap(),
+                                    expected,
+                                    "stop={stop_target} relation={relation} playback={playback:?} split={split_pes} sibling={sibling} id={id}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn retransmission_reaches_only_assemblers_that_missed_original_input() {
         let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];

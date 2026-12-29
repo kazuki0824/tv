@@ -1700,11 +1700,12 @@ impl DemuxRuntime {
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
         let had_downstreams = !self.source_filter_downstream_ids(filter_id).is_empty();
         self.disconnect_source_filter_downstreams(filter_id)?;
-        if had_downstreams {
-            self.pipeline.reset_origin(TsInputOrigin::SourceFilter {
-                source_filter_id: filter_id,
-                source_filter_generation: source_generation,
-            });
+        let output = TsInputOrigin::SourceFilter {
+            source_filter_id: filter_id,
+            source_filter_generation: source_generation,
+        };
+        if had_downstreams || self.pipeline.raw_output_upstream_origin(output).is_some() {
+            self.pipeline.reset_origin(output);
         }
         self.pipeline
             .remove_filter(filter_id)
@@ -4943,20 +4944,29 @@ impl DemuxRuntime {
                 has_stopped_downstream |= filter.state() == FilterRuntimeState::Stopped;
                 view.started
             });
-            if (!has_started_downstream && !has_stopped_downstream)
-                || !propagated_source_filters.insert(source_filter_id)
-            {
+            if !propagated_source_filters.insert(source_filter_id) {
+                continue;
+            }
+            let output = TsInputOrigin::SourceFilter {
+                source_filter_id,
+                source_filter_generation,
+            };
+            let previous_origin = self.pipeline.raw_output_upstream_origin(output);
+            if !has_started_downstream && !has_stopped_downstream {
+                // 観測を省いた入力をまたいで旧候補と比較しない。履歴のある枝だけ一度失効させる。
+                if previous_origin.is_some() {
+                    self.reset_raw_output_origins(
+                        source_filter_id,
+                        source_filter_generation,
+                        false,
+                    );
+                }
                 continue;
             }
             let source_forwarded = has_started_downstream && source_started
                 && report.delivery_actions.iter().any(|action| {
                     matches!(action, PipelineDeliveryAction::RawPacket { filter_id } if *filter_id == source_filter_id)
                 });
-            let output = TsInputOrigin::SourceFilter {
-                source_filter_id,
-                source_filter_generation,
-            };
-            let previous_origin = self.pipeline.raw_output_upstream_origin(output);
             if previous_origin != Some(origin) {
                 if previous_origin.is_some() {
                     // 別入力の断片と連続性を共有しない。停止中も既存の観測経路と同じ寿命で保持する。
