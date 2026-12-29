@@ -464,27 +464,23 @@ impl LnbRuntime {
         original: LnbFailureRecord,
         outcome: LnbBackendApplyOutcome,
     ) -> Option<LnbFailureRecord> {
-        match outcome {
-            LnbBackendApplyOutcome::Applied => None,
-            LnbBackendApplyOutcome::Rejected(kind)
-                if original.kind == LnbFailureKind::DropWithoutClose =>
-            {
-                let restored = self.quarantine(original.kind, original.step);
-                Some(LnbFailureRecord {
-                    kind,
-                    step: LnbFailureStep::ApplyBackend,
-                    ..restored
-                })
-            }
+        let kind = match outcome {
+            LnbBackendApplyOutcome::Applied => return None,
+            LnbBackendApplyOutcome::Rejected(kind) => kind,
             LnbBackendApplyOutcome::Indeterminate
                 if original.kind == LnbFailureKind::DropWithoutClose =>
             {
-                Some(self.quarantine_indeterminate_backend(LnbFailureStep::ApplyBackend))
+                return Some(self.quarantine_indeterminate_backend(LnbFailureStep::ApplyBackend));
             }
-            LnbBackendApplyOutcome::Rejected(_) | LnbBackendApplyOutcome::Indeterminate => {
-                Some(self.quarantine(original.kind, original.step))
-            }
-        }
+            LnbBackendApplyOutcome::Indeterminate => LnbFailureKind::BackendApplyFailed,
+        };
+        // 隔離理由は保持し、今回のOFFの失敗種別・stepを呼出元へ返す。
+        let restored = self.quarantine(original.kind, original.step);
+        Some(LnbFailureRecord {
+            kind,
+            step: LnbFailureStep::ApplyBackend,
+            ..restored
+        })
     }
 
     pub fn record_unclosed_drop(&mut self) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {

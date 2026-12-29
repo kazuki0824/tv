@@ -3795,7 +3795,6 @@ mod tests {
 
     #[test]
     fn indeterminate_diseqc_recovers_only_final_demand_and_preserves_failure_until_off() {
-        let failure = LnbFailureKind::BackendApplyFailed;
         for (id, peer) in [(LNB_1, LNB_2), (LNB_2, LNB_1)] {
             for (fixed, reason, voltage) in [
                 (
@@ -3818,7 +3817,7 @@ mod tests {
                 };
                 for dropped in [false, true] {
                     for peer_demand in [false, true] {
-                        for diseqc in [false, true] {
+                        for diseqc in [true, false] {
                             let mut rails = LnbRailRegistry::default();
                             assert!(rails.register_endpoint(id, "rail".into()));
                             assert!(rails.register_endpoint(peer, "rail".into()));
@@ -3923,10 +3922,22 @@ mod tests {
                             } else {
                                 reason
                             };
-                            for outcome in [
-                                LnbBackendApplyOutcome::Rejected(failure),
-                                LnbBackendApplyOutcome::Indeterminate,
-                                LnbBackendApplyOutcome::Applied,
+                            for (outcome, expected_failure) in [
+                                (
+                                    LnbBackendApplyOutcome::Rejected(LnbFailureKind::InvalidState),
+                                    Some(LnbFailureKind::InvalidState),
+                                ),
+                                (
+                                    LnbBackendApplyOutcome::Rejected(
+                                        LnbFailureKind::BackendApplyFailed,
+                                    ),
+                                    Some(LnbFailureKind::BackendApplyFailed),
+                                ),
+                                (
+                                    LnbBackendApplyOutcome::Indeterminate,
+                                    Some(LnbFailureKind::BackendApplyFailed),
+                                ),
+                                (LnbBackendApplyOutcome::Applied, None),
                             ] {
                                 let result = if fixed {
                                     assert_eq!(
@@ -3950,8 +3961,15 @@ mod tests {
                                     rails.rail_committed_voltage(LNB_3),
                                     Some(LnbVoltage::Voltage15V)
                                 );
-                                if outcome != LnbBackendApplyOutcome::Applied {
-                                    assert_eq!(result, Err(original.clone()));
+                                if let Some(kind) = expected_failure {
+                                    assert_eq!(
+                                        result,
+                                        Err(LnbFailureRecord {
+                                            lnb_id: id.0,
+                                            kind,
+                                            step: LnbFailureStep::ApplyBackend,
+                                        })
+                                    );
                                     assert_eq!(
                                         rails.runtime(id).unwrap().state(),
                                         LnbRuntimeState::Quarantined
@@ -4148,14 +4166,13 @@ mod tests {
                         let retry = finish_off(&mut rails, LnbBackendApplyOutcome::Indeterminate)
                             .unwrap_err();
                         assert_eq!(retry.kind, LnbFailureKind::BackendApplyFailed);
-                        assert_eq!(
-                            retry.step,
-                            if unknown {
-                                failure.step
-                            } else {
-                                LnbFailureStep::ApplyBackend
-                            }
-                        );
+                        assert_eq!(retry.step, LnbFailureStep::ApplyBackend);
+                        if unknown {
+                            assert_eq!(
+                                rails.runtime(LNB_1).unwrap().last_failure(),
+                                Some(&failure)
+                            );
+                        }
                         assert_eq!(rails.rail_committed_voltage(LNB_1), None);
                         finish_off(&mut rails, LnbBackendApplyOutcome::Applied).unwrap();
                         assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
