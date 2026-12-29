@@ -71,12 +71,9 @@ fn record_demux(settings: RecordIndexSettings) -> DemuxRuntime {
     let (_, configured) =
         demux.configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(2));
     configured.expect("record DVR configure must succeed");
-    let prepared = demux
-        .prepare_attach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(2, 1))
-        .expect("record DVR attach prepare must succeed");
     demux
-        .commit_prepared_dvr_filter_relation(prepared)
-        .expect("record DVR attach commit must succeed");
+        .attach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(2, 1))
+        .expect("record DVR attach must succeed");
     demux
         .start_dvr_runtime_from_typed_request(DvrRuntimeOperationRequest::new(2))
         .expect("record DVR start must succeed");

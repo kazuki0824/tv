@@ -76,30 +76,31 @@ pub use parser::sections::{normalize_length_field_bits, parse_section_header, Se
 pub use parser::ts_core::MAX_PES_BUFFER_BYTES;
 pub use parser::ts_core::{PesDropReason, PesHeaderError};
 pub use runtime::{
-    CommittedDvrQueueCleanup, CommittedFilterQueueCleanup, DemuxRuntime, DemuxRuntimeError,
-    DemuxRuntimeErrorKind, DemuxRuntimeQuarantineRequest, DemuxRuntimeRollbackCommitRequest,
+    CommittedFilterQueueCleanup, DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind,
+    DemuxRuntimeQuarantineRequest, DemuxRuntimeRollbackCommitRequest,
     DemuxRuntimeRollbackRestoreRequest, DemuxRuntimeRollbackToken,
     DemuxRuntimeRollbackTokenPrepareRequest, DemuxRuntimeSnapshot, DemuxRuntimeState,
     DemuxStreamBoundaryRequest, DemuxStreamGeneration, DvrConfigureOutcome, DvrConfigureReport,
     DvrConfigureStep, DvrDataFormat, DvrFilterLinkRequest, DvrKind, DvrQueueCleanupCommitError,
-    DvrQueueCleanupOutcome, DvrQueueCleanupPlan, DvrQueueCleanupReport, DvrQueueCleanupSkipReason,
-    DvrQueueCleanupStep, DvrQueueCleanupStepOutcome, DvrRuntimeConfigureRequest,
-    DvrRuntimeOperationRequest, DvrRuntimeRegistrationRequest, DvrRuntimeSnapshot, DvrRuntimeState,
-    DvrStatusEvent, DvrStatusIntervalRuntimeRequest, DvrStatusReportingRequest,
-    FilterAvHandleReleaseRequest, FilterAvStreamTypeRuntimeRequest, FilterConfigureOutcome,
-    FilterConfigureReport, FilterConfigureStep, FilterDelayHintRuntimeRequest,
-    FilterQueueCleanupPlan, FilterQueuePayloadCleanupOutcome, FilterRuntimeConfigureRequest,
-    FilterRuntimeOperationKind, FilterRuntimeOperationOutcome, FilterRuntimeOperationReport,
-    FilterRuntimeOperationRequest, FilterRuntimeOperationSkipReason, FilterRuntimeOperationStep,
-    FilterRuntimeOperationStepOutcome, FilterRuntimeRegistrationRequest, FilterRuntimeSnapshot,
-    FilterRuntimeState, FilterSourceConnectRequest, FilterSourceDisconnectRequest,
-    FilterStatusEvent, PlaybackConsumeReport, PlaybackFlushDiagnostic, PlaybackQueueReadTxn,
-    PlaybackStats, PreparedDvrFilterRelation, PreparedStreamBoundary, QueueDescriptorExportPlan,
-    QueueDescriptorExportTarget, QueueDescriptorQueryError, QueueDescriptorSnapshot,
-    QueueGrantorDescriptorSnapshot, QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind,
-    RecordDvrFilterRelationState, SourceBoundaryOutcome, SourceBoundaryReport, SourceBoundaryStep,
-    StreamBoundaryReport, ValidatedPacketIngressRequest, WatermarkClassifier, WatermarkDecision,
-    WatermarkPolicy, WatermarkQueueSnapshot,
+    DvrQueueCleanupDemuxOutcome, DvrQueueCleanupOutcome, DvrQueueCleanupReport,
+    DvrQueueCleanupSkipReason, DvrQueueCleanupStep, DvrQueueCleanupStepOutcome,
+    DvrRuntimeConfigureRequest, DvrRuntimeOperationRequest, DvrRuntimeRegistrationRequest,
+    DvrRuntimeSnapshot, DvrRuntimeState, DvrStatusEvent, DvrStatusIntervalRuntimeRequest,
+    DvrStatusReportingRequest, FilterAvHandleReleaseRequest, FilterAvStreamTypeRuntimeRequest,
+    FilterConfigureOutcome, FilterConfigureReport, FilterConfigureStep,
+    FilterDelayHintRuntimeRequest, FilterQueueCleanupPlan, FilterQueuePayloadCleanupOutcome,
+    FilterRuntimeConfigureRequest, FilterRuntimeOperationKind, FilterRuntimeOperationOutcome,
+    FilterRuntimeOperationReport, FilterRuntimeOperationRequest, FilterRuntimeOperationSkipReason,
+    FilterRuntimeOperationStep, FilterRuntimeOperationStepOutcome,
+    FilterRuntimeRegistrationRequest, FilterRuntimeSnapshot, FilterRuntimeState,
+    FilterSourceConnectRequest, FilterSourceDisconnectRequest, FilterStatusEvent,
+    PlaybackConsumeReport, PlaybackFlushDiagnostic, PlaybackQueueReadTxn, PlaybackStats,
+    PreparedStreamBoundary, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
+    QueueDescriptorQueryError, QueueDescriptorSnapshot, QueueGrantorDescriptorSnapshot,
+    QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind, RecordDvrFilterRelationState,
+    SourceBoundaryOutcome, SourceBoundaryReport, SourceBoundaryStep, StreamBoundaryReport,
+    ValidatedPacketIngressRequest, WatermarkClassifier, WatermarkDecision, WatermarkPolicy,
+    WatermarkQueueSnapshot,
 };
 
 #[cfg(test)]
@@ -1740,43 +1741,6 @@ mod tests {
         assert_eq!(error.kind, DemuxRuntimeErrorKind::InvalidState);
         assert_eq!(demux.dvr(94).unwrap().state(), DvrRuntimeState::Open);
         assert_eq!(demux.dvr(94).unwrap().generation(), u64::MAX);
-    }
-
-    #[test]
-    fn dropped_dvr_cleanup_plan_fail_closes_the_existing_queue_epoch() {
-        let mut demux = DemuxRuntime::new(1, 1);
-        demux
-            .register_dvr(DemuxRuntime::open_dvr_runtime(
-                95,
-                1,
-                DvrKind::Playback,
-                8192,
-                true,
-            ))
-            .unwrap();
-        demux.configure_dvr_runtime(95).unwrap();
-        let configured_generation = demux.dvr(95).unwrap().generation();
-        let packet = raw_ts_packet(0x0100, 0, &[1, 2, 3, 4]);
-        let plan = demux
-            .prepare_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(95))
-            .unwrap();
-
-        assert_eq!(
-            demux
-                .write_playback_dvr_queue_bytes_for_test(95, &packet)
-                .unwrap_err()
-                .kind,
-            DemuxRuntimeErrorKind::QueueRuntimeFailure
-        );
-        drop(plan);
-        assert_eq!(
-            demux
-                .write_playback_dvr_queue_bytes_for_test(95, &packet)
-                .unwrap_err()
-                .kind,
-            DemuxRuntimeErrorKind::QueueRuntimeFailure
-        );
-        assert_eq!(demux.dvr(95).unwrap().generation(), configured_generation);
     }
 
     #[test]
@@ -6770,12 +6734,11 @@ mod tests {
                     assert!(demux.next_filter_delivery_deadline().is_some());
                     match boundary {
                         1 | 2 => {
-                            let prepared = demux
-                                .prepare_detach_dvr_filter_from_typed_request(
-                                    DvrFilterLinkRequest::new(75, 74),
-                                )
+                            demux
+                                .detach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(
+                                    75, 74,
+                                ))
                                 .unwrap();
-                            demux.commit_prepared_dvr_filter_relation(prepared).unwrap();
                             if boundary == 2 {
                                 demux.stop_dvr_runtime(75).unwrap();
                                 demux.flush_dvr_runtime(75).unwrap();
@@ -6837,6 +6800,110 @@ mod tests {
                         "layers={layers} playback={playback:?} boundary={boundary}"
                     );
                     assert_eq!(snapshot.delivery_not_before.is_none(), discarded);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dvr_relation_and_flush_keep_post_boundary_record_notifications() {
+        let packets = delayed_record_index_packets();
+        for layers in [0, 2] {
+            for playback in [None, Some(87)] {
+                for move_to_second_dvr in [false, true] {
+                    let mut demux = record_output_test_demux(
+                        layers,
+                        playback,
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_NONE,
+                        0,
+                    );
+                    demux
+                        .register_dvr(DemuxRuntime::open_dvr_runtime(
+                            76,
+                            1,
+                            DvrKind::Record,
+                            8192,
+                            true,
+                        ))
+                        .unwrap();
+                    demux.configure_dvr_runtime(76).unwrap();
+                    demux
+                        .set_filter_delay_hint(74, FilterDelayHint::DataSizeDelayBytes(376))
+                        .unwrap();
+                    let indexes = |events: Vec<PipelineGeneratedEvent>| -> Vec<_> {
+                        events
+                            .into_iter()
+                            .filter_map(|event| match event {
+                                PipelineGeneratedEvent::RecordIndex {
+                                    filter_id: 74,
+                                    data,
+                                } => Some((data.byte_number, data.pts)),
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                    assert!(indexes(feed_test_input(&mut demux, playback, &packets[0])).is_empty());
+                    demux.stop_dvr_runtime(75).unwrap();
+                    let initial = demux
+                        .execute_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(75))
+                        .unwrap();
+                    assert_eq!(initial.runtime_state_result, Ok(()));
+                    assert_eq!(initial.record_index_reset, Ok(true));
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                        Vec::<u8>::new()
+                    );
+
+                    let current = if move_to_second_dvr {
+                        demux
+                            .detach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(75, 74))
+                            .unwrap();
+                        demux
+                            .attach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(76, 74))
+                            .unwrap();
+                        76
+                    } else {
+                        75
+                    };
+                    let other = if current == 75 { 76 } else { 75 };
+                    demux.start_dvr_runtime(current).unwrap();
+                    assert!(indexes(feed_test_input(&mut demux, playback, &packets[1])).is_empty());
+                    // 重複attach・非ownerのdetach・attach拒否は現在の通知を消さない。
+                    demux
+                        .attach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(
+                            current, 74,
+                        ))
+                        .unwrap();
+                    demux
+                        .detach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(other, 74))
+                        .unwrap();
+                    assert!(demux
+                        .attach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(other, 74))
+                        .is_err());
+                    // 関係のない旧DVRへの現在のflushでも消さない。
+                    let result = demux
+                        .execute_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(other))
+                        .unwrap();
+                    assert_eq!(result.record_index_reset, Ok(true));
+                    assert!(demux
+                        .dvr(current)
+                        .unwrap()
+                        .attached_record_filters()
+                        .contains(&74));
+                    assert!(demux
+                        .dvr(other)
+                        .unwrap()
+                        .attached_record_filters()
+                        .is_empty());
+                    assert_eq!(
+                        indexes(feed_test_input(&mut demux, playback, &packets[2])),
+                        vec![(188, 96_006), (376, 102_012)]
+                    );
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(current).unwrap(),
+                        packets[1..3].concat()
+                    );
                 }
             }
         }

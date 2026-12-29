@@ -393,12 +393,9 @@ impl DvrQueueCleanupReport {
     }
 }
 
-/// QueueEpochProtocol が発行する opaque な call-local DVR cleanup plan。
-///
-/// queue epoch と drain transaction は Demux 内部に閉じたまま、service 側の
-/// QueueCleanupUseCase が各 phase の呼び出し順序と結果集約を所有する。
+/// QueueEpochProtocol が発行する Demux 内部の call-local DVR cleanup plan。
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-pub struct DvrQueueCleanupPlan {
+struct DvrQueueCleanupPlan {
     dvr_id: i32,
     kind: DvrKind,
     next_playback_generation: Option<u64>,
@@ -407,15 +404,9 @@ pub struct DvrQueueCleanupPlan {
     drain: QueueEpochDrainTxn,
 }
 
-impl DvrQueueCleanupPlan {
-    pub const fn kind(&self) -> DvrKind {
-        self.kind
-    }
-}
-
 /// queue epoch commit 済みであることを示す one-shot cleanup token。
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-pub struct CommittedDvrQueueCleanup {
+struct CommittedDvrQueueCleanup {
     dvr_id: i32,
     kind: DvrKind,
     next_playback_generation: Option<u64>,
@@ -425,9 +416,18 @@ pub struct CommittedDvrQueueCleanup {
 }
 
 impl CommittedDvrQueueCleanup {
-    pub const fn is_playback(&self) -> bool {
+    const fn is_playback(&self) -> bool {
         matches!(self.kind, DvrKind::Playback)
     }
+}
+
+/// DVR cleanup の各 Demux phase の観測結果。再使用可能な変更権限ではない。
+pub struct DvrQueueCleanupDemuxOutcome {
+    pub kind: DvrKind,
+    pub runtime_state_result: Result<(), DemuxRuntimeError>,
+    pub playback_pipeline_reset: bool,
+    pub playback_pcr_invalidated: bool,
+    pub record_index_reset: Result<bool, DemuxRuntimeError>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -863,7 +863,7 @@ enum RecordDvrFilterRelationOperation {
 
 #[derive(Debug)]
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-pub struct PreparedDvrFilterRelation {
+struct PreparedDvrFilterRelation {
     dvr_id: i32,
     filter_id: i32,
     operation: RecordDvrFilterRelationOperation,
@@ -1712,12 +1712,10 @@ impl DemuxRuntime {
             .map_err(|_| DemuxRuntimeError::pipeline_failed())?;
         self.close_filter_producer_gate(filter_id)?;
         for dvr_id in self.attached_record_dvr_ids_for_filter(filter_id) {
-            let result = self
-                .prepare_dvr_filter_relation(
-                    DvrFilterLinkRequest::new(dvr_id, filter_id),
-                    RecordDvrFilterRelationOperation::RemoveFilter,
-                )
-                .and_then(|prepared| self.commit_prepared_dvr_filter_relation(prepared));
+            let result = self.apply_dvr_filter_relation(
+                DvrFilterLinkRequest::new(dvr_id, filter_id),
+                RecordDvrFilterRelationOperation::RemoveFilter,
+            );
             if let Err(error) = result {
                 self.quarantine_filter_runtime(filter_id);
                 return Err(error);
@@ -3015,18 +3013,23 @@ impl DemuxRuntime {
         dvr_id: i32,
         filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
-        let prepared = self.prepare_dvr_filter_relation(
-            DvrFilterLinkRequest::new(dvr_id, filter_id),
-            RecordDvrFilterRelationOperation::Attach,
-        )?;
-        self.commit_prepared_dvr_filter_relation(prepared)
+        self.attach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(dvr_id, filter_id))
     }
 
-    pub fn prepare_attach_dvr_filter_from_typed_request(
+    pub fn attach_dvr_filter_from_typed_request(
         &mut self,
         request: DvrFilterLinkRequest,
-    ) -> Result<PreparedDvrFilterRelation, DemuxRuntimeError> {
-        self.prepare_dvr_filter_relation(request, RecordDvrFilterRelationOperation::Attach)
+    ) -> Result<(), DemuxRuntimeError> {
+        self.apply_dvr_filter_relation(request, RecordDvrFilterRelationOperation::Attach)
+    }
+
+    fn apply_dvr_filter_relation(
+        &mut self,
+        request: DvrFilterLinkRequest,
+        operation: RecordDvrFilterRelationOperation,
+    ) -> Result<(), DemuxRuntimeError> {
+        let prepared = self.prepare_dvr_filter_relation(request, operation)?;
+        self.commit_prepared_dvr_filter_relation(prepared)
     }
 
     fn prepare_dvr_filter_relation(
@@ -3129,21 +3132,17 @@ impl DemuxRuntime {
         dvr_id: i32,
         filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
-        let prepared = self.prepare_dvr_filter_relation(
-            DvrFilterLinkRequest::new(dvr_id, filter_id),
-            RecordDvrFilterRelationOperation::Detach,
-        )?;
-        self.commit_prepared_dvr_filter_relation(prepared)
+        self.detach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(dvr_id, filter_id))
     }
 
-    pub fn prepare_detach_dvr_filter_from_typed_request(
+    pub fn detach_dvr_filter_from_typed_request(
         &mut self,
         request: DvrFilterLinkRequest,
-    ) -> Result<PreparedDvrFilterRelation, DemuxRuntimeError> {
-        self.prepare_dvr_filter_relation(request, RecordDvrFilterRelationOperation::Detach)
+    ) -> Result<(), DemuxRuntimeError> {
+        self.apply_dvr_filter_relation(request, RecordDvrFilterRelationOperation::Detach)
     }
 
-    pub fn commit_prepared_dvr_filter_relation(
+    fn commit_prepared_dvr_filter_relation(
         &mut self,
         prepared: PreparedDvrFilterRelation,
     ) -> Result<(), DemuxRuntimeError> {
@@ -3285,7 +3284,7 @@ impl DemuxRuntime {
         }
     }
 
-    pub fn prepare_dvr_queue_cleanup(
+    fn prepare_dvr_queue_cleanup(
         &mut self,
         request: DvrRuntimeOperationRequest,
     ) -> Result<DvrQueueCleanupPlan, DemuxRuntimeError> {
@@ -3368,7 +3367,7 @@ impl DemuxRuntime {
         }
     }
 
-    pub fn commit_dvr_queue_boundary_for_queue_cleanup(
+    fn commit_dvr_queue_boundary_for_queue_cleanup(
         &mut self,
         plan: DvrQueueCleanupPlan,
     ) -> Result<CommittedDvrQueueCleanup, DvrQueueCleanupCommitError> {
@@ -3424,7 +3423,7 @@ impl DemuxRuntime {
         })
     }
 
-    pub fn commit_dvr_runtime_state_for_queue_cleanup(
+    fn commit_dvr_runtime_state_for_queue_cleanup(
         &mut self,
         committed: &CommittedDvrQueueCleanup,
     ) -> Result<(), DemuxRuntimeError> {
@@ -3451,7 +3450,7 @@ impl DemuxRuntime {
         Ok(())
     }
 
-    pub fn reset_dvr_playback_pipeline_for_queue_cleanup(
+    fn reset_dvr_playback_pipeline_for_queue_cleanup(
         &mut self,
         committed: &CommittedDvrQueueCleanup,
     ) -> bool {
@@ -3467,7 +3466,7 @@ impl DemuxRuntime {
         true
     }
 
-    pub fn invalidate_dvr_playback_pcr_for_queue_cleanup(
+    fn invalidate_dvr_playback_pcr_for_queue_cleanup(
         &mut self,
         committed: &CommittedDvrQueueCleanup,
     ) -> bool {
@@ -3478,7 +3477,7 @@ impl DemuxRuntime {
         true
     }
 
-    pub fn reset_dvr_record_index_for_queue_cleanup(
+    fn reset_dvr_record_index_for_queue_cleanup(
         &mut self,
         committed: &CommittedDvrQueueCleanup,
     ) -> Result<bool, DemuxRuntimeError> {
@@ -3489,16 +3488,45 @@ impl DemuxRuntime {
         Ok(true)
     }
 
+    /// Demux 内の全 cleanup phase を同じ排他的借用の中で完結させる。
+    /// QueueCleanupUseCase は返された各 phase の結果と外部 residual の cleanup を集約する。
+    pub fn execute_dvr_queue_cleanup(
+        &mut self,
+        request: DvrRuntimeOperationRequest,
+    ) -> Result<DvrQueueCleanupDemuxOutcome, DvrQueueCleanupCommitError> {
+        let plan = self.prepare_dvr_queue_cleanup(request).map_err(|error| {
+            DvrQueueCleanupCommitError::new(DvrQueueCleanupStep::Prepare, error)
+        })?;
+        let committed = self.commit_dvr_queue_boundary_for_queue_cleanup(plan)?;
+        Ok(self.finish_committed_dvr_queue_cleanup(committed))
+    }
+
+    fn finish_committed_dvr_queue_cleanup(
+        &mut self,
+        committed: CommittedDvrQueueCleanup,
+    ) -> DvrQueueCleanupDemuxOutcome {
+        let runtime_state_result = self.commit_dvr_runtime_state_for_queue_cleanup(&committed);
+        let playback_pipeline_reset =
+            self.reset_dvr_playback_pipeline_for_queue_cleanup(&committed);
+        let playback_pcr_invalidated =
+            self.invalidate_dvr_playback_pcr_for_queue_cleanup(&committed);
+        let record_index_reset = self.reset_dvr_record_index_for_queue_cleanup(&committed);
+        DvrQueueCleanupDemuxOutcome {
+            kind: committed.kind,
+            runtime_state_result,
+            playback_pipeline_reset,
+            playback_pcr_invalidated,
+            record_index_reset,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn flush_dvr_runtime(&mut self, dvr_id: i32) -> Result<(), DemuxRuntimeError> {
-        let plan = self.prepare_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(dvr_id))?;
-        let committed = self
-            .commit_dvr_queue_boundary_for_queue_cleanup(plan)
+        let outcome = self
+            .execute_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(dvr_id))
             .map_err(DvrQueueCleanupCommitError::error)?;
-        self.commit_dvr_runtime_state_for_queue_cleanup(&committed)?;
-        self.reset_dvr_playback_pipeline_for_queue_cleanup(&committed);
-        self.invalidate_dvr_playback_pcr_for_queue_cleanup(&committed);
-        self.reset_dvr_record_index_for_queue_cleanup(&committed)?;
+        outcome.runtime_state_result?;
+        outcome.record_index_reset?;
         Ok(())
     }
 
@@ -5986,6 +6014,44 @@ impl DemuxRuntime {
 #[cfg(test)]
 mod record_output_boundary_tests {
     use super::*;
+
+    #[test]
+    fn dropped_dvr_cleanup_plan_fail_closes_the_existing_queue_epoch() {
+        let mut demux = DemuxRuntime::new(1, 1);
+        demux
+            .register_dvr(DemuxRuntime::open_dvr_runtime(
+                95,
+                1,
+                DvrKind::Playback,
+                8192,
+                true,
+            ))
+            .unwrap();
+        demux.configure_dvr_runtime(95).unwrap();
+        let configured_generation = demux.dvr(95).unwrap().generation();
+        // drain中なので入力はパケット解析まで到達しない。
+        let packet = [0x47; 188];
+        let plan = demux
+            .prepare_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(95))
+            .unwrap();
+
+        assert_eq!(
+            demux
+                .write_playback_dvr_queue_bytes_for_test(95, &packet)
+                .unwrap_err()
+                .kind,
+            DemuxRuntimeErrorKind::QueueRuntimeFailure
+        );
+        drop(plan);
+        assert_eq!(
+            demux
+                .write_playback_dvr_queue_bytes_for_test(95, &packet)
+                .unwrap_err()
+                .kind,
+            DemuxRuntimeErrorKind::QueueRuntimeFailure
+        );
+        assert_eq!(demux.dvr(95).unwrap().generation(), configured_generation);
+    }
 
     #[test]
     fn failed_record_with_inflight_producer_or_late_event_is_not_already_drained() {

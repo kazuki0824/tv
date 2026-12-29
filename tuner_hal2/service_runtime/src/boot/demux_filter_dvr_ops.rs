@@ -352,15 +352,14 @@ impl RecordDvrFilterRelationTxn {
 
     pub(crate) fn execute(self, demux: &mut DemuxRuntime) -> Result<(), DemuxRuntimeError> {
         let request = DvrFilterLinkRequest::new(self.dvr_id.0, self.filter_id.0);
-        let prepared = match self.mutation {
+        match self.mutation {
             RecordDvrFilterRelationMutation::Attach => {
-                demux.prepare_attach_dvr_filter_from_typed_request(request)?
+                demux.attach_dvr_filter_from_typed_request(request)
             }
             RecordDvrFilterRelationMutation::Detach => {
-                demux.prepare_detach_dvr_filter_from_typed_request(request)?
+                demux.detach_dvr_filter_from_typed_request(request)
             }
-        };
-        demux.commit_prepared_dvr_filter_relation(prepared)
+        }
     }
 }
 

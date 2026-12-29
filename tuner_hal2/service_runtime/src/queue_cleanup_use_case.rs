@@ -226,12 +226,15 @@ fn execute_dvr_demux_cleanup_protocol(
     dvr_id: i32,
 ) -> (DvrQueueCleanupReport, DvrDemuxCleanupResult) {
     let mut report = DvrQueueCleanupReport::new(dvr_id);
-    let plan = match demux.prepare_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(dvr_id)) {
-        Ok(plan) => {
+    let outcome = match demux.execute_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(dvr_id)) {
+        Ok(outcome) => {
             report.succeeded(DvrQueueCleanupStep::Prepare);
-            plan
+            report.succeeded(DvrQueueCleanupStep::QueueClear);
+            report.succeeded(DvrQueueCleanupStep::QueueEpochCommit);
+            outcome
         }
-        Err(error) => {
+        Err(error) if error.failed_step() == DvrQueueCleanupStep::Prepare => {
+            let error = error.error();
             report.failed(DvrQueueCleanupStep::Prepare, error.kind);
             skip_dvr_queue_cleanup_steps(
                 &mut report,
@@ -263,16 +266,8 @@ fn execute_dvr_demux_cleanup_protocol(
             report.finish(outcome);
             return (report, Err(error));
         }
-    };
-    let kind = plan.kind();
-
-    let committed = match demux.commit_dvr_queue_boundary_for_queue_cleanup(plan) {
-        Ok(committed) => {
-            report.succeeded(DvrQueueCleanupStep::QueueClear);
-            report.succeeded(DvrQueueCleanupStep::QueueEpochCommit);
-            committed
-        }
         Err(error) => {
+            report.succeeded(DvrQueueCleanupStep::Prepare);
             record_dvr_queue_boundary_failure(&mut report, error);
             report.finish(DvrQueueCleanupOutcome::Isolated {
                 failed_step: error.failed_step(),
@@ -281,19 +276,15 @@ fn execute_dvr_demux_cleanup_protocol(
         }
     };
 
-    let runtime_state_result = demux.commit_dvr_runtime_state_for_queue_cleanup(&committed);
-    let playback_pipeline_reset = demux.reset_dvr_playback_pipeline_for_queue_cleanup(&committed);
-    let playback_pcr_invalidated = demux.invalidate_dvr_playback_pcr_for_queue_cleanup(&committed);
-    let record_index_reset = demux.reset_dvr_record_index_for_queue_cleanup(&committed);
     let first_failure = record_dvr_post_commit_demux_results(
         &mut report,
-        runtime_state_result,
-        playback_pipeline_reset,
-        playback_pcr_invalidated,
-        record_index_reset,
+        outcome.runtime_state_result,
+        outcome.playback_pipeline_reset,
+        outcome.playback_pcr_invalidated,
+        outcome.record_index_reset,
     );
 
-    (report, Ok((kind, first_failure)))
+    (report, Ok((outcome.kind, first_failure)))
 }
 
 fn record_dvr_queue_boundary_failure(
