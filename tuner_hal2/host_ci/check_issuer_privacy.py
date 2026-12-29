@@ -81,7 +81,7 @@ mod issuer_privacy_probe {
 
     fn forbidden_admission() {
         let _ = FilterCallbackAdmission {
-            delivery_generation: 1, start_id: Some(1), order: 1, revision: 0,
+            delivery_generation: 1, start_id: Some(1), order: 1, revision: 0, media_terminal: None,
             // cargo check --tests による型検査専用で、関数は実行されない。
             inner: unreachable!(),
         };
@@ -105,7 +105,7 @@ mod issuer_privacy_probe {
 
     fn forbidden_permit() {
         let _ = FilterCallbackPermit {
-            delivery_generation: 1, start_id: Some(1), order: 1, revision: 0,
+            delivery_generation: 1, start_id: Some(1), order: 1, revision: 0, media_terminal: None,
             // cargo check --tests による型検査専用で、関数は実行されない。
             kind: unreachable!(), started: true, committed: false,
             // cargo check --tests による型検査専用で、関数は実行されない。
@@ -247,10 +247,10 @@ def main():
         ),
         "demux": (
             "demux", DEMUX_PROBE, {
-                "FilterCallbackAdmission": {"inner", "delivery_generation", "start_id", "order", "revision"},
+                "FilterCallbackAdmission": {"inner", "delivery_generation", "start_id", "order", "revision", "media_terminal"},
                 "FilterCallbackOrder": {"key", "filter_id", "event"},
                 "FilterCallbackStart": {"gate", "generation", "sequence", "revision", "filter_id", "start_id"},
-                "FilterCallbackPermit": {"inner", "delivery_generation", "start_id", "order", "revision", "kind", "started", "committed"},
+                "FilterCallbackPermit": {"inner", "delivery_generation", "start_id", "order", "revision", "kind", "started", "committed", "media_terminal"},
             },
         ),
     }
