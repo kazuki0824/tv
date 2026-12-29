@@ -111,9 +111,11 @@ impl LnbControlTxn<'_> {
         candidate.voltage = validate_voltage_for_profile(entry.profile, request)?;
         // 公開0Vが受理される場合は最後の物理OFFとなる。既に論理解放された
         // peerのreaderも給電を失うため、close/固定給電OFFと同様に回収を待つ。
+        // 固定需要がある場合は既存のレール契約で拒否されるため、FD寿命の照会は不要。
         if public_voltage
             && candidate.voltage == maleicacid_tuner_hal2_lnb::LnbVoltage::None
             && entry.profile != crate::registry::LnbRegistryProfile::NoPower
+            && !self.runtime.registry().lnb_has_fixed_power_demand(lnb_key)
             && self
                 .runtime
                 .registry()

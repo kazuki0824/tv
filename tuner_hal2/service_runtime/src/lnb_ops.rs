@@ -2193,8 +2193,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 service
                     .lnb_control_txn()
                     .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))?;
-                let worker =
-                    control.retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())?;
+                let worker = control
+                    .retain_worker_for_test(|| Ok(std::fs::File::open("/dev/null").unwrap()))?;
                 service
                     .registry_mut_for_test()
                     .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), b)?;
@@ -2242,6 +2242,149 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     #[cfg(feature = "test-px4-session")]
+    fn lnb_off_checks_do_not_wait_for_physical_worker_open() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for fixed in [false, true] {
+                let mut service = distinct_nodes_on_shared_rail(profile);
+                let a = LnbRuntimeId(10001);
+                let b = LnbRuntimeId(10002);
+                let c = LnbRuntimeId(10003);
+                let frontend = FrontendRuntimeId(2);
+                // Bの固定給電もAのcontrol FDで行われ、B自身はまだopenしていない。
+                let prepared = if fixed {
+                    service
+                        .registry_mut_for_test()
+                        .retain_frontend_fixed_power_lease(frontend, b)
+                        .unwrap();
+                    service.lnb_control_txn().prepare_internal_fixed_15v(b)
+                } else {
+                    service
+                        .lnb_control_txn()
+                        .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
+                }
+                .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                let active_fd = service
+                    .registry()
+                    .frontend_runtime(frontend)
+                    .unwrap()
+                    .frontend_control_fd();
+                let authority = service.registry().lnb_physical_io_authority(a).unwrap();
+                let other_authority = service.registry().lnb_physical_io_authority(c).unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let (opening, entered) = mpsc::channel();
+                let (release, continue_open) = mpsc::channel();
+                let worker = std::thread::spawn(move || {
+                    let worker = active_fd
+                        .retain_worker_for_test(|| {
+                            opening.send(()).unwrap();
+                            continue_open.recv().unwrap();
+                            Ok(std::fs::File::open("/dev/null").unwrap())
+                        })
+                        .unwrap();
+                    drop(worker);
+                    assert!(!active_fd.has_active_worker().unwrap());
+                });
+                entered.recv_timeout(Duration::from_secs(2)).unwrap();
+                let (finished, completed) = mpsc::channel();
+                let check_runtime = Arc::clone(&runtime);
+                let check = std::thread::spawn(move || {
+                    authority
+                        .execute(|_| {
+                            let mut guard = check_runtime.lock().unwrap();
+                            for id in [a, b] {
+                                let off = guard
+                                    .lnb_control_txn()
+                                    .prepare_voltage(id.0, LnbVoltageRequest::None);
+                                assert!(matches!(off, Err(HalError::InvalidState { .. })));
+                            }
+                            assert_eq!(
+                                guard.registry().lnb_committed_rail_voltage(a),
+                                Some(LnbVoltage::Voltage15V)
+                            );
+                            if !fixed {
+                                for reason in [
+                                    LnbLifecycleReason::PublicClose,
+                                    LnbLifecycleReason::OwnerLoss,
+                                ] {
+                                    assert!(matches!(
+                                        guard
+                                            .lnb_mutation_context()
+                                            .prepare_lnb_lifecycle_close(a, reason),
+                                        Err(HalError::InvalidState { .. })
+                                    ));
+                                }
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                    other_authority
+                        .execute(|_| {
+                            let mut guard = check_runtime.lock().unwrap();
+                            let other_off = guard
+                                .lnb_control_txn()
+                                .prepare_voltage(c.0, LnbVoltageRequest::None)?;
+                            guard.lnb_control_txn().finish(
+                                other_off.complete_for_test(LnbBackendApplyOutcome::Applied),
+                            )
+                        })
+                        .unwrap();
+                    if fixed {
+                        assert!(matches!(
+                            FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                                &check_runtime,
+                                frontend,
+                                0,
+                            ),
+                            Err(HalError::CleanupFailed { .. })
+                        ));
+                        assert_eq!(
+                            check_runtime
+                                .lock()
+                                .unwrap()
+                                .registry()
+                                .frontend_fixed_power_lnb(frontend),
+                            Some(b)
+                        );
+                    }
+                    // 固定OFFを先に確認したので、ここでは公開需要を追加してよい。
+                    authority
+                        .execute(|_| {
+                            let mut guard = check_runtime.lock().unwrap();
+                            let nonzero = guard
+                                .lnb_control_txn()
+                                .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)?;
+                            guard
+                                .lnb_control_txn()
+                                .finish(nonzero.complete_for_test(LnbBackendApplyOutcome::Applied))
+                        })
+                        .unwrap();
+                    finished.send(()).unwrap();
+                });
+                // 完了通知が先でなければ、service lock内でopenの完了を待っている。
+                // 旧実装でも試験プロセスを残さず回収してから失敗を報告する。
+                let completed_before_open = completed.recv_timeout(Duration::from_secs(2));
+                release.send(()).unwrap();
+                worker.join().unwrap();
+                check.join().unwrap();
+                completed_before_open.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "test-px4-session")]
     fn last_fixed_power_off_checks_every_rail_control_fd_but_not_other_boards() {
         use crate::frontend_ops::FrontendTuneScanTxn;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
@@ -2273,7 +2416,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .unwrap()
                     .frontend_control_fd();
                 let retained = active_fd
-                    .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
+                    .retain_worker_for_test(|| Ok(std::fs::File::open("/dev/null").unwrap()))
                     .unwrap();
                 let runtime = Arc::new(Mutex::new(service));
                 let result = FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(

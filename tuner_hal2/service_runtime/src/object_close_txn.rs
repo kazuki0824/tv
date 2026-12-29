@@ -6264,7 +6264,7 @@ mod frontend_root_reopen_tests {
                 .frontend_control_fd();
             #[cfg(feature = "test-px4-session")]
             let retained = fd
-                .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
+                .retain_worker_for_test(|| Ok(std::fs::File::open("/dev/null").unwrap()))
                 .unwrap();
             let runtime = Arc::new(Mutex::new(service));
             let (completion, result) = execute_lnb_close_attempt(&runtime, &object, true);
@@ -6379,7 +6379,7 @@ mod frontend_root_reopen_tests {
                 .frontend_control_fd();
             #[cfg(feature = "test-px4-session")]
             let peer_fd = shared_fd
-                .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
+                .retain_worker_for_test(|| Ok(std::fs::File::open("/dev/null").unwrap()))
                 .unwrap();
             #[cfg(feature = "test-px4-session")]
             {

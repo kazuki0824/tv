@@ -118,10 +118,13 @@ impl FrontendControlFd {
         Ok(worker)
     }
 
-    /// host試験で物理openだけを置き換え、実際の共有FDのworker寿命を保持する。
+    /// host試験で物理openだけを置き換え、実際の共有FDのmutex境界とworker寿命を保持する。
     #[cfg(feature = "test-px4-session")]
-    pub fn retain_worker_for_test(&self, file: File) -> Result<impl core::fmt::Debug, HalError> {
-        self.open_worker(|| Ok(file))
+    pub fn retain_worker_for_test(
+        &self,
+        open: impl FnOnce() -> Result<File, HalError>,
+    ) -> Result<impl core::fmt::Debug, HalError> {
+        self.open_worker(open)
     }
 
     /// host試験で最初の物理給電成功だけを置き換え、正規のFD保持を検証する。
@@ -136,7 +139,13 @@ impl FrontendControlFd {
     }
 
     pub fn has_active_worker(&self) -> Result<bool, HalError> {
-        Ok(self.lock()?.worker.upgrade().is_some())
+        // service lock内からも照会する。物理open中のFDは使用中として扱い、
+        // 機器I/Oの完了を待たない。空いている場合は従来のworker/reader寿命を照合する。
+        Ok(self
+            .0
+            .try_lock()
+            .map_err(HalError::LockPoisoned)?
+            .map_or(true, |state| state.worker.upgrade().is_some()))
     }
 
     /// 同一control FDの給電用参照の有無だけを返す。電圧の確定値は管理しない。
@@ -1084,7 +1093,7 @@ pub struct FrontendBackendLnbApplyPlan {
     backend: FrontendBackendKind,
     device_path: FrontendDevicePath,
     voltage: FrontendLnbVoltage,
-    control_fd: Option<FrontendControlFd>,
+    control_fd: FrontendControlFd,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1100,19 +1109,15 @@ impl FrontendBackendLnbApplyPlan {
         backend: FrontendBackendKind,
         device_path: FrontendDevicePath,
         voltage: FrontendLnbVoltage,
+        control_fd: FrontendControlFd,
     ) -> Self {
         Self {
             frontend_id,
             backend,
             device_path,
             voltage,
-            control_fd: None,
+            control_fd,
         }
-    }
-
-    pub fn with_frontend_control_fd(mut self, control_fd: Option<FrontendControlFd>) -> Self {
-        self.control_fd = control_fd;
-        self
     }
 }
 
@@ -1178,13 +1183,7 @@ pub fn apply_frontend_backend_lnb_voltage_classified(
         if let Err(error) = px4_lnb_voltage_value(plan.voltage) {
             return FrontendBackendLnbApplyOutcome::Rejected(error);
         }
-        let Some(control_fd) = &plan.control_fd else {
-            return FrontendBackendLnbApplyOutcome::Rejected(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "PX4 LNB requires shared control FD",
-            ));
-        };
-        return control_fd.apply_voltage(
+        return plan.control_fd.apply_voltage(
             plan.backend,
             plan.voltage,
             || open_rw(&plan.device_path),
@@ -1201,13 +1200,7 @@ pub fn apply_frontend_backend_lnb_voltage_classified(
         Ok(mode) => mode,
         Err(error) => return FrontendBackendLnbApplyOutcome::Rejected(error),
     };
-    let Some(control_fd) = &plan.control_fd else {
-        return FrontendBackendLnbApplyOutcome::Rejected(HalError::internal(
-            HalInternalKind::InvariantViolation,
-            "DVB LNB requires shared control FD",
-        ));
-    };
-    control_fd.apply_voltage(
+    plan.control_fd.apply_voltage(
         plan.backend,
         plan.voltage,
         || open_rw(&plan.device_path),
@@ -1862,8 +1855,8 @@ mod tests {
                 FrontendBackendKind::LinuxDvb,
                 FrontendDevicePath::new("/dev/null"),
                 voltage,
+                control.clone(),
             )
-            .with_frontend_control_fd(Some(control.clone()))
         };
         let repeated = plan(voltage);
         // /dev/nullでのFE_SET_VOLTAGE拒否により、公開計画が再適用を省かないことを確認する。
@@ -1952,8 +1945,8 @@ mod tests {
             FrontendBackendKind::Px4CharDevice,
             FrontendDevicePath::new("/dev/null"),
             FrontendLnbVoltage::Voltage15V,
-        )
-        .with_frontend_control_fd(Some(control.clone()));
+            control.clone(),
+        );
         assert!(matches!(
             apply_frontend_backend_lnb_voltage_classified(&lnb_plan),
             FrontendBackendLnbApplyOutcome::Indeterminate(HalError::IoctlFailed {

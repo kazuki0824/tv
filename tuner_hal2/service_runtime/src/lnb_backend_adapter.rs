@@ -1,4 +1,6 @@
-use maleicacid_tuner_hal2_common::{FrontendBackendKind, FrontendDevicePath};
+use maleicacid_tuner_hal2_common::{
+    FrontendBackendKind, FrontendDevicePath, HalError, HalInternalKind,
+};
 use maleicacid_tuner_hal2_device::{
     apply_frontend_backend_lnb_voltage_classified, FrontendBackendLnbApplyOutcome,
     FrontendBackendLnbApplyPlan, FrontendControlFd, FrontendLnbVoltage,
@@ -104,30 +106,34 @@ impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
             // RETUNEを上書きし得る。既存のレール確定値とcanonical FDの保持を同時に確認する。
             // 確定値は今回の準備済み適用にだけ使用し、同じadapterで再利用しない。
             let confirmed = self.snapshot.confirmed_rail_voltage.take();
-            let retained = if frontend.backend == FrontendBackendKind::LinuxDvb
-                && state.voltage != LnbVoltage::None
-                && confirmed == Some(state.voltage)
-            {
-                frontend
-                    .control_fd
-                    .as_ref()
-                    .map_or(Ok(false), FrontendControlFd::has_retained_power)
-            } else {
-                Ok(false)
-            };
-            let outcome = match retained {
-                Ok(true) => FrontendBackendLnbApplyOutcome::Applied,
-                Err(error) => FrontendBackendLnbApplyOutcome::Rejected(error),
-                Ok(false) => {
-                    let plan = FrontendBackendLnbApplyPlan::new(
-                        frontend.frontend_id.0,
-                        frontend.backend,
-                        FrontendDevicePath::new(frontend.device_path.clone()),
-                        device_voltage(state.voltage),
-                    )
-                    .with_frontend_control_fd(frontend.control_fd.clone());
-                    apply_frontend_backend_lnb_voltage_classified(&plan)
+            let outcome = if let Some(control_fd) = &frontend.control_fd {
+                let retained = if frontend.backend == FrontendBackendKind::LinuxDvb
+                    && state.voltage != LnbVoltage::None
+                    && confirmed == Some(state.voltage)
+                {
+                    control_fd.has_retained_power()
+                } else {
+                    Ok(false)
+                };
+                match retained {
+                    Ok(true) => FrontendBackendLnbApplyOutcome::Applied,
+                    Err(error) => FrontendBackendLnbApplyOutcome::Rejected(error),
+                    Ok(false) => {
+                        let plan = FrontendBackendLnbApplyPlan::new(
+                            frontend.frontend_id.0,
+                            frontend.backend,
+                            FrontendDevicePath::new(frontend.device_path.clone()),
+                            device_voltage(state.voltage),
+                            control_fd.clone(),
+                        );
+                        apply_frontend_backend_lnb_voltage_classified(&plan)
+                    }
                 }
+            } else {
+                FrontendBackendLnbApplyOutcome::Rejected(HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "LNB voltage application requires shared control FD",
+                ))
             };
             match outcome {
                 FrontendBackendLnbApplyOutcome::Applied => {}
@@ -199,6 +205,45 @@ mod tests {
     use super::*;
     use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
     use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+
+    #[test]
+    fn missing_control_fd_is_rejected_before_voltage_plan_construction() {
+        let id = LnbRuntimeId(10001);
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::NoPower,
+        ] {
+            let service = runtime_with_lnb(profile);
+            let authority = service.registry().lnb_physical_io_authority(id).unwrap();
+            authority
+                .execute(|permit| {
+                    let mut snapshot =
+                        ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap();
+                    snapshot.frontend.control_fd = None;
+                    let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit);
+                    let state = LnbElectricalState::safe();
+                    let outcome = adapter.apply_lnb_state(id.0, state);
+                    let diagnostic = adapter.take_failure_diagnostic();
+                    if profile == LnbRegistryProfile::NoPower {
+                        assert_eq!(outcome, LnbBackendApplyOutcome::Applied);
+                        assert!(diagnostic.is_none());
+                    } else {
+                        assert_eq!(
+                            outcome,
+                            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
+                        );
+                        let record = diagnostic.unwrap();
+                        assert_eq!(record.lnb_id, id.0);
+                        assert_eq!(record.frontend_id, 1);
+                        assert_eq!(record.class, LnbBackendFailureClass::Rejected);
+                        assert!(matches!(record.error, HalError::Internal { .. }));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
 
     #[test]
     fn confirmed_voltage_is_only_reusable_for_one_adapter_application() {

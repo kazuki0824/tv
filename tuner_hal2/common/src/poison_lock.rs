@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RuntimeLockKind {
@@ -53,6 +53,18 @@ impl<T> PoisonTrackedMutex<T> {
             drop(error);
             self.record_poison()
         })
+    }
+
+    /// 物理I/O中などの取得待ちを避ける照会用。汚染はlockと同じ診断へ接続する。
+    pub fn try_lock(&self) -> Result<Option<MutexGuard<'_, T>>, LockPoisonDiagnostic> {
+        match self.inner.try_lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Poisoned(error)) => {
+                drop(error);
+                Err(self.record_poison())
+            }
+        }
     }
 
     pub fn wait<'a>(
