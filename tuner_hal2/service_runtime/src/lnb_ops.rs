@@ -2132,7 +2132,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         );
     }
 
-    #[cfg(feature = "test-px4-session")]
     fn distinct_nodes_on_shared_rail(profile: LnbRegistryProfile) -> TunerServiceRuntime {
         let mut service = runtime_with_lnb(profile);
         for (id, path, key) in [
