@@ -7165,10 +7165,8 @@ mod frontend_root_reopen_tests {
 
     #[test]
     fn safe_recovered_drop_does_not_block_other_lnb_voltage() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
-        use crate::registry::{
-            FrontendRuntimeId, LnbRegistryEntry, LnbRegistryProfile, LnbRuntimeId,
-        };
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
+        use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
         use crate::FrontendTuneScanTxn;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{
@@ -7181,29 +7179,14 @@ mod frontend_root_reopen_tests {
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
             for same_rail in [false, true] {
-                let mut service = runtime_with_lnb(profile);
+                let mut service = power_profile_pair_runtime_on_device(
+                    profile,
+                    "/dev/null",
+                    if same_rail { "test-lnb" } else { "other-lnb" },
+                );
                 let a = LnbRuntimeId(10001);
                 let b = LnbRuntimeId(10002);
                 let frontend = FrontendRuntimeId(1);
-                let mut other = service.registry().frontend(frontend).unwrap().clone();
-                other.id = FrontendRuntimeId(2);
-                service
-                    .registry_mut_for_test()
-                    .register_frontend(other)
-                    .unwrap();
-                service
-                    .registry_mut_for_test()
-                    .register_lnb(
-                        LnbRegistryEntry {
-                            id: b,
-
-                            name: Some(if same_rail { "test-lnb" } else { "other-lnb" }.into()),
-                            owner_frontend_id: FrontendRuntimeId(2),
-                            profile,
-                        },
-                        if same_rail { "test-lnb" } else { "other-lnb" }.into(),
-                    )
-                    .unwrap();
                 let object = service
                     .root_open_txn()
                     .open_lnb_root_object_for_id(

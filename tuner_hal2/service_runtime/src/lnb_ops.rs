@@ -714,30 +714,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 LnbVoltage::Voltage11V,
             ),
         ] {
-            let mut service = runtime_with_lnb(profile);
-            let mut peer = service
-                .registry()
-                .frontend(FrontendRuntimeId(1))
-                .unwrap()
-                .clone();
-            peer.id = FrontendRuntimeId(2);
-            service
-                .registry_mut_for_test()
-                .register_frontend(peer)
-                .unwrap();
-            service
-                .registry_mut_for_test()
-                .register_lnb(
-                    LnbRegistryEntry {
-                        id: LnbRuntimeId(10002),
-
-                        name: Some("test-lnb".into()),
-                        owner_frontend_id: FrontendRuntimeId(2),
-                        profile,
-                    },
-                    "test-lnb".into(),
-                )
-                .unwrap();
+            let mut service = shared_power_profile_runtime(profile);
             let ticket = service
                 .lnb_control_txn()
                 .prepare_voltage(10002, requested)
@@ -1472,30 +1449,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
         let lnb_id = LnbRuntimeId(10001);
         let other_lnb = LnbRuntimeId(10002);
-        let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
-        let mut other = service
-            .registry()
-            .frontend(FrontendRuntimeId(1))
-            .unwrap()
-            .clone();
-        other.id = FrontendRuntimeId(2);
-        service
-            .registry_mut_for_test()
-            .register_frontend(other)
-            .unwrap();
-        service
-            .registry_mut_for_test()
-            .register_lnb(
-                LnbRegistryEntry {
-                    id: other_lnb,
-
-                    name: Some("test-lnb".into()),
-                    owner_frontend_id: FrontendRuntimeId(2),
-                    profile: LnbRegistryProfile::Px4Device15VOnly,
-                },
-                "test-lnb".into(),
-            )
-            .unwrap();
+        let mut service = shared_power_profile_runtime(LnbRegistryProfile::Px4Device15VOnly);
         let prepared = service
             .lnb_control_txn()
             .prepare_voltage(other_lnb.0, LnbVoltageRequest::Voltage15V)
@@ -1813,32 +1767,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     fn earth_pt1_conflicting_voltage_is_rejected_only_on_the_same_rail() {
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
         for same_rail in [true, false] {
-            let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
-            let mut other = service
-                .registry()
-                .frontend(FrontendRuntimeId(1))
-                .unwrap()
-                .clone();
-            other.id = FrontendRuntimeId(2);
-            service
-                .registry_mut_for_test()
-                .register_frontend(other)
-                .unwrap();
+            let mut service = power_profile_pair_runtime_on_device(
+                LnbRegistryProfile::EarthPt1FixedLnb,
+                "/dev/null",
+                if same_rail { "test-lnb" } else { "another-lnb" },
+            );
             let original = LnbRuntimeId(10001);
             let other_lnb = LnbRuntimeId(10002);
-            service
-                .registry_mut_for_test()
-                .register_lnb(
-                    LnbRegistryEntry {
-                        id: other_lnb,
-
-                        name: Some(if same_rail { "test-lnb" } else { "another-lnb" }.into()),
-                        owner_frontend_id: FrontendRuntimeId(2),
-                        profile: LnbRegistryProfile::EarthPt1FixedLnb,
-                    },
-                    if same_rail { "test-lnb" } else { "another-lnb" }.into(),
-                )
-                .unwrap();
             let prepared = service
                 .lnb_control_txn()
                 .prepare_voltage(other_lnb.0, LnbVoltageRequest::Voltage11V)
@@ -1894,12 +1829,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     pub(crate) fn shared_power_profile_runtime(profile: LnbRegistryProfile) -> TunerServiceRuntime {
-        shared_power_profile_runtime_on_device(profile, "/dev/null")
+        power_profile_pair_runtime_on_device(profile, "/dev/null", "test-lnb")
     }
 
-    fn shared_power_profile_runtime_on_device(
+    pub(crate) fn power_profile_pair_runtime_on_device(
         profile: LnbRegistryProfile,
         device_path: &str,
+        second_rail_name: &str,
     ) -> TunerServiceRuntime {
         let mut service = runtime_with_lnb_on_device(profile, device_path);
         let mut other = service
@@ -1918,11 +1854,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 LnbRegistryEntry {
                     id: LnbRuntimeId(10002),
 
-                    name: Some("test-lnb".into()),
+                    name: Some(second_rail_name.into()),
                     owner_frontend_id: FrontendRuntimeId(2),
                     profile,
                 },
-                "test-lnb".into(),
+                second_rail_name.into(),
             )
             .unwrap();
         service
@@ -2035,7 +1971,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         ] {
             for (first, peer) in [(1, 2), (2, 1)] {
                 let mut service =
-                    shared_power_profile_runtime_on_device(profile, "/dev/null/missing");
+                    power_profile_pair_runtime_on_device(profile, "/dev/null/missing", "test-lnb");
                 let a = LnbRuntimeId(10000 + first);
                 let b = LnbRuntimeId(10000 + peer);
                 let frontend = FrontendRuntimeId(first);
@@ -2935,36 +2871,32 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     #[test]
     fn public_power_demand_is_scoped_to_the_existing_physical_rail() {
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
-        let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
-        let original = runtime
+        let profile = LnbRegistryProfile::Px4Device15VOnly;
+        let mut runtime = shared_power_profile_runtime(profile);
+        let mut frontend = runtime
             .registry()
             .frontend(FrontendRuntimeId(1))
             .unwrap()
             .clone();
-        for (id, name) in [(2, "test-lnb"), (3, "another-lnb")] {
-            let mut frontend = original.clone();
-            frontend.id = FrontendRuntimeId(id);
-            if id == 3 {
-                frontend.device_path = "/dev/px4video3".into();
-            }
-            runtime
-                .registry_mut_for_test()
-                .register_frontend(frontend)
-                .unwrap();
-            runtime
-                .registry_mut_for_test()
-                .register_lnb(
-                    LnbRegistryEntry {
-                        id: LnbRuntimeId(10000 + id),
+        frontend.id = FrontendRuntimeId(3);
+        frontend.device_path = "/dev/px4video3".into();
+        runtime
+            .registry_mut_for_test()
+            .register_frontend(frontend)
+            .unwrap();
+        runtime
+            .registry_mut_for_test()
+            .register_lnb(
+                LnbRegistryEntry {
+                    id: LnbRuntimeId(10003),
 
-                        name: Some(name.into()),
-                        owner_frontend_id: FrontendRuntimeId(id),
-                        profile: LnbRegistryProfile::Px4Device15VOnly,
-                    },
-                    name.into(),
-                )
-                .unwrap();
-        }
+                    name: Some("another-lnb".into()),
+                    owner_frontend_id: FrontendRuntimeId(3),
+                    profile,
+                },
+                "another-lnb".into(),
+            )
+            .unwrap();
         let prepared = runtime
             .lnb_control_txn()
             .prepare_voltage(10002, LnbVoltageRequest::Voltage15V)
