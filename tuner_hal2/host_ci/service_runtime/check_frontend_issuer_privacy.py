@@ -85,6 +85,16 @@ mod issuer_privacy_probe {
         );
     }
 
+    fn forbidden_verified_registration(
+        registry: &mut crate::registry::RuntimeRegistry,
+        frontend: crate::registry::FrontendRegistryEntry,
+        lnb: crate::registry::LnbRegistryEntry,
+        key: String,
+    ) {
+        let _ = registry.register_frontend_with_lnb(frontend, None);
+        let _ = registry.register_verified_lnb(lnb, key);
+    }
+
     fn forbidden_drop(table: &RuntimeObjectTable) {
         let _ = ObjectDomainCleanupCommand::new(
             table, AidlObjectKind::Lnb, AidlObjectId(1), AidlObjectGeneration(1),
@@ -181,7 +191,7 @@ def main():
             + result.stderr
         )
     result, errors = compile_probe(METHOD_PROBE)
-    expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new"]
+    expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "register_frontend_with_lnb", "register_verified_lnb"]
     actual_methods = sorted(
         match.group(1) for error in errors
         if (error.get("code") or {}).get("code") == "E0624"
