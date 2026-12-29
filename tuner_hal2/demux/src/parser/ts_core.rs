@@ -589,6 +589,10 @@ fn parse_pes_optional_fields(
             {
                 return None;
             }
+            // §2.5.3.6: 全ESの上限指定がないsystem headerは、種別不明でも
+            // 実際のES本文とは両立しない。任意のPES自身の上限欄の有無に依存させない。
+            // 本文のないPESだけからESの存在を確定しない。
+            requires_empty_payload |= applicable.is_none();
         }
     }
     (valid_pes_stuffing(&optional_header[cursor..])

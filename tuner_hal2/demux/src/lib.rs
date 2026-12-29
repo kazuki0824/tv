@@ -8702,18 +8702,62 @@ mod tests {
             }
         }
 
-        // 原streamの明示がない場合と、既知の音声/映像に分類できないstreamは
-        // 新しい要求の対象外。既存の構文/尺度検査は引き続き適用される。
-        for (stream_id, sequence, extension) in [
-            (0xe0, false, None),
-            (0xc0, false, None),
-            (0xfd, false, Some(0x10)),
-            (0xbd, true, None),
-            (0xfd, true, Some(0x40)),
-            (0xfd, true, None),
+        // 原streamの明示がない場合、同一PESのsystem headerに候補を要求しない。
+        for (stream_id, extension) in [
+            (0xe0, None),
+            (0xc0, None),
+            (0xfd, Some(0x10)),
+            (0xbd, None),
+            (0xfd, Some(0x40)),
+            (0xfd, None),
         ] {
-            let pes = system_header_pes(stream_id, &[], sequence, extension, None);
+            let pes = system_header_pes(stream_id, &[], false, extension, None);
             assert_shared_pes_validation_all_splits(&pes, false);
+        }
+    }
+
+    #[test]
+    fn mpeg2_ps_unknown_stream_payload_requires_system_header_candidate() {
+        let private = [0xbd, 0xc0, 8];
+        let extended = [0xb7, 0xc0, 0x40, 0xb6, 0xe0, 1];
+        let other = [0xc1, 0xc0, 1];
+        let mpeg1_empty_system = [
+            &[0, 0, 1, 0xba, 0x21, 0, 1, 0, 1, 0x80, 0, 3][..],
+            &[0, 0, 1, 0xbb, 0, 6, 0x80, 0, 3, 0, 0x20, 0xff],
+        ]
+        .concat();
+        let mpeg2_pack = [0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8];
+        for (stream_id, extension) in [(0xbd, None), (0xfd, Some(0x40)), (0xfd, None)] {
+            // 種別・ES番号を推定しない。任意のPES自身の上限欄なしでも指定が必要。
+            let missing = system_header_pes(stream_id, &[], true, extension, None);
+            assert_shared_pes_validation_all_splits(&missing, true);
+            for entry in [private.as_slice(), extended.as_slice(), other.as_slice()] {
+                let pes = system_header_pes(stream_id, &[entry], true, extension, None);
+                assert_shared_pes_validation_all_splits(&pes, false);
+            }
+
+            // system headerなし、原形式不明、MPEG-1由来では従来の結果を維持する。
+            for (pack, sequence) in [
+                (None, None),
+                (None, Some(0x80)),
+                (Some(mpeg2_pack.as_slice()), Some(0x80)),
+                (Some(mpeg1_empty_system.as_slice()), Some(0xc0)),
+            ] {
+                let pes = pes_with_pack_fields(stream_id, pack, sequence, None, extension);
+                assert_shared_pes_validation_all_splits(&pes, false);
+            }
+
+            // 空PESはES本文の存在を示さない。宣言終端で空と確定した場合は
+            // FMQとPTSを維持し、SC索引を生成しない。
+            let mut empty = missing;
+            let payload_offset = 9 + usize::from(empty[8]);
+            empty.truncate(payload_offset);
+            empty[4..6].copy_from_slice(&((payload_offset - 6) as u16).to_be_bytes());
+            for split in std::iter::once(None).chain((1..empty.len()).map(Some)) {
+                for prior in [false, true] {
+                    assert_shared_pes_validation(&empty, split, prior, false, false);
+                }
+            }
         }
     }
 
@@ -8937,9 +8981,9 @@ mod tests {
                 }
             }
 
-            // 空の指定と0byteの指定を混同しない。PES自身の上限欄がない場合は従来通り。
+            // 空の指定と0byteの指定を混同しない。任意欄がなくても本文があれば指定は必要。
             for (entries, field, invalid) in [
-                (vec![], None, false),
+                (vec![], None, true),
                 (vec![], Some([0x40, 0]), true),
                 (vec![], Some([0x60, 1]), true),
                 (vec![[0xbd, 0xc0, 0]], Some([0x40, 0]), false),
