@@ -2909,6 +2909,10 @@ mod raw_filter_event_projection_tests {
     #[test]
     fn projected_callback_start_id_is_armed_by_start_and_survives_stop() {
         let config = callback_test_pes_config();
+        let invalid = FilterConfig {
+            tpid: -1,
+            ..config.clone()
+        };
         let (mut runtime, demux_id, filter_id) =
             configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
         let runtime = Arc::new(Mutex::new(runtime));
@@ -2923,7 +2927,10 @@ mod raw_filter_event_projection_tests {
             service
                 .configure_filter_runtime_request(filter_id, config.clone())
                 .unwrap();
-            // configureの予約はstartまでは配送しない。
+            assert!(service
+                .configure_filter_runtime_request(filter_id, invalid.clone())
+                .is_err());
+            // 失敗した再設定は元の予約を保持する。configureの予約はstartまでは配送しない。
             assert!(service
                 .required_filter_callback_start_id(old_data)
                 .unwrap()
@@ -2939,6 +2946,9 @@ mod raw_filter_event_projection_tests {
         {
             let mut service = runtime.lock().unwrap();
             service.transact_stop_filter_runtime(filter_id).unwrap();
+            assert!(service
+                .configure_filter_runtime_request(filter_id, invalid)
+                .is_err());
             // 一度startした後のstopでは、未通知IDが保留データより後にならない。
             assert_eq!(
                 service
