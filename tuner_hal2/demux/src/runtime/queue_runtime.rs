@@ -980,8 +980,8 @@ impl GateData {
     }
 
     fn callback_allowed(&self, kind: CallbackKind) -> bool {
-        !self.callback_generation_blocked
-            && !(self.callback_length_blocked && kind == CallbackKind::Length)
+        !(self.callback_generation_blocked
+            || self.callback_length_blocked && kind == CallbackKind::Length)
     }
 
     fn current_callback(
