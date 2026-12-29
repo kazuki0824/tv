@@ -5808,7 +5808,10 @@ mod frontend_root_reopen_tests {
                 let prepared = service
                     .lnb_control_txn()
                     .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)?;
-                service.lnb_control_txn().finish(prepared.execute(&permit))
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.execute(&permit))
+                    .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
             });
             assert!(matches!(off, Err(HalError::Internal { .. })));
             let original = service

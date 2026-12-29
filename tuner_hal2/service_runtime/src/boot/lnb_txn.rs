@@ -6,9 +6,10 @@ use maleicacid_tuner_hal2_common::{
 };
 use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
 use maleicacid_tuner_hal2_lnb::{
-    LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbFailureKind,
-    LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntimeState,
-    LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose, PreparedLnbDiseqcCompletion,
+    LnbBackendApplyOutcome, LnbBackendOps, LnbCompletionFailure, LnbDiseqcMessage,
+    LnbElectricalState, LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbLifecycleReason,
+    LnbRuntimeState, LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose,
+    PreparedLnbDiseqcCompletion,
 };
 
 use self::lnb_backend_adapter::{
@@ -29,11 +30,36 @@ pub(crate) struct PreparedLnbDiseqc {
 }
 
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-
+#[derive(Debug)]
 pub(crate) struct ExecutedLnbDiseqc {
     lnb_key: LnbRuntimeId,
     completion: PreparedLnbDiseqcCompletion,
     outcome: LnbBackendApplyOutcome,
+}
+
+/// 完了先が拒否した場合だけ、診断を含む既知の結果と一回限りの票を返す。
+#[must_use = "拒否された完了票は発行元runtimeへ戻す必要があります"]
+#[derive(Debug)]
+pub(crate) enum LnbTxnCompletionFailure<T> {
+    Rejected { error: HalError, completed: T },
+    Failed(HalError),
+}
+
+impl<T> LnbTxnCompletionFailure<T> {
+    /// 呼出し側が発行元runtimeを保持する出口でのみHalErrorへ変換する。
+    pub(crate) fn into_issuer_failure(self) -> HalError {
+        match self {
+            Self::Rejected { error, completed } => {
+                // 発行元と同じruntime・物理gateを保持する呼出しでのみ到達する不整合。
+                drop(completed);
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    format!("issuing LNB runtime rejected its own completion: {error:?}"),
+                )
+            }
+            Self::Failed(error) => error,
+        }
+    }
 }
 
 impl PreparedLnbDiseqc {
@@ -59,7 +85,7 @@ pub(crate) struct PreparedLnbLifecycleClose {
 }
 
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-
+#[derive(Debug)]
 pub(crate) struct ExecutedLnbLifecycleClose {
     lnb_key: LnbRuntimeId,
     runtime_close: PreparedLnbClose,
@@ -170,11 +196,30 @@ impl<'a> LnbMutationContext<'a> {
     pub(crate) fn finish_lnb_diseqc(
         &mut self,
         executed: ExecutedLnbDiseqc,
-    ) -> Result<(), HalError> {
-        self.runtime
-            .registry_mut()
-            .finish_lnb_diseqc(executed.lnb_key, executed.completion, executed.outcome)
-            .map_err(map_lnb_failure)
+    ) -> Result<(), LnbTxnCompletionFailure<ExecutedLnbDiseqc>> {
+        let lnb_key = executed.lnb_key;
+        match self.runtime.registry_mut().finish_lnb_diseqc(
+            lnb_key,
+            executed.completion,
+            executed.outcome,
+        ) {
+            Ok(()) => Ok(()),
+            Err(LnbCompletionFailure::Failed(failure)) => {
+                Err(LnbTxnCompletionFailure::Failed(map_lnb_failure(failure)))
+            }
+            Err(LnbCompletionFailure::Rejected {
+                failure,
+                prepared,
+                outcome,
+            }) => Err(LnbTxnCompletionFailure::Rejected {
+                error: map_lnb_failure(failure),
+                completed: ExecutedLnbDiseqc {
+                    lnb_key,
+                    completion: prepared,
+                    outcome,
+                },
+            }),
+        }
     }
 
     pub(crate) fn open_lnb_for_public_id(&mut self, lnb_id: i32) -> Result<(), HalError> {
@@ -282,25 +327,51 @@ impl<'a> LnbMutationContext<'a> {
     pub(crate) fn finish_lnb_lifecycle_close(
         &mut self,
         executed: ExecutedLnbLifecycleClose,
-    ) -> Result<(), HalError> {
-        if let Some(record) = executed.failure_diagnostic.clone() {
+    ) -> Result<(), LnbTxnCompletionFailure<ExecutedLnbLifecycleClose>> {
+        let ExecutedLnbLifecycleClose {
+            lnb_key,
+            runtime_close,
+            backend_result,
+            failure_diagnostic,
+        } = executed;
+        let accepted = match self.runtime.registry_mut().finish_lnb_close(
+            lnb_key,
+            runtime_close,
+            backend_result,
+        ) {
+            Ok(()) => Ok(()),
+            Err(LnbCompletionFailure::Failed(failure)) => {
+                Err(LnbTxnCompletionFailure::Failed(map_lnb_failure(failure)))
+            }
+            Err(LnbCompletionFailure::Rejected {
+                failure,
+                prepared,
+                outcome,
+            }) => {
+                return Err(LnbTxnCompletionFailure::Rejected {
+                    error: map_lnb_failure(failure),
+                    completed: ExecutedLnbLifecycleClose {
+                        lnb_key,
+                        runtime_close: prepared,
+                        backend_result: outcome,
+                        failure_diagnostic,
+                    },
+                });
+            }
+        };
+        if let Some(record) = failure_diagnostic {
             self.runtime.record_lnb_backend_failure_diagnostic(record);
         }
-        self.runtime
-            .registry_mut()
-            .finish_lnb_close(
-                executed.lnb_key,
-                executed.runtime_close,
-                executed.backend_result,
-            )
-            .map_err(map_lnb_failure)?;
+        accepted?;
         // 既解放のcloseでも不一致のgateを成功扱いしない。
-        if let LnbBackendApplyOutcome::Rejected(kind) = executed.backend_result {
-            return Err(map_lnb_failure(LnbFailureRecord {
-                lnb_id: executed.lnb_key.0,
-                kind,
-                step: LnbFailureStep::ValidateState,
-            }));
+        if let LnbBackendApplyOutcome::Rejected(kind) = backend_result {
+            return Err(LnbTxnCompletionFailure::Failed(map_lnb_failure(
+                LnbFailureRecord {
+                    lnb_id: lnb_key.0,
+                    kind,
+                    step: LnbFailureStep::ValidateState,
+                },
+            )));
         }
         Ok(())
     }

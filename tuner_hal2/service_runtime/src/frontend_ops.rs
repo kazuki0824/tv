@@ -736,7 +736,10 @@ impl FrontendTuneScanTxn {
                 runtime.as_ref(),
                 "固定給電の完了処理中にservice runtimeのロックが汚染されました",
             )?;
-            let finish_result = guard.lnb_control_txn().finish(completed);
+            let finish_result = guard
+                .lnb_control_txn()
+                .finish(completed)
+                .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure);
             match finish_result {
                 Ok(()) => {
                     let reservation = guard
@@ -1065,6 +1068,7 @@ impl FrontendTuneScanTxn {
             )?
             .lnb_control_txn()
             .finish(completed)
+            .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
         })
     }
 

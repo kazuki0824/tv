@@ -1095,11 +1095,13 @@ impl RuntimeRegistry {
         id: LnbRuntimeId,
         prepared: PreparedLnbStateApply,
         outcome: LnbBackendApplyOutcome,
-    ) -> Result<LnbElectricalState, LnbFailureRecord> {
+    ) -> Result<
+        LnbElectricalState,
+        maleicacid_tuner_hal2_lnb::LnbCompletionFailure<PreparedLnbStateApply>,
+    > {
         self.lnb_registry
             .rails
             .finish_state_apply(id, prepared, outcome)
-            .map_err(maleicacid_tuner_hal2_lnb::LnbCompletionFailure::into_failure)
     }
 
     pub(crate) fn lnb_close_requires_backend_io(
@@ -1154,11 +1156,8 @@ impl RuntimeRegistry {
         id: LnbRuntimeId,
         prepared: PreparedLnbClose,
         outcome: LnbBackendApplyOutcome,
-    ) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry
-            .rails
-            .finish_close(id, prepared, outcome)
-            .map_err(maleicacid_tuner_hal2_lnb::LnbCompletionFailure::into_failure)
+    ) -> Result<(), maleicacid_tuner_hal2_lnb::LnbCompletionFailure<PreparedLnbClose>> {
+        self.lnb_registry.rails.finish_close(id, prepared, outcome)
     }
 
     pub(crate) fn reopen_lnb(&mut self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
@@ -1198,11 +1197,9 @@ impl RuntimeRegistry {
         id: LnbRuntimeId,
         prepared: PreparedLnbDiseqcCompletion,
         outcome: LnbBackendApplyOutcome,
-    ) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry
-            .rails
-            .finish_diseqc(id, prepared, outcome)
-            .map_err(maleicacid_tuner_hal2_lnb::LnbCompletionFailure::into_failure)
+    ) -> Result<(), maleicacid_tuner_hal2_lnb::LnbCompletionFailure<PreparedLnbDiseqcCompletion>>
+    {
+        self.lnb_registry.rails.finish_diseqc(id, prepared, outcome)
     }
 
     pub(crate) fn lnb_physical_key(&self, id: LnbRuntimeId) -> Option<&str> {

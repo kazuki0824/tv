@@ -296,8 +296,182 @@ mod tests {
         }
         service
             .lnb_control_txn()
-            .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))?;
+            .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
         Ok(control)
+    }
+
+    #[test]
+    fn completed_lnb_io_returns_to_issuing_service_with_its_failure_diagnostic() {
+        use crate::boot::lnb_txn::LnbTxnCompletionFailure;
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb_on_device;
+        use crate::StartupDiagnosticRecord;
+        use maleicacid_tuner_hal2_lnb::{LnbLifecycleReason, LnbRuntimeState};
+
+        #[derive(Clone, Copy)]
+        enum Operation {
+            Public15,
+            PublicOff,
+            FixedOff,
+            Close(LnbLifecycleReason),
+        }
+
+        let id = LnbRuntimeId(10001);
+        let frontend = FrontendRuntimeId(1);
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            // 公開15V、公開OFF、固定OFF、明示close、OwnerLossの実ioctl失敗。
+            for operation in [
+                Operation::Public15,
+                Operation::PublicOff,
+                Operation::FixedOff,
+                Operation::Close(LnbLifecycleReason::PublicClose),
+                Operation::Close(LnbLifecycleReason::OwnerLoss),
+            ] {
+                let mut issuer = runtime_with_lnb_on_device(profile, "/dev/null");
+                let mut other = runtime_with_lnb_on_device(profile, "/dev/zero");
+                if matches!(operation, Operation::FixedOff) {
+                    issuer
+                        .registry_mut_for_test()
+                        .retain_frontend_fixed_power_lease(frontend, id)
+                        .unwrap();
+                    let on = issuer
+                        .lnb_control_txn()
+                        .prepare_internal_fixed_15v(id)
+                        .unwrap();
+                    issuer
+                        .lnb_control_txn()
+                        .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
+                        .unwrap();
+                } else if !matches!(operation, Operation::Public15) {
+                    confirm_public_voltage_for_test(
+                        &mut issuer,
+                        id,
+                        LnbVoltageRequest::Voltage15V,
+                        false,
+                    )
+                    .unwrap();
+                }
+
+                let issuer_diagnostics = issuer.diagnostics().len();
+                let other_diagnostics = other.diagnostics().len();
+                let authority = issuer.registry().lnb_physical_io_authority(id).unwrap();
+                authority
+                    .execute(|permit| {
+                        if let Operation::Close(reason) = operation {
+                            let completed = issuer
+                                .lnb_mutation_context()
+                                .prepare_lnb_lifecycle_close(id, reason)?
+                                .execute(&permit);
+                            assert_eq!(
+                                completed.backend_result,
+                                LnbBackendApplyOutcome::Indeterminate
+                            );
+                            let issuing_state = issuer.registry().lnb_runtime(id).unwrap().state();
+                            let Err(LnbTxnCompletionFailure::Rejected { completed, .. }) = other
+                                .lnb_mutation_context()
+                                .finish_lnb_lifecycle_close(completed)
+                            else {
+                                panic!("wrong service must return close completion")
+                            };
+                            assert_eq!(
+                                issuer.registry().lnb_runtime(id).unwrap().state(),
+                                issuing_state
+                            );
+                            assert_eq!(issuer.diagnostics().len(), issuer_diagnostics);
+                            assert_eq!(other.diagnostics().len(), other_diagnostics);
+                            assert!(matches!(
+                                issuer
+                                    .lnb_mutation_context()
+                                    .finish_lnb_lifecycle_close(completed),
+                                Err(LnbTxnCompletionFailure::Failed(_))
+                            ));
+                        } else {
+                            let mut txn = issuer.lnb_control_txn();
+                            let prepared = match operation {
+                                Operation::Public15 => {
+                                    txn.prepare_voltage(id.0, LnbVoltageRequest::Voltage15V)?
+                                }
+                                Operation::PublicOff => {
+                                    txn.prepare_voltage(id.0, LnbVoltageRequest::None)?
+                                }
+                                Operation::FixedOff => {
+                                    txn.prepare_internal_fixed_off(id, frontend)?
+                                }
+                                Operation::Close(_) => unreachable!(),
+                            };
+                            let completed = prepared.execute(&permit);
+                            assert_eq!(
+                                completed.backend_result(),
+                                LnbBackendApplyOutcome::Indeterminate
+                            );
+                            let Err(LnbTxnCompletionFailure::Rejected { completed, .. }) =
+                                other.lnb_control_txn().finish(completed)
+                            else {
+                                panic!("wrong service must return control completion")
+                            };
+                            assert_eq!(
+                                issuer.registry().lnb_runtime(id).unwrap().state(),
+                                LnbRuntimeState::Applying
+                            );
+                            assert_eq!(issuer.diagnostics().len(), issuer_diagnostics);
+                            assert_eq!(other.diagnostics().len(), other_diagnostics);
+                            assert!(matches!(
+                                issuer.lnb_control_txn().finish(completed),
+                                Err(LnbTxnCompletionFailure::Failed(_))
+                            ));
+                        }
+                        assert_eq!(
+                            other.registry().lnb_runtime(id).unwrap().state(),
+                            LnbRuntimeState::Open
+                        );
+                        assert_eq!(other.diagnostics().len(), other_diagnostics);
+                        assert_eq!(
+                            issuer.registry().lnb_runtime(id).unwrap().state(),
+                            LnbRuntimeState::Quarantined
+                        );
+                        assert_eq!(issuer.diagnostics().len(), issuer_diagnostics + 1);
+                        let StartupDiagnosticRecord::LnbBackendFailure { record } =
+                            issuer.diagnostics().last().unwrap()
+                        else {
+                            panic!("issuer must receive original backend diagnostic")
+                        };
+                        assert_eq!(record.device_path, std::path::Path::new("/dev/null"));
+                        assert_eq!(record.class, LnbBackendFailureClass::Indeterminate);
+                        if matches!(operation, Operation::FixedOff) {
+                            assert_eq!(
+                                issuer.registry().frontend_fixed_power_lnb(frontend),
+                                Some(id)
+                            );
+                            let recovery = issuer
+                                .lnb_control_txn()
+                                .prepare_internal_fixed_off(id, frontend)?;
+                            assert!(matches!(
+                                issuer.lnb_control_txn().finish(
+                                    recovery
+                                        .complete_for_test(LnbBackendApplyOutcome::Indeterminate)
+                                ),
+                                Err(LnbTxnCompletionFailure::Failed(_))
+                            ));
+                        } else {
+                            let recovery = issuer
+                                .lnb_mutation_context()
+                                .prepare_lnb_lifecycle_close(id, LnbLifecycleReason::OwnerLoss)?;
+                            assert!(matches!(
+                                issuer.lnb_mutation_context().finish_lnb_lifecycle_close(
+                                    recovery
+                                        .complete_for_test(LnbBackendApplyOutcome::Indeterminate)
+                                ),
+                                Err(LnbTxnCompletionFailure::Failed(_))
+                            ));
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
     }
 
     #[test]
@@ -406,7 +580,10 @@ mod tests {
                     .is_err());
                 let result = prepared.execute(&permit);
                 assert_eq!(result.backend_result(), LnbBackendApplyOutcome::Applied);
-                service.lnb_control_txn().finish(result)?;
+                service
+                    .lnb_control_txn()
+                    .finish(result)
+                    .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
                 assert_eq!(
                     service.registry().lnb_committed_rail_voltage(id),
                     Some(LnbVoltage::Voltage15V)
@@ -686,13 +863,19 @@ mod tests {
                     .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)?
                     .execute(&permit);
                 assert_eq!(completed.backend_result(), LnbBackendApplyOutcome::Applied);
-                service.lnb_control_txn().finish(completed)?;
+                service
+                    .lnb_control_txn()
+                    .finish(completed)
+                    .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
                 let completed = service
                     .lnb_control_txn()
                     .prepare_voltage(b.0, LnbVoltageRequest::Voltage15V)?
                     .execute(&permit);
                 assert_eq!(completed.backend_result(), LnbBackendApplyOutcome::Applied);
-                service.lnb_control_txn().finish(completed)?;
+                service
+                    .lnb_control_txn()
+                    .finish(completed)
+                    .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
                 Ok(())
             })
             .unwrap();
@@ -734,7 +917,8 @@ mod tests {
                 assert_eq!(close.backend_result, LnbBackendApplyOutcome::Applied);
                 service
                     .lnb_mutation_context()
-                    .finish_lnb_lifecycle_close(close)?;
+                    .finish_lnb_lifecycle_close(close)
+                    .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
                 assert_eq!(
                     service
                         .registry()

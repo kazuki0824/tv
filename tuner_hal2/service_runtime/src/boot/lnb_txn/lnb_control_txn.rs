@@ -3,13 +3,16 @@ use maleicacid_tuner_hal2_domain_request::{
     LnbSetSatellitePositionRequest, LnbToneRequest, LnbVoltageRequest,
 };
 use maleicacid_tuner_hal2_lnb::{
-    LnbBackendApplyOutcome, LnbBackendOps, LnbFailureKind, PreparedLnbStateApply,
+    LnbBackendApplyOutcome, LnbBackendOps, LnbCompletionFailure, LnbFailureKind,
+    PreparedLnbStateApply,
 };
 
 use super::lnb_backend_adapter::{
     ServiceRuntimeLnbBackendSnapshot, ServiceRuntimeLnbProfileAdapter,
 };
-use super::{map_lnb_failure, missing_lnb_error, validate_voltage_for_profile};
+use super::{
+    map_lnb_failure, missing_lnb_error, validate_voltage_for_profile, LnbTxnCompletionFailure,
+};
 use crate::boot::TunerServiceRuntime;
 use crate::registry::{FrontendRuntimeId, LnbPhysicalIoPermit, LnbRuntimeId};
 use crate::LnbBackendFailureDiagnosticRecord;
@@ -24,7 +27,7 @@ pub(crate) struct PreparedLnbControlTxn {
 }
 
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-
+#[derive(Debug)]
 pub(crate) struct CompletedLnbControlTxn {
     lnb_key: LnbRuntimeId,
     runtime_apply: PreparedLnbStateApply,
@@ -197,19 +200,45 @@ impl LnbControlTxn<'_> {
         ))
     }
 
-    pub(crate) fn finish(&mut self, completed: CompletedLnbControlTxn) -> Result<(), HalError> {
-        if let Some(record) = completed.failure_diagnostic.clone() {
+    pub(crate) fn finish(
+        &mut self,
+        completed: CompletedLnbControlTxn,
+    ) -> Result<(), LnbTxnCompletionFailure<CompletedLnbControlTxn>> {
+        let CompletedLnbControlTxn {
+            lnb_key,
+            runtime_apply,
+            backend_result,
+            failure_diagnostic,
+        } = completed;
+        let accepted = match self.runtime.registry_mut().finish_lnb_state_apply(
+            lnb_key,
+            runtime_apply,
+            backend_result,
+        ) {
+            Ok(_) => Ok(()),
+            Err(LnbCompletionFailure::Failed(failure)) => {
+                Err(LnbTxnCompletionFailure::Failed(map_lnb_failure(failure)))
+            }
+            Err(LnbCompletionFailure::Rejected {
+                failure,
+                prepared,
+                outcome,
+            }) => {
+                return Err(LnbTxnCompletionFailure::Rejected {
+                    error: map_lnb_failure(failure),
+                    completed: CompletedLnbControlTxn {
+                        lnb_key,
+                        runtime_apply: prepared,
+                        backend_result: outcome,
+                        failure_diagnostic,
+                    },
+                });
+            }
+        };
+        if let Some(record) = failure_diagnostic {
             self.runtime.record_lnb_backend_failure_diagnostic(record);
         }
-        self.runtime
-            .registry_mut()
-            .finish_lnb_state_apply(
-                completed.lnb_key,
-                completed.runtime_apply,
-                completed.backend_result,
-            )
-            .map(|_| ())
-            .map_err(map_lnb_failure)
+        accepted
     }
 
     fn prepare_candidate(
@@ -258,6 +287,9 @@ fn control_preparation_and_completion_are_one_shot() {
     static_assertions::assert_not_impl_any!(CompletedLnbControlTxn: Clone, Copy);
     let _: fn(PreparedLnbControlTxn, &LnbPhysicalIoPermit<'_>) -> CompletedLnbControlTxn =
         PreparedLnbControlTxn::execute;
-    let _: fn(&mut LnbControlTxn<'static>, CompletedLnbControlTxn) -> Result<(), HalError> =
+    let _: fn(
+        &mut LnbControlTxn<'static>,
+        CompletedLnbControlTxn,
+    ) -> Result<(), LnbTxnCompletionFailure<CompletedLnbControlTxn>> =
         LnbControlTxn::<'static>::finish;
 }

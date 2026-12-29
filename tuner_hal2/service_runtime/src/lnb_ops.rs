@@ -6,9 +6,7 @@ use crate::object_lifecycle::{
     aidl_lnb_public_runtime_id_for_close_command, aidl_lnb_public_runtime_id_for_drop_leak,
 };
 use crate::object_method_use_case::ObjectMethodExecutionToken;
-use crate::registry::{
-    FrontendRuntimeId, LnbPhysicalIoAuthority, LnbPhysicalIoPermit, LnbRuntimeId,
-};
+use crate::registry::{FrontendRuntimeId, LnbPhysicalIoAuthority, LnbRuntimeId};
 use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
 use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, LnbSetSatellitePositionRequest,
@@ -73,7 +71,9 @@ impl TunerServiceRuntime {
                 .lnb_mutation_context()
                 .prepare_lnb_diseqc(lnb_id, payload)?;
             let executed = prepared.execute(&permit);
-            self.lnb_mutation_context().finish_lnb_diseqc(executed)
+            self.lnb_mutation_context()
+                .finish_lnb_diseqc(executed)
+                .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
         })
     }
 
@@ -107,7 +107,9 @@ impl TunerServiceRuntime {
         authority.execute(|permit| {
             let prepared = prepare(&mut self.lnb_control_txn())?;
             let completed = prepared.execute(&permit);
-            self.lnb_control_txn().finish(completed)
+            self.lnb_control_txn()
+                .finish(completed)
+                .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
         })
     }
 }
@@ -170,6 +172,7 @@ where
         lock_shared_lnb_runtime(&runtime)?
             .lnb_control_txn()
             .finish(completed)
+            .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
     })
 }
 
@@ -240,6 +243,7 @@ pub fn send_lnb_diseqc_object_use_case(
         lock_shared_lnb_runtime(&runtime)?
             .lnb_mutation_context()
             .finish_lnb_diseqc(executed)
+            .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
     })
 }
 
@@ -279,17 +283,6 @@ pub fn record_lnb_drop_leak_after_domain_cleanup_command(
     })
 }
 
-fn finish_lnb_close_with_permit(
-    runtime: &SharedLnbRuntime,
-    prepared: crate::boot::lnb_txn::PreparedLnbLifecycleClose,
-    permit: &LnbPhysicalIoPermit<'_>,
-) -> Result<(), HalError> {
-    let executed = prepared.execute(permit);
-    lock_shared_lnb_runtime(runtime)?
-        .lnb_mutation_context()
-        .finish_lnb_lifecycle_close(executed)
-}
-
 fn close_lnb_runtime_with_authority(
     runtime: &SharedLnbRuntime,
     lnb_id: LnbRuntimeId,
@@ -300,7 +293,11 @@ fn close_lnb_runtime_with_authority(
         let prepared = lock_shared_lnb_runtime(runtime)?
             .lnb_mutation_context()
             .prepare_lnb_lifecycle_close(lnb_id, reason)?;
-        finish_lnb_close_with_permit(runtime, prepared, &permit)
+        let executed = prepared.execute(&permit);
+        lock_shared_lnb_runtime(runtime)?
+            .lnb_mutation_context()
+            .finish_lnb_lifecycle_close(executed)
+            .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
     })
 }
 
@@ -340,7 +337,8 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
         let mut guard = lock_shared_lnb_runtime(&runtime)?;
         guard
             .lnb_mutation_context()
-            .finish_lnb_lifecycle_close(executed)?;
+            .finish_lnb_lifecycle_close(executed)
+            .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
         if LnbRuntimeId(aidl_lnb_public_runtime_id_for_close_command(
             &guard, &command,
         )?) != lnb_id
@@ -2463,7 +2461,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 );
                 service
                     .lnb_control_txn()
-                    .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))?;
+                    .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
                 let worker = control
                     .retain_worker_for_test(|| Ok(std::fs::File::open("/dev/null").unwrap()))?;
                 service
@@ -2471,7 +2470,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), b)?;
                 // 物理FDは/dev/nullなので、誤って電圧ioctlすると失敗し、需要の確定も失敗する。
                 let fixed = service.lnb_control_txn().prepare_internal_fixed_15v(b)?;
-                service.lnb_control_txn().finish(fixed.execute(&permit))?;
+                service
+                    .lnb_control_txn()
+                    .finish(fixed.execute(&permit))
+                    .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
                 assert_eq!(
                     service
                         .registry()
@@ -2492,7 +2494,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let public = service
                     .lnb_control_txn()
                     .prepare_voltage(b.0, LnbVoltageRequest::Voltage15V)?;
-                service.lnb_control_txn().finish(public.execute(&permit))?;
+                service
+                    .lnb_control_txn()
+                    .finish(public.execute(&permit))
+                    .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
                 assert_eq!(
                     service
                         .registry()
@@ -2608,7 +2613,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                                 .prepare_voltage(c.0, LnbVoltageRequest::None)?;
                             guard.lnb_control_txn().finish(
                                 other_off.complete_for_test(LnbBackendApplyOutcome::Applied),
-                            )
+                            ).map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
                         })
                         .unwrap();
                     if fixed {
@@ -2638,7 +2643,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                                 .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)?;
                             guard
                                 .lnb_control_txn()
-                                .finish(nonzero.complete_for_test(LnbBackendApplyOutcome::Applied))
+                                .finish(nonzero.complete_for_test(LnbBackendApplyOutcome::Applied)).map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
                         })
                         .unwrap();
                     finished.send(()).unwrap();
