@@ -421,6 +421,27 @@ fn take_callback_event_batch(
     batch
 }
 
+// 配送計画と保留への移管は同じservice lock内で確定し、起床通知だけを解放後に行う。
+fn plan_current_callback_batch(
+    runtime: &Arc<Mutex<TunerServiceRuntime>>,
+    batch: &mut Vec<FilterEventDeliverySnapshot>,
+) -> Result<FilterCallbackDispatchPlan, HalError> {
+    let Some(first) = batch.first() else {
+        return Ok(FilterCallbackDispatchPlan::Stale);
+    };
+    let mut service =
+        TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback配送計画")?;
+    let plan = service.plan_filter_callback_dispatch(first)?;
+    if matches!(plan, FilterCallbackDispatchPlan::Deferred) {
+        for event in batch.drain(..) {
+            service.defer_filter_callback_snapshot(event)?;
+        }
+        drop(service);
+        maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime)?;
+    }
+    Ok(plan)
+}
+
 // 同一設定でstartIdだけが置換された場合は、FMQに対応する通知を失わない。
 // 明示的なflush/closeで順序票が失効した場合は従来どおり破棄する。
 fn retry_current_callback_batch(
@@ -436,19 +457,10 @@ fn retry_current_callback_batch(
     if !first.has_callback_order() {
         return Ok(false);
     }
-    let mut service = TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback再確認")?;
-    match service.plan_filter_callback_dispatch(first)? {
+    match plan_current_callback_batch(runtime, batch)? {
         FilterCallbackDispatchPlan::Stale => Ok(false),
-        FilterCallbackDispatchPlan::Deferred => {
-            for event in batch.drain(..) {
-                service.defer_filter_callback_snapshot(event)?;
-            }
-            drop(service);
-            maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime)?;
-            Ok(true)
-        }
+        FilterCallbackDispatchPlan::Deferred => Ok(true),
         plan => {
-            drop(service);
             for event in batch.drain(..).rev() {
                 pending.push_front(event);
             }
@@ -503,9 +515,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             );
             // startIdとstatusは単独配送。通常eventは同一Filter/世代の連続分だけ集約する。
             let mut batch = take_callback_event_batch(snapshot, &mut pending);
-            let plan =
-                TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback前置確認")
-                    .and_then(|service| service.plan_filter_callback_dispatch(&batch[0]));
+            let plan = plan_current_callback_batch(runtime, &mut batch);
             match plan {
                 Ok(FilterCallbackDispatchPlan::Ready) => {}
                 Ok(FilterCallbackDispatchPlan::StartId(start)) => {
@@ -515,15 +525,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     pending.push_front(start);
                     continue;
                 }
-                Ok(FilterCallbackDispatchPlan::Deferred) => {
-                    match retry_current_callback_batch(runtime, &mut batch, &mut pending) {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(error) => failures.push_error(error),
-                    }
-                    failures.push_result(release_undelivered_media(runtime, &batch));
-                    continue;
-                }
+                Ok(FilterCallbackDispatchPlan::Deferred) => continue,
                 Ok(FilterCallbackDispatchPlan::Stale) => {
                     failures.push_result(release_undelivered_media(runtime, &batch));
                     continue;
