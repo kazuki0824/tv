@@ -12310,6 +12310,318 @@ mod scan_contract_tests {
         }
     }
 
+    #[test]
+    fn busy_fixed_power_begin_distinguishes_old_worker_cleanup_from_lease_lifetime() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_domain_request::{
+            AidlApi, AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
+        };
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
+        };
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        let electrical = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let request = FrontendTuneRequest {
+            system: FrontendSystem::IsdbS,
+            frequency: 1_049_480_000,
+            end_frequency: None,
+            stream_id: Some(0x4010),
+            stream_id_kind: Some(
+                maleicacid_tuner_hal2_common::FrontendStreamIdKind::AbsoluteStreamId,
+            ),
+            bandwidth_hz: None,
+            symbol_rate: Some(28_860_000),
+            isdbt_layer_settings: Vec::new(),
+            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+        };
+        let off_attempts = |guard: &TunerServiceRuntime| {
+            guard.startup_diagnostic_snapshot().records().iter().filter(|entry| {
+                matches!(entry, crate::StartupDiagnosticRecord::LnbBackendFailure { record } if record.lnb_id == lnb_id.0)
+            }).count()
+        };
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            for old_kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                for new_kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                    for public_voltage in [false, true] {
+                        // None: 未受理、Some(false): 回収失敗、Some(true): 正常回収済み。
+                        for old_cleanup in [None, Some(false), Some(true)] {
+                            let mut service = runtime_with_lnb(profile);
+                            let object = service
+                                .root_open_txn()
+                                .open_frontend_root_object_for_id(
+                                    frontend_id.0,
+                                    AidlMethodCall::PublicApi {
+                                        object: AidlObjectKind::Tuner,
+                                        api: AidlApi::TunerOpenFrontendById,
+                                    },
+                                )
+                                .unwrap();
+                            let registry = service.registry_mut_for_test();
+                            registry
+                                .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                                .unwrap();
+                            // 正常な旧lease解放は公開15Vを使い、実機I/Oを要しない。
+                            let prepared = if public_voltage || old_cleanup == Some(true) {
+                                registry.prepare_public_lnb_voltage_apply(lnb_id, electrical)
+                            } else {
+                                registry.prepare_lnb_state_apply(lnb_id, electrical)
+                            }
+                            .unwrap();
+                            registry
+                                .finish_lnb_state_apply(
+                                    lnb_id,
+                                    prepared,
+                                    LnbBackendApplyOutcome::Applied,
+                                )
+                                .unwrap();
+                            let generation = {
+                                let mut txn = service.frontend_txn();
+                                let generation = txn
+                                    .prepare_frontend_worker_replacement_generation(frontend_id.0)
+                                    .unwrap();
+                                txn.fence_frontend_worker_replacement_generation(
+                                    frontend_id.0,
+                                    generation,
+                                )
+                                .unwrap();
+                                match old_kind {
+                                    FrontendWorkerKind::Tune => {
+                                        txn.commit_frontend_tune_after_fence(
+                                            frontend_id.0,
+                                            generation,
+                                            request.clone(),
+                                        )
+                                        .unwrap();
+                                        if old_cleanup != Some(true) {
+                                            // NO_SIGNAL後はIdleでも、終端未受理・回収失敗なら回収義務を保持する。
+                                            txn.mark_frontend_tune_no_signal(
+                                                frontend_id.0,
+                                                generation,
+                                            )
+                                            .unwrap();
+                                        }
+                                    }
+                                    FrontendWorkerKind::Scan => {
+                                        txn.commit_frontend_scan_after_fence(
+                                            frontend_id.0,
+                                            generation,
+                                            (FrontendScanMode::Auto, request.clone()),
+                                            vec![request.clone()],
+                                        )
+                                        .unwrap();
+                                        txn.mark_frontend_scan_session_locked_reported(
+                                            frontend_id.0,
+                                            generation,
+                                        )
+                                        .unwrap();
+                                    }
+                                }
+                                generation
+                            };
+                            let runtime = Arc::new(Mutex::new(service));
+                            let (complete_tx, complete_rx) = mpsc::channel();
+                            let (done_tx, done_rx) = mpsc::channel();
+                            let worker_runtime = runtime.clone();
+                            crate::tests::start_frontend_worker_fixture(
+                                &mut runtime.lock().unwrap(),
+                                frontend_id.0,
+                                old_kind,
+                                generation,
+                                move |ctx| {
+                                    complete_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                    let cleanup = if old_cleanup == Some(false) {
+                                        Err(HalError::Unsupported("injected cleanup failure"))
+                                    } else {
+                                        Ok(())
+                                    };
+                                    let completion = finish_frontend_worker_execution(
+                                        &worker_runtime,
+                                        &ctx,
+                                        Ok(()),
+                                        Some(cleanup),
+                                    );
+                                    done_tx.send(completion.cleanup_result.clone()).unwrap();
+                                    completion
+                                },
+                            )
+                            .unwrap();
+                            if let Some(success) = old_cleanup {
+                                complete_tx.send(()).unwrap();
+                                assert_eq!(
+                                    done_rx
+                                        .recv_timeout(Duration::from_secs(2))
+                                        .unwrap()
+                                        .is_ok(),
+                                    success
+                                );
+                            }
+                            if old_cleanup == Some(true) {
+                                let mut guard = runtime.lock().unwrap();
+                                assert_eq!(
+                                    guard.registry().frontend_fixed_power_lnb(frontend_id),
+                                    None
+                                );
+                                if !public_voltage {
+                                    // 旧leaseを解放後、新要求の物理15V適用成功を注入する。
+                                    let off = guard
+                                        .lnb_control_txn()
+                                        .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
+                                        .unwrap();
+                                    guard
+                                        .lnb_control_txn()
+                                        .finish(
+                                            off.complete_for_test(LnbBackendApplyOutcome::Applied),
+                                        )
+                                        .unwrap();
+                                    let registry = guard.registry_mut_for_test();
+                                    registry
+                                        .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                                        .unwrap();
+                                    let on = registry
+                                        .prepare_lnb_state_apply(lnb_id, electrical)
+                                        .unwrap();
+                                    registry
+                                        .finish_lnb_state_apply(
+                                            lnb_id,
+                                            on,
+                                            LnbBackendApplyOutcome::Applied,
+                                        )
+                                        .unwrap();
+                                }
+                            }
+                            let reaper = FrontendWorkerReaperHandle::start(
+                                Arc::downgrade(&runtime),
+                                1,
+                                Duration::from_millis(20),
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .frontend_worker_cleanup_diagnostic_sink(),
+                            )
+                            .unwrap();
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .install_frontend_worker_reaper_handle(reaper.clone());
+                            let full = reaper
+                                .reserve_replacement(
+                                    frontend_id.0 + 10,
+                                    FrontendWorkerKind::Tune,
+                                    1,
+                                )
+                                .unwrap();
+                            let mut busy_request = request.clone();
+                            busy_request.frequency = 1_087_840_000;
+                            let result = ObjectMethodUseCase::execute_shared_after_live(
+                                &runtime,
+                                object.object_id(),
+                                object.generation(),
+                                AidlObjectKind::Frontend,
+                                || {
+                                    Ok::<_, HalError>((
+                                        match new_kind {
+                                            FrontendWorkerKind::Tune => {
+                                                AidlMethodCall::FrontendTune(busy_request.clone())
+                                            }
+                                            FrontendWorkerKind::Scan => {
+                                                AidlMethodCall::FrontendScan(busy_request.clone())
+                                            }
+                                        },
+                                        FrontendSettingsRequest {
+                                            request: busy_request,
+                                            requested_settings: Vec::new(),
+                                        },
+                                    ))
+                                },
+                                |shared, token, req| match new_kind {
+                                    FrontendWorkerKind::Tune => FrontendTuneScanTxn::begin_tune(
+                                        shared,
+                                        object.object_id(),
+                                        object.generation(),
+                                        req,
+                                        new_kind,
+                                        Arc::new(|_, _, _| panic!("unexpected tune notification")),
+                                        token,
+                                    ),
+                                    FrontendWorkerKind::Scan => FrontendTuneScanTxn::begin_scan(
+                                        shared,
+                                        object.object_id(),
+                                        object.generation(),
+                                        req,
+                                        FrontendScanMode::Auto,
+                                        Arc::new(|_, _, _| panic!("unexpected scan notification")),
+                                        token,
+                                    ),
+                                },
+                            );
+                            reaper.release_replacement_reservation(full).unwrap();
+                            let Err(ObjectMethodUseCaseBuildError::Runtime(error)) = result else {
+                                panic!("expected full reaper Busy, got {result:?}");
+                            };
+                            assert!(
+                                matches!(error.primary_error(), HalError::Busy { .. }),
+                                "{error:?}"
+                            );
+                            let recovery = old_cleanup == Some(true) && !public_voltage;
+                            assert_eq!(error.cleanup_error().is_some(), recovery);
+                            {
+                                let mut guard = runtime.lock().unwrap();
+                                assert_eq!(
+                                    guard
+                                        .query()
+                                        .frontend_runtime_generation(frontend_id.0)
+                                        .unwrap(),
+                                    generation
+                                );
+                                assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id),
+                                    (old_cleanup != Some(true) || !public_voltage).then_some(lnb_id),
+                                    "profile={profile:?} old={old_kind:?} new={new_kind:?} public={public_voltage} cleanup={old_cleanup:?}");
+                                assert_eq!(off_attempts(&guard), usize::from(recovery));
+                                assert_eq!(
+                                    guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                                    if recovery {
+                                        LnbRuntimeState::Quarantined
+                                    } else {
+                                        LnbRuntimeState::Open
+                                    }
+                                );
+                                if old_cleanup == Some(true) && public_voltage {
+                                    // 公開要求そのものの解除を妨げる新leaseがない。
+                                    let off = guard
+                                        .lnb_control_txn()
+                                        .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
+                                        .unwrap();
+                                    guard
+                                        .lnb_control_txn()
+                                        .finish(
+                                            off.complete_for_test(LnbBackendApplyOutcome::Applied),
+                                        )
+                                        .unwrap();
+                                }
+                            }
+                            if old_cleanup.is_none() {
+                                complete_tx.send(()).unwrap();
+                                assert!(done_rx
+                                    .recv_timeout(Duration::from_secs(2))
+                                    .unwrap()
+                                    .is_ok());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn verify_fixed_power_release_follows_locked_scan(
         already_settled: bool,
         nested: bool,

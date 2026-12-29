@@ -455,6 +455,7 @@ impl FrontendTuneScanTxn {
         let frontend_id = FrontendRuntimeId(event.frontend_id());
         let generation = event.owner_generation();
         let cleanup_succeeded = event.cleanup_succeeded;
+        let worker_kind = event.worker_kind();
         let (acceptance, pending_release) = {
             let mut guard = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
@@ -465,6 +466,11 @@ impl FrontendTuneScanTxn {
             let pending_release = if cleanup_succeeded
                 && acceptance == FrontendWorkerTerminalEventAcceptance::Accepted
             {
+                guard.frontend_txn().accept_frontend_physical_cleanup(
+                    frontend_id,
+                    worker_kind,
+                    generation,
+                );
                 update_fixed_power_release(
                     &mut guard,
                     frontend_id,

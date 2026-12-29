@@ -783,6 +783,8 @@ impl FrontendWorkerContext {
 #[derive(Debug)]
 struct FrontendWorkerSlot {
     generation: u64,
+    // 終端受理済みの物理回収証跡。給電leaseの取得寿命とは独立し、slotとともに消える。
+    physical_cleanup_accepted: bool,
     cancel_reason: Arc<PoisonTrackedMutex<Option<FrontendWorkerCancelReason>>>,
     // 診断専用。停止・再利用・回収完了の判定権限は持たない。
     stop_phase: Arc<AtomicU8>,
@@ -937,6 +939,24 @@ impl FrontendWorkerRegistry {
             })
     }
 
+    /// 正規の終端受付後、対応するslotの物理回収成功だけを記録する。
+    pub fn accept_frontend_physical_cleanup(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        kind: FrontendWorkerKind,
+        generation: u64,
+    ) {
+        let key = FrontendWorkerKey {
+            frontend_id: frontend_id.0,
+            kind,
+        };
+        if let Some(slot) = self.slots.get_mut(&key) {
+            if slot.generation == generation {
+                slot.physical_cleanup_accepted = true;
+            }
+        }
+    }
+
     pub fn has_frontend_cleanup_obligations(
         &self,
         frontend_id: FrontendRuntimeId,
@@ -960,7 +980,7 @@ impl FrontendWorkerRegistry {
                 return completion.cleanup_result.is_err();
             }
             // 終端通知済みの現世代はworkerが戻る直前でも物理回収証跡を受理済み。
-            Some(slot.generation) != proven_generation
+            !slot.physical_cleanup_accepted && Some(slot.generation) != proven_generation
         })
     }
 
@@ -1117,6 +1137,7 @@ impl FrontendWorkerRegistry {
             key,
             FrontendWorkerSlot {
                 generation,
+                physical_cleanup_accepted: false,
                 cancel_reason,
                 stop_phase,
                 quarantined_live_pump,
@@ -2166,6 +2187,55 @@ mod tests {
     }
 
     #[test]
+    fn accepted_physical_cleanup_does_not_transfer_to_another_slot_or_detached_owner() {
+        let mut registry = FrontendWorkerRegistry::default();
+        let id = FrontendRuntimeId(1);
+        let kind = FrontendWorkerKind::Tune;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        registry
+            .start(id.0, kind, 1, move |_| {
+                done_tx.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        registry.accept_frontend_physical_cleanup(FrontendRuntimeId(2), kind, 1);
+        registry.accept_frontend_physical_cleanup(id, FrontendWorkerKind::Scan, 1);
+        registry.accept_frontend_physical_cleanup(id, kind, 2);
+        assert!(registry.has_frontend_cleanup_obligations(id, None));
+        registry.accept_frontend_physical_cleanup(id, kind, 1);
+        assert!(!registry.has_frontend_cleanup_obligations(id, None));
+
+        let ticket =
+            registry.request_stop_for_join(id.0, kind, FrontendWorkerCancelReason::FrontendClosing);
+        assert!(registry.has_frontend_cleanup_obligations(id, Some(1)));
+        assert!(matches!(
+            ticket.complete(),
+            FrontendWorkerStopOutcome::Completed {
+                cleanup_result: Ok(()),
+                ..
+            }
+        ));
+        assert!(!registry.has_frontend_cleanup_obligations(id, None));
+
+        registry.start(id.0, kind, 2, |_| Ok(())).unwrap();
+        registry.accept_frontend_physical_cleanup(id, kind, 1);
+        assert!(registry.has_frontend_cleanup_obligations(id, Some(1)));
+        assert!(registry.has_frontend_cleanup_obligations(id, None));
+        assert!(matches!(
+            registry
+                .request_stop_for_join(id.0, kind, FrontendWorkerCancelReason::FrontendClosing)
+                .complete(),
+            FrontendWorkerStopOutcome::Completed {
+                cleanup_result: Ok(()),
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn clear_finished_keeps_failed_worker_for_reporting() {
         let mut registry = FrontendWorkerRegistry::default();
         registry
@@ -2205,6 +2275,7 @@ mod tests {
             key,
             FrontendWorkerSlot {
                 generation: 10,
+                physical_cleanup_accepted: false,
                 cancel_reason: Arc::new(PoisonTrackedMutex::new(
                     None,
                     RuntimeLockKind::FrontendCancelReason,
@@ -2289,6 +2360,7 @@ mod tests {
             },
             FrontendWorkerSlot {
                 generation: 12,
+                physical_cleanup_accepted: false,
                 cancel_reason: Arc::new(PoisonTrackedMutex::new(
                     None,
                     RuntimeLockKind::FrontendCancelReason,
@@ -2337,6 +2409,7 @@ mod tests {
                 key,
                 FrontendWorkerSlot {
                     generation: 12,
+                    physical_cleanup_accepted: false,
                     cancel_reason: Arc::new(PoisonTrackedMutex::new(
                         None,
                         RuntimeLockKind::FrontendCancelReason,
