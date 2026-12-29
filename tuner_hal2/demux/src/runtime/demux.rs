@@ -4944,23 +4944,25 @@ impl DemuxRuntime {
                 has_stopped_downstream |= filter.state() == FilterRuntimeState::Stopped;
                 view.started
             });
-            if !propagated_source_filters.insert(source_filter_id) {
-                continue;
-            }
             let output = TsInputOrigin::SourceFilter {
                 source_filter_id,
                 source_filter_generation,
             };
             let previous_origin = self.pipeline.raw_output_upstream_origin(output);
             if !has_started_downstream && !has_stopped_downstream {
-                // 観測を省いた入力をまたいで旧候補と比較しない。履歴のある枝だけ一度失効させる。
-                if previous_origin.is_some() {
+                // 観測を省いた入力をまたいで旧候補と比較しない。履歴のある未訪問の枝だけ一度失効させる。
+                if previous_origin.is_some()
+                    && !propagated_source_filters.contains(&source_filter_id)
+                {
                     self.reset_raw_output_origins(
                         source_filter_id,
                         source_filter_generation,
                         false,
                     );
                 }
+                continue;
+            }
+            if !propagated_source_filters.insert(source_filter_id) {
                 continue;
             }
             let source_forwarded = has_started_downstream && source_started
