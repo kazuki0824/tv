@@ -542,8 +542,12 @@ mod tests {
                     Operation::Close(LnbLifecycleReason::PublicClose),
                     Operation::Close(LnbLifecycleReason::OwnerLoss),
                 ] {
-                    let mut service =
-                        power_profile_pair_runtime_on_device(profile, "/dev/null", "other-lnb");
+                    let mut service = power_profile_pair_runtime_on_device(
+                        profile,
+                        "/dev/null",
+                        "/dev/zero",
+                        "other-lnb",
+                    );
                     let authority = service.registry().lnb_physical_io_authority(id).unwrap();
                     let wrong_authority = if other_service {
                         runtime_with_lnb(profile)
