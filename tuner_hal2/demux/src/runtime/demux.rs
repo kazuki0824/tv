@@ -2531,7 +2531,16 @@ impl DemuxRuntime {
             }
             return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
         }
-        if has_downstreams {
+        let old_output = TsInputOrigin::SourceFilter {
+            source_filter_id: filter_id,
+            source_filter_generation: current_generation,
+        };
+        if has_downstreams
+            || self
+                .pipeline
+                .raw_output_upstream_origin(old_output)
+                .is_some()
+        {
             if let Err(error) = self.reset_raw_filter_boundary(filter_id, current_generation, true)
             {
                 self.quarantine_filter_runtime(filter_id);

@@ -9508,68 +9508,250 @@ mod tests {
     #[test]
     fn raw_output_candidate_preserved_until_matching_input_skipped_or_raw_closed() {
         for close_sink in [false, true] {
-            let mut demux = DemuxRuntime::new(1, 1);
-            let pid = 0x100;
-            let origin = TsInputOrigin::frontend(1);
-            let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+            for playback in [None, Some(87)] {
+                for collision in [false, true] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    let pid = 0x100;
+                    if let Some(id) = playback {
+                        start_record_test_playback(&mut demux, id);
+                    }
+                    let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
 
-            start_raw_gap_test_pes(&mut demux, 73, pid);
-            connect_raw_source_for_stop_test(&mut demux, 72, 73, pid);
-            let output = TsInputOrigin::SourceFilter {
-                source_filter_id: 72,
-                source_filter_generation: demux.filter(72).unwrap().generation(),
-            };
-            demux.stop_filter_runtime(73).unwrap();
-            let first = exact_pes_ts(pid as u16, 0, true, false, &pes);
-            demux.push_ts_packet_from_origin(&first, origin);
-            let sink = if close_sink {
-                demux
-                    .remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(73))
-                    .unwrap();
-                start_raw_gap_test_pes(&mut demux, 76, pid);
-                demux.stop_filter_runtime(76).unwrap();
-                76
-            } else {
-                demux
-                    .disconnect_filter_source_from_typed_request(
-                        FilterSourceDisconnectRequest::new(73),
-                    )
-                    .1
-                    .unwrap();
-                73
-            };
-            // 別PIDでは対象枝の観測を省いていない。
-            demux.push_ts_packet_from_origin(&exact_pes_ts(0x101, 1, true, false, &pes), origin);
-            assert_eq!(
-                demux.pipeline().raw_output_upstream_origin(output),
-                Some(origin)
-            );
-            demux
-                .set_filter_source_non_null_from_typed_request(FilterSourceConnectRequest::new(
-                    sink, 72,
-                ))
-                .1
-                .unwrap();
-            demux.start_filter_runtime(sink).unwrap();
-            // 旧TSを受理していない再接続先だけが合法な再送を初回配送に使う。
-            demux.push_ts_packet_from_origin(&first, origin);
-            assert_eq!(demux.read_filter_fmq_bytes_for_test(sink).unwrap(), pes);
-            demux.stop_filter_runtime(sink).unwrap();
-            demux
-                .disconnect_filter_source_from_typed_request(FilterSourceDisconnectRequest::new(
-                    sink,
-                ))
-                .1
-                .unwrap();
-            assert_eq!(
-                demux.pipeline().raw_output_upstream_origin(output),
-                Some(origin)
-            );
-            demux
-                .remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(72))
-                .unwrap();
-            // 最後の子を外した後に入力を観測しないままcloseしても履歴を残さない。
-            assert_eq!(demux.pipeline().raw_output_upstream_origin(output), None);
+                    start_raw_gap_test_pes(&mut demux, 73, pid);
+                    connect_raw_source_for_stop_test(&mut demux, 72, 73, pid);
+                    let output = TsInputOrigin::SourceFilter {
+                        source_filter_id: 72,
+                        source_filter_generation: demux.filter(72).unwrap().generation(),
+                    };
+                    demux.stop_filter_runtime(73).unwrap();
+                    let first = exact_pes_ts(pid as u16, 0, true, false, &pes);
+                    feed_test_input(&mut demux, playback, &first);
+                    let origin = demux.pipeline().raw_output_upstream_origin(output).unwrap();
+                    match playback {
+                        Some(id) => assert!(
+                            matches!(origin, TsInputOrigin::PlaybackDvr { dvr_id, .. } if dvr_id == id)
+                        ),
+                        None => assert_eq!(origin, TsInputOrigin::frontend(1)),
+                    }
+                    let sink = if close_sink {
+                        demux
+                            .remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(
+                                73,
+                            ))
+                            .unwrap();
+                        start_raw_gap_test_pes(&mut demux, 76, pid);
+                        demux.stop_filter_runtime(76).unwrap();
+                        76
+                    } else {
+                        demux
+                            .disconnect_filter_source_from_typed_request(
+                                FilterSourceDisconnectRequest::new(73),
+                            )
+                            .1
+                            .unwrap();
+                        73
+                    };
+                    // 別PIDでは対象枝の観測を省いていない。
+                    feed_test_input(
+                        &mut demux,
+                        playback,
+                        &exact_pes_ts(0x101, 1, true, false, &pes),
+                    );
+                    assert_eq!(
+                        demux.pipeline().raw_output_upstream_origin(output),
+                        Some(origin)
+                    );
+                    demux
+                        .set_filter_source_non_null_from_typed_request(
+                            FilterSourceConnectRequest::new(sink, 72),
+                        )
+                        .1
+                        .unwrap();
+                    demux.start_filter_runtime(sink).unwrap();
+                    if collision {
+                        // 同じCCでも本文が異なる入力は再送ではない。履歴消失による誤配送を検出する。
+                        let mut different = pes;
+                        different[9] = 0x54;
+                        feed_test_input(
+                            &mut demux,
+                            playback,
+                            &exact_pes_ts(pid as u16, 0, true, false, &different),
+                        );
+                        assert!(demux
+                            .read_filter_fmq_bytes_for_test(sink)
+                            .unwrap()
+                            .is_empty());
+                    } else {
+                        // 旧TSを受理していない再接続先だけが合法な再送を初回配送に使う。
+                        feed_test_input(&mut demux, playback, &first);
+                        assert_eq!(demux.read_filter_fmq_bytes_for_test(sink).unwrap(), pes);
+                    }
+                    demux.stop_filter_runtime(sink).unwrap();
+                    demux
+                        .disconnect_filter_source_from_typed_request(
+                            FilterSourceDisconnectRequest::new(sink),
+                        )
+                        .1
+                        .unwrap();
+                    assert_eq!(
+                        demux.pipeline().raw_output_upstream_origin(output),
+                        Some(origin)
+                    );
+                    demux
+                        .remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(72))
+                        .unwrap();
+                    // 最後の子を外した後に入力を観測しないままcloseしても履歴を残さない。
+                    assert_eq!(demux.pipeline().raw_output_upstream_origin(output), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_output_history_released_on_committed_reconfigure_without_children() {
+        for close_sink in [false, true] {
+            for stopped_sink in [false, true] {
+                for playback in [None, Some(87)] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    if let Some(id) = playback {
+                        start_record_test_playback(&mut demux, id);
+                    }
+                    let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+                    let mut pid = 0x100;
+                    let config = |tpid| {
+                        FilterRuntimeConfigureRequest::new(
+                            72,
+                            FilterConfig {
+                                open_type: FilterOpenType::TsRaw,
+                                tpid,
+                                kind: FilterConfigKind::TsRaw,
+                            },
+                        )
+                    };
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(
+                            72,
+                            1,
+                            FilterOpenType::TsRaw,
+                            None,
+                        ))
+                        .unwrap();
+                    assert_eq!(
+                        demux
+                            .configure_filter_runtime_with_typed_request(config(pid))
+                            .1
+                            .unwrap(),
+                        FilterConfigureOutcome::Committed
+                    );
+                    let mut retired = Vec::new();
+                    let mut residual_at_commit = 0;
+                    for i in 0..64 {
+                        let sink = 100 + i;
+                        start_raw_gap_test_pes(&mut demux, sink, pid);
+                        demux.stop_filter_runtime(sink).unwrap();
+                        demux.set_filter_source_non_null(sink, 72).1.unwrap();
+                        demux.start_filter_runtime(72).unwrap();
+                        if !stopped_sink {
+                            demux.start_filter_runtime(sink).unwrap();
+                        }
+                        let old_generation = demux.filter(72).unwrap().generation();
+                        let output = TsInputOrigin::SourceFilter {
+                            source_filter_id: 72,
+                            source_filter_generation: old_generation,
+                        };
+                        feed_test_input(
+                            &mut demux,
+                            playback,
+                            &exact_pes_ts(pid as u16, ((i / 2) % 16) as u8, true, false, &pes),
+                        );
+                        let origin = demux.pipeline().raw_output_upstream_origin(output).unwrap();
+                        match playback {
+                            Some(id) => assert!(
+                                matches!(origin, TsInputOrigin::PlaybackDvr { dvr_id, .. } if dvr_id == id)
+                            ),
+                            None => assert_eq!(origin, TsInputOrigin::frontend(1)),
+                        }
+                        if !stopped_sink {
+                            demux.stop_filter_runtime(sink).unwrap();
+                        }
+                        if !close_sink {
+                            demux
+                                .disconnect_filter_source_from_typed_request(
+                                    FilterSourceDisconnectRequest::new(sink),
+                                )
+                                .1
+                                .unwrap();
+                        } else {
+                            demux
+                                .remove_filter_from_typed_request(
+                                    FilterRuntimeOperationRequest::new(sink),
+                                )
+                                .unwrap();
+                        }
+                        assert_eq!(
+                            demux.pipeline().raw_output_upstream_origin(output),
+                            Some(origin)
+                        );
+                        // Startedでのreconfigureは拒否され、観測済みの出力履歴を維持する。
+                        let next_pid = if pid == 0x100 { 0x101 } else { 0x100 };
+                        assert!(demux
+                            .configure_filter_runtime_with_typed_request(config(next_pid))
+                            .1
+                            .is_err());
+                        demux.stop_filter_runtime(72).unwrap();
+                        assert_eq!(
+                            demux
+                                .configure_filter_runtime_with_typed_request(config(pid))
+                                .1
+                                .unwrap(),
+                            FilterConfigureOutcome::Noop
+                        );
+                        assert_eq!(
+                            demux.pipeline().raw_output_upstream_origin(output),
+                            Some(origin)
+                        );
+                        assert_eq!(
+                            demux
+                                .configure_filter_runtime_with_typed_request(config(next_pid))
+                                .1
+                                .unwrap(),
+                            FilterConfigureOutcome::Committed
+                        );
+                        assert_ne!(demux.filter(72).unwrap().generation(), old_generation);
+                        residual_at_commit += usize::from(
+                            demux
+                                .pipeline()
+                                .raw_output_upstream_origin(output)
+                                .is_some(),
+                        );
+                        retired.push(output);
+                        if !close_sink {
+                            demux
+                                .remove_filter_from_typed_request(
+                                    FilterRuntimeOperationRequest::new(sink),
+                                )
+                                .unwrap();
+                        }
+                        pid = next_pid;
+                    }
+                    if let Some(id) = playback {
+                        demux.flush_dvr_runtime(id).unwrap();
+                    }
+                    demux
+                        .remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(72))
+                        .unwrap();
+                    let residual = retired
+                        .iter()
+                        .filter(|&&output| {
+                            demux
+                                .pipeline()
+                                .raw_output_upstream_origin(output)
+                                .is_some()
+                        })
+                        .count();
+                    assert_eq!((residual_at_commit, residual), (0, 0));
+                }
+            }
         }
     }
 
