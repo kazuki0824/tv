@@ -245,12 +245,9 @@ impl FilterRuntimeOperationReport {
     }
 }
 
-/// Queue cleanup の lower protocol が発行する opaque な call-local plan。
-///
-/// producer drain と snapshot は Demux 内部に閉じたまま、service 側の
-/// QueueCleanupUseCase が各 phase の呼び出し順序と結果集約を所有する。
+/// Filter queue cleanup の Demux 内部の call-local plan。
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-pub struct FilterQueueCleanupPlan {
+struct FilterQueueCleanupPlan {
     filter_id: i32,
     snapshot: FilterRuntimeSnapshot,
     next_source_generation: Option<u64>,
@@ -259,7 +256,7 @@ pub struct FilterQueueCleanupPlan {
 
 /// producer drain commit 済みであることを示す one-shot token。
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-pub struct CommittedFilterQueueCleanup {
+struct CommittedFilterQueueCleanup {
     filter_id: i32,
     source_generation: Option<(u64, u64)>,
 }
@@ -428,17 +425,6 @@ pub struct DvrQueueCleanupDemuxOutcome {
     pub playback_pipeline_reset: bool,
     pub playback_pcr_invalidated: bool,
     pub record_index_reset: Result<bool, DemuxRuntimeError>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FilterQueuePayloadCleanupOutcome {
-    filter_state_cleared: bool,
-}
-
-impl FilterQueuePayloadCleanupOutcome {
-    pub const fn filter_state_cleared(self) -> bool {
-        self.filter_state_cleared
-    }
 }
 
 impl DemuxRuntimeError {
@@ -2734,7 +2720,7 @@ impl DemuxRuntime {
         }
     }
 
-    pub fn prepare_filter_queue_cleanup(
+    fn prepare_filter_queue_cleanup(
         &mut self,
         request: FilterRuntimeOperationRequest,
     ) -> Result<FilterQueueCleanupPlan, DemuxRuntimeError> {
@@ -2785,11 +2771,11 @@ impl DemuxRuntime {
         })
     }
 
-    pub fn flush_filter_pipeline_for_queue_cleanup(&mut self, plan: &FilterQueueCleanupPlan) {
+    fn flush_filter_pipeline_for_queue_cleanup(&mut self, plan: &FilterQueueCleanupPlan) {
         self.pipeline.clear_filter_state_after_flush(plan.filter_id);
     }
 
-    pub fn clear_filter_fmq_for_queue_cleanup(
+    fn clear_filter_fmq_for_queue_cleanup(
         &mut self,
         plan: &FilterQueueCleanupPlan,
     ) -> Result<bool, DemuxRuntimeError> {
@@ -2803,7 +2789,7 @@ impl DemuxRuntime {
         Ok(true)
     }
 
-    pub fn discard_filter_pending_events_for_queue_cleanup(
+    fn discard_filter_pending_events_for_queue_cleanup(
         &mut self,
         plan: &mut FilterQueueCleanupPlan,
     ) -> Result<(), DemuxRuntimeError> {
@@ -2824,32 +2810,29 @@ impl DemuxRuntime {
         Ok(())
     }
 
-    pub fn clear_filter_payload_state_for_queue_cleanup(
+    fn clear_filter_payload_state_for_queue_cleanup(
         &mut self,
         plan: &FilterQueueCleanupPlan,
-    ) -> FilterQueuePayloadCleanupOutcome {
+    ) -> bool {
         #[cfg(test)]
         if let Some(queue) = self.filter_queue_mirror.get_mut(&plan.filter_id) {
             queue.clear();
         }
-        let filter_state_cleared = if let Some(filter) = self.filters.get_mut(&plan.filter_id) {
+        if let Some(filter) = self.filters.get_mut(&plan.filter_id) {
             filter.clear_queued_payload_state();
             filter.reset_section_delivery_state();
             filter.reset_av_timestamp_association();
             true
         } else {
             false
-        };
-        FilterQueuePayloadCleanupOutcome {
-            filter_state_cleared,
         }
     }
 
-    pub fn invalidate_filter_pcr_for_queue_cleanup(&mut self, plan: &FilterQueueCleanupPlan) {
+    fn invalidate_filter_pcr_for_queue_cleanup(&mut self, plan: &FilterQueueCleanupPlan) {
         self.invalidate_pcr_clock_anchor(plan.filter_id);
     }
 
-    pub fn commit_filter_producer_drain_for_queue_cleanup(
+    fn commit_filter_producer_drain_for_queue_cleanup(
         &mut self,
         plan: FilterQueueCleanupPlan,
     ) -> Result<CommittedFilterQueueCleanup, DemuxRuntimeError> {
@@ -2870,7 +2853,7 @@ impl DemuxRuntime {
         })
     }
 
-    pub fn refresh_filter_source_generation_for_queue_cleanup(
+    fn refresh_filter_source_generation_for_queue_cleanup(
         &mut self,
         committed: CommittedFilterQueueCleanup,
     ) -> Result<bool, DemuxRuntimeError> {
@@ -2896,18 +2879,129 @@ impl DemuxRuntime {
         Ok(true)
     }
 
+    /// Filter cleanup の排出開始から下流の世代確定までを同一の排他的借用に閉じる。
+    /// QueueCleanupUseCase は各phaseの観測結果から現在のobject操作の診断を構成する。
+    pub fn execute_filter_queue_cleanup(
+        &mut self,
+        request: FilterRuntimeOperationRequest,
+    ) -> (FilterRuntimeOperationReport, Result<(), DemuxRuntimeError>) {
+        let filter_id = request.filter_id;
+        let mut report =
+            FilterRuntimeOperationReport::new(FilterRuntimeOperationKind::Flush, filter_id);
+        let mut plan = match self.prepare_filter_queue_cleanup(request) {
+            Ok(plan) => {
+                report.succeeded(FilterRuntimeOperationStep::ValidateState);
+                plan
+            }
+            Err(error) => {
+                let (failed_step, outcome) = match error.kind {
+                    DemuxRuntimeErrorKind::GenerationExhausted => (
+                        FilterRuntimeOperationStep::SourceGenerationRefresh,
+                        FilterRuntimeOperationOutcome::Isolated {
+                            failed_step: FilterRuntimeOperationStep::SourceGenerationRefresh,
+                        },
+                    ),
+                    DemuxRuntimeErrorKind::QueueRuntimeFailure
+                    | DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_) => (
+                        FilterRuntimeOperationStep::ProducerDrainCommit,
+                        FilterRuntimeOperationOutcome::Isolated {
+                            failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
+                        },
+                    ),
+                    _ => (
+                        FilterRuntimeOperationStep::ValidateState,
+                        FilterRuntimeOperationOutcome::Failed {
+                            failed_step: FilterRuntimeOperationStep::ValidateState,
+                        },
+                    ),
+                };
+                report.failed(failed_step, error.kind);
+                report.finish(outcome);
+                return (report, Err(error));
+            }
+        };
+
+        self.flush_filter_pipeline_for_queue_cleanup(&plan);
+        report.succeeded(FilterRuntimeOperationStep::PipelineFlush);
+
+        match self.clear_filter_fmq_for_queue_cleanup(&plan) {
+            Ok(true) => report.succeeded(FilterRuntimeOperationStep::QueueClear),
+            Ok(false) => report.skipped(
+                FilterRuntimeOperationStep::QueueClear,
+                FilterRuntimeOperationSkipReason::QueueNotPresent,
+            ),
+            Err(error) => {
+                report.failed(FilterRuntimeOperationStep::QueueClear, error.kind);
+                report.skipped(
+                    FilterRuntimeOperationStep::QueuedPayloadClear,
+                    FilterRuntimeOperationSkipReason::QueueClearFailed,
+                );
+                report.finish(FilterRuntimeOperationOutcome::Isolated {
+                    failed_step: FilterRuntimeOperationStep::QueueClear,
+                });
+                return (report, Err(error));
+            }
+        }
+
+        if let Err(error) = self.discard_filter_pending_events_for_queue_cleanup(&mut plan) {
+            report.failed(FilterRuntimeOperationStep::PendingEventDiscard, error.kind);
+            report.finish(FilterRuntimeOperationOutcome::Isolated {
+                failed_step: FilterRuntimeOperationStep::PendingEventDiscard,
+            });
+            return (report, Err(error));
+        }
+        report.succeeded(FilterRuntimeOperationStep::PendingEventDiscard);
+
+        if self.clear_filter_payload_state_for_queue_cleanup(&plan) {
+            report.succeeded(FilterRuntimeOperationStep::QueuedPayloadClear);
+        } else {
+            report.skipped(
+                FilterRuntimeOperationStep::QueuedPayloadClear,
+                FilterRuntimeOperationSkipReason::FilterMissingForOptionalFlush,
+            );
+        }
+
+        self.invalidate_filter_pcr_for_queue_cleanup(&plan);
+        report.succeeded(FilterRuntimeOperationStep::PcrAnchorInvalidate);
+
+        let committed = match self.commit_filter_producer_drain_for_queue_cleanup(plan) {
+            Ok(committed) => {
+                report.succeeded(FilterRuntimeOperationStep::ProducerDrainCommit);
+                committed
+            }
+            Err(error) => {
+                report.failed(FilterRuntimeOperationStep::ProducerDrainCommit, error.kind);
+                report.finish(FilterRuntimeOperationOutcome::Isolated {
+                    failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
+                });
+                return (report, Err(error));
+            }
+        };
+        match self.refresh_filter_source_generation_for_queue_cleanup(committed) {
+            Ok(true) => report.succeeded(FilterRuntimeOperationStep::SourceGenerationRefresh),
+            Ok(false) => report.skipped(
+                FilterRuntimeOperationStep::SourceGenerationRefresh,
+                FilterRuntimeOperationSkipReason::NoSourceDownstreams,
+            ),
+            Err(error) => {
+                report.failed(
+                    FilterRuntimeOperationStep::SourceGenerationRefresh,
+                    error.kind,
+                );
+                report.finish(FilterRuntimeOperationOutcome::Isolated {
+                    failed_step: FilterRuntimeOperationStep::SourceGenerationRefresh,
+                });
+                return (report, Err(error));
+            }
+        }
+        report.finish(FilterRuntimeOperationOutcome::Committed);
+        (report, Ok(()))
+    }
+
     #[cfg(test)]
     pub(crate) fn flush_filter_runtime(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
-        let mut plan =
-            self.prepare_filter_queue_cleanup(FilterRuntimeOperationRequest::new(filter_id))?;
-        self.flush_filter_pipeline_for_queue_cleanup(&plan);
-        self.clear_filter_fmq_for_queue_cleanup(&plan)?;
-        self.discard_filter_pending_events_for_queue_cleanup(&mut plan)?;
-        let _ = self.clear_filter_payload_state_for_queue_cleanup(&plan);
-        self.invalidate_filter_pcr_for_queue_cleanup(&plan);
-        let committed = self.commit_filter_producer_drain_for_queue_cleanup(plan)?;
-        self.refresh_filter_source_generation_for_queue_cleanup(committed)
-            .map(|_| ())
+        self.execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(filter_id))
+            .1
     }
 
     pub fn configure_filter_av_stream_type_from_typed_request(

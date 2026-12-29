@@ -76,26 +76,24 @@ pub use parser::sections::{normalize_length_field_bits, parse_section_header, Se
 pub use parser::ts_core::MAX_PES_BUFFER_BYTES;
 pub use parser::ts_core::{PesDropReason, PesHeaderError};
 pub use runtime::{
-    CommittedFilterQueueCleanup, DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind,
-    DemuxRuntimeQuarantineRequest, DemuxRuntimeRollbackCommitRequest,
-    DemuxRuntimeRollbackRestoreRequest, DemuxRuntimeRollbackToken,
-    DemuxRuntimeRollbackTokenPrepareRequest, DemuxRuntimeSnapshot, DemuxRuntimeState,
-    DemuxStreamBoundaryRequest, DemuxStreamGeneration, DvrConfigureOutcome, DvrConfigureReport,
-    DvrConfigureStep, DvrDataFormat, DvrFilterLinkRequest, DvrKind, DvrQueueCleanupCommitError,
-    DvrQueueCleanupDemuxOutcome, DvrQueueCleanupOutcome, DvrQueueCleanupReport,
-    DvrQueueCleanupSkipReason, DvrQueueCleanupStep, DvrQueueCleanupStepOutcome,
-    DvrRuntimeConfigureRequest, DvrRuntimeOperationRequest, DvrRuntimeRegistrationRequest,
-    DvrRuntimeSnapshot, DvrRuntimeState, DvrStatusEvent, DvrStatusIntervalRuntimeRequest,
-    DvrStatusReportingRequest, FilterAvHandleReleaseRequest, FilterAvStreamTypeRuntimeRequest,
-    FilterConfigureOutcome, FilterConfigureReport, FilterConfigureStep,
-    FilterDelayHintRuntimeRequest, FilterQueueCleanupPlan, FilterQueuePayloadCleanupOutcome,
-    FilterRuntimeConfigureRequest, FilterRuntimeOperationKind, FilterRuntimeOperationOutcome,
-    FilterRuntimeOperationReport, FilterRuntimeOperationRequest, FilterRuntimeOperationSkipReason,
-    FilterRuntimeOperationStep, FilterRuntimeOperationStepOutcome,
-    FilterRuntimeRegistrationRequest, FilterRuntimeSnapshot, FilterRuntimeState,
-    FilterSourceConnectRequest, FilterSourceDisconnectRequest, FilterStatusEvent,
-    PlaybackConsumeReport, PlaybackFlushDiagnostic, PlaybackQueueReadTxn, PlaybackStats,
-    PreparedStreamBoundary, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
+    DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind, DemuxRuntimeQuarantineRequest,
+    DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest,
+    DemuxRuntimeRollbackToken, DemuxRuntimeRollbackTokenPrepareRequest, DemuxRuntimeSnapshot,
+    DemuxRuntimeState, DemuxStreamBoundaryRequest, DemuxStreamGeneration, DvrConfigureOutcome,
+    DvrConfigureReport, DvrConfigureStep, DvrDataFormat, DvrFilterLinkRequest, DvrKind,
+    DvrQueueCleanupCommitError, DvrQueueCleanupDemuxOutcome, DvrQueueCleanupOutcome,
+    DvrQueueCleanupReport, DvrQueueCleanupSkipReason, DvrQueueCleanupStep,
+    DvrQueueCleanupStepOutcome, DvrRuntimeConfigureRequest, DvrRuntimeOperationRequest,
+    DvrRuntimeRegistrationRequest, DvrRuntimeSnapshot, DvrRuntimeState, DvrStatusEvent,
+    DvrStatusIntervalRuntimeRequest, DvrStatusReportingRequest, FilterAvHandleReleaseRequest,
+    FilterAvStreamTypeRuntimeRequest, FilterConfigureOutcome, FilterConfigureReport,
+    FilterConfigureStep, FilterDelayHintRuntimeRequest, FilterRuntimeConfigureRequest,
+    FilterRuntimeOperationKind, FilterRuntimeOperationOutcome, FilterRuntimeOperationReport,
+    FilterRuntimeOperationRequest, FilterRuntimeOperationSkipReason, FilterRuntimeOperationStep,
+    FilterRuntimeOperationStepOutcome, FilterRuntimeRegistrationRequest, FilterRuntimeSnapshot,
+    FilterRuntimeState, FilterSourceConnectRequest, FilterSourceDisconnectRequest,
+    FilterStatusEvent, PlaybackConsumeReport, PlaybackFlushDiagnostic, PlaybackQueueReadTxn,
+    PlaybackStats, PreparedStreamBoundary, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
     QueueDescriptorQueryError, QueueDescriptorSnapshot, QueueGrantorDescriptorSnapshot,
     QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind, RecordDvrFilterRelationState,
     SourceBoundaryOutcome, SourceBoundaryReport, SourceBoundaryStep, StreamBoundaryReport,
@@ -9135,6 +9133,83 @@ mod tests {
                 assert_eq!(
                     demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
                     packets.concat()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn committed_filter_flush_does_not_invalidate_later_record_notifications() {
+        let packets = delayed_record_index_packets();
+        for depth in [2, 3] {
+            for playback in [None, Some(87)] {
+                let new_demux = || {
+                    record_output_test_demux(
+                        depth,
+                        playback,
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_NONE,
+                        0,
+                    )
+                };
+                let mut demux = new_demux();
+                let mut other = new_demux();
+                let top = 73 - depth;
+                demux
+                    .set_filter_delay_hint(74, FilterDelayHint::DataSizeDelayBytes(376))
+                    .unwrap();
+                let before = demux.filter(top).unwrap().generation();
+                // 正規flushを2回完了し、世代を連続して進める。
+                for expected in [before + 1, before + 2] {
+                    let (report, result) =
+                        demux.execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(top));
+                    result.unwrap();
+                    assert_eq!(
+                        report.outcome(),
+                        Some(FilterRuntimeOperationOutcome::Committed)
+                    );
+                    assert!(report.steps().contains(
+                        &FilterRuntimeOperationStepOutcome::Succeeded(
+                            FilterRuntimeOperationStep::SourceGenerationRefresh,
+                        )
+                    ));
+                    assert_eq!(demux.filter(top).unwrap().generation(), expected);
+                    assert_eq!(
+                        demux.filter(top + 1).unwrap().snapshot().source,
+                        FilterSource::SourceFilter {
+                            source_filter_id: top,
+                            source_filter_generation: expected,
+                        }
+                    );
+                }
+
+                let indexes = |events: Vec<PipelineGeneratedEvent>| -> Vec<_> {
+                    events
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            PipelineGeneratedEvent::RecordIndex {
+                                filter_id: 74,
+                                data,
+                            } => Some((data.byte_number, data.pts)),
+                            _ => None,
+                        })
+                        .collect()
+                };
+                assert!(indexes(feed_test_input(&mut demux, playback, &packets[1])).is_empty());
+                assert_eq!(demux.filter(74).unwrap().snapshot().queued_bytes, 188);
+                // 同じID・初期世代の別Demuxでflushを完結しても現Demuxには作用しない。
+                let (_, result) =
+                    other.execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(top));
+                result.unwrap();
+                assert_eq!(demux.filter(top).unwrap().generation(), before + 2);
+                assert_eq!(demux.filter(74).unwrap().snapshot().queued_bytes, 188);
+                assert_eq!(
+                    indexes(feed_test_input(&mut demux, playback, &packets[2])),
+                    [(0, 96_006), (188, 102_012)]
+                );
+                assert_eq!(
+                    demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                    packets[1..3].concat()
                 );
             }
         }
