@@ -211,7 +211,7 @@ pub struct FrontendRuntimeSnapshot {
 pub struct FrontendRuntime {
     frontend_id: i32,
     backend_kind: FrontendBackendKind,
-    frontend_control_fd: Option<FrontendControlFd>,
+    frontend_control_fd: FrontendControlFd,
     state: FrontendRuntimeState,
     generation: u64,
     live_reader_descriptor: Option<FrontendLiveReaderDescriptor>,
@@ -247,7 +247,7 @@ impl FrontendRuntime {
         Self {
             frontend_id,
             backend_kind,
-            frontend_control_fd: Some(control_fd.unwrap_or_default()),
+            frontend_control_fd: control_fd.unwrap_or_default(),
             state: FrontendRuntimeState::Idle,
             generation: 0,
             live_reader_descriptor: None,
@@ -275,7 +275,7 @@ impl FrontendRuntime {
         }
     }
 
-    pub fn frontend_control_fd(&self) -> Option<FrontendControlFd> {
+    pub fn frontend_control_fd(&self) -> FrontendControlFd {
         self.frontend_control_fd.clone()
     }
 

@@ -1690,7 +1690,6 @@ mod tests {
                             .frontend_runtime(frontends[i])
                             .unwrap()
                             .frontend_control_fd()
-                            .unwrap()
                     };
                     assert_ne!(control_fd(0), control_fd(1));
 

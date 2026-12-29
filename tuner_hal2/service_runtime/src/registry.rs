@@ -592,7 +592,7 @@ impl RuntimeRegistry {
                 existing.backend == entry.backend && existing.device_path == entry.device_path
             })
             .and_then(|existing| self.frontend_runtimes.get(&existing.id))
-            .and_then(FrontendRuntime::frontend_control_fd);
+            .map(FrontendRuntime::frontend_control_fd);
         let runtime =
             FrontendRuntime::new_with_frontend_control_fd(entry.id.0, entry.backend, control_fd);
         self.frontend_runtimes.insert(entry.id, runtime);
@@ -801,6 +801,18 @@ impl RuntimeRegistry {
         self.lnb_registry.entries.keys().copied().collect()
     }
 
+    pub(crate) fn owned_lnb_ids_for_frontend(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Vec<LnbRuntimeId> {
+        self.lnb_registry
+            .entries
+            .values()
+            .filter(|entry| entry.owner_frontend_id == frontend_id)
+            .map(|entry| entry.id)
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn lnb_registry(&self) -> &LnbRegistry {
         &self.lnb_registry
@@ -920,7 +932,7 @@ impl RuntimeRegistry {
         for frontend_id in self.lnb_rail_frontend_ids(id) {
             let control_fd = self
                 .frontend_runtime(frontend_id)
-                .and_then(FrontendRuntime::frontend_control_fd);
+                .map(FrontendRuntime::frontend_control_fd);
             if let Some(control_fd) = control_fd {
                 if control_fd.has_active_worker()? {
                     return Ok(true);
@@ -2024,7 +2036,6 @@ mod single_use_contract_tests {
                 .frontend_runtime(FrontendRuntimeId(id))
                 .unwrap()
                 .frontend_control_fd()
-                .unwrap()
         };
         assert_eq!(fd(1), fd(3));
         assert_ne!(fd(1), fd(2));

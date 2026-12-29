@@ -12,7 +12,7 @@ use super::TunerServiceRuntime;
 use crate::lnb_backend_adapter::{
     ServiceRuntimeLnbBackendSnapshot, ServiceRuntimeLnbProfileAdapter,
 };
-use crate::registry::{FrontendRuntimeId, LnbPhysicalIoPermit, LnbRegistryProfile, LnbRuntimeId};
+use crate::registry::{LnbPhysicalIoPermit, LnbRegistryProfile, LnbRuntimeId};
 use crate::LnbBackendFailureDiagnosticRecord;
 
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
@@ -198,23 +198,6 @@ impl<'a> LnbMutationContext<'a> {
             .registry_mut()
             .set_lnb_callback_registered(lnb_key, false)
             .map_err(map_lnb_failure)
-    }
-
-    pub(crate) fn owned_lnb_ids_for_frontend(&mut self, frontend_id: i32) -> Vec<i32> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        self.runtime
-            .registry()
-            .lnb_ids()
-            .into_iter()
-            .filter(|lnb_id| {
-                self.runtime
-                    .registry()
-                    .lnb(*lnb_id)
-                    .map(|entry| entry.owner_frontend_id == frontend_key)
-                    .unwrap_or(false)
-            })
-            .map(|lnb_id| lnb_id.0)
-            .collect()
     }
 
     pub(crate) fn prepare_lnb_lifecycle_close(

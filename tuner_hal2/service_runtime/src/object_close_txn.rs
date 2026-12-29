@@ -1948,15 +1948,17 @@ fn frontend_owner_loss_lnb_keys(
     if entry.object_kind != AidlObjectKind::Frontend {
         return Ok(Vec::new());
     }
+    let frontend_id = i32::try_from(entry.ledger_id.0).map_err(|_| {
+        HalError::invalid_state(
+            HalInvalidStateKind::InvalidLifecycle,
+            "frontend runtime ID is outside range",
+        )
+    })?;
     Ok(runtime
         .registry()
-        .lnb_ids()
+        .owned_lnb_ids_for_frontend(crate::registry::FrontendRuntimeId(frontend_id))
         .into_iter()
         .filter_map(|id| {
-            let lnb = runtime.registry().lnb(id)?;
-            if i64::from(lnb.owner_frontend_id.0) != entry.ledger_id.0 {
-                return None;
-            }
             runtime
                 .object_table()
                 .active_entry_for_runtime(
@@ -4269,6 +4271,55 @@ mod frontend_root_reopen_tests {
     }
 
     #[test]
+    fn frontend_owner_loss_enumerates_all_owned_lnbs_and_only_their_current_objects() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+
+        let profile = LnbRegistryProfile::Px4Device15VOnly;
+        let mut service = shared_power_profile_runtime(profile);
+        let mut extra = service.registry().lnb(LnbRuntimeId(10001)).unwrap().clone();
+        extra.id = LnbRuntimeId(10003);
+        extra.name = Some("extra".into());
+        service
+            .registry_mut_for_test()
+            .register_lnb(extra, "extra".into())
+            .unwrap();
+        let frontend = service
+            .root_open_txn()
+            .open_frontend_root_object_for_id(1, open_method())
+            .unwrap();
+        let open_lnb = |service: &mut TunerServiceRuntime, id| {
+            service
+                .root_open_txn()
+                .open_lnb_root_object_for_id(
+                    id,
+                    AidlMethodCall::PublicApi {
+                        object: AidlObjectKind::Tuner,
+                        api: AidlApi::TunerOpenLnbById,
+                    },
+                )
+                .unwrap()
+        };
+        let first = open_lnb(&mut service, 10001);
+        let _peer = open_lnb(&mut service, 10002);
+        let extra = open_lnb(&mut service, 10003);
+        assert_eq!(
+            service
+                .registry()
+                .owned_lnb_ids_for_frontend(FrontendRuntimeId(1)),
+            vec![LnbRuntimeId(10001), LnbRuntimeId(10003)]
+        );
+        assert_eq!(
+            frontend_owner_loss_lnb_keys(&service, frontend.object_id(), frontend.generation())
+                .unwrap(),
+            vec![
+                (first.object_id(), first.generation()),
+                (extra.object_id(), extra.generation()),
+            ]
+        );
+    }
+
+    #[test]
     fn frontend_owner_loss_closes_public_lnb_and_callback_in_same_cascade() {
         use crate::boot::CallbackArtifactCleanupResult;
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
@@ -5959,10 +6010,9 @@ mod frontend_root_reopen_tests {
                 .unwrap()
                 .frontend_control_fd();
             #[cfg(feature = "test-px4-session")]
-            let retained = fd.as_ref().map(|fd| {
-                fd.retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
-                    .unwrap()
-            });
+            let retained = fd
+                .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
+                .unwrap();
             let runtime = Arc::new(Mutex::new(service));
             let (completion, result) = execute_lnb_close_attempt(&runtime, &object, true);
             result.unwrap();
@@ -6074,20 +6124,19 @@ mod frontend_root_reopen_tests {
                 .unwrap()
                 .frontend_control_fd();
             #[cfg(feature = "test-px4-session")]
-            let peer_fd = shared_fd.as_ref().map(|fd| {
-                fd.retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
-                    .unwrap()
-            });
+            let peer_fd = shared_fd
+                .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
+                .unwrap();
             #[cfg(feature = "test-px4-session")]
-            if let Some(fd) = &shared_fd {
+            {
+                let fd = &shared_fd;
                 assert_eq!(
                     service
                         .registry()
                         .frontend_runtime(FrontendRuntimeId(1))
                         .unwrap()
-                        .frontend_control_fd()
-                        .as_ref(),
-                    Some(fd)
+                        .frontend_control_fd(),
+                    *fd
                 );
                 assert!(fd.has_active_worker().unwrap());
             }
@@ -6112,7 +6161,8 @@ mod frontend_root_reopen_tests {
                 .frontend_txn()
                 .has_uncollected_frontend_cleanup(peer, None));
             #[cfg(feature = "test-px4-session")]
-            if let Some(fd) = &shared_fd {
+            {
+                let fd = &shared_fd;
                 assert!(fd.has_active_worker().unwrap());
             }
             #[cfg(feature = "test-px4-session")]

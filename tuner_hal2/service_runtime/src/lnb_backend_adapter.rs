@@ -46,7 +46,7 @@ impl ServiceRuntimeLnbBackendSnapshot {
             device_path: frontend_entry.device_path.clone(),
             control_fd: registry
                 .frontend_runtime(frontend_entry.id)
-                .and_then(|runtime| runtime.frontend_control_fd()),
+                .map(|runtime| runtime.frontend_control_fd()),
         };
         Ok(Self {
             target_lnb_id,

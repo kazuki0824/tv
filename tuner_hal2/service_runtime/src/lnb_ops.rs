@@ -355,13 +355,14 @@ pub(crate) fn close_lnbs_from_frontend_owner_loss_report(
     frontend_id: i32,
 ) -> Vec<(i32, Result<(), HalError>)> {
     let owned_lnb_ids = match lock_shared_lnb_runtime(&runtime) {
-        Ok(mut guard) => guard
-            .lnb_mutation_context()
-            .owned_lnb_ids_for_frontend(frontend_id),
+        Ok(guard) => guard
+            .registry()
+            .owned_lnb_ids_for_frontend(crate::registry::FrontendRuntimeId(frontend_id)),
         Err(error) => return vec![(frontend_id, Err(error))],
     };
     let mut outcomes = Vec::with_capacity(owned_lnb_ids.len());
     for lnb_id in owned_lnb_ids {
+        let lnb_id = lnb_id.0;
         let result = lnb_io_authority_for_runtime_id(&runtime, lnb_id).and_then(|authority| {
             close_lnb_runtime_with_authority(
                 &runtime,
@@ -2027,8 +2028,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .registry()
                     .frontend_runtime(FrontendRuntimeId(active_frontend))
                     .unwrap()
-                    .frontend_control_fd()
-                    .unwrap();
+                    .frontend_control_fd();
                 let retained = active_fd
                     .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
                     .unwrap();
@@ -2122,8 +2122,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         .registry()
                         .frontend_runtime(FrontendRuntimeId(active_frontend))
                         .unwrap()
-                        .frontend_control_fd()
-                        .unwrap();
+                        .frontend_control_fd();
                     let mut retained = Some(
                         active_fd
                             .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
