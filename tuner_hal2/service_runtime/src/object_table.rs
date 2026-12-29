@@ -571,15 +571,19 @@ impl RuntimeObjectTable {
         }
         // 実行中の子とは競合させない。Frontend owner lossが回収する公開LNBの
         // 未実行義務だけは、Frontendの固定lease解除より先に完了させる必要がない。
-        if self.has_active_cleanup_attempt_in_cascade(object_id, generation)?
-            || self.has_descendant_outstanding_cleanup(object_id, generation)
-        {
+        if self.has_active_cleanup_attempt_in_cascade(object_id, generation)? {
             return Err(RuntimeObjectTableError::InvalidLifecycle {
                 object_id,
                 lifecycle,
             });
         }
         let adopted = self.owner_loss_lnb_cleanup_obligations(object_id, generation);
+        if self.has_descendant_outstanding_cleanup(object_id, generation, &adopted) {
+            return Err(RuntimeObjectTableError::InvalidLifecycle {
+                object_id,
+                lifecycle,
+            });
+        }
         let attempt = self
             .object_close_txn
             .begin_cleanup_attempt(object_id, generation, authority)
@@ -813,8 +817,8 @@ impl RuntimeObjectTable {
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
+        adopted: &[AidlObjectId],
     ) -> bool {
-        let adopted = self.owner_loss_lnb_cleanup_obligations(object_id, generation);
         self.descendant_object_keys(object_id, generation)
             .into_iter()
             .any(|(id, gen)| {
@@ -831,13 +835,13 @@ impl RuntimeObjectTable {
         // 独立した義務がある子は未実行の祖先を待たない。祖先の物理実行との
         // 競合は別途同じruntime lockで検査する。子自身の義務がない場合だけ
         // 既存の親cascadeへ委譲する。
+        let adopted = self.owner_loss_lnb_cleanup_obligations(object_id, generation);
         if self
             .object_close_txn
             .has_outstanding_obligation(object_id, generation)
         {
-            return Ok(self.has_descendant_outstanding_cleanup(object_id, generation));
+            return Ok(self.has_descendant_outstanding_cleanup(object_id, generation, &adopted));
         }
-        let adopted = self.owner_loss_lnb_cleanup_obligations(object_id, generation);
         Ok(self
             .related_cleanup_keys(object_id, generation, false)?
             .into_iter()

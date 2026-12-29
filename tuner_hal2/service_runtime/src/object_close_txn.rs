@@ -6964,53 +6964,61 @@ mod frontend_root_reopen_tests {
         };
         use std::sync::Mutex;
 
-        for (profile, initial, next, fixed) in [
+        for (profile, initial, next, expected_voltage, fixed) in [
             (
                 LnbRegistryProfile::Px4Device15VOnly,
                 LnbVoltageRequest::Voltage15V,
                 LnbVoltageRequest::Voltage15V,
+                LnbVoltage::Voltage15V,
                 false,
             ),
             (
                 LnbRegistryProfile::Px4Device15VOnly,
                 LnbVoltageRequest::Voltage15V,
                 LnbVoltageRequest::Voltage15V,
+                LnbVoltage::Voltage15V,
                 true,
             ),
             (
                 LnbRegistryProfile::EarthPt1FixedLnb,
                 LnbVoltageRequest::Voltage11V,
                 LnbVoltageRequest::Voltage11V,
+                LnbVoltage::Voltage11V,
                 false,
             ),
             (
                 LnbRegistryProfile::EarthPt1FixedLnb,
                 LnbVoltageRequest::Voltage11V,
                 LnbVoltageRequest::Voltage15V,
+                LnbVoltage::Voltage15V,
                 false,
             ),
             (
                 LnbRegistryProfile::EarthPt1FixedLnb,
                 LnbVoltageRequest::Voltage11V,
                 LnbVoltageRequest::Voltage15V,
+                LnbVoltage::Voltage15V,
                 true,
             ),
             (
                 LnbRegistryProfile::EarthPt1FixedLnb,
                 LnbVoltageRequest::Voltage15V,
                 LnbVoltageRequest::Voltage11V,
+                LnbVoltage::Voltage11V,
                 false,
             ),
             (
                 LnbRegistryProfile::EarthPt1FixedLnb,
                 LnbVoltageRequest::Voltage15V,
                 LnbVoltageRequest::Voltage15V,
+                LnbVoltage::Voltage15V,
                 false,
             ),
             (
                 LnbRegistryProfile::EarthPt1FixedLnb,
                 LnbVoltageRequest::Voltage15V,
                 LnbVoltageRequest::Voltage15V,
+                LnbVoltage::Voltage15V,
                 true,
             ),
         ] {
@@ -7125,14 +7133,7 @@ mod frontend_root_reopen_tests {
                             .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
                             .unwrap();
                         let peer_lnb = guard.registry().lnb_runtime(b).unwrap();
-                        assert_eq!(
-                            peer_lnb.registry_state().voltage,
-                            match next {
-                                LnbVoltageRequest::Voltage11V => LnbVoltage::Voltage11V,
-                                LnbVoltageRequest::Voltage15V => LnbVoltage::Voltage15V,
-                                _ => unreachable!(),
-                            }
-                        );
+                        assert_eq!(peer_lnb.registry_state().voltage, expected_voltage);
                         let own = guard.registry().lnb_runtime(a).unwrap();
                         assert_eq!(own.backend_committed_state(), history);
                         assert_eq!(own.registry_state(), candidate);
