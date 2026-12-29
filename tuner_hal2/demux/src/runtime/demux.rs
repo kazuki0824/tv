@@ -1118,6 +1118,7 @@ impl DemuxRuntime {
                     continue;
                 };
                 sink.reset_av_timestamp_association_for_origin(origin);
+                sink.reset_section_delivery_state_for_origin(origin);
                 match sink.open_kind() {
                     PipelineOpenKind::Raw => sources.push((sink_id, sink.generation())),
                     PipelineOpenKind::Pcr => self.invalidate_pcr_clock_anchor(sink_id),
@@ -1154,6 +1155,7 @@ impl DemuxRuntime {
         self.pipeline.reset_origin(origin);
         for filter in self.filters.values_mut() {
             filter.reset_av_timestamp_association_for_origin(origin);
+            filter.reset_section_delivery_state_for_origin(origin);
         }
         // 直結Rawはplaybackとfrontendで出力originを共有する。実際に対象入力を観測した枝だけを失効する。
         let direct_raw_sources: Vec<_> = self
@@ -1985,7 +1987,6 @@ impl DemuxRuntime {
             filter.clear_queued_payload_state();
             filter.reset_section_delivery_state();
             filter.reset_av_timestamp_association();
-            filter.clear_pending_start_id();
         }
         if let Some(drain) = drain {
             if let Err(error) = drain.commit() {
@@ -2827,7 +2828,6 @@ impl DemuxRuntime {
             filter.clear_queued_payload_state();
             filter.reset_section_delivery_state();
             filter.reset_av_timestamp_association();
-            filter.clear_pending_start_id();
             true
         } else {
             false
@@ -4137,7 +4137,6 @@ impl DemuxRuntime {
         filter.clear_queued_payload_state();
         filter.reset_section_delivery_state();
         filter.reset_av_timestamp_association();
-        filter.clear_pending_start_id();
         match next_source_generation {
             Some(source_filter_generation) => {
                 if !filter.set_source_filter(
@@ -4307,7 +4306,6 @@ impl DemuxRuntime {
             filter.clear_queued_payload_state();
             filter.reset_section_delivery_state();
             filter.reset_av_timestamp_association();
-            filter.clear_pending_start_id();
         }
         self.pcr_clock_anchor_store
             .commit_invalidation(prepared.pcr_invalidation);
@@ -4673,6 +4671,8 @@ impl DemuxRuntime {
             {
                 continue;
             }
+            // 直結Sectionのtargetは実際に対象PIDの入力元が切り替わった時点で失効する。
+            filter.reset_section_delivery_state_on_input_switch(origin);
             let misses_current = missed_payload
                 && (filter.state() == FilterRuntimeState::Stopped
                     || (!forwarded && filter.state().is_started()));

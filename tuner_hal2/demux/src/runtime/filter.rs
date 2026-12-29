@@ -592,6 +592,26 @@ impl FilterRuntime {
         self.section_delivery_state = SectionDeliveryState::default();
     }
 
+    pub(crate) fn reset_section_delivery_state_for_origin(&mut self, origin: TsInputOrigin) {
+        if self
+            .section_delivery_state
+            .target
+            .is_some_and(|target| target.origin == origin)
+        {
+            self.reset_section_delivery_state();
+        }
+    }
+
+    pub(crate) fn reset_section_delivery_state_on_input_switch(&mut self, origin: TsInputOrigin) {
+        if self
+            .section_delivery_state
+            .target
+            .is_some_and(|target| target.origin != origin)
+        {
+            self.reset_section_delivery_state();
+        }
+    }
+
     pub(crate) fn accepts_pes_stream_id(&self, stream_id: u8) -> bool {
         match self.pes_stream_id {
             None | Some(crate::config::PES_STREAM_ID_WILDCARD) => true,
@@ -839,7 +859,7 @@ impl FilterRuntime {
     pub fn mark_failed(&mut self) {
         self.audio_timestamp_association.reset();
         self.video_timestamp_association.reset();
-        self.clear_pending_start_id();
+        self.pending_start_id = None;
         self.state = FilterRuntimeState::Failed;
         self.delivery_not_before = None;
     }
@@ -862,6 +882,7 @@ impl FilterRuntime {
         Ok(())
     }
 
+    // 未通知の再設定はデータ/入力境界で失効させない。失敗または配送確定だけで消費する。
     pub(crate) const fn pending_start_id(&self) -> Option<i32> {
         self.pending_start_id
     }
@@ -872,10 +893,6 @@ impl FilterRuntime {
         }
         self.pending_start_id = None;
         true
-    }
-
-    pub(crate) fn clear_pending_start_id(&mut self) {
-        self.pending_start_id = None;
     }
 
     fn rearm_delivery_deadline_if_needed(&mut self) {

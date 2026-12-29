@@ -587,6 +587,8 @@
 
 # 2026-12-28 録画索引とPESヘッダー検査の残存不備を是正する（#344）
 
+- 再設定済みFilterに残る未配送startIdはデータ・Raw source・入力世代境界の後も次の有効eventへ引き継ぐ。既配送IDは再発行しない。Playback入力切替・flush・削除時に旧originのSection TableInfoだけを失効し、同一入力のstop/start・再設定および未使用DVR操作では維持する。公開event投影と実Playback FMQの直結・多段比較で検査する。
+
 - 明示Raw世代境界では直接・間接のPES/Sectionを含む全対象子孫に既存の排出・FMQ・遅延計上・Section配送状態の初期化を適用する。stop/startでは保持する。既排出済みの隔離Filterだけを再排出不要とする共通条件を維持し、1〜3段・全境界・再送/無再送・別枝・隔離後処理を検査する。
 
 - 隔離済みRecordのDVR後片付けおよびRaw上流境界では既存gateの閉鎖、許可済みproducerなし、保留通知なしを確認できた場合だけ排出済みとして扱う。初回失敗・未排出・lock/後片付け失敗は従来通り報告し、正常な他Filterを維持する。同じ排出判定を共用し、直近/多段Rawの境界54条件、試験用通知上限N/N+1/2NのTSと録画先の境界24条件、公開DVR操作16条件で回帰検査する。公開open/configure/closeと同一DVRの2本目Record準備を既存試験から共通化する。

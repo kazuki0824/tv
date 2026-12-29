@@ -1530,6 +1530,180 @@ mod raw_filter_event_projection_tests {
     }
 
     #[test]
+    fn configured_restart_notification_survives_input_and_filter_boundaries() {
+        use crate::queue_cleanup_use_case::QueueCleanupUseCase;
+        let pid = 0x100;
+        let config = FilterConfig {
+            open_type: FilterOpenType::TsPes,
+            tpid: pid,
+            kind: FilterConfigKind::TsPes(PesSettings {
+                stream_id: 0xffff,
+                raw: false,
+            }),
+        };
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3];
+        for depth in [2, 3, 1, 0] {
+            for boundary in 0..=5 {
+                if depth == 0 && matches!(boundary, 1 | 3 | 5) {
+                    continue;
+                }
+                for already_notified in [false, true] {
+                    let (mut runtime, demux_id, filter_id) =
+                        configured_raw_filter(config.open_type, pid, config.kind.clone());
+                    let mut top = filter_id;
+                    for _ in 0..depth {
+                        let source_id = runtime.allocate_filter_runtime(demux_id).unwrap().id.0;
+                        runtime
+                            .register_demux_filter_runtime(
+                                demux_id,
+                                source_id,
+                                &OpenFilterRequest {
+                                    open_type: FilterOpenType::TsRaw,
+                                    buffer_size: 4096,
+                                    callback_present: false,
+                                },
+                            )
+                            .unwrap();
+                        runtime
+                            .configure_filter_runtime_request(
+                                source_id,
+                                FilterConfig {
+                                    open_type: FilterOpenType::TsRaw,
+                                    tpid: pid,
+                                    kind: FilterConfigKind::TsRaw,
+                                },
+                            )
+                            .unwrap();
+                        runtime.transact_stop_filter_runtime(top).unwrap();
+                        runtime
+                            .set_filter_data_source_non_null(demux_id, top, source_id)
+                            .unwrap();
+                        runtime.start_filter_runtime(source_id).unwrap();
+                        runtime.start_filter_runtime(top).unwrap();
+                        top = source_id;
+                    }
+                    runtime.transact_stop_filter_runtime(filter_id).unwrap();
+                    runtime
+                        .configure_filter_runtime_request(filter_id, config.clone())
+                        .unwrap();
+                    let pending = |runtime: &TunerServiceRuntime| {
+                        runtime
+                            .registry
+                            .demux_runtime(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .pending_filter_start_id(filter_id)
+                            .unwrap()
+                    };
+                    assert_eq!(pending(&runtime), Some(1));
+                    let event_types = |snapshots: Vec<FilterEventDeliverySnapshot>| {
+                        snapshots
+                            .into_iter()
+                            .filter(|s| s.filter_id == filter_id)
+                            .filter_map(|s| match s.event {
+                                FilterEventDelivery::StartId(id) => Some(id),
+                                FilterEventDelivery::Pes { .. } => Some(0),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let packet = |cc| {
+                        let mut p = packet_with_payload(pid as u16, true, &pes);
+                        p[3] |= cc;
+                        p
+                    };
+                    let consume = |runtime: &mut TunerServiceRuntime| {
+                        runtime
+                            .commit_filter_start_id_delivery(
+                                AidlObjectId(20_000 + i64::from(filter_id)),
+                                AidlObjectGeneration(1),
+                                filter_id,
+                                1,
+                            )
+                            .unwrap();
+                    };
+                    if already_notified {
+                        runtime.start_filter_runtime(filter_id).unwrap();
+                        let (_, snapshots) = push_and_project(&mut runtime, demux_id, &packet(0));
+                        assert_eq!(event_types(snapshots), [1, 0]);
+                        consume(&mut runtime);
+                        runtime.transact_stop_filter_runtime(filter_id).unwrap();
+                    }
+                    match boundary {
+                        0 => QueueCleanupUseCase::filter(&mut runtime, top)
+                            .execute()
+                            .unwrap(),
+                        1 => {
+                            runtime.unregister_filter_runtime(top).unwrap();
+                        }
+                        2 => {
+                            if depth > 0 {
+                                runtime.transact_stop_filter_runtime(top).unwrap();
+                                runtime.start_filter_runtime(top).unwrap();
+                            }
+                        }
+                        3 => {
+                            runtime.transact_stop_filter_runtime(top).unwrap();
+                            runtime
+                                .configure_filter_runtime_request(
+                                    top,
+                                    FilterConfig {
+                                        open_type: FilterOpenType::TsRaw,
+                                        tpid: pid,
+                                        kind: FilterConfigKind::TsRaw,
+                                    },
+                                )
+                                .unwrap();
+                            runtime.start_filter_runtime(top).unwrap();
+                        }
+                        4 => {
+                            use maleicacid_tuner_hal2_demux::{
+                                DemuxStreamBoundaryRequest, PipelineBoundaryReason,
+                            };
+                            let demux = runtime
+                                .registry
+                                .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                                .unwrap();
+                            let boundary = demux
+                                .prepare_stream_boundary_from_typed_request(
+                                    DemuxStreamBoundaryRequest::new(
+                                        PipelineBoundaryReason::TuneStart,
+                                    ),
+                                )
+                                .unwrap();
+                            demux
+                                .commit_stream_boundary_from_typed_request(boundary)
+                                .unwrap();
+                        }
+                        5 => {
+                            runtime
+                                .disconnect_filter_data_source(demux_id, filter_id)
+                                .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                    assert_eq!(pending(&runtime), (!already_notified).then_some(1));
+                    runtime.start_filter_runtime(filter_id).unwrap();
+                    let (_, snapshots) = push_and_project(&mut runtime, demux_id, &packet(1));
+                    assert_eq!(
+                        event_types(snapshots),
+                        if already_notified {
+                            vec![0]
+                        } else {
+                            vec![1, 0]
+                        },
+                        "depth={depth}, boundary={boundary}, notified={already_notified}"
+                    );
+                    if !already_notified {
+                        consume(&mut runtime);
+                    }
+                    let (_, snapshots) = push_and_project(&mut runtime, demux_id, &packet(2));
+                    assert_eq!(event_types(snapshots), [0]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn missing_pending_start_id_owner_rejects_event_batch() {
         let (mut runtime, demux_id, filter_id) = configured_raw_filter(
             FilterOpenType::TsSection,

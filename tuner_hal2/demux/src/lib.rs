@@ -3936,6 +3936,9 @@ mod tests {
             .unwrap();
         demux.start_filter_runtime(72).unwrap();
         demux.flush_filter_runtime(72).unwrap();
+        assert_eq!(demux.pending_filter_start_id(72).unwrap(), Some(3));
+        assert!(demux.commit_pending_filter_start_id(72, 3).unwrap());
+        demux.flush_filter_runtime(72).unwrap();
         assert_eq!(demux.pending_filter_start_id(72).unwrap(), None);
     }
 
@@ -8261,32 +8264,49 @@ mod tests {
         }
     }
 
+    fn section_table_test_pat(version: u8, number: u8) -> Vec<u8> {
+        let mut pat = vec![
+            0,
+            0xb0,
+            13,
+            0x12,
+            0x34,
+            0xc1 | (version << 1),
+            number,
+            1,
+            0,
+            1,
+            0xe1,
+            0,
+        ];
+        let crc = crate::sections::crc32_mpeg(&pat);
+        pat.extend(crc.to_be_bytes());
+        pat
+    }
+
+    fn section_table_test_config() -> crate::config::SectionRuntimeConfig {
+        use crate::config::{SectionCondition, SectionConditionKind, SectionRuntimeConfig};
+        SectionRuntimeConfig {
+            check_crc: true,
+            repeat: false,
+            length_field_bits: 12,
+            condition: SectionCondition {
+                kind: SectionConditionKind::TableInfo,
+                filter: vec![0],
+                mask: vec![0xff],
+                mode: vec![0],
+                table_id: Some(0),
+                version: None,
+            },
+        }
+    }
+
     #[test]
     fn raw_ancestor_boundary_resets_section_table_target_only_in_affected_branch() {
-        use crate::config::{SectionCondition, SectionConditionKind, SectionRuntimeConfig};
-        let section = |version: u8, number: u8| {
-            let mut pat = vec![
-                0,
-                0xb0,
-                13,
-                0x12,
-                0x34,
-                0xc1 | (version << 1),
-                number,
-                1,
-                0,
-                1,
-                0xe1,
-                0,
-            ];
-            let crc = crate::sections::crc32_mpeg(&pat);
-            pat.extend(crc.to_be_bytes());
-            pat
-        };
-        let v3_0 = section(3, 0);
-        let v3_1 = section(3, 1);
-        let v4_0 = section(4, 0);
-        let v4_1 = section(4, 1);
+        let v3_0 = section_table_test_pat(3, 0);
+        let v3_1 = section_table_test_pat(3, 1);
+        let v4_0 = section_table_test_pat(4, 0);
+        let v4_1 = section_table_test_pat(4, 1);
         let packet =
             |cc, section: &[u8]| exact_pes_ts(0, cc, true, false, &[&[0], section].concat());
         for depth in 1..=3 {
@@ -8301,19 +8321,7 @@ mod tests {
                         FilterOpenType::TsSection,
                         0,
                         depth,
-                        Some(SectionRuntimeConfig {
-                            check_crc: true,
-                            repeat: false,
-                            length_field_bits: 12,
-                            condition: SectionCondition {
-                                kind: SectionConditionKind::TableInfo,
-                                filter: vec![0],
-                                mask: vec![0xff],
-                                mode: vec![0],
-                                table_id: Some(0),
-                                version: None,
-                            },
-                        }),
+                        Some(section_table_test_config()),
                     );
                     if let Some(id) = playback {
                         start_record_test_playback(&mut demux, id);
@@ -8347,6 +8355,154 @@ mod tests {
                             }
                         );
                     }
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PlaybackTableBoundary {
+        Flush,
+        StoppedFlush,
+        RemoveReopen,
+        Switch,
+        StopStart,
+        Reconfigure,
+        UnusedDvrFlush,
+    }
+
+    #[test]
+    fn playback_boundary_resets_table_target_only_for_affected_input() {
+        use PlaybackTableBoundary::*;
+        let v3_0 = section_table_test_pat(3, 0);
+        let v3_1 = section_table_test_pat(3, 1);
+        let v4_0 = section_table_test_pat(4, 0);
+        let v4_1 = section_table_test_pat(4, 1);
+        let packet =
+            |cc, section: &[u8]| exact_pes_ts(0, cc, true, false, &[&[0], section].concat());
+        for depth in 0..=3 {
+            for operation in [
+                Flush,
+                StoppedFlush,
+                RemoveReopen,
+                Switch,
+                StopStart,
+                Reconfigure,
+                UnusedDvrFlush,
+            ] {
+                for complete in [false, true] {
+                    let reset = matches!(operation, Flush | StoppedFlush | RemoveReopen | Switch);
+                    let mut demux = raw_ancestor_test_demux(
+                        FilterOpenType::TsSection,
+                        0,
+                        depth,
+                        Some(section_table_test_config()),
+                    );
+                    start_record_test_playback(&mut demux, 87);
+                    feed_record_test_playback(&mut demux, 87, &packet(3, &v3_0));
+                    for id in [73, 74] {
+                        assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), v3_0);
+                    }
+                    if complete {
+                        feed_record_test_playback(&mut demux, 87, &packet(4, &v3_1));
+                        for id in [73, 74] {
+                            assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), v3_1);
+                        }
+                    }
+                    let mut next_dvr = 87;
+                    match operation {
+                        Flush => demux.flush_dvr_runtime(87).unwrap(),
+                        StoppedFlush => {
+                            demux.stop_dvr_runtime(87).unwrap();
+                            demux.flush_dvr_runtime(87).unwrap();
+                            demux.start_dvr_runtime(87).unwrap();
+                        }
+                        RemoveReopen => {
+                            demux.remove_dvr(87).unwrap();
+                            start_record_test_playback(&mut demux, 87);
+                        }
+                        Switch => {
+                            demux.stop_dvr_runtime(87).unwrap();
+                            start_record_test_playback(&mut demux, 88);
+                            next_dvr = 88;
+                        }
+                        StopStart => {
+                            demux.stop_dvr_runtime(87).unwrap();
+                            demux.start_dvr_runtime(87).unwrap();
+                        }
+                        Reconfigure => {
+                            demux.stop_dvr_runtime(87).unwrap();
+                            demux.configure_dvr_runtime(87).unwrap();
+                            demux.start_dvr_runtime(87).unwrap();
+                        }
+                        UnusedDvrFlush => {
+                            start_record_test_playback(&mut demux, 88);
+                            demux.flush_dvr_runtime(88).unwrap();
+                        }
+                    }
+                    let first_cc = if complete { 5 } else { 4 };
+                    for (cc, data, deliver) in [
+                        (first_cc, &v4_0, reset),
+                        (first_cc + 1, &v4_1, reset),
+                        (first_cc + 2, &v3_1, !reset && !complete),
+                    ] {
+                        feed_record_test_playback(&mut demux, next_dvr, &packet(cc, data));
+                        for id in [73, 74] {
+                            assert_eq!(
+                                demux.read_filter_fmq_bytes_for_test(id).unwrap(),
+                                if deliver { data.as_slice() } else { &[][..] },
+                                "depth={depth} operation={operation:?} complete={complete} cc={cc} id={id}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn previous_playback_boundary_preserves_current_table_target() {
+        let v3_0 = section_table_test_pat(3, 0);
+        let v3_1 = section_table_test_pat(3, 1);
+        let v4_0 = section_table_test_pat(4, 0);
+        let v4_1 = section_table_test_pat(4, 1);
+        let packet =
+            |cc, section: &[u8]| exact_pes_ts(0, cc, true, false, &[&[0], section].concat());
+        for depth in 0..=3 {
+            for remove in [false, true] {
+                let mut demux = raw_ancestor_test_demux(
+                    FilterOpenType::TsSection,
+                    0,
+                    depth,
+                    Some(section_table_test_config()),
+                );
+                start_record_test_playback(&mut demux, 87);
+                feed_record_test_playback(&mut demux, 87, &packet(3, &v4_0));
+                for id in [73, 74] {
+                    assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), v4_0);
+                }
+                demux.stop_dvr_runtime(87).unwrap();
+                start_record_test_playback(&mut demux, 88);
+                feed_record_test_playback(&mut demux, 88, &packet(4, &v3_0));
+                for id in [73, 74] {
+                    assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), v3_0);
+                }
+                if remove {
+                    demux.remove_dvr(87).unwrap();
+                } else {
+                    demux.flush_dvr_runtime(87).unwrap();
+                }
+                feed_record_test_playback(&mut demux, 88, &packet(5, &v4_1));
+                for id in [73, 74] {
+                    assert!(demux.read_filter_fmq_bytes_for_test(id).unwrap().is_empty());
+                }
+                feed_record_test_playback(&mut demux, 88, &packet(6, &v3_1));
+                for id in [73, 74] {
+                    assert_eq!(
+                        demux.read_filter_fmq_bytes_for_test(id).unwrap(),
+                        v3_1,
+                        "depth={depth} remove={remove} id={id}"
+                    );
                 }
             }
         }
