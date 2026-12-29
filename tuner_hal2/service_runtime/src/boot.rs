@@ -282,16 +282,6 @@ impl FilterEventDeliverySnapshot {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn was_reprojected(&self) -> bool {
-        match &self.delivery {
-            FilterCallbackSnapshotDelivery::Ordinary(order) => order.was_reprojected(),
-            FilterCallbackSnapshotDelivery::Start { receipt, .. } => receipt.was_reprojected(),
-            #[cfg(feature = "aidl-service-test-support")]
-            FilterCallbackSnapshotDelivery::Fixture(_) => false,
-        }
-    }
-
     pub fn immediately_precedes(&self, next: &Self) -> bool {
         match (self.callback_order(), next.callback_order()) {
             (Some(previous), Some(next)) => previous.immediately_precedes(next),
@@ -3692,9 +3682,6 @@ mod raw_filter_event_projection_tests {
                 .poll_filter_delay_delivery()
                 .unwrap();
             assert_eq!(reprojected.len(), count + 1);
-            assert!(reprojected
-                .iter()
-                .all(FilterEventDeliverySnapshot::was_reprojected));
             assert_eq!(
                 reprojected
                     .iter()

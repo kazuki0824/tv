@@ -1220,9 +1220,6 @@ impl FilterCallbackOrder {
     pub fn sequence(&self) -> u64 {
         self.key.sequence
     }
-    pub fn was_reprojected(&self) -> bool {
-        self.key.revision != 0
-    }
     pub fn event(&self) -> &FilterCallbackEvent {
         &self.event
     }
@@ -1262,9 +1259,6 @@ impl FilterCallbackStart {
     }
     pub fn sequence(&self) -> u64 {
         self.sequence
-    }
-    pub fn was_reprojected(&self) -> bool {
-        self.revision != 0
     }
     pub fn start_id(&self) -> i32 {
         self.start_id
@@ -2235,7 +2229,7 @@ mod dvr_queue_cleanup_tests {
             }
             for (sequence, order) in returned.iter().enumerate() {
                 assert_eq!(order.sequence(), sequence as u64);
-                assert!(order.was_reprojected());
+                assert_ne!(order.key.revision, 0);
                 let mut permit = gate
                     .callback_admission(order)
                     .unwrap()
