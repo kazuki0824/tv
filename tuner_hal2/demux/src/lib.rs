@@ -8756,12 +8756,13 @@ mod tests {
 
     #[test]
     fn mpeg2_ps_video_payload_requires_nonzero_video_bound() {
-        let video = [0xe1, 0xe0, 8];
+        let video = [0xe0, 0xe0, 8];
         let all_video = [0xb9, 0xe0, 8];
         let aux_video = [0xb7, 0xc0, 0x11, 0xb6, 0xe0, 8];
         let all_extended = [0xfd, 0xe0, 8];
         for (stream_id, extension, entry, sequence) in [
             (0xe0, None, all_video.as_slice(), true),
+            (0xe0, None, video.as_slice(), true),
             (0xef, None, video.as_slice(), true),
             (0xfd, Some(0x10), all_video.as_slice(), true),
             (0xfd, Some(0x1f), aux_video.as_slice(), true),
@@ -8769,13 +8770,15 @@ mod tests {
             (0xe0, None, all_video.as_slice(), false),
             (0xfd, Some(0x10), all_extended.as_slice(), false),
         ] {
-            for bound in [0, 1, 16, 17] {
-                let mut pes =
-                    system_header_pes(stream_id, &[entry], sequence, extension, Some([0x60, 8]));
-                // fixture: system_header()先頭30、video_boundはmarkerに続く下位5bit。
-                pes[40] = (pes[40] & 0xe0) | bound;
-                let invalid = bound > 16 || (sequence && bound == 0);
-                assert_shared_pes_validation_all_splits(&pes, invalid);
+            for p_std in [None, Some([0x60, 8])] {
+                for bound in [0, 1, 16, 17] {
+                    let mut pes =
+                        system_header_pes(stream_id, &[entry], sequence, extension, p_std);
+                    // fixture: system_header()先頭30、video_boundはmarkerに続く下位5bit。
+                    pes[40] = (pes[40] & 0xe0) | bound;
+                    let invalid = bound > 16 || (sequence && bound == 0);
+                    assert_shared_pes_validation_all_splits(&pes, invalid);
+                }
             }
         }
         // video_bound=0は非映像/種別不明で有効。audio_boundもC0のcodec不明では0を拒まない。
