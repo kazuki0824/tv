@@ -127,9 +127,7 @@ impl<'permit, 'gate> ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
             LnbBackendFailureClass::Rejected => {
                 LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
             }
-            LnbBackendFailureClass::Indeterminate => {
-                LnbBackendApplyOutcome::Indeterminate
-            }
+            LnbBackendFailureClass::Indeterminate => LnbBackendApplyOutcome::Indeterminate,
         }
     }
 
