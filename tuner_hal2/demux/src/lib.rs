@@ -8855,11 +8855,101 @@ mod tests {
             assert_shared_pes_validation_all_splits(&pes, false);
         }
 
-        // private/種別不明は尺度の推定や未該当上限との比較を行わない。
+        // private/種別不明は原PS以外やsystem headerなしで尺度・上限を推定しない。
         for (stream_id, extension) in [(0xbd, None), (0xfd, Some(0x40)), (0xfd, None)] {
             for scale in [0x40, 0x60] {
-                let pes = system_header_pes(stream_id, &[], true, extension, Some([scale, 9]));
+                for (pack, sequence) in [
+                    (None, None),
+                    (None, Some(0x80)),
+                    (Some(mpeg2.as_slice()), Some(0x80)),
+                    (Some(mpeg1_system.as_slice()), Some(0xc0)),
+                ] {
+                    let pes = pes_with_pack_fields(
+                        stream_id,
+                        pack,
+                        sequence,
+                        Some([scale, 9]),
+                        extension,
+                    );
+                    assert_shared_pes_validation_all_splits(&pes, false);
+                }
+                let pes = system_header_pes(stream_id, &[], false, extension, Some([scale, 9]));
                 assert_shared_pes_validation_all_splits(&pes, false);
+            }
+        }
+    }
+
+    #[test]
+    fn mpeg2_ps_unknown_stream_pes_buffer_requires_sufficient_candidate() {
+        // private/種別不明の原ES番号とcodecは推定しない。どちらの尺度も許容する。
+        let private_128 = [0xbd, 0xc0, 8];
+        let private_1024 = [0xbd, 0xe0, 1];
+        let extended_128 = [0xb7, 0xc0, 0x40, 0xb6, 0xc0, 8];
+        let extended_1024 = [0xb7, 0xc0, 0x40, 0xb6, 0xe0, 1];
+        let other_128 = [0xc0, 0xc0, 8];
+        let other_1024 = [0xe0, 0xe0, 1];
+        let aggregate = [0xfd, 0xc0, 8];
+        for (stream_id, extension) in [(0xbd, None), (0xfd, Some(0x40)), (0xfd, None)] {
+            for entry in [
+                private_128.as_slice(),
+                private_1024.as_slice(),
+                extended_128.as_slice(),
+                extended_1024.as_slice(),
+                other_128.as_slice(),
+                other_1024.as_slice(),
+                aggregate.as_slice(),
+            ] {
+                for (field, invalid) in [
+                    ([0x40, 7], false),
+                    ([0x40, 8], false),
+                    ([0x40, 9], true),
+                    ([0x60, 0], false),
+                    ([0x60, 1], false),
+                    ([0x60, 2], true),
+                    ([0x80, 1], true),
+                ] {
+                    let pes = system_header_pes(stream_id, &[entry], true, extension, Some(field));
+                    assert_shared_pes_validation_all_splits(&pes, invalid);
+                }
+            }
+
+            // 実byte数の最大を順序に依存せず選ぶ。128byte単位の個数が大きくても
+            // 1024byte単位の指定が大きい場合、およびその逆を確認。
+            let small_128 = [0xbd, 0xc0, 15];
+            let large_1024 = [0xfd, 0xe0, 2];
+            let large_128 = [0xbd, 0xc0, 17];
+            for (entries, max_128) in [
+                ([small_128.as_slice(), large_1024.as_slice()], 16),
+                ([large_128.as_slice(), large_1024.as_slice()], 17),
+            ] {
+                for entries in [entries, [entries[1], entries[0]]] {
+                    for (field, invalid) in [
+                        ([0x40, max_128 - 1], false),
+                        ([0x40, max_128], false),
+                        ([0x40, max_128 + 1], true),
+                        ([0x60, 2], false),
+                        ([0x60, 3], true),
+                    ] {
+                        let pes =
+                            system_header_pes(stream_id, &entries, true, extension, Some(field));
+                        assert_shared_pes_validation_all_splits(&pes, invalid);
+                    }
+                }
+            }
+
+            // 空の指定と0byteの指定を混同しない。PES自身の上限欄がない場合は従来通り。
+            for (entries, field, invalid) in [
+                (vec![], None, false),
+                (vec![], Some([0x40, 0]), true),
+                (vec![], Some([0x60, 1]), true),
+                (vec![[0xbd, 0xc0, 0]], Some([0x40, 0]), false),
+                (vec![[0xbd, 0xe0, 0]], Some([0x60, 0]), false),
+                (vec![[0xbd, 0xc0, 0]], Some([0x40, 1]), true),
+                (vec![[0xbd, 0xe0, 0]], Some([0x60, 1]), true),
+            ] {
+                let entries: Vec<_> = entries.iter().map(|entry| entry.as_slice()).collect();
+                let pes = system_header_pes(stream_id, &entries, true, extension, field);
+                assert_shared_pes_validation_all_splits(&pes, invalid);
             }
         }
     }

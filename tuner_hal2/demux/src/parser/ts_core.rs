@@ -199,6 +199,7 @@ struct SystemHeaderStreamBounds {
     audio: Option<u32>,
     video: Option<u32>,
     auxiliary_video: Option<u32>,
+    any: Option<u32>,
     video_bound_nonzero: bool,
 }
 
@@ -355,6 +356,7 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
             return None;
         }
         // ES番号の一致を仮定しないため、該当し得る指定の最大値を同一PES内で照合する。
+        bounds.any = bounds.any.max(Some(bound.bytes));
         if audio {
             bounds.audio = bounds.audio.max(Some(bound.bytes));
         }
@@ -546,14 +548,15 @@ fn parse_pes_optional_fields(
         }
     }
     // H.222.0 §§2.4.3.7–8, 2.5.3.6: 原streamの識別子がMPEG-2 PSを示す場合だけ、
-    // 既知種別のPES自身の尺度と同一PES内のsystem headerの上限を照合する。
+    // 既知種別のPES自身の尺度と、同一PES内のsystem headerの上限を照合する。
     // TS/PS変換後の個別ES番号の同一性やprivate streamの種別は仮定しない。
     let audio = (0xc0..=0xdf).contains(&stream_id);
     let mut requires_empty_payload = false;
-    if original_format == Some(PackFormat::Mpeg2) && (audio || video) {
-        if pes_buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.scale_1024 != video)
+    if original_format == Some(PackFormat::Mpeg2) {
+        if (audio || video)
+            && pes_buffer
+                .as_ref()
+                .is_some_and(|buffer| buffer.scale_1024 != video)
         {
             return None;
         }
@@ -569,16 +572,21 @@ fn parse_pes_optional_fields(
             requires_empty_payload = video && !bounds.video_bound_nonzero;
             let applicable = if audio {
                 bounds.audio
-            } else if stream_id == 0xfd {
+            } else if video && stream_id == 0xfd {
                 bounds.auxiliary_video
-            } else {
+            } else if video {
                 bounds.video
+            } else {
+                // 種別不明の場合は元ESを推定せず、全指定の最大値で矛盾だけを判定する。
+                bounds.any
             };
-            if !applicable.is_some_and(|max_bytes| {
-                pes_buffer
-                    .as_ref()
-                    .map_or(true, |buffer| buffer.bytes <= max_bytes)
-            }) {
+            if (audio || video || pes_buffer.is_some())
+                && !applicable.is_some_and(|max_bytes| {
+                    pes_buffer
+                        .as_ref()
+                        .map_or(true, |buffer| buffer.bytes <= max_bytes)
+                })
+            {
                 return None;
             }
         }
