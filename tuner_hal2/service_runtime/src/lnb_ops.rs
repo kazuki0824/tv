@@ -2057,7 +2057,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         guard.registry().selected_lnb_for_frontend(frontend),
                         Some(a)
                     );
-                    assert_eq!(guard.registry().lnb_committed_rail_voltage(a), None);
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(a),
+                        Some(LnbVoltage::None)
+                    );
                 }
                 let mut guard = runtime.lock().unwrap();
                 let diagnostics = guard.startup_diagnostic_snapshot();
