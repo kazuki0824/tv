@@ -820,7 +820,7 @@ impl ObjectCloseUseCasePlan {
             authority,
             cascade_entries,
             domain_cleanup_step,
-            artifact_cleanup_commands,
+            mut artifact_cleanup_commands,
         } = self;
         if &authority.owner != runtime.object_table().domain_cleanup_identity() {
             return Err(HalError::invalid_state(
@@ -853,6 +853,19 @@ impl ObjectCloseUseCasePlan {
                 && entry.generation == authority.generation
                 && entry.object_kind == AidlObjectKind::Frontend
         });
+        // 計画発行後に子の通常closeがcallback解除まで成功し、物理回収だけ
+        // pendingになった場合、移管前に完了したcallback解除を再実行しない。
+        if target_is_frontend {
+            artifact_cleanup_commands.retain(|command| {
+                command.kind != ObjectCloseArtifactCleanupKind::LnbOwnerLossCallbackRegistration
+                    || runtime.has_callback_registration(
+                        command.object_kind,
+                        command.object_id,
+                        command.generation,
+                        AidlApi::LnbSetCallback,
+                    )
+            });
+        }
         let domain_cleanup_commands = cascade_entries
             .iter()
             // Frontendのdomain cleanupが物理ownerの全LNBをOwnerLossで回収する。
@@ -1368,6 +1381,24 @@ impl ObjectCloseTxn {
     pub(crate) fn clear_obligation(&mut self, object_id: AidlObjectId) {
         self.obligations.remove(&object_id);
         self.clear_dvr_notifier_registration(object_id);
+    }
+
+    /// 親の実行権限が確定し、子の未実行義務が同じcascadeへ移管された場合だけ呼ぶ。
+    pub(crate) fn adopt_cleanup_obligation(
+        &mut self,
+        parent_id: AidlObjectId,
+        child_id: AidlObjectId,
+    ) {
+        if let Some(child) = self.obligations.remove(&child_id) {
+            if let Some(requested_at) = child.recovery_requested_at {
+                if let Some(parent) = self.obligations.get_mut(&parent_id) {
+                    let oldest = parent
+                        .recovery_requested_at
+                        .map_or(requested_at, |current| current.min(requested_at));
+                    parent.recovery_requested_at = Some(oldest);
+                }
+            }
+        }
     }
 
     pub(crate) fn clear_dvr_notifier_registration(&mut self, object_id: AidlObjectId) {
@@ -4521,6 +4552,240 @@ mod frontend_root_reopen_tests {
                         Some(peer)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn frontend_owner_loss_adopts_pending_public_lnb_close() {
+        use crate::boot::CallbackArtifactCleanupResult;
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState, LnbVoltage};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Copy)]
+        enum Order {
+            LnbFirst,
+            FrontendPlanFirst,
+            ConcurrentAttempt,
+            FrontendDrop,
+        }
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for order in [
+                Order::LnbFirst,
+                Order::FrontendPlanFirst,
+                Order::ConcurrentAttempt,
+                Order::FrontendDrop,
+            ] {
+                let mut service = shared_power_profile_runtime(profile);
+                let owner = FrontendRuntimeId(1);
+                let peer_owner = FrontendRuntimeId(2);
+                let id = LnbRuntimeId(10001);
+                let peer = LnbRuntimeId(10002);
+                let frontend = service
+                    .root_open_txn()
+                    .open_frontend_root_object_for_id(owner.0, open_method())
+                    .unwrap();
+                let open_lnb_method = AidlMethodCall::PublicApi {
+                    object: AidlObjectKind::Tuner,
+                    api: AidlApi::TunerOpenLnbById,
+                };
+                let lnb = service
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id(id.0, open_lnb_method.clone())
+                    .unwrap();
+                service.set_frontend_lnb(owner.0, id.0).unwrap();
+                let callback = service.record_callback_artifact_after_owner_ready_use_case(
+                    AidlObjectKind::Lnb,
+                    lnb.object_id(),
+                    lnb.generation(),
+                    AidlApi::LnbSetCallback,
+                    Ok(()),
+                );
+                service
+                    .finish_callback_registration_after_artifact_result_use_case(callback, None)
+                    .unwrap();
+                let prepared = service
+                    .lnb_control_txn()
+                    .prepare_voltage(peer.0, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                for (owner_id, lnb_id) in [(owner, id), (peer_owner, peer)] {
+                    service
+                        .registry_mut_for_test()
+                        .retain_frontend_fixed_power_lease(owner_id, lnb_id)
+                        .unwrap();
+                }
+                let parent_plan = |svc: &mut TunerServiceRuntime| {
+                    close_object_use_case(
+                        svc,
+                        frontend.object_id(),
+                        frontend.generation(),
+                        AidlObjectKind::Frontend,
+                        AidlMethodCall::FrontendClose,
+                    )
+                    .unwrap()
+                };
+                let queued_parent =
+                    matches!(order, Order::FrontendPlanFirst).then(|| parent_plan(&mut service));
+                let mut child_attempt = lnb_close_plan(&mut service, &lnb)
+                    .begin_cleanup_attempt(&mut service)
+                    .unwrap();
+                if matches!(order, Order::ConcurrentAttempt) {
+                    assert!(parent_plan(&mut service)
+                        .begin_cleanup_attempt(&mut service)
+                        .is_err());
+                    assert!(quarantine_object_drop_leak_use_case(
+                        &mut service,
+                        frontend.object_id(),
+                        frontend.generation(),
+                    )
+                    .unwrap()
+                    .is_none());
+                }
+                let callback = child_attempt.artifact_cleanup_commands.pop().unwrap();
+                let fence = ObjectCleanupExecutionFence {
+                    owner: child_attempt.completion.owner.clone(),
+                    object_id: child_attempt.completion.object_id,
+                    generation: child_attempt.completion.generation,
+                    close_attempt: Some(child_attempt.completion.key),
+                };
+                service
+                    .finish_object_close_callback_cleanup_outcome(
+                        ObjectArtifactCleanupCommand::from_close(callback, fence),
+                        Ok(CallbackArtifactCleanupResult::Cleared),
+                    )
+                    .unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let command = child_attempt.domain_cleanup_commands.pop().unwrap();
+                let error = crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
+                    Arc::clone(&runtime),
+                    command,
+                )
+                .expect_err("own fixed power lease prevents explicit LNB close");
+                let requested_at = std::time::Instant::now();
+                {
+                    let mut service = runtime.lock().unwrap();
+                    assert!(finish_simulated_close(
+                        &mut service,
+                        child_attempt.completion,
+                        Err(ObjectCloseCleanupFailure::new(
+                            CleanupStep::ReleaseBackend,
+                            error
+                        )),
+                    )
+                    .is_err());
+                    assert_eq!(
+                        service
+                            .object_table()
+                            .entry(lnb.object_id())
+                            .unwrap()
+                            .lifecycle,
+                        crate::RuntimeObjectLifecycle::CleanupPending {
+                            step: CleanupStep::ReleaseBackend
+                        }
+                    );
+                    assert_eq!(service.registry().frontend_fixed_power_lnb(owner), Some(id));
+                    service
+                        .object_table_mut()
+                        .request_cleanup_recovery(lnb.object_id(), lnb.generation(), requested_at)
+                        .unwrap();
+                }
+                let assert_recovery_owner = || {
+                    let service = runtime.lock().unwrap();
+                    let pending = service.object_table().cleanup_recovery_requests().unwrap();
+                    assert_eq!(pending.len(), 1);
+                    assert_eq!(pending[0].object_id, frontend.object_id());
+                    assert_eq!(pending[0].requested_at, requested_at);
+                };
+                if matches!(order, Order::FrontendDrop) {
+                    let plan = quarantine_object_drop_leak_use_case(
+                        &mut runtime.lock().unwrap(),
+                        frontend.object_id(),
+                        frontend.generation(),
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(plan.domain_cleanup_commands.len(), 1);
+                    assert_recovery_owner();
+                    let report = plan.execute_terminalization_report_with_executor(
+                        &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                        &mut DropLeakTestExecutor(Arc::clone(&runtime)),
+                        &mut NoDropLeakArtifacts,
+                    );
+                    assert!(!report.finish(&mut runtime.lock().unwrap()).unwrap());
+                } else {
+                    let mut attempt = {
+                        let mut service = runtime.lock().unwrap();
+                        queued_parent
+                            .unwrap_or_else(|| parent_plan(&mut service))
+                            .begin_cleanup_attempt(&mut service)
+                            .unwrap()
+                    };
+                    assert_recovery_owner();
+                    assert!(
+                        attempt.artifact_cleanup_commands.is_empty(),
+                        "completed child callback cleanup must not run again"
+                    );
+                    assert_eq!(attempt.domain_cleanup_commands.len(), 1);
+                    let command = attempt.domain_cleanup_commands.pop().unwrap();
+                    crate::FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                        Arc::clone(&runtime),
+                        command,
+                        maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::FrontendClosing,
+                    )
+                    .unwrap()
+                    .cleanup_result
+                    .unwrap();
+                    finish_simulated_close(
+                        &mut runtime.lock().unwrap(),
+                        attempt.completion,
+                        Ok(()),
+                    )
+                    .unwrap();
+                }
+                let mut service = runtime.lock().unwrap();
+                for entry in [&frontend, &lnb] {
+                    assert_eq!(
+                        service
+                            .object_table()
+                            .entry(entry.object_id())
+                            .unwrap()
+                            .lifecycle,
+                        crate::RuntimeObjectLifecycle::Closed
+                    );
+                    assert!(service
+                        .object_table()
+                        .related_cleanup_owners(entry.object_id(), entry.generation())
+                        .unwrap()
+                        .is_empty());
+                }
+                assert_eq!(service.registry().frontend_fixed_power_lnb(owner), None);
+                assert_eq!(
+                    service.registry().frontend_fixed_power_lnb(peer_owner),
+                    Some(peer)
+                );
+                assert_eq!(
+                    service.registry().lnb_committed_rail_voltage(peer),
+                    Some(LnbVoltage::Voltage15V)
+                );
+                assert_eq!(
+                    service.registry().lnb_runtime(id).unwrap().state(),
+                    LnbRuntimeState::Closed
+                );
+                let reopened = service
+                    .root_open_txn()
+                    .open_lnb_root_object_for_id(id.0, open_lnb_method)
+                    .unwrap();
+                assert_ne!(reopened.object_id(), lnb.object_id());
             }
         }
     }
