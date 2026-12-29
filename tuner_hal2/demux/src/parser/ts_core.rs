@@ -9,8 +9,8 @@ pub(crate) const PES_START_CODE_PREFIX: [u8; 3] = [0x00, 0x00, 0x01];
 pub enum ContinuityOutcome {
     FirstPacket,
     InOrder,
-    Duplicate,
-    DuplicatePcrUpdated,
+    Duplicate { original_counter_gap: bool },
+    DuplicatePcrUpdated { original_counter_gap: bool },
     CounterCollision,
     Discontinuity,
 }
@@ -18,7 +18,14 @@ pub enum ContinuityOutcome {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct ContinuityState {
     last_counter: Option<u8>,
-    last_packet: Option<[u8; TS_PACKET_SIZE]>,
+    last_packet: Option<RetransmissionCandidate>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RetransmissionCandidate {
+    packet: [u8; TS_PACKET_SIZE],
+    // 再送で初めて録画した場合にも、初回と同じCC不連続を適用する。
+    original_counter_gap: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -67,17 +74,25 @@ impl ContinuityTracker {
         let state = self.states.entry(pid).or_default();
         let Some(last_counter) = state.last_counter else {
             state.last_counter = Some(continuity_counter);
-            state.last_packet = Some(*packet);
+            state.last_packet = Some(RetransmissionCandidate {
+                packet: *packet,
+                original_counter_gap: false,
+            });
             return ContinuityOutcome::FirstPacket;
         };
         if continuity_counter == last_counter {
             // 同一PIDで連続する2個まで。認識後の3個目を再送にしない。
             if let Some(previous) = state.last_packet.take() {
-                if duplicate_packet_matches(&previous, packet) {
-                    return if &previous == packet {
-                        ContinuityOutcome::Duplicate
+                if duplicate_packet_matches(&previous.packet, packet) {
+                    let original_counter_gap = previous.original_counter_gap;
+                    return if &previous.packet == packet {
+                        ContinuityOutcome::Duplicate {
+                            original_counter_gap,
+                        }
                     } else {
-                        ContinuityOutcome::DuplicatePcrUpdated
+                        ContinuityOutcome::DuplicatePcrUpdated {
+                            original_counter_gap,
+                        }
                     };
                 }
             }
@@ -85,8 +100,12 @@ impl ContinuityTracker {
         }
         let expected = (last_counter + 1) & 0x0f;
         state.last_counter = Some(continuity_counter);
-        state.last_packet = Some(*packet);
-        if continuity_counter == expected {
+        let original_counter_gap = continuity_counter != expected;
+        state.last_packet = Some(RetransmissionCandidate {
+            packet: *packet,
+            original_counter_gap,
+        });
+        if !original_counter_gap {
             ContinuityOutcome::InOrder
         } else {
             ContinuityOutcome::Discontinuity
@@ -97,7 +116,7 @@ impl ContinuityTracker {
         self.states
             .get(&pid)
             .and_then(|state| state.last_packet.as_ref())
-            .is_some_and(|previous| duplicate_packet_matches(previous, packet))
+            .is_some_and(|previous| duplicate_packet_matches(&previous.packet, packet))
     }
 
     pub fn reset_pid(&mut self, pid: PacketPid) {
@@ -1100,12 +1119,87 @@ mod tests {
         );
         assert_eq!(
             tracker.observe(packet_pid(256), 1, true, &packet_1),
-            ContinuityOutcome::Duplicate
+            ContinuityOutcome::Duplicate {
+                original_counter_gap: false,
+            }
         );
         assert_eq!(
             tracker.observe(packet_pid(256), 3, true, &packet_3),
             ContinuityOutcome::Discontinuity
         );
+    }
+
+    #[test]
+    fn continuity_tracker_retains_counter_gap_only_with_original_candidate() {
+        let pid = packet_pid(256);
+        for (intervening, expected) in [
+            (
+                None,
+                ContinuityOutcome::Duplicate {
+                    original_counter_gap: true,
+                },
+            ),
+            (
+                Some(0),
+                ContinuityOutcome::Duplicate {
+                    original_counter_gap: true,
+                },
+            ),
+            (Some(1), ContinuityOutcome::CounterCollision),
+            (Some(2), ContinuityOutcome::CounterCollision),
+            (Some(3), ContinuityOutcome::FirstPacket),
+        ] {
+            let mut tracker = ContinuityTracker::default();
+            let first = make_packet(256, 3);
+            let gap = make_packet(256, 8);
+            assert_eq!(
+                tracker.observe(pid, 3, true, &first),
+                ContinuityOutcome::FirstPacket
+            );
+            assert_eq!(
+                tracker.observe(pid, 8, true, &gap),
+                ContinuityOutcome::Discontinuity
+            );
+            match intervening {
+                Some(0) => {
+                    let other = make_packet(257, 1);
+                    tracker.observe(packet_pid(257), 1, true, &other);
+                }
+                Some(1) => {
+                    tracker.observe(pid, 8, false, &gap);
+                }
+                Some(2) => {
+                    let mut collision = gap;
+                    collision[20] ^= 0x01;
+                    assert_eq!(
+                        tracker.observe(pid, 8, true, &collision),
+                        ContinuityOutcome::CounterCollision
+                    );
+                }
+                Some(3) => tracker.reset_pid(pid),
+                _ => {}
+            }
+            assert_eq!(
+                tracker.observe(pid, 8, true, &gap),
+                expected,
+                "intervening={intervening:?}"
+            );
+            let next = make_packet(256, 9);
+            assert_eq!(
+                tracker.observe(pid, 9, true, &next),
+                ContinuityOutcome::InOrder
+            );
+            assert_eq!(
+                tracker.observe(pid, 9, true, &next),
+                ContinuityOutcome::Duplicate {
+                    original_counter_gap: false
+                }
+            );
+            assert_eq!(
+                tracker.observe(pid, 9, true, &next),
+                ContinuityOutcome::CounterCollision
+            );
+        }
     }
 
     #[test]
@@ -1138,7 +1232,12 @@ mod tests {
         let mut opcr_updated = pcr_updated;
         opcr_updated[17] = 150;
         for (candidate, expected) in [
-            (pcr_updated, ContinuityOutcome::DuplicatePcrUpdated),
+            (
+                pcr_updated,
+                ContinuityOutcome::DuplicatePcrUpdated {
+                    original_counter_gap: false,
+                },
+            ),
             (opcr_updated, ContinuityOutcome::CounterCollision),
         ] {
             let mut tracker = ContinuityTracker::default();
@@ -1148,7 +1247,7 @@ mod tests {
             );
             assert_eq!(
                 tracker.is_duplicate(pid, &candidate),
-                expected == ContinuityOutcome::DuplicatePcrUpdated
+                matches!(expected, ContinuityOutcome::DuplicatePcrUpdated { .. })
             );
             assert_eq!(tracker.observe(pid, 5, true, &candidate), expected);
         }

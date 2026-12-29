@@ -6534,6 +6534,235 @@ mod tests {
         }
     }
 
+    #[test]
+    fn record_retransmission_preserves_original_continuity_boundary() {
+        let pusi = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
+        let even = DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED;
+        let odd = DEMUX_TS_INDEX_CHANGE_TO_ODD_SCRAMBLED;
+        let clear = DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED;
+        let discontinuity = DEMUX_TS_INDEX_DISCONTINUITY;
+        let mask = pusi | even | odd | clear | discontinuity;
+        for layers in 0..=3 {
+            for playback in [None, Some(87)] {
+                // 正常、CC gap、明示不連続、CC衝突、TEI。
+                for (cc, explicit, tei) in [
+                    (4, false, false),
+                    (8, false, false),
+                    (4, true, false),
+                    (3, false, false),
+                    (4, false, true),
+                ] {
+                    for scrambling in [0, 2, 3] {
+                        // PCRなし・同一PCRの再送・PCRだけ更新。
+                        for (pcr, updated) in [
+                            (None, None),
+                            (Some(90_000), Some(90_000)),
+                            (Some(90_000), Some(90_100)),
+                        ] {
+                            let packet = |cc, pts, tsc: u8, pcr| {
+                                let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
+                                pes.extend_from_slice(&pts_field(pts));
+                                pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+                                let mut ts = record_output_test_ts(cc, &pes, pcr);
+                                ts[3] |= tsc << 6;
+                                ts
+                            };
+                            let first = packet(3, 80_000, 2, pcr);
+                            let mut original = packet(cc, 90_000, scrambling, pcr);
+                            if explicit {
+                                original[5] |= 0x80;
+                            }
+                            if tei {
+                                original[1] |= 0x80;
+                            }
+                            let mut duplicate = original;
+                            if let Some(updated) = updated {
+                                duplicate[6..12]
+                                    .copy_from_slice(&pcr_packet(0x100, cc, updated)[6..12]);
+                            }
+                            let next = packet((cc + 1) & 0x0f, 100_000, 0, pcr);
+                            // Record/DVR/各Raw段停止で初回または再送だけを失う。
+                            // 停止なしも、録画済みの再送で索引を再発行しない対照とする。
+                            for missed_by in [74, 75]
+                                .into_iter()
+                                .chain((0..layers).map(|depth| 72 - depth))
+                            {
+                                for missed_first in [Some(false), Some(true), None] {
+                                    if missed_first.is_none() && missed_by != 74 {
+                                        continue;
+                                    }
+                                    let mut demux = record_output_test_demux(
+                                        layers,
+                                        playback,
+                                        mask,
+                                        RECORD_SC_TYPE_NONE,
+                                        0,
+                                    );
+                                    let mut events = feed_test_input(&mut demux, playback, &first);
+                                    let mut recorded = first.to_vec();
+                                    for (is_original, ts) in [(true, original), (false, duplicate)]
+                                    {
+                                        let missed = missed_first == Some(is_original);
+                                        if missed {
+                                            if missed_by == 75 {
+                                                demux.stop_dvr_runtime(75).unwrap();
+                                            } else {
+                                                demux.stop_filter_runtime(missed_by).unwrap();
+                                            }
+                                        }
+                                        events.extend(feed_test_input(&mut demux, playback, &ts));
+                                        if missed {
+                                            if missed_by == 75 {
+                                                demux.start_dvr_runtime(75).unwrap();
+                                            } else {
+                                                demux.start_filter_runtime(missed_by).unwrap();
+                                            }
+                                        } else {
+                                            recorded.extend_from_slice(&ts);
+                                        }
+                                    }
+                                    let next_offset = recorded.len() as i64;
+                                    events.extend(feed_test_input(&mut demux, playback, &next));
+                                    recorded.extend_from_slice(&next);
+                                    let indexes: Vec<_> = events
+                                        .into_iter()
+                                        .filter_map(|event| match event {
+                                            PipelineGeneratedEvent::RecordIndex {
+                                                filter_id: 74,
+                                                data,
+                                            } => Some((
+                                                data.byte_number,
+                                                data.ts_index_mask,
+                                                data.pts,
+                                            )),
+                                            _ => None,
+                                        })
+                                        .collect();
+                                    let suppressed = cc == 3 || tei;
+                                    let reset = cc == 8 || explicit;
+                                    let mut expected = vec![(0, pusi | even, -1)];
+                                    if !suppressed {
+                                        let change = match scrambling {
+                                            0 if !reset => clear,
+                                            2 if reset => even,
+                                            3 => odd,
+                                            _ => 0,
+                                        };
+                                        expected.push((
+                                            188,
+                                            pusi | change
+                                                | if explicit { discontinuity } else { 0 },
+                                            if scrambling == 0 { 90_000 } else { -1 },
+                                        ));
+                                    }
+                                    expected.push((
+                                        next_offset,
+                                        pusi | if !suppressed && scrambling != 0 {
+                                            clear
+                                        } else {
+                                            0
+                                        },
+                                        100_000,
+                                    ));
+                                    assert_eq!(indexes, expected,
+                                        "layers={layers} playback={playback:?} cc={cc} explicit={explicit} tei={tei} tsc={scrambling} pcr={pcr:?}/{updated:?} missed={missed_by}/{missed_first:?}");
+                                    assert_eq!(
+                                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                                        recorded,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn record_gap_replay_candidate_expires_on_same_pid_not_other_pid() {
+        let pusi = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
+        let even = DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED;
+        let clear = DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED;
+        for layers in 0..=3 {
+            for playback in [None, Some(87)] {
+                // 別PIDでは候補を維持し、同PIDのadaptation-onlyまたはTEIで失効する。
+                for interrupted in [false, true] {
+                    for tei in [false, true] {
+                        if tei && !interrupted {
+                            continue;
+                        }
+                        let mut demux = record_output_test_demux(
+                            layers,
+                            playback,
+                            pusi | even | clear,
+                            RECORD_SC_TYPE_NONE,
+                            0,
+                        );
+                        let packet = |cc, payload| {
+                            let mut ts = exact_pes_ts(0x100, cc, true, false, &[payload]);
+                            ts[3] |= 2 << 6;
+                            ts
+                        };
+                        let first = packet(3, 0x55);
+                        let gap = packet(8, 0x66);
+                        let next = packet(9, 0x77);
+                        let mut events = feed_test_input(&mut demux, playback, &first);
+                        demux.stop_dvr_runtime(75).unwrap();
+                        assert!(feed_test_input(&mut demux, playback, &gap).into_iter().all(
+                            |event| !matches!(event, PipelineGeneratedEvent::RecordIndex { .. })
+                        ));
+                        demux.start_dvr_runtime(75).unwrap();
+                        let mut middle =
+                            pcr_packet(if interrupted { 0x100 } else { 0x101 }, 8, 90_000);
+                        if tei {
+                            middle[1] |= 0x80;
+                        }
+                        events.extend(feed_test_input(&mut demux, playback, &middle));
+                        events.extend(feed_test_input(&mut demux, playback, &gap));
+                        events.extend(feed_test_input(&mut demux, playback, &next));
+                        let indexes: Vec<_> = events
+                            .into_iter()
+                            .filter_map(|event| match event {
+                                PipelineGeneratedEvent::RecordIndex {
+                                    filter_id: 74,
+                                    data,
+                                } => Some((data.byte_number, data.ts_index_mask, data.pts)),
+                                _ => None,
+                            })
+                            .collect();
+                        // 非TEI adaptation-onlyは録画上の平文観測値を通知する。
+                        // 再送候補失効後の同CCは衝突として抑止し、次の正常TSだけを索引化する。
+                        let expected = if !interrupted {
+                            vec![
+                                (0, pusi | even, -1),
+                                (188, pusi | even, -1),
+                                (376, pusi, -1),
+                            ]
+                        } else if tei {
+                            vec![(0, pusi | even, -1), (564, pusi | even, -1)]
+                        } else {
+                            vec![
+                                (0, pusi | even, -1),
+                                (188, clear, -1),
+                                (564, pusi | even, -1),
+                            ]
+                        };
+                        assert_eq!(indexes, expected, "layers={layers} playback={playback:?} interrupted={interrupted} tei={tei}");
+                        assert_eq!(
+                            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                            if interrupted {
+                                [first, middle, gap, next].concat()
+                            } else {
+                                [first, gap, next].concat()
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn delayed_record_index_packets() -> [[u8; 188]; 4] {
         let mut pending = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x81, 22];
         pending.extend_from_slice(&pts_field(90_000));

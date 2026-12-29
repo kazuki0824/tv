@@ -4776,7 +4776,7 @@ impl DemuxRuntime {
                 source_filter_generation,
             },
         };
-        let (mut report, confirmed_pusi_boundary, recoverable_missed_payload) = if forwarded {
+        let (mut report, record_mode, recoverable_missed_payload) = if forwarded {
             self.pipeline.push_validated_ts_packet(validated, kind)
         } else {
             self.pipeline.observe_unforwarded_ts_packet(validated, kind)
@@ -4796,7 +4796,6 @@ impl DemuxRuntime {
         let missed_payload = validated.view().transport_error_indicator()
             || ((validated.view().payload().is_some() || validated.discontinuity_indicator())
                 && !repeated);
-        let mut record_mode = None;
         let mut raw_sources = Vec::new();
         for (filter_id, filter) in &mut self.filters {
             if !filter
@@ -4847,16 +4846,13 @@ impl DemuxRuntime {
                 }
                 PipelineOpenKind::Record if forwarded => {
                     // 録画索引の連続性判断は入力元のpreflightで確定する。
-                    let mode = *record_mode.get_or_insert_with(|| {
-                        Self::record_index_commit_mode(&report, confirmed_pusi_boundary)
-                    });
-                    record_index_plan.insert(*filter_id, (origin, mode));
+                    record_index_plan.insert(*filter_id, (origin, record_mode));
                 }
                 PipelineOpenKind::Record if misses_current && !forwarded => {
                     self.pipeline.note_uncommitted_record_input(
                         *filter_id,
                         origin,
-                        confirmed_pusi_boundary,
+                        record_mode == RecordIndexCommitMode::ParseAtConfirmedPusi,
                         recoverable_missed_payload,
                     );
                 }
@@ -5580,7 +5576,7 @@ impl DemuxRuntime {
                 | RecordIndexCommitMode::ResetThenParse
                 | RecordIndexCommitMode::ResetAndAdvance => true,
                 RecordIndexCommitMode::Parse => packet.view().payload().is_some(),
-                RecordIndexCommitMode::Duplicate => false,
+                RecordIndexCommitMode::Duplicate { .. } => false,
             };
             if missed_boundary && !committed_permits.contains_key(filter_id) {
                 self.pipeline.note_uncommitted_record_input(
@@ -5634,47 +5630,6 @@ impl DemuxRuntime {
             }
         }
         diagnostics
-    }
-
-    fn record_index_commit_mode(
-        report: &PipelineReport,
-        confirmed_pusi_boundary: bool,
-    ) -> RecordIndexCommitMode {
-        use crate::packet_pipeline::PipelineAssemblySuppressionReason as Suppression;
-
-        let has = |target| {
-            report
-                .assembly_suppression_reasons
-                .iter()
-                .any(|reason| *reason == target)
-        };
-        let continuity_reset = report.diagnostics.iter().any(|diagnostic| {
-            matches!(
-                diagnostic,
-                PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { .. }
-            )
-        });
-        let reset_and_suppress = has(Suppression::TransportErrorIndicator)
-            || has(Suppression::ContinuityCounterCollision);
-        if reset_and_suppress {
-            return RecordIndexCommitMode::ResetAndAdvance;
-        }
-        let suppress =
-            has(Suppression::DuplicatePacket) || has(Suppression::DuplicatePacketPcrUpdated);
-        if suppress {
-            return if continuity_reset {
-                RecordIndexCommitMode::ResetAndAdvance
-            } else {
-                RecordIndexCommitMode::Duplicate
-            };
-        }
-        if continuity_reset {
-            RecordIndexCommitMode::ResetThenParse
-        } else if confirmed_pusi_boundary {
-            RecordIndexCommitMode::ParseAtConfirmedPusi
-        } else {
-            RecordIndexCommitMode::Parse
-        }
     }
 
     fn record_dvr_target_ids_for_filter(&self, filter_id: i32) -> Vec<i32> {

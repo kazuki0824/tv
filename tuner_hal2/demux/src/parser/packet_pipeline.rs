@@ -981,7 +981,7 @@ pub(crate) enum RecordIndexCommitMode {
     Parse,
     ParseAtConfirmedPusi,
     ResetThenParse,
-    Duplicate,
+    Duplicate { reset_before_first_record: bool },
     ResetAndAdvance,
 }
 
@@ -1046,7 +1046,7 @@ impl PacketPipeline {
         &mut self,
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
-    ) -> (PipelineReport, bool, bool) {
+    ) -> (PipelineReport, RecordIndexCommitMode, bool) {
         self.accept_validated_ts_packet(validated, kind, true)
     }
 
@@ -1054,7 +1054,7 @@ impl PacketPipeline {
         &mut self,
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
-    ) -> (PipelineReport, bool, bool) {
+    ) -> (PipelineReport, RecordIndexCommitMode, bool) {
         self.accept_validated_ts_packet(validated, kind, false)
     }
 
@@ -1063,7 +1063,7 @@ impl PacketPipeline {
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
         publish_diagnostics: bool,
-    ) -> (PipelineReport, bool, bool) {
+    ) -> (PipelineReport, RecordIndexCommitMode, bool) {
         let mut report = PipelineReport::default();
         let origin = match kind {
             PipelineInputKind::Frontend {
@@ -1109,7 +1109,8 @@ impl PacketPipeline {
                 .continuity_trackers
                 .get(&origin)
                 .is_some_and(|state| state.inner.is_duplicate(pid, validated.packet_bytes()));
-        if view.discontinuity_indicator && !null_packet && !repeated_boundary {
+        let explicit_boundary = view.discontinuity_indicator && !null_packet && !repeated_boundary;
+        if explicit_boundary {
             if publish_diagnostics {
                 self.diagnostic_counters.note_continuity_discontinuity();
                 report
@@ -1132,8 +1133,8 @@ impl PacketPipeline {
         };
         if matches!(
             continuity,
-            crate::ts_core::ContinuityOutcome::Duplicate
-                | crate::ts_core::ContinuityOutcome::DuplicatePcrUpdated
+            crate::ts_core::ContinuityOutcome::Duplicate { .. }
+                | crate::ts_core::ContinuityOutcome::DuplicatePcrUpdated { .. }
         ) {
             if publish_diagnostics {
                 self.diagnostic_counters.note_duplicate();
@@ -1142,7 +1143,10 @@ impl PacketPipeline {
                     .push(PipelineDiagnostic::DuplicatePacketAssemblySuppressed { pid });
             }
             report.assembly_suppression_reasons.push(
-                if continuity == crate::ts_core::ContinuityOutcome::Duplicate {
+                if matches!(
+                    continuity,
+                    crate::ts_core::ContinuityOutcome::Duplicate { .. }
+                ) {
                     PipelineAssemblySuppressionReason::DuplicatePacket
                 } else {
                     PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
@@ -1203,7 +1207,26 @@ impl PacketPipeline {
         let confirmed_pusi_boundary = recoverable_missed_payload
             && continuity == crate::ts_core::ContinuityOutcome::InOrder
             && view.payload_unit_start;
-        (report, confirmed_pusi_boundary, recoverable_missed_payload)
+        // 録画索引の判定は公開診断ではなく正規の連続性結果から導出する。
+        // 停止中のRaw経路でも、再送候補が元々不連続だった事実を失わない。
+        use crate::ts_core::ContinuityOutcome;
+        let record_mode = match continuity {
+            _ if view.transport_error_indicator => RecordIndexCommitMode::ResetAndAdvance,
+            ContinuityOutcome::CounterCollision => RecordIndexCommitMode::ResetAndAdvance,
+            ContinuityOutcome::Duplicate {
+                original_counter_gap,
+            }
+            | ContinuityOutcome::DuplicatePcrUpdated {
+                original_counter_gap,
+            } => RecordIndexCommitMode::Duplicate {
+                reset_before_first_record: original_counter_gap || repeated_boundary,
+            },
+            ContinuityOutcome::Discontinuity => RecordIndexCommitMode::ResetThenParse,
+            _ if explicit_boundary => RecordIndexCommitMode::ResetThenParse,
+            _ if confirmed_pusi_boundary => RecordIndexCommitMode::ParseAtConfirmedPusi,
+            _ => RecordIndexCommitMode::Parse,
+        };
+        (report, record_mode, recoverable_missed_payload)
     }
 
     #[cfg(test)]
@@ -1737,11 +1760,11 @@ impl PacketPipeline {
             return Vec::new();
         };
         let state = self.record_event_states.entry(filter_id).or_default();
-        let duplicate_already_committed =
-            mode == RecordIndexCommitMode::Duplicate && state.duplicate_already_committed(origin);
-        state.note_committed_origin(origin, mode == RecordIndexCommitMode::Duplicate);
+        let duplicate = matches!(mode, RecordIndexCommitMode::Duplicate { .. });
+        let duplicate_already_committed = duplicate && state.duplicate_already_committed(origin);
+        state.note_committed_origin(origin, duplicate);
         let mut data = match mode {
-            RecordIndexCommitMode::Duplicate if duplicate_already_committed => {
+            RecordIndexCommitMode::Duplicate { .. } if duplicate_already_committed => {
                 state.note_committed_retransmission(packet.view().scrambling_control());
                 Vec::new()
             }
@@ -1750,7 +1773,13 @@ impl PacketPipeline {
                 state.take_pending_start_index().into_iter().collect()
             }
             _ => {
-                if mode == RecordIndexCommitMode::ResetThenParse {
+                if matches!(
+                    mode,
+                    RecordIndexCommitMode::ResetThenParse
+                        | RecordIndexCommitMode::Duplicate {
+                            reset_before_first_record: true
+                        }
+                ) {
                     state.reset_partial_state();
                 }
                 build_ts_record_event_data_from_validated(
