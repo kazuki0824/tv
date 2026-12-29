@@ -725,6 +725,8 @@ impl LnbRailRegistry {
             .is_some_and(|runtime| prepared.matches_runtime(runtime))
             || (prepared.is_logical_close()
                 && self.close_can_be_logical(id, prepared.reason()) != Ok(true))
+            // 物理I/Oを伴わないcloseでは結果不明になり得ない。票を返して再完了を可能にする。
+            || (!prepared.requires_backend_io() && outcome == LnbBackendApplyOutcome::Indeterminate)
         {
             return Err(rejected(prepared));
         }
@@ -4702,6 +4704,129 @@ mod tests {
                 LnbRuntimeState::Closed
             );
             assert_eq!(rails.rail_committed_voltage(last), Some(LnbVoltage::None));
+        }
+    }
+
+    #[test]
+    fn logical_close_rejects_indeterminate_without_consuming_ticket_or_peer_demand() {
+        for voltage in [LnbVoltage::Voltage11V, LnbVoltage::Voltage15V] {
+            for order in [[LNB_1, LNB_2], [LNB_2, LNB_1]] {
+                for dropped in [false, true] {
+                    let mut rails = LnbRailRegistry::default();
+                    for id in order {
+                        assert!(rails.register_endpoint(id, "rail".into()));
+                        request_voltage(&mut rails, id, voltage);
+                    }
+                    if dropped {
+                        for id in order {
+                            rails.record_drop_leak(id).unwrap();
+                        }
+                    }
+                    let reason = if dropped {
+                        LnbLifecycleReason::OwnerLoss
+                    } else {
+                        LnbLifecycleReason::PublicClose
+                    };
+                    let [first, last] = order;
+                    let prepared = rails.prepare_close(first, reason).unwrap();
+                    assert!(!prepared.requires_backend_io());
+                    let generation = rails.runtime(first).unwrap().generation();
+                    let failure_before = rails.runtime(first).unwrap().last_failure().cloned();
+                    let Err(LnbCompletionFailure::Rejected {
+                        failure,
+                        prepared,
+                        outcome,
+                    }) = rails.finish_close(first, prepared, LnbBackendApplyOutcome::Indeterminate)
+                    else {
+                        panic!("論理closeは物理結果不明を受理してはならない");
+                    };
+                    assert_eq!(failure.kind, LnbFailureKind::InvalidState);
+                    assert_eq!(failure.step, LnbFailureStep::ValidateState);
+                    assert_eq!(outcome, LnbBackendApplyOutcome::Indeterminate);
+                    let runtime = rails.runtime(first).unwrap();
+                    assert_eq!(runtime.state(), LnbRuntimeState::Closing { logical: true });
+                    assert_eq!(runtime.generation(), generation);
+                    assert_eq!(runtime.last_failure(), failure_before.as_ref());
+                    assert_eq!(runtime.public_voltage_demand(), Some(voltage));
+                    assert_eq!(runtime.backend_committed_state().voltage, voltage);
+                    assert_eq!(
+                        rails.runtime(last).unwrap().public_voltage_demand(),
+                        Some(voltage)
+                    );
+                    assert_eq!(rails.rail_committed_voltage(last), Some(voltage));
+
+                    rails
+                        .finish_close(first, prepared, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                    assert!(!rails.runtime(first).unwrap().has_public_voltage_demand());
+                    assert_eq!(rails.rail_committed_voltage(last), Some(voltage));
+
+                    let physical = rails.prepare_close(last, reason).unwrap();
+                    assert!(physical.requires_backend_io());
+                    let Err(LnbCompletionFailure::Failed(failure)) =
+                        rails.finish_close(last, physical, LnbBackendApplyOutcome::Indeterminate)
+                    else {
+                        panic!("物理OFFの結果不明は隔離を要する");
+                    };
+                    assert_eq!(failure.kind, LnbFailureKind::BackendApplyFailed);
+                    assert_eq!(rails.rail_committed_voltage(last), None);
+                    assert_eq!(
+                        rails.runtime(last).unwrap().public_voltage_demand(),
+                        Some(voltage)
+                    );
+                    let retry = rails.prepare_close(last, reason).unwrap();
+                    assert!(retry.requires_backend_io());
+                    rails
+                        .finish_close(last, retry, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                    assert_eq!(rails.rail_committed_voltage(last), Some(LnbVoltage::None));
+                    for id in order {
+                        let runtime = rails.runtime(id).unwrap();
+                        assert!(!runtime.has_public_voltage_demand());
+                        assert_eq!(
+                            runtime.state(),
+                            if dropped {
+                                LnbRuntimeState::Quarantined
+                            } else {
+                                LnbRuntimeState::Closed
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn already_released_close_rejects_indeterminate_without_consuming_ticket() {
+        for reason in [
+            LnbLifecycleReason::PublicClose,
+            LnbLifecycleReason::OwnerLoss,
+        ] {
+            let mut rails = LnbRailRegistry::default();
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            let first = rails.prepare_close(LNB_1, reason).unwrap();
+            assert!(first.requires_backend_io());
+            rails
+                .finish_close(LNB_1, first, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            let repeated = rails.prepare_close(LNB_1, reason).unwrap();
+            assert!(!repeated.requires_backend_io());
+            let Err(LnbCompletionFailure::Rejected {
+                prepared, outcome, ..
+            }) = rails.finish_close(LNB_1, repeated, LnbBackendApplyOutcome::Indeterminate)
+            else {
+                panic!("I/Oなしの再closeは物理結果不明を受理してはならない");
+            };
+            assert_eq!(outcome, LnbBackendApplyOutcome::Indeterminate);
+            assert_eq!(
+                rails.runtime(LNB_1).unwrap().state(),
+                LnbRuntimeState::Closed
+            );
+            assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
+            rails
+                .finish_close(LNB_1, prepared, LnbBackendApplyOutcome::Applied)
+                .unwrap();
         }
     }
 
