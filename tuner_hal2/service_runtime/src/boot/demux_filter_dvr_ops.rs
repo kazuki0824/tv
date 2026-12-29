@@ -1219,7 +1219,7 @@ mod demux_frontend_source_diagnostic_tests {
                 PipelineBoundaryReason::FrontendClose,
             ))
             .expect_err("quarantined demux cannot prepare boundary");
-        let StreamBoundaryError::Prepare(error) = error else {
+        let maleicacid_tuner_hal2_demux::StreamBoundaryError::Prepare(error) = error else {
             panic!("quarantined demux must fail during prepare");
         };
         let diag = DemuxFrontendSourceFailureDiagnostic::capture(
