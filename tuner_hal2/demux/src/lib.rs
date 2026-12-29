@@ -825,28 +825,7 @@ mod tests {
         let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
         for prior_playback in [false, true] {
             for boundary in [0, 1, 2, 3] {
-                let mut demux = DemuxRuntime::new(1, 1);
-                for id in [73, 74] {
-                    demux
-                        .register_filter(open_filter_runtime_with_queue(
-                            id,
-                            1,
-                            FilterOpenType::TsPes,
-                            None,
-                        ))
-                        .unwrap();
-                    demux
-                        .configure_filter_runtime(
-                            id,
-                            FilterPipelineConfig {
-                                tpid: Some(0x100),
-                                raw: false,
-                                record_index: None,
-                            },
-                        )
-                        .unwrap();
-                    demux.start_filter_runtime(id).unwrap();
-                }
+                let mut demux = started_filter_pair_for_input_test(FilterOpenType::TsPes, 0x100);
                 connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x100);
                 demux
                     .register_dvr(DemuxRuntime::open_dvr_runtime(
@@ -10426,23 +10405,7 @@ mod tests {
                     for (split, updated_pcr) in [false, true].into_iter().flat_map(|split| {
                         [false, true].map(move |updated_pcr| (split, updated_pcr))
                     }) {
-                        let mut demux = DemuxRuntime::new(1, 1);
-                        for id in [73, 74] {
-                            demux
-                                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
-                                .unwrap();
-                            demux
-                                .configure_filter_runtime(
-                                    id,
-                                    FilterPipelineConfig {
-                                        tpid: Some(pid),
-                                        raw: false,
-                                        record_index: None,
-                                    },
-                                )
-                                .unwrap();
-                            demux.start_filter_runtime(id).unwrap();
-                        }
+                        let mut demux = started_filter_pair_for_input_test(kind, pid);
                         if raw_layers > 0 {
                             for depth in 0..raw_layers {
                                 connect_raw_source_for_stop_test(

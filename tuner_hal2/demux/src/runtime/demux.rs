@@ -853,10 +853,7 @@ struct PreparedDvrFilterRelation {
     dvr_id: i32,
     filter_id: i32,
     operation: RecordDvrFilterRelationOperation,
-    expected_state: RecordDvrFilterRelationState,
-    expected_generation: u64,
     next_generation: u64,
-    expected_filters: BTreeSet<i32>,
     next_filters: BTreeSet<i32>,
     changed: bool,
     #[cfg(test)]
@@ -3143,8 +3140,9 @@ impl DemuxRuntime {
         // Filter削除は閉鎖済みproducerの寿命後片付けであり、公開attach/detachではない。
         // 隔離済みrelationでも参照を除去できるが、隔離状態そのものは変更しない。
         let removing_filter = operation == RecordDvrFilterRelationOperation::RemoveFilter;
-        let expected_state = dvr.record_filter_relation_state();
-        if !removing_filter && expected_state != RecordDvrFilterRelationState::Healthy {
+        if !removing_filter
+            && dvr.record_filter_relation_state() != RecordDvrFilterRelationState::Healthy
+        {
             return Err(DemuxRuntimeError::invalid_state(dvr_id));
         }
         let filter = self
@@ -3180,16 +3178,15 @@ impl DemuxRuntime {
                 }
             }
         }
-        let expected_generation = dvr.record_filter_relation_generation();
-        let expected_filters = dvr.attached_record_filters().clone();
-        let mut next_filters = expected_filters.clone();
+        let current_generation = dvr.record_filter_relation_generation();
+        let mut next_filters = dvr.attached_record_filters().clone();
         let changed = if operation == RecordDvrFilterRelationOperation::Attach {
             next_filters.insert(filter_id)
         } else {
             next_filters.remove(&filter_id)
         };
         let next_generation = if changed {
-            match expected_generation.checked_add(1) {
+            match current_generation.checked_add(1) {
                 Some(next) => next,
                 None => {
                     if let Some(dvr) = self.dvrs.get_mut(&dvr_id) {
@@ -3199,16 +3196,13 @@ impl DemuxRuntime {
                 }
             }
         } else {
-            expected_generation
+            current_generation
         };
         Ok(PreparedDvrFilterRelation {
             dvr_id,
             filter_id,
             operation,
-            expected_state,
-            expected_generation,
             next_generation,
-            expected_filters,
             next_filters,
             changed,
             #[cfg(test)]
@@ -3242,23 +3236,11 @@ impl DemuxRuntime {
     ) -> Result<(), DemuxRuntimeError> {
         let dvr_id = prepared.dvr_id;
         let filter_id = prepared.filter_id;
-        let expected_generation = prepared.expected_generation;
         let next_generation = prepared.next_generation;
-        let expected_filters = prepared.expected_filters;
         let next_filters = prepared.next_filters;
         let changed = prepared.changed;
         #[cfg(test)]
         let commit_fault = prepared.commit_fault;
-        let dvr = self
-            .dvrs
-            .get(&dvr_id)
-            .ok_or(DemuxRuntimeError::dvr_missing(dvr_id))?;
-        if dvr.record_filter_relation_state() != prepared.expected_state
-            || dvr.record_filter_relation_generation() != expected_generation
-            || dvr.attached_record_filters() != &expected_filters
-        {
-            return Err(DemuxRuntimeError::invalid_state(dvr_id));
-        }
         if !changed {
             return Ok(());
         }
