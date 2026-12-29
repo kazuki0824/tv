@@ -8292,31 +8292,7 @@ mod tests {
                 let inconsistent = mpeg1_pack
                     .zip(mpeg1_original)
                     .is_some_and(|(pack, original)| pack != original);
-                let mut optional = pts_field(90_000).to_vec();
-                optional.push(
-                    0x0e | (u8::from(pack.is_some()) << 6) | (u8::from(sequence.is_some()) << 5),
-                );
-                if let Some(bytes) = pack {
-                    optional.push(bytes.len() as u8);
-                    optional.extend_from_slice(bytes);
-                }
-                if let Some(value) = sequence {
-                    optional.extend_from_slice(&[0x80, value]);
-                }
-                let body = [0, 0, 1, 0xb3, 0x55];
-                let mut pes = vec![
-                    0,
-                    0,
-                    1,
-                    0xe0,
-                    0,
-                    (3 + optional.len() + body.len()) as u8,
-                    0x80,
-                    0x81,
-                    optional.len() as u8,
-                ];
-                pes.extend_from_slice(&optional);
-                pes.extend_from_slice(&body);
+                let pes = pes_with_pack_fields(0xe0, pack, sequence, None, None);
                 assert_shared_pes_validation_all_splits(&pes, malformed || inconsistent);
             }
         }
@@ -8439,17 +8415,59 @@ mod tests {
         );
     }
 
+    fn pes_with_pack_fields(
+        stream_id: u8,
+        pack: Option<&[u8]>,
+        sequence: Option<u8>,
+        p_std: Option<[u8; 2]>,
+        stream_id_extension: Option<u8>,
+    ) -> Vec<u8> {
+        let mut optional = pts_field(90_000).to_vec();
+        optional.push(
+            0x0e | (u8::from(pack.is_some()) << 6)
+                | (u8::from(sequence.is_some()) << 5)
+                | (u8::from(p_std.is_some()) << 4)
+                | u8::from(stream_id_extension.is_some()),
+        );
+        if let Some(pack) = pack {
+            optional.push(pack.len() as u8);
+            optional.extend_from_slice(pack);
+        }
+        if let Some(identifier_and_stuff) = sequence {
+            optional.extend_from_slice(&[0x80, identifier_and_stuff]);
+        }
+        if let Some(p_std) = p_std {
+            optional.extend_from_slice(&p_std);
+        }
+        if let Some(extension) = stream_id_extension {
+            optional.extend_from_slice(&[0x81, extension]);
+        }
+        let body = [0, 0, 1, 0xb3, 0x55];
+        let mut pes = vec![
+            0,
+            0,
+            1,
+            stream_id,
+            0,
+            (3 + optional.len() + body.len()) as u8,
+            0x80,
+            0x81,
+            optional.len() as u8,
+        ];
+        pes.extend_from_slice(&optional);
+        pes.extend_from_slice(&body);
+        pes
+    }
+
     fn system_header_pes(
         stream_id: u8,
         entries: &[&[u8]],
         sequence: bool,
         stream_id_extension: Option<u8>,
+        p_std: Option<[u8; 2]>,
     ) -> Vec<u8> {
-        let mut optional = pts_field(90_000).to_vec();
         let entries_len = entries.iter().map(|entry| entry.len()).sum::<usize>();
-        optional.extend_from_slice(&[
-            0x4e | (u8::from(sequence) << 5) | u8::from(stream_id_extension.is_some()),
-            (26 + entries_len) as u8,
+        let mut pack = vec![
             0,
             0,
             1,
@@ -8476,31 +8494,17 @@ mod tests {
             u8::from(sequence) << 2,
             0x20 | u8::from(sequence),
             0x7f,
-        ]);
-        for entry in entries {
-            optional.extend_from_slice(entry);
-        }
-        if sequence {
-            optional.extend_from_slice(&[0x80, 0x80]);
-        }
-        if let Some(extension) = stream_id_extension {
-            optional.extend_from_slice(&[0x81, extension]);
-        }
-        let body = [0, 0, 1, 0xb3, 0x55];
-        let mut pes = vec![
-            0,
-            0,
-            1,
-            stream_id,
-            0,
-            (3 + optional.len() + body.len()) as u8,
-            0x80,
-            0x81,
-            optional.len() as u8,
         ];
-        pes.extend_from_slice(&optional);
-        pes.extend_from_slice(&body);
-        pes
+        for entry in entries {
+            pack.extend_from_slice(entry);
+        }
+        pes_with_pack_fields(
+            stream_id,
+            Some(&pack),
+            sequence.then_some(0x80),
+            p_std,
+            stream_id_extension,
+        )
     }
 
     #[test]
@@ -8544,7 +8548,7 @@ mod tests {
             .chain([(None, false)])
             {
                 let entries: Vec<_> = entry.into_iter().collect();
-                let pes = system_header_pes(stream_id, &entries, true, extension);
+                let pes = system_header_pes(stream_id, &entries, true, extension, None);
                 assert_shared_pes_validation_all_splits(&pes, !applicable);
             }
         }
@@ -8565,6 +8569,7 @@ mod tests {
                     &[entries[0].as_slice(), entries[1].as_slice()],
                     sequence,
                     extension,
+                    None,
                 );
                 assert_shared_pes_validation_all_splits(&pes, invalid);
             }
@@ -8580,8 +8585,155 @@ mod tests {
             (0xfd, true, Some(0x40)),
             (0xfd, true, None),
         ] {
-            let pes = system_header_pes(stream_id, &[], sequence, extension);
+            let pes = system_header_pes(stream_id, &[], sequence, extension, None);
             assert_shared_pes_validation_all_splits(&pes, false);
+        }
+    }
+
+    #[test]
+    fn mpeg2_ps_pes_buffer_scale_and_size_match_applicable_bounds() {
+        let audio = [0xc1, 0xc0, 8];
+        let video = [0xe1, 0xe0, 8];
+        let all_audio = [0xb8, 0xc0, 8];
+        let all_video = [0xb9, 0xe0, 8];
+        let aux_video = [0xb7, 0xc0, 0x11, 0xb6, 0xe0, 8];
+        let all_extended = [0xfd, 0xe0, 8];
+        // 同じ種別の個別/一括指定、尺度逆および上限直前・一致・超過。
+        for (stream_id, extension, scale, entry) in [
+            (0xe0, None, 0x6000, video.as_slice()),
+            (0xe0, None, 0x6000, all_video.as_slice()),
+            (0xc0, None, 0x4000, audio.as_slice()),
+            (0xc0, None, 0x4000, all_audio.as_slice()),
+            (0xfd, Some(0x10), 0x6000, aux_video.as_slice()),
+            (0xfd, Some(0x10), 0x6000, all_video.as_slice()),
+            (0xfd, Some(0x10), 0x6000, all_extended.as_slice()),
+        ] {
+            for (field, invalid) in [
+                (scale | 7, false),
+                (scale | 8, false),
+                (scale | 9, true),
+                ((scale ^ 0x2000) | 1, true),
+                (scale ^ 0x4000, true),
+            ] {
+                let pes = system_header_pes(
+                    stream_id,
+                    &[entry],
+                    true,
+                    extension,
+                    Some((field as u16).to_be_bytes()),
+                );
+                assert_shared_pes_validation_all_splits(&pes, invalid);
+            }
+        }
+
+        // FD一括は種別を限定しないため、両尺度の実byte数で比較する。
+        // 指定の個数の大小だけでは一致判定が逆転する。
+        for (bound, invalid) in [(63, true), (64, false), (65, false)] {
+            let entry = [0xfd, 0xc0, bound];
+            let pes = system_header_pes(0xfd, &[&entry], true, Some(0x10), Some([0x60, 8]));
+            assert_shared_pes_validation_all_splits(&pes, invalid);
+        }
+
+        // ES番号の一致や順序を仮定せず、該当し得る最大値までを受理する。
+        // 異種の大きな上限が該当種別を救済しないことも確認。
+        let audio_small = [0xc2, 0xc0, 2];
+        let video_small = [0xe2, 0xe0, 2];
+        let aux_small = [0xb7, 0xc0, 0x12, 0xb6, 0xe0, 2];
+        let other_large = [0xbd, 0xff, 0xff];
+        for (stream_id, extension, scale, small, large) in [
+            (0xc0, None, 0x4000, audio_small.as_slice(), audio.as_slice()),
+            (0xe0, None, 0x6000, video_small.as_slice(), video.as_slice()),
+            (
+                0xfd,
+                Some(0x10),
+                0x6000,
+                aux_small.as_slice(),
+                aux_video.as_slice(),
+            ),
+        ] {
+            for entries in [
+                [small, large, other_large.as_slice()],
+                [large, other_large.as_slice(), small],
+            ] {
+                for (size, invalid) in [(7, false), (8, false), (9, true)] {
+                    let pes = system_header_pes(
+                        stream_id,
+                        &entries,
+                        true,
+                        extension,
+                        Some(((scale | size) as u16).to_be_bytes()),
+                    );
+                    assert_shared_pes_validation_all_splits(&pes, invalid);
+                }
+            }
+        }
+
+        // 13bit全体を検査し、0も指定の存在として扱う。
+        for (bound, size, invalid) in [
+            (0u16, 0u16, false),
+            (0, 1, true),
+            (0x200, 0x1ff, false),
+            (0x200, 0x200, false),
+            (0x200, 0x201, true),
+            (0x1fff, 0x1fff, false),
+        ] {
+            let [high, low] = (0xe000 | bound).to_be_bytes();
+            let entry = [0xb9, high, low];
+            let pes = system_header_pes(
+                0xe0,
+                &[&entry],
+                true,
+                None,
+                Some((0x6000 | size).to_be_bytes()),
+            );
+            assert_shared_pes_validation_all_splits(&pes, invalid);
+        }
+    }
+
+    #[test]
+    fn mpeg2_ps_pes_buffer_controls_preserve_unknown_origin_and_optional_header() {
+        let mpeg1 = [0, 0, 1, 0xba, 0x21, 0, 1, 0, 1, 0x80, 0, 3];
+        let mpeg2 = [0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8];
+        let mpeg1_system = [
+            mpeg1.as_slice(),
+            &[
+                0, 0, 1, 0xbb, 0, 9, 0x80, 0, 3, 0, 0x20, 0xff, 0xc0, 0xc0, 1,
+            ],
+        ]
+        .concat();
+        for (stream_id, extension, scale) in [
+            (0xe0, None, 0x60),
+            (0xc0, None, 0x40),
+            (0xfd, Some(0x10), 0x60),
+        ] {
+            for (pack, sequence, known_mpeg2) in [
+                (None, None, false),
+                (None, Some(0x80), true),
+                (Some(mpeg2.as_slice()), Some(0x80), true),
+                (Some(mpeg2.as_slice()), None, false),
+                (Some(mpeg1_system.as_slice()), Some(0xc0), false),
+            ] {
+                for (field, invalid) in [
+                    (Some([scale, 9]), false),
+                    (Some([scale ^ 0x20, 9]), known_mpeg2),
+                    (Some([scale ^ 0x40, 9]), true),
+                    (None, false),
+                ] {
+                    let pes = pes_with_pack_fields(stream_id, pack, sequence, field, extension);
+                    assert_shared_pes_validation_all_splits(&pes, invalid);
+                }
+            }
+            // system headerがあってもsequence counterなしでは原PSの明示がない。
+            let pes = system_header_pes(stream_id, &[], false, extension, Some([scale ^ 0x20, 9]));
+            assert_shared_pes_validation_all_splits(&pes, false);
+        }
+
+        // private/種別不明は尺度の推定や未該当上限との比較を行わない。
+        for (stream_id, extension) in [(0xbd, None), (0xfd, Some(0x40)), (0xfd, None)] {
+            for scale in [0x40, 0x60] {
+                let pes = system_header_pes(stream_id, &[], true, extension, Some([scale, 9]));
+                assert_shared_pes_validation_all_splits(&pes, false);
+            }
         }
     }
 
@@ -8590,7 +8742,7 @@ mod tests {
         for (extension, video) in [(0x10, true), (0x1f, true), (0x40, false)] {
             for scale in [0xc0, 0xe0] {
                 let entry = [0xb7, 0xc0, extension, 0xb6, scale, 1];
-                let pes = system_header_pes(0xe0, &[&entry], false, None);
+                let pes = system_header_pes(0xe0, &[&entry], false, None, None);
                 assert_shared_pes_validation_all_splits(&pes, video && scale == 0xc0);
             }
         }
@@ -8627,7 +8779,7 @@ mod tests {
         ];
         for &(a, b, invalid) in cases {
             for (first, second) in std::iter::once((a, b)).chain((a != b).then_some((b, a))) {
-                let pes = system_header_pes(0xe0, &[first, second], false, None);
+                let pes = system_header_pes(0xe0, &[first, second], false, None, None);
                 for split in [
                     None,
                     Some(14),

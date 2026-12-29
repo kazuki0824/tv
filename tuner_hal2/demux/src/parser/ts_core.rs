@@ -194,10 +194,27 @@ enum PackFormat {
 }
 
 // 同一PES内の照合に必要な分類だけ返し、過去のpackや個別ES番号は保持しない。
+#[derive(Default)]
 struct SystemHeaderStreamBounds {
-    audio: bool,
-    video: bool,
-    auxiliary_video: bool,
+    audio: Option<u32>,
+    video: Option<u32>,
+    auxiliary_video: Option<u32>,
+}
+
+struct PstdBufferSize {
+    scale_1024: bool,
+    bytes: u32,
+}
+
+fn parse_p_std_buffer(field: [u8; 2], prefix: u16) -> Option<PstdBufferSize> {
+    let raw = u16::from_be_bytes(field);
+    if raw & 0xc000 != prefix {
+        return None;
+    }
+    let scale_1024 = raw & 0x2000 != 0;
+    // §§2.4.3.7, 2.5.3.6: 同じ13bit値も尺度により実際のbyte数が異なる。
+    let bytes = u32::from(raw & 0x1fff) * if scale_1024 { 1024 } else { 128 };
+    Some(PstdBufferSize { scale_1024, bytes })
 }
 
 struct PackHeaderSummary {
@@ -285,6 +302,7 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
     let mut entries = &rest[12..];
     let mut seen = [false; 256];
     let mut seen_extended = [false; 128];
+    let mut bounds = SystemHeaderStreamBounds::default();
     while let Some(&stream_id) = entries.first() {
         let length = if mpeg2 && stream_id == 0xb7 { 6 } else { 3 };
         let entry = entries.get(..length)?;
@@ -325,29 +343,32 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
         if duplicate {
             return None;
         }
-        let bound = entry[length - 2];
-        if bound & 0xc0 != 0xc0 {
+        let bound = parse_p_std_buffer([entry[length - 2], entry[length - 1]], 0xc000)?;
+        let audio = matches!(stream_id, 0xb8 | 0xc0..=0xdf);
+        let video = matches!(stream_id, 0xb9 | 0xe0..=0xef);
+        // §2.5.3.6: 音声は128バイト単位、映像は1024バイト単位。
+        if (audio && bound.scale_1024) || ((video || auxiliary_video) && !bound.scale_1024) {
             return None;
         }
-        // §2.5.3.6: 音声は128バイト単位、映像は1024バイト単位。
-        if (matches!(stream_id, 0xb8 | 0xc0..=0xdf) && bound & 0x20 != 0)
-            || ((matches!(stream_id, 0xb9 | 0xe0..=0xef) || auxiliary_video) && bound & 0x20 == 0)
-        {
-            return None;
+        // ES番号の一致を仮定しないため、該当し得る指定の最大値を同一PES内で照合する。
+        if audio {
+            bounds.audio = bounds.audio.max(Some(bound.bytes));
+        }
+        if video {
+            bounds.video = bounds.video.max(Some(bound.bytes));
+        }
+        if matches!(stream_id, 0xb9 | 0xfd) || auxiliary_video {
+            bounds.auxiliary_video = bounds.auxiliary_video.max(Some(bound.bytes));
         }
         entries = &entries[length..];
     }
+    // B9とFDは既知の補助映像が存在する場合に同じstreamを覆う。
+    if seen[0xb9] && seen[0xfd] {
+        bounds.auxiliary_video = None;
+    }
     Some(PackHeaderSummary {
         format,
-        stream_bounds: Some(SystemHeaderStreamBounds {
-            audio: seen[0xb8] || seen[0xc0..=0xdf].iter().any(|&value| value),
-            video: seen[0xb9] || seen[0xe0..=0xef].iter().any(|&value| value),
-            // B9とFDは既知の補助映像が存在する場合に同じstreamを覆う。
-            auxiliary_video: (seen[0xb9] ^ seen[0xfd])
-                || seen_extended[AUXILIARY_VIDEO_EXTENSIONS]
-                    .iter()
-                    .any(|&value| value),
-        }),
+        stream_bounds: Some(bounds),
     })
 }
 
@@ -437,7 +458,7 @@ fn pes_private_data_range(
     } else {
         None
     };
-    if (extension_flags & 0x20) != 0 {
+    let original_format = if (extension_flags & 0x20) != 0 {
         let start = cursor;
         advance_optional_field(&mut cursor, 2, optional_header.len())?;
         let identifier_and_stuff = optional_header[start + 1];
@@ -458,14 +479,20 @@ fn pes_private_data_range(
         {
             return None;
         }
-    }
-    if (extension_flags & 0x10) != 0 {
+        Some(original_format)
+    } else {
+        None
+    };
+    let pes_buffer = if (extension_flags & 0x10) != 0 {
         let start = cursor;
         advance_optional_field(&mut cursor, 2, optional_header.len())?;
-        if optional_header[start] & 0xc0 != 0x40 {
-            return None;
-        }
-    }
+        Some(parse_p_std_buffer(
+            [optional_header[start], optional_header[start + 1]],
+            0x4000,
+        )?)
+    } else {
+        None
+    };
     if (extension_flags & 0x01) != 0 {
         let extension_length = *optional_header.get(cursor)?;
         if (extension_length & 0x80) == 0 {
@@ -506,22 +533,36 @@ fn pes_private_data_range(
             return None;
         }
     }
-    // H.222.0 §§2.4.3.8, 2.5.3.6: MPEG-2 PS由来が同一PESのsequence counterと
-    // packで確認でき、system headerが存在する場合に限り、既知種別の境界指定を要求する。
+    // H.222.0 §§2.4.3.7–8, 2.5.3.6: 原streamの識別子がMPEG-2 PSを示す場合だけ、
+    // 既知種別のPES自身の尺度と同一PES内のsystem headerの上限を照合する。
     // TS/PS変換後の個別ES番号の同一性やprivate streamの種別は仮定しない。
-    if let Some(PackHeaderSummary {
-        format: PackFormat::Mpeg2,
-        stream_bounds: Some(bounds),
-    }) = pack_header.filter(|_| extension_flags & 0x20 != 0)
-    {
-        let applicable = match stream_id {
-            0xc0..=0xdf => bounds.audio,
-            0xe0..=0xef => bounds.video,
-            0xfd if video => bounds.auxiliary_video,
-            _ => true,
-        };
-        if !applicable {
+    let audio = (0xc0..=0xdf).contains(&stream_id);
+    if original_format == Some(PackFormat::Mpeg2) && (audio || video) {
+        if pes_buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.scale_1024 != video)
+        {
             return None;
+        }
+        if let Some(PackHeaderSummary {
+            stream_bounds: Some(bounds),
+            ..
+        }) = pack_header
+        {
+            let applicable = if audio {
+                bounds.audio
+            } else if stream_id == 0xfd {
+                bounds.auxiliary_video
+            } else {
+                bounds.video
+            };
+            if !applicable.is_some_and(|max_bytes| {
+                pes_buffer
+                    .as_ref()
+                    .map_or(true, |buffer| buffer.bytes <= max_bytes)
+            }) {
+                return None;
+            }
         }
     }
     (valid_pes_stuffing(&optional_header[cursor..])
