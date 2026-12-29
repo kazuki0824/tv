@@ -1205,7 +1205,7 @@ mod fixed_power_begin_tests {
                 if prior_closed {
                     let close = service
                         .lnb_mutation_context()
-                        .prepare_lnb_lifecycle_close(a.0, LnbLifecycleReason::PublicClose)
+                        .prepare_lnb_lifecycle_close(a, LnbLifecycleReason::PublicClose)
                         .unwrap();
                     service
                         .lnb_mutation_context()
@@ -1283,7 +1283,7 @@ mod fixed_power_begin_tests {
                 } else {
                     let close = guard
                         .lnb_mutation_context()
-                        .prepare_lnb_lifecycle_close(b.0, LnbLifecycleReason::PublicClose)
+                        .prepare_lnb_lifecycle_close(b, LnbLifecycleReason::PublicClose)
                         .unwrap();
                     guard
                         .lnb_mutation_context()
@@ -1315,7 +1315,7 @@ mod fixed_power_begin_tests {
                     let frontend = FrontendRuntimeId(1);
                     let close = service
                         .lnb_mutation_context()
-                        .prepare_lnb_lifecycle_close(a.0, LnbLifecycleReason::PublicClose)
+                        .prepare_lnb_lifecycle_close(a, LnbLifecycleReason::PublicClose)
                         .unwrap();
                     service
                         .lnb_mutation_context()
@@ -1452,7 +1452,7 @@ mod fixed_power_begin_tests {
         let close = service
             .lnb_mutation_context()
             .prepare_lnb_lifecycle_close(
-                own.0,
+                own,
                 maleicacid_tuner_hal2_lnb::LnbLifecycleReason::OwnerLoss,
             )
             .unwrap();
@@ -1598,7 +1598,10 @@ mod fixed_power_begin_tests {
                     if peer == Peer::ReleasedDrop {
                         let prepared = service
                             .lnb_mutation_context()
-                            .prepare_lnb_lifecycle_close(10002, LnbLifecycleReason::OwnerLoss)
+                            .prepare_lnb_lifecycle_close(
+                                LnbRuntimeId(10002),
+                                LnbLifecycleReason::OwnerLoss,
+                            )
                             .unwrap();
                         service
                             .lnb_mutation_context()

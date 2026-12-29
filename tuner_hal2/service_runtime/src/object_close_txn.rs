@@ -5740,7 +5740,7 @@ mod frontend_root_reopen_tests {
                 ));
                 assert!(guard
                     .lnb_mutation_context()
-                    .prepare_lnb_lifecycle_close(lnb_id.0, LnbLifecycleReason::PublicClose)
+                    .prepare_lnb_lifecycle_close(lnb_id, LnbLifecycleReason::PublicClose)
                     .is_err());
             }
             // 正規OwnerLoss回収のbackend成功境界まで確認し、成功後のFrontend closeを再実行する。
@@ -5748,7 +5748,7 @@ mod frontend_root_reopen_tests {
                 let mut guard = runtime.lock().unwrap();
                 let prepared = guard
                     .lnb_mutation_context()
-                    .prepare_lnb_lifecycle_close(lnb_id.0, LnbLifecycleReason::OwnerLoss)
+                    .prepare_lnb_lifecycle_close(lnb_id, LnbLifecycleReason::OwnerLoss)
                     .unwrap();
                 guard
                     .lnb_mutation_context()
@@ -5988,7 +5988,7 @@ mod frontend_root_reopen_tests {
                     let mut guard = runtime.lock().unwrap();
                     let prepared = guard
                         .lnb_mutation_context()
-                        .prepare_lnb_lifecycle_close(last.0, LnbLifecycleReason::OwnerLoss)
+                        .prepare_lnb_lifecycle_close(last, LnbLifecycleReason::OwnerLoss)
                         .unwrap();
                     guard
                         .lnb_mutation_context()
@@ -6421,8 +6421,10 @@ mod frontend_root_reopen_tests {
                 assert!(fd.has_active_worker().unwrap());
             }
             let runtime = Arc::new(Mutex::new(service));
-            let outcomes =
-                crate::lnb_ops::close_lnbs_from_frontend_owner_loss_report(Arc::clone(&runtime), 1);
+            let outcomes = crate::lnb_ops::close_lnbs_from_frontend_owner_loss_report(
+                Arc::clone(&runtime),
+                FrontendRuntimeId(1),
+            );
             assert_eq!(outcomes, vec![(a.0, Ok(()))]);
             let mut guard = runtime.lock().unwrap();
             assert!(released_drop_leak_for_test(
@@ -6616,7 +6618,7 @@ mod frontend_root_reopen_tests {
     fn frontend_voltage_stays_confirmed_during_peer_logical_close() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
         use crate::object_method_use_case::ObjectFrontendStatusValue;
-        use crate::registry::LnbRegistryProfile;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason};
         use std::sync::Mutex;
@@ -6663,7 +6665,7 @@ mod frontend_root_reopen_tests {
                 .lock()
                 .unwrap()
                 .lnb_mutation_context()
-                .prepare_lnb_lifecycle_close(10002, LnbLifecycleReason::PublicClose)
+                .prepare_lnb_lifecycle_close(LnbRuntimeId(10002), LnbLifecycleReason::PublicClose)
                 .unwrap();
             check();
             runtime
@@ -6686,7 +6688,7 @@ mod frontend_root_reopen_tests {
             ObjectFrontendStatusValue, ObjectMethodUseCase, ObjectQueryRequest,
             ObjectQueryResponse,
         };
-        use crate::registry::LnbRegistryProfile;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::{
             LnbSetSatellitePositionRequest, LnbToneRequest, LnbVoltageRequest,
         };
@@ -6778,7 +6780,10 @@ mod frontend_root_reopen_tests {
                             .unwrap();
                             let prepared = service
                                 .lnb_mutation_context()
-                                .prepare_lnb_lifecycle_close(id, LnbLifecycleReason::PublicClose)
+                                .prepare_lnb_lifecycle_close(
+                                    LnbRuntimeId(id),
+                                    LnbLifecycleReason::PublicClose,
+                                )
                                 .unwrap();
                             service
                                 .lnb_mutation_context()
@@ -7091,10 +7096,7 @@ mod frontend_root_reopen_tests {
                                 // ホストの実適用結果注入: 通常の準備票と確定処理を使う。
                                 let prepared = guard
                                     .lnb_mutation_context()
-                                    .prepare_lnb_lifecycle_close(
-                                        b.0,
-                                        LnbLifecycleReason::PublicClose,
-                                    )
+                                    .prepare_lnb_lifecycle_close(b, LnbLifecycleReason::PublicClose)
                                     .unwrap();
                                 guard
                                     .lnb_mutation_context()

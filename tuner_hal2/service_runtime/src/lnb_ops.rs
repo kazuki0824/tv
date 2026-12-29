@@ -6,7 +6,9 @@ use crate::object_lifecycle::{
     aidl_lnb_public_runtime_id_for_close_command, aidl_lnb_public_runtime_id_for_drop_leak,
 };
 use crate::object_method_use_case::ObjectMethodExecutionToken;
-use crate::registry::{LnbPhysicalIoAuthority, LnbPhysicalIoPermit, LnbRuntimeId};
+use crate::registry::{
+    FrontendRuntimeId, LnbPhysicalIoAuthority, LnbPhysicalIoPermit, LnbRuntimeId,
+};
 use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
 use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, LnbSetSatellitePositionRequest,
@@ -243,11 +245,11 @@ pub fn send_lnb_diseqc_object_use_case(
 
 fn lnb_io_authority_for_runtime_id(
     runtime: &SharedLnbRuntime,
-    lnb_id: i32,
+    lnb_id: LnbRuntimeId,
 ) -> Result<LnbPhysicalIoAuthority, HalError> {
     lock_shared_lnb_runtime(runtime)?
         .registry()
-        .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
+        .lnb_physical_io_authority(lnb_id)
         .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)
 }
 
@@ -290,7 +292,7 @@ fn finish_lnb_close_with_permit(
 
 fn close_lnb_runtime_with_authority(
     runtime: &SharedLnbRuntime,
-    lnb_id: i32,
+    lnb_id: LnbRuntimeId,
     authority: LnbPhysicalIoAuthority,
     reason: maleicacid_tuner_hal2_lnb::LnbLifecycleReason,
 ) -> Result<(), HalError> {
@@ -308,17 +310,22 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
 ) -> Result<(), HalError> {
     let (lnb_id, authority) = {
         let guard = lock_shared_lnb_runtime(&runtime)?;
-        let lnb_id = aidl_lnb_public_runtime_id_for_close_command(&guard, &command)?;
+        let lnb_id = LnbRuntimeId(aidl_lnb_public_runtime_id_for_close_command(
+            &guard, &command,
+        )?);
         let authority = guard
             .registry()
-            .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
+            .lnb_physical_io_authority(lnb_id)
             .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
         (lnb_id, authority)
     };
     authority.execute(|permit| {
         let prepared = {
             let mut guard = lock_shared_lnb_runtime(&runtime)?;
-            if aidl_lnb_public_runtime_id_for_close_command(&guard, &command)? != lnb_id {
+            if LnbRuntimeId(aidl_lnb_public_runtime_id_for_close_command(
+                &guard, &command,
+            )?) != lnb_id
+            {
                 return Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "LNB close object changed runtime id before apply",
@@ -334,16 +341,16 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
         guard
             .lnb_mutation_context()
             .finish_lnb_lifecycle_close(executed)?;
-        if aidl_lnb_public_runtime_id_for_close_command(&guard, &command)? != lnb_id {
+        if LnbRuntimeId(aidl_lnb_public_runtime_id_for_close_command(
+            &guard, &command,
+        )?) != lnb_id
+        {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "LNB close object changed runtime id before assignment release",
             ));
         }
-        for frontend_id in guard
-            .registry()
-            .selected_frontends_for_lnb(LnbRuntimeId(lnb_id))
-        {
+        for frontend_id in guard.registry().selected_frontends_for_lnb(lnb_id) {
             crate::frontend_ops::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
         }
         Ok(())
@@ -352,17 +359,14 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
 
 pub(crate) fn close_lnbs_from_frontend_owner_loss_report(
     runtime: SharedLnbRuntime,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
 ) -> Vec<(i32, Result<(), HalError>)> {
     let owned_lnb_ids = match lock_shared_lnb_runtime(&runtime) {
-        Ok(guard) => guard
-            .registry()
-            .owned_lnb_ids_for_frontend(crate::registry::FrontendRuntimeId(frontend_id)),
-        Err(error) => return vec![(frontend_id, Err(error))],
+        Ok(guard) => guard.registry().owned_lnb_ids_for_frontend(frontend_id),
+        Err(error) => return vec![(frontend_id.0, Err(error))],
     };
     let mut outcomes = Vec::with_capacity(owned_lnb_ids.len());
     for lnb_id in owned_lnb_ids {
-        let lnb_id = lnb_id.0;
         let result = lnb_io_authority_for_runtime_id(&runtime, lnb_id).and_then(|authority| {
             close_lnb_runtime_with_authority(
                 &runtime,
@@ -371,16 +375,13 @@ pub(crate) fn close_lnbs_from_frontend_owner_loss_report(
                 maleicacid_tuner_hal2_lnb::LnbLifecycleReason::OwnerLoss,
             )
         });
-        outcomes.push((lnb_id, result));
+        outcomes.push((lnb_id.0, result));
     }
     if outcomes.iter().all(|(_, result)| result.is_ok()) {
         if let Err(error) = lock_shared_lnb_runtime(&runtime).map(|mut guard| {
-            crate::frontend_ops::FrontendLnbRelationTxn::release(
-                &mut guard,
-                crate::registry::FrontendRuntimeId(frontend_id),
-            )
+            crate::frontend_ops::FrontendLnbRelationTxn::release(&mut guard, frontend_id)
         }) {
-            return vec![(frontend_id, Err(error))];
+            return vec![(frontend_id.0, Err(error))];
         }
     }
     outcomes
@@ -525,7 +526,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 if initially_closed {
                     let prepared = service
                         .lnb_mutation_context()
-                        .prepare_lnb_lifecycle_close(lnb_id.0, LnbLifecycleReason::PublicClose)
+                        .prepare_lnb_lifecycle_close(lnb_id, LnbLifecycleReason::PublicClose)
                         .unwrap();
                     service
                         .lnb_mutation_context()
@@ -955,7 +956,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             if closing {
                 let prepared = service
                     .lnb_mutation_context()
-                    .prepare_lnb_lifecycle_close(lnb_id.0, LnbLifecycleReason::PublicClose)
+                    .prepare_lnb_lifecycle_close(lnb_id, LnbLifecycleReason::PublicClose)
                     .unwrap();
                 assert!(service.record_lnb_drop_leak(lnb_id.0).is_err());
                 let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
@@ -1392,7 +1393,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 if prior_public_with_fixed {
                     assert!(service
                         .lnb_mutation_context()
-                        .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+                        .prepare_lnb_lifecycle_close(lnb_id, reason)
                         .is_err());
                 }
                 let runtime = Arc::new(Mutex::new(service));
@@ -1406,9 +1407,9 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 }
                 for _ in 0..2 {
                     let authority =
-                        super::lnb_io_authority_for_runtime_id(&runtime, lnb_id.0).unwrap();
+                        super::lnb_io_authority_for_runtime_id(&runtime, lnb_id).unwrap();
                     assert!(super::close_lnb_runtime_with_authority(
-                        &runtime, lnb_id.0, authority, reason
+                        &runtime, lnb_id, authority, reason
                     )
                     .is_err());
                     let guard = runtime.lock().unwrap();
@@ -1425,7 +1426,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 // close経路の同じ一回実行権限に結果を注入して成功・明示拒否を照合する。
                 let prepared = guard
                     .lnb_mutation_context()
-                    .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+                    .prepare_lnb_lifecycle_close(lnb_id, reason)
                     .unwrap();
                 assert!(guard
                     .lnb_mutation_context()
@@ -1439,7 +1440,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 );
                 let prepared = guard
                     .lnb_mutation_context()
-                    .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+                    .prepare_lnb_lifecycle_close(lnb_id, reason)
                     .unwrap();
                 guard
                     .lnb_mutation_context()
@@ -1509,7 +1510,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let reason = LnbLifecycleReason::PublicClose;
         assert!(service
             .lnb_mutation_context()
-            .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+            .prepare_lnb_lifecycle_close(lnb_id, reason)
             .is_err());
         let prepared = service
             .lnb_control_txn()
@@ -1525,7 +1526,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .unwrap();
         assert!(service
             .lnb_mutation_context()
-            .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+            .prepare_lnb_lifecycle_close(lnb_id, reason)
             .is_err());
         assert_eq!(
             service
@@ -1546,7 +1547,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         started_rx.recv().unwrap();
         assert!(service
             .lnb_mutation_context()
-            .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+            .prepare_lnb_lifecycle_close(lnb_id, reason)
             .is_err());
         assert_eq!(
             service
@@ -1571,7 +1572,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         ));
         let prepared = service
             .lnb_mutation_context()
-            .prepare_lnb_lifecycle_close(lnb_id.0, reason)
+            .prepare_lnb_lifecycle_close(lnb_id, reason)
             .unwrap();
         service
             .lnb_mutation_context()
@@ -2262,7 +2263,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     // Aを最後に閉じる場合だけ同一レールの残存readerを待つ必要がある。
                     let close = guard
                         .lnb_mutation_context()
-                        .prepare_lnb_lifecycle_close(a.0, reason);
+                        .prepare_lnb_lifecycle_close(a, reason);
                     let close = if active_frontend != 3 {
                         assert!(
                             close.is_err(),
@@ -2280,7 +2281,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         drop(retained.take());
                         guard
                             .lnb_mutation_context()
-                            .prepare_lnb_lifecycle_close(a.0, reason)
+                            .prepare_lnb_lifecycle_close(a, reason)
                             .unwrap()
                     } else {
                         // 別基板のreaderを維持したまま閉じられる。
@@ -2418,10 +2419,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .finish_lnb_state_apply(b, prepared, LnbBackendApplyOutcome::Applied)
                     .unwrap();
                 let runtime = Arc::new(Mutex::new(service));
-                let authority = super::lnb_io_authority_for_runtime_id(&runtime, a.0).unwrap();
+                let authority = super::lnb_io_authority_for_runtime_id(&runtime, a).unwrap();
                 super::close_lnb_runtime_with_authority(
                     &runtime,
-                    a.0,
+                    a,
                     authority,
                     LnbLifecycleReason::PublicClose,
                 )
@@ -2600,10 +2601,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .prepare_voltage(first_id, LnbVoltageRequest::None)
                 .is_err());
             let runtime = Arc::new(Mutex::new(service));
-            let authority = super::lnb_io_authority_for_runtime_id(&runtime, first_id).unwrap();
+            let authority =
+                super::lnb_io_authority_for_runtime_id(&runtime, LnbRuntimeId(first_id)).unwrap();
             super::close_lnb_runtime_with_authority(
                 &runtime,
-                first_id,
+                LnbRuntimeId(first_id),
                 authority,
                 LnbLifecycleReason::PublicClose,
             )
@@ -2629,11 +2631,12 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     LnbVoltage::Voltage15V
                 );
             }
-            let authority = super::lnb_io_authority_for_runtime_id(&runtime, last_id).unwrap();
+            let authority =
+                super::lnb_io_authority_for_runtime_id(&runtime, LnbRuntimeId(last_id)).unwrap();
             assert!(
                 super::close_lnb_runtime_with_authority(
                     &runtime,
-                    last_id,
+                    LnbRuntimeId(last_id),
                     authority,
                     LnbLifecycleReason::PublicClose
                 )
@@ -2643,7 +2646,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             let mut guard = runtime.lock().unwrap();
             let prepared = guard
                 .lnb_mutation_context()
-                .prepare_lnb_lifecycle_close(last_id, LnbLifecycleReason::PublicClose)
+                .prepare_lnb_lifecycle_close(LnbRuntimeId(last_id), LnbLifecycleReason::PublicClose)
                 .unwrap();
             guard
                 .lnb_mutation_context()

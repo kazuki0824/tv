@@ -202,10 +202,9 @@ impl<'a> LnbMutationContext<'a> {
 
     pub(crate) fn prepare_lnb_lifecycle_close(
         &mut self,
-        lnb_id: i32,
+        lnb_key: LnbRuntimeId,
         reason: LnbLifecycleReason,
     ) -> Result<PreparedLnbLifecycleClose, HalError> {
-        let lnb_key = LnbRuntimeId(lnb_id);
         let registry = self.runtime.registry();
         let owner_frontend_id = registry
             .lnb(lnb_key)
@@ -252,7 +251,7 @@ impl<'a> LnbMutationContext<'a> {
         let backend = ServiceRuntimeLnbBackendSnapshot::new(self.runtime.registry(), lnb_key)
             .map_err(|kind| {
                 map_lnb_failure(LnbFailureRecord {
-                    lnb_id,
+                    lnb_id: lnb_key.0,
                     kind,
                     step: LnbFailureStep::ApplyBackend,
                 })

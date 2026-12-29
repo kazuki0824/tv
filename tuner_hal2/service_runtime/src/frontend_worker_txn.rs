@@ -7649,7 +7649,7 @@ pub(crate) fn cleanup_frontend_object_after_close_begin(
     );
     let lnb_outcomes = crate::lnb_ops::close_lnbs_from_frontend_owner_loss_report(
         Arc::clone(&runtime),
-        frontend_id,
+        FrontendRuntimeId(frontend_id),
     );
     let mut closed_lnb_ids = Vec::with_capacity(lnb_outcomes.len());
     for (lnb_id, result) in lnb_outcomes {
