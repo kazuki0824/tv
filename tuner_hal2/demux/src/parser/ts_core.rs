@@ -193,9 +193,21 @@ enum PackFormat {
     Mpeg2,
 }
 
+// 同一PES内の照合に必要な分類だけ返し、過去のpackや個別ES番号は保持しない。
+struct SystemHeaderStreamBounds {
+    audio: bool,
+    video: bool,
+    auxiliary_video: bool,
+}
+
+struct PackHeaderSummary {
+    format: PackFormat,
+    stream_bounds: Option<SystemHeaderStreamBounds>,
+}
+
 const MAX_MPEG2_PES_STUFFING_BYTES: usize = 32;
 
-fn validated_pack_format(field: &[u8]) -> Option<PackFormat> {
+fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
     #[cfg(test)]
     PACK_HEADER_VALIDATIONS.set(PACK_HEADER_VALIDATIONS.get() + 1);
     // H.222.0 表2-39、および ISO/IEC 11172-1 のpack headerを宣言長内で判別する。
@@ -246,7 +258,10 @@ fn validated_pack_format(field: &[u8]) -> Option<PackFormat> {
     let rest = &field[header_len..];
     // pack_header() は任意のsystem_header()を含み得る（表2-40）。
     if rest.is_empty() {
-        return Some(format);
+        return Some(PackHeaderSummary {
+            format,
+            stream_bounds: None,
+        });
     }
     let header = rest.get(..12)?;
     let mpeg2 = format == PackFormat::Mpeg2;
@@ -322,7 +337,18 @@ fn validated_pack_format(field: &[u8]) -> Option<PackFormat> {
         }
         entries = &entries[length..];
     }
-    Some(format)
+    Some(PackHeaderSummary {
+        format,
+        stream_bounds: Some(SystemHeaderStreamBounds {
+            audio: seen[0xb8] || seen[0xc0..=0xdf].iter().any(|&value| value),
+            video: seen[0xb9] || seen[0xe0..=0xef].iter().any(|&value| value),
+            // B9とFDは既知の補助映像が存在する場合に同じstreamを覆う。
+            auxiliary_video: (seen[0xb9] ^ seen[0xfd])
+                || seen_extended[AUXILIARY_VIDEO_EXTENSIONS]
+                    .iter()
+                    .any(|&value| value),
+        }),
+    })
 }
 
 const AUXILIARY_VIDEO_EXTENSIONS: std::ops::RangeInclusive<usize> = 0x10..=0x1f;
@@ -402,12 +428,12 @@ fn pes_private_data_range(
     } else {
         None
     };
-    let pack_format = if (extension_flags & 0x40) != 0 {
+    let pack_header = if (extension_flags & 0x40) != 0 {
         let pack_header_len = usize::from(*optional_header.get(cursor)?);
         cursor = cursor.checked_add(1)?;
         let start = cursor;
         advance_optional_field(&mut cursor, pack_header_len, optional_header.len())?;
-        Some(validated_pack_format(&optional_header[start..cursor])?)
+        Some(validated_pack_header(&optional_header[start..cursor])?)
     } else {
         None
     };
@@ -425,7 +451,9 @@ fn pes_private_data_range(
         } else {
             (PackFormat::Mpeg2, MAX_MPEG2_PES_STUFFING_BYTES)
         };
-        if pack_format.is_some_and(|format| format != original_format)
+        if pack_header
+            .as_ref()
+            .is_some_and(|pack| pack.format != original_format)
             || usize::from(identifier_and_stuff & 0x3f) > max_stuff_length
         {
             return None;
@@ -475,6 +503,24 @@ fn pes_private_data_range(
             video = AUXILIARY_VIDEO_EXTENSIONS.contains(&usize::from(selector));
         }
         if extension[used..].iter().any(|&byte| byte != 0xff) {
+            return None;
+        }
+    }
+    // H.222.0 §§2.4.3.8, 2.5.3.6: MPEG-2 PS由来が同一PESのsequence counterと
+    // packで確認でき、system headerが存在する場合に限り、既知種別の境界指定を要求する。
+    // TS/PS変換後の個別ES番号の同一性やprivate streamの種別は仮定しない。
+    if let Some(PackHeaderSummary {
+        format: PackFormat::Mpeg2,
+        stream_bounds: Some(bounds),
+    }) = pack_header.filter(|_| extension_flags & 0x20 != 0)
+    {
+        let applicable = match stream_id {
+            0xc0..=0xdf => bounds.audio,
+            0xe0..=0xef => bounds.video,
+            0xfd if video => bounds.auxiliary_video,
+            _ => true,
+        };
+        if !applicable {
             return None;
         }
     }

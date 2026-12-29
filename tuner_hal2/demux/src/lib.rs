@@ -8263,7 +8263,9 @@ mod tests {
         .concat();
         let mpeg2_with_system = [
             mpeg2.as_slice(),
-            &[0, 0, 1, 0xbb, 0, 6, 0x80, 0, 3, 0, 0x20, 0x7f],
+            &[
+                0, 0, 1, 0xbb, 0, 9, 0x80, 0, 3, 0, 0x21, 0x7f, 0xe0, 0xe0, 1,
+            ],
         ]
         .concat();
         // Pack単独とsequence counter単独も有効。packのsystem header有無も区別する。
@@ -8314,11 +8316,15 @@ mod tests {
                 ];
                 pes.extend_from_slice(&optional);
                 pes.extend_from_slice(&body);
-                for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
-                    for prior in [false, true] {
-                        assert_shared_pes_validation(&pes, split, prior, malformed || inconsistent);
-                    }
-                }
+                assert_shared_pes_validation_all_splits(&pes, malformed || inconsistent);
+            }
+        }
+    }
+
+    fn assert_shared_pes_validation_all_splits(pes: &[u8], invalid: bool) {
+        for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
+            for prior in [false, true] {
+                assert_shared_pes_validation(pes, split, prior, invalid);
             }
         }
     }
@@ -8432,11 +8438,16 @@ mod tests {
         );
     }
 
-    fn system_header_pes(entries: &[&[u8]]) -> Vec<u8> {
+    fn system_header_pes(
+        stream_id: u8,
+        entries: &[&[u8]],
+        sequence: bool,
+        stream_id_extension: Option<u8>,
+    ) -> Vec<u8> {
         let mut optional = pts_field(90_000).to_vec();
         let entries_len = entries.iter().map(|entry| entry.len()).sum::<usize>();
         optional.extend_from_slice(&[
-            0x4e,
+            0x4e | (u8::from(sequence) << 5) | u8::from(stream_id_extension.is_some()),
             (26 + entries_len) as u8,
             0,
             0,
@@ -8461,19 +8472,25 @@ mod tests {
             0x80,
             0,
             3,
-            0,
-            0x20,
+            u8::from(sequence) << 2,
+            0x20 | u8::from(sequence),
             0x7f,
         ]);
         for entry in entries {
             optional.extend_from_slice(entry);
+        }
+        if sequence {
+            optional.extend_from_slice(&[0x80, 0x80]);
+        }
+        if let Some(extension) = stream_id_extension {
+            optional.extend_from_slice(&[0x81, extension]);
         }
         let body = [0, 0, 1, 0xb3, 0x55];
         let mut pes = vec![
             0,
             0,
             1,
-            0xe0,
+            stream_id,
             0,
             (3 + optional.len() + body.len()) as u8,
             0x80,
@@ -8486,16 +8503,94 @@ mod tests {
     }
 
     #[test]
+    fn mpeg2_ps_system_header_requires_applicable_stream_bound() {
+        let audio = [0xc1, 0xc0, 1];
+        let video = [0xe1, 0xe0, 1];
+        let all_audio = [0xb8, 0xc0, 1];
+        let all_video = [0xb9, 0xe0, 1];
+        let aux_video = [0xb7, 0xc0, 0x11, 0xb6, 0xe0, 1];
+        let all_extended = [0xfd, 0xe0, 1];
+        let private = [0xbd, 0xc0, 1];
+        // 個別番号の一致までは要求しないが、該当し得る種別・一括指定は必要。
+        for (stream_id, extension, candidates) in [
+            (0xe0, None, [false, true, false, true, false, false, false]),
+            (0xef, None, [false, true, false, true, false, false, false]),
+            (0xc0, None, [true, false, true, false, false, false, false]),
+            (0xdf, None, [true, false, true, false, false, false, false]),
+            (
+                0xfd,
+                Some(0x10),
+                [false, false, false, true, true, true, false],
+            ),
+            (
+                0xfd,
+                Some(0x1f),
+                [false, false, false, true, true, true, false],
+            ),
+        ] {
+            for (entry, applicable) in [
+                audio.as_slice(),
+                video.as_slice(),
+                all_audio.as_slice(),
+                all_video.as_slice(),
+                aux_video.as_slice(),
+                all_extended.as_slice(),
+                private.as_slice(),
+            ]
+            .into_iter()
+            .zip(candidates)
+            .map(|(entry, applicable)| (Some(entry), applicable))
+            .chain([(None, false)])
+            {
+                let entries: Vec<_> = entry.into_iter().collect();
+                let pes = system_header_pes(stream_id, &entries, true, extension);
+                assert_shared_pes_validation_all_splits(&pes, !applicable);
+            }
+        }
+
+        // 先に異種の指定が現れても最後の適用可能な指定を認識する。
+        // B9とFDが重複するのは当該streamが補助映像と既知の場合だけ。
+        for (stream_id, extension, sequence, entries, invalid) in [
+            (0xe0, None, true, [&audio, &video], false),
+            (0xc0, None, true, [&audio, &video], false),
+            (0xfd, Some(0x10), true, [&all_video, &all_extended], true),
+            (0xe0, None, true, [&all_video, &all_extended], false),
+            (0xfd, Some(0x10), false, [&all_video, &all_extended], false),
+            (0xfd, Some(0x40), true, [&all_video, &all_extended], false),
+        ] {
+            for entries in [entries, [entries[1], entries[0]]] {
+                let pes = system_header_pes(
+                    stream_id,
+                    &[entries[0].as_slice(), entries[1].as_slice()],
+                    sequence,
+                    extension,
+                );
+                assert_shared_pes_validation_all_splits(&pes, invalid);
+            }
+        }
+
+        // 原streamの明示がない場合と、既知の音声/映像に分類できないstreamは
+        // 新しい要求の対象外。既存の構文/尺度検査は引き続き適用される。
+        for (stream_id, sequence, extension) in [
+            (0xe0, false, None),
+            (0xc0, false, None),
+            (0xfd, false, Some(0x10)),
+            (0xbd, true, None),
+            (0xfd, true, Some(0x40)),
+            (0xfd, true, None),
+        ] {
+            let pes = system_header_pes(stream_id, &[], sequence, extension);
+            assert_shared_pes_validation_all_splits(&pes, false);
+        }
+    }
+
+    #[test]
     fn system_header_extended_video_bound_scale_matches_stream_type() {
         for (extension, video) in [(0x10, true), (0x1f, true), (0x40, false)] {
             for scale in [0xc0, 0xe0] {
                 let entry = [0xb7, 0xc0, extension, 0xb6, scale, 1];
-                let pes = system_header_pes(&[&entry]);
-                for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
-                    for prior in [false, true] {
-                        assert_shared_pes_validation(&pes, split, prior, video && scale == 0xc0);
-                    }
-                }
+                let pes = system_header_pes(0xe0, &[&entry], false, None);
+                assert_shared_pes_validation_all_splits(&pes, video && scale == 0xc0);
             }
         }
     }
@@ -8531,7 +8626,7 @@ mod tests {
         ];
         for &(a, b, invalid) in cases {
             for (first, second) in std::iter::once((a, b)).chain((a != b).then_some((b, a))) {
-                let pes = system_header_pes(&[first, second]);
+                let pes = system_header_pes(0xe0, &[first, second], false, None);
                 for split in [
                     None,
                     Some(14),
