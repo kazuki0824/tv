@@ -1894,8 +1894,11 @@ mod raw_filter_event_projection_tests {
                         )
                         .unwrap()
                     };
-                    let verify = |snapshots: &[FilterEventDeliverySnapshot], count, pending| {
+                    let verify = |snapshots: &[FilterEventDeliverySnapshot],
+                                  count,
+                                  pending_filters: &[i32]| {
                         for &filter in &filters {
+                            let pending = pending_filters.contains(&filter);
                             let filtered = snapshots
                                 .iter()
                                 .filter(|item| item.filter_id == filter)
@@ -1930,11 +1933,29 @@ mod raw_filter_event_projection_tests {
                     };
                     write(0, packet_count as u8);
                     let snapshots = consume();
-                    verify(&snapshots, packet_count, true);
-                    // 最初の配送が確定しない場合、次の読出しでも同じ通知を予約できる。
+                    verify(&snapshots, packet_count, &filters);
+                    // 先頭Filterの配送を未確定として残し、他のFilterだけ実配送成功後の入口で確定する。
+                    {
+                        let mut service = runtime.lock().unwrap();
+                        for snapshot in &snapshots {
+                            if let FilterEventDelivery::StartId(id) = snapshot.event {
+                                if snapshot.filter_id != filters[0] {
+                                    service
+                                        .commit_filter_start_id_delivery(
+                                            snapshot.object_id,
+                                            snapshot.generation,
+                                            snapshot.filter_id,
+                                            id,
+                                        )
+                                        .unwrap();
+                                }
+                            }
+                        }
+                    }
+                    // 次の読出しでは未確定Filterの通知だけが再び先頭に現れる。
                     write(packet_count as u8, packet_count as u8 + 1);
                     let snapshots = consume();
-                    verify(&snapshots, 1, true);
+                    verify(&snapshots, 1, &filters[..1]);
                     {
                         let mut service = runtime.lock().unwrap();
                         for &id in &filters {
@@ -1945,7 +1966,7 @@ mod raw_filter_event_projection_tests {
                                     .unwrap()
                                     .pending_filter_start_id(id)
                                     .unwrap(),
-                                Some(1)
+                                (id == filters[0]).then_some(1)
                             );
                         }
                         // 実際のcallback成功時だけ使用する確定入口へ投影結果を通す。
@@ -1974,7 +1995,7 @@ mod raw_filter_event_projection_tests {
                         }
                     }
                     write(packet_count as u8 + 1, packet_count as u8 + 2);
-                    verify(&consume(), 1, false);
+                    verify(&consume(), 1, &[]);
                 }
             }
         }
