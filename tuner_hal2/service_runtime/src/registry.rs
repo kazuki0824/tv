@@ -1306,12 +1306,10 @@ impl RuntimeRegistry {
     pub(crate) fn rollback_frontend_fixed_power_acquisition(
         &mut self,
         acquisition: FixedPowerLeaseAcquisition,
-    ) -> Result<(), HalError> {
+    ) -> Result<(), (HalError, FixedPowerLeaseAcquisition)> {
         self.lnb_registry
             .rails
             .rollback_fixed_power_acquisition(acquisition)
-            // serviceは物理I/O権限を保持するため、同じレールの一時競合は生じない。
-            .map_err(|(error, _acquisition)| error)
     }
 
     pub(crate) fn reserve_fixed_power_begin(
@@ -1326,18 +1324,17 @@ impl RuntimeRegistry {
     pub(crate) fn settle_fixed_power_begin(
         &mut self,
         reservation: FixedPowerBeginReservation,
-    ) -> Result<bool, HalError> {
+    ) -> Result<bool, (HalError, FixedPowerBeginReservation)> {
         self.lnb_registry
             .rails
             .finish_fixed_power_begin(reservation)
-            .map_err(|(error, _)| error)
     }
 
     #[cfg(test)]
     pub(crate) fn finish_fixed_power_begin(
         &mut self,
         reservation: FixedPowerBeginReservation,
-    ) -> Result<Option<u64>, HalError> {
+    ) -> Result<Option<u64>, (HalError, FixedPowerBeginReservation)> {
         let id = reservation.frontend_id();
         Ok(if self.settle_fixed_power_begin(reservation)? {
             self.fixed_power_release_evidence(id)

@@ -6630,7 +6630,6 @@ fn finish_committed_scan_replacement(
             .map(|_| ());
             return match fixed_power.take() {
                 Some(preparation) => FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                    runtime,
                     preparation,
                     delivered,
                     Some(continuation),
@@ -6838,7 +6837,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
     );
     match fixed_power {
         Some(preparation) => {
-            FrontendTuneScanTxn::finish_fixed_power_after_begin(&runtime, preparation, result, None)
+            FrontendTuneScanTxn::finish_fixed_power_after_begin(preparation, result, None)
         }
         None => result,
     }
@@ -12096,7 +12095,6 @@ mod scan_contract_tests {
                                     .unwrap();
                                     drop(guard);
                                     FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                                        &callback_runtime,
                                         preparation,
                                         Ok(()),
                                         None,
@@ -12856,7 +12854,6 @@ mod scan_contract_tests {
                     let generation = prior_generation.unwrap_or_else(|| {
                         complete_operation(&runtime, &request, FrontendWorkerKind::Scan, false)
                     });
-                    let finish_runtime = runtime.clone();
                     let (ready_tx, ready_rx) = mpsc::channel();
                     let (proceed_tx, proceed_rx) = mpsc::channel();
                     let expected_prior_result = prior_result.clone();
@@ -12870,7 +12867,6 @@ mod scan_contract_tests {
                             proceed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                         }
                         FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                            &finish_runtime,
                             preparation,
                             prior_result,
                             None,

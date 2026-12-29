@@ -205,8 +205,31 @@ pub struct FrontendTuneScanTxn;
 #[must_use = "frontend固定電源の準備値は完了またはrollbackで消費する必要があります"]
 pub(crate) enum FrontendFixedPowerPreparation {
     NotRequired,
-    Reserved(FixedPowerBeginReservation),
+    Reserved(ReservedFixedPowerBegin),
     LockedScanContinuation,
+}
+
+#[must_use = "固定給電開始予約は発行元で精算する必要があります"]
+pub(crate) struct ReservedFixedPowerBegin {
+    runtime: SharedFrontendRuntime,
+    reservation: FixedPowerBeginReservation,
+}
+
+impl std::fmt::Debug for ReservedFixedPowerBegin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReservedFixedPowerBegin")
+            .field("reservation", &self.reservation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FrontendFixedPowerPreparation {
+    fn reserved(runtime: &SharedFrontendRuntime, reservation: FixedPowerBeginReservation) -> Self {
+        Self::Reserved(ReservedFixedPowerBegin {
+            runtime: std::sync::Arc::clone(runtime),
+            reservation,
+        })
+    }
 }
 
 enum FixedPowerRelease {
@@ -293,7 +316,7 @@ impl FrontendTuneScanTxn {
             notifier,
             dispatch,
         );
-        Self::finish_fixed_power_after_begin(&runtime, fixed_power, result, None)
+        Self::finish_fixed_power_after_begin(fixed_power, result, None)
     }
 
     pub fn begin_scan(
@@ -582,7 +605,9 @@ impl FrontendTuneScanTxn {
             .rollback_frontend_fixed_power_acquisition(acquisition)
         {
             Ok(()) => primary,
-            Err(cleanup) => compose_primary_cleanup_failure(
+            // 発行元のserviceと同じ物理gateを保持しており、レール競合は発生しない。
+            // 取消拒否は取得票の不変条件違反であり、別serviceへの再試行は不要。
+            Err((cleanup, _acquisition)) => compose_primary_cleanup_failure(
                 "fixed LNB power preparation and rail lease rollback both failed",
                 primary,
                 cleanup,
@@ -667,7 +692,10 @@ impl FrontendTuneScanTxn {
                     let reservation = guard
                         .registry_mut()
                         .reserve_fixed_power_begin(frontend_id)?;
-                    return Ok(FrontendFixedPowerPreparation::Reserved(reservation));
+                    return Ok(FrontendFixedPowerPreparation::reserved(
+                        runtime,
+                        reservation,
+                    ));
                 }
                 if guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
                     lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Closed
@@ -714,7 +742,10 @@ impl FrontendTuneScanTxn {
                     let reservation = guard
                         .registry_mut()
                         .reserve_fixed_power_begin(frontend_id)?;
-                    Ok(FrontendFixedPowerPreparation::Reserved(reservation))
+                    Ok(FrontendFixedPowerPreparation::reserved(
+                        runtime,
+                        reservation,
+                    ))
                 }
                 Err(error)
                     if matches!(
@@ -1066,19 +1097,29 @@ impl FrontendTuneScanTxn {
     }
 
     pub(crate) fn finish_fixed_power_after_begin(
-        runtime: &SharedFrontendRuntime,
         preparation: FrontendFixedPowerPreparation,
         result: Result<(), HalError>,
         committed_continuation: Option<CommittedScanContinuation>,
     ) -> Result<(), HalError> {
-        let FrontendFixedPowerPreparation::Reserved(reservation) = preparation else {
+        let FrontendFixedPowerPreparation::Reserved(ReservedFixedPowerBegin {
+            runtime,
+            reservation,
+        }) = preparation
+        else {
             return result;
         };
+        // 呼出元から別runtimeを受け取らず、予約を発行したserviceを精算する。
+        let runtime = &runtime;
         let frontend_id = reservation.frontend_id();
         let cleanup = (|| {
             let mut guard =
                 TunerServiceRuntime::lock_shared(runtime.as_ref(), "finish fixed-power begin")?;
-            let last = guard.registry_mut().settle_fixed_power_begin(reservation)?;
+            // 予約が残る間はleaseが解放されず、予約票は一度だけ消費される。
+            // 発行元での拒否は不変条件違反であり、別serviceへの再試行は不要。
+            let last = guard
+                .registry_mut()
+                .settle_fixed_power_begin(reservation)
+                .map_err(|(error, _reservation)| error)?;
             let committed_continuation_generation = committed_continuation
                 .as_ref()
                 .filter(|commit| {
@@ -1550,13 +1591,8 @@ mod fixed_power_begin_tests {
                 assert!(matches!(preparation, Err(HalError::InvalidState { .. })));
             } else {
                 let preparation = preparation.unwrap();
-                FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                    &runtime,
-                    preparation,
-                    Ok(()),
-                    None,
-                )
-                .unwrap();
+                FrontendTuneScanTxn::finish_fixed_power_after_begin(preparation, Ok(()), None)
+                    .unwrap();
                 FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                     &runtime,
                     frontend_id,
@@ -1814,6 +1850,145 @@ mod fixed_power_begin_tests {
     }
 
     #[test]
+    fn foreign_fixed_power_tickets_can_be_retried_by_their_issuer() {
+        use maleicacid_tuner_hal2_lnb::{
+            FixedPowerLeaseRelease, LnbLifecycleReason, LnbRuntimeState,
+        };
+        let frontend = FrontendRuntimeId(1);
+        let lnb = LnbRuntimeId(10001);
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            let (mut issuer, _) = fixed_power_reentry_fixture(profile, false);
+            let (mut receiver, _) = fixed_power_reentry_fixture(profile, false);
+            let first = issuer
+                .registry_mut()
+                .reserve_fixed_power_begin(frontend)
+                .unwrap();
+            let second = receiver
+                .registry_mut()
+                .reserve_fixed_power_begin(frontend)
+                .unwrap();
+            let (error, first) = receiver
+                .registry_mut()
+                .settle_fixed_power_begin(first)
+                .unwrap_err();
+            assert!(matches!(error, HalError::InvalidState { .. }));
+            for service in [&mut issuer, &mut receiver] {
+                assert!(service.registry().fixed_power_begin_pending(frontend));
+                assert!(service
+                    .registry_mut()
+                    .release_frontend_fixed_power_lease(frontend)
+                    .is_err());
+                assert_eq!(
+                    service.registry().lnb_committed_rail_voltage(lnb),
+                    Some(LnbVoltage::Voltage15V)
+                );
+            }
+            assert!(issuer
+                .registry_mut()
+                .settle_fixed_power_begin(first)
+                .unwrap());
+            assert_eq!(
+                issuer
+                    .registry_mut()
+                    .release_frontend_fixed_power_lease(frontend)
+                    .unwrap(),
+                FixedPowerLeaseRelease::RequiresOff(lnb)
+            );
+            assert!(receiver.registry().fixed_power_begin_pending(frontend));
+            assert!(receiver
+                .registry_mut()
+                .settle_fixed_power_begin(second)
+                .unwrap());
+
+            for initially_closed in [false, true] {
+                let mut issuer = runtime_with_lnb(profile);
+                let mut receiver = runtime_with_lnb(profile);
+                for service in [&mut issuer, &mut receiver] {
+                    if initially_closed {
+                        let close = service
+                            .lnb_mutation_context()
+                            .prepare_lnb_lifecycle_close(lnb, LnbLifecycleReason::PublicClose)
+                            .unwrap();
+                        service
+                            .lnb_mutation_context()
+                            .finish_lnb_lifecycle_close(
+                                close.complete_for_test(LnbBackendApplyOutcome::Applied),
+                            )
+                            .unwrap();
+                    }
+                }
+                let first = issuer
+                    .registry_mut()
+                    .retain_frontend_fixed_power_lease(frontend, lnb)
+                    .unwrap()
+                    .unwrap();
+                let second = receiver
+                    .registry_mut()
+                    .retain_frontend_fixed_power_lease(frontend, lnb)
+                    .unwrap()
+                    .unwrap();
+                for (service, ticket) in [(&mut issuer, &first), (&mut receiver, &second)] {
+                    service
+                        .registry_mut()
+                        .reopen_for_fixed_power_acquisition(ticket)
+                        .unwrap();
+                }
+                let (error, first) = receiver
+                    .registry_mut()
+                    .rollback_frontend_fixed_power_acquisition(first)
+                    .unwrap_err();
+                assert!(matches!(error, HalError::InvalidState { .. }));
+                for service in [&mut issuer, &mut receiver] {
+                    assert_eq!(
+                        service.registry().frontend_fixed_power_lnb(frontend),
+                        Some(lnb)
+                    );
+                    assert_eq!(
+                        service.registry().lnb_runtime(lnb).unwrap().state(),
+                        LnbRuntimeState::Open
+                    );
+                    if initially_closed {
+                        assert!(service
+                            .registry_mut()
+                            .release_frontend_fixed_power_lease(frontend)
+                            .is_err());
+                    }
+                }
+                issuer
+                    .registry_mut()
+                    .rollback_frontend_fixed_power_acquisition(first)
+                    .unwrap();
+                assert_eq!(
+                    receiver.registry().frontend_fixed_power_lnb(frontend),
+                    Some(lnb)
+                );
+                receiver
+                    .registry_mut()
+                    .rollback_frontend_fixed_power_acquisition(second)
+                    .unwrap();
+                for service in [&issuer, &receiver] {
+                    assert_eq!(service.registry().frontend_fixed_power_lnb(frontend), None);
+                    assert_eq!(
+                        service.registry().lnb_runtime(lnb).unwrap().state(),
+                        if initially_closed {
+                            LnbRuntimeState::Closed
+                        } else {
+                            LnbRuntimeState::Open
+                        }
+                    );
+                    assert_eq!(
+                        service.registry().lnb_committed_rail_voltage(lnb),
+                        Some(LnbVoltage::None)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn foreign_worker_terminal_context_cannot_change_fixed_power_or_frontend_state() {
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use std::sync::{mpsc, Arc, Mutex};
@@ -2028,7 +2203,6 @@ mod fixed_power_begin_tests {
     const _: fn(&SharedFrontendRuntime, CommittedScanContinuation, bool) -> Result<(), HalError> =
         FrontendTuneScanTxn::release_pending_frontend_fixed_power;
     const _: fn(
-        &SharedFrontendRuntime,
         FrontendFixedPowerPreparation,
         Result<(), HalError>,
         Option<CommittedScanContinuation>,
@@ -2045,6 +2219,8 @@ mod fixed_power_begin_tests {
         use FixedPowerReleaseAction as Action;
         static_assertions::assert_not_impl_any!(FixedPowerReleaseUpdate: Clone, Copy);
         static_assertions::assert_not_impl_any!(CommittedScanContinuation: Clone, Copy);
+        static_assertions::assert_not_impl_any!(FrontendFixedPowerPreparation: Clone, Copy);
+        static_assertions::assert_not_impl_any!(ReservedFixedPowerBegin: Clone, Copy);
         let frontend = FrontendRuntimeId(1);
         let lnb = LnbRuntimeId(10001);
         for outcome in [
@@ -2344,8 +2520,7 @@ mod fixed_power_begin_tests {
             let continuation = commit_continuation(&mut service);
             let runtime = std::sync::Arc::new(std::sync::Mutex::new(service));
             let error = FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                &runtime,
-                FrontendFixedPowerPreparation::Reserved(reservation),
+                FrontendFixedPowerPreparation::reserved(&runtime, reservation),
                 Err(primary.clone()),
                 Some(continuation),
             )
@@ -2359,30 +2534,28 @@ mod fixed_power_begin_tests {
             );
         }
 
-        // 別所有者の準備票を完了できない場合は、継続成功へ読み替えない。
+        // 違うserviceの継続票は発行元の開始予約に影響しない。
         let (mut issuer, _) = fixed_power_reentry_fixture(profile, false);
         let reservation = issuer
             .registry_mut()
             .reserve_fixed_power_begin(frontend_id)
             .unwrap();
+        let issuer = std::sync::Arc::new(std::sync::Mutex::new(issuer));
         let (mut receiver, _) = fixed_power_reentry_fixture(profile, false);
         let continuation = commit_continuation(&mut receiver);
-        let runtime = std::sync::Arc::new(std::sync::Mutex::new(receiver));
-        assert!(matches!(
-            FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                &runtime,
-                FrontendFixedPowerPreparation::Reserved(reservation),
-                Ok(()),
-                Some(continuation),
-            ),
-            Err(HalError::InvalidState { .. })
-        ));
+        FrontendTuneScanTxn::finish_fixed_power_after_begin(
+            FrontendFixedPowerPreparation::reserved(&issuer, reservation),
+            Ok(()),
+            Some(continuation),
+        )
+        .unwrap();
+        assert!(!issuer
+            .lock()
+            .unwrap()
+            .registry()
+            .fixed_power_begin_pending(frontend_id));
         assert_eq!(
-            runtime
-                .lock()
-                .unwrap()
-                .registry()
-                .frontend_fixed_power_lnb(frontend_id),
+            receiver.registry().frontend_fixed_power_lnb(frontend_id),
             Some(lnb_id)
         );
     }
@@ -2816,8 +2989,7 @@ mod fixed_power_begin_tests {
             let primary = HalError::Unsupported("begin failed before replacing terminal worker");
             assert_eq!(
                 FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                    &runtime,
-                    FrontendFixedPowerPreparation::Reserved(reservation),
+                    FrontendFixedPowerPreparation::reserved(&runtime, reservation),
                     Err(primary.clone()),
                     None,
                 ),
@@ -2903,8 +3075,7 @@ mod fixed_power_begin_tests {
                 let begin = std::thread::spawn(move || {
                     result_tx
                         .send(FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                            &failure_runtime,
-                            FrontendFixedPowerPreparation::Reserved(reservation),
+                            FrontendFixedPowerPreparation::reserved(&failure_runtime, reservation),
                             Err(HalError::Unsupported("injected begin failure")),
                             None,
                         ))
@@ -3012,8 +3183,7 @@ mod fixed_power_begin_tests {
                 );
                 let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
                 let result = FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                    &runtime,
-                    FrontendFixedPowerPreparation::Reserved(reservation),
+                    FrontendFixedPowerPreparation::reserved(&runtime, reservation),
                     Err(error.clone()),
                     None,
                 );
