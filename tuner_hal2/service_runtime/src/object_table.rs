@@ -777,6 +777,32 @@ impl RuntimeObjectTable {
 
     /// 物理owner lossは公開LNBの物理cleanupとcallback解除を含むため、
     /// 別試行が実行中・隔離中でない場合に限り同じ親の回収義務へ移管できる。
+    fn can_adopt_owner_loss_lnb(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        entry: &RuntimeObjectEntry,
+    ) -> bool {
+        entry.object_kind == AidlObjectKind::Lnb
+            && entry.owner
+                == RuntimeOwnerRelation::Frontend {
+                    frontend: object_id,
+                    generation,
+                }
+            && matches!(
+                entry.lifecycle,
+                RuntimeObjectLifecycle::Closing { .. }
+                    | RuntimeObjectLifecycle::CleanupPending { .. }
+            )
+            && !self
+                .object_close_txn
+                .has_active_cleanup_attempt(entry.object_id, entry.generation)
+            && self
+                .object_close_txn
+                .quarantine_cleanup_is_supervised(entry.object_id, entry.generation)
+                .is_none()
+    }
+
     pub(crate) fn owner_loss_lnb_cleanup_obligations(
         &self,
         object_id: AidlObjectId,
@@ -792,22 +818,7 @@ impl RuntimeObjectTable {
             .filter_map(|(id, gen)| {
                 let entry = self.entries.get(&id)?;
                 (entry.generation == gen
-                    && entry.object_kind == AidlObjectKind::Lnb
-                    && entry.owner
-                        == RuntimeOwnerRelation::Frontend {
-                            frontend: object_id,
-                            generation,
-                        }
-                    && matches!(
-                        entry.lifecycle,
-                        RuntimeObjectLifecycle::Closing { .. }
-                            | RuntimeObjectLifecycle::CleanupPending { .. }
-                    )
-                    && !self.object_close_txn.has_active_cleanup_attempt(id, gen)
-                    && self
-                        .object_close_txn
-                        .quarantine_cleanup_is_supervised(id, gen)
-                        .is_none())
+                    && self.can_adopt_owner_loss_lnb(object_id, generation, entry))
                 .then_some(id)
             })
             .collect()
@@ -975,9 +986,25 @@ impl RuntimeObjectTable {
     ) -> Result<Vec<RuntimeObjectEntry>, RuntimeObjectTableError> {
         // 前検証・権限発行・lifecycle確定を同一runtime lockで実行する。
         let entries = self.quarantine_candidate_entries(object_id, generation)?;
-        let lifecycle = self.entry_checked_any(object_id, generation)?.lifecycle;
+        let root = self.entry_checked_any(object_id, generation)?;
+        let lifecycle = root.lifecycle;
+        // 候補を再列挙せず、渡されたIDだけを現行の回収義務と照合する。
+        // 別owner・世代違い・実行中の義務を誤って移管しない。
+        for &id in adopted {
+            if root.object_kind != AidlObjectKind::Frontend
+                || !self.entries.get(&id).is_some_and(|entry| {
+                    self.object_close_txn
+                        .has_outstanding_obligation(id, entry.generation)
+                        && self.can_adopt_owner_loss_lnb(object_id, generation, entry)
+                })
+            {
+                return Err(RuntimeObjectTableError::InvalidLifecycle {
+                    object_id,
+                    lifecycle,
+                });
+            }
+        }
         // 実行中または独立した回収の必要な子の権限を上書きしない。
-        // 同一runtime lock内の前検証で取得した移管候補を再利用する。
         for (child_id, child_generation) in self.descendant_object_keys(object_id, generation) {
             if self
                 .object_close_txn
@@ -1573,6 +1600,16 @@ mod qg_object_lifecycle_tests {
                     assert!(table
                         .owner_loss_lnb_cleanup_obligations(parent, generation)
                         .is_empty());
+                    assert!(table
+                        .begin_quarantine_cleanup(parent, generation, [], &[child])
+                        .is_err());
+                    assert_eq!(
+                        table.entry(parent).unwrap().lifecycle,
+                        RuntimeObjectLifecycle::Live
+                    );
+                    assert!(table
+                        .object_close_txn
+                        .has_active_cleanup_attempt(child, generation));
                 }
                 table
                     .finish_close_cleanup_attempt(
@@ -1597,6 +1634,19 @@ mod qg_object_lifecycle_tests {
                 .unwrap());
             let adopted = table.owner_loss_lnb_cleanup_obligations(parent, generation);
             assert_eq!(adopted, [child]);
+            assert!(table
+                .begin_quarantine_cleanup(parent, generation, [], &[child, peer])
+                .is_err());
+            assert_eq!(
+                table.entry(parent).unwrap().lifecycle,
+                RuntimeObjectLifecycle::Live
+            );
+            assert!(table
+                .object_close_txn
+                .has_outstanding_obligation(child, generation));
+            assert!(table
+                .object_close_txn
+                .has_outstanding_obligation(peer, generation));
             assert!(!table
                 .has_related_outstanding_cleanup(parent, generation, &adopted)
                 .unwrap());
