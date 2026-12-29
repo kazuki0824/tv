@@ -1783,13 +1783,6 @@ impl ObjectCloseTxn {
     ) -> Result<ObjectCloseUseCasePlan, HalError> {
         begin_object_close_txn(runtime, object_id, generation, object_kind, method)
     }
-
-    pub fn finish(
-        runtime: &mut TunerServiceRuntime,
-        completion: CloseCleanupAttemptCompletion,
-    ) -> Result<(), ObjectCleanupFinishError<CloseCleanupAttemptCompletion>> {
-        finish_object_close_use_case(runtime, completion)
-    }
 }
 
 pub fn close_object_use_case(
@@ -2160,9 +2153,12 @@ pub fn quarantine_object_drop_leak_use_case(
         // 競合を全体障害として報告しない。既存権限だけが物理cleanupを進める。
         return Ok(None);
     }
+    let adopted = runtime
+        .object_table()
+        .owner_loss_lnb_cleanup_obligations(object_id, generation);
     if runtime
         .object_table()
-        .has_related_outstanding_cleanup(object_id, generation)
+        .has_related_outstanding_cleanup(object_id, generation, &adopted)
         .map_err(object_table_error_to_hal)?
     {
         // 子孫の独立義務を先に処理する。自身に義務がなければ既存の親cascadeへ委譲する。
@@ -2187,7 +2183,7 @@ pub fn quarantine_object_drop_leak_use_case(
         .map(|command| (command.object_id, command.generation));
     let cascade_entries = runtime
         .object_table_mut()
-        .begin_quarantine_cleanup(object_id, generation, notifier_candidates)
+        .begin_quarantine_cleanup(object_id, generation, notifier_candidates, &adopted)
         .map_err(object_table_error_to_hal)?;
     let target_is_frontend = cascade_entries.iter().any(|entry| {
         entry.object_id == object_id
