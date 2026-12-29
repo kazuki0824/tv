@@ -4675,6 +4675,7 @@ impl DemuxRuntime {
             || ((validated.view().payload().is_some() || validated.discontinuity_indicator())
                 && !repeated);
         let mut record_mode = None;
+        let mut raw_sources = Vec::new();
         for (filter_id, filter) in &mut self.filters {
             if !filter
                 .pipeline_view()
@@ -4716,6 +4717,12 @@ impl DemuxRuntime {
                         filter.reset_av_timestamp_association_for_origin(origin);
                     }
                 }
+                PipelineOpenKind::Raw
+                    if filter.state().is_started()
+                        || filter.state() == FilterRuntimeState::Stopped =>
+                {
+                    raw_sources.push((*filter_id, filter.generation()));
+                }
                 PipelineOpenKind::Record if forwarded => {
                     // 録画索引の連続性判断は入力元のpreflightで確定する。
                     let mode = *record_mode.get_or_insert_with(|| {
@@ -4739,10 +4746,13 @@ impl DemuxRuntime {
             // 観測だけの下流originについて配送の診断やeventは公開しない。
             let mut skipped = PipelineReport::default();
             self.propagate_raw_source_input(
-                validated,
-                origin,
+                ValidatedPacketIngressRequest {
+                    validated,
+                    origin,
+                    input_observation,
+                },
+                &raw_sources,
                 propagated_source_filters,
-                input_observation,
                 &mut skipped,
                 record_index_plan,
             );
@@ -4908,10 +4918,13 @@ impl DemuxRuntime {
         );
         report.diagnostics.extend(queue_payload_diagnostics);
         self.propagate_raw_source_input(
-            validated,
-            origin,
+            ValidatedPacketIngressRequest {
+                validated,
+                origin,
+                input_observation,
+            },
+            &raw_sources,
             propagated_source_filters,
-            input_observation,
             &mut report,
             record_index_plan,
         );
@@ -4920,30 +4933,31 @@ impl DemuxRuntime {
 
     fn propagate_raw_source_input(
         &mut self,
-        validated: &crate::packet_pipeline::ValidatedTsPacket<'_>,
-        origin: TsInputOrigin,
+        request: ValidatedPacketIngressRequest<'_>,
+        raw_sources: &[(i32, u64)],
         propagated_source_filters: &mut BTreeSet<i32>,
-        input_observation: Option<crate::PacketHeaderObservation>,
         report: &mut PipelineReport,
         record_index_plan: &mut BTreeMap<i32, (TsInputOrigin, RecordIndexCommitMode)>,
     ) {
-        let sources: Vec<_> = self
-            .filters
-            .values()
-            .filter_map(|filter| {
-                let view = filter.pipeline_view();
-                (view.open_kind == PipelineOpenKind::Raw
-                    && (filter.state().is_started()
-                        || filter.state() == FilterRuntimeState::Stopped)
-                    && view.matches_packet_pid_from_origin(validated.pid(), origin))
-                .then_some((
-                    filter.filter_id(),
-                    filter.generation(),
-                    filter.state().is_started(),
-                ))
-            })
-            .collect();
-        for (source_filter_id, source_filter_generation, source_started) in sources {
+        let ValidatedPacketIngressRequest {
+            validated,
+            origin,
+            input_observation,
+        } = request;
+        for &(source_filter_id, source_filter_generation) in raw_sources {
+            // 配送確定や先行枝の処理で失敗・境界変更が起きた場合は旧候補を使わない。
+            let Some(source) = self.filters.get(&source_filter_id) else {
+                continue;
+            };
+            let source_started = source.state().is_started();
+            if source.generation() != source_filter_generation
+                || (!source_started && source.state() != FilterRuntimeState::Stopped)
+                || !source
+                    .pipeline_view()
+                    .matches_packet_pid_from_origin(validated.pid(), origin)
+            {
+                continue;
+            }
             let mut has_stopped_downstream = false;
             let has_started_downstream = self.filters.values().any(|filter| {
                 let view = filter.pipeline_view();

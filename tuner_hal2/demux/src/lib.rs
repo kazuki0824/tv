@@ -5642,23 +5642,13 @@ mod tests {
                     for replay in [false, true] {
                         for (prior, prior_mask) in scrambling {
                             for (next, next_mask) in scrambling {
-                                let mut demux = record_index_demux(
-                                    Some(FilterOpenType::TsRaw),
+                                let mut demux = record_output_test_demux(
+                                    layers,
+                                    playback,
                                     mask,
                                     RECORD_SC_TYPE_NONE,
                                     0,
                                 );
-                                // 初回設定と接続も既存の型付きRaw試験用関数を使用する。
-                                for depth in 0..layers {
-                                    let source = 72 - depth;
-                                    let sink = if depth == 0 { 74 } else { 73 - depth };
-                                    connect_raw_source_for_stop_test(
-                                        &mut demux, source, sink, 0x100,
-                                    );
-                                }
-                                if let Some(id) = playback {
-                                    start_record_test_playback(&mut demux, id);
-                                }
                                 let feed = |demux: &mut DemuxRuntime, ts: &[u8; 188]| -> Vec<_> {
                                     feed_test_input(demux, playback, ts)
                                         .into_iter()
@@ -6146,23 +6136,13 @@ mod tests {
             for stop_target in std::iter::once(74).chain((0..layers).map(|depth| 72 - depth)) {
                 for playback in [false, true] {
                     for prelude in [false, true] {
-                        let mut demux = record_index_demux(
-                            Some(FilterOpenType::TsRaw),
+                        let mut demux = record_output_test_demux(
+                            layers,
+                            playback.then_some(87),
                             DEMUX_TS_INDEX_PCR,
                             RECORD_SC_TYPE_NONE,
                             0,
                         );
-                        for depth in 0..layers {
-                            connect_raw_source_for_stop_test(
-                                &mut demux,
-                                72 - depth,
-                                if depth == 0 { 74 } else { 73 - depth },
-                                0x100,
-                            );
-                        }
-                        if playback {
-                            start_record_test_playback(&mut demux, 87);
-                        }
                         let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| {
                             feed_test_input(demux, playback.then_some(87), packet)
                         };
@@ -10369,32 +10349,32 @@ mod tests {
         }
     }
 
+    fn started_filter_pair_for_input_test(kind: FilterOpenType, pid: i32) -> DemuxRuntime {
+        let mut demux = DemuxRuntime::new(1, 1);
+        for id in [73, 74] {
+            demux
+                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                .unwrap();
+            demux
+                .configure_filter_runtime(
+                    id,
+                    FilterPipelineConfig {
+                        tpid: Some(pid),
+                        raw: false,
+                        record_index: None,
+                    },
+                )
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+        }
+        demux
+    }
+
     #[test]
     fn section_filter_flush_discards_partial_section_only_for_target() {
         let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
         for flush in [false, true] {
-            let mut demux = DemuxRuntime::new(1, 1);
-            for id in [73, 74] {
-                demux
-                    .register_filter(open_filter_runtime_with_queue(
-                        id,
-                        1,
-                        FilterOpenType::TsSection,
-                        None,
-                    ))
-                    .unwrap();
-                demux
-                    .configure_filter_runtime(
-                        id,
-                        FilterPipelineConfig {
-                            tpid: Some(0x14),
-                            raw: false,
-                            record_index: None,
-                        },
-                    )
-                    .unwrap();
-                demux.start_filter_runtime(id).unwrap();
-            }
+            let mut demux = started_filter_pair_for_input_test(FilterOpenType::TsSection, 0x14);
             let first = exact_pes_ts(0x14, 4, true, false, &[&[0], &tdt[..5]].concat());
             feed_test_input(&mut demux, None, &first);
             for id in [73, 74] {
@@ -10431,25 +10411,7 @@ mod tests {
                     for stopped_flush in [false, true] {
                         for original_missed in [false, true] {
                             for updated_pcr in [false, true] {
-                                let mut demux = DemuxRuntime::new(1, 1);
-                                for id in [73, 74] {
-                                    demux
-                                        .register_filter(open_filter_runtime_with_queue(
-                                            id, 1, kind, None,
-                                        ))
-                                        .unwrap();
-                                    demux
-                                        .configure_filter_runtime(
-                                            id,
-                                            FilterPipelineConfig {
-                                                tpid: Some(pid),
-                                                raw: false,
-                                                record_index: None,
-                                            },
-                                        )
-                                        .unwrap();
-                                    demux.start_filter_runtime(id).unwrap();
-                                }
+                                let mut demux = started_filter_pair_for_input_test(kind, pid);
                                 if raw {
                                     connect_raw_source_for_stop_test(&mut demux, 72, 73, pid);
                                     if same_origin_sibling {
@@ -10550,25 +10512,7 @@ mod tests {
                                 Recovery::ActualGap,
                                 Recovery::AdaptationOnly,
                             ] {
-                                let mut demux = DemuxRuntime::new(1, 1);
-                                for id in [73, 74] {
-                                    demux
-                                        .register_filter(open_filter_runtime_with_queue(
-                                            id, 1, kind, None,
-                                        ))
-                                        .unwrap();
-                                    demux
-                                        .configure_filter_runtime(
-                                            id,
-                                            FilterPipelineConfig {
-                                                tpid: Some(pid),
-                                                raw: false,
-                                                record_index: None,
-                                            },
-                                        )
-                                        .unwrap();
-                                    demux.start_filter_runtime(id).unwrap();
-                                }
+                                let mut demux = started_filter_pair_for_input_test(kind, pid);
                                 for depth in 0..layers {
                                     connect_raw_source_for_stop_test(
                                         &mut demux,
@@ -10665,28 +10609,7 @@ mod tests {
             };
             counts.iter().map(move |&count| (stop, count))
         }) {
-            let mut demux = DemuxRuntime::new(1, 1);
-            for id in [73, 74] {
-                demux
-                    .register_filter(open_filter_runtime_with_queue(
-                        id,
-                        1,
-                        FilterOpenType::TsSection,
-                        None,
-                    ))
-                    .unwrap();
-                demux
-                    .configure_filter_runtime(
-                        id,
-                        FilterPipelineConfig {
-                            tpid: Some(0x14),
-                            raw: false,
-                            record_index: None,
-                        },
-                    )
-                    .unwrap();
-                demux.start_filter_runtime(id).unwrap();
-            }
+            let mut demux = started_filter_pair_for_input_test(FilterOpenType::TsSection, 0x14);
             if raw_stop.is_some() {
                 connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x14);
             }
@@ -11034,28 +10957,7 @@ mod tests {
             };
             counts.iter().map(move |&count| (stop, sibling, count))
         }) {
-            let mut demux = DemuxRuntime::new(1, 1);
-            for id in [73, 74] {
-                demux
-                    .register_filter(open_filter_runtime_with_queue(
-                        id,
-                        1,
-                        FilterOpenType::TsPes,
-                        None,
-                    ))
-                    .unwrap();
-                demux
-                    .configure_filter_runtime(
-                        id,
-                        FilterPipelineConfig {
-                            tpid: Some(0x100),
-                            raw: false,
-                            record_index: None,
-                        },
-                    )
-                    .unwrap();
-                demux.start_filter_runtime(id).unwrap();
-            }
+            let mut demux = started_filter_pair_for_input_test(FilterOpenType::TsPes, 0x100);
             if raw_stop.is_some() {
                 connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x100);
                 if raw_stop == Some(71) {
