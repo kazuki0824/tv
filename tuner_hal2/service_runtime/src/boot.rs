@@ -2913,7 +2913,7 @@ mod raw_filter_event_projection_tests {
             tpid: -1,
             ..config.clone()
         };
-        let (mut runtime, demux_id, filter_id) =
+        let (runtime, demux_id, filter_id) =
             configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
         let runtime = Arc::new(Mutex::new(runtime));
         let old = callback_test_input(&runtime, demux_id, None, 0);
