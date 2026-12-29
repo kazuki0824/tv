@@ -749,7 +749,26 @@ impl TunerServiceRuntime {
         runtime: &std::sync::Arc<std::sync::Mutex<Self>>,
         object_id: maleicacid_tuner_hal2_domain_request::AidlObjectId,
         generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
-    ) -> Result<Vec<super::FilterEventDeliverySnapshot>, HalError> {
+    ) -> Result<
+        Vec<super::FilterEventDeliverySnapshot>,
+        (HalError, Vec<super::FilterEventDeliverySnapshot>),
+    > {
+        let mut events = Vec::new();
+        let result = Self::consume_playback_dvr_into(runtime, object_id, generation, &mut events);
+        // DVRの成否と、既に確定したFilterの通知の寿命は別。失敗時も同じowner順で返す。
+        super::FilterEventDeliverySnapshot::order_delivery_batch(&mut events);
+        match result {
+            Ok(()) => Ok(events),
+            Err(error) => Err((error, events)),
+        }
+    }
+
+    fn consume_playback_dvr_into(
+        runtime: &std::sync::Arc<std::sync::Mutex<Self>>,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        events: &mut Vec<super::FilterEventDeliverySnapshot>,
+    ) -> Result<(), HalError> {
         let lock = || {
             TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
@@ -762,7 +781,6 @@ impl TunerServiceRuntime {
                 txn.begin_consume(demux)
             })?;
         }
-        let mut events = Vec::new();
         // 1回の配送で複数TSを消費する。予約は確定せず、同じ公開世代とstartIdの
         // 投影済み通知だけをこの配送単位内で再挿入しない。
         let mut start_id_snapshot_emitted = BTreeSet::new();
@@ -851,10 +869,7 @@ impl TunerServiceRuntime {
                 }
             });
         }
-        // 複数TS分の投影を、保留からの再抽出分も含めてFrontend・遅延pollと
-        // 同じowner順に揃える。
-        super::FilterEventDeliverySnapshot::order_delivery_batch(&mut events);
-        Ok(events)
+        Ok(())
     }
 
     fn dvr_filter_ids_for_object(

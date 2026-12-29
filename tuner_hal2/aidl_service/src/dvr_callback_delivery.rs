@@ -342,15 +342,16 @@ pub fn is_playback_dvr(
     dvr_status_metadata_snapshot(&context.runtime(), handle).map(|snapshot| snapshot.is_playback)
 }
 
-// 起床の失敗でも確定済みFilter eventの直接配送を試行する。
-// 配送失敗は既存Filter callback診断に記録され、wake失敗と混同しない。
+// 消費・起床の失敗でも確定済みFilter eventの直接配送を試行する。
+// 配送失敗は既存Filter callback診断に記録され、消費・wake失敗と混同しない。
 fn wake_and_dispatch_playback_filter_events(
+    consume_result: Result<(), HalError>,
     wake: impl FnOnce() -> Result<(), HalError>,
     dispatch: impl FnOnce() -> Result<(), HalError>,
 ) -> Result<(), HalError> {
     let wake_result = wake();
     let _recorded_delivery_failure = dispatch();
-    wake_result
+    consume_result.and(wake_result)
 }
 
 fn consume_playback_dvr_once(
@@ -358,9 +359,16 @@ fn consume_playback_dvr_once(
     handle: AidlObjectHandle,
 ) -> Result<(), HalError> {
     let runtime = context.runtime();
-    let events = maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::consume_playback_dvr_for_object(
-        &runtime, handle.object_id(), handle.generation())?;
+    let (events, consume_result) = match TunerServiceRuntime::consume_playback_dvr_for_object(
+        &runtime,
+        handle.object_id(),
+        handle.generation(),
+    ) {
+        Ok(events) => (events, Ok(())),
+        Err((error, events)) => (events, Err(error)),
+    };
     wake_and_dispatch_playback_filter_events(
+        consume_result,
         || maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(&runtime),
         || dispatch_filter_event_snapshots(context, events),
     )
@@ -3471,6 +3479,7 @@ mod playback_filter_delivery_tests {
         let wake_error =
             HalError::internal(HalInternalKind::InvariantViolation, "Filter起床失敗を注入");
         let result = wake_and_dispatch_playback_filter_events(
+            Ok(()),
             || Err(wake_error.clone()),
             || {
                 dispatched.set(true);
@@ -3482,9 +3491,37 @@ mod playback_filter_delivery_tests {
     }
 
     #[test]
+    fn playback_consume_failure_still_wakes_and_dispatches_committed_events() {
+        let woke = Cell::new(false);
+        let dispatched = Cell::new(false);
+        let consume_error = HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "Playback consume failed after Filter commit",
+        );
+        let result = wake_and_dispatch_playback_filter_events(
+            Err(consume_error.clone()),
+            || {
+                woke.set(true);
+                Err(HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "Filter wake failed",
+                ))
+            },
+            || {
+                assert!(woke.get());
+                dispatched.set(true);
+                Ok(())
+            },
+        );
+        assert!(dispatched.get());
+        assert_eq!(result, Err(consume_error));
+    }
+
+    #[test]
     fn recorded_callback_failure_does_not_abort_playback_notification_loop() {
         let dispatched = Cell::new(false);
         let result = wake_and_dispatch_playback_filter_events(
+            Ok(()),
             || Ok(()),
             || {
                 dispatched.set(true);

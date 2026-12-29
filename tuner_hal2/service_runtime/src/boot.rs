@@ -3122,6 +3122,263 @@ mod raw_filter_event_projection_tests {
 
     #[cfg(feature = "test-playback-fmq")]
     #[test]
+    fn playback_consume_failure_preserves_committed_filter_notices() {
+        use super::demux_filter_dvr_ops::PLAYBACK_AFTER_PACKET_TEST_HOOK;
+        use crate::object_close_txn::{close_object_use_case, finish_simulated_public_close};
+        use crate::queue_cleanup_use_case::QueueCleanupUseCase;
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
+
+        #[derive(Clone, Copy, Debug)]
+        enum DvrBoundary {
+            None,
+            Close,
+            Stop,
+            Flush,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum FilterBoundary {
+            None,
+            Flush,
+            Close,
+        }
+        let generation = AidlObjectGeneration(1);
+        for section in [false, true] {
+            for playback_source in [false, true] {
+                for boundary in [
+                    DvrBoundary::None,
+                    DvrBoundary::Close,
+                    DvrBoundary::Stop,
+                    DvrBoundary::Flush,
+                ] {
+                    for filter_boundary in [
+                        FilterBoundary::None,
+                        FilterBoundary::Flush,
+                        FilterBoundary::Close,
+                    ] {
+                        let config = callback_test_config(section, false);
+                        let (mut service, demux_id, filter_id) = configured_raw_filter(
+                            config.open_type,
+                            config.tpid,
+                            config.kind.clone(),
+                        );
+                        let dvr = open_callback_test_playback(&mut service, demux_id);
+                        let runtime = Arc::new(Mutex::new(service));
+                        let (a, a_bytes) = callback_test_data(section, false);
+                        let (b, b_bytes) = callback_test_data(section, true);
+                        let notice_length = |s: &FilterEventDeliverySnapshot| match s.event() {
+                            FilterEventDelivery::Pes { data_length, .. }
+                            | FilterEventDelivery::Section { data_length, .. } => {
+                                Some(*data_length)
+                            }
+                            _ => None,
+                        };
+
+                        let initial = callback_test_payload(
+                            &runtime,
+                            demux_id,
+                            playback_source.then_some(dvr),
+                            0,
+                            &a,
+                        );
+                        // 実FMQにAを書き、同一設定の再start待ちで長さ票だけをownerへ戻す。
+                        {
+                            let mut service = runtime.lock().unwrap();
+                            service.transact_stop_filter_runtime(filter_id).unwrap();
+                            service
+                                .configure_filter_runtime_request(filter_id, config.clone())
+                                .unwrap();
+                            let mut deferred = 0;
+                            for snapshot in initial {
+                                if snapshot.filter_id() == filter_id
+                                    && notice_length(&snapshot).is_some()
+                                {
+                                    assert!(matches!(
+                                        service.plan_filter_callback_dispatch(&snapshot).unwrap(),
+                                        FilterCallbackDispatchPlan::Deferred
+                                    ));
+                                    service.defer_filter_callback_snapshot(snapshot).unwrap();
+                                    deferred += 1;
+                                }
+                            }
+                            assert_eq!(deferred, 1);
+                            service.start_filter_runtime(filter_id).unwrap();
+                        }
+
+                        let hook_runtime = runtime.clone();
+                        let (close_send, close_receive) = std::sync::mpsc::channel();
+                        PLAYBACK_AFTER_PACKET_TEST_HOOK.with(|slot| {
+                            assert!(slot.borrow().is_none());
+                            *slot.borrow_mut() = Some(Box::new(move || {
+                                let mut service = hook_runtime.lock().unwrap();
+                                match filter_boundary {
+                                    FilterBoundary::None => {}
+                                    FilterBoundary::Flush => {
+                                        QueueCleanupUseCase::filter(&mut service, filter_id)
+                                            .execute()
+                                            .unwrap()
+                                    }
+                                    FilterBoundary::Close => {
+                                        let plan = close_object_use_case(
+                                            &mut service,
+                                            AidlObjectId(20_000 + i64::from(filter_id)),
+                                            generation,
+                                            AidlObjectKind::Filter,
+                                            AidlMethodCall::FilterClose,
+                                        )
+                                        .unwrap();
+                                        finish_simulated_public_close(&mut service, plan).unwrap();
+                                    }
+                                }
+                                let plan = match boundary {
+                                    DvrBoundary::None => None,
+                                    DvrBoundary::Close => Some(
+                                        close_object_use_case(
+                                            &mut service,
+                                            dvr.1,
+                                            generation,
+                                            AidlObjectKind::Dvr,
+                                            AidlMethodCall::DvrClose,
+                                        )
+                                        .unwrap(),
+                                    ),
+                                    DvrBoundary::Stop => {
+                                        service.transact_stop_dvr_runtime(dvr.0).unwrap();
+                                        None
+                                    }
+                                    DvrBoundary::Flush => {
+                                        QueueCleanupUseCase::dvr(&mut service, dvr.0)
+                                            .execute()
+                                            .unwrap();
+                                        None
+                                    }
+                                };
+                                close_send.send(plan).unwrap();
+                            }));
+                        });
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .registry
+                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .write_playback_dvr_queue_bytes_for_test(
+                                dvr.0,
+                                &packet_with_payload(0x101, true, &b),
+                            )
+                            .unwrap();
+                        let result = TunerServiceRuntime::consume_playback_dvr_for_object(
+                            &runtime, dvr.1, generation,
+                        );
+                        let snapshots = if matches!(boundary, DvrBoundary::Close) {
+                            let (error, snapshots) =
+                                result.expect_err("Closing DVR must fail next consume");
+                            assert!(
+                                matches!(
+                                    error,
+                                    HalError::InvalidState {
+                                        kind: HalInvalidStateKind::InvalidLifecycle,
+                                        ..
+                                    }
+                                ),
+                                "{error:?}"
+                            );
+                            snapshots
+                        } else {
+                            result.unwrap()
+                        };
+                        let notices = snapshots
+                            .iter()
+                            .filter(|s| s.filter_id() == filter_id && notice_length(s).is_some())
+                            .collect::<Vec<_>>();
+                        assert_eq!(
+                            notices.len(),
+                            1,
+                            "{section} {playback_source} {boundary:?} {filter_boundary:?}"
+                        );
+                        let old = notices[0];
+                        assert_eq!(notice_length(old), Some(a_bytes.len()));
+                        if matches!(filter_boundary, FilterBoundary::None) {
+                            deliver_current_for_test(&runtime, old);
+                        } else {
+                            assert!(matches!(
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .plan_filter_callback_dispatch(old)
+                                    .unwrap(),
+                                FilterCallbackDispatchPlan::Stale
+                            ));
+                        }
+
+                        assert!(runtime
+                            .lock()
+                            .unwrap()
+                            .poll_filter_delay_delivery()
+                            .unwrap()
+                            .0
+                            .iter()
+                            .all(|s| notice_length(s).is_none()));
+
+                        // 実際のclose登録解除後の新DVR、または同じDVRのstop/start・flush後にBを入力する。
+                        let plan = close_receive.recv().unwrap();
+                        let next_dvr = {
+                            let mut service = runtime.lock().unwrap();
+                            if let Some(plan) = plan {
+                                finish_simulated_public_close(&mut service, plan).unwrap();
+                                open_callback_test_playback(&mut service, demux_id)
+                            } else {
+                                if matches!(boundary, DvrBoundary::Stop) {
+                                    service.transact_start_dvr_runtime(dvr.0).unwrap();
+                                }
+                                dvr
+                            }
+                        };
+                        let next_filter = if matches!(filter_boundary, FilterBoundary::Close) {
+                            add_callback_test_filter(
+                                &mut runtime.lock().unwrap(),
+                                demux_id,
+                                &config,
+                                None,
+                            )
+                        } else {
+                            filter_id
+                        };
+                        let next = callback_test_payload(&runtime, demux_id, Some(next_dvr), 1, &b);
+                        let lengths = next
+                            .iter()
+                            .filter(|s| s.filter_id() == next_filter)
+                            .filter_map(notice_length)
+                            .collect::<Vec<_>>();
+                        assert_eq!(lengths, [b_bytes.len()]);
+                        for snapshot in next
+                            .iter()
+                            .filter(|s| s.filter_id() == next_filter && notice_length(s).is_some())
+                        {
+                            deliver_current_for_test(&runtime, snapshot);
+                        }
+                        assert_eq!(
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .registry
+                                .demux_runtime(DemuxRuntimeId(demux_id))
+                                .unwrap()
+                                .read_filter_fmq_bytes_for_test(next_filter)
+                                .unwrap(),
+                            if matches!(filter_boundary, FilterBoundary::None) {
+                                [a_bytes, b_bytes].concat()
+                            } else {
+                                b_bytes
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
     fn raw_ready_survives_same_settings_restart_or_explicit_flush() {
         use crate::queue_cleanup_use_case::QueueCleanupUseCase;
         for depth in 0..=3 {

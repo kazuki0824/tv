@@ -446,6 +446,7 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
                 generation,
             )
             .map(|_| ())
+            .map_err(|(error, _)| error)
         },
         || {},
     )

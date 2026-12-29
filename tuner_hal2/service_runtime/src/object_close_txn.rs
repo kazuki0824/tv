@@ -2576,22 +2576,11 @@ fn finish_simulated_close(
 }
 
 #[cfg(test)]
-pub(crate) fn close_empty_demux_for_frontend_test(
+pub(crate) fn finish_simulated_public_close(
     runtime: &mut TunerServiceRuntime,
-    entry: &RuntimeObjectEntry,
-) {
-    let attempt = close_object_use_case(
-        runtime,
-        entry.object_id(),
-        entry.generation(),
-        AidlObjectKind::Demux,
-        AidlMethodCall::DemuxClose,
-    )
-    .unwrap()
-    .begin_cleanup_attempt(runtime)
-    .unwrap();
-    assert!(attempt.artifact_cleanup_commands.is_empty());
-    assert!(attempt.domain_cleanup_command.is_none());
+    plan: ObjectCloseUseCasePlan,
+) -> Result<(), HalError> {
+    let attempt = plan.begin_cleanup_attempt(runtime)?;
     ObjectRuntimeCleanupCommand::new(
         attempt.cascade_entries.clone(),
         ObjectCleanupExecutionFence::new(
@@ -2602,8 +2591,8 @@ pub(crate) fn close_empty_demux_for_frontend_test(
         ),
     )
     .execute(runtime)
-    .unwrap();
-    finish_simulated_close(runtime, attempt.completion, Ok(())).unwrap();
+    .map_err(ObjectCloseCleanupFailure::into_error)?;
+    finish_simulated_close(runtime, attempt.completion, Ok(()))
 }
 
 #[cfg(test)]
@@ -3349,19 +3338,15 @@ mod tests {
         method: AidlMethodCall,
     ) {
         let mut guard = runtime.lock().unwrap();
-        let attempt = close_object_use_case(
+        let plan = close_object_use_case(
             &mut guard,
             entry.object_id(),
             entry.generation(),
             entry.object_kind(),
             method,
         )
-        .unwrap()
-        .begin_cleanup_attempt(&mut guard)
         .unwrap();
-        // ホスト完了処理で製品のpublic runtime登録解除を実行する。
-        unregister_public_runtime_entries_for_close(&mut guard, &attempt.cascade_entries).unwrap();
-        finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
+        finish_simulated_public_close(&mut guard, plan).unwrap();
         assert_eq!(
             guard
                 .object_table()

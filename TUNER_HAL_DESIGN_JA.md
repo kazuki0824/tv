@@ -973,6 +973,7 @@ playback input のstream境界について、本節はcaller/domain-visibleなda
 | caller / data-path 状況 | caller-visible / data-path結果 | 診断 | 内部mutation正本 |
 |---|---|---|---|
 | valid TSの配送成功 | 対象outputへ正確に1回配送する | 正常 | `PlaybackConsumeTxn` |
+| 後続のPlayback消費失敗・DVR close | 確定済みFilter通知はDVR消費結果と分離して同じFilter配送契約で処理する。Filter自身のデータ境界・寿命で失効した通知は配送しない | Playbackの失敗は維持 | Filter配送owner（上述の配送snapshot契約） |
 | 受付後から配送確定までの間に配送先が消滅 | stream全体を致命失敗にせず、消滅した配送先へ重複配送しない | no-delivery raceを型付きで記録 | `PlaybackConsumeTxn` |
 | malformed TS | 当該malformed単位を配送せず、後続stream処理を継続する | malformed diagnostic | `PlaybackConsumeTxn` |
 | partial TS | 完全なTS packet / semantic unitとして成立する前に配送済み扱いにしない | 必要に応じpartial入力診断 | `PlaybackConsumeTxn` |
