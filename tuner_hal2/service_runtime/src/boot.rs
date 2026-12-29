@@ -2928,7 +2928,9 @@ mod raw_filter_event_projection_tests {
         for depth in 0..=3 {
             for playback in [false, true] {
                 for section in [false, true] {
-                    for acquired in [false, true] {
+                    for mode in 0..3 {
+                        let acquired = mode != 0;
+                        let consecutive = mode == 2;
                         let config = callback_test_config(section, false);
                         let (mut service, demux_id, filter_id) = configured_raw_filter(
                             config.open_type,
@@ -2961,7 +2963,7 @@ mod raw_filter_event_projection_tests {
                             service
                                 .configure_filter_runtime_request(filter_id, config.clone())
                                 .unwrap();
-                            if acquired {
+                            if consecutive {
                                 // ID1 was admitted but not invoked. Two consecutive
                                 // successful same settings configurations reserve only ID3.
                                 service
@@ -2969,7 +2971,7 @@ mod raw_filter_event_projection_tests {
                                     .unwrap();
                             }
                         }
-                        let expected_id = if acquired { 3 } else { 2 };
+                        let expected_id = if consecutive { 3 } else { 2 };
                         if let Some(mut permit) = before.take() {
                             assert!(!runtime
                                 .lock()
