@@ -4308,7 +4308,7 @@ mod frontend_root_reopen_tests {
                         2,
                         profile,
                         "test-lnb",
-                        None,
+                        Some("/dev/zero"),
                     );
                     let frontend = runtime
                         .root_open_txn()
@@ -5962,17 +5962,11 @@ mod frontend_root_reopen_tests {
         independent_device_path: Option<&str>,
     ) {
         use crate::registry::{FrontendRuntimeId, LnbRegistryEntry, LnbRuntimeId};
-        let mut other = service
-            .registry()
-            .frontend(FrontendRuntimeId(1))
-            .unwrap()
-            .clone();
-        other.id = FrontendRuntimeId(id);
-        if let Some(path) = independent_device_path {
-            other.device_path = path.into();
-        }
-        // 受信資源は別の排他group、給電レールは登録名で指定する。
-        other.capability.exclusive_group_id = 0x1000_0000 + id;
+        let other = crate::lnb_ops::wp_r11_lnb_apply_tests::fixture_frontend_on_node(
+            service,
+            id,
+            independent_device_path,
+        );
         service
             .registry_mut_for_test()
             .register_frontend(other)
@@ -5998,6 +5992,15 @@ mod frontend_root_reopen_tests {
                 .frontend_control_fd()
         };
         assert_eq!(fd(1) == fd(id), independent_device_path.is_none());
+        let group = |id| {
+            service
+                .registry()
+                .frontend(FrontendRuntimeId(id))
+                .unwrap()
+                .capability
+                .exclusive_group_id
+        };
+        assert_eq!(group(1) == group(id), independent_device_path.is_none());
     }
 
     #[test]
@@ -6021,13 +6024,13 @@ mod frontend_root_reopen_tests {
                 let lnbs = [LnbRuntimeId(10001), LnbRuntimeId(10002)];
                 let third = LnbRuntimeId(10003);
                 let mut service = runtime_with_lnb(profile);
-                for id in [2, 3] {
+                for (id, path) in [(2, "/dev/zero"), (3, "/dev/full")] {
                     register_independent_frontend_with_lnb(
                         &mut service,
                         id,
                         profile,
                         "test-lnb",
-                        None,
+                        Some(path),
                     );
                 }
                 let frontends = [1, 2].map(|id| {

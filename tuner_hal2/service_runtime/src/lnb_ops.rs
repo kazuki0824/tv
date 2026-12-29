@@ -434,7 +434,12 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         max_symbol_rate: 28_860_000,
                         acquire_range_hz: 0,
                     },
-                    exclusive_group_id: 0x1000_0001,
+                    exclusive_group_id: match profile {
+                        LnbRegistryProfile::EarthPt1FixedLnb => 0x2000_0001,
+                        LnbRegistryProfile::Px4Device15VOnly | LnbRegistryProfile::NoPower => {
+                            0x1000_0001
+                        }
+                    },
                     isdbt_segment: None,
                 },
             })
@@ -1830,6 +1835,29 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         power_profile_pair_runtime_on_device(profile, "/dev/null", "/dev/null", "test-lnb")
     }
 
+    // 同一control nodeのaliasは排他グループも共有する。別nodeにはbackendのタグを
+    // 保った別グループを割り当て、給電の共有だけを独立して試験できるようにする。
+    pub(crate) fn fixture_frontend_on_node(
+        service: &TunerServiceRuntime,
+        id: i32,
+        device_path: Option<&str>,
+    ) -> FrontendRegistryEntry {
+        let mut frontend = service
+            .registry()
+            .frontend(FrontendRuntimeId(1))
+            .unwrap()
+            .clone();
+        frontend.id = FrontendRuntimeId(id);
+        if let Some(path) = device_path {
+            if frontend.device_path != std::path::Path::new(path) {
+                frontend.device_path = path.into();
+                frontend.capability.exclusive_group_id =
+                    (frontend.capability.exclusive_group_id & 0x7000_0000) | id;
+            }
+        }
+        frontend
+    }
+
     pub(crate) fn power_profile_pair_runtime_on_device(
         profile: LnbRegistryProfile,
         device_path: &str,
@@ -1837,13 +1865,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         second_rail_name: &str,
     ) -> TunerServiceRuntime {
         let mut service = runtime_with_lnb_on_device(profile, device_path);
-        let mut other = service
-            .registry()
-            .frontend(FrontendRuntimeId(1))
-            .unwrap()
-            .clone();
-        other.id = FrontendRuntimeId(2);
-        other.device_path = second_device_path.into();
+        let other = fixture_frontend_on_node(&service, 2, Some(second_device_path));
         service
             .registry_mut_for_test()
             .register_frontend(other)
@@ -1869,6 +1891,15 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .frontend_control_fd()
         };
         assert_eq!(fd(1) == fd(2), device_path == second_device_path);
+        let group = |id| {
+            service
+                .registry()
+                .frontend(FrontendRuntimeId(id))
+                .unwrap()
+                .capability
+                .exclusive_group_id
+        };
+        assert_eq!(group(1) == group(2), device_path == second_device_path);
         service
     }
 
@@ -2150,13 +2181,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             (2, "/dev/zero", "test-lnb"),
             (3, "/dev/full", "another-rail"),
         ] {
-            let mut frontend = service
-                .registry()
-                .frontend(FrontendRuntimeId(1))
-                .unwrap()
-                .clone();
-            frontend.id = FrontendRuntimeId(id);
-            frontend.device_path = path.into();
+            let frontend = fixture_frontend_on_node(&service, id, Some(path));
             service
                 .registry_mut_for_test()
                 .register_frontend(frontend)
@@ -3261,13 +3286,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
         let profile = LnbRegistryProfile::Px4Device15VOnly;
         let mut runtime = shared_power_profile_runtime(profile);
-        let mut frontend = runtime
-            .registry()
-            .frontend(FrontendRuntimeId(1))
-            .unwrap()
-            .clone();
-        frontend.id = FrontendRuntimeId(3);
-        frontend.device_path = "/dev/px4video3".into();
+        let frontend = fixture_frontend_on_node(&runtime, 3, Some("/dev/px4video3"));
         runtime
             .registry_mut_for_test()
             .register_frontend(frontend)
