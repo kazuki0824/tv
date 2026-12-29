@@ -203,6 +203,8 @@ impl<P> LnbCompletionFailure<P> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CommittedRailVoltage {
     InitialOff,
+    // 初回の物理OFFが明示拒否された。初期値は表示用に維持するが、回収成功の証跡にはならない。
+    InitialOffRecoveryRequired,
     Applied(crate::LnbVoltage),
     Unknown,
 }
@@ -356,7 +358,9 @@ impl LnbRailRegistry {
             return None;
         }
         match self.committed_voltages.get(self.physical_keys.get(&id)?)? {
-            CommittedRailVoltage::InitialOff => Some(crate::LnbVoltage::None),
+            CommittedRailVoltage::InitialOff | CommittedRailVoltage::InitialOffRecoveryRequired => {
+                Some(crate::LnbVoltage::None)
+            }
             CommittedRailVoltage::Applied(voltage) => Some(*voltage),
             CommittedRailVoltage::Unknown => None,
         }
@@ -595,13 +599,24 @@ impl LnbRailRegistry {
         id: LnbRuntimeId,
         reason: LnbLifecycleReason,
     ) -> Result<bool, LnbFailureRecord> {
-        if self.close_retains_shared_rail(id)? {
-            return Ok(true);
-        }
         let runtime = self
             .runtimes
             .get(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        if self.close_retains_shared_rail(id)? {
+            // 初回OFFが拒否された回収元では、まだ給電を確定していない別のleaseを
+            // 回収の代わりにしない。適用または取消・解放後に同じcloseを再判定する。
+            if (runtime.state() == crate::LnbRuntimeState::Failed || runtime.has_only_drop_leak())
+                && self
+                    .physical_keys
+                    .get(&id)
+                    .and_then(|key| self.committed_voltages.get(key))
+                    == Some(&CommittedRailVoltage::InitialOffRecoveryRequired)
+            {
+                return Err(Self::missing_runtime_failure(id));
+            }
+            return Ok(true);
+        }
         // 初期OFFは実適用の証跡ではない。確定済みの最後のOFFだけをOwnerLossで再利用する。
         Ok(reason == LnbLifecycleReason::OwnerLoss
             && (matches!(
@@ -707,6 +722,13 @@ impl LnbRailRegistry {
                         && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_)) =>
                 {
                     *voltage = CommittedRailVoltage::Unknown
+                }
+                Err(failure)
+                    if failure.step != LnbFailureStep::ValidateState
+                        && matches!(outcome, LnbBackendApplyOutcome::Rejected(_))
+                        && *voltage == CommittedRailVoltage::InitialOff =>
+                {
+                    *voltage = CommittedRailVoltage::InitialOffRecoveryRequired;
                 }
                 Err(_) => {}
             }
@@ -879,14 +901,24 @@ impl LnbRailRegistry {
                 "LNB physical rail key is missing while retaining a lease",
             ));
         }
-        if !self
-            .runtimes
-            .get(&lnb_id)
-            .is_some_and(LnbRuntime::can_take_fixed_power_lease)
-        {
+        let runtime = self.runtimes.get(&lnb_id);
+        if !runtime.is_some_and(LnbRuntime::can_take_fixed_power_lease) {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "LNB cannot accept a new fixed-power cleanup obligation",
+            ));
+        }
+        // Closedからの一時再openは一つの取得票にだけ帰属する。
+        // 取消可能な一時再openが確定していない間、同じendpointの別取得は受理しない。
+        if self.fixed_power_leases.values().any(|lease| {
+            lease.lnb_id == lnb_id
+                && (runtime
+                    .is_some_and(|runtime| runtime.state() == crate::LnbRuntimeState::Closed)
+                    || (lease.reopened_closed && lease.rollback_available))
+        }) {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "LNB has a pending temporary fixed-power reopen",
             ));
         }
         let owner_identity = LnbOwnerIdentity::new();
@@ -1576,23 +1608,297 @@ mod tests {
 
     #[test]
     fn safe_rail_logical_release_does_not_invent_power_cleanup_debt() {
+        for public_off_rejected in [false, true] {
+            let mut rails = LnbRailRegistry::default();
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_2, "rail".into()));
+            if public_off_rejected {
+                let off = rails
+                    .prepare_state_apply(LNB_1, LnbElectricalState::safe(), true)
+                    .unwrap();
+                assert!(rails
+                    .finish_state_apply(
+                        LNB_1,
+                        off,
+                        LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
+                    )
+                    .is_err());
+                assert_eq!(rails.runtime(LNB_1).unwrap().state(), LnbRuntimeState::Open);
+            }
+            let acquisition = rails
+                .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
+                .unwrap()
+                .unwrap();
+            let close = rails
+                .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
+                .unwrap();
+            assert!(!close.requires_backend_io());
+            rails
+                .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            rails.rollback_fixed_power_acquisition(acquisition).unwrap();
+            assert_eq!(rails.rail_requested_voltage(LNB_2), LnbVoltage::None);
+            assert_eq!(rails.rail_committed_voltage(LNB_2), Some(LnbVoltage::None));
+        }
+    }
+
+    #[test]
+    fn initial_off_rejection_waits_for_provisional_lease_to_settle() {
+        for same_rail in [false, true] {
+            for confirmed_off in [false, true] {
+                for settle_first in [false, true] {
+                    for (rollback, dropped) in
+                        [(false, false), (false, true), (true, false), (true, true)]
+                    {
+                        let mut rails = LnbRailRegistry::default();
+                        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                        assert!(rails.register_endpoint(
+                            LNB_2,
+                            if same_rail { "rail" } else { "other" }.into()
+                        ));
+                        if confirmed_off {
+                            let off = rails
+                                .prepare_state_apply(LNB_1, LnbElectricalState::safe(), true)
+                                .unwrap();
+                            rails
+                                .finish_state_apply(LNB_1, off, LnbBackendApplyOutcome::Applied)
+                                .unwrap();
+                        }
+                        let close = rails
+                            .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
+                            .unwrap();
+                        assert!(close.requires_backend_io());
+                        assert!(rails
+                            .finish_close(
+                                LNB_1,
+                                close,
+                                LnbBackendApplyOutcome::Rejected(
+                                    LnbFailureKind::BackendApplyFailed
+                                )
+                            )
+                            .is_err());
+                        if dropped {
+                            rails.record_drop_leak(LNB_1).unwrap();
+                        }
+                        let frontend = FrontendRuntimeId(2);
+                        let acquisition = rails
+                            .retain_fixed_power_lease(frontend, LNB_2)
+                            .unwrap()
+                            .unwrap();
+                        let settle = |rails: &mut LnbRailRegistry| {
+                            if rollback {
+                                rails.rollback_fixed_power_acquisition(acquisition).unwrap();
+                            } else {
+                                assert_eq!(
+                                    rails.release_fixed_power_lease(frontend).unwrap(),
+                                    FixedPowerLeaseRelease::Released
+                                );
+                            }
+                        };
+                        if settle_first {
+                            settle(&mut rails);
+                        } else {
+                            let reason = LnbLifecycleReason::OwnerLoss;
+                            if same_rail && !confirmed_off {
+                                assert!(rails.close_requires_backend_io(LNB_1, reason).is_err());
+                                assert!(rails.prepare_close(LNB_1, reason).is_err());
+                                assert_eq!(
+                                    rails.runtime(LNB_1).unwrap().state(),
+                                    if dropped {
+                                        LnbRuntimeState::Quarantined
+                                    } else {
+                                        LnbRuntimeState::Failed
+                                    }
+                                );
+                                assert_eq!(rails.fixed_power_lnb(frontend), Some(LNB_2));
+                                assert_eq!(
+                                    rails.committed_voltages.get("rail"),
+                                    Some(&CommittedRailVoltage::InitialOffRecoveryRequired)
+                                );
+                                assert_eq!(
+                                    rails.rail_committed_voltage(LNB_1),
+                                    Some(LnbVoltage::None)
+                                );
+                            } else {
+                                let close = rails.prepare_close(LNB_1, reason).unwrap();
+                                assert_eq!(close.requires_backend_io(), !confirmed_off);
+                                rails
+                                    .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
+                                    .unwrap();
+                            }
+                            settle(&mut rails);
+                        }
+                        assert_eq!(rails.fixed_power_lnb(frontend), None);
+                        let close = rails
+                            .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
+                            .unwrap();
+                        assert_eq!(
+                            close.requires_backend_io(),
+                            !confirmed_off && (settle_first || same_rail)
+                        );
+                        rails
+                            .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
+                            .unwrap();
+                        assert_eq!(
+                            rails.committed_voltages.get("rail"),
+                            Some(&CommittedRailVoltage::Applied(LnbVoltage::None))
+                        );
+                        assert_eq!(
+                            rails.runtime(LNB_1).unwrap().state(),
+                            if dropped {
+                                LnbRuntimeState::Quarantined
+                            } else {
+                                LnbRuntimeState::Closed
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn initial_off_rejection_allows_logical_close_after_peer_applies_power() {
         let mut rails = LnbRailRegistry::default();
         assert!(rails.register_endpoint(LNB_1, "rail".into()));
         assert!(rails.register_endpoint(LNB_2, "rail".into()));
-        let acquisition = rails
-            .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
-            .unwrap()
-            .unwrap();
+        assert!(rails.register_endpoint(LNB_3, "rail".into()));
         let close = rails
             .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
+            .unwrap();
+        assert!(close.requires_backend_io());
+        assert!(rails
+            .finish_close(
+                LNB_1,
+                close,
+                LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
+            )
+            .is_err());
+        let frontend = FrontendRuntimeId(2);
+        let acquisition = rails
+            .retain_fixed_power_lease(frontend, LNB_2)
+            .unwrap()
+            .unwrap();
+        // 別の通常closeには失敗した回収元の義務を課さない。
+        for _ in 0..2 {
+            let close = rails
+                .prepare_close(LNB_3, LnbLifecycleReason::OwnerLoss)
+                .unwrap();
+            assert!(!close.requires_backend_io());
+            rails
+                .finish_close(LNB_3, close, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+        }
+        assert!(rails
+            .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
+            .is_err());
+        apply_internal_15v(&mut rails, LNB_2.0);
+        let close = rails
+            .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
             .unwrap();
         assert!(!close.requires_backend_io());
         rails
             .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        rails.rollback_fixed_power_acquisition(acquisition).unwrap();
-        assert_eq!(rails.rail_requested_voltage(LNB_2), LnbVoltage::None);
-        assert_eq!(rails.rail_committed_voltage(LNB_2), Some(LnbVoltage::None));
+        assert!(rails.rollback_fixed_power_acquisition(acquisition).is_err());
+        assert_eq!(
+            rails.release_fixed_power_lease(frontend).unwrap(),
+            FixedPowerLeaseRelease::RequiresOff(LNB_2)
+        );
+        let off = rails.prepare_fixed_power_off(LNB_2, frontend).unwrap();
+        rails
+            .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert_eq!(
+            rails.committed_voltages.get("rail"),
+            Some(&CommittedRailVoltage::Applied(LnbVoltage::None))
+        );
+    }
+
+    #[test]
+    fn temporary_fixed_power_reopen_rejects_overlapping_same_endpoint_only() {
+        for (first, next) in [
+            (FrontendRuntimeId(1), FrontendRuntimeId(2)),
+            (FrontendRuntimeId(2), FrontendRuntimeId(1)),
+        ] {
+            for rejected in [false, true] {
+                for public_open in [false, true] {
+                    let mut rails = LnbRailRegistry::default();
+                    assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                    assert!(rails.register_endpoint(LNB_2, "rail".into()));
+                    let close = rails
+                        .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
+                        .unwrap();
+                    rails
+                        .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                    let acquisition = rails
+                        .retain_fixed_power_lease(first, LNB_1)
+                        .unwrap()
+                        .unwrap();
+                    // 一時再openをまだ実行していない取得でも重複を作らない。
+                    assert!(rails.retain_fixed_power_lease(next, LNB_1).is_err());
+                    assert!(rails
+                        .retain_fixed_power_lease(first, LNB_1)
+                        .unwrap()
+                        .is_none());
+                    rails
+                        .reopen_for_fixed_power_acquisition(&acquisition)
+                        .unwrap();
+                    if rejected {
+                        let apply = rails.prepare_state_apply(LNB_1, POWER_15V, false).unwrap();
+                        assert!(rails
+                            .finish_state_apply(
+                                LNB_1,
+                                apply,
+                                LnbBackendApplyOutcome::Rejected(
+                                    LnbFailureKind::BackendApplyFailed
+                                )
+                            )
+                            .is_err());
+                    }
+                    assert!(rails.retain_fixed_power_lease(next, LNB_1).is_err());
+                    let peer = rails
+                        .retain_fixed_power_lease(next, LNB_2)
+                        .unwrap()
+                        .unwrap();
+                    rails.rollback_fixed_power_acquisition(peer).unwrap();
+                    if public_open {
+                        rails.reopen(LNB_1).unwrap();
+                        let next_acquisition = rails
+                            .retain_fixed_power_lease(next, LNB_1)
+                            .unwrap()
+                            .unwrap();
+                        rails.rollback_fixed_power_acquisition(acquisition).unwrap();
+                        assert_eq!(rails.runtime(LNB_1).unwrap().state(), LnbRuntimeState::Open);
+                        rails
+                            .reopen_for_fixed_power_acquisition(&next_acquisition)
+                            .unwrap();
+                        apply_internal_15v(&mut rails, LNB_1.0);
+                    } else {
+                        rails.rollback_fixed_power_acquisition(acquisition).unwrap();
+                        assert_eq!(
+                            rails.runtime(LNB_1).unwrap().state(),
+                            LnbRuntimeState::Closed
+                        );
+                        let next_acquisition = rails
+                            .retain_fixed_power_lease(next, LNB_1)
+                            .unwrap()
+                            .unwrap();
+                        rails
+                            .reopen_for_fixed_power_acquisition(&next_acquisition)
+                            .unwrap();
+                        apply_internal_15v(&mut rails, LNB_1.0);
+                    }
+                    assert_eq!(rails.fixed_power_lnb(first), None);
+                    assert_eq!(rails.fixed_power_lnb(next), Some(LNB_1));
+                    assert_eq!(
+                        rails.rail_committed_voltage(LNB_1),
+                        Some(LnbVoltage::Voltage15V)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
