@@ -1797,50 +1797,97 @@ mod tests {
 
     #[test]
     fn initial_off_rejection_does_not_block_unrelated_drop_recovery() {
-        for rejected in [false, true] {
-            for same_rail in [false, true] {
-                for dropped in [false, true] {
-                    let mut rails = LnbRailRegistry::default();
-                    assert!(rails
-                        .register_endpoint(LNB_1, if same_rail { "rail" } else { "other" }.into()));
-                    assert!(rails.register_endpoint(LNB_2, "rail".into()));
-                    assert!(rails.register_endpoint(LNB_3, "rail".into()));
-                    if rejected {
-                        reject_public_close(&mut rails, LNB_1);
-                        // 失敗した回収元自身のDropでも所有関係を失わない。
-                        rails.record_drop_leak(LNB_1).unwrap();
-                    }
-                    if dropped {
-                        rails.record_drop_leak(LNB_3).unwrap();
-                    }
-                    let acquisition = rails
-                        .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
-                        .unwrap()
-                        .unwrap();
-                    // 別の通常close・Drop・再closeには失敗した回収元の義務を課さない。
-                    for _ in 0..2 {
-                        let reason = LnbLifecycleReason::OwnerLoss;
-                        assert_eq!(rails.close_requires_backend_io(LNB_3, reason), Ok(false));
-                        let close = rails.prepare_close(LNB_3, reason).unwrap();
-                        assert!(!close.requires_backend_io());
-                        rails
-                            .finish_close(LNB_3, close, LnbBackendApplyOutcome::Applied)
+        #[derive(PartialEq)]
+        enum DropPosition {
+            BeforeClose,
+            BeforeOwnerDrop,
+            AfterOwnerDrop,
+            AfterPeerRetention,
+            Never,
+        }
+        let rejected = LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed);
+        for (same_rail, outcome) in [
+            (true, Some(rejected)),
+            (false, Some(rejected)),
+            (true, Some(LnbBackendApplyOutcome::Applied)),
+            (false, Some(LnbBackendApplyOutcome::Applied)),
+            (true, None),
+        ] {
+            for reason in [
+                LnbLifecycleReason::PublicClose,
+                LnbLifecycleReason::OwnerLoss,
+            ] {
+                for drop_owner in [false, true] {
+                    for drop_peer in [
+                        DropPosition::BeforeClose,
+                        DropPosition::BeforeOwnerDrop,
+                        DropPosition::AfterOwnerDrop,
+                        DropPosition::AfterPeerRetention,
+                        DropPosition::Never,
+                    ] {
+                        let mut rails = LnbRailRegistry::default();
+                        assert!(rails.register_endpoint(
+                            LNB_1,
+                            if same_rail { "rail" } else { "other" }.into()
+                        ));
+                        assert!(rails.register_endpoint(LNB_2, "rail".into()));
+                        assert!(rails.register_endpoint(LNB_3, "rail".into()));
+                        if drop_peer == DropPosition::BeforeClose {
+                            rails.record_drop_leak(LNB_3).unwrap();
+                        }
+                        if let Some(outcome) = outcome {
+                            let close = rails.prepare_close(LNB_1, reason).unwrap();
+                            assert!(close.requires_backend_io());
+                            assert_eq!(
+                                rails.finish_close(LNB_1, close, outcome).is_ok(),
+                                outcome == LnbBackendApplyOutcome::Applied
+                            );
+                        }
+                        if drop_peer == DropPosition::BeforeOwnerDrop {
+                            rails.record_drop_leak(LNB_3).unwrap();
+                        }
+                        if drop_owner {
+                            // 失敗した回収元自身のDropでも所有関係を失わない。
+                            rails.record_drop_leak(LNB_1).unwrap();
+                        }
+                        if drop_peer == DropPosition::AfterOwnerDrop {
+                            rails.record_drop_leak(LNB_3).unwrap();
+                        }
+                        let acquisition = rails
+                            .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
+                            .unwrap()
                             .unwrap();
-                    }
-                    if rejected && same_rail {
-                        assert!(rails
-                            .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
-                            .is_err());
-                    }
-                    rails.rollback_fixed_power_acquisition(acquisition).unwrap();
-                    if rejected {
-                        let close = rails
-                            .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
-                            .unwrap();
-                        assert!(close.requires_backend_io());
-                        rails
-                            .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
-                            .unwrap();
+                        if drop_peer == DropPosition::AfterPeerRetention {
+                            rails.record_drop_leak(LNB_3).unwrap();
+                        }
+                        // 他の通常close・Drop・再closeには失敗した回収元の義務を課さない。
+                        for _ in 0..2 {
+                            let reason = LnbLifecycleReason::OwnerLoss;
+                            assert_eq!(rails.close_requires_backend_io(LNB_3, reason), Ok(false));
+                            let close = rails.prepare_close(LNB_3, reason).unwrap();
+                            assert!(!close.requires_backend_io());
+                            rails
+                                .finish_close(LNB_3, close, LnbBackendApplyOutcome::Applied)
+                                .unwrap();
+                        }
+                        if outcome == Some(rejected) && same_rail {
+                            assert!(rails
+                                .close_requires_backend_io(LNB_1, LnbLifecycleReason::OwnerLoss)
+                                .is_err());
+                            assert!(rails
+                                .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
+                                .is_err());
+                        }
+                        rails.rollback_fixed_power_acquisition(acquisition).unwrap();
+                        if outcome == Some(rejected) {
+                            let close = rails
+                                .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
+                                .unwrap();
+                            assert!(close.requires_backend_io());
+                            rails
+                                .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
+                                .unwrap();
+                        }
                     }
                 }
             }
@@ -1906,13 +1953,51 @@ mod tests {
         }
     }
 
+    fn finish_initial_fixed_off(
+        rails: &mut LnbRailRegistry,
+        drop_before_acquisition: bool,
+        settle_begin: bool,
+        outcome: LnbBackendApplyOutcome,
+    ) -> FixedPowerLeaseAcquisition {
+        let owner = FrontendRuntimeId(1);
+        if drop_before_acquisition {
+            rails.record_drop_leak(LNB_1).unwrap();
+        }
+        let acquisition = rails
+            .retain_fixed_power_lease(owner, LNB_1)
+            .unwrap()
+            .unwrap();
+        if settle_begin {
+            let reservation = rails.reserve_fixed_power_begin(owner).unwrap();
+            assert!(rails.finish_fixed_power_begin(reservation).unwrap());
+        }
+        if !drop_before_acquisition {
+            rails.record_drop_leak(LNB_1).unwrap();
+        }
+        let off = rails.prepare_fixed_power_off(LNB_1, owner).unwrap();
+        assert_eq!(
+            rails.finish_state_apply(LNB_1, off, outcome).is_ok(),
+            outcome == LnbBackendApplyOutcome::Applied
+        );
+        acquisition
+    }
+
     #[test]
     fn rejected_initial_fixed_off_keeps_only_its_lease_until_peer_settles() {
         for (same_endpoint, peer_close_rejected) in
             [(false, false), (false, true), (true, false), (true, true)]
         {
             for settle_first in [false, true] {
-                for rollback_peer in [false, true] {
+                for (rollback_peer, drop_before, settle_begin) in [
+                    (false, false, false),
+                    (false, false, true),
+                    (false, true, false),
+                    (false, true, true),
+                    (true, false, false),
+                    (true, false, true),
+                    (true, true, false),
+                    (true, true, true),
+                ] {
                     let mut rails = LnbRailRegistry::default();
                     assert!(rails.register_endpoint(LNB_1, "rail".into()));
                     assert!(rails.register_endpoint(LNB_2, "rail".into()));
@@ -1921,19 +2006,12 @@ mod tests {
                         reject_public_close(&mut rails, LNB_3);
                     }
                     let owner = FrontendRuntimeId(1);
-                    let acquisition = rails
-                        .retain_fixed_power_lease(owner, LNB_1)
-                        .unwrap()
-                        .unwrap();
-                    rails.record_drop_leak(LNB_1).unwrap();
-                    let off = rails.prepare_fixed_power_off(LNB_1, owner).unwrap();
-                    assert!(rails
-                        .finish_state_apply(
-                            LNB_1,
-                            off,
-                            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
-                        )
-                        .is_err());
+                    let acquisition = finish_initial_fixed_off(
+                        &mut rails,
+                        drop_before,
+                        settle_begin,
+                        LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+                    );
                     if rollback_peer {
                         assert!(rails.rollback_fixed_power_acquisition(acquisition).is_err());
                     }
@@ -1999,6 +2077,104 @@ mod tests {
                         rails.committed_voltages.get("rail"),
                         Some(&CommittedRailVoltage::Applied(LnbVoltage::None))
                     );
+                }
+            }
+        }
+        // 別レール、および実適用成功・結果不明では、従来の回収契約を維持する。
+        for (same_rail, outcome) in [
+            (
+                false,
+                LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+            ),
+            (false, LnbBackendApplyOutcome::Applied),
+            (true, LnbBackendApplyOutcome::Applied),
+            (
+                false,
+                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            ),
+            (
+                true,
+                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            ),
+        ] {
+            for (drop_before, settle_begin) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                for rollback_peer in [false, true] {
+                    let mut rails = LnbRailRegistry::default();
+                    assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                    assert!(rails
+                        .register_endpoint(LNB_2, if same_rail { "rail" } else { "other" }.into()));
+                    let _acquisition =
+                        finish_initial_fixed_off(&mut rails, drop_before, settle_begin, outcome);
+                    let owner = FrontendRuntimeId(1);
+                    let peer = FrontendRuntimeId(2);
+                    let peer_acquisition = rails
+                        .retain_fixed_power_lease(peer, LNB_2)
+                        .unwrap()
+                        .unwrap();
+                    let peer_must_off =
+                        same_rail && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_));
+                    match outcome {
+                        LnbBackendApplyOutcome::Applied => {
+                            assert_eq!(
+                                rails.release_fixed_power_lease(owner).unwrap(),
+                                FixedPowerLeaseRelease::Absent
+                            );
+                        }
+                        _ if peer_must_off => {
+                            assert_eq!(
+                                rails.release_fixed_power_lease(owner).unwrap(),
+                                FixedPowerLeaseRelease::Released
+                            );
+                            assert!(rails
+                                .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
+                                .is_err());
+                        }
+                        _ => {
+                            assert_eq!(
+                                rails.release_fixed_power_lease(owner).unwrap(),
+                                FixedPowerLeaseRelease::RequiresOff(LNB_1)
+                            );
+                            let off = rails.prepare_fixed_power_off(LNB_1, owner).unwrap();
+                            rails
+                                .finish_state_apply(LNB_1, off, LnbBackendApplyOutcome::Applied)
+                                .unwrap();
+                        }
+                    }
+                    if rollback_peer {
+                        assert_eq!(
+                            rails
+                                .rollback_fixed_power_acquisition(peer_acquisition)
+                                .is_err(),
+                            peer_must_off
+                        );
+                    }
+                    if peer_must_off {
+                        assert_eq!(
+                            rails.release_fixed_power_lease(peer).unwrap(),
+                            FixedPowerLeaseRelease::RequiresOff(LNB_2)
+                        );
+                        let off = rails.prepare_fixed_power_off(LNB_2, peer).unwrap();
+                        rails
+                            .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
+                            .unwrap();
+                    } else if !rollback_peer {
+                        assert_eq!(
+                            rails.release_fixed_power_lease(peer).unwrap(),
+                            FixedPowerLeaseRelease::Released
+                        );
+                    }
+                    let close = rails
+                        .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
+                        .unwrap();
+                    assert_eq!(close.requires_backend_io(), peer_must_off);
+                    rails
+                        .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                    assert_eq!(rails.fixed_power_lnb(owner), None);
+                    assert_eq!(rails.fixed_power_lnb(peer), None);
+                    assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
                 }
             }
         }
