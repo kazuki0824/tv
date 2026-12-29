@@ -606,14 +606,45 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             };
             let mut callback_events = Vec::new();
             let mut callback_status = None;
-            let converted = batch.iter().try_for_each(|snapshot| {
-                match event_from_snapshot(snapshot)? {
-                    AidlFilterCallbackDelivery::Event(event) => callback_events.push(event),
-                    AidlFilterCallbackDelivery::Status(status) => callback_status = Some(status),
+            let requires_complete_batch = matches!(
+                batch[0].event(),
+                FilterEventDelivery::StartId(_)
+                    | FilterEventDelivery::Section { .. }
+                    | FilterEventDelivery::Pes { .. }
+            );
+            let mut required_failure = None;
+            batch.retain(|snapshot| {
+                if required_failure.is_some() {
+                    return true;
                 }
-                Ok(())
+                match event_from_snapshot(snapshot) {
+                    Ok(AidlFilterCallbackDelivery::Event(event)) => callback_events.push(event),
+                    Ok(AidlFilterCallbackDelivery::Status(status)) => {
+                        callback_status = Some(status)
+                    }
+                    Err(primary) if requires_complete_batch => {
+                        required_failure = Some(primary);
+                    }
+                    Err(primary) => {
+                        // Independent Media/Record conversion errors retain the previous
+                        // per-item cleanup contract; only byte-length batches are indivisible.
+                        failures.push_result(release_undelivered_media(
+                            runtime,
+                            std::slice::from_ref(snapshot),
+                        ));
+                        failures.push_result(finish_filter_callback_delivery_failure(
+                            &context,
+                            runtime,
+                            handle,
+                            CallbackDeliveryFailurePhase::EventConversion,
+                            primary,
+                        ));
+                        return false;
+                    }
+                }
+                true
             });
-            if let Err(primary) = converted {
+            if let Some(primary) = required_failure {
                 failures.push_result(finish_filter_callback_delivery_failure(
                     &context,
                     runtime,
