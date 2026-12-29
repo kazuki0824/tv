@@ -274,7 +274,10 @@ impl FilterEventDeliverySnapshot {
     // Every callback executor can wait for the same per-Filter FIFO. A common
     // owner order prevents two mixed-Filter batches from waiting on each other.
     fn order_delivery_batch(events: &mut [Self]) {
-        if events.windows(2).any(|pair| pair[0].callback_sort_key() > pair[1].callback_sort_key()) {
+        if events
+            .windows(2)
+            .any(|pair| pair[0].callback_sort_key() > pair[1].callback_sort_key())
+        {
             events.sort_unstable_by_key(Self::callback_sort_key);
         }
     }
@@ -2820,6 +2823,186 @@ mod raw_filter_event_projection_tests {
                     .unwrap(),
                 [a_bytes, b_bytes, c].concat()
             );
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn playback_and_delay_poll_share_owner_order_for_multiple_filters() {
+        use super::demux_filter_dvr_ops::PLAYBACK_AFTER_PACKET_TEST_HOOK;
+        use std::{sync::mpsc, time::Duration};
+        let config = callback_test_pes_config();
+        for kind in [
+            FilterDelayHintKind::TimeDelayMs,
+            FilterDelayHintKind::DataSizeDelayBytes,
+        ] {
+            let delay = if kind == FilterDelayHintKind::TimeDelayMs {
+                60_000
+            } else {
+                4096
+            };
+            let set_delay = move |runtime: &mut TunerServiceRuntime, filter_id, value| {
+                runtime
+                    .set_filter_delay_hint_request(
+                        filter_id,
+                        FilterDelayHintRequest { kind, value },
+                    )
+                    .unwrap();
+            };
+            let (mut service, demux_id, f1) =
+                configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+            let f2 = add_callback_test_filter(&mut service, demux_id, &config, None);
+            let dvr = open_callback_test_playback(&mut service, demux_id);
+            set_delay(&mut service, f2, delay);
+            let runtime = Arc::new(Mutex::new(service));
+            let (a, a_bytes) = callback_test_data(false, false);
+            let (b, b_bytes) = callback_test_data(false, true);
+            let c = vec![0, 0, 1, 0xe0, 0, 7, 0x80, 0, 0, 9, 10, 11, 12];
+            let is_length = |snapshot: &FilterEventDeliverySnapshot| {
+                matches!(snapshot.event(), FilterEventDelivery::Pes { .. })
+            };
+            let return_notices = move |service: &mut TunerServiceRuntime,
+                                       snapshots: Vec<FilterEventDeliverySnapshot>,
+                                       filter_id,
+                                       config: &FilterConfig| {
+                assert_eq!(
+                    snapshots
+                        .iter()
+                        .filter(|s| s.filter_id() == filter_id && is_length(s))
+                        .count(),
+                    1
+                );
+                service.transact_stop_filter_runtime(filter_id).unwrap();
+                service
+                    .configure_filter_runtime_request(filter_id, config.clone())
+                    .unwrap();
+                for snapshot in snapshots
+                    .into_iter()
+                    .filter(|s| s.filter_id() == filter_id && is_length(s))
+                {
+                    assert!(matches!(
+                        service.plan_filter_callback_dispatch(&snapshot).unwrap(),
+                        FilterCallbackDispatchPlan::Deferred
+                    ));
+                    service.defer_filter_callback_snapshot(snapshot).unwrap();
+                }
+                service.start_filter_runtime(filter_id).unwrap();
+            };
+            let immediate = callback_test_payload(&runtime, demux_id, Some(dvr), 0, &a);
+            assert_eq!(
+                immediate
+                    .iter()
+                    .filter(|s| is_length(s))
+                    .map(FilterEventDeliverySnapshot::filter_id)
+                    .collect::<Vec<_>>(),
+                [f1]
+            );
+            for snapshot in &immediate {
+                deliver_current_for_test(&runtime, snapshot);
+            }
+            drop(immediate);
+            {
+                let mut service = runtime.lock().unwrap();
+                set_delay(&mut service, f2, 0);
+                let ready = service.poll_filter_delay_delivery().unwrap().0;
+                return_notices(&mut service, ready, f2, &config);
+                set_delay(&mut service, f1, delay);
+                set_delay(&mut service, f2, delay);
+            }
+            let hook_runtime = runtime.clone();
+            let hook_config = config.clone();
+            let (poll_send, poll_receive) = mpsc::channel();
+            PLAYBACK_AFTER_PACKET_TEST_HOOK.with(|slot| {
+                assert!(slot.borrow().is_none());
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let mut service = hook_runtime.lock().unwrap();
+                    set_delay(&mut service, f2, 0);
+                    let f2_b = service.poll_filter_delay_delivery().unwrap().0;
+                    return_notices(&mut service, f2_b, f2, &hook_config);
+                    set_delay(&mut service, f1, 0);
+                    poll_send
+                        .send(service.poll_filter_delay_delivery().unwrap().0)
+                        .unwrap();
+                }));
+            });
+            let mut b_packet = packet_with_payload(0x100, true, &b);
+            b_packet[3] |= 1;
+            let mut c_packet = packet_with_payload(0x100, true, &c);
+            c_packet[3] |= 2;
+            runtime
+                .lock()
+                .unwrap()
+                .registry
+                .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                .unwrap()
+                .write_playback_dvr_queue_bytes_for_test(
+                    dvr.0,
+                    &[b_packet.as_slice(), c_packet.as_slice()].concat(),
+                )
+                .unwrap();
+            let playback = TunerServiceRuntime::consume_playback_dvr_for_object(
+                &runtime,
+                dvr.1,
+                AidlObjectGeneration(1),
+            )
+            .unwrap();
+            let delayed = poll_receive.recv_timeout(Duration::from_secs(2)).unwrap();
+            let lengths = |snapshots: &[FilterEventDeliverySnapshot]| {
+                snapshots
+                    .iter()
+                    .filter_map(|s| match s.event() {
+                        FilterEventDelivery::Pes { data_length, .. } => {
+                            Some((s.filter_id(), *data_length))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // Negative control detects the original cycle before starting unbounded gate waits.
+            assert_eq!(
+                lengths(&playback),
+                [(f1, c.len()), (f2, a_bytes.len()), (f2, c.len())]
+            );
+            assert_eq!(
+                lengths(&delayed),
+                [(f1, b_bytes.len()), (f2, b_bytes.len())]
+            );
+            let (send, receive) = mpsc::channel();
+            std::thread::scope(|scope| {
+                for batch in [playback, delayed] {
+                    let send = send.clone();
+                    let runtime = &runtime;
+                    scope.spawn(move || {
+                        for snapshot in batch.iter().filter(|s| is_length(s)) {
+                            // StartId is synthesized by the same dispatch plan as AIDL.
+                            deliver_current_for_test(runtime, snapshot);
+                        }
+                        send.send(()).unwrap();
+                    });
+                }
+                for _ in 0..2 {
+                    if receive.recv_timeout(Duration::from_secs(2)).is_err() {
+                        for id in [f1, f2] {
+                            crate::queue_cleanup_use_case::QueueCleanupUseCase::filter(
+                                &mut runtime.lock().unwrap(),
+                                id,
+                            )
+                            .execute()
+                            .unwrap();
+                        }
+                        panic!("mixed Filter callback batches deadlocked");
+                    }
+                }
+            });
+            let expected = [a_bytes, b_bytes, c].concat();
+            let service = runtime.lock().unwrap();
+            let demux = service
+                .registry
+                .demux_runtime(DemuxRuntimeId(demux_id))
+                .unwrap();
+            for id in [f1, f2] {
+                assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), expected);
+            }
         }
     }
 

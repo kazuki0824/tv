@@ -1006,7 +1006,8 @@ impl GateData {
 
     fn first_ordered(&self) -> Option<(&u64, &ProjectedCallback)> {
         #[cfg(test)]
-        self.first_ordered_calls.set(self.first_ordered_calls.get() + 1);
+        self.first_ordered_calls
+            .set(self.first_ordered_calls.get() + 1);
         self.projected_callback_orders.iter().find(|(_, entry)| {
             entry.kind != CallbackKind::Status && self.callback_allowed(entry.kind)
         })
@@ -2131,17 +2132,39 @@ mod dvr_queue_cleanup_tests {
     fn status_and_start_id_callback_admission_skip_ordered_notice_search() {
         for count in [33, 65, 129, 257] {
             let gate = FilterProducerDrainGate::new(64).unwrap();
-            let statuses: Vec<_> = (0..count).map(|_| gate.project_callback_order(
-                1, FilterCallbackEvent::Status(super::super::filter::FilterStatusEvent::DataReady)
-            ).unwrap().unwrap()).collect();
-            let start = gate.project_callback_start(&statuses[0], 1).unwrap().unwrap();
-            let mut permit = gate.callback_start_admission(&start).unwrap().acquire().unwrap().unwrap();
+            let statuses: Vec<_> = (0..count)
+                .map(|_| {
+                    gate.project_callback_order(
+                        1,
+                        FilterCallbackEvent::Status(
+                            super::super::filter::FilterStatusEvent::DataReady,
+                        ),
+                    )
+                    .unwrap()
+                    .unwrap()
+                })
+                .collect();
+            let start = gate
+                .project_callback_start(&statuses[0], 1)
+                .unwrap()
+                .unwrap();
+            let mut permit = gate
+                .callback_start_admission(&start)
+                .unwrap()
+                .acquire()
+                .unwrap()
+                .unwrap();
             assert!(permit.is_current().unwrap());
             assert!(permit.mark_started().unwrap());
             permit.mark_committed();
             drop(permit);
             for status in statuses {
-                let mut permit = gate.callback_admission(&status).unwrap().acquire().unwrap().unwrap();
+                let mut permit = gate
+                    .callback_admission(&status)
+                    .unwrap()
+                    .acquire()
+                    .unwrap()
+                    .unwrap();
                 assert!(permit.is_current().unwrap());
                 assert!(permit.mark_started().unwrap());
                 permit.mark_committed();
@@ -2161,15 +2184,28 @@ mod dvr_queue_cleanup_tests {
         let worker = thread::spawn(move || send.send(admission.acquire().unwrap()).unwrap());
         assert!(receive.recv_timeout(Duration::from_millis(5)).is_err());
         assert!(gate.defer_callback_order(first).unwrap().is_none());
-        assert!(receive.recv_timeout(Duration::from_secs(2)).unwrap().is_none());
+        assert!(receive
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
         worker.join().unwrap();
         let returned = gate.take_deferred_callback_orders().unwrap();
         assert_eq!(returned.len(), 1);
-        let mut permit = gate.callback_admission(&returned[0]).unwrap().acquire().unwrap().unwrap();
+        let mut permit = gate
+            .callback_admission(&returned[0])
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .unwrap();
         assert!(permit.mark_started().unwrap());
         permit.mark_committed();
         drop(permit);
-        assert!(gate.callback_admission(&second).unwrap().acquire().unwrap().is_some());
+        assert!(gate
+            .callback_admission(&second)
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .is_some());
     }
 
     #[test]

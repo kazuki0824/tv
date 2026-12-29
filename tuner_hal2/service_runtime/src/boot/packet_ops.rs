@@ -199,7 +199,8 @@ impl TunerServiceRuntime {
                 .map_err(demux_runtime_error_to_hal)?;
             reports.push(report);
         }
-        let mut snapshots = self.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new())?;
+        let mut snapshots =
+            self.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new())?;
         FilterEventDeliverySnapshot::order_delivery_batch(&mut snapshots);
         let next_deadline = demux_ids
             .into_iter()
