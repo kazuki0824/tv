@@ -250,6 +250,10 @@ pub struct FilterCallbackDeliveryPermit {
 #[cfg(test)]
 static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackAdmission: Clone, Copy);
 #[cfg(test)]
+static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackOrder: Clone, Copy);
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(FilterEventDeliverySnapshot: Clone, Copy);
+#[cfg(test)]
 static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackPermit: Clone, Copy);
 #[cfg(test)]
 static_assertions::assert_not_impl_any!(FilterCallbackDeliveryPermit: Clone, Copy);

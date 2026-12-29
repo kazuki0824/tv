@@ -44,17 +44,23 @@ mod issuer_privacy_probe {
 DEMUX_PROBE = r"""
 #[cfg(test)]
 mod issuer_privacy_probe {
-    use crate::{FilterCallbackAdmission, FilterCallbackPermit};
+    use crate::{FilterCallbackAdmission, FilterCallbackOrder, FilterCallbackPermit};
 
     fn forbidden_admission() {
         let _ = FilterCallbackAdmission {
-            delivery_generation: 1, start_id: Some(1), inner: unreachable!(),
+            delivery_generation: 1, start_id: Some(1), order: None, inner: unreachable!(),
+        };
+    }
+
+    fn forbidden_order() {
+        let _ = FilterCallbackOrder {
+            generation: 1, sequence: 1, gate: unreachable!(),
         };
     }
 
     fn forbidden_permit() {
         let _ = FilterCallbackPermit {
-            delivery_generation: 1, start_id: Some(1), started: true, inner: unreachable!(),
+            delivery_generation: 1, start_id: Some(1), order: None, started: true, inner: unreachable!(),
         };
     }
 }
@@ -73,8 +79,9 @@ def main():
         ),
         "demux": (
             "demux", DEMUX_PROBE, {
-                "FilterCallbackAdmission": {"inner", "delivery_generation", "start_id"},
-                "FilterCallbackPermit": {"inner", "delivery_generation", "start_id", "started"},
+                "FilterCallbackAdmission": {"inner", "delivery_generation", "start_id", "order"},
+                "FilterCallbackOrder": {"gate", "generation", "sequence"},
+                "FilterCallbackPermit": {"inner", "delivery_generation", "start_id", "order", "started"},
             },
         ),
     }
@@ -111,10 +118,10 @@ def main():
         if code.get("code") == "E0451" and match:
             field, name = match.groups()
             actual.setdefault(name, set()).add(field)
-    # The two opaque GateInner fields also emit a private-type error; never accept that
+    # The opaque GateInner fields also emit a private-type error; never accept that
     # error alone as proof that their fields are private.
     private_type_errors = sum(error["message"] == "type `GateInner` is private" for error in errors)
-    expected_type_errors = 2 if crate == "demux" else 0
+    expected_type_errors = 3 if crate == "demux" else 0
     if (
         result.returncode == 0
         or private_type_errors != expected_type_errors
