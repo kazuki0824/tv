@@ -4303,7 +4303,13 @@ mod frontend_root_reopen_tests {
             for frontend_root in [true, false] {
                 for drop_leak in [true, false] {
                     let mut runtime = runtime_with_lnb(profile);
-                    register_independent_frontend_with_lnb(&mut runtime, 2, profile, "test-lnb");
+                    register_independent_frontend_with_lnb(
+                        &mut runtime,
+                        2,
+                        profile,
+                        "test-lnb",
+                        None,
+                    );
                     let frontend = runtime
                         .root_open_txn()
                         .open_frontend_root_object_for_id(1, open_method())
@@ -4494,7 +4500,7 @@ mod frontend_root_reopen_tests {
         extra.name = Some("extra".into());
         service
             .registry_mut_for_test()
-            .register_lnb(extra, "extra".into())
+            .register_lnb(extra, "test-lnb".into())
             .unwrap();
         let frontend = service
             .root_open_txn()
@@ -5953,6 +5959,7 @@ mod frontend_root_reopen_tests {
         id: i32,
         profile: crate::registry::LnbRegistryProfile,
         rail_name: &str,
+        independent_device_path: Option<&str>,
     ) {
         use crate::registry::{FrontendRuntimeId, LnbRegistryEntry, LnbRuntimeId};
         let mut other = service
@@ -5961,6 +5968,9 @@ mod frontend_root_reopen_tests {
             .unwrap()
             .clone();
         other.id = FrontendRuntimeId(id);
+        if let Some(path) = independent_device_path {
+            other.device_path = path.into();
+        }
         // 受信資源は別の排他group、給電レールは登録名で指定する。
         other.capability.exclusive_group_id = 0x1000_0000 + id;
         service
@@ -5980,6 +5990,14 @@ mod frontend_root_reopen_tests {
                 rail_name.into(),
             )
             .unwrap();
+        let fd = |id| {
+            service
+                .registry()
+                .frontend_runtime(FrontendRuntimeId(id))
+                .unwrap()
+                .frontend_control_fd()
+        };
+        assert_eq!(fd(1) == fd(id), independent_device_path.is_none());
     }
 
     #[test]
@@ -6004,7 +6022,13 @@ mod frontend_root_reopen_tests {
                 let third = LnbRuntimeId(10003);
                 let mut service = runtime_with_lnb(profile);
                 for id in [2, 3] {
-                    register_independent_frontend_with_lnb(&mut service, id, profile, "test-lnb");
+                    register_independent_frontend_with_lnb(
+                        &mut service,
+                        id,
+                        profile,
+                        "test-lnb",
+                        None,
+                    );
                 }
                 let frontends = [1, 2].map(|id| {
                     service
@@ -6217,7 +6241,13 @@ mod frontend_root_reopen_tests {
                     let dropped = drop_after_off.is_some();
                     let peer_off_before_drop = drop_after_off.unwrap_or(false);
                     let mut service = runtime_with_lnb(profile);
-                    register_independent_frontend_with_lnb(&mut service, 2, profile, "test-lnb");
+                    register_independent_frontend_with_lnb(
+                        &mut service,
+                        2,
+                        profile,
+                        "test-lnb",
+                        None,
+                    );
                     let a = LnbRuntimeId(10001);
                     let b = LnbRuntimeId(10002);
                     let frontend = service
@@ -6389,7 +6419,7 @@ mod frontend_root_reopen_tests {
             let peer = FrontendRuntimeId(2);
             let a = LnbRuntimeId(10001);
             let b = LnbRuntimeId(10002);
-            register_independent_frontend_with_lnb(&mut service, peer.0, profile, "test-lnb");
+            register_independent_frontend_with_lnb(&mut service, peer.0, profile, "test-lnb", None);
             let object = service
                 .root_open_txn()
                 .open_frontend_root_object_for_id(1, open_method())
@@ -6503,7 +6533,7 @@ mod frontend_root_reopen_tests {
             let b = LnbRuntimeId(10002);
             let peer = FrontendRuntimeId(2);
             let mut service = runtime_with_lnb(profile);
-            register_independent_frontend_with_lnb(&mut service, peer.0, profile, "test-lnb");
+            register_independent_frontend_with_lnb(&mut service, peer.0, profile, "test-lnb", None);
             let prepared = service
                 .lnb_control_txn()
                 .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
@@ -6770,7 +6800,7 @@ mod frontend_root_reopen_tests {
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
             let mut service = runtime_with_lnb(profile);
-            register_independent_frontend_with_lnb(&mut service, 2, profile, "test-lnb");
+            register_independent_frontend_with_lnb(&mut service, 2, profile, "test-lnb", None);
             let frontend = service
                 .root_open_txn()
                 .open_frontend_root_object_for_id(1, open_method())
@@ -6876,6 +6906,7 @@ mod frontend_root_reopen_tests {
                             } else {
                                 "independent-lnb"
                             },
+                            (!same_rail).then_some("/dev/zero"),
                         );
                         let frontend = service
                             .root_open_txn()
@@ -7324,6 +7355,7 @@ mod frontend_root_reopen_tests {
                 let mut service = power_profile_pair_runtime_on_device(
                     profile,
                     "/dev/null",
+                    if same_rail { "/dev/null" } else { "/dev/zero" },
                     if same_rail { "test-lnb" } else { "other-lnb" },
                 );
                 let a = LnbRuntimeId(10001);

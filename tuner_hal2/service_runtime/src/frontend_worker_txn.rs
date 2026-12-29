@@ -12624,6 +12624,7 @@ mod scan_contract_tests {
                         (true, true) => power_profile_pair_runtime_on_device(
                             profile,
                             "/dev/null/missing",
+                            "/dev/null/missing",
                             "test-lnb",
                         ),
                         (true, false) => runtime_with_lnb_on_device(profile, "/dev/null/missing"),

@@ -1766,6 +1766,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             let mut service = power_profile_pair_runtime_on_device(
                 LnbRegistryProfile::EarthPt1FixedLnb,
                 "/dev/null",
+                if same_rail { "/dev/null" } else { "/dev/zero" },
                 if same_rail { "test-lnb" } else { "another-lnb" },
             );
             let original = LnbRuntimeId(10001);
@@ -1825,12 +1826,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     pub(crate) fn shared_power_profile_runtime(profile: LnbRegistryProfile) -> TunerServiceRuntime {
-        power_profile_pair_runtime_on_device(profile, "/dev/null", "test-lnb")
+        power_profile_pair_runtime_on_device(profile, "/dev/null", "/dev/null", "test-lnb")
     }
 
     pub(crate) fn power_profile_pair_runtime_on_device(
         profile: LnbRegistryProfile,
         device_path: &str,
+        second_device_path: &str,
         second_rail_name: &str,
     ) -> TunerServiceRuntime {
         let mut service = runtime_with_lnb_on_device(profile, device_path);
@@ -1840,6 +1842,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .unwrap()
             .clone();
         other.id = FrontendRuntimeId(2);
+        other.device_path = second_device_path.into();
         service
             .registry_mut_for_test()
             .register_frontend(other)
@@ -1857,6 +1860,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 second_rail_name.into(),
             )
             .unwrap();
+        let fd = |id| {
+            service
+                .registry()
+                .frontend_runtime(FrontendRuntimeId(id))
+                .unwrap()
+                .frontend_control_fd()
+        };
+        assert_eq!(fd(1) == fd(2), device_path == second_device_path);
         service
     }
 
@@ -1966,8 +1977,12 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
             for (first, peer) in [(1, 2), (2, 1)] {
-                let mut service =
-                    power_profile_pair_runtime_on_device(profile, "/dev/null/missing", "test-lnb");
+                let mut service = power_profile_pair_runtime_on_device(
+                    profile,
+                    "/dev/null/missing",
+                    "/dev/null/missing",
+                    "test-lnb",
+                );
                 let a = LnbRuntimeId(10000 + first);
                 let b = LnbRuntimeId(10000 + peer);
                 let frontend = FrontendRuntimeId(first);
