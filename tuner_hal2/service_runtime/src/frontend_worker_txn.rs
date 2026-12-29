@@ -638,15 +638,11 @@ fn quarantine_frontend_reaper_failure(
         "service runtime lock poisoned during local reaper quarantine",
     )?;
     let mut failures = FirstErrorCollector::new();
-    let snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
+    let generation = guard.query().frontend_runtime_generation(frontend_id)?;
     failures.push_result(
         guard
             .frontend_txn()
-            .mark_frontend_worker_stop_pending_failure(
-                frontend_id,
-                snapshot.generation,
-                error.clone(),
-            ),
+            .mark_frontend_worker_stop_pending_failure(frontend_id, generation, error.clone()),
     );
     if let Some(entry) = guard.object_table().live_entry_for_runtime(
         AidlObjectKind::Frontend,
@@ -5910,10 +5906,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
         .frontend_txn()
         .is_stable_locked_tune_reentry(frontend_id, &request)?
     {
-        let generation = guard
-            .query()
-            .frontend_runtime_snapshot(frontend_id)?
-            .generation;
+        let generation = guard.query().frontend_runtime_generation(frontend_id)?;
         drop(guard);
         deliver_committed_tune_notification(
             &runtime,
@@ -12717,16 +12710,11 @@ mod scan_contract_tests {
                         }
                     );
                     if public_voltage {
-                        if new_lease.is_some() {
-                            let on = guard
-                                .lnb_control_txn()
-                                .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
-                                .unwrap();
-                            guard
-                                .lnb_control_txn()
-                                .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
-                                .unwrap();
-                        }
+                        assert!(guard.registry().rail_has_public_voltage_demand(lnb_id));
+                        assert_eq!(
+                            guard.registry().lnb_committed_rail_voltage(lnb_id),
+                            Some(LnbVoltage::Voltage15V)
+                        );
                         let off = guard
                             .lnb_control_txn()
                             .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)

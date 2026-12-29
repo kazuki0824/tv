@@ -1109,7 +1109,7 @@ impl RuntimeRegistry {
                 .contains_key(&frontend_id)
                 .then(|| {
                     self.frontend_runtime(frontend_id)
-                        .map(|runtime| runtime.snapshot().generation)
+                        .map(FrontendRuntime::generation)
                 })
                 .flatten();
             self.lnb_registry.fixed_power_release.insert(

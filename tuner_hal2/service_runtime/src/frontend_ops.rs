@@ -361,12 +361,7 @@ impl FrontendTuneScanTxn {
                 runtime.as_ref(),
                 "TMCC stream ID受付中にservice runtimeのロックが汚染されました",
             )?;
-            if guard
-                .query()
-                .frontend_runtime_snapshot(frontend_id)?
-                .generation
-                != operation_generation
-            {
+            if guard.query().frontend_runtime_generation(frontend_id)? != operation_generation {
                 return Ok(FrontendOperationEventAcceptance::DiscardedStale);
             }
             guard.frontend_txn().record_frontend_stream_id_list(
@@ -382,8 +377,7 @@ impl FrontendTuneScanTxn {
             "frontend操作event検証中にservice runtimeのロックが汚染されました",
         )?
         .query()
-        .frontend_runtime_snapshot(frontend_id)?
-        .generation
+        .frontend_runtime_generation(frontend_id)?
             == operation_generation;
         if !is_current {
             return Ok(FrontendOperationEventAcceptance::DiscardedStale);
@@ -431,12 +425,7 @@ impl FrontendTuneScanTxn {
                     runtime.as_ref(),
                     "scan END fixed-power release",
                 )?;
-                if guard
-                    .query()
-                    .frontend_runtime_snapshot(frontend_id)?
-                    .generation
-                    == operation_generation
-                {
+                if guard.query().frontend_runtime_generation(frontend_id)? == operation_generation {
                     update_fixed_power_release(
                         &mut guard,
                         id,
@@ -1027,10 +1016,7 @@ impl FrontendTuneScanTxn {
                         && commit.lease == guard.registry().fixed_power_lease_identity(frontend_id)
                 })
                 .map(|commit| commit.generation);
-            let current_generation = guard
-                .query()
-                .frontend_runtime_snapshot(frontend_id.0)?
-                .generation;
+            let current_generation = guard.query().frontend_runtime_generation(frontend_id.0)?;
             if committed_continuation_generation == Some(current_generation) {
                 update_fixed_power_release(
                     &mut guard,
