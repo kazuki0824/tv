@@ -138,6 +138,21 @@ pub struct PreparedLnbDiseqcCompletion {
 
 /// 結果を受理できない完了では、一回限りの票と既知のbackend結果を返す。
 /// 受理済みのbackend失敗とは区別し、発行元での完了に再I/Oを要求しない。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRailRegistry, PreparedLnbStateApply};
+/// fn discard(registry: &mut LnbRailRegistry, ticket: PreparedLnbStateApply) {
+///     registry.finish_state_apply(maleicacid_tuner_hal2_common::LnbRuntimeId(1), ticket, LnbBackendApplyOutcome::Applied).unwrap_err();
+/// }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_lnb::{finish_lnb_state_apply, LnbBackendApplyOutcome, LnbRuntime, PreparedLnbStateApply};
+/// fn discard(runtime: &mut LnbRuntime, ticket: PreparedLnbStateApply) {
+///     finish_lnb_state_apply(runtime, ticket, LnbBackendApplyOutcome::Applied).unwrap_err();
+/// }
+/// ```
+#[must_use = "rejected completion returns its receipt and backend outcome"]
 #[derive(Debug)]
 pub enum LnbCompletionFailure<P> {
     Rejected {
@@ -494,16 +509,16 @@ impl LnbRailRegistry {
                     self.fixed_power_leases.remove(&frontend_id);
                 }
             }
-            Err(failure)
+            Err(LnbCompletionFailure::Failed(failure))
                 if failure.step != LnbFailureStep::ValidateState
                     && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_)) =>
             {
                 *voltage = CommittedRailVoltage::Unknown
             }
-            Err(_) => return result.map_err(LnbCompletionFailure::Failed),
+            Err(_) => return result,
         }
         self.invalidate_rail_acquisitions(id);
-        result.map_err(LnbCompletionFailure::Failed)
+        result
     }
 
     fn invalidate_rail_acquisitions(&mut self, id: LnbRuntimeId) {

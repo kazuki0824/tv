@@ -764,6 +764,14 @@ pub struct CloseCleanupAttemptCompletion {
 }
 
 /// 所有先の取り違えでは、物理操作結果と一回限りの完了票を返す。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::{finish_object_close_use_case, CloseCleanupAttemptCompletion, TunerServiceRuntime};
+/// fn discard(runtime: &mut TunerServiceRuntime, completion: CloseCleanupAttemptCompletion) {
+///     finish_object_close_use_case(runtime, completion).unwrap_err();
+/// }
+/// ```
+#[must_use = "wrong-owner completion returns its original receipt"]
 #[derive(Debug)]
 pub enum ObjectCleanupFinishError<T> {
     WrongOwner { error: HalError, completion: T },

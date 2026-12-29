@@ -4,7 +4,7 @@ use crate::runtime::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbElectricalState, LnbOwnerIdentity, LnbRuntime,
     LnbRuntimeState,
 };
-use crate::{LnbFailureKind, LnbFailureRecord, LnbFailureStep};
+use crate::{LnbCompletionFailure, LnbFailureKind, LnbFailureRecord, LnbFailureStep};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LnbApplyStep {
@@ -174,30 +174,38 @@ pub fn finish_lnb_state_apply(
     runtime: &mut LnbRuntime,
     prepared: PreparedLnbStateApply,
     backend_result: LnbBackendApplyOutcome,
-) -> Result<LnbElectricalState, LnbFailureRecord> {
+) -> Result<LnbElectricalState, LnbCompletionFailure<PreparedLnbStateApply>> {
     if !prepared.matches_runtime(runtime) {
-        return Err(LnbFailureRecord {
-            lnb_id: runtime.lnb_id(),
-            kind: LnbFailureKind::InvalidState,
-            step: LnbFailureStep::ValidateState,
+        return Err(LnbCompletionFailure::Rejected {
+            failure: LnbFailureRecord {
+                lnb_id: runtime.lnb_id(),
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::ValidateState,
+            },
+            prepared,
+            outcome: backend_result,
         });
     }
     if let Some(original) = prepared.recovery {
         if let LnbBackendApplyOutcome::Rejected(kind)
         | LnbBackendApplyOutcome::Indeterminate(kind) = backend_result
         {
-            return Err(runtime.quarantine_recovery_failure(original, kind));
+            return Err(LnbCompletionFailure::Failed(
+                runtime.quarantine_recovery_failure(original, kind),
+            ));
         }
     }
     match backend_result {
         LnbBackendApplyOutcome::Applied => {}
         LnbBackendApplyOutcome::Rejected(kind) => {
-            return Err(runtime.abort_rejected_apply(kind, LnbFailureStep::ApplyBackend));
+            return Err(LnbCompletionFailure::Failed(
+                runtime.abort_rejected_apply(kind, LnbFailureStep::ApplyBackend),
+            ));
         }
         LnbBackendApplyOutcome::Indeterminate(kind) => {
-            return Err(
-                runtime.quarantine_indeterminate_backend(kind, LnbFailureStep::ApplyBackend)
-            );
+            return Err(LnbCompletionFailure::Failed(
+                runtime.quarantine_indeterminate_backend(kind, LnbFailureStep::ApplyBackend),
+            ));
         }
     }
     runtime.commit_successful_apply(
@@ -269,7 +277,8 @@ impl LnbApplyTxn {
         if backend_result != LnbBackendApplyOutcome::Applied {
             return LnbApplyOutcome {
                 steps: self.steps,
-                result: finish_lnb_state_apply(runtime, prepared, backend_result),
+                result: finish_lnb_state_apply(runtime, prepared, backend_result)
+                    .map_err(LnbCompletionFailure::into_failure),
             };
         }
 
@@ -277,7 +286,7 @@ impl LnbApplyTxn {
         if let Err(record) = finish_lnb_state_apply(runtime, prepared, backend_result) {
             return LnbApplyOutcome {
                 steps: self.steps,
-                result: Err(record),
+                result: Err(record.into_failure()),
             };
         }
 
@@ -389,6 +398,7 @@ mod tests {
                     prepare_lnb_state_apply(&mut runtime, candidate).and_then(|prepared| {
                         let outcome = backend.apply_lnb_state(1, candidate);
                         finish_lnb_state_apply(&mut runtime, prepared, outcome)
+                            .map_err(LnbCompletionFailure::into_failure)
                     })
                 } else {
                     apply_lnb_state_with_txn(&mut runtime, &mut backend, candidate).result
@@ -461,8 +471,65 @@ mod tests {
         assert_eq!(runtime.state(), LnbRuntimeState::Applying);
         assert!(runtime.last_failure().is_none());
         assert_eq!(
-            finish_lnb_state_apply(&mut runtime, pending, LnbBackendApplyOutcome::Applied),
-            Ok(target)
+            finish_lnb_state_apply(&mut runtime, pending, LnbBackendApplyOutcome::Applied).unwrap(),
+            target
+        );
+    }
+
+    #[test]
+    fn standalone_completion_returns_foreign_standalone_or_rail_receipt_to_issuer() {
+        use crate::LnbRailRegistry;
+        use maleicacid_tuner_hal2_common::LnbRuntimeId;
+        let id = LnbRuntimeId(1);
+        let target = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let mut a = LnbRuntime::new(id.0);
+        let mut b = LnbRuntime::new(id.0);
+        let a_ticket = prepare_lnb_state_apply(&mut a, target).unwrap();
+        let b_ticket = prepare_lnb_state_apply(&mut b, target).unwrap();
+        let LnbCompletionFailure::Rejected {
+            failure,
+            prepared,
+            outcome,
+        } = finish_lnb_state_apply(&mut b, a_ticket, LnbBackendApplyOutcome::Applied).unwrap_err()
+        else {
+            panic!("foreign standalone ticket must be returned")
+        };
+        assert_eq!(failure.step, LnbFailureStep::ValidateState);
+        assert_eq!(outcome, LnbBackendApplyOutcome::Applied);
+        assert_eq!(b.state(), LnbRuntimeState::Applying);
+        assert_eq!(b.generation(), 0);
+        assert_eq!(
+            finish_lnb_state_apply(&mut a, prepared, outcome).unwrap(),
+            target
+        );
+
+        let mut rail = LnbRailRegistry::default();
+        assert!(rail.register_endpoint(id, "rail".into()));
+        let rail_ticket = rail.prepare_state_apply(id, target, true).unwrap();
+        let LnbCompletionFailure::Rejected {
+            failure,
+            prepared,
+            outcome,
+        } = finish_lnb_state_apply(&mut b, rail_ticket, LnbBackendApplyOutcome::Applied)
+            .unwrap_err()
+        else {
+            panic!("foreign rail ticket must be returned")
+        };
+        assert_eq!(failure.step, LnbFailureStep::ValidateState);
+        assert_eq!(outcome, LnbBackendApplyOutcome::Applied);
+        assert_eq!(b.state(), LnbRuntimeState::Applying);
+        assert_eq!(b.generation(), 0);
+        assert_eq!(
+            rail.finish_state_apply(id, prepared, outcome).unwrap(),
+            target
+        );
+        assert_eq!(rail.runtime(id).unwrap().state(), LnbRuntimeState::Open);
+        assert_eq!(
+            finish_lnb_state_apply(&mut b, b_ticket, LnbBackendApplyOutcome::Applied).unwrap(),
+            target
         );
     }
 
