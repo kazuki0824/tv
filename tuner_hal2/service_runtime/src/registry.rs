@@ -947,10 +947,7 @@ impl RuntimeRegistry {
     }
 
     pub(crate) fn lnb_has_fixed_power_demand(&self, id: LnbRuntimeId) -> bool {
-        self.lnb_registry
-            .rails
-            .fixed_power_lease_count(id)
-            .is_some_and(|count| count != 0)
+        self.lnb_registry.rails.rail_has_fixed_power_demand(id)
     }
 
     /// 物理OFFで給電が失われる全nodeのbackend FDの寿命を照会する。
