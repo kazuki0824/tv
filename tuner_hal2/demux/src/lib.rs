@@ -142,6 +142,13 @@ mod tests {
         ]
     }
 
+    fn video_sequence_pes(pts: u64) -> Vec<u8> {
+        let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
+        pes.extend_from_slice(&pts_field(pts));
+        pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+        pes
+    }
+
     fn adts_aac_lc_frame_48khz(body_len: usize) -> Vec<u8> {
         let frame_len = 9 + body_len;
         let mut frame = vec![0u8; frame_len];
@@ -5403,9 +5410,7 @@ mod tests {
                         connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
                     }
                     start_record_test_playback(&mut demux, dvr_id);
-                    let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
-                    pes.extend_from_slice(&pts_field(90_000));
-                    pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+                    let pes = video_sequence_pes(90_000);
                     let first = exact_pes_ts(0x100, 0, true, false, &pes[..split]);
                     let tail = exact_pes_ts(0x100, 1, false, false, &pes[split..]);
                     // Record側のflush後、初回commitで解析状態とoriginを再構成する。
@@ -6560,9 +6565,7 @@ mod tests {
                             (Some(90_000), Some(90_100)),
                         ] {
                             let packet = |cc, pts, tsc: u8, pcr| {
-                                let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
-                                pes.extend_from_slice(&pts_field(pts));
-                                pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+                                let pes = video_sequence_pes(pts);
                                 let mut ts = record_output_test_ts(cc, &pes, pcr);
                                 ts[3] |= tsc << 6;
                                 ts
@@ -6769,17 +6772,11 @@ mod tests {
         pending.push(0x8e);
         pending.extend_from_slice(&[0x55; 15]);
         pending.extend_from_slice(&[0, 0]);
-        let ordinary_pes = |pts| {
-            let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
-            pes.extend_from_slice(&pts_field(pts));
-            pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
-            pes
-        };
         [
             exact_pes_ts(0x100, 4, true, false, &pending),
-            exact_pes_ts(0x100, 5, true, false, &ordinary_pes(96_006)),
-            exact_pes_ts(0x100, 6, true, false, &ordinary_pes(102_012)),
-            exact_pes_ts(0x100, 7, true, false, &ordinary_pes(108_018)),
+            exact_pes_ts(0x100, 5, true, false, &video_sequence_pes(96_006)),
+            exact_pes_ts(0x100, 6, true, false, &video_sequence_pes(102_012)),
+            exact_pes_ts(0x100, 7, true, false, &video_sequence_pes(108_018)),
         ]
     }
 
@@ -7223,9 +7220,7 @@ mod tests {
 
     #[test]
     fn record_output_boundary_discards_unfinished_start_code() {
-        let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
-        pes.extend_from_slice(&pts_field(90_000));
-        pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+        let pes = video_sequence_pes(90_000);
         let first = exact_pes_ts(0x100, 4, true, false, &pes[..16]);
         let tail = exact_pes_ts(0x100, 5, false, false, &pes[16..]);
         let next = exact_pes_ts(0x100, 6, true, false, &pes);
@@ -7648,9 +7643,7 @@ mod tests {
 
     #[test]
     fn record_continuation_retransmission_preserves_partial_pts_and_start_code() {
-        let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
-        pes.extend_from_slice(&pts_field(90_000));
-        pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+        let pes = video_sequence_pes(90_000);
         let mut next_pes = vec![0, 0, 1, 0xe0, 0, 9, 0x80, 0x80, 5];
         next_pes.extend_from_slice(&pts_field(45_000));
         next_pes.push(0x55);
@@ -9509,9 +9502,7 @@ mod tests {
     fn private_data_lookahead_ends_at_own_pes_boundary() {
         let origin = TsInputOrigin::frontend(1);
         let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
-        let mut next = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
-        next.extend_from_slice(&pts_field(90_000));
-        next.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+        let next = video_sequence_pes(90_000);
         for (unbounded, interrupted) in [(false, false), (false, true), (true, false)] {
             for first_body in [&[][..], &[0][..]] {
                 for prior in [false, true] {
@@ -9625,9 +9616,7 @@ mod tests {
     #[test]
     fn clear_pes_index_survives_scrambled_next_start() {
         let origin = TsInputOrigin::frontend(1);
-        let mut next = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
-        next.extend_from_slice(&pts_field(90_000));
-        next.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+        let next = video_sequence_pes(90_000);
         for unbounded in [false, true] {
             for last_private_byte in [0, 0x55] {
                 for scrambling in [0, 2, 3] {
@@ -11413,9 +11402,7 @@ mod tests {
                             }
                             demux.start_filter_runtime(76).unwrap();
                         }
-                        let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
-                        pes.extend_from_slice(&pts_field(90_000));
-                        pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
+                        let pes = video_sequence_pes(90_000);
                         let split = 16;
                         let first = exact_pes_ts(0x100, 0, true, false, &pes[..split]);
                         let last = exact_pes_ts(0x100, 1, false, false, &pes[split..]);
