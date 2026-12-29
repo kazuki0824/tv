@@ -157,9 +157,7 @@ impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
                         class: LnbBackendFailureClass::Indeterminate,
                         error,
                     });
-                    return LnbBackendApplyOutcome::Indeterminate(
-                        LnbFailureKind::BackendApplyFailed,
-                    );
+                    return LnbBackendApplyOutcome::Indeterminate;
                 }
             }
         }
@@ -290,8 +288,7 @@ mod tests {
                         voltage: LnbVoltage::Voltage15V,
                         ..LnbElectricalState::safe()
                     };
-                    let failed =
-                        LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed);
+                    let failed = LnbBackendApplyOutcome::Indeterminate;
                     // 確定済みかつ保持中のFDだけを再利用する。/dev/nullへの電圧ioctlは失敗する。
                     assert_eq!(
                         adapter.apply_lnb_state(id.0, nonzero),
@@ -348,9 +345,7 @@ mod tests {
                                 if same_retained {
                                     LnbBackendApplyOutcome::Applied
                                 } else {
-                                    LnbBackendApplyOutcome::Indeterminate(
-                                        LnbFailureKind::BackendApplyFailed,
-                                    )
+                                    LnbBackendApplyOutcome::Indeterminate
                                 }
                             );
                             assert_eq!(

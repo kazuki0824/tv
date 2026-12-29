@@ -182,10 +182,8 @@ pub(crate) fn finish_lnb_close(
         LnbBackendApplyOutcome::Rejected(kind) => {
             return Err(runtime.record_failure(kind, LnbFailureStep::ApplyBackend));
         }
-        LnbBackendApplyOutcome::Indeterminate(kind) => {
-            return Err(
-                runtime.quarantine_indeterminate_backend(kind, LnbFailureStep::ApplyBackend)
-            );
+        LnbBackendApplyOutcome::Indeterminate => {
+            return Err(runtime.quarantine_indeterminate_backend(LnbFailureStep::ApplyBackend));
         }
     }
     if prepared.logical_close {
@@ -523,7 +521,7 @@ mod tests {
                 .is_ok()
         );
         assert!(runtime.last_committed_backend_state_is_safe());
-        backend.outcome = LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed);
+        backend.outcome = LnbBackendApplyOutcome::Indeterminate;
         assert!(
             close_lnb_lifecycle(&mut runtime, &mut backend, LnbLifecycleReason::PublicClose)
                 .result

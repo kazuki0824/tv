@@ -1583,7 +1583,7 @@ mod fixed_power_begin_tests {
     fn failed_fresh_fixed_power_begin_does_not_leave_a_phantom_shared_demand() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::{LnbFailureKind, LnbLifecycleReason};
+        use maleicacid_tuner_hal2_lnb::LnbLifecycleReason;
         use std::sync::{Arc, Mutex};
 
         for profile in [
@@ -1617,11 +1617,7 @@ mod fixed_power_begin_tests {
                         .unwrap();
                     assert!(service
                         .lnb_control_txn()
-                        .finish(
-                            apply.complete_for_test(LnbBackendApplyOutcome::Indeterminate(
-                                LnbFailureKind::BackendApplyFailed
-                            ))
-                        )
+                        .finish(apply.complete_for_test(LnbBackendApplyOutcome::Indeterminate))
                         .is_err());
                 }
                 let snapshot = |service: &TunerServiceRuntime, id| {
@@ -2054,7 +2050,7 @@ mod fixed_power_begin_tests {
         for outcome in [
             LnbBackendApplyOutcome::Applied,
             LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
-            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate,
         ] {
             let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
             let registry = service.registry_mut_for_test();
@@ -2545,11 +2541,9 @@ mod fixed_power_begin_tests {
                     if peer == Peer::Indeterminate {
                         assert!(service
                             .lnb_control_txn()
-                            .finish(prepared.complete_for_test(
-                                LnbBackendApplyOutcome::Indeterminate(
-                                    LnbFailureKind::BackendApplyFailed
-                                )
-                            ))
+                            .finish(
+                                prepared.complete_for_test(LnbBackendApplyOutcome::Indeterminate)
+                            )
                             .is_err());
                     } else {
                         service

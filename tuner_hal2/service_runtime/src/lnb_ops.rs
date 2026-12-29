@@ -1187,7 +1187,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     #[test]
     fn close_does_not_treat_quarantined_safe_registry_snapshot_as_safe_hardware() {
         use crate::frontend_ops::FrontendTuneScanTxn;
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbFailureKind, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
@@ -1205,11 +1205,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .unwrap();
         assert!(runtime
             .registry_mut_for_test()
-            .finish_lnb_state_apply(
-                lnb_id,
-                prepared,
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
-            )
+            .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Indeterminate)
             .is_err());
         assert_eq!(
             runtime
@@ -1716,7 +1712,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbFailureKind};
         for failure in [
             LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
-            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate,
         ] {
             let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
             let frontend_id = FrontendRuntimeId(1);

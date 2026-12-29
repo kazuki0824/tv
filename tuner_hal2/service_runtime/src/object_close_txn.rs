@@ -5205,7 +5205,7 @@ mod frontend_root_reopen_tests {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbFailureKind, LnbRuntimeState};
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState};
         use std::sync::{Arc, Mutex};
 
         for (owner_loss, prior_public_with_fixed) in
@@ -5253,11 +5253,7 @@ mod frontend_root_reopen_tests {
                 .unwrap();
             assert!(service
                 .lnb_control_txn()
-                .finish(
-                    prepared.complete_for_test(LnbBackendApplyOutcome::Indeterminate(
-                        LnbFailureKind::BackendApplyFailed
-                    ))
-                )
+                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Indeterminate))
                 .is_err());
             let original = service
                 .registry()
@@ -7084,11 +7080,10 @@ mod frontend_root_reopen_tests {
                                 .lock()
                                 .unwrap()
                                 .lnb_control_txn()
-                                .finish(prepared.complete_for_test(
-                                    LnbBackendApplyOutcome::Indeterminate(
-                                        LnbFailureKind::BackendApplyFailed
-                                    )
-                                ))
+                                .finish(
+                                    prepared
+                                        .complete_for_test(LnbBackendApplyOutcome::Indeterminate)
+                                )
                                 .is_err());
                             assert_unconfirmed();
                             close(&mut shared.lock().unwrap(), 1);

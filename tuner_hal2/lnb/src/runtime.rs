@@ -14,11 +14,16 @@ pub enum LnbRuntimeState {
 
 /// backend operation 1回分の型付き結果。
 /// `Rejected`は物理stateが変化しなかったことを証明するが、`Indeterminate`は証明しない。
+/// `Indeterminate`の失敗分類はBackendApplyFailedに固定し、操作境界が失敗stepを記録する。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbFailureKind};
+/// let _ = LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::InvalidState);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LnbBackendApplyOutcome {
     Applied,
     Rejected(LnbFailureKind),
-    Indeterminate(LnbFailureKind),
+    Indeterminate,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -291,10 +296,9 @@ impl LnbRuntime {
 
     pub(crate) fn quarantine_indeterminate_backend(
         &mut self,
-        kind: LnbFailureKind,
         step: LnbFailureStep,
     ) -> LnbFailureRecord {
-        self.quarantine(kind, step)
+        self.quarantine(LnbFailureKind::BackendApplyFailed, step)
     }
 
     fn is_indeterminate_backend_failure(record: &LnbFailureRecord) -> bool {
@@ -472,13 +476,13 @@ impl LnbRuntime {
                     ..restored
                 })
             }
-            LnbBackendApplyOutcome::Rejected(kind)
-            | LnbBackendApplyOutcome::Indeterminate(kind) => {
-                Some(if original.kind == LnbFailureKind::DropWithoutClose {
-                    self.quarantine(kind, LnbFailureStep::ApplyBackend)
-                } else {
-                    self.quarantine(original.kind, original.step)
-                })
+            LnbBackendApplyOutcome::Indeterminate
+                if original.kind == LnbFailureKind::DropWithoutClose =>
+            {
+                Some(self.quarantine_indeterminate_backend(LnbFailureStep::ApplyBackend))
+            }
+            LnbBackendApplyOutcome::Rejected(_) | LnbBackendApplyOutcome::Indeterminate => {
+                Some(self.quarantine(original.kind, original.step))
             }
         }
     }
@@ -535,6 +539,24 @@ mod tests {
         let oversized = vec![0_u8; LnbDiseqcMessage::MAX_LEN + 1];
         let oversized = LnbDiseqcMessage::new(7, &oversized).unwrap_err();
         assert_eq!(oversized.kind, LnbFailureKind::DiseqcInvalidMessage);
+    }
+
+    #[test]
+    fn unrelated_generation_quarantine_is_not_backend_off_recovery() {
+        let mut runtime = LnbRuntime::new(1);
+        let failure = runtime.quarantine_generation_overflow();
+        assert_eq!(failure.kind, LnbFailureKind::GenerationOverflow);
+        assert_eq!(failure.step, LnbFailureStep::AdvanceGeneration);
+        assert!(!runtime.can_take_fixed_power_lease());
+        assert!(runtime.begin_fixed_power_off_recovery().is_err());
+        for reason in [
+            LnbLifecycleReason::PublicClose,
+            LnbLifecycleReason::OwnerLoss,
+        ] {
+            assert!(runtime.begin_close(reason, false, false).is_err());
+        }
+        assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
+        assert_eq!(runtime.last_failure(), Some(&failure));
     }
 
     #[test]

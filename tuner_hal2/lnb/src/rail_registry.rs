@@ -565,7 +565,7 @@ impl LnbRailRegistry {
             }
             Err(LnbCompletionFailure::Failed(failure))
                 if failure.step != LnbFailureStep::ValidateState
-                    && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_)) =>
+                    && matches!(outcome, LnbBackendApplyOutcome::Indeterminate) =>
             {
                 *voltage = CommittedRailVoltage::Unknown
             }
@@ -746,7 +746,7 @@ impl LnbRailRegistry {
                 Ok(()) => *voltage = CommittedRailVoltage::Applied(crate::LnbVoltage::None),
                 Err(failure)
                     if failure.step != LnbFailureStep::ValidateState
-                        && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_)) =>
+                        && matches!(outcome, LnbBackendApplyOutcome::Indeterminate) =>
                 {
                     *voltage = CommittedRailVoltage::Unknown
                 }
@@ -875,7 +875,7 @@ impl LnbRailRegistry {
                     step: LnbFailureStep::SendDiseqc,
                 }))
             }
-            LnbBackendApplyOutcome::Indeterminate(kind) => {
+            LnbBackendApplyOutcome::Indeterminate => {
                 let Some(voltage) = self
                     .physical_keys
                     .get(&id)
@@ -884,8 +884,7 @@ impl LnbRailRegistry {
                     return Err(rejected(prepared));
                 };
                 *voltage = CommittedRailVoltage::Unknown;
-                let failure =
-                    runtime.quarantine_indeterminate_backend(kind, LnbFailureStep::SendDiseqc);
+                let failure = runtime.quarantine_indeterminate_backend(LnbFailureStep::SendDiseqc);
                 self.invalidate_rail_acquisitions(id);
                 Err(LnbCompletionFailure::Failed(failure))
             }
@@ -1459,11 +1458,7 @@ mod tests {
             .prepare_state_apply(LNB_2, LnbElectricalState::safe(), true)
             .unwrap();
         assert!(rails
-            .finish_state_apply(
-                LNB_2,
-                apply,
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
-            )
+            .finish_state_apply(LNB_2, apply, LnbBackendApplyOutcome::Indeterminate)
             .is_err());
         let acquisition = rails
             .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
@@ -1472,11 +1467,7 @@ mod tests {
         rails.rollback_fixed_power_acquisition(acquisition).unwrap();
         let diseqc = rails.prepare_diseqc(LNB_3).unwrap();
         assert!(rails
-            .finish_diseqc(
-                LNB_3,
-                diseqc,
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
-            )
+            .finish_diseqc(LNB_3, diseqc, LnbBackendApplyOutcome::Indeterminate)
             .is_err());
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(3), LNB_3)
@@ -2095,14 +2086,8 @@ mod tests {
             ),
             (false, LnbBackendApplyOutcome::Applied),
             (true, LnbBackendApplyOutcome::Applied),
-            (
-                false,
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
-            ),
-            (
-                true,
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
-            ),
+            (false, LnbBackendApplyOutcome::Indeterminate),
+            (true, LnbBackendApplyOutcome::Indeterminate),
         ] {
             for (drop_before, settle_begin) in
                 [(false, false), (false, true), (true, false), (true, true)]
@@ -2121,7 +2106,7 @@ mod tests {
                         .unwrap()
                         .unwrap();
                     let peer_must_off =
-                        same_rail && matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_));
+                        same_rail && matches!(outcome, LnbBackendApplyOutcome::Indeterminate);
                     match outcome {
                         LnbBackendApplyOutcome::Applied => {
                             assert_eq!(
@@ -2357,9 +2342,7 @@ mod tests {
                     LnbFailureKind::BackendApplyFailed,
                 )),
                 Some(LnbBackendApplyOutcome::Applied),
-                Some(LnbBackendApplyOutcome::Indeterminate(
-                    LnbFailureKind::BackendApplyFailed,
-                )),
+                Some(LnbBackendApplyOutcome::Indeterminate),
             ] {
                 let mut rails = LnbRailRegistry::default();
                 assert!(rails.register_endpoint(LNB_1, "rail".into()));
@@ -2469,9 +2452,7 @@ mod tests {
                     LnbFailureKind::BackendApplyFailed,
                 )),
                 Some(LnbBackendApplyOutcome::Applied),
-                Some(LnbBackendApplyOutcome::Indeterminate(
-                    LnbFailureKind::BackendApplyFailed,
-                )),
+                Some(LnbBackendApplyOutcome::Indeterminate),
             ] {
                 let mut rails = LnbRailRegistry::default();
                 assert!(rails.register_endpoint(LNB_1, "rail".into()));
@@ -2531,7 +2512,7 @@ mod tests {
                         assert_eq!(rails.runtime(LNB_1).unwrap().state(), LnbRuntimeState::Open);
                         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(1)), Some(LNB_1));
                     }
-                    Some(LnbBackendApplyOutcome::Indeterminate(_)) => {
+                    Some(LnbBackendApplyOutcome::Indeterminate) => {
                         assert!(rollback.is_err());
                         assert_eq!(
                             rails.runtime(LNB_1).unwrap().state(),
@@ -2599,7 +2580,7 @@ mod tests {
             let outcome = if rejected {
                 LnbBackendApplyOutcome::Rejected(failure)
             } else {
-                LnbBackendApplyOutcome::Indeterminate(failure)
+                LnbBackendApplyOutcome::Indeterminate
             };
             assert!(rails.finish_state_apply(LNB_1, off, outcome).is_err());
             assert_eq!(rails.fixed_power_lnb(frontend), Some(lnb));
@@ -2644,7 +2625,7 @@ mod tests {
         for expected in [
             LnbBackendApplyOutcome::Applied,
             LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
-            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate,
         ] {
             let mut first = LnbRailRegistry::default();
             let mut second = LnbRailRegistry::default();
@@ -2694,9 +2675,9 @@ mod tests {
                         Some(LnbVoltage::Voltage15V),
                     )
                 }
-                LnbBackendApplyOutcome::Indeterminate(kind) => {
+                LnbBackendApplyOutcome::Indeterminate => {
                     assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
-                        if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                        if failure.kind == LnbFailureKind::BackendApplyFailed && failure.step == LnbFailureStep::ApplyBackend));
                     (LnbRuntimeState::Quarantined, Some(lnb), None)
                 }
             };
@@ -2775,11 +2756,7 @@ mod tests {
             .prepare_fixed_power_off(LNB_2, FrontendRuntimeId(2))
             .unwrap();
         assert!(rails
-            .finish_state_apply(
-                LNB_2,
-                prepared,
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
-            )
+            .finish_state_apply(LNB_2, prepared, LnbBackendApplyOutcome::Indeterminate)
             .is_err());
         assert_voltage(&rails, None);
         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(2)), Some(LNB_2));
@@ -2799,11 +2776,7 @@ mod tests {
             .unwrap();
         assert!(close.requires_backend_io());
         assert!(rails
-            .finish_close(
-                LNB_2,
-                close,
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
-            )
+            .finish_close(LNB_2, close, LnbBackendApplyOutcome::Indeterminate)
             .is_err());
         assert_voltage(&rails, None);
         let close = rails
@@ -2859,9 +2832,7 @@ mod tests {
                                     .finish_state_apply(
                                         LNB_1,
                                         p,
-                                        LnbBackendApplyOutcome::Indeterminate(
-                                            LnbFailureKind::BackendApplyFailed
-                                        )
+                                        LnbBackendApplyOutcome::Indeterminate
                                     )
                                     .is_err());
                             }
@@ -3194,9 +3165,7 @@ mod tests {
                                 .finish_close(
                                     LnbRuntimeId(id),
                                     prepared,
-                                    LnbBackendApplyOutcome::Indeterminate(
-                                        LnbFailureKind::BackendApplyFailed
-                                    )
+                                    LnbBackendApplyOutcome::Indeterminate
                                 )
                                 .is_err());
                             assert_eq!(
@@ -3277,11 +3246,7 @@ mod tests {
                 let target = rails.runtime(LNB_1).unwrap().backend_committed_state();
                 let unknown = rails.prepare_state_apply(LNB_1, target, true).unwrap();
                 assert!(rails
-                    .finish_state_apply(
-                        LNB_1,
-                        unknown,
-                        LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
-                    )
+                    .finish_state_apply(LNB_1, unknown, LnbBackendApplyOutcome::Indeterminate)
                     .is_err());
                 for id in [1, 2] {
                     if dropped & (1 << (id - 1)) != 0 {
@@ -3311,11 +3276,7 @@ mod tests {
                 let recovery = rails.prepare_close(LNB_1, reason(1)).unwrap();
                 assert!(recovery.requires_backend_io());
                 assert!(rails
-                    .finish_close(
-                        LNB_1,
-                        recovery,
-                        LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed)
-                    )
+                    .finish_close(LNB_1, recovery, LnbBackendApplyOutcome::Indeterminate)
                     .is_err());
                 assert_eq!(
                     rails.runtime(LNB_1).unwrap().last_failure().unwrap().kind,
@@ -3405,10 +3366,7 @@ mod tests {
                 true,
                 LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
             ),
-            (
-                true,
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
-            ),
+            (true, LnbBackendApplyOutcome::Indeterminate),
         ] {
             let mut sole = LnbRailRegistry::default();
             assert!(sole.register_endpoint(LNB_1, "rail".into()));
@@ -3509,9 +3467,9 @@ mod tests {
                         Some(LnbVoltage::Voltage15V),
                     )
                 }
-                LnbBackendApplyOutcome::Indeterminate(kind) => {
+                LnbBackendApplyOutcome::Indeterminate => {
                     assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
-                        if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                        if failure.kind == LnbFailureKind::BackendApplyFailed && failure.step == LnbFailureStep::ApplyBackend));
                     (
                         LnbRuntimeState::Quarantined,
                         None,
@@ -3595,7 +3553,7 @@ mod tests {
             [
                 LnbBackendApplyOutcome::Applied,
                 LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+                LnbBackendApplyOutcome::Indeterminate,
             ]
             .into_iter()
             .map(move |outcome| (foreign_11v, outcome))
@@ -3697,9 +3655,9 @@ mod tests {
                         LnbVoltage::Voltage15V,
                     )
                 }
-                LnbBackendApplyOutcome::Indeterminate(kind) => {
+                LnbBackendApplyOutcome::Indeterminate => {
                     assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
-                    if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                    if failure.kind == LnbFailureKind::BackendApplyFailed && failure.step == LnbFailureStep::ApplyBackend));
                     (LnbRuntimeState::Quarantined, None, LnbVoltage::Voltage15V)
                 }
             };
@@ -3755,7 +3713,7 @@ mod tests {
             for outcome in [
                 LnbBackendApplyOutcome::Applied,
                 LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+                LnbBackendApplyOutcome::Indeterminate,
             ] {
                 let mut rails = LnbRailRegistry::default();
                 assert!(rails.register_endpoint(LNB_1, "rail".into()));
@@ -3789,7 +3747,7 @@ mod tests {
                     rails.finish_diseqc(LNB_1, pending, outcome).is_ok(),
                     outcome == LnbBackendApplyOutcome::Applied
                 );
-                let unknown = matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_));
+                let unknown = matches!(outcome, LnbBackendApplyOutcome::Indeterminate);
                 assert_eq!(
                     rails.rail_committed_voltage(LNB_1),
                     (!unknown).then_some(LnbVoltage::Voltage15V)
@@ -3880,7 +3838,7 @@ mod tests {
                                     .finish_diseqc(
                                         id,
                                         command,
-                                        LnbBackendApplyOutcome::Indeterminate(failure),
+                                        LnbBackendApplyOutcome::Indeterminate,
                                     )
                                     .unwrap_err()
                                     .into_failure()
@@ -3890,7 +3848,7 @@ mod tests {
                                     .finish_state_apply(
                                         id,
                                         apply,
-                                        LnbBackendApplyOutcome::Indeterminate(failure),
+                                        LnbBackendApplyOutcome::Indeterminate,
                                     )
                                     .unwrap_err()
                                     .into_failure()
@@ -3965,7 +3923,7 @@ mod tests {
                             };
                             for outcome in [
                                 LnbBackendApplyOutcome::Rejected(failure),
-                                LnbBackendApplyOutcome::Indeterminate(failure),
+                                LnbBackendApplyOutcome::Indeterminate,
                                 LnbBackendApplyOutcome::Applied,
                             ] {
                                 let result = if fixed {
@@ -4059,6 +4017,160 @@ mod tests {
     }
 
     #[test]
+    fn indeterminate_outcome_has_canonical_failure_for_every_final_recovery() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Operation {
+            Reapply,
+            Diseqc,
+            Off,
+        }
+        for operation in [Operation::Reapply, Operation::Diseqc, Operation::Off] {
+            for fixed in [false, true] {
+                for dropped in [false, true] {
+                    for outcome in [
+                        LnbBackendApplyOutcome::Rejected(LnbFailureKind::InvalidState),
+                        LnbBackendApplyOutcome::Indeterminate,
+                    ] {
+                        let mut rails = LnbRailRegistry::default();
+                        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                        assert!(rails.register_endpoint(LNB_2, "rail".into()));
+                        assert!(rails.register_endpoint(LNB_3, "other".into()));
+                        let frontend = FrontendRuntimeId(1);
+                        if fixed {
+                            rails.retain_fixed_power_lease(frontend, LNB_1).unwrap();
+                            apply_internal_15v(&mut rails, 1);
+                        } else {
+                            request_15v(&mut rails, 1);
+                        }
+                        request_15v(&mut rails, 3);
+                        let reason = if dropped {
+                            LnbLifecycleReason::OwnerLoss
+                        } else {
+                            LnbLifecycleReason::PublicClose
+                        };
+                        if dropped && operation == Operation::Off {
+                            rails.record_drop_leak(LNB_1).unwrap();
+                        }
+                        let finish_off = |rails: &mut LnbRailRegistry, outcome| {
+                            if fixed {
+                                assert_eq!(
+                                    rails.release_fixed_power_lease(frontend).unwrap(),
+                                    FixedPowerLeaseRelease::RequiresOff(LNB_1)
+                                );
+                                let off = rails.prepare_fixed_power_off(LNB_1, frontend).unwrap();
+                                assert_eq!(off.target_state(), LnbElectricalState::safe());
+                                rails
+                                    .finish_state_apply(LNB_1, off, outcome)
+                                    .map(|_| ())
+                                    .map_err(LnbCompletionFailure::into_failure)
+                            } else {
+                                let close = rails.prepare_close(LNB_1, reason).unwrap();
+                                assert!(close.requires_backend_io());
+                                rails
+                                    .finish_close(LNB_1, close, outcome)
+                                    .map_err(LnbCompletionFailure::into_failure)
+                            }
+                        };
+                        let failure = match operation {
+                            Operation::Reapply => {
+                                let apply =
+                                    rails.prepare_state_apply(LNB_1, POWER_15V, !fixed).unwrap();
+                                rails
+                                    .finish_state_apply(LNB_1, apply, outcome)
+                                    .unwrap_err()
+                                    .into_failure()
+                            }
+                            Operation::Diseqc => {
+                                let command = rails.prepare_diseqc(LNB_1).unwrap();
+                                rails
+                                    .finish_diseqc(LNB_1, command, outcome)
+                                    .unwrap_err()
+                                    .into_failure()
+                            }
+                            Operation::Off => finish_off(&mut rails, outcome).unwrap_err(),
+                        };
+                        let unknown = outcome == LnbBackendApplyOutcome::Indeterminate;
+                        assert_eq!(
+                            failure.kind,
+                            if unknown {
+                                LnbFailureKind::BackendApplyFailed
+                            } else {
+                                LnbFailureKind::InvalidState
+                            }
+                        );
+                        assert_eq!(
+                            failure.step,
+                            if operation == Operation::Diseqc {
+                                LnbFailureStep::SendDiseqc
+                            } else {
+                                LnbFailureStep::ApplyBackend
+                            }
+                        );
+                        assert_eq!(
+                            rails.rail_committed_voltage(LNB_1),
+                            (!unknown).then_some(LnbVoltage::Voltage15V)
+                        );
+                        assert_eq!(
+                            rails.rail_committed_voltage(LNB_2),
+                            (!unknown).then_some(LnbVoltage::Voltage15V)
+                        );
+                        assert_eq!(
+                            rails.rail_committed_voltage(LNB_3),
+                            Some(LnbVoltage::Voltage15V)
+                        );
+                        assert_eq!(
+                            rails.runtime(LNB_1).unwrap().public_voltage_demand(),
+                            (!fixed).then_some(LnbVoltage::Voltage15V)
+                        );
+                        assert_eq!(rails.fixed_power_lnb(frontend), fixed.then_some(LNB_1));
+                        if unknown {
+                            assert_eq!(
+                                rails.runtime(LNB_1).unwrap().state(),
+                                LnbRuntimeState::Quarantined
+                            );
+                            assert!(rails.prepare_diseqc(LNB_2).is_err());
+                        } else if !dropped {
+                            assert_ne!(
+                                rails.runtime(LNB_1).unwrap().state(),
+                                LnbRuntimeState::Quarantined
+                            );
+                            assert!(rails.validate_diseqc(LNB_2).is_ok());
+                        }
+                        let other = rails.prepare_diseqc(LNB_3).unwrap();
+                        rails
+                            .finish_diseqc(LNB_3, other, LnbBackendApplyOutcome::Applied)
+                            .unwrap();
+                        if dropped && operation != Operation::Off {
+                            rails.record_drop_leak(LNB_1).unwrap();
+                        }
+                        let retry = finish_off(&mut rails, LnbBackendApplyOutcome::Indeterminate)
+                            .unwrap_err();
+                        assert_eq!(retry.kind, LnbFailureKind::BackendApplyFailed);
+                        assert_eq!(
+                            retry.step,
+                            if unknown {
+                                failure.step
+                            } else {
+                                LnbFailureStep::ApplyBackend
+                            }
+                        );
+                        assert_eq!(rails.rail_committed_voltage(LNB_1), None);
+                        finish_off(&mut rails, LnbBackendApplyOutcome::Applied).unwrap();
+                        assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
+                        assert_eq!(
+                            rails.rail_committed_voltage(LNB_3),
+                            Some(LnbVoltage::Voltage15V)
+                        );
+                        assert_eq!(rails.fixed_power_lnb(frontend), None);
+                        assert_eq!(rails.runtime(LNB_1).unwrap().public_voltage_demand(), None);
+                        assert!(rails.validate_diseqc(LNB_2).is_ok());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stale_diseqc_receipt_after_registry_reset_cannot_change_new_rail_voltage() {
         let mut rails = LnbRailRegistry::default();
         assert!(rails.register_endpoint(LNB_1, "rail".into()));
@@ -4069,11 +4181,7 @@ mod tests {
         request_15v(&mut rails, 2);
         let current = rails.prepare_diseqc(LNB_1).unwrap();
         let error = rails
-            .finish_diseqc(
-                LNB_1,
-                old,
-                LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
-            )
+            .finish_diseqc(LNB_1, old, LnbBackendApplyOutcome::Indeterminate)
             .unwrap_err();
         assert_eq!(error.into_failure().step, LnbFailureStep::ValidateState);
         assert_eq!(
@@ -4095,7 +4203,7 @@ mod tests {
         for expected in [
             LnbBackendApplyOutcome::Applied,
             LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
-            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate,
         ] {
             let mut first = LnbRailRegistry::default();
             let mut second = LnbRailRegistry::default();
@@ -4133,9 +4241,9 @@ mod tests {
                         if failure.kind == kind && failure.step == LnbFailureStep::SendDiseqc));
                     (LnbRuntimeState::Open, Some(LnbVoltage::Voltage15V))
                 }
-                LnbBackendApplyOutcome::Indeterminate(kind) => {
+                LnbBackendApplyOutcome::Indeterminate => {
                     assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
-                        if failure.kind == kind && failure.step == LnbFailureStep::SendDiseqc));
+                        if failure.kind == LnbFailureKind::BackendApplyFailed && failure.step == LnbFailureStep::SendDiseqc));
                     (LnbRuntimeState::Quarantined, None)
                 }
             };
@@ -4353,13 +4461,7 @@ mod tests {
                             .prepare_state_apply(LNB_2, LnbElectricalState::safe(), true)
                             .unwrap();
                         assert!(rails
-                            .finish_state_apply(
-                                LNB_2,
-                                off,
-                                LnbBackendApplyOutcome::Indeterminate(
-                                    LnbFailureKind::BackendApplyFailed
-                                )
-                            )
+                            .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Indeterminate)
                             .is_err());
                     }
                 }
@@ -4387,7 +4489,7 @@ mod tests {
         let failure = LnbFailureKind::BackendApplyFailed;
         for outcome in [
             LnbBackendApplyOutcome::Rejected(failure),
-            LnbBackendApplyOutcome::Indeterminate(failure),
+            LnbBackendApplyOutcome::Indeterminate,
         ] {
             for (same_rail, verify_off, uncertain_again) in [
                 (true, false, false),
@@ -4411,7 +4513,7 @@ mod tests {
                 assert_eq!(result.kind, failure);
                 assert_eq!(result.step, LnbFailureStep::ApplyBackend);
                 // 明示拒否で物理結果不明の隔離に変化しない。結果不明後の再拒否は元の隔離を保つ。
-                let unknown = matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_));
+                let unknown = matches!(outcome, LnbBackendApplyOutcome::Indeterminate);
                 let retry = rails.prepare_close(LNB_1, reason).unwrap();
                 assert!(retry.requires_backend_io());
                 assert!(rails
@@ -4431,11 +4533,7 @@ mod tests {
                             .prepare_close(LNB_2, LnbLifecycleReason::PublicClose)
                             .unwrap();
                         assert!(rails
-                            .finish_close(
-                                LNB_2,
-                                off,
-                                LnbBackendApplyOutcome::Indeterminate(failure)
-                            )
+                            .finish_close(LNB_2, off, LnbBackendApplyOutcome::Indeterminate)
                             .is_err());
                     }
                 }
@@ -4460,7 +4558,7 @@ mod tests {
         let failure = LnbFailureKind::BackendApplyFailed;
         for first_outcome in [
             LnbBackendApplyOutcome::Rejected(failure),
-            LnbBackendApplyOutcome::Indeterminate(failure),
+            LnbBackendApplyOutcome::Indeterminate,
         ] {
             let mut rails = LnbRailRegistry::default();
             assert!(rails.register_endpoint(LNB_1, "rail".into()));
@@ -4476,7 +4574,7 @@ mod tests {
                 .into_failure();
             assert_eq!(result.kind, failure);
             assert_eq!(result.step, LnbFailureStep::ApplyBackend);
-            let unknown = matches!(first_outcome, LnbBackendApplyOutcome::Indeterminate(_));
+            let unknown = matches!(first_outcome, LnbBackendApplyOutcome::Indeterminate);
             assert_eq!(rails.runtime(LNB_1).unwrap().has_only_drop_leak(), !unknown);
             assert_eq!(rails.fixed_power_lnb(frontend), Some(LNB_1));
             assert_eq!(

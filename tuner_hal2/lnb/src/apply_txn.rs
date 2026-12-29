@@ -198,9 +198,9 @@ pub fn finish_lnb_state_apply(
                 runtime.abort_rejected_apply(kind, LnbFailureStep::ApplyBackend),
             ));
         }
-        LnbBackendApplyOutcome::Indeterminate(kind) => {
+        LnbBackendApplyOutcome::Indeterminate => {
             return Err(LnbCompletionFailure::Failed(
-                runtime.quarantine_indeterminate_backend(kind, LnbFailureStep::ApplyBackend),
+                runtime.quarantine_indeterminate_backend(LnbFailureStep::ApplyBackend),
             ));
         }
     }
@@ -326,7 +326,7 @@ mod tests {
             state: LnbElectricalState,
         ) -> LnbBackendApplyOutcome {
             if self.fail {
-                return LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed);
+                return LnbBackendApplyOutcome::Indeterminate;
             }
             self.applied.push(state);
             LnbBackendApplyOutcome::Applied
@@ -346,7 +346,7 @@ mod tests {
         use crate::runtime::LnbVoltage;
         for outcome in [
             LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
-            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate,
         ] {
             let mut runtime = LnbRuntime::new(1);
             let target = LnbElectricalState {
@@ -484,7 +484,7 @@ mod tests {
         for expected in [
             LnbBackendApplyOutcome::Applied,
             LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
-            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate,
         ] {
             let mut a = LnbRuntime::new(id.0);
             let mut b = LnbRuntime::new(id.0);
@@ -514,9 +514,9 @@ mod tests {
                         if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
                     (LnbRuntimeState::Open, LnbElectricalState::safe())
                 }
-                LnbBackendApplyOutcome::Indeterminate(kind) => {
+                LnbBackendApplyOutcome::Indeterminate => {
                     assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
-                        if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend));
+                        if failure.kind == LnbFailureKind::BackendApplyFailed && failure.step == LnbFailureStep::ApplyBackend));
                     (LnbRuntimeState::Quarantined, LnbElectricalState::safe())
                 }
             };
@@ -542,10 +542,13 @@ mod tests {
             let result = rail.finish_state_apply(id, prepared, outcome);
             match expected {
                 LnbBackendApplyOutcome::Applied => assert_eq!(result.unwrap(), target),
-                LnbBackendApplyOutcome::Rejected(kind)
-                | LnbBackendApplyOutcome::Indeterminate(kind) => {
+                LnbBackendApplyOutcome::Rejected(kind) => {
                     assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
                         if failure.kind == kind && failure.step == LnbFailureStep::ApplyBackend))
+                }
+                LnbBackendApplyOutcome::Indeterminate => {
+                    assert!(matches!(result, Err(LnbCompletionFailure::Failed(failure))
+                        if failure.kind == LnbFailureKind::BackendApplyFailed && failure.step == LnbFailureStep::ApplyBackend))
                 }
             }
             assert_eq!(rail.runtime(id).unwrap().state(), expected_state);
@@ -556,7 +559,7 @@ mod tests {
             assert_eq!(
                 rail.rail_committed_voltage(id),
                 match expected {
-                    LnbBackendApplyOutcome::Indeterminate(_) => None,
+                    LnbBackendApplyOutcome::Indeterminate => None,
                     _ => Some(expected_electrical.voltage),
                 }
             );
@@ -606,7 +609,7 @@ mod tests {
         let result = finish_lnb_state_apply(
             &mut runtime,
             prepared,
-            LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed),
+            LnbBackendApplyOutcome::Indeterminate,
         );
 
         assert!(result.is_err());
