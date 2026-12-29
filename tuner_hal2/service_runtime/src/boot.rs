@@ -90,8 +90,8 @@ use crate::object_table::{
 };
 use crate::registry::{
     DemuxRuntimeId, DescramblerRuntimeId, DvrRuntimeId, FilterRuntimeId, FrontendRegistryEntry,
-    FrontendRuntimeId, LnbRegistryEntry, LnbRegistryProfile, LnbRuntimeId, RegistryCommitError,
-    RuntimeRegistry, SatellitePowerTopology,
+    FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId, RegistryCommitError, RuntimeRegistry,
+    SatellitePowerTopology,
 };
 use crate::ServiceState;
 use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
@@ -242,38 +242,6 @@ impl LnbIdAllocator {
         self.next = self.next.checked_add(1)?;
         Some(id)
     }
-}
-
-fn default_lnb_entry_for_frontend(
-    entry: &FrontendRegistryEntry,
-    id: LnbRuntimeId,
-) -> Option<LnbRegistryEntry> {
-    let profile = match entry.lnb_profile? {
-        // ExternalOrSharedは衛星frontendへの給電を維持する製品配線上の根拠である。
-        // 呼出し元が制御できるILnb操作の根拠にはならないため、公開LNB endpointを生成しない。
-        LnbRegistryProfile::NoPower => return None,
-        profile => profile,
-    };
-    let name = match entry.backend {
-        FrontendBackendKind::Px4CharDevice => {
-            let dev = entry
-                .device_path
-                .file_name()
-                .and_then(|v| v.to_str())
-                .unwrap_or("unknown");
-            Some(format!("maleicacid-lnb-px4-{dev}"))
-        }
-        FrontendBackendKind::LinuxDvb => {
-            let path = entry.device_path.display().to_string();
-            Some(format!("maleicacid-lnb-{path}"))
-        }
-    };
-    Some(LnbRegistryEntry {
-        id,
-        name,
-        owner_frontend_id: entry.id,
-        profile,
-    })
 }
 
 #[derive(Clone)]
@@ -3853,22 +3821,15 @@ impl TunerServiceRuntime {
                         && px4_path_by_group
                             .get(&capability.exclusive_group_id)
                             .is_some_and(|known_path| known_path != &path);
-                    let satellite_power_is_consistent = match system {
-                        FrontendSystem::IsdbS => {
-                            satellite_power_topology != SatellitePowerTopology::UnknownOrDisabled
-                        }
-                        FrontendSystem::IsdbT => {
-                            satellite_power_topology == SatellitePowerTopology::UnknownOrDisabled
-                        }
-                        FrontendSystem::IsdbS3 | FrontendSystem::DvbS => false,
-                    };
-                    let rail_key_required = matches!(
+                    let entry = FrontendRegistryEntry {
+                        id,
+                        backend,
+                        system,
+                        device_path: path.clone(),
                         lnb_profile,
-                        Some(
-                            LnbRegistryProfile::Px4Device15VOnly
-                                | LnbRegistryProfile::EarthPt1FixedLnb
-                        )
-                    );
+                        satellite_power_topology,
+                        capability,
+                    };
                     let rail_is_compatible = match (lnb_profile, lnb_physical_key.as_deref()) {
                         (Some(profile), Some(key)) => self
                             .registry
@@ -3876,10 +3837,7 @@ impl TunerServiceRuntime {
                         _ => true,
                     };
                     if !frontend_capability_is_consistent(backend, system, capability)
-                        || !satellite_power_is_consistent
-                        || rail_key_required != lnb_physical_key.is_some()
-                        || (satellite_power_topology == SatellitePowerTopology::InternalFixed15V
-                            && !rail_key_required)
+                        || !entry.probe_lnb_power_is_consistent(lnb_physical_key.is_some())
                         || !rail_is_compatible
                         || path_group_mismatch
                         || px4_group_collision
@@ -3892,15 +3850,6 @@ impl TunerServiceRuntime {
                             ));
                         continue;
                     }
-                    let entry = FrontendRegistryEntry {
-                        id,
-                        backend,
-                        system,
-                        device_path: path.clone(),
-                        lnb_profile,
-                        satellite_power_topology,
-                        capability,
-                    };
                     // 重複候補はLNBのID採番より先に除外する。
                     if self.registry.frontend(id).is_some() {
                         self.diagnostics
@@ -3919,16 +3868,7 @@ impl TunerServiceRuntime {
                                 ));
                             continue;
                         };
-                        let Some(lnb_entry) = default_lnb_entry_for_frontend(&entry, lnb_id) else {
-                            self.diagnostics
-                                .push(StartupDiagnosticRecord::capability_suppressed(
-                                    backend,
-                                    path,
-                                    CapabilitySuppressionReason::InvalidCapabilityProfile,
-                                ));
-                            continue;
-                        };
-                        Some((lnb_entry, physical_key))
+                        Some((lnb_id, physical_key))
                     } else {
                         None
                     };
@@ -3940,6 +3880,14 @@ impl TunerServiceRuntime {
                             if backend == FrontendBackendKind::Px4CharDevice {
                                 px4_path_by_group.insert(capability.exclusive_group_id, path);
                             }
+                        }
+                        Err(RegistryCommitError::InvalidFrontendLnbProfile { .. }) => {
+                            self.diagnostics
+                                .push(StartupDiagnosticRecord::capability_suppressed(
+                                    backend,
+                                    path,
+                                    CapabilitySuppressionReason::InvalidCapabilityProfile,
+                                ));
                         }
                         Err(RegistryCommitError::DuplicateLnbId { .. }) => {
                             self.diagnostics

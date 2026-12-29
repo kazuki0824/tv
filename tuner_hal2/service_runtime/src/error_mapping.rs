@@ -79,7 +79,8 @@ pub(crate) fn registry_commit_error_to_hal(
         | RegistryCommitError::DuplicateDescramblerId { .. } => {
             HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, context)
         }
-        RegistryCommitError::RuntimeIdExhausted { .. } => {
+        RegistryCommitError::RuntimeIdExhausted { .. }
+        | RegistryCommitError::InvalidFrontendLnbProfile { .. } => {
             HalError::internal(HalInternalKind::InvariantViolation, context)
         }
     }

@@ -1623,6 +1623,42 @@ mod tests {
         assert_eq!(lnb.profile, LnbRegistryProfile::EarthPt1FixedLnb);
     }
 
+    fn probe_with_rail_key(mut probe: FrontendProbeOutcome, key: &str) -> FrontendProbeOutcome {
+        let FrontendProbeOutcome::Available {
+            lnb_physical_key, ..
+        } = &mut probe
+        else {
+            panic!("available probe required");
+        };
+        *lnb_physical_key = Some(key.into());
+        probe
+    }
+
+    fn acquire_probe_fixed_15v(
+        service: &mut TunerServiceRuntime,
+        frontend: FrontendRuntimeId,
+        lnb: crate::registry::LnbRuntimeId,
+    ) {
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        let acquisition = service
+            .registry_mut_for_test()
+            .retain_frontend_fixed_power_lease(frontend, lnb)
+            .unwrap();
+        let fixed = service
+            .lnb_control_txn()
+            .prepare_internal_fixed_15v(lnb)
+            .unwrap();
+        service
+            .lnb_control_txn()
+            .finish(fixed.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+        drop(acquisition);
+        assert_eq!(
+            service.registry().lnb_committed_rail_voltage(lnb),
+            Some(LnbVoltage::Voltage15V)
+        );
+    }
+
     #[test]
     fn board_rail_from_probe_is_independent_of_endpoint_name_and_order() {
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
@@ -1645,27 +1681,20 @@ mod tests {
                 for reverse in [false, true] {
                     let [a, b] = if reverse { [1, 0] } else { [0, 1] };
                     let mut probes = [a, b].map(|i| {
-                        let mut probe = available(
-                            ids[i],
-                            backend,
-                            FrontendSystem::IsdbS,
-                            paths[i],
-                            Some(profile),
-                        );
-                        if let FrontendProbeOutcome::Available {
-                            lnb_physical_key, ..
-                        } = &mut probe
-                        {
-                            *lnb_physical_key = Some(
-                                if i == 0 || same_board {
-                                    "board-a"
-                                } else {
-                                    "board-b"
-                                }
-                                .into(),
-                            );
-                        }
-                        probe
+                        probe_with_rail_key(
+                            available(
+                                ids[i],
+                                backend,
+                                FrontendSystem::IsdbS,
+                                paths[i],
+                                Some(profile),
+                            ),
+                            if i == 0 || same_board {
+                                "board-a"
+                            } else {
+                                "board-b"
+                            },
+                        )
                     });
                     let mut service = TunerServiceRuntime::new();
                     assert_eq!(
@@ -1839,7 +1868,7 @@ mod tests {
     fn probe_shared_control_node_requires_matching_rail_keys() {
         use crate::diagnostics::StartupDiagnosticRecord;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
         for (backend, profile, ids, device_path) in [
             (
                 FrontendBackendKind::LinuxDvb,
@@ -1858,27 +1887,20 @@ mod tests {
                 let [a, b] = if reverse { [1, 0] } else { [0, 1] };
                 for same_key in [false, true] {
                     let [first, second] = [a, b].map(|i| {
-                        let mut probe = available(
-                            ids[i],
-                            backend,
-                            FrontendSystem::IsdbS,
-                            device_path,
-                            Some(profile),
-                        );
-                        if let FrontendProbeOutcome::Available {
-                            lnb_physical_key, ..
-                        } = &mut probe
-                        {
-                            *lnb_physical_key = Some(
-                                if i == 0 || same_key {
-                                    "rail-a"
-                                } else {
-                                    "rail-b"
-                                }
-                                .into(),
-                            );
-                        }
-                        probe
+                        probe_with_rail_key(
+                            available(
+                                ids[i],
+                                backend,
+                                FrontendSystem::IsdbS,
+                                device_path,
+                                Some(profile),
+                            ),
+                            if i == 0 || same_key {
+                                "rail-a"
+                            } else {
+                                "rail-b"
+                            },
+                        )
                     });
                     // レールを持たない同一nodeの地上波variantが間にあっても、
                     // 先に確定した給電endpointの識別子を忘れない。
@@ -1940,23 +1962,7 @@ mod tests {
                                 .is_err());
                         }
                     } else {
-                        let acquisition = service
-                            .registry_mut_for_test()
-                            .retain_frontend_fixed_power_lease(FrontendRuntimeId(ids[a]), lnb)
-                            .unwrap();
-                        let fixed = service
-                            .lnb_control_txn()
-                            .prepare_internal_fixed_15v(lnb)
-                            .unwrap();
-                        service
-                            .lnb_control_txn()
-                            .finish(fixed.complete_for_test(LnbBackendApplyOutcome::Applied))
-                            .unwrap();
-                        drop(acquisition);
-                        assert_eq!(
-                            service.registry().lnb_committed_rail_voltage(lnb),
-                            Some(LnbVoltage::Voltage15V)
-                        );
+                        acquire_probe_fixed_15v(&mut service, FrontendRuntimeId(ids[a]), lnb);
                     }
                 }
             }
@@ -1966,7 +1972,6 @@ mod tests {
     #[test]
     fn probe_suppresses_only_incompatible_rail_profile_before_frontend_publication() {
         use crate::diagnostics::StartupDiagnosticRecord;
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
         let ids = [2_000_001, 1_010_001];
         let profiles = [
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -1981,27 +1986,20 @@ mod tests {
             let [a, b] = if reverse { [1, 0] } else { [0, 1] };
             for same_key in [false, true] {
                 let probes = [a, b].map(|i| {
-                    let mut probe = available(
-                        ids[i],
-                        backends[i],
-                        FrontendSystem::IsdbS,
-                        paths[i],
-                        Some(profiles[i]),
-                    );
-                    if let FrontendProbeOutcome::Available {
-                        lnb_physical_key, ..
-                    } = &mut probe
-                    {
-                        *lnb_physical_key = Some(
-                            if i == 0 || same_key {
-                                "rail-a"
-                            } else {
-                                "rail-b"
-                            }
-                            .into(),
-                        );
-                    }
-                    probe
+                    probe_with_rail_key(
+                        available(
+                            ids[i],
+                            backends[i],
+                            FrontendSystem::IsdbS,
+                            paths[i],
+                            Some(profiles[i]),
+                        ),
+                        if i == 0 || same_key {
+                            "rail-a"
+                        } else {
+                            "rail-b"
+                        },
+                    )
                 });
                 let mut service = TunerServiceRuntime::new();
                 let outcome = service.boot_from_probe_results(probes);
@@ -2027,70 +2025,270 @@ mod tests {
                     let entry = service.query().lnb_for_frontend_id(ids[i]).unwrap();
                     assert_eq!(entry.profile, profiles[i]);
                     let lnb = entry.id;
-                    let acquisition = service
-                        .registry_mut_for_test()
-                        .retain_frontend_fixed_power_lease(FrontendRuntimeId(ids[i]), lnb)
-                        .unwrap();
-                    let fixed = service
-                        .lnb_control_txn()
-                        .prepare_internal_fixed_15v(lnb)
-                        .unwrap();
-                    service
-                        .lnb_control_txn()
-                        .finish(fixed.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
-                    drop(acquisition);
-                    assert_eq!(
-                        service.registry().lnb_committed_rail_voltage(lnb),
-                        Some(LnbVoltage::Voltage15V)
-                    );
+                    acquire_probe_fixed_15v(&mut service, FrontendRuntimeId(ids[i]), lnb);
                 }
             }
         }
     }
 
     #[test]
-    fn probe_fixed_power_frontend_requires_a_registered_lnb() {
+    fn probe_powered_endpoint_must_match_backend_system_and_topology() {
         use crate::diagnostics::StartupDiagnosticRecord;
-        for profile in [None, Some(LnbRegistryProfile::NoPower)] {
-            for topology in [
-                SatellitePowerTopology::InternalFixed15V,
-                SatellitePowerTopology::ExternalOrShared,
-            ] {
-                let backend = FrontendBackendKind::Px4CharDevice;
-                let device_path = "/dev/pxmlt5video0";
-                let mut probe = available(
-                    1_020_001,
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+        for (backend, profile, id, path_name) in [
+            (
+                FrontendBackendKind::LinuxDvb,
+                LnbRegistryProfile::EarthPt1FixedLnb,
+                2_000_001,
+                "/dev/dvb/adapter0/frontend0",
+            ),
+            (
+                FrontendBackendKind::Px4CharDevice,
+                LnbRegistryProfile::Px4Device15VOnly,
+                1_010_001,
+                "/dev/px4video0",
+            ),
+        ] {
+            let (bad_backend, bad_id, bad_path) = match backend {
+                FrontendBackendKind::LinuxDvb => (
+                    FrontendBackendKind::Px4CharDevice,
+                    1_010_011,
+                    "/dev/px4video1",
+                ),
+                FrontendBackendKind::Px4CharDevice => (
+                    FrontendBackendKind::LinuxDvb,
+                    2_000_011,
+                    "/dev/dvb/adapter1/frontend0",
+                ),
+            };
+            let good = probe_with_rail_key(
+                available(id, backend, FrontendSystem::IsdbS, path_name, Some(profile)),
+                "rail",
+            );
+            for (
+                candidate_backend,
+                system,
+                topology,
+                candidate_profile,
+                candidate_id,
+                candidate_path,
+            ) in [
+                (
+                    bad_backend,
+                    FrontendSystem::IsdbS,
+                    SatellitePowerTopology::InternalFixed15V,
+                    profile,
+                    bad_id,
+                    bad_path,
+                ),
+                (
+                    backend,
+                    FrontendSystem::IsdbT,
+                    SatellitePowerTopology::UnknownOrDisabled,
+                    profile,
+                    id + 10,
+                    path_name,
+                ),
+                (
                     backend,
                     FrontendSystem::IsdbS,
-                    device_path,
+                    SatellitePowerTopology::ExternalOrShared,
                     profile,
-                );
-                if let FrontendProbeOutcome::Available {
-                    satellite_power_topology,
-                    ..
-                } = &mut probe
-                {
-                    *satellite_power_topology = topology;
-                }
-                let mut service = TunerServiceRuntime::new();
-                let outcome = service.boot_from_probe_results([probe]);
-                if topology == SatellitePowerTopology::InternalFixed15V {
-                    assert_eq!(outcome, ServiceBootOutcome::Degraded);
-                    assert!(service.query().frontend_ids().is_empty());
-                    assert_eq!(
-                        service.diagnostics(),
-                        [StartupDiagnosticRecord::capability_suppressed(
-                            backend,
-                            device_path,
-                            CapabilitySuppressionReason::InvalidCapabilityProfile,
-                        )]
+                    id + 10,
+                    path_name,
+                ),
+                (
+                    backend,
+                    FrontendSystem::IsdbS,
+                    SatellitePowerTopology::UnknownOrDisabled,
+                    profile,
+                    id + 10,
+                    path_name,
+                ),
+                (
+                    backend,
+                    FrontendSystem::IsdbT,
+                    SatellitePowerTopology::UnknownOrDisabled,
+                    LnbRegistryProfile::NoPower,
+                    id + 10,
+                    path_name,
+                ),
+                (
+                    backend,
+                    FrontendSystem::IsdbS,
+                    SatellitePowerTopology::ExternalOrShared,
+                    LnbRegistryProfile::NoPower,
+                    id + 10,
+                    path_name,
+                ),
+            ] {
+                for key in ["rail", "other"] {
+                    let mut bad = probe_with_rail_key(
+                        available(
+                            candidate_id,
+                            candidate_backend,
+                            system,
+                            candidate_path,
+                            Some(candidate_profile),
+                        ),
+                        key,
                     );
-                } else {
-                    assert_eq!(outcome, ServiceBootOutcome::Ready);
-                    assert_eq!(service.query().frontend_ids(), [1_020_001]);
+                    if let FrontendProbeOutcome::Available {
+                        satellite_power_topology,
+                        ..
+                    } = &mut bad
+                    {
+                        *satellite_power_topology = topology;
+                    }
+                    for reverse in [false, true] {
+                        let mut service = TunerServiceRuntime::new();
+                        let probes = if reverse {
+                            [good.clone(), bad.clone()]
+                        } else {
+                            [bad.clone(), good.clone()]
+                        };
+                        assert_eq!(
+                            service.boot_from_probe_results(probes),
+                            ServiceBootOutcome::Degraded
+                        );
+                        assert_eq!(service.query().frontend_ids(), [id]);
+                        assert_eq!(service.query().lnb_ids().len(), 1);
+                        assert_eq!(
+                            service.diagnostics(),
+                            [StartupDiagnosticRecord::capability_suppressed(
+                                candidate_backend,
+                                candidate_path,
+                                CapabilitySuppressionReason::InvalidCapabilityProfile
+                            )]
+                        );
+                        let lnb = service.query().lnb_for_frontend_id(id).unwrap().id;
+                        assert_eq!(
+                            service.registry().lnb_control_frontend(lnb).unwrap().id,
+                            FrontendRuntimeId(id)
+                        );
+                        if profile == LnbRegistryProfile::EarthPt1FixedLnb {
+                            let voltage = service
+                                .lnb_control_txn()
+                                .prepare_voltage(lnb.0, LnbVoltageRequest::Voltage11V)
+                                .unwrap();
+                            service
+                                .lnb_control_txn()
+                                .finish(voltage.complete_for_test(LnbBackendApplyOutcome::Applied))
+                                .unwrap();
+                            let voltage = service
+                                .lnb_control_txn()
+                                .prepare_voltage(lnb.0, LnbVoltageRequest::Voltage15V)
+                                .unwrap();
+                            service
+                                .lnb_control_txn()
+                                .finish(voltage.complete_for_test(LnbBackendApplyOutcome::Applied))
+                                .unwrap();
+                        }
+                        acquire_probe_fixed_15v(&mut service, FrontendRuntimeId(id), lnb);
+                    }
                 }
-                assert!(service.query().lnb_ids().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn probe_registration_derives_lnb_owner_from_new_frontend() {
+        use crate::registry::{LnbRuntimeId, RegistryCommitError};
+        let mut service = TunerServiceRuntime::new();
+        let path_name = "/dev/dvb/adapter0/frontend0";
+        let profile = LnbRegistryProfile::EarthPt1FixedLnb;
+        assert_eq!(
+            service.boot_from_probe_results([available(
+                2_000_001,
+                FrontendBackendKind::LinuxDvb,
+                FrontendSystem::IsdbS,
+                path_name,
+                Some(profile),
+            )]),
+            ServiceBootOutcome::Ready
+        );
+        let mut entry = service.frontend_entry(2_000_001).unwrap().clone();
+        entry.id = FrontendRuntimeId(2_000_002);
+        entry.device_path = path("/dev/dvb/adapter1/frontend0");
+        assert_eq!(
+            service
+                .registry_mut_for_test()
+                .register_probe_candidate(entry.clone(), None),
+            Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id })
+        );
+        service
+            .registry_mut_for_test()
+            .register_probe_candidate(entry.clone(), Some((LnbRuntimeId(1), "new-rail".into())))
+            .unwrap();
+        let old = service.query().lnb_for_frontend_id(2_000_001).unwrap();
+        let new = service.query().lnb_for_frontend_id(entry.id.0).unwrap();
+        assert_eq!(old.id, LnbRuntimeId(0));
+        assert_eq!(new.id, LnbRuntimeId(1));
+        assert_eq!(new.owner_frontend_id, entry.id);
+        assert_eq!(new.profile, profile);
+    }
+
+    #[test]
+    fn probe_fixed_power_frontend_requires_a_registered_lnb() {
+        use crate::diagnostics::StartupDiagnosticRecord;
+        for (backend, id, device_path) in [
+            (
+                FrontendBackendKind::Px4CharDevice,
+                1_020_001,
+                "/dev/pxmlt5video0",
+            ),
+            (
+                FrontendBackendKind::LinuxDvb,
+                2_000_001,
+                "/dev/dvb/adapter0/frontend0",
+            ),
+        ] {
+            for profile in [None, Some(LnbRegistryProfile::NoPower)] {
+                for system in [FrontendSystem::IsdbS, FrontendSystem::IsdbT] {
+                    for topology in [
+                        SatellitePowerTopology::InternalFixed15V,
+                        SatellitePowerTopology::ExternalOrShared,
+                        SatellitePowerTopology::UnknownOrDisabled,
+                    ] {
+                        let mut probe = available(id, backend, system, device_path, profile);
+                        if let FrontendProbeOutcome::Available {
+                            satellite_power_topology,
+                            ..
+                        } = &mut probe
+                        {
+                            *satellite_power_topology = topology;
+                        }
+                        let mut service = TunerServiceRuntime::new();
+                        let outcome = service.boot_from_probe_results([probe]);
+                        let valid = matches!(
+                            (system, topology),
+                            (
+                                FrontendSystem::IsdbS,
+                                SatellitePowerTopology::ExternalOrShared
+                            ) | (
+                                FrontendSystem::IsdbT,
+                                SatellitePowerTopology::UnknownOrDisabled
+                            )
+                        );
+                        if valid {
+                            assert_eq!(outcome, ServiceBootOutcome::Ready);
+                            assert_eq!(service.query().frontend_ids(), [id]);
+                        } else {
+                            assert_eq!(outcome, ServiceBootOutcome::Degraded);
+                            assert!(service.query().frontend_ids().is_empty());
+                            assert_eq!(
+                                service.diagnostics(),
+                                [StartupDiagnosticRecord::capability_suppressed(
+                                    backend,
+                                    device_path,
+                                    CapabilitySuppressionReason::InvalidCapabilityProfile,
+                                )]
+                            );
+                        }
+                        assert!(service.query().lnb_ids().is_empty());
+                    }
+                }
             }
         }
     }

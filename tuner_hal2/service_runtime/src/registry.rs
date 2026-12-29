@@ -93,6 +93,34 @@ pub struct FrontendRegistryEntry {
     pub satellite_power_topology: SatellitePowerTopology,
 }
 
+impl FrontendRegistryEntry {
+    pub(crate) fn probe_lnb_power_is_consistent(&self, has_rail_key: bool) -> bool {
+        match (self.system, self.satellite_power_topology, self.lnb_profile) {
+            (
+                FrontendSystem::IsdbS,
+                SatellitePowerTopology::InternalFixed15V,
+                Some(LnbRegistryProfile::EarthPt1FixedLnb),
+            ) => self.backend == FrontendBackendKind::LinuxDvb && has_rail_key,
+            (
+                FrontendSystem::IsdbS,
+                SatellitePowerTopology::InternalFixed15V,
+                Some(LnbRegistryProfile::Px4Device15VOnly),
+            ) => self.backend == FrontendBackendKind::Px4CharDevice && has_rail_key,
+            (
+                FrontendSystem::IsdbS,
+                SatellitePowerTopology::ExternalOrShared,
+                None | Some(LnbRegistryProfile::NoPower),
+            )
+            | (
+                FrontendSystem::IsdbT,
+                SatellitePowerTopology::UnknownOrDisabled,
+                None | Some(LnbRegistryProfile::NoPower),
+            ) => !has_rail_key,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrontendScalarCapability {
     pub min_frequency_hz: i64,
@@ -154,6 +182,38 @@ pub struct LnbRegistryEntry {
     pub name: Option<String>,
     pub owner_frontend_id: FrontendRuntimeId,
     pub profile: LnbRegistryProfile,
+}
+
+fn default_lnb_entry_for_frontend(
+    entry: &FrontendRegistryEntry,
+    id: LnbRuntimeId,
+) -> Option<LnbRegistryEntry> {
+    let profile = match entry.lnb_profile? {
+        // ExternalOrSharedは衛星frontendへの給電を維持する製品配線上の根拠である。
+        // 呼出し元が制御できるILnb操作の根拠にはならないため、公開LNB endpointを生成しない。
+        LnbRegistryProfile::NoPower => return None,
+        profile => profile,
+    };
+    let name = match entry.backend {
+        FrontendBackendKind::Px4CharDevice => {
+            let dev = entry
+                .device_path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .unwrap_or("unknown");
+            Some(format!("maleicacid-lnb-px4-{dev}"))
+        }
+        FrontendBackendKind::LinuxDvb => {
+            let path = entry.device_path.display().to_string();
+            Some(format!("maleicacid-lnb-{path}"))
+        }
+    };
+    Some(LnbRegistryEntry {
+        id,
+        name,
+        owner_frontend_id: entry.id,
+        profile,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -530,6 +590,7 @@ impl ResolvedDescramblerPacketMaterial {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RegistryCommitError {
     DuplicateFrontendId { id: FrontendRuntimeId },
+    InvalidFrontendLnbProfile { id: FrontendRuntimeId },
     DuplicateDemuxId { id: DemuxRuntimeId },
     DuplicateLnbId { id: LnbRuntimeId },
     DuplicateFilterId { id: FilterRuntimeId },
@@ -601,11 +662,38 @@ impl RuntimeRegistry {
         &mut self,
         entry: FrontendRegistryEntry,
     ) -> Result<(), RegistryCommitError> {
-        self.register_probe_candidate(entry, None)
+        self.register_frontend_with_lnb(entry, None)
     }
 
     /// 起動時候補はFrontend IDと付随LNBの登録を検証してからFrontendを確定する。
     pub(crate) fn register_probe_candidate(
+        &mut self,
+        entry: FrontendRegistryEntry,
+        lnb: Option<(LnbRuntimeId, String)>,
+    ) -> Result<(), RegistryCommitError> {
+        if !entry.probe_lnb_power_is_consistent(lnb.is_some()) {
+            return Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id });
+        }
+        let lnb = match lnb {
+            Some((id, key)) => {
+                let lnb_entry = default_lnb_entry_for_frontend(&entry, id)
+                    .ok_or(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id })?;
+                if !self.lnb_probe_is_compatible(
+                    entry.backend,
+                    &entry.device_path,
+                    &key,
+                    lnb_entry.profile,
+                ) {
+                    return Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id });
+                }
+                Some((lnb_entry, key))
+            }
+            None => None,
+        };
+        self.register_frontend_with_lnb(entry, lnb)
+    }
+
+    fn register_frontend_with_lnb(
         &mut self,
         entry: FrontendRegistryEntry,
         lnb: Option<(LnbRegistryEntry, String)>,
