@@ -126,6 +126,14 @@ impl RecordEventState {
         };
     }
 
+    pub(crate) fn reset_input_boundary(&mut self) {
+        // 入力境界は旧originの受理・保留索引を失効するが、録画済みTSの比較値は別の事実である。
+        *self = Self {
+            last_transport_scrambling_control: self.last_transport_scrambling_control,
+            ..Self::default()
+        };
+    }
+
     fn prepare_input(&mut self, origin: crate::TsInputOrigin, duplicate: bool) {
         // 直前の未commit入力は同一originの有効な再送でしか回収できない。
         // それ以外の入力が来た時点で旧断片の欠落が確定する。

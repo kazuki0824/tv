@@ -5588,6 +5588,218 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum RecordInputBoundary {
+        None,
+        FlushAncestor,
+        RemoveAncestor,
+        FlushImmediate,
+        RemoveImmediate,
+        StopStart,
+        SameSettings,
+        ChangeSource,
+        DisconnectSource,
+        StreamBoundary,
+    }
+
+    #[test]
+    fn record_input_boundaries_preserve_scrambling_comparison_and_fence_retransmission() {
+        let scrambling_mask = DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED
+            | DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED
+            | DEMUX_TS_INDEX_CHANGE_TO_ODD_SCRAMBLED;
+        let mask = scrambling_mask | DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
+        let scrambling = [
+            (0, DEMUX_TS_INDEX_CHANGE_TO_NOT_SCRAMBLED),
+            (2, DEMUX_TS_INDEX_CHANGE_TO_EVEN_SCRAMBLED),
+            (3, DEMUX_TS_INDEX_CHANGE_TO_ODD_SCRAMBLED),
+        ];
+        let raw_config = FilterConfig {
+            open_type: FilterOpenType::TsRaw,
+            tpid: 0x100,
+            kind: FilterConfigKind::TsRaw,
+        };
+        let packet = |cc, value: u8| {
+            let mut ts = record_output_test_ts(cc, &[0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55], None);
+            ts[3] |= value << 6;
+            ts
+        };
+        for layers in 1..=3 {
+            for playback in [None, Some(87)] {
+                for boundary in [
+                    RecordInputBoundary::None,
+                    RecordInputBoundary::FlushAncestor,
+                    RecordInputBoundary::RemoveAncestor,
+                    RecordInputBoundary::FlushImmediate,
+                    RecordInputBoundary::RemoveImmediate,
+                    RecordInputBoundary::StopStart,
+                    RecordInputBoundary::SameSettings,
+                    RecordInputBoundary::ChangeSource,
+                    RecordInputBoundary::DisconnectSource,
+                    RecordInputBoundary::StreamBoundary,
+                ] {
+                    if layers == 1
+                        && matches!(
+                            boundary,
+                            RecordInputBoundary::FlushImmediate
+                                | RecordInputBoundary::RemoveImmediate
+                        )
+                    {
+                        continue;
+                    }
+                    for replay in [false, true] {
+                        for (prior, prior_mask) in scrambling {
+                            for (next, next_mask) in scrambling {
+                                let mut demux = record_index_demux(
+                                    Some(FilterOpenType::TsRaw),
+                                    mask,
+                                    RECORD_SC_TYPE_NONE,
+                                    0,
+                                );
+                                // 初回Raw設定も公開型付き入口を通し、同一設定の再configure対照を正しく作る。
+                                for depth in 0..layers {
+                                    let source = 72 - depth;
+                                    let sink = if depth == 0 { 74 } else { 73 - depth };
+                                    demux
+                                        .register_filter(open_filter_runtime_with_queue(
+                                            source,
+                                            1,
+                                            FilterOpenType::TsRaw,
+                                            None,
+                                        ))
+                                        .unwrap();
+                                    assert_eq!(
+                                        demux
+                                            .configure_filter_runtime_with_typed_request(
+                                                FilterRuntimeConfigureRequest::new(
+                                                    source,
+                                                    raw_config.clone()
+                                                ),
+                                            )
+                                            .1
+                                            .unwrap(),
+                                        FilterConfigureOutcome::Committed
+                                    );
+                                    demux.stop_filter_runtime(sink).unwrap();
+                                    demux.set_filter_source_non_null(sink, source).1.unwrap();
+                                    demux.start_filter_runtime(source).unwrap();
+                                    demux.start_filter_runtime(sink).unwrap();
+                                }
+                                if let Some(id) = playback {
+                                    start_record_test_playback(&mut demux, id);
+                                }
+                                let feed = |demux: &mut DemuxRuntime, ts: &[u8; 188]| -> Vec<_> {
+                                    feed_test_input(demux, playback, ts)
+                                        .into_iter()
+                                        .filter_map(|event| match event {
+                                            PipelineGeneratedEvent::RecordIndex {
+                                                filter_id: 74,
+                                                data,
+                                            } => Some((data.byte_number, data.ts_index_mask)),
+                                            _ => None,
+                                        })
+                                        .collect()
+                                };
+                                let top = 73 - layers;
+                                let first = packet(4, prior);
+                                assert_eq!(
+                                    feed(&mut demux, &first),
+                                    [(
+                                        0,
+                                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START
+                                            | if prior == 0 { 0 } else { prior_mask }
+                                    )]
+                                );
+                                match boundary {
+                                    RecordInputBoundary::None => {}
+                                    RecordInputBoundary::FlushAncestor => {
+                                        demux.flush_filter_runtime(top).unwrap()
+                                    }
+                                    RecordInputBoundary::RemoveAncestor => {
+                                        demux.remove_filter(top).unwrap();
+                                    }
+                                    RecordInputBoundary::FlushImmediate => {
+                                        demux.flush_filter_runtime(72).unwrap()
+                                    }
+                                    RecordInputBoundary::RemoveImmediate => {
+                                        demux.remove_filter(72).unwrap();
+                                    }
+                                    RecordInputBoundary::StopStart => {
+                                        demux.stop_filter_runtime(top).unwrap();
+                                        demux.start_filter_runtime(top).unwrap();
+                                    }
+                                    RecordInputBoundary::SameSettings => {
+                                        let generation = demux.filter(top).unwrap().generation();
+                                        demux.stop_filter_runtime(top).unwrap();
+                                        assert_eq!(
+                                            demux
+                                                .configure_filter_runtime_with_typed_request(
+                                                    FilterRuntimeConfigureRequest::new(
+                                                        top,
+                                                        raw_config.clone()
+                                                    )
+                                                )
+                                                .1
+                                                .unwrap(),
+                                            FilterConfigureOutcome::Noop
+                                        );
+                                        assert_eq!(
+                                            demux.filter(top).unwrap().generation(),
+                                            generation
+                                        );
+                                        demux.start_filter_runtime(top).unwrap();
+                                    }
+                                    RecordInputBoundary::ChangeSource => {
+                                        demux.stop_filter_runtime(74).unwrap();
+                                        demux.set_filter_source_non_null(74, 73).1.unwrap();
+                                        demux.start_filter_runtime(74).unwrap();
+                                    }
+                                    RecordInputBoundary::DisconnectSource => {
+                                        demux.stop_filter_runtime(74).unwrap();
+                                        demux.disconnect_filter_source(74).1.unwrap();
+                                        demux.start_filter_runtime(74).unwrap();
+                                    }
+                                    RecordInputBoundary::StreamBoundary => {
+                                        demux
+                                            .apply_stream_boundary(
+                                                PipelineBoundaryReason::TuneStart,
+                                            )
+                                            .unwrap();
+                                    }
+                                }
+                                let fenced = !matches!(
+                                    boundary,
+                                    RecordInputBoundary::None
+                                        | RecordInputBoundary::StopStart
+                                        | RecordInputBoundary::SameSettings
+                                );
+                                let mut expected_recorded = first.to_vec();
+                                if replay {
+                                    assert_eq!(
+                                        feed(&mut demux, &first),
+                                        if fenced { vec![(188, DEMUX_TS_INDEX_PAYLOAD_UNIT_START)] } else { vec![] },
+                                        "layers={layers} playback={playback:?} boundary={boundary:?} prior={prior} replay"
+                                    );
+                                    expected_recorded.extend(first);
+                                }
+                                let following = packet(5, next);
+                                assert_eq!(
+                                    feed(&mut demux, &following),
+                                    [(expected_recorded.len() as i64, DEMUX_TS_INDEX_PAYLOAD_UNIT_START | if prior == next {0} else {next_mask})],
+                                    "layers={layers} playback={playback:?} boundary={boundary:?} prior={prior} next={next} replay={replay}"
+                                );
+                                expected_recorded.extend(following);
+                                assert_eq!(
+                                    demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                                    expected_recorded
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn uncommitted_record_input_preserves_committed_scrambling_comparison() {
         let playback_id = 87;
@@ -8102,6 +8314,7 @@ mod tests {
         Flush,
         Remove,
         StopStart,
+        StopFlushStart,
     }
 
     fn raw_ancestor_test_demux(
@@ -8152,8 +8365,11 @@ mod tests {
             RawAncestorOperation::Remove => {
                 demux.remove_filter(top).unwrap();
             }
-            RawAncestorOperation::StopStart => {
+            RawAncestorOperation::StopStart | RawAncestorOperation::StopFlushStart => {
                 demux.stop_filter_runtime(top).unwrap();
+                if operation == RawAncestorOperation::StopFlushStart {
+                    demux.flush_filter_runtime(top).unwrap();
+                }
                 demux.start_filter_runtime(top).unwrap();
             }
         }
@@ -8658,7 +8874,11 @@ mod tests {
         let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
         for layers in 1..=3 {
             for playback in [None, Some(87)] {
-                for boundary in 0..=2 {
+                for boundary in [
+                    RawAncestorOperation::Flush,
+                    RawAncestorOperation::StopFlushStart,
+                    RawAncestorOperation::Remove,
+                ] {
                     // 上限ちょうど、1個超過で末端Recordだけ隔離、先にcloseした対照。
                     for (count, close_first) in [
                         (capacity, false),
@@ -8733,18 +8953,7 @@ mod tests {
                         if close_first {
                             demux.remove_filter(74).unwrap();
                         }
-                        match boundary {
-                            0 => demux.flush_filter_runtime(top).unwrap(),
-                            1 => {
-                                demux.stop_filter_runtime(top).unwrap();
-                                demux.flush_filter_runtime(top).unwrap();
-                                demux.start_filter_runtime(top).unwrap();
-                            }
-                            2 => {
-                                demux.remove_filter(top).unwrap();
-                            }
-                            _ => unreachable!(),
-                        }
+                        apply_raw_ancestor_test_operation(&mut demux, top, boundary);
                         assert_eq!(demux.state(), DemuxRuntimeState::Open);
                         if close_first {
                             assert!(demux.filter(74).is_none());

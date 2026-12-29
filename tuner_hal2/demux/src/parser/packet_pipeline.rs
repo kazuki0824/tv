@@ -1794,8 +1794,10 @@ impl PacketPipeline {
         }
     }
 
-    pub(crate) fn reset_record_index_state(&mut self, filter_id: i32) {
-        self.record_event_states.remove(&filter_id);
+    pub(crate) fn reset_record_input_boundary(&mut self, filter_id: i32) {
+        if let Some(state) = self.record_event_states.get_mut(&filter_id) {
+            state.reset_input_boundary();
+        }
     }
 
     pub(crate) fn clear_record_index_parser(&mut self, filter_id: i32) {
@@ -2059,7 +2061,7 @@ impl PacketPipeline {
 
     pub(crate) fn clear_filter_state_for_source_boundary(&mut self, filter_id: i32) {
         self.clear_filter_state(filter_id);
-        self.reset_record_index_state(filter_id);
+        self.reset_record_input_boundary(filter_id);
     }
 
     pub(crate) fn reset_boundary(&mut self) -> PipelineResetReport {
@@ -2075,7 +2077,7 @@ impl PacketPipeline {
             .copied()
             .collect::<Vec<_>>();
         for filter_id in record_filter_ids {
-            self.reset_record_index_state(filter_id);
+            self.reset_record_input_boundary(filter_id);
         }
         self.resync = PipelineResyncState::default();
         PipelineResetReport {

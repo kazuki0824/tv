@@ -1123,8 +1123,8 @@ impl DemuxRuntime {
                     PipelineOpenKind::Raw => sources.push((sink_id, sink.generation())),
                     PipelineOpenKind::Pcr => self.invalidate_pcr_clock_anchor(sink_id),
                     PipelineOpenKind::Record if filter_generation_boundary => {
-                        // 明示Filter世代境界では未配送索引ごと失効。公開済み出力位置は保持する。
-                        self.pipeline.reset_record_index_state(sink_id);
+                        // 明示Filter世代境界では未配送索引も失効。録画済みTSの比較値と出力位置は保持する。
+                        self.pipeline.reset_record_input_boundary(sink_id);
                     }
                     _ => {}
                 }
