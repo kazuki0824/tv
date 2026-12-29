@@ -432,13 +432,16 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .unwrap();
         runtime
             .registry_mut_for_test()
-            .register_lnb(LnbRegistryEntry {
-                id: LnbRuntimeId(10001),
-                physical_key: "test-lnb".to_string(),
-                name: Some("test-lnb".to_string()),
-                owner_frontend_id: FrontendRuntimeId(1),
-                profile,
-            })
+            .register_lnb(
+                LnbRegistryEntry {
+                    id: LnbRuntimeId(10001),
+
+                    name: Some("test-lnb".to_string()),
+                    owner_frontend_id: FrontendRuntimeId(1),
+                    profile,
+                },
+                "test-lnb".to_string(),
+            )
             .unwrap();
         runtime
     }
@@ -715,13 +718,16 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .unwrap();
             service
                 .registry_mut_for_test()
-                .register_lnb(LnbRegistryEntry {
-                    id: LnbRuntimeId(10002),
-                    physical_key: "test-lnb".into(),
-                    name: Some("test-lnb".into()),
-                    owner_frontend_id: FrontendRuntimeId(2),
-                    profile,
-                })
+                .register_lnb(
+                    LnbRegistryEntry {
+                        id: LnbRuntimeId(10002),
+
+                        name: Some("test-lnb".into()),
+                        owner_frontend_id: FrontendRuntimeId(2),
+                        profile,
+                    },
+                    "test-lnb".into(),
+                )
                 .unwrap();
             let ticket = service
                 .lnb_control_txn()
@@ -872,13 +878,16 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let frontend = FrontendRuntimeId(1);
         runtime
             .registry_mut_for_test()
-            .register_lnb(LnbRegistryEntry {
-                id: replacement,
-                physical_key: "other-lnb".into(),
-                name: Some("other-lnb".into()),
-                owner_frontend_id: frontend,
-                profile: LnbRegistryProfile::NoPower,
-            })
+            .register_lnb(
+                LnbRegistryEntry {
+                    id: replacement,
+
+                    name: Some("other-lnb".into()),
+                    owner_frontend_id: frontend,
+                    profile: LnbRegistryProfile::NoPower,
+                },
+                "other-lnb".into(),
+            )
             .unwrap();
         runtime.set_frontend_lnb(frontend.0, first.0).unwrap();
         // 公開backendの接続条件では既選択IDから別IDへの切替を拒否する。
@@ -1467,13 +1476,16 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .unwrap();
         service
             .registry_mut_for_test()
-            .register_lnb(LnbRegistryEntry {
-                id: other_lnb,
-                physical_key: "test-lnb".into(),
-                name: Some("test-lnb".into()),
-                owner_frontend_id: FrontendRuntimeId(2),
-                profile: LnbRegistryProfile::Px4Device15VOnly,
-            })
+            .register_lnb(
+                LnbRegistryEntry {
+                    id: other_lnb,
+
+                    name: Some("test-lnb".into()),
+                    owner_frontend_id: FrontendRuntimeId(2),
+                    profile: LnbRegistryProfile::Px4Device15VOnly,
+                },
+                "test-lnb".into(),
+            )
             .unwrap();
         let prepared = service
             .lnb_control_txn()
@@ -1807,13 +1819,16 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             let other_lnb = LnbRuntimeId(10002);
             service
                 .registry_mut_for_test()
-                .register_lnb(LnbRegistryEntry {
-                    id: other_lnb,
-                    physical_key: if same_rail { "test-lnb" } else { "another-lnb" }.into(),
-                    name: Some(if same_rail { "test-lnb" } else { "another-lnb" }.into()),
-                    owner_frontend_id: FrontendRuntimeId(2),
-                    profile: LnbRegistryProfile::EarthPt1FixedLnb,
-                })
+                .register_lnb(
+                    LnbRegistryEntry {
+                        id: other_lnb,
+
+                        name: Some(if same_rail { "test-lnb" } else { "another-lnb" }.into()),
+                        owner_frontend_id: FrontendRuntimeId(2),
+                        profile: LnbRegistryProfile::EarthPt1FixedLnb,
+                    },
+                    if same_rail { "test-lnb" } else { "another-lnb" }.into(),
+                )
                 .unwrap();
             let prepared = service
                 .lnb_control_txn()
@@ -1883,13 +1898,16 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .unwrap();
         service
             .registry_mut_for_test()
-            .register_lnb(LnbRegistryEntry {
-                id: LnbRuntimeId(10002),
-                physical_key: "test-lnb".into(),
-                name: Some("test-lnb".into()),
-                owner_frontend_id: FrontendRuntimeId(2),
-                profile,
-            })
+            .register_lnb(
+                LnbRegistryEntry {
+                    id: LnbRuntimeId(10002),
+
+                    name: Some("test-lnb".into()),
+                    owner_frontend_id: FrontendRuntimeId(2),
+                    profile,
+                },
+                "test-lnb".into(),
+            )
             .unwrap();
         service
     }
@@ -1942,6 +1960,225 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             service.registry().lnb_registry().rail_reference_count(a),
             Some(0)
         );
+    }
+
+    #[cfg(feature = "test-px4-session")]
+    fn distinct_nodes_on_shared_rail(profile: LnbRegistryProfile) -> TunerServiceRuntime {
+        let mut service = runtime_with_lnb(profile);
+        for (id, path, key) in [
+            (2, "/dev/zero", "test-lnb"),
+            (3, "/dev/full", "another-rail"),
+        ] {
+            let mut frontend = service
+                .registry()
+                .frontend(FrontendRuntimeId(1))
+                .unwrap()
+                .clone();
+            frontend.id = FrontendRuntimeId(id);
+            frontend.device_path = path.into();
+            service
+                .registry_mut_for_test()
+                .register_frontend(frontend)
+                .unwrap();
+            service
+                .registry_mut_for_test()
+                .register_lnb(
+                    LnbRegistryEntry {
+                        id: LnbRuntimeId(10000 + id),
+                        name: Some(path.into()),
+                        owner_frontend_id: FrontendRuntimeId(id),
+                        profile,
+                    },
+                    key.into(),
+                )
+                .unwrap();
+        }
+        service
+    }
+
+    #[test]
+    #[cfg(feature = "test-px4-session")]
+    fn last_fixed_power_off_checks_every_rail_control_fd_but_not_other_boards() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use std::sync::{Arc, Mutex};
+
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for active_frontend in [1, 2, 3] {
+                let mut service = distinct_nodes_on_shared_rail(profile);
+                let frontend = FrontendRuntimeId(2);
+                let lnb = LnbRuntimeId(10002);
+                service
+                    .registry_mut_for_test()
+                    .retain_frontend_fixed_power_lease(frontend, lnb)
+                    .unwrap();
+                let prepared = service
+                    .lnb_control_txn()
+                    .prepare_internal_fixed_15v(lnb)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                let active_fd = service
+                    .registry()
+                    .frontend_runtime(FrontendRuntimeId(active_frontend))
+                    .unwrap()
+                    .frontend_control_fd()
+                    .unwrap();
+                let retained = active_fd
+                    .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
+                    .unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let result = FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    &runtime, frontend, 0,
+                );
+                if active_frontend != 3 {
+                    assert!(matches!(result, Err(HalError::CleanupFailed { .. })));
+                    let guard = runtime.lock().unwrap();
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(lnb),
+                        Some(LnbVoltage::Voltage15V)
+                    );
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend),
+                        Some(lnb)
+                    );
+                    assert_eq!(
+                        guard.registry().lnb_runtime(lnb).unwrap().state(),
+                        LnbRuntimeState::Open
+                    );
+                    drop(guard);
+                    drop(retained);
+                    // 全workerの参照解放後だけ物理OFFへ進む。/dev/nullのioctlは結果不明となる。
+                    assert!(
+                        FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                            &runtime, frontend, 0
+                        )
+                        .is_err()
+                    );
+                } else {
+                    assert!(result.is_err());
+                    drop(retained);
+                }
+                let guard = runtime.lock().unwrap();
+                assert_eq!(guard.registry().lnb_committed_rail_voltage(lnb), None);
+                assert_eq!(
+                    guard.registry().frontend_fixed_power_lnb(frontend),
+                    Some(lnb)
+                );
+                assert_eq!(
+                    guard.registry().lnb_runtime(lnb).unwrap().state(),
+                    LnbRuntimeState::Quarantined
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "test-px4-session")]
+    fn last_public_close_waits_for_reader_after_logical_fixed_release() {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
+        use std::sync::{Arc, Mutex};
+
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for active_frontend in [1, 2, 3] {
+                let mut service = distinct_nodes_on_shared_rail(profile);
+                let a = LnbRuntimeId(10001);
+                let b = LnbRuntimeId(10002);
+                let public = service
+                    .lnb_control_txn()
+                    .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(public.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                let frontend = FrontendRuntimeId(2);
+                service
+                    .registry_mut_for_test()
+                    .retain_frontend_fixed_power_lease(frontend, b)
+                    .unwrap();
+                let fixed = service
+                    .lnb_control_txn()
+                    .prepare_internal_fixed_15v(b)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(fixed.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                let active_fd = service
+                    .registry()
+                    .frontend_runtime(FrontendRuntimeId(active_frontend))
+                    .unwrap()
+                    .frontend_control_fd()
+                    .unwrap();
+                let retained = active_fd
+                    .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
+                    .unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                // Aの公開需要が残るのでBの固定給電は論理解放できる。
+                FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    &runtime, frontend, 0,
+                )
+                .unwrap();
+                let mut guard = runtime.lock().unwrap();
+                assert!(guard
+                    .registry()
+                    .frontend_fixed_power_lnb(frontend)
+                    .is_none());
+                // Aを最後に閉じる場合だけ同一レールの残存readerを待つ必要がある。
+                let reason = LnbLifecycleReason::PublicClose;
+                let close = guard
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(a.0, reason);
+                let close = if active_frontend != 3 {
+                    assert!(
+                        close.is_err(),
+                        "same-rail control FD still belongs to a reader"
+                    );
+                    assert_eq!(
+                        guard.registry().lnb_runtime(a).unwrap().state(),
+                        LnbRuntimeState::Open
+                    );
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(a),
+                        Some(LnbVoltage::Voltage15V)
+                    );
+                    drop(retained);
+                    guard
+                        .lnb_mutation_context()
+                        .prepare_lnb_lifecycle_close(a.0, reason)
+                        .unwrap()
+                } else {
+                    let close = close.unwrap();
+                    // 別基板のreaderを維持したまま閉じられる。
+                    drop(retained);
+                    close
+                };
+                guard
+                    .lnb_mutation_context()
+                    .finish_lnb_lifecycle_close(
+                        close.complete_for_test(LnbBackendApplyOutcome::Applied),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    guard.registry().lnb_runtime(a).unwrap().state(),
+                    LnbRuntimeState::Closed
+                );
+                assert_eq!(
+                    guard.registry().lnb_committed_rail_voltage(a),
+                    Some(LnbVoltage::None)
+                );
+            }
+        }
     }
 
     #[test]
@@ -2287,13 +2524,16 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .unwrap();
             runtime
                 .registry_mut_for_test()
-                .register_lnb(LnbRegistryEntry {
-                    id: LnbRuntimeId(10000 + id),
-                    physical_key: name.into(),
-                    name: Some(name.into()),
-                    owner_frontend_id: FrontendRuntimeId(id),
-                    profile: LnbRegistryProfile::Px4Device15VOnly,
-                })
+                .register_lnb(
+                    LnbRegistryEntry {
+                        id: LnbRuntimeId(10000 + id),
+
+                        name: Some(name.into()),
+                        owner_frontend_id: FrontendRuntimeId(id),
+                        profile: LnbRegistryProfile::Px4Device15VOnly,
+                    },
+                    name.into(),
+                )
                 .unwrap();
         }
         let prepared = runtime

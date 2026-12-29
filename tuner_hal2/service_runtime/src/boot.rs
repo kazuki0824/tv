@@ -247,7 +247,6 @@ impl LnbIdAllocator {
 fn default_lnb_entry_for_frontend(
     entry: &FrontendRegistryEntry,
     id: LnbRuntimeId,
-    physical_key: Option<String>,
 ) -> Option<LnbRegistryEntry> {
     let profile = match entry.lnb_profile? {
         // ExternalOrSharedは衛星frontendへの給電を維持する製品配線上の根拠である。
@@ -271,7 +270,6 @@ fn default_lnb_entry_for_frontend(
     };
     Some(LnbRegistryEntry {
         id,
-        physical_key: physical_key?,
         name,
         owner_frontend_id: entry.id,
         profile,
@@ -3915,11 +3913,12 @@ impl TunerServiceRuntime {
                                     );
                                     continue;
                                 };
-                                if let Some(lnb_entry) =
-                                    default_lnb_entry_for_frontend(&entry, lnb_id, lnb_physical_key)
+                                if let Some((lnb_entry, physical_key)) =
+                                    default_lnb_entry_for_frontend(&entry, lnb_id)
+                                        .zip(lnb_physical_key)
                                 {
                                     if let Err(RegistryCommitError::DuplicateLnbId { .. }) =
-                                        self.registry.register_lnb(lnb_entry)
+                                        self.registry.register_lnb(lnb_entry, physical_key)
                                     {
                                         self.diagnostics.push(
                                             StartupDiagnosticRecord::duplicate_lnb_id(
@@ -4007,14 +4006,6 @@ impl TunerServiceRuntime {
             .iter()
             .filter_map(|id| self.registry.frontend(*id).cloned())
             .collect::<Vec<_>>();
-        let lnbs = self
-            .registry
-            .lnb_ids()
-            .iter()
-            .filter_map(|id| self.registry.lnb(*id))
-            .filter(|entry| retained_ids.contains(&entry.owner_frontend_id.0))
-            .cloned()
-            .collect::<Vec<_>>();
         let commit_error = |message| {
             let primary = HalError::internal(HalInternalKind::InvariantViolation, message);
             match diagnostic_clear_result.clone() {
@@ -4046,8 +4037,28 @@ impl TunerServiceRuntime {
                 );
             }
         }
-        for lnb_entry in lnbs {
-            if registry.register_lnb(lnb_entry).is_err() {
+        for id in self.registry.lnb_ids() {
+            let Some(lnb_entry) = self.registry.lnb(id) else {
+                self.state = ServiceState::Degraded;
+                return (
+                    ServiceBootOutcome::Degraded,
+                    Err(commit_error("選択済みLNBがありません")),
+                );
+            };
+            if !retained_ids.contains(&lnb_entry.owner_frontend_id.0) {
+                continue;
+            }
+            let Some(physical_key) = self.registry.lnb_physical_key(id) else {
+                self.state = ServiceState::Degraded;
+                return (
+                    ServiceBootOutcome::Degraded,
+                    Err(commit_error("選択済みLNBの物理レールがありません")),
+                );
+            };
+            if registry
+                .register_lnb(lnb_entry.clone(), physical_key.to_owned())
+                .is_err()
+            {
                 self.state = ServiceState::Degraded;
                 return (
                     ServiceBootOutcome::Degraded,

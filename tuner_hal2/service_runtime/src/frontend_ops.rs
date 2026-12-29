@@ -597,7 +597,7 @@ impl FrontendTuneScanTxn {
                 if guard.registry().frontend_fixed_power_lnb(frontend_id) != Some(lnb_id) {
                     return Ok(());
                 }
-                let (generation, control_fd) = {
+                let generation = {
                     let Some(frontend) = guard.registry().frontend_runtime(frontend_id) else {
                         return Err(HalError::internal(
                             HalInternalKind::InvariantViolation,
@@ -614,16 +614,7 @@ impl FrontendTuneScanTxn {
                     {
                         return Ok(());
                     }
-                    (
-                        snapshot.generation,
-                        guard
-                            .registry()
-                            .lnb_control_frontend(lnb_id)
-                            .and_then(|entry| guard.registry().frontend_runtime(entry.id))
-                            .and_then(
-                                maleicacid_tuner_hal2_device::FrontendRuntime::frontend_control_fd,
-                            ),
-                    )
+                    snapshot.generation
                 };
                 // 自Frontendの回収義務を確認する。現世代の正常終端の証跡だけを例外とする。
                 let proven_generation = match release {
@@ -673,14 +664,12 @@ impl FrontendTuneScanTxn {
                         ))
                     }
                 }
-                // 物理OFFが必要な場合だけ、同じ物理FDに残るworker/readerを確認する。
-                if let Some(control_fd) = control_fd {
-                    if control_fd.has_active_worker()? {
-                        return Err(HalError::cleanup_failed(
-                            "fixed LNB power release",
-                            "frontend control FD worker or reader remains owned",
-                        ));
-                    }
+                // 物理OFFは同じレールの全nodeに影響する。論理解放ではこの照合を行わない。
+                if guard.registry().lnb_has_active_control_worker(lnb_id)? {
+                    return Err(HalError::cleanup_failed(
+                        "fixed LNB power release",
+                        "frontend control FD worker or reader remains owned",
+                    ));
                 }
                 guard
                     .lnb_control_txn()

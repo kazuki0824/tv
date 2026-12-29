@@ -35,7 +35,7 @@ use crate::px4::abi::{
 use crate::px4::{classify_tmcc_tsid_read, decode_tmcc_tsid_list, Px4TmccTsidListObservation};
 use crate::runtime::{FrontendSignalState, FrontendWorkerContext};
 
-/// PX4のopen file descriptionをfrontendの選局sessionとLNB給電で共有する。
+/// PX4・Linux DVBのopen file descriptionをfrontendの選局sessionとLNB給電で共有する。
 /// 電圧・leaseの正本はservice runtimeのLnbRegistryにあり、ここではFDの寿命と
 /// 当該FDのioctl成功を物理適用の証跡として使用できるかだけを管理する。
 #[derive(Clone, Debug)]

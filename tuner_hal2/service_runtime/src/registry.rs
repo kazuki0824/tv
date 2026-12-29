@@ -150,8 +150,6 @@ pub enum SatellitePowerTopology {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LnbRegistryEntry {
     pub id: LnbRuntimeId,
-    /// 検証済み物理給電レールの識別子。公開名・独立した選局資源とは区別する。
-    pub physical_key: String,
     pub name: Option<String>,
     pub owner_frontend_id: FrontendRuntimeId,
     pub profile: LnbRegistryProfile,
@@ -907,6 +905,31 @@ impl RuntimeRegistry {
             .map_err(maleicacid_tuner_hal2_lnb::LnbCompletionFailure::into_failure)
     }
 
+    pub(crate) fn lnb_close_requires_backend_io(
+        &self,
+        id: LnbRuntimeId,
+        reason: maleicacid_tuner_hal2_lnb::LnbLifecycleReason,
+    ) -> Result<bool, LnbFailureRecord> {
+        self.lnb_registry
+            .rails
+            .close_requires_backend_io(id, reason)
+    }
+
+    /// 物理OFFで給電が失われる全nodeのbackend FDの寿命を照会する。
+    pub(crate) fn lnb_has_active_control_worker(&self, id: LnbRuntimeId) -> Result<bool, HalError> {
+        for frontend_id in self.lnb_rail_frontend_ids(id) {
+            let control_fd = self
+                .frontend_runtime(frontend_id)
+                .and_then(FrontendRuntime::frontend_control_fd);
+            if let Some(control_fd) = control_fd {
+                if control_fd.has_active_worker()? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn lnb_close_requires_quarantine_recovery(
         &self,
         id: LnbRuntimeId,
@@ -979,6 +1002,10 @@ impl RuntimeRegistry {
             .rails
             .finish_diseqc(id, prepared, outcome)
             .map_err(maleicacid_tuner_hal2_lnb::LnbCompletionFailure::into_failure)
+    }
+
+    pub(crate) fn lnb_physical_key(&self, id: LnbRuntimeId) -> Option<&str> {
+        self.lnb_registry.rails.physical_key(id)
     }
 
     pub(crate) fn lnb_physical_io_authority(
@@ -1192,11 +1219,15 @@ impl RuntimeRegistry {
         self.lnb_registry.assignment_leases.remove(&frontend_id);
     }
 
-    pub fn register_lnb(&mut self, entry: LnbRegistryEntry) -> Result<(), RegistryCommitError> {
+    /// probeで検証したレール識別子はLnbRailRegistryだけに保持する。
+    pub fn register_lnb(
+        &mut self,
+        entry: LnbRegistryEntry,
+        physical_key: String,
+    ) -> Result<(), RegistryCommitError> {
         if self.lnb_registry.entries.contains_key(&entry.id) {
             return Err(RegistryCommitError::DuplicateLnbId { id: entry.id });
         }
-        let physical_key = entry.physical_key.clone();
         if let Some(existing_id) = self.lnb_registry.rails.first_endpoint_on_key(&physical_key) {
             let compatible = self
                 .lnb_registry

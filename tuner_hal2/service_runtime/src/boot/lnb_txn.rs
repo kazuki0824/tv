@@ -234,24 +234,25 @@ impl<'a> LnbMutationContext<'a> {
         let physical_recovery = registry
             .lnb_close_requires_quarantine_recovery(lnb_key, reason)
             .map_err(map_lnb_failure)?;
+        // 論理解放済みのpeerに残っているreaderも、最後の物理OFFの対象となる。
+        let physical_close = if quarantined {
+            physical_recovery
+        } else {
+            registry
+                .lnb_close_requires_backend_io(lnb_key, reason)
+                .map_err(map_lnb_failure)?
+        };
+        if physical_close && registry.lnb_has_active_control_worker(lnb_key)? {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "LNB physical close still has an active worker",
+            ));
+        }
         if quarantined {
             for frontend_id in self.runtime.registry().lnb_rail_frontend_ids(lnb_key) {
                 // 論理解放でpeerの物理給電・workerには触れない。物理回収する場合だけレール全体を照合する。
                 if !physical_recovery && frontend_id != owner_frontend_id {
                     continue;
-                }
-                let control_fd = self
-                    .runtime
-                    .registry()
-                    .frontend_runtime(frontend_id)
-                    .and_then(|frontend| frontend.frontend_control_fd());
-                if let Some(control_fd) = control_fd.filter(|_| physical_recovery) {
-                    if control_fd.has_active_worker()? {
-                        return Err(HalError::invalid_state(
-                            HalInvalidStateKind::InvalidLifecycle,
-                            "LNB close recovery still has an active worker",
-                        ));
-                    }
                 }
                 if self
                     .runtime

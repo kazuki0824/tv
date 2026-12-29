@@ -573,6 +573,20 @@ impl LnbRailRegistry {
                 == Some(&CommittedRailVoltage::Applied(crate::LnbVoltage::None)))
     }
 
+    /// 物理OFFを実行するcloseかを、準備と同じレール需要判定で照会する。
+    pub fn close_requires_backend_io(
+        &self,
+        id: LnbRuntimeId,
+        reason: LnbLifecycleReason,
+    ) -> Result<bool, LnbFailureRecord> {
+        let runtime = self
+            .runtimes
+            .get(&id)
+            .ok_or_else(|| Self::missing_runtime_failure(id))?;
+        Ok(runtime.state() != crate::LnbRuntimeState::Closed
+            && !self.close_can_be_logical(id, reason)?)
+    }
+
     /// 隔離済みendpointの後片付けが物理回収を必要とするかを既存需要から判定する。
     pub fn close_requires_quarantine_recovery(
         &self,

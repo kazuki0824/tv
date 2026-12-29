@@ -5495,13 +5495,16 @@ mod frontend_root_reopen_tests {
             .unwrap();
         service
             .registry_mut_for_test()
-            .register_lnb(LnbRegistryEntry {
-                id: LnbRuntimeId(10000 + id),
-                physical_key: rail_name.into(),
-                name: Some(rail_name.into()),
-                owner_frontend_id: FrontendRuntimeId(id),
-                profile,
-            })
+            .register_lnb(
+                LnbRegistryEntry {
+                    id: LnbRuntimeId(10000 + id),
+
+                    name: Some(rail_name.into()),
+                    owner_frontend_id: FrontendRuntimeId(id),
+                    profile,
+                },
+                rail_name.into(),
+            )
             .unwrap();
     }
 
@@ -6857,13 +6860,16 @@ mod frontend_root_reopen_tests {
                     .unwrap();
                 service
                     .registry_mut_for_test()
-                    .register_lnb(LnbRegistryEntry {
-                        id: b,
-                        physical_key: if same_rail { "test-lnb" } else { "other-lnb" }.into(),
-                        name: Some(if same_rail { "test-lnb" } else { "other-lnb" }.into()),
-                        owner_frontend_id: FrontendRuntimeId(2),
-                        profile,
-                    })
+                    .register_lnb(
+                        LnbRegistryEntry {
+                            id: b,
+
+                            name: Some(if same_rail { "test-lnb" } else { "other-lnb" }.into()),
+                            owner_frontend_id: FrontendRuntimeId(2),
+                            profile,
+                        },
+                        if same_rail { "test-lnb" } else { "other-lnb" }.into(),
+                    )
                     .unwrap();
                 let object = service
                     .root_open_txn()
