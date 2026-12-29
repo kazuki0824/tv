@@ -904,7 +904,7 @@ pub struct ObjectCloseCleanupAttempt {
     cascade_entries: Vec<RuntimeObjectEntry>,
     domain_cleanup_step: CleanupStep,
     artifact_cleanup_commands: Vec<ObjectCloseArtifactCleanupCommand>,
-    domain_cleanup_commands: Vec<ObjectDomainCleanupCommand>,
+    domain_cleanup_command: Option<ObjectDomainCleanupCommand>,
 }
 
 #[must_use = "begin_cleanup_attempt must be called immediately before external cleanup"]
@@ -953,14 +953,15 @@ impl ObjectCloseUseCasePlan {
             .object_table_mut()
             .begin_close_cleanup_attempt(authority.object_id, authority.generation, authority.key)
             .map_err(object_table_error_to_hal)?;
-        let target_is_frontend = cascade_entries.iter().any(|entry| {
-            entry.object_id == authority.object_id
-                && entry.generation == authority.generation
-                && entry.object_kind == AidlObjectKind::Frontend
-        });
+        let root_kind = cascade_entries
+            .iter()
+            .find(|entry| {
+                entry.object_id == authority.object_id && entry.generation == authority.generation
+            })
+            .map(|entry| entry.object_kind);
         // 計画発行後に子の通常closeがcallback解除まで成功し、物理回収だけ
         // pendingになった場合、移管前に完了したcallback解除を再実行しない。
-        if target_is_frontend {
+        if root_kind == Some(AidlObjectKind::Frontend) {
             artifact_cleanup_commands.retain(|command| {
                 command.kind != ObjectCloseArtifactCleanupKind::LnbOwnerLossCallbackRegistration
                     || runtime.has_callback_registration(
@@ -971,24 +972,17 @@ impl ObjectCloseUseCasePlan {
                     )
             });
         }
-        let domain_cleanup_commands = cascade_entries
-            .iter()
-            .find(|entry| {
-                entry.object_id == authority.object_id && entry.generation == authority.generation
-            })
-            .and_then(|root| {
-                ObjectDomainCleanupCommand::for_root(
-                    ObjectCleanupExecutionFence::new(
-                        runtime.object_table(),
-                        authority.object_id,
-                        authority.generation,
-                        Some(key),
-                    ),
-                    root.object_kind,
-                )
-            })
-            .into_iter()
-            .collect();
+        let domain_cleanup_command = root_kind.and_then(|kind| {
+            ObjectDomainCleanupCommand::for_root(
+                ObjectCleanupExecutionFence::new(
+                    runtime.object_table(),
+                    authority.object_id,
+                    authority.generation,
+                    Some(key),
+                ),
+                kind,
+            )
+        });
         Ok(ObjectCloseCleanupAttempt {
             completion: CloseCleanupAttemptIdentity {
                 owner: authority.owner,
@@ -999,7 +993,7 @@ impl ObjectCloseUseCasePlan {
             cascade_entries,
             domain_cleanup_step,
             artifact_cleanup_commands,
-            domain_cleanup_commands,
+            domain_cleanup_command,
         })
     }
 }
@@ -1021,7 +1015,7 @@ impl ObjectCloseCleanupAttempt {
             cascade_entries,
             domain_cleanup_step,
             artifact_cleanup_commands,
-            domain_cleanup_commands,
+            domain_cleanup_command,
         } = self;
         let fence = ObjectCleanupExecutionFence {
             owner: completion.owner.clone(),
@@ -1044,7 +1038,7 @@ impl ObjectCloseCleanupAttempt {
                     .execute_outcome_with(artifact_executor),
             );
         }
-        for command in domain_cleanup_commands {
+        if let Some(command) = domain_cleanup_command {
             let outcome = command.execute_with(domain_executor);
             report.push(ObjectCleanupStepOutcome::domain(
                 domain_cleanup_step,
@@ -1083,7 +1077,7 @@ pub struct ObjectDropLeakQuarantinePlan {
     generation: AidlObjectGeneration,
     cascade_entries: Vec<RuntimeObjectEntry>,
     artifact_cleanup_commands: Vec<ObjectArtifactCleanupCommand>,
-    domain_cleanup_commands: Vec<ObjectDomainCleanupCommand>,
+    domain_cleanup_command: Option<ObjectDomainCleanupCommand>,
 }
 
 #[must_use]
@@ -1159,14 +1153,12 @@ const _: fn(
 impl ObjectDropLeakQuarantinePlan {
     #[cfg(test)]
     pub(crate) fn execute_frontend_domain_for_test(
-        mut self,
+        self,
         runtime: crate::SharedFrontendRuntime,
     ) -> Result<(), HalError> {
         let command = self
-            .domain_cleanup_commands
-            .pop()
+            .domain_cleanup_command
             .expect("frontend cleanup command");
-        assert!(self.domain_cleanup_commands.is_empty());
         crate::FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
             runtime,
             command,
@@ -1192,10 +1184,10 @@ impl ObjectDropLeakQuarantinePlan {
             generation,
             cascade_entries,
             artifact_cleanup_commands,
-            domain_cleanup_commands,
+            domain_cleanup_command,
         } = self;
         let mut report = ObjectCleanupExecutionReport::new();
-        for command in domain_cleanup_commands {
+        if let Some(command) = domain_cleanup_command {
             let outcome = command.execute_with(domain_executor);
             report.push(ObjectCleanupStepOutcome::domain(
                 CleanupStep::ReleaseBackend,
@@ -2035,47 +2027,6 @@ pub(crate) fn plan_and_begin_object_close_method_call_dispatch(
     )
 }
 
-/// Frontendの物理owner lossで終了する公開LNBの現世代を取得する。
-fn frontend_owner_loss_lnb_keys(
-    runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-) -> Result<Vec<(AidlObjectId, AidlObjectGeneration)>, HalError> {
-    let entry = runtime
-        .object_table()
-        .entry(object_id)
-        .filter(|entry| entry.generation == generation)
-        .ok_or_else(|| {
-            HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "cleanup object generation mismatch",
-            )
-        })?;
-    if entry.object_kind != AidlObjectKind::Frontend {
-        return Ok(Vec::new());
-    }
-    let frontend_id = i32::try_from(entry.ledger_id.0).map_err(|_| {
-        HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "frontend runtime ID is outside range",
-        )
-    })?;
-    Ok(runtime
-        .registry()
-        .owned_lnb_ids_for_frontend(crate::registry::FrontendRuntimeId(frontend_id))
-        .into_iter()
-        .filter_map(|id| {
-            runtime
-                .object_table()
-                .active_entry_for_runtime(
-                    AidlObjectKind::Lnb,
-                    maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(id.0)),
-                )
-                .map(|entry| (entry.object_id, entry.generation))
-        })
-        .collect())
-}
-
 pub(crate) fn plan_and_begin_object_close_command_dispatch(
     runtime: &mut TunerServiceRuntime,
     object_id: AidlObjectId,
@@ -2094,11 +2045,8 @@ pub(crate) fn plan_and_begin_object_close_command_dispatch(
         executable_request,
     )? {
         AidlObjectCloseability::BeginClose => {
-            let owned_lnbs = frontend_owner_loss_lnb_keys(runtime, object_id, generation)?;
-            let (_, key) = runtime
-                .object_table_mut()
-                .begin_close_cascade_with_owned_lnbs(object_id, generation, step, &owned_lnbs)
-                .map_err(object_table_error_to_hal)?;
+            let (_, key) =
+                runtime.begin_close_cascade_with_owned_lnbs(object_id, generation, step)?;
             Ok(CloseCleanupAuthority {
                 owner: runtime.object_table().domain_cleanup_identity().clone(),
                 object_id,
@@ -2207,11 +2155,8 @@ pub fn quarantine_object_drop_leak_use_case(
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
 ) -> Result<Option<ObjectDropLeakQuarantinePlan>, HalError> {
-    let owned_lnbs = frontend_owner_loss_lnb_keys(runtime, object_id, generation)?;
-    let Some(cascade_entries) = runtime
-        .object_table_mut()
-        .begin_quarantine_cleanup_with_owned_lnbs(object_id, generation, &owned_lnbs)
-        .map_err(object_table_error_to_hal)?
+    let Some(cascade_entries) =
+        runtime.begin_quarantine_cleanup_with_owned_lnbs(object_id, generation)?
     else {
         return Ok(None);
     };
@@ -2219,19 +2164,17 @@ pub fn quarantine_object_drop_leak_use_case(
         ObjectCleanupExecutionFence::new(runtime.object_table(), object_id, generation, None);
     let artifact_cleanup_commands =
         artifact_cleanup_commands_for_drop_leak_plan(runtime, &cascade_entries, &fence);
-    let domain_cleanup_commands = cascade_entries
+    let domain_cleanup_command = cascade_entries
         .iter()
         .find(|entry| entry.object_id == object_id && entry.generation == generation)
-        .and_then(|root| ObjectDomainCleanupCommand::for_root(fence, root.object_kind))
-        .into_iter()
-        .collect();
+        .and_then(|root| ObjectDomainCleanupCommand::for_root(fence, root.object_kind));
     Ok(Some(ObjectDropLeakQuarantinePlan {
         owner: runtime.object_table().domain_cleanup_identity().clone(),
         object_id,
         generation,
         cascade_entries,
         artifact_cleanup_commands,
-        domain_cleanup_commands,
+        domain_cleanup_command,
     }))
 }
 
@@ -3864,8 +3807,7 @@ mod frontend_root_reopen_tests {
             .begin_cleanup_attempt(&mut service)
             .unwrap()
         };
-        let command = attempt.domain_cleanup_commands.pop().unwrap();
-        assert!(attempt.domain_cleanup_commands.is_empty());
+        let command = attempt.domain_cleanup_command.take().unwrap();
         let result = if owner_loss {
             FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
                 runtime.clone(),
@@ -4223,7 +4165,7 @@ mod frontend_root_reopen_tests {
                 finish_simulated_close(&mut a.lock().unwrap(), completion, Ok(())).unwrap();
             }
             // 別tableの完了票が正規試行を消費していないことを実際のcloseで確認する。
-            let command = b_attempt.domain_cleanup_commands.pop().unwrap();
+            let command = b_attempt.domain_cleanup_command.take().unwrap();
             crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
                 Arc::clone(&b),
                 command,
@@ -4267,7 +4209,7 @@ mod frontend_root_reopen_tests {
                 .unwrap()
             };
             let mut first = issue();
-            let old = first.domain_cleanup_commands.pop().unwrap();
+            let old = first.domain_cleanup_command.take().unwrap();
             assert!(finish_simulated_close(
                 &mut runtime.lock().unwrap(),
                 first.completion,
@@ -4287,7 +4229,7 @@ mod frontend_root_reopen_tests {
             let mut attempt = retry.unwrap_or_else(issue);
             let report = FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
                 Arc::clone(&runtime),
-                attempt.domain_cleanup_commands.pop().unwrap(),
+                attempt.domain_cleanup_command.take().unwrap(),
                 FrontendWorkerCancelReason::FrontendClosing,
             )
             .unwrap();
@@ -4307,7 +4249,7 @@ mod frontend_root_reopen_tests {
                     .begin_cleanup_attempt(&mut service)
                     .unwrap()
             };
-            let old = first.domain_cleanup_commands.pop().unwrap();
+            let old = first.domain_cleanup_command.take().unwrap();
             assert!(finish_simulated_close(
                 &mut runtime.lock().unwrap(),
                 first.completion,
@@ -4338,7 +4280,7 @@ mod frontend_root_reopen_tests {
             });
             crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
                 Arc::clone(&runtime),
-                attempt.domain_cleanup_commands.pop().unwrap(),
+                attempt.domain_cleanup_command.take().unwrap(),
             )
             .unwrap();
             finish_simulated_close(&mut runtime.lock().unwrap(), attempt.completion, Ok(()))
@@ -4373,7 +4315,7 @@ mod frontend_root_reopen_tests {
                     let lnb = open_lnb(&mut runtime, 10001);
                     let peer = open_lnb(&mut runtime, 10002);
                     let root = if frontend_root { &frontend } else { &lnb };
-                    let commands = if drop_leak {
+                    let command = if drop_leak {
                         let plan = quarantine_object_drop_leak_use_case(
                             &mut runtime,
                             root.object_id(),
@@ -4388,7 +4330,7 @@ mod frontend_root_reopen_tests {
                             root.generation(),
                         )
                         .map_or(true, |plan| plan.is_none()));
-                        plan.domain_cleanup_commands
+                        plan.domain_cleanup_command
                     } else {
                         let method = if frontend_root {
                             AidlMethodCall::FrontendClose
@@ -4405,10 +4347,9 @@ mod frontend_root_reopen_tests {
                         .unwrap()
                         .begin_cleanup_attempt(&mut runtime)
                         .unwrap()
-                        .domain_cleanup_commands
+                        .domain_cleanup_command
                     };
-                    assert_eq!(commands.len(), 1);
-                    let command = &commands[0];
+                    let command = command.as_ref().unwrap();
                     assert_eq!(
                         (command.object_id(), command.generation()),
                         (root.object_id(), root.generation())
@@ -4457,14 +4398,27 @@ mod frontend_root_reopen_tests {
                         )
                         .unwrap();
                         assert!(resolve(&runtime, &wrong).is_err());
-                        assert!(runtime
-                            .object_table()
-                            .entry(other.object_id())
-                            .unwrap()
-                            .lifecycle
-                            .is_live());
+                        assert_eq!(runtime.object_table().entry(other.object_id()), Some(other));
                     }
                     if frontend_root {
+                        let child = runtime.object_table().entry(lnb.object_id()).unwrap();
+                        assert_eq!(
+                            child.owner,
+                            crate::RuntimeOwnerRelation::Frontend {
+                                frontend: frontend.object_id(),
+                                generation: frontend.generation(),
+                            }
+                        );
+                        assert_eq!(
+                            child.lifecycle,
+                            if drop_leak {
+                                crate::RuntimeObjectLifecycle::Quarantined
+                            } else {
+                                crate::RuntimeObjectLifecycle::Closing {
+                                    step: CleanupStep::ReleaseBackend,
+                                }
+                            }
+                        );
                         // 実際の子LNBも個別のdomain cleanup対象としては発行されない。
                         let wrong = ObjectDomainCleanupCommand::for_root(
                             ObjectCleanupExecutionFence::new(
@@ -4499,9 +4453,10 @@ mod frontend_root_reopen_tests {
             let lnb = open_lnb(&mut runtime, 10001);
             let peer = open_lnb(&mut runtime, 10002);
             assert_eq!(
-                frontend_owner_loss_lnb_keys(&runtime, frontend.object_id(), frontend.generation())
-                    .unwrap(),
-                [(lnb.object_id(), lnb.generation())]
+                runtime
+                    .registry()
+                    .owned_lnb_ids_for_frontend(FrontendRuntimeId(1)),
+                [crate::registry::LnbRuntimeId(10001)]
             );
             for entry in [&frontend, &lnb, &peer] {
                 assert_eq!(entry.owner, crate::RuntimeOwnerRelation::Root);
@@ -4546,7 +4501,7 @@ mod frontend_root_reopen_tests {
             .open_frontend_root_object_for_id(1, open_method())
             .unwrap();
         let first = open_lnb(&mut service, 10001);
-        let _peer = open_lnb(&mut service, 10002);
+        let peer = open_lnb(&mut service, 10002);
         let extra = open_lnb(&mut service, 10003);
         assert_eq!(
             service
@@ -4554,14 +4509,26 @@ mod frontend_root_reopen_tests {
                 .owned_lnb_ids_for_frontend(FrontendRuntimeId(1)),
             vec![LnbRuntimeId(10001), LnbRuntimeId(10003)]
         );
+        let plan = close_object_use_case(
+            &mut service,
+            frontend.object_id(),
+            frontend.generation(),
+            AidlObjectKind::Frontend,
+            AidlMethodCall::FrontendClose,
+        )
+        .unwrap();
         assert_eq!(
-            frontend_owner_loss_lnb_keys(&service, frontend.object_id(), frontend.generation())
-                .unwrap(),
+            plan.cascade_entries
+                .iter()
+                .filter(|entry| entry.object_kind == AidlObjectKind::Lnb)
+                .map(|entry| (entry.object_id(), entry.generation()))
+                .collect::<Vec<_>>(),
             vec![
                 (first.object_id(), first.generation()),
-                (extra.object_id(), extra.generation()),
+                (extra.object_id(), extra.generation())
             ]
         );
+        assert_eq!(service.object_table().entry(peer.object_id()), Some(&peer));
     }
 
     fn register_lnb_callback_and_apply_peer_voltage(
@@ -4663,8 +4630,7 @@ mod frontend_root_reopen_tests {
                                 .is_err());
                             plan.begin_cleanup_attempt(&mut service).unwrap()
                         };
-                        assert_eq!(attempt.domain_cleanup_commands.len(), 1);
-                        let command = attempt.domain_cleanup_commands.pop().unwrap();
+                        let command = attempt.domain_cleanup_command.take().unwrap();
                         assert_eq!(command.object_kind(), AidlObjectKind::Frontend);
                         crate::FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
                             Arc::clone(&runtime), command,
@@ -4873,7 +4839,7 @@ mod frontend_root_reopen_tests {
                     )
                     .unwrap();
                 let runtime = Arc::new(Mutex::new(service));
-                let command = child_attempt.domain_cleanup_commands.pop().unwrap();
+                let command = child_attempt.domain_cleanup_command.take().unwrap();
                 let error = crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
                     Arc::clone(&runtime),
                     command,
@@ -4922,7 +4888,7 @@ mod frontend_root_reopen_tests {
                     )
                     .unwrap()
                     .unwrap();
-                    assert_eq!(plan.domain_cleanup_commands.len(), 1);
+                    assert!(plan.domain_cleanup_command.is_some());
                     assert_recovery_owner();
                     let report = plan.execute_terminalization_report_with_executor(
                         &mut DropLeakTestExecutor(Arc::clone(&runtime)),
@@ -4943,8 +4909,7 @@ mod frontend_root_reopen_tests {
                         attempt.artifact_cleanup_commands.is_empty(),
                         "completed child callback cleanup must not run again"
                     );
-                    assert_eq!(attempt.domain_cleanup_commands.len(), 1);
-                    let command = attempt.domain_cleanup_commands.pop().unwrap();
+                    let command = attempt.domain_cleanup_command.take().unwrap();
                     crate::FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
                         Arc::clone(&runtime),
                         command,
@@ -5038,7 +5003,7 @@ mod frontend_root_reopen_tests {
             )
             .unwrap()
             .unwrap();
-            assert_eq!(plan.domain_cleanup_commands.len(), 1);
+            assert!(plan.domain_cleanup_command.is_some());
             assert_eq!(
                 service
                     .object_table()
@@ -5049,8 +5014,8 @@ mod frontend_root_reopen_tests {
             );
             let runtime = Arc::new(Mutex::new(service));
             let domain = plan
-                .domain_cleanup_commands
-                .pop()
+                .domain_cleanup_command
+                .take()
                 .unwrap()
                 .execute_with(&mut DropLeakTestExecutor(Arc::clone(&runtime)));
             domain.result().unwrap();
@@ -5880,8 +5845,7 @@ mod frontend_root_reopen_tests {
             };
             for _ in 0..2 {
                 let mut attempt = begin();
-                let command = attempt.domain_cleanup_commands.pop().unwrap();
-                assert!(attempt.domain_cleanup_commands.is_empty());
+                let command = attempt.domain_cleanup_command.take().unwrap();
                 let result = FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
                     Arc::clone(&runtime),
                     command,
@@ -5955,7 +5919,7 @@ mod frontend_root_reopen_tests {
                     .unwrap();
             }
             let mut attempt = begin();
-            let command = attempt.domain_cleanup_commands.pop().unwrap();
+            let command = attempt.domain_cleanup_command.take().unwrap();
             FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
                 Arc::clone(&runtime),
                 command,
@@ -6093,7 +6057,7 @@ mod frontend_root_reopen_tests {
                         .begin_cleanup_attempt(&mut guard)
                         .unwrap()
                     };
-                    let command = attempt.domain_cleanup_commands.pop().unwrap();
+                    let command = attempt.domain_cleanup_command.take().unwrap();
                     let result = FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
                         Arc::clone(&runtime),
                         command,
@@ -6309,8 +6273,7 @@ mod frontend_root_reopen_tests {
                         .begin_cleanup_attempt(&mut guard)
                         .unwrap()
                     };
-                    let command = attempt.domain_cleanup_commands.pop().unwrap();
-                    assert!(attempt.domain_cleanup_commands.is_empty());
+                    let command = attempt.domain_cleanup_command.take().unwrap();
                     // /dev/nullを使うfixtureで成功するのは、物理OFFを伴わない論理closeだけ。
                     crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
                         runtime.clone(),
@@ -6386,7 +6349,7 @@ mod frontend_root_reopen_tests {
                             .begin_cleanup_attempt(&mut guard)
                             .unwrap()
                         };
-                        let command = attempt.domain_cleanup_commands.pop().unwrap();
+                        let command = attempt.domain_cleanup_command.take().unwrap();
                         FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
                             Arc::clone(&runtime),
                             command,
@@ -6956,7 +6919,7 @@ mod frontend_root_reopen_tests {
                             .unwrap()
                             .begin_cleanup_attempt(service)
                             .unwrap();
-                            let command = attempt.domain_cleanup_commands.pop().unwrap();
+                            let command = attempt.domain_cleanup_command.take().unwrap();
                             let id =
                             crate::object_lifecycle::aidl_lnb_public_runtime_id_for_close_command(
                                 service, &command,
@@ -7275,7 +7238,7 @@ mod frontend_root_reopen_tests {
                                 .unwrap()
                                 .begin_cleanup_attempt(&mut guard)
                                 .unwrap();
-                                let command = attempt.domain_cleanup_commands.pop().unwrap();
+                                let command = attempt.domain_cleanup_command.take().unwrap();
                                 assert_eq!(crate::object_lifecycle::aidl_lnb_public_runtime_id_for_close_command(&guard, &command).unwrap(), b.0);
                                 // ホストの実適用結果注入: 通常の準備票と確定処理を使う。
                                 let prepared = guard
@@ -7673,7 +7636,7 @@ mod frontend_root_reopen_tests {
                     )
                     .unwrap()
                     .unwrap();
-                    plan.domain_cleanup_commands.pop().unwrap()
+                    plan.domain_cleanup_command.take().unwrap()
                 } else {
                     let method = if frontend {
                         AidlMethodCall::FrontendClose
@@ -7690,7 +7653,7 @@ mod frontend_root_reopen_tests {
                     .unwrap()
                     .begin_cleanup_attempt(&mut runtime)
                     .unwrap();
-                    attempt.domain_cleanup_commands.pop().unwrap()
+                    attempt.domain_cleanup_command.take().unwrap()
                 };
                 (runtime, command)
             };
