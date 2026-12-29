@@ -560,7 +560,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 );
                 let new = service
                     .root_open_txn()
-                    .open_lnb_root_object_for_id_committed_for_test(lnb_id.0, open_method())
+                    .open_lnb_root_object_for_id(lnb_id.0, open_method())
                     .unwrap();
                 assert_ne!(new.generation(), old.generation());
                 assert_eq!(
@@ -611,7 +611,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             let mut lnb_service = shared_power_profile_runtime(profile);
             let lnb = lnb_service
                 .root_open_txn()
-                .open_lnb_root_object_for_id_committed_for_test(
+                .open_lnb_root_object_for_id(
                     10001,
                     AidlMethodCall::PublicApi {
                         object: AidlObjectKind::Tuner,

@@ -372,15 +372,6 @@ impl RootOpenTxn<'_> {
     }
 
     #[cfg(test)]
-    pub(crate) fn open_lnb_root_object_for_id_committed_for_test(
-        &mut self,
-        lnb_id: i32,
-        method: AidlMethodCall,
-    ) -> Result<RuntimeObjectEntry, HalError> {
-        self.open_lnb_root_object_for_id(lnb_id, method)
-    }
-
-    #[cfg(test)]
     pub(crate) fn open_lnb_root_object_for_id_with_failed_preparation_for_test(
         &mut self,
         lnb_id: i32,

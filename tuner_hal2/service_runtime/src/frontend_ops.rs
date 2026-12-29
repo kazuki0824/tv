@@ -621,7 +621,7 @@ impl FrontendTuneScanTxn {
                             .lnb_control_frontend(lnb_id)
                             .and_then(|entry| guard.registry().frontend_runtime(entry.id))
                             .and_then(
-                                maleicacid_tuner_hal2_device::FrontendRuntime::px4_control_fd,
+                                maleicacid_tuner_hal2_device::FrontendRuntime::frontend_control_fd,
                             ),
                     )
                 };
@@ -1358,7 +1358,7 @@ mod fixed_power_begin_tests {
                     let object = public_open.map(|id| {
                         let object = service
                             .root_open_txn()
-                            .open_lnb_root_object_for_id_committed_for_test(
+                            .open_lnb_root_object_for_id(
                                 id.0,
                                 AidlMethodCall::PublicApi {
                                     object: AidlObjectKind::Tuner,
@@ -1572,7 +1572,7 @@ mod fixed_power_begin_tests {
             if peer != Peer::Unopened {
                 service
                     .root_open_txn()
-                    .open_lnb_root_object_for_id_committed_for_test(
+                    .open_lnb_root_object_for_id(
                         10002,
                         AidlMethodCall::PublicApi {
                             object: AidlObjectKind::Tuner,

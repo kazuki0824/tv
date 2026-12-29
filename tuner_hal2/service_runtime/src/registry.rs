@@ -594,9 +594,9 @@ impl RuntimeRegistry {
                 existing.backend == entry.backend && existing.device_path == entry.device_path
             })
             .and_then(|existing| self.frontend_runtimes.get(&existing.id))
-            .and_then(FrontendRuntime::px4_control_fd);
+            .and_then(FrontendRuntime::frontend_control_fd);
         let runtime =
-            FrontendRuntime::new_with_px4_control_fd(entry.id.0, entry.backend, control_fd);
+            FrontendRuntime::new_with_frontend_control_fd(entry.id.0, entry.backend, control_fd);
         self.frontend_runtimes.insert(entry.id, runtime);
         self.frontend_demux_start_in_flight
             .insert(entry.id, Arc::new(AtomicBool::new(false)));
@@ -1992,7 +1992,7 @@ mod single_use_contract_tests {
             registry
                 .frontend_runtime(FrontendRuntimeId(id))
                 .unwrap()
-                .px4_control_fd()
+                .frontend_control_fd()
                 .unwrap()
         };
         assert_eq!(fd(1), fd(3));

@@ -39,19 +39,19 @@ use crate::runtime::{FrontendSignalState, FrontendWorkerContext};
 /// 電圧・leaseの正本はservice runtimeのLnbRegistryにあり、ここではFDの寿命と
 /// 当該FDのioctl成功を物理適用の証跡として使用できるかだけを管理する。
 #[derive(Clone, Debug)]
-pub struct Px4ControlFd(Arc<PoisonTrackedMutex<Px4ControlFdState>>);
+pub struct FrontendControlFd(Arc<PoisonTrackedMutex<FrontendControlFdState>>);
 
-impl Default for Px4ControlFd {
+impl Default for FrontendControlFd {
     fn default() -> Self {
         Self(Arc::new(PoisonTrackedMutex::new(
-            Px4ControlFdState::default(),
-            RuntimeLockKind::Px4ControlFd,
+            FrontendControlFdState::default(),
+            RuntimeLockKind::FrontendControlFd,
         )))
     }
 }
 
 #[derive(Debug, Default)]
-struct Px4ControlFdState {
+struct FrontendControlFdState {
     file: Weak<File>,
     worker: Weak<BackendSessionFile>,
     retained_power: Option<Arc<File>>,
@@ -88,16 +88,16 @@ impl From<File> for BackendSessionFile {
     }
 }
 
-impl PartialEq for Px4ControlFd {
+impl PartialEq for FrontendControlFd {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-impl Eq for Px4ControlFd {}
+impl Eq for FrontendControlFd {}
 
-impl Px4ControlFd {
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Px4ControlFdState>, HalError> {
+impl FrontendControlFd {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, FrontendControlFdState>, HalError> {
         self.0.lock().map_err(HalError::LockPoisoned)
     }
 
@@ -109,7 +109,7 @@ impl Px4ControlFd {
         if state.worker.upgrade().is_some() {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
-                "PX4 control FD already has a worker",
+                "frontend control FD already has a worker",
             ));
         }
         let file = state.open(open)?;
@@ -178,7 +178,7 @@ impl Px4ControlFd {
     }
 }
 
-impl Px4ControlFdState {
+impl FrontendControlFdState {
     fn open(
         &mut self,
         open: impl FnOnce() -> Result<File, HalError>,
@@ -199,7 +199,7 @@ pub struct FrontendBackendTunePlan {
     backend: FrontendBackendKind,
     device_path: FrontendDevicePath,
     request: FrontendTuneRequest,
-    control_fd: Option<Px4ControlFd>,
+    control_fd: Option<FrontendControlFd>,
 }
 
 impl FrontendBackendTunePlan {
@@ -228,7 +228,7 @@ impl FrontendBackendTunePlan {
         self.frontend_id
     }
 
-    pub fn with_px4_control_fd(mut self, control_fd: Option<Px4ControlFd>) -> Self {
+    pub fn with_frontend_control_fd(mut self, control_fd: Option<FrontendControlFd>) -> Self {
         self.control_fd = control_fd;
         self
     }
@@ -1031,7 +1031,7 @@ pub struct FrontendBackendLnbApplyPlan {
     backend: FrontendBackendKind,
     device_path: FrontendDevicePath,
     voltage: FrontendLnbVoltage,
-    control_fd: Option<Px4ControlFd>,
+    control_fd: Option<FrontendControlFd>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1057,7 +1057,7 @@ impl FrontendBackendLnbApplyPlan {
         }
     }
 
-    pub fn with_px4_control_fd(mut self, control_fd: Option<Px4ControlFd>) -> Self {
+    pub fn with_frontend_control_fd(mut self, control_fd: Option<FrontendControlFd>) -> Self {
         self.control_fd = control_fd;
         self
     }
@@ -1764,15 +1764,15 @@ mod tests {
     }
 
     #[test]
-    fn px4_control_fd_poison_keeps_typed_identity_and_count() {
-        let control = Px4ControlFd::default();
+    fn frontend_control_fd_poison_keeps_typed_identity_and_count() {
+        let control = FrontendControlFd::default();
         let _ = std::panic::catch_unwind(|| {
             let _guard = control.lock().unwrap();
             panic!("inject control FD poison");
         });
         let first = control.has_active_worker().unwrap_err();
         assert!(matches!(first, HalError::LockPoisoned(p)
-            if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 1));
+            if p.lock == RuntimeLockKind::FrontendControlFd && p.poison_count == 1));
         let outcome = control.apply_voltage(
             FrontendBackendKind::Px4CharDevice,
             FrontendLnbVoltage::Voltage15V,
@@ -1781,18 +1781,18 @@ mod tests {
         );
         assert!(
             matches!(outcome, FrontendBackendLnbApplyOutcome::Rejected(HalError::LockPoisoned(p))
-            if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 2)
+            if p.lock == RuntimeLockKind::FrontendControlFd && p.poison_count == 2)
         );
         assert!(matches!(
             control.open_worker(|| panic!("poisoned FD must not open")),
             Err(HalError::LockPoisoned(p))
-                if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 3
+                if p.lock == RuntimeLockKind::FrontendControlFd && p.poison_count == 3
         ));
     }
 
     #[test]
     fn dvb_power_control_fd_survives_idle_to_tune_and_replacement() {
-        let control = Px4ControlFd::default();
+        let control = FrontendControlFd::default();
         let mut opened = None;
         let mut writes = 0;
         assert_eq!(
@@ -1810,7 +1810,7 @@ mod tests {
         );
         let plan = fresh_tune_executor(FrontendBackendKind::LinuxDvb)
             .plan
-            .with_px4_control_fd(Some(control.clone()));
+            .with_frontend_control_fd(Some(control.clone()));
         // 最後の書込みFDが閉じればLinux DVBがOFFへ戻すため、workerがなくても
         // 同じopen file descriptionが生存することが電圧確定値の根拠になる。
         for _ in 0..2 {
@@ -1845,9 +1845,9 @@ mod tests {
 
     #[test]
     fn px4_lnb_ioctl_failure_keeps_worker_control_fd_for_retry() {
-        let control = Px4ControlFd::default();
+        let control = FrontendControlFd::default();
         let mut plan = fresh_tune_executor(FrontendBackendKind::Px4CharDevice).plan;
-        plan = plan.with_px4_control_fd(Some(control.clone()));
+        plan = plan.with_frontend_control_fd(Some(control.clone()));
         let executor = FrontendBackendTuneExecutor::open(plan.clone(), None).unwrap();
         let fd = executor.file_fd().unwrap();
         let lnb_plan = FrontendBackendLnbApplyPlan::new(
@@ -1856,7 +1856,7 @@ mod tests {
             FrontendDevicePath::new("/dev/null"),
             FrontendLnbVoltage::Voltage15V,
         )
-        .with_px4_control_fd(Some(control.clone()));
+        .with_frontend_control_fd(Some(control.clone()));
         assert!(matches!(
             apply_frontend_backend_lnb_voltage_classified(&lnb_plan),
             FrontendBackendLnbApplyOutcome::Indeterminate(HalError::IoctlFailed {
@@ -1873,7 +1873,7 @@ mod tests {
     fn px4_off_retry_does_not_accept_driver_noop_after_gpio_failure() {
         // pinned px4_device.cの最後のOFFはGPIO失敗時も端子フラグとカウントを更新する。
         // 初回のGPIO書込み自体は失敗、次回ioctlは同値判定で成功する。
-        let control = Px4ControlFd::default();
+        let control = FrontendControlFd::default();
         let mut fd = None;
         let mut driver_enabled = false;
         let mut gpio_writes = 0;
@@ -1925,7 +1925,7 @@ mod tests {
     // PX4固有条件を持ち込まず、I/O成功なら従来通り確定・FD解放する。
     #[test]
     fn dvb_off_retry_can_confirm_new_apply() {
-        let control = Px4ControlFd::default();
+        let control = FrontendControlFd::default();
         let mut writes = 0;
         for succeed in [false, true] {
             assert_eq!(
@@ -1958,7 +1958,7 @@ mod tests {
 
     #[test]
     fn px4_fixed_voltage_owns_same_fd_through_worker_replacement_and_off() {
-        let control = Px4ControlFd::default();
+        let control = FrontendControlFd::default();
         let mut opened = None;
         assert_eq!(
             control.apply_voltage(
@@ -1974,7 +1974,7 @@ mod tests {
         );
         let plan = fresh_tune_executor(FrontendBackendKind::Px4CharDevice)
             .plan
-            .with_px4_control_fd(Some(control.clone()));
+            .with_frontend_control_fd(Some(control.clone()));
         let worker = FrontendBackendTuneExecutor::open(plan.clone(), None)
             .unwrap()
             .into_session()
@@ -2006,7 +2006,7 @@ mod tests {
 
     #[test]
     fn px4_public_voltage_uses_active_worker_and_preserves_it_on_off() {
-        let control = Px4ControlFd::default();
+        let control = FrontendControlFd::default();
         let worker = control
             .open_worker(|| Ok(File::open("/dev/null").unwrap()))
             .unwrap();
@@ -2034,7 +2034,7 @@ mod tests {
 
     #[test]
     fn px4_voltage_failures_retain_actual_fd_only_when_apply_is_indeterminate() {
-        let control = Px4ControlFd::default();
+        let control = FrontendControlFd::default();
         let error = HalError::Unsupported("test physical operation failed");
         assert_eq!(
             control.apply_voltage(
@@ -2443,7 +2443,7 @@ mod tests {
     #[test]
     fn px4_live_reader_uses_existing_fd_without_reopening_path() {
         let path = FrontendDevicePath::new("/dev/null/maleicacid-tuner-px4");
-        let control = Px4ControlFd::default();
+        let control = FrontendControlFd::default();
         let session = FrontendBackendSession {
             kind: FrontendBackendSessionKind::Px4 {
                 control_path: path.clone(),

@@ -2010,7 +2010,7 @@ mod backend_observation_tests {
             FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendWorkerKind,
         };
         let mut frontend =
-            FrontendRuntime::new_with_px4_control_fd(7, FrontendBackendKind::LinuxDvb, None);
+            FrontendRuntime::new_with_frontend_control_fd(7, FrontendBackendKind::LinuxDvb, None);
         frontend.fence_for_worker_replacement(1).unwrap();
         frontend
             .install_live_reader_for_fenced_worker_generation(
@@ -2081,7 +2081,7 @@ mod backend_observation_tests {
                 "/dev/dvb/adapter0/frontend0",
             ),
         ] {
-            let mut frontend = FrontendRuntime::new_with_px4_control_fd(7, backend, None);
+            let mut frontend = FrontendRuntime::new_with_frontend_control_fd(7, backend, None);
             let generation = frontend.generation();
             let primary = HalError::IoctlFailed {
                 backend: name,

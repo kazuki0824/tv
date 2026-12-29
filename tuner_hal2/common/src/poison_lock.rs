@@ -16,7 +16,7 @@ pub enum RuntimeLockKind {
     DvrNotifierCleanupDiagnostics,
     CallbackRuntimeSplitDiagnostics,
     FrontendCancelReason,
-    Px4ControlFd,
+    FrontendControlFd,
     SupervisorState,
     SupervisorWorker,
     DvrQueueEpoch { queue_identity: Option<u64> },

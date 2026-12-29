@@ -1689,7 +1689,7 @@ mod tests {
                             .registry()
                             .frontend_runtime(frontends[i])
                             .unwrap()
-                            .px4_control_fd()
+                            .frontend_control_fd()
                             .unwrap()
                     };
                     assert_ne!(control_fd(0), control_fd(1));
@@ -1760,6 +1760,35 @@ mod tests {
                             .lnb_control_txn()
                             .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
                             .unwrap();
+                    }
+                    let off = service
+                        .lnb_control_txn()
+                        .prepare_voltage(lnb[a].0, LnbVoltageRequest::None);
+                    assert_eq!(off.is_err(), same_board);
+                    if let Ok(off) = off {
+                        service
+                            .lnb_control_txn()
+                            .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
+                            .unwrap();
+                        assert_eq!(
+                            service.registry().lnb_committed_rail_voltage(lnb[b]),
+                            Some(LnbVoltage::Voltage15V)
+                        );
+                        let restore = service
+                            .lnb_control_txn()
+                            .prepare_voltage(lnb[a].0, LnbVoltageRequest::Voltage15V)
+                            .unwrap();
+                        service
+                            .lnb_control_txn()
+                            .finish(restore.complete_for_test(LnbBackendApplyOutcome::Applied))
+                            .unwrap();
+                    } else {
+                        for i in [a, b] {
+                            assert_eq!(
+                                service.registry().lnb_committed_rail_voltage(lnb[i]),
+                                Some(LnbVoltage::Voltage15V)
+                            );
+                        }
                     }
                     for i in [a, b] {
                         let close = service

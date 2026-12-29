@@ -244,7 +244,7 @@ impl<'a> LnbMutationContext<'a> {
                     .runtime
                     .registry()
                     .frontend_runtime(frontend_id)
-                    .and_then(|frontend| frontend.px4_control_fd());
+                    .and_then(|frontend| frontend.frontend_control_fd());
                 if let Some(control_fd) = control_fd.filter(|_| physical_recovery) {
                     if control_fd.has_active_worker()? {
                         return Err(HalError::invalid_state(

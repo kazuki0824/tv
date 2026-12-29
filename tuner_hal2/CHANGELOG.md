@@ -15,6 +15,8 @@
 - 通常close実行時の集約結果を非複製完了票に保持し、finishの独立Result引数を削除する。診断報告は維持する。指示・完了票の非Clone/Copyと消費入口の関数型を静的検査する。
 - setLnbの既存ID型をrelation transactionからregistryまで維持し、型の付け直しだけの委譲を除く。
 
+- 基板単位の給電所有をprobeで確認した物理device識別へ結び付け、論理端子・選局FDは独立、物理給電操作は同一レールの確定済み制御nodeと保持FDで統一する。PX4の不明OFF後の同値成功は物理確定にしない。Frontendのclose/Dropでは関連公開ILnbの既存close世代・callback解除も回収し、他端子の需要を保持する。走査継続ENDは旧workerの給電回収と分離し不要Demux復元票を発行しない。所有者違いの未受理完了票は返し、実適用済みOFFの判定は隔離回復・closeで共用する。
+
 - 通常closeの準備・完了票を既存object tableの寿命に結び付ける。通常のFrontend/LNB後片付け指示は既存close試行の開始後のみ発行し、実行前に発行元・対象世代・試行を照合する。独立したtableと同一tableの終了済み試行を実closeで検査する。
 - Drop planと後片付け指示の未使用検査、指示の非Clone/Copy静的検査を追加し、7件のDrop完了試験の共通準備だけを集約する。
 - 単独LNBの共通準備で自身の公開電圧要求と異なる内部適用をbackend I/O前に拒否する。

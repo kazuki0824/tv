@@ -1078,10 +1078,10 @@ impl<'a> FrontendTxn<'a> {
             .runtime
             .registry
             .frontend_runtime(crate::registry::FrontendRuntimeId(plan.frontend_id()))
-            .and_then(maleicacid_tuner_hal2_device::FrontendRuntime::px4_control_fd);
+            .and_then(maleicacid_tuner_hal2_device::FrontendRuntime::frontend_control_fd);
         self.runtime.frontend_workers.prepare_backend_submit(
             kind,
-            plan.with_px4_control_fd(control_fd),
+            plan.with_frontend_control_fd(control_fd),
             previous_request,
         )
     }
