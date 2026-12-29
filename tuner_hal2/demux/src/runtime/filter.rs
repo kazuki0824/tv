@@ -132,6 +132,20 @@ fn all_sections_delivered(delivered: &[u64; 4], last_section_number: u8) -> bool
     (0..=last_section_number).all(|section_number| section_was_delivered(delivered, section_number))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingStartId {
+    Prepared(i32),
+    Armed(i32),
+}
+
+impl PendingStartId {
+    const fn value(self) -> i32 {
+        match self {
+            Self::Prepared(id) | Self::Armed(id) => id,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilterRuntimeSnapshot {
     pub state: FilterRuntimeState,
@@ -160,7 +174,7 @@ pub struct FilterRuntimeSnapshot {
     pub last_watermark_status: Option<FilterStatusEvent>,
     pub has_started_once: bool,
     pub next_start_id: i32,
-    pub pending_start_id: Option<i32>,
+    pending_start_id: Option<PendingStartId>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -192,7 +206,7 @@ pub struct FilterRuntime {
     last_watermark_status: Option<FilterStatusEvent>,
     has_started_once: bool,
     next_start_id: i32,
-    pending_start_id: Option<i32>,
+    pending_start_id: Option<PendingStartId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -852,6 +866,9 @@ impl FilterRuntime {
 
     pub fn mark_started(&mut self) {
         self.has_started_once = true;
+        if let Some(PendingStartId::Prepared(id)) = self.pending_start_id {
+            self.pending_start_id = Some(PendingStartId::Armed(id));
+        }
         self.state = FilterRuntimeState::Started;
         self.rearm_delivery_deadline_if_needed();
     }
@@ -880,18 +897,29 @@ impl FilterRuntime {
         if start_id == 0 {
             return Err(());
         }
-        self.pending_start_id = Some(start_id);
+        self.pending_start_id = Some(PendingStartId::Prepared(start_id));
         self.next_start_id = next_start_id;
         Ok(())
     }
 
     // 未通知の再設定はデータ/入力境界で失効させない。失敗または配送確定だけで消費する。
     pub(crate) const fn pending_start_id(&self) -> Option<i32> {
-        self.pending_start_id
+        match self.pending_start_id {
+            Some(id) => Some(id.value()),
+            None => None,
+        }
+    }
+
+    // configureの予約だけでは送らない。対応するstartが成功したIDはstop後も失効しない。
+    pub(crate) const fn callback_start_id(&self) -> Option<i32> {
+        match self.pending_start_id {
+            Some(PendingStartId::Armed(id)) => Some(id),
+            _ => None,
+        }
     }
 
     pub(crate) fn commit_pending_start_id(&mut self, expected_start_id: i32) -> bool {
-        if self.pending_start_id != Some(expected_start_id) {
+        if self.callback_start_id() != Some(expected_start_id) {
             return false;
         }
         self.pending_start_id = None;

@@ -2588,11 +2588,7 @@ impl DemuxRuntime {
             .filters
             .get(&filter_id)
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
-        Ok(if filter.state().is_started() {
-            filter.pending_start_id()
-        } else {
-            None
-        })
+        Ok(filter.callback_start_id())
     }
 
     pub fn is_filter_callback_order_current(

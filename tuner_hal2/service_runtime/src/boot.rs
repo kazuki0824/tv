@@ -1178,7 +1178,7 @@ impl TunerServiceRuntime {
                 .filter_delivery_generation(filter_id)
                 .map_err(demux_runtime_error_to_hal)?;
             if let Some(start_id) = demux
-                .pending_filter_start_id(filter_id)
+                .active_filter_callback_start_id(filter_id)
                 .map_err(demux_runtime_error_to_hal)?
             {
                 if start_id_snapshot_emitted.insert((
@@ -2903,6 +2903,72 @@ mod raw_filter_event_projection_tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn projected_callback_start_id_is_armed_by_start_and_survives_stop() {
+        let config = callback_test_pes_config();
+        let (mut runtime, demux_id, filter_id) =
+            configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+        let runtime = Arc::new(Mutex::new(runtime));
+        let old = callback_test_input(&runtime, demux_id, None, 0);
+        let old_data = old
+            .iter()
+            .find(|snapshot| matches!(snapshot.event, FilterEventDelivery::Pes { .. }))
+            .unwrap();
+        {
+            let mut service = runtime.lock().unwrap();
+            service.transact_stop_filter_runtime(filter_id).unwrap();
+            service
+                .configure_filter_runtime_request(filter_id, config.clone())
+                .unwrap();
+            // configureの予約はstartまでは配送しない。
+            assert!(service
+                .required_filter_callback_start_id(old_data)
+                .unwrap()
+                .is_none());
+            service.start_filter_runtime(filter_id).unwrap();
+            service.transact_stop_filter_runtime(filter_id).unwrap();
+            // 一度startした後のstopでは、未通知IDが保留データより後にならない。
+            assert_eq!(
+                service
+                    .required_filter_callback_start_id(old_data)
+                    .unwrap()
+                    .unwrap()
+                    .event,
+                FilterEventDelivery::StartId(1)
+            );
+        }
+        assert!(
+            TunerServiceRuntime::begin_filter_callback_delivery(&runtime, old_data)
+                .unwrap()
+                .is_none()
+        );
+        let start = runtime
+            .lock()
+            .unwrap()
+            .required_filter_callback_start_id(old_data)
+            .unwrap()
+            .unwrap();
+        let mut permit = TunerServiceRuntime::begin_filter_callback_delivery(&runtime, &start)
+            .unwrap()
+            .unwrap();
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .begin_filter_callback_delivery_call(&mut permit)
+            .unwrap());
+        runtime
+            .lock()
+            .unwrap()
+            .commit_filter_callback_delivery(permit)
+            .unwrap();
+        assert!(
+            TunerServiceRuntime::begin_filter_callback_delivery(&runtime, old_data)
+                .unwrap()
+                .is_some()
+        );
     }
 
     // ホストのFMQ書込み用featureが依存先のDemuxにも有効なときだけ試験する。
