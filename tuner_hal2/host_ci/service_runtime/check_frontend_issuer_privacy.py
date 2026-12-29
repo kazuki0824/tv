@@ -14,6 +14,9 @@ mod issuer_privacy_probe {
         CommittedScanContinuation, FixedPowerReleaseAction, FixedPowerReleaseUpdate,
     };
     use crate::registry::FrontendRuntimeId;
+    use crate::object_close_txn::ObjectCleanupExecutionFence;
+    use crate::object_domain_cleanup::{ObjectDomainCleanupCommand, ObjectDomainCleanupKind};
+    use maleicacid_tuner_hal2_domain_request::AidlObjectKind;
     use maleicacid_tuner_hal2_lnb::FixedPowerLeaseIdentity;
 
     fn forbidden_update(id: FrontendRuntimeId, lease: FixedPowerLeaseIdentity) {
@@ -29,11 +32,46 @@ mod issuer_privacy_probe {
             frontend_id, generation: 1, lease: None, inherited_release: false,
         };
     }
+
+    fn forbidden_domain_command(fence: ObjectCleanupExecutionFence) {
+        let _ = ObjectDomainCleanupCommand {
+            fence, object_kind: AidlObjectKind::Lnb,
+            cleanup_kind: ObjectDomainCleanupKind::Lnb,
+        };
+    }
+}
+"""
+
+# E0624を含むコンパイルでは後段のE0451が出ないため、構築入口の検査を分ける。
+METHOD_PROBE = r"""
+#[cfg(test)]
+mod issuer_privacy_probe {
+    use crate::object_close_txn::ObjectCleanupExecutionFence;
+    use crate::object_domain_cleanup::{ObjectDomainCleanupCommand, ObjectDomainCleanupKind};
+    use crate::object_table::RuntimeObjectTable;
+    use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
+
+    fn forbidden_root(fence: ObjectCleanupExecutionFence) {
+        let _ = ObjectDomainCleanupCommand::for_root(fence, AidlObjectKind::Lnb);
+    }
+
+    fn forbidden_fence(table: &RuntimeObjectTable) {
+        let _ = ObjectCleanupExecutionFence::new(
+            table, AidlObjectId(1), AidlObjectGeneration(1), None,
+        );
+    }
+
+    fn forbidden_drop(table: &RuntimeObjectTable) {
+        let _ = ObjectDomainCleanupCommand::new(
+            table, AidlObjectKind::Lnb, AidlObjectId(1), AidlObjectGeneration(1),
+            ObjectDomainCleanupKind::LnbDropLeakRecord,
+        );
+    }
 }
 """
 
 
-def main():
+def compile_probe(probe):
     # 検査中の編集や並行実行を妨げないよう、元の作業ツリーには書き込まない。
     with tempfile.TemporaryDirectory(prefix="tuner-hal2-issuer-privacy-") as temporary:
         copied = Path(temporary) / HOST_CI.parent.name
@@ -42,7 +80,7 @@ def main():
             ignore=shutil.ignore_patterns("target", "__pycache__"),
         )
         source = copied / "service_runtime/src/lib.rs"
-        source.write_bytes(source.read_bytes() + PROBE.encode())
+        source.write_bytes(source.read_bytes() + probe.encode())
         result = subprocess.run(
             [
                 "cargo", "check", "-p", "maleicacid-tuner-hal2-service-runtime-host-ci",
@@ -62,10 +100,15 @@ def main():
             diagnostic = message["message"]
             if diagnostic["level"] == "error" and diagnostic["spans"]:
                 errors.append(diagnostic)
+    return result, errors
 
+
+def main():
+    result, errors = compile_probe(PROBE)
     expected = {
         "FixedPowerReleaseUpdate": {"id", "lease", "generation", "action"},
         "CommittedScanContinuation": {"frontend_id", "generation", "lease", "inherited_release"},
+        "ObjectDomainCleanupCommand": {"fence", "object_kind", "cleanup_kind"},
     }
     actual = {}
     for error in errors:
@@ -80,7 +123,20 @@ def main():
             + "\n".join(error.get("rendered") or error["message"] for error in errors)
             + result.stderr
         )
-    print("Unauthorized same-crate construction rejected for every issuer field.")
+    result, errors = compile_probe(METHOD_PROBE)
+    expected_methods = ["for_root", "new", "new"]
+    actual_methods = sorted(
+        match.group(1) for error in errors
+        if (error.get("code") or {}).get("code") == "E0624"
+        and (match := re.fullmatch(r"associated function `(\w+)` is private", error["message"]))
+    )
+    if result.returncode == 0 or len(errors) != len(expected_methods) or actual_methods != expected_methods:
+        raise SystemExit(
+            f"Expected only private issuer methods {expected_methods}; got {actual_methods}\n"
+            + "\n".join(error.get("rendered") or error["message"] for error in errors)
+            + result.stderr
+        )
+    print("Unauthorized same-crate construction rejected for every issuer field and method.")
 
 
 if __name__ == "__main__":
