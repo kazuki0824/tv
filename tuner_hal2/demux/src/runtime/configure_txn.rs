@@ -230,6 +230,29 @@ impl FilterConfigureTxn {
             && snapshot.pes_stream_id == pes_stream_id
             && snapshot.section_config == section_config
         {
+            // startIdを発行できることを確認してから、既存の配送世代だけを進める。
+            // same-settingsの解析状態・FMQ・未投影の遅延通知は保持する。
+            if snapshot.has_started_once {
+                if snapshot.next_start_id == 0 || snapshot.next_start_id.checked_add(1).is_none() {
+                    self.outcome = Some(FilterConfigureOutcome::Failed {
+                        failed_step: FilterConfigureStep::Commit,
+                    });
+                    let filter_id = self.filter_id;
+                    return (
+                        self,
+                        Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))),
+                    );
+                }
+                if let Err(error) = demux.fence_callback_delivery_for_same_configure(self.filter_id)
+                {
+                    self.outcome = Some(FilterConfigureOutcome::Quarantined {
+                        failed_step: FilterConfigureStep::Commit,
+                        rollback_step: FilterConfigureStep::QuarantineOnRollbackFailure,
+                        rollback_error: error.kind,
+                    });
+                    return (self, Err(error));
+                }
+            }
             if let Err(error) = demux.schedule_filter_start_id_after_reconfigure(self.filter_id) {
                 self.outcome = Some(FilterConfigureOutcome::Failed {
                     failed_step: FilterConfigureStep::Commit,

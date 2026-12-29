@@ -210,7 +210,17 @@ pub struct FilterEventDeliverySnapshot {
     pub object_id: AidlObjectId,
     pub generation: AidlObjectGeneration,
     pub filter_id: i32,
+    pub delivery_generation: u64,
     pub event: FilterEventDelivery,
+}
+
+/// AIDL object寿命とFilter配送ownerに結び付いた一回分のcallback配送。
+#[derive(Debug)]
+pub struct FilterCallbackDeliveryPermit {
+    gate: maleicacid_tuner_hal2_demux::FilterCallbackPermit,
+    object_id: AidlObjectId,
+    object_generation: AidlObjectGeneration,
+    filter_id: i32,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1006,7 +1016,7 @@ impl TunerServiceRuntime {
     fn filter_event_delivery_snapshots(
         &mut self,
         reports: &[PipelineReport],
-        start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, i32)>,
+        start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, u64, i32)>,
     ) -> Result<Vec<FilterEventDeliverySnapshot>, HalError> {
         let mut snapshots = Vec::new();
         for event in reports
@@ -1097,15 +1107,24 @@ impl TunerServiceRuntime {
                         "event配送準備中にlive filter demuxがありません",
                     )
                 })?;
+            let delivery_generation = demux
+                .filter_delivery_generation(filter_id)
+                .map_err(demux_runtime_error_to_hal)?;
             if let Some(start_id) = demux
                 .pending_filter_start_id(filter_id)
                 .map_err(demux_runtime_error_to_hal)?
             {
-                if start_id_snapshot_emitted.insert((object_id, generation, start_id)) {
+                if start_id_snapshot_emitted.insert((
+                    object_id,
+                    generation,
+                    delivery_generation,
+                    start_id,
+                )) {
                     snapshots.push(FilterEventDeliverySnapshot {
                         object_id,
                         generation,
                         filter_id,
+                        delivery_generation,
                         event: FilterEventDelivery::StartId(start_id),
                     });
                 }
@@ -1114,63 +1133,214 @@ impl TunerServiceRuntime {
                 object_id,
                 generation,
                 filter_id,
+                delivery_generation,
                 event,
             });
         }
         Ok(snapshots)
     }
 
-    pub fn commit_filter_start_id_delivery(
+    fn filter_callback_owner_demux(
+        &self,
+        object_id: AidlObjectId,
+        object_generation: AidlObjectGeneration,
+        filter_id: i32,
+    ) -> Result<Option<DemuxRuntimeId>, HalError> {
+        let Some(entry) = self
+            .object_table
+            .live_entry_for_runtime(AidlObjectKind::Filter, LedgerId(i64::from(filter_id)))
+        else {
+            return Ok(None);
+        };
+        if entry.object_id != object_id || entry.generation != object_generation {
+            return Ok(None);
+        }
+        self.registry
+            .filter(FilterRuntimeId(filter_id))
+            .map(|filter| Some(DemuxRuntimeId(filter.owner_demux_id)))
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "live filter registry entry is missing during callback delivery",
+                )
+            })
+    }
+
+    fn callback_delivery_admission(
+        &self,
+        snapshot: &FilterEventDeliverySnapshot,
+    ) -> Result<Option<maleicacid_tuner_hal2_demux::FilterCallbackAdmission>, HalError> {
+        let Some(demux_id) = self.filter_callback_owner_demux(
+            snapshot.object_id,
+            snapshot.generation,
+            snapshot.filter_id,
+        )?
+        else {
+            return Ok(None);
+        };
+        let demux = self.registry.demux_runtime(demux_id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "live filter demux is missing",
+            )
+        })?;
+        demux
+            .filter_callback_admission(
+                snapshot.filter_id,
+                snapshot.delivery_generation,
+                match snapshot.event {
+                    FilterEventDelivery::StartId(id) => Some(id),
+                    _ => None,
+                },
+            )
+            .map_err(demux_runtime_error_to_hal)
+    }
+
+    pub fn begin_filter_callback_delivery(
+        runtime: &Arc<Mutex<Self>>,
+        snapshot: &FilterEventDeliverySnapshot,
+    ) -> Result<Option<FilterCallbackDeliveryPermit>, HalError> {
+        let admission = Self::lock_shared(runtime.as_ref(), "filter callback admission")?
+            .callback_delivery_admission(snapshot)?;
+        let Some(admission) = admission else {
+            return Ok(None);
+        };
+        // 他のcallbackの終了待ちにservice lockを保持しない。flushも配送完了を待たない。
+        let Some(gate) = admission.acquire().map_err(|error| {
+            demux_runtime_error_to_hal(DemuxRuntimeError::queue_runtime_error(
+                snapshot.filter_id,
+                error,
+            ))
+        })?
+        else {
+            return Ok(None);
+        };
+        let permit = FilterCallbackDeliveryPermit {
+            gate,
+            object_id: snapshot.object_id,
+            object_generation: snapshot.generation,
+            filter_id: snapshot.filter_id,
+        };
+        if Self::lock_shared(runtime.as_ref(), "filter callback delivery validation")?
+            .filter_callback_delivery_ready(&permit)?
+        {
+            Ok(Some(permit))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn filter_callback_delivery_demux(
+        &self,
+        permit: &FilterCallbackDeliveryPermit,
+    ) -> Result<Option<&maleicacid_tuner_hal2_demux::DemuxRuntime>, HalError> {
+        let Some(demux_id) = self.filter_callback_owner_demux(
+            permit.object_id,
+            permit.object_generation,
+            permit.filter_id,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.registry
+            .demux_runtime(demux_id)
+            .map(Some)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "live filter demux is missing",
+                )
+            })
+    }
+
+    fn filter_callback_delivery_ready(
+        &self,
+        permit: &FilterCallbackDeliveryPermit,
+    ) -> Result<bool, HalError> {
+        let Some(demux) = self.filter_callback_delivery_demux(permit)? else {
+            return Ok(false);
+        };
+        demux
+            .filter_callback_delivery_ready(permit.filter_id, &permit.gate)
+            .map_err(demux_runtime_error_to_hal)
+    }
+
+    /// callback直前の再照合と開始の確定。旧配送・重複・未確定IDの後続を送らない。
+    pub fn begin_filter_callback_delivery_call(
+        &self,
+        permit: &mut FilterCallbackDeliveryPermit,
+    ) -> Result<bool, HalError> {
+        let Some(demux) = self.filter_callback_delivery_demux(permit)? else {
+            return Ok(false);
+        };
+        demux
+            .begin_callback_delivery_call(permit.filter_id, &mut permit.gate)
+            .map_err(demux_runtime_error_to_hal)
+    }
+
+    /// 成功したcallbackだけを確定する。失敗時はpermitを破棄して次の配送に譲る。
+    pub fn commit_filter_callback_delivery(
+        &mut self,
+        permit: FilterCallbackDeliveryPermit,
+    ) -> Result<(), HalError> {
+        let Some(demux_id) = self.filter_callback_owner_demux(
+            permit.object_id,
+            permit.object_generation,
+            permit.filter_id,
+        )?
+        else {
+            return Ok(());
+        };
+        self.registry
+            .demux_runtime_mut(demux_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "live filter demux is missing",
+                )
+            })?
+            .commit_callback_delivery(permit.filter_id, permit.gate)
+            .map_err(demux_runtime_error_to_hal)
+    }
+
+    #[cfg(test)]
+    fn commit_filter_start_id_delivery_for_test(
         &mut self,
         object_id: AidlObjectId,
         object_generation: AidlObjectGeneration,
         filter_id: i32,
         start_id: i32,
     ) -> Result<(), HalError> {
-        let entry = self
-            .object_table
-            .live_entry_for_runtime(AidlObjectKind::Filter, LedgerId(i64::from(filter_id)))
-            .ok_or_else(|| {
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "filter object is no longer live while committing startId delivery",
-                )
-            })?;
-        if entry.object_id != object_id || entry.generation != object_generation {
-            return Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "filter object generation changed while committing startId delivery",
-            ));
-        }
-        let owner_demux_id = self
+        let demux_id = self
+            .filter_callback_owner_demux(object_id, object_generation, filter_id)?
+            .expect("test filter owner");
+        let generation = self
             .registry
-            .filter(FilterRuntimeId(filter_id))
-            .map(|filter| filter.owner_demux_id)
-            .ok_or_else(|| {
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "filter registry entry is missing while committing startId delivery",
-                )
-            })?;
-        let committed = self
-            .registry
-            .demux_runtime_mut(DemuxRuntimeId(owner_demux_id))
-            .ok_or_else(|| {
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "owner demux is missing while committing startId delivery",
-                )
-            })?
-            .commit_pending_filter_start_id(filter_id, start_id)
-            .map_err(demux_runtime_error_to_hal)?;
-        if committed {
-            Ok(())
-        } else {
-            Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "pending filter startId changed before successful delivery commit",
-            ))
-        }
+            .demux_runtime(demux_id)
+            .unwrap()
+            .filter_delivery_generation(filter_id)
+            .unwrap();
+        let snapshot = FilterEventDeliverySnapshot {
+            object_id,
+            generation: object_generation,
+            filter_id,
+            delivery_generation: generation,
+            event: FilterEventDelivery::StartId(start_id),
+        };
+        let gate = self
+            .callback_delivery_admission(&snapshot)?
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .unwrap();
+        let mut permit = FilterCallbackDeliveryPermit {
+            gate,
+            object_id,
+            object_generation,
+            filter_id,
+        };
+        assert!(self.begin_filter_callback_delivery_call(&mut permit)?);
+        self.commit_filter_callback_delivery(permit)
     }
 }
 
@@ -1650,7 +1820,7 @@ mod raw_filter_event_projection_tests {
                     };
                     let consume = |runtime: &mut TunerServiceRuntime| {
                         runtime
-                            .commit_filter_start_id_delivery(
+                            .commit_filter_start_id_delivery_for_test(
                                 AidlObjectId(20_000 + i64::from(filter_id)),
                                 AidlObjectGeneration(1),
                                 filter_id,
@@ -1736,12 +1906,560 @@ mod raw_filter_event_projection_tests {
         }
     }
 
+    #[cfg(feature = "test-playback-fmq")]
+    fn add_callback_test_filter(
+        runtime: &mut TunerServiceRuntime,
+        demux_id: i32,
+        config: &FilterConfig,
+        source: Option<i32>,
+    ) -> i32 {
+        let generation = AidlObjectGeneration(1);
+        let demux_object_id = AidlObjectId(10_000 + i64::from(demux_id));
+        let second = runtime.allocate_filter_runtime(demux_id).unwrap().id.0;
+        runtime
+            .register_demux_filter_runtime(
+                demux_id,
+                second,
+                &OpenFilterRequest {
+                    open_type: config.open_type,
+                    buffer_size: 4096,
+                    callback_present: true,
+                },
+            )
+            .unwrap();
+        runtime
+            .configure_filter_runtime_request(second, config.clone())
+            .unwrap();
+        if let Some(source) = source {
+            runtime
+                .set_filter_data_source_non_null(demux_id, second, source)
+                .unwrap();
+        }
+        runtime.start_filter_runtime(second).unwrap();
+        runtime
+            .object_table
+            .insert(RuntimeObjectEntry {
+                last_reference_ended: false,
+                object_kind: AidlObjectKind::Filter,
+                object_id: AidlObjectId(20_000 + i64::from(second)),
+                generation,
+                ledger_id: LedgerId(i64::from(second)),
+                ledger_generation: LedgerGeneration(1),
+                owner: RuntimeOwnerRelation::Demux {
+                    demux: demux_object_id,
+                    generation,
+                },
+                lifecycle: RuntimeObjectLifecycle::Live,
+            })
+            .unwrap();
+        second
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn open_callback_test_playback(
+        runtime: &mut TunerServiceRuntime,
+        demux_id: i32,
+    ) -> (i32, AidlObjectId) {
+        use maleicacid_tuner_hal2_domain_request::{DvrDataFormat, OpenDvrRequest};
+        let generation = AidlObjectGeneration(1);
+        let demux_object_id = AidlObjectId(10_000 + i64::from(demux_id));
+        let dvr_id = runtime.allocate_dvr_runtime(demux_id).unwrap().id.0;
+        runtime
+            .register_demux_dvr_runtime(
+                demux_id,
+                dvr_id,
+                &OpenDvrRequest {
+                    kind: DvrOpenKind::Playback,
+                    buffer_size: 4096,
+                },
+                true,
+            )
+            .unwrap();
+        runtime
+            .configure_dvr_runtime_request(
+                dvr_id,
+                DvrConfigureRequest {
+                    kind: DvrConfigureKind::Playback,
+                    status_mask: 0,
+                    low_threshold_bytes: 0,
+                    high_threshold_bytes: TS_PACKET_SIZE as i64,
+                    data_format: DvrDataFormat::Ts,
+                    packet_size: TS_PACKET_SIZE as i64,
+                },
+            )
+            .unwrap();
+        runtime.transact_start_dvr_runtime(dvr_id).unwrap();
+        let dvr_object_id = AidlObjectId(30_000 + i64::from(dvr_id));
+        runtime
+            .object_table
+            .insert(RuntimeObjectEntry {
+                last_reference_ended: false,
+                object_kind: AidlObjectKind::Dvr,
+                object_id: dvr_object_id,
+                generation,
+                ledger_id: LedgerId(i64::from(dvr_id)),
+                ledger_generation: LedgerGeneration(1),
+                owner: RuntimeOwnerRelation::Demux {
+                    demux: demux_object_id,
+                    generation,
+                },
+                lifecycle: RuntimeObjectLifecycle::Live,
+            })
+            .unwrap();
+        (dvr_id, dvr_object_id)
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn callback_test_input(
+        runtime: &Arc<Mutex<TunerServiceRuntime>>,
+        demux_id: i32,
+        dvr: Option<(i32, AidlObjectId)>,
+        cc: u8,
+    ) -> Vec<FilterEventDeliverySnapshot> {
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3];
+        let mut packet = packet_with_payload(0x100, true, &pes);
+        packet[3] |= cc;
+        if let Some((dvr_id, object_id)) = dvr {
+            runtime
+                .lock()
+                .unwrap()
+                .registry
+                .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                .unwrap()
+                .write_playback_dvr_queue_bytes_for_test(dvr_id, &packet)
+                .unwrap();
+            TunerServiceRuntime::consume_playback_dvr_for_object(
+                runtime,
+                object_id,
+                AidlObjectGeneration(1),
+            )
+            .unwrap()
+        } else {
+            push_and_project(&mut runtime.lock().unwrap(), demux_id, &packet).1
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn callback_test_pes_config() -> FilterConfig {
+        FilterConfig {
+            open_type: FilterOpenType::TsPes,
+            tpid: 0x100,
+            kind: FilterConfigKind::TsPes(PesSettings {
+                stream_id: 0xffff,
+                raw: false,
+            }),
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn restart_callback_test_filter(
+        runtime: &mut TunerServiceRuntime,
+        id: i32,
+        config: &FilterConfig,
+    ) {
+        runtime.transact_stop_filter_runtime(id).unwrap();
+        runtime
+            .configure_filter_runtime_request(id, config.clone())
+            .unwrap();
+        runtime.start_filter_runtime(id).unwrap();
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn start_id_snapshot(
+        snapshots: &[FilterEventDeliverySnapshot],
+        filter_id: i32,
+        id: i32,
+    ) -> &FilterEventDeliverySnapshot {
+        snapshots
+            .iter()
+            .find(|s| s.filter_id == filter_id && s.event == FilterEventDelivery::StartId(id))
+            .unwrap()
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn filter_callback_start_id_serializes_immediate_and_delayed_workers() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let config = callback_test_pes_config();
+        for depth in 0..=3 {
+            for playback in [false, true] {
+                for immediate_first in [false, true] {
+                    for first_success in [false, true] {
+                        let (mut runtime, demux_id, filter_id) = configured_raw_filter(
+                            config.open_type,
+                            config.tpid,
+                            config.kind.clone(),
+                        );
+                        attach_test_raw_chain(
+                            &mut runtime,
+                            demux_id,
+                            filter_id,
+                            config.tpid,
+                            depth,
+                        );
+                        restart_callback_test_filter(&mut runtime, filter_id, &config);
+                        runtime
+                            .set_filter_delay_hint_request(
+                                filter_id,
+                                FilterDelayHintRequest {
+                                    kind: FilterDelayHintKind::TimeDelayMs,
+                                    value: 30,
+                                },
+                            )
+                            .unwrap();
+                        let dvr =
+                            playback.then(|| open_callback_test_playback(&mut runtime, demux_id));
+                        let runtime = Arc::new(Mutex::new(runtime));
+                        let immediate = callback_test_input(&runtime, demux_id, dvr, 0);
+                        let immediate_start = start_id_snapshot(&immediate, filter_id, 1);
+                        let immediate_status = immediate
+                            .iter()
+                            .find(|s| {
+                                s.filter_id == filter_id
+                                    && matches!(s.event, FilterEventDelivery::Status(_))
+                            })
+                            .unwrap();
+                        assert!(TunerServiceRuntime::begin_filter_callback_delivery(
+                            &runtime,
+                            immediate_status
+                        )
+                        .unwrap()
+                        .is_none());
+                        thread::sleep(Duration::from_millis(35));
+                        let delayed = runtime
+                            .lock()
+                            .unwrap()
+                            .poll_filter_delay_delivery()
+                            .unwrap()
+                            .0;
+                        let delayed_start = start_id_snapshot(&delayed, filter_id, 1);
+                        assert!(delayed.iter().any(|s| s.filter_id == filter_id
+                            && matches!(
+                                s.event,
+                                FilterEventDelivery::Pes {
+                                    data_length: 12,
+                                    ..
+                                }
+                            )));
+                        let (first, second) = if immediate_first {
+                            (immediate_start, delayed_start)
+                        } else {
+                            (delayed_start, immediate_start)
+                        };
+                        let mut first_permit =
+                            TunerServiceRuntime::begin_filter_callback_delivery(&runtime, first)
+                                .unwrap()
+                                .unwrap();
+                        assert!(runtime
+                            .lock()
+                            .unwrap()
+                            .begin_filter_callback_delivery_call(&mut first_permit)
+                            .unwrap());
+                        let worker_runtime = Arc::clone(&runtime);
+                        let second = second.clone();
+                        let (started, waiting) = mpsc::channel();
+                        let (result, received) = mpsc::channel();
+                        let worker = thread::spawn(move || {
+                            started.send(()).unwrap();
+                            result
+                                .send(
+                                    TunerServiceRuntime::begin_filter_callback_delivery(
+                                        &worker_runtime,
+                                        &second,
+                                    )
+                                    .unwrap(),
+                                )
+                                .unwrap();
+                        });
+                        waiting.recv().unwrap();
+                        // callback進行中でもservice lockは解放され、別workerは同じIDを取得できない。
+                        assert!(received.recv_timeout(Duration::from_millis(5)).is_err());
+                        assert!(runtime.try_lock().is_ok());
+                        if first_success {
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .commit_filter_callback_delivery(first_permit)
+                                .unwrap();
+                            assert!(received
+                                .recv_timeout(Duration::from_secs(2))
+                                .unwrap()
+                                .is_none());
+                        } else {
+                            drop(first_permit);
+                            let mut retry = received
+                                .recv_timeout(Duration::from_secs(2))
+                                .unwrap()
+                                .unwrap();
+                            assert!(runtime
+                                .lock()
+                                .unwrap()
+                                .begin_filter_callback_delivery_call(&mut retry)
+                                .unwrap());
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .commit_filter_callback_delivery(retry)
+                                .unwrap();
+                        }
+                        worker.join().unwrap();
+                        assert!(TunerServiceRuntime::begin_filter_callback_delivery(
+                            &runtime, first
+                        )
+                        .unwrap()
+                        .is_none());
+                        assert!(TunerServiceRuntime::begin_filter_callback_delivery(
+                            &runtime,
+                            immediate_status
+                        )
+                        .unwrap()
+                        .is_some());
+                        let event = delayed
+                            .iter()
+                            .find(|s| {
+                                s.filter_id == filter_id
+                                    && matches!(s.event, FilterEventDelivery::Pes { .. })
+                            })
+                            .unwrap();
+                        assert!(TunerServiceRuntime::begin_filter_callback_delivery(
+                            &runtime, event
+                        )
+                        .unwrap()
+                        .is_some());
+                        assert_eq!(
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .registry
+                                .demux_runtime(DemuxRuntimeId(demux_id))
+                                .unwrap()
+                                .pending_filter_start_id(filter_id)
+                                .unwrap(),
+                            None
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn projected_filter_callbacks_respect_flush_and_successful_start_id() {
+        use crate::queue_cleanup_use_case::QueueCleanupUseCase;
+        let config = callback_test_pes_config();
+        for depth in 0..=3 {
+            for playback in [false, true] {
+                // 投影後、受理後・callback開始前、開始後、配送成功後。
+                for boundary_at in 0..=3 {
+                    let (mut runtime, demux_id, filter_id) =
+                        configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+                    let (top, _) = attach_test_raw_chain(
+                        &mut runtime,
+                        demux_id,
+                        filter_id,
+                        config.tpid,
+                        depth,
+                    );
+                    let sibling = add_callback_test_filter(&mut runtime, demux_id, &config, None);
+                    restart_callback_test_filter(&mut runtime, filter_id, &config);
+                    restart_callback_test_filter(&mut runtime, sibling, &config);
+                    let dvr = playback.then(|| open_callback_test_playback(&mut runtime, demux_id));
+                    let runtime = Arc::new(Mutex::new(runtime));
+                    let old = callback_test_input(&runtime, demux_id, dvr, 0);
+                    let start = start_id_snapshot(&old, filter_id, 1);
+                    let sibling_start = start_id_snapshot(&old, sibling, 1);
+                    let old_data = old
+                        .iter()
+                        .filter(|s| {
+                            s.filter_id == filter_id
+                                && matches!(
+                                    s.event,
+                                    FilterEventDelivery::Pes {
+                                        data_length: 12,
+                                        ..
+                                    }
+                                )
+                        })
+                        .count();
+                    assert_eq!(old_data, 1);
+                    let mut permit = (boundary_at > 0).then(|| {
+                        TunerServiceRuntime::begin_filter_callback_delivery(&runtime, start)
+                            .unwrap()
+                            .unwrap()
+                    });
+                    if boundary_at >= 2 {
+                        assert!(runtime
+                            .lock()
+                            .unwrap()
+                            .begin_filter_callback_delivery_call(permit.as_mut().unwrap())
+                            .unwrap());
+                    }
+                    if boundary_at == 3 {
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .commit_filter_callback_delivery(permit.take().unwrap())
+                            .unwrap();
+                    }
+                    QueueCleanupUseCase::filter(&mut runtime.lock().unwrap(), top)
+                        .execute()
+                        .unwrap();
+                    if boundary_at == 1 {
+                        assert!(!runtime
+                            .lock()
+                            .unwrap()
+                            .filter_callback_delivery_ready(permit.as_ref().unwrap())
+                            .unwrap());
+                        drop(permit.take());
+                    }
+                    if boundary_at == 2 {
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .commit_filter_callback_delivery(permit.take().unwrap())
+                            .unwrap();
+                    }
+                    // 旧投影は全batch無効。別枝のIDとeventは配送可能である。
+                    for snapshot in old.iter().filter(|s| s.filter_id == filter_id) {
+                        assert!(TunerServiceRuntime::begin_filter_callback_delivery(
+                            &runtime, snapshot
+                        )
+                        .unwrap()
+                        .is_none());
+                    }
+                    let mut sibling_permit = TunerServiceRuntime::begin_filter_callback_delivery(
+                        &runtime,
+                        sibling_start,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert!(runtime
+                        .lock()
+                        .unwrap()
+                        .begin_filter_callback_delivery_call(&mut sibling_permit)
+                        .unwrap());
+                    runtime
+                        .lock()
+                        .unwrap()
+                        .commit_filter_callback_delivery(sibling_permit)
+                        .unwrap();
+                    for snapshot in old.iter().filter(|s| {
+                        s.filter_id == sibling
+                            && !matches!(s.event, FilterEventDelivery::StartId(_))
+                    }) {
+                        assert!(TunerServiceRuntime::begin_filter_callback_delivery(
+                            &runtime, snapshot
+                        )
+                        .unwrap()
+                        .is_some());
+                    }
+                    let fresh = callback_test_input(&runtime, demux_id, dvr, 1);
+                    let ids: Vec<_> = fresh
+                        .iter()
+                        .filter_map(|s| match s.event {
+                            FilterEventDelivery::StartId(id) if s.filter_id == filter_id => {
+                                Some(id)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(ids, if boundary_at < 2 { vec![1] } else { vec![] });
+                    for snapshot in fresh.iter().filter(|s| s.filter_id == filter_id) {
+                        let mut permit =
+                            TunerServiceRuntime::begin_filter_callback_delivery(&runtime, snapshot)
+                                .unwrap()
+                                .unwrap();
+                        assert!(runtime
+                            .lock()
+                            .unwrap()
+                            .begin_filter_callback_delivery_call(&mut permit)
+                            .unwrap());
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .commit_filter_callback_delivery(permit)
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn callback_start_id_success_cannot_consume_a_newer_reservation() {
+        let config = callback_test_pes_config();
+        let (mut runtime, demux_id, filter_id) =
+            configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+        restart_callback_test_filter(&mut runtime, filter_id, &config);
+        let runtime = Arc::new(Mutex::new(runtime));
+        let old = callback_test_input(&runtime, demux_id, None, 0);
+        let old_start = start_id_snapshot(&old, filter_id, 1);
+        // まだcallbackを開始していない受理権だけではIDを消費できない。
+        let unstarted = TunerServiceRuntime::begin_filter_callback_delivery(&runtime, old_start)
+            .unwrap()
+            .unwrap();
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .commit_filter_callback_delivery(unstarted)
+            .is_err());
+        let mut started = TunerServiceRuntime::begin_filter_callback_delivery(&runtime, old_start)
+            .unwrap()
+            .unwrap();
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .begin_filter_callback_delivery_call(&mut started)
+            .unwrap());
+        // 同一settingsの再設定が外部callbackの終了を待たずに成功する。
+        restart_callback_test_filter(&mut runtime.lock().unwrap(), filter_id, &config);
+        runtime
+            .lock()
+            .unwrap()
+            .commit_filter_callback_delivery(started)
+            .unwrap();
+        for snapshot in old {
+            assert!(
+                TunerServiceRuntime::begin_filter_callback_delivery(&runtime, &snapshot)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let fresh = callback_test_input(&runtime, demux_id, None, 1);
+        let new_start = start_id_snapshot(&fresh, filter_id, 2);
+        let mut permit = TunerServiceRuntime::begin_filter_callback_delivery(&runtime, new_start)
+            .unwrap()
+            .unwrap();
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .begin_filter_callback_delivery_call(&mut permit)
+            .unwrap());
+        runtime
+            .lock()
+            .unwrap()
+            .commit_filter_callback_delivery(permit)
+            .unwrap();
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .registry
+                .demux_runtime(DemuxRuntimeId(demux_id))
+                .unwrap()
+                .pending_filter_start_id(filter_id)
+                .unwrap(),
+            None
+        );
+    }
+
     // ホストのFMQ書込み用featureが依存先のDemuxにも有効なときだけ試験する。
     #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn playback_batch_projects_each_pending_start_id_once_without_early_commit() {
         use crate::queue_cleanup_use_case::QueueCleanupUseCase;
-        use maleicacid_tuner_hal2_domain_request::{DvrDataFormat, OpenDvrRequest};
         let pid = 0x100;
         let config = FilterConfig {
             open_type: FilterOpenType::TsPes,
@@ -1758,48 +2476,12 @@ mod raw_filter_event_projection_tests {
                 for filter_count in 1..=2 {
                     let (mut runtime, demux_id, filter_id) =
                         configured_raw_filter(config.open_type, pid, config.kind.clone());
-                    let demux_object_id = AidlObjectId(10_000 + i64::from(demux_id));
                     let (top, leaf_source) =
                         attach_test_raw_chain(&mut runtime, demux_id, filter_id, pid, depth);
                     let mut filters = vec![filter_id];
                     if filter_count == 2 {
-                        let second = runtime.allocate_filter_runtime(demux_id).unwrap().id.0;
-                        runtime
-                            .register_demux_filter_runtime(
-                                demux_id,
-                                second,
-                                &OpenFilterRequest {
-                                    open_type: config.open_type,
-                                    buffer_size: 4096,
-                                    callback_present: true,
-                                },
-                            )
-                            .unwrap();
-                        runtime
-                            .configure_filter_runtime_request(second, config.clone())
-                            .unwrap();
-                        if let Some(source) = leaf_source {
-                            runtime
-                                .set_filter_data_source_non_null(demux_id, second, source)
-                                .unwrap();
-                        }
-                        runtime.start_filter_runtime(second).unwrap();
-                        runtime
-                            .object_table
-                            .insert(RuntimeObjectEntry {
-                                last_reference_ended: false,
-                                object_kind: AidlObjectKind::Filter,
-                                object_id: AidlObjectId(20_000 + i64::from(second)),
-                                generation,
-                                ledger_id: LedgerId(i64::from(second)),
-                                ledger_generation: LedgerGeneration(1),
-                                owner: RuntimeOwnerRelation::Demux {
-                                    demux: demux_object_id,
-                                    generation,
-                                },
-                                lifecycle: RuntimeObjectLifecycle::Live,
-                            })
-                            .unwrap();
+                        let second =
+                            add_callback_test_filter(&mut runtime, demux_id, &config, leaf_source);
                         filters.push(second);
                     }
                     for &id in &filters {
@@ -1822,49 +2504,8 @@ mod raw_filter_event_projection_tests {
                     for &id in &filters {
                         runtime.start_filter_runtime(id).unwrap();
                     }
-                    let dvr_id = runtime.allocate_dvr_runtime(demux_id).unwrap().id.0;
-                    runtime
-                        .register_demux_dvr_runtime(
-                            demux_id,
-                            dvr_id,
-                            &OpenDvrRequest {
-                                kind: DvrOpenKind::Playback,
-                                buffer_size: 4096,
-                            },
-                            true,
-                        )
-                        .unwrap();
-                    runtime
-                        .configure_dvr_runtime_request(
-                            dvr_id,
-                            DvrConfigureRequest {
-                                kind: DvrConfigureKind::Playback,
-                                status_mask: 0,
-                                low_threshold_bytes: 0,
-                                high_threshold_bytes: TS_PACKET_SIZE as i64,
-                                data_format: DvrDataFormat::Ts,
-                                packet_size: TS_PACKET_SIZE as i64,
-                            },
-                        )
-                        .unwrap();
-                    runtime.transact_start_dvr_runtime(dvr_id).unwrap();
-                    let dvr_object_id = AidlObjectId(30_000 + i64::from(dvr_id));
-                    runtime
-                        .object_table
-                        .insert(RuntimeObjectEntry {
-                            last_reference_ended: false,
-                            object_kind: AidlObjectKind::Dvr,
-                            object_id: dvr_object_id,
-                            generation,
-                            ledger_id: LedgerId(i64::from(dvr_id)),
-                            ledger_generation: LedgerGeneration(1),
-                            owner: RuntimeOwnerRelation::Demux {
-                                demux: demux_object_id,
-                                generation,
-                            },
-                            lifecycle: RuntimeObjectLifecycle::Live,
-                        })
-                        .unwrap();
+                    let (dvr_id, dvr_object_id) =
+                        open_callback_test_playback(&mut runtime, demux_id);
                     let runtime = Arc::new(Mutex::new(runtime));
                     let write = |from, to| {
                         let mut service = runtime.lock().unwrap();
@@ -1940,7 +2581,7 @@ mod raw_filter_event_projection_tests {
                             if let FilterEventDelivery::StartId(id) = snapshot.event {
                                 if snapshot.filter_id != filters[0] {
                                     service
-                                        .commit_filter_start_id_delivery(
+                                        .commit_filter_start_id_delivery_for_test(
                                             snapshot.object_id,
                                             snapshot.generation,
                                             snapshot.filter_id,
@@ -1972,7 +2613,7 @@ mod raw_filter_event_projection_tests {
                         for snapshot in snapshots {
                             if let FilterEventDelivery::StartId(id) = snapshot.event {
                                 service
-                                    .commit_filter_start_id_delivery(
+                                    .commit_filter_start_id_delivery_for_test(
                                         snapshot.object_id,
                                         snapshot.generation,
                                         snapshot.filter_id,

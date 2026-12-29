@@ -37,8 +37,9 @@ use super::filter_producer_drain_gate::{
 };
 use super::pcr_clock_anchor::{PcrClockAnchorStore, PcrObservationOutcome};
 use super::queue_runtime::{
-    DvrQueueDrainStep, FilterDrainTxn, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
-    QueueEpochDrainTxn, QueueRuntime, QueueRuntimeError, QueueRuntimeErrorKind,
+    DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackPermit, FilterDrainTxn,
+    QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn, QueueRuntime,
+    QueueRuntimeError, QueueRuntimeErrorKind,
 };
 use super::source_boundary::{
     apply_filter_source_boundary_change, connect_filter_source_boundary_change,
@@ -2571,6 +2572,104 @@ impl DemuxRuntime {
             .pending_start_id())
     }
 
+    pub fn filter_delivery_generation(&self, filter_id: i32) -> Result<u64, DemuxRuntimeError> {
+        self.filter_producer_gates
+            .get(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
+            .delivery_generation()
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
+    }
+
+    pub fn filter_callback_admission(
+        &self,
+        filter_id: i32,
+        delivery_generation: u64,
+        start_id: Option<i32>,
+    ) -> Result<Option<FilterCallbackAdmission>, DemuxRuntimeError> {
+        if self.pending_filter_start_id(filter_id)? != start_id {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.filter_producer_gates
+                .get(&filter_id)
+                .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
+                .callback_admission(delivery_generation, start_id),
+        ))
+    }
+
+    pub fn filter_callback_delivery_ready(
+        &self,
+        filter_id: i32,
+        permit: &FilterCallbackPermit,
+    ) -> Result<bool, DemuxRuntimeError> {
+        let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
+            return Ok(false);
+        };
+        if !gate.owns_callback_permit(permit) {
+            return Ok(false);
+        }
+        Ok(permit
+            .is_current()
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?
+            && self.pending_filter_start_id(filter_id)? == permit.start_id())
+    }
+
+    pub fn begin_callback_delivery_call(
+        &self,
+        filter_id: i32,
+        permit: &mut FilterCallbackPermit,
+    ) -> Result<bool, DemuxRuntimeError> {
+        if !self.filter_callback_delivery_ready(filter_id, permit)? {
+            return Ok(false);
+        }
+        if !permit.mark_started() {
+            return Err(DemuxRuntimeError::invalid_state(filter_id));
+        }
+        Ok(true)
+    }
+
+    pub fn commit_callback_delivery(
+        &mut self,
+        filter_id: i32,
+        permit: FilterCallbackPermit,
+    ) -> Result<(), DemuxRuntimeError> {
+        if !permit.started() {
+            return Err(DemuxRuntimeError::invalid_state(filter_id));
+        }
+        let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
+            return Ok(());
+        };
+        if !gate.owns_callback_permit(&permit) {
+            return Err(DemuxRuntimeError::invalid_state(filter_id));
+        }
+        let Some(start_id) = permit.start_id() else {
+            return Ok(());
+        };
+        // callback開始後のflushでは既に配送を開始したIDを消費する。
+        // 別のreconfigureで置換された予約IDは消費しない。
+        if let Some(filter) = self.filters.get_mut(&filter_id) {
+            filter.commit_pending_start_id(start_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fence_callback_delivery_for_same_configure(
+        &mut self,
+        filter_id: i32,
+    ) -> Result<(), DemuxRuntimeError> {
+        let result = self
+            .filter_producer_gates
+            .get(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
+            .advance_callback_delivery_generation()
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error));
+        if result.is_err() {
+            self.quarantine_filter_runtime(filter_id);
+        }
+        result
+    }
+
+    #[cfg(test)]
     pub fn commit_pending_filter_start_id(
         &mut self,
         filter_id: i32,

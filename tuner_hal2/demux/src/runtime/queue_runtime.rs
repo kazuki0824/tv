@@ -917,6 +917,7 @@ struct GateData {
     filter_delivery_generation: u64,
     parser_state_generation: u64,
     admitted_producer_count: usize,
+    callback_in_flight: bool,
     pending_events: VecDeque<PendingFilterEvents>,
     pending_event_capacity: usize,
     record_output_byte_offset: u64,
@@ -1045,6 +1046,85 @@ pub(crate) struct FilterDrainTxn {
     active: bool,
 }
 
+/// 同じ配送ownerへの待機権。service lockを解放してから配送を受理する。
+#[derive(Debug)]
+pub struct FilterCallbackAdmission {
+    inner: Arc<GateInner>,
+    delivery_generation: u64,
+    start_id: Option<i32>,
+}
+
+/// Binder配送中の一回性権限。producer permitではなく、drainは完了を待たない。
+#[derive(Debug)]
+pub struct FilterCallbackPermit {
+    inner: Arc<GateInner>,
+    delivery_generation: u64,
+    start_id: Option<i32>,
+    started: bool,
+}
+
+impl FilterCallbackAdmission {
+    pub fn acquire(self) -> Result<Option<FilterCallbackPermit>, QueueRuntimeError> {
+        self.inner.check_cleanup()?;
+        let mut data = self.inner.lock_data()?;
+        loop {
+            self.inner.check_cleanup()?;
+            if data.state == GateState::Closed
+                || data.filter_delivery_generation != self.delivery_generation
+            {
+                return Ok(None);
+            }
+            // 排出の巻戻しでは旧配送が有効なままなので、確定/巻戻しを待って再照合する。
+            if data.state == GateState::Open && !data.callback_in_flight {
+                data.callback_in_flight = true;
+                return Ok(Some(FilterCallbackPermit {
+                    inner: Arc::clone(&self.inner),
+                    delivery_generation: self.delivery_generation,
+                    start_id: self.start_id,
+                    started: false,
+                }));
+            }
+            data = self
+                .inner
+                .drained
+                .wait(data)
+                .map_err(|_| self.inner.data_lock_poison())?;
+        }
+    }
+}
+
+impl FilterCallbackPermit {
+    pub(super) fn start_id(&self) -> Option<i32> {
+        self.start_id
+    }
+
+    pub(super) fn mark_started(&mut self) -> bool {
+        !std::mem::replace(&mut self.started, true)
+    }
+
+    pub(super) fn started(&self) -> bool {
+        self.started
+    }
+
+    pub(super) fn is_current(&self) -> Result<bool, QueueRuntimeError> {
+        self.inner.check_cleanup()?;
+        let data = self.inner.lock_data()?;
+        Ok(data.state == GateState::Open
+            && data.filter_delivery_generation == self.delivery_generation)
+    }
+}
+
+impl Drop for FilterCallbackPermit {
+    fn drop(&mut self) {
+        // callback完了でも失敗でも局所予約だけを解放し、次の配送を許可する。
+        // 汚染時はlock_dataが同ownerの失敗を記録し、後続入口に伝える。
+        if let Ok(mut data) = self.inner.lock_data() {
+            data.callback_in_flight = false;
+        }
+        self.inner.drained.notify_all();
+    }
+}
+
 fn gate_error(detail: &'static str) -> QueueRuntimeError {
     QueueRuntimeError::new(QueueRuntimeErrorKind::StructuralDescriptor, detail)
 }
@@ -1067,6 +1147,7 @@ impl FilterProducerDrainGate {
                     filter_delivery_generation: 0,
                     parser_state_generation: 0,
                     admitted_producer_count: 0,
+                    callback_in_flight: false,
                     pending_events,
                     pending_event_capacity,
                     record_output_byte_offset: 0,
@@ -1084,6 +1165,42 @@ impl FilterProducerDrainGate {
             panic!("filter gateデータを汚染");
         }))
         .is_err());
+    }
+
+    pub(crate) fn delivery_generation(&self) -> Result<u64, QueueRuntimeError> {
+        self.inner.check_cleanup()?;
+        Ok(self.inner.lock_data()?.filter_delivery_generation)
+    }
+
+    pub(crate) fn callback_admission(
+        &self,
+        delivery_generation: u64,
+        start_id: Option<i32>,
+    ) -> FilterCallbackAdmission {
+        FilterCallbackAdmission {
+            inner: Arc::clone(&self.inner),
+            delivery_generation,
+            start_id,
+        }
+    }
+
+    pub(crate) fn owns_callback_permit(&self, permit: &FilterCallbackPermit) -> bool {
+        Arc::ptr_eq(&self.inner, &permit.inner)
+    }
+
+    // 同一settingsの再設定は解析・FMQを保持し、投影済みの旧callbackだけをfenceする。
+    pub(crate) fn advance_callback_delivery_generation(&self) -> Result<(), QueueRuntimeError> {
+        self.inner.check_cleanup()?;
+        let mut data = self.inner.lock_data()?;
+        if data.state != GateState::Open || data.admitted_producer_count != 0 {
+            return Err(gate_error("filter配送世代の変更中にproducerが残っています"));
+        }
+        data.filter_delivery_generation = data
+            .filter_delivery_generation
+            .checked_add(1)
+            .ok_or_else(|| gate_error("filter配送の世代を発行できません"))?;
+        self.inner.drained.notify_all();
+        Ok(())
     }
 
     pub(crate) fn begin_producer(&self) -> Result<FilterProducerPermit, QueueRuntimeError> {
@@ -1116,13 +1233,10 @@ impl FilterProducerDrainGate {
             .parser_state_generation
             .checked_add(1)
             .ok_or_else(|| gate_error("filter parserの世代を発行できません"))?;
-        let next_delivery_generation = match boundary {
-            FilterDrainBoundary::Flush => data.filter_delivery_generation,
-            FilterDrainBoundary::Reconfigure => data
-                .filter_delivery_generation
-                .checked_add(1)
-                .ok_or_else(|| gate_error("filter配送の世代を発行できません"))?,
-        };
+        let next_delivery_generation = data
+            .filter_delivery_generation
+            .checked_add(1)
+            .ok_or_else(|| gate_error("filter配送の世代を発行できません"))?;
         data.state = GateState::Draining;
         while data.admitted_producer_count != 0 {
             data = self
@@ -1454,6 +1568,56 @@ mod dvr_queue_cleanup_tests {
         gate.inner.data.lock().unwrap().admitted_producer_count = 0;
         drop(permit);
         assert!(gate.is_closed_and_drained().is_err());
+    }
+
+    #[test]
+    fn callback_reservation_never_holds_up_flush_or_close() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let gate = FilterProducerDrainGate::new(4).unwrap();
+        let current = gate.callback_admission(0, None).acquire().unwrap().unwrap();
+        let old_wait = gate.callback_admission(0, None);
+        let (send_old, receive_old) = mpsc::channel();
+        let old_worker = thread::spawn(move || send_old.send(old_wait.acquire().unwrap()).unwrap());
+
+        // callback進行中でもproducer排出は確定し、待機中の旧配送は失効する。
+        gate.begin_drain(FilterDrainBoundary::Flush)
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert!(!current.is_current().unwrap());
+        assert!(receive_old
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        old_worker.join().unwrap();
+
+        let new_wait = gate.callback_admission(1, None);
+        let (send_new, receive_new) = mpsc::channel();
+        let new_worker = thread::spawn(move || send_new.send(new_wait.acquire().unwrap()).unwrap());
+        // 旧callbackがまだ終わっていない状態でcloseしても待たない。
+        gate.close().unwrap();
+        assert!(receive_new
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .is_none());
+        new_worker.join().unwrap();
+        drop(current);
+
+        // drain取消しは旧配送とその世代を維持する。
+        let gate = FilterProducerDrainGate::new(4).unwrap();
+        let admission = gate.callback_admission(0, None);
+        let drain = gate.begin_drain(FilterDrainBoundary::Reconfigure).unwrap();
+        let (send, receive) = mpsc::channel();
+        let worker = thread::spawn(move || send.send(admission.acquire().unwrap()).unwrap());
+        assert!(receive.recv_timeout(Duration::from_millis(5)).is_err());
+        drop(drain);
+        assert!(receive
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap()
+            .is_current()
+            .unwrap());
+        worker.join().unwrap();
     }
 
     #[test]

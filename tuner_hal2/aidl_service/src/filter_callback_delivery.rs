@@ -393,12 +393,14 @@ fn take_callback_event_batch(
     let object_id = first.object_id;
     let generation = first.generation;
     let filter_id = first.filter_id;
+    let delivery_generation = first.delivery_generation;
     let mut batch = vec![first];
     if batchable {
         while pending.peek().is_some_and(|next| {
             next.object_id == object_id
                 && next.generation == generation
                 && next.filter_id == filter_id
+                && next.delivery_generation == delivery_generation
                 && matches!(
                     &next.event,
                     FilterEventDelivery::Media(_)
@@ -433,19 +435,22 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
         let mut start_id_blocked = BTreeSet::new();
         let mut pending = snapshots.into_iter().peekable();
         while let Some(snapshot) = pending.next() {
-            let delivery_key = (snapshot.object_id.0, snapshot.generation.0);
+            let delivery_key = (
+                snapshot.object_id.0,
+                snapshot.generation.0,
+                snapshot.delivery_generation,
+            );
             let pending_start_id = match &snapshot.event {
                 FilterEventDelivery::StartId(start_id) => Some(*start_id),
                 _ => None,
             };
-            let filter_id = snapshot.filter_id;
             let handle = AidlObjectHandle::new(
                 AidlObjectKind::Filter,
                 snapshot.object_id,
                 snapshot.generation,
             );
             // startIdとstatusは単独配送。通常eventは同一Filter/世代の連続分だけ集約する。
-            let batch = take_callback_event_batch(snapshot, &mut pending);
+            let mut batch = take_callback_event_batch(snapshot, &mut pending);
             if start_id_blocked.contains(&delivery_key) {
                 failures.push_result(release_undelivered_media(runtime, &batch));
                 continue;
@@ -464,6 +469,29 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     continue;
                 }
             };
+            // 同じFilterのcallback開始を直列化する権限。待機にもBinderにもservice lockを持たない。
+            let mut permit =
+                match TunerServiceRuntime::begin_filter_callback_delivery(runtime, &batch[0]) {
+                    Ok(Some(permit)) => permit,
+                    Ok(None) => {
+                        failures.push_result(release_undelivered_media(runtime, &batch));
+                        continue;
+                    }
+                    Err(primary) => {
+                        failures.push_result(finish_filter_callback_delivery_failure(
+                            &context,
+                            runtime,
+                            handle,
+                            CallbackDeliveryFailurePhase::RuntimePolicySkip,
+                            primary,
+                        ));
+                        if pending_start_id.is_some() {
+                            start_id_blocked.insert(delivery_key);
+                        }
+                        failures.push_result(release_undelivered_media(runtime, &batch));
+                        continue;
+                    }
+                };
             let callback = match context.filter_callback_for_owner(handle) {
                 Ok(Some(callback)) => callback,
                 Ok(None) => {
@@ -502,14 +530,17 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             };
             let mut callback_events = Vec::new();
             let mut callback_status = None;
-            for snapshot in batch {
+            batch.retain(|snapshot| {
                 match event_from_snapshot(snapshot.clone()) {
                     Ok(AidlFilterCallbackDelivery::Event(event)) => callback_events.push(event),
                     Ok(AidlFilterCallbackDelivery::Status(status)) => {
                         callback_status = Some(status);
                     }
                     Err(primary) => {
-                        failures.push_result(release_undelivered_media(runtime, &[snapshot]));
+                        failures.push_result(release_undelivered_media(
+                            runtime,
+                            std::slice::from_ref(snapshot),
+                        ));
                         failures.push_result(finish_filter_callback_delivery_failure(
                             &context,
                             runtime,
@@ -520,7 +551,34 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         if pending_start_id.is_some() {
                             start_id_blocked.insert(delivery_key);
                         }
+                        return false;
                     }
+                }
+                true
+            });
+            // artifact取得とevent変換の間にflush等が確定しても旧eventを開始しない。
+            let ready =
+                TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback開始直前")
+                    .and_then(|service| service.begin_filter_callback_delivery_call(&mut permit));
+            match ready {
+                Ok(true) => {}
+                Ok(false) => {
+                    failures.push_result(release_undelivered_media(runtime, &batch));
+                    continue;
+                }
+                Err(primary) => {
+                    failures.push_result(finish_filter_callback_delivery_failure(
+                        &context,
+                        runtime,
+                        handle,
+                        CallbackDeliveryFailurePhase::RuntimePolicySkip,
+                        primary,
+                    ));
+                    if pending_start_id.is_some() {
+                        start_id_blocked.insert(delivery_key);
+                    }
+                    failures.push_result(release_undelivered_media(runtime, &batch));
+                    continue;
                 }
             }
             let operation = if callback_status.is_some() {
@@ -548,20 +606,12 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 }
                 continue;
             }
-            if let Some(start_id) = pending_start_id {
-                let commit_result =
-                    maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::lock_shared(
-                        runtime.as_ref(),
-                        "filter startId配送の確定中にservice runtimeのロックが汚染されました",
-                    )
-                    .and_then(|mut runtime| {
-                        runtime.commit_filter_start_id_delivery(
-                            handle.object_id(),
-                            handle.generation(),
-                            filter_id,
-                            start_id,
-                        )
-                    });
+            if pending_start_id.is_some() {
+                let commit_result = TunerServiceRuntime::lock_shared(
+                    runtime.as_ref(),
+                    "filter startId配送の確定中にservice runtimeのロックが汚染されました",
+                )
+                .and_then(|mut runtime| runtime.commit_filter_callback_delivery(permit));
                 if let Err(error) = commit_result {
                     failures.push_result(finish_filter_callback_delivery_failure(
                         &context,
@@ -629,6 +679,7 @@ mod tests {
             object_id: AidlObjectId(1),
             generation: AidlObjectGeneration(2),
             filter_id: 3,
+            delivery_generation: 0,
             event,
         }
     }
