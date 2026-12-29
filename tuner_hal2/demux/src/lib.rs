@@ -8552,15 +8552,16 @@ mod tests {
         Flush,
         StoppedFlush,
         RemoveReopen,
-        Switch,
-        FrontendSwitch,
+        InternalPlaybackOriginSwitch,
+        InternalFrontendOriginSwitch,
+        FrontendBind,
         StopStart,
         Reconfigure,
-        UnusedDvrFlush,
+        InternalUnusedDvrFlush,
     }
 
     #[test]
-    fn playback_boundary_preserves_section_oneshot_completion_and_resets_incomplete_target() {
+    fn playback_origin_and_stream_boundaries_distinguish_section_oneshot_completion() {
         use crate::config::SectionConditionKind;
         use PlaybackTableBoundary::*;
         let v3_0 = section_table_test_pat(3, 0);
@@ -8577,24 +8578,31 @@ mod tests {
                 Flush,
                 StoppedFlush,
                 RemoveReopen,
-                Switch,
-                FrontendSwitch,
+                InternalPlaybackOriginSwitch,
+                InternalFrontendOriginSwitch,
+                FrontendBind,
                 StopStart,
                 Reconfigure,
-                UnusedDvrFlush,
+                InternalUnusedDvrFlush,
             ] {
                 for (config, complete) in [
                     (section_table_test_config(), false),
                     (section_table_test_config(), true),
                     (bits_config.clone(), true),
                 ] {
-                    let reset = !complete
-                        && matches!(
-                            operation,
-                            Flush | StoppedFlush | RemoveReopen | Switch | FrontendSwitch
-                        );
-                    let complete_table =
-                        complete && config.condition.kind == SectionConditionKind::TableInfo;
+                    // origin単位の失効とDemux全体のstream boundaryを区別する。
+                    let reset = matches!(operation, FrontendBind)
+                        || (!complete
+                            && matches!(
+                                operation,
+                                Flush
+                                    | StoppedFlush
+                                    | RemoveReopen
+                                    | InternalPlaybackOriginSwitch
+                                    | InternalFrontendOriginSwitch
+                            ));
+                    let table_info = config.condition.kind == SectionConditionKind::TableInfo;
+                    let complete_table = complete && table_info;
                     let mut demux =
                         raw_ancestor_test_demux(FilterOpenType::TsSection, 0, depth, Some(config));
                     start_record_test_playback(&mut demux, 87);
@@ -8620,13 +8628,36 @@ mod tests {
                             demux.remove_dvr(87).unwrap();
                             start_record_test_playback(&mut demux, 87);
                         }
-                        Switch => {
+                        // 公開openDvrのdemux別上限を超える、Demux内部のorigin分離試験。
+                        InternalPlaybackOriginSwitch => {
                             demux.stop_dvr_runtime(87).unwrap();
                             start_record_test_playback(&mut demux, 88);
                             next_dvr = Some(88);
                         }
-                        FrontendSwitch => {
+                        // 入力originだけを替える内部試験。公開Frontend接続では下の
+                        // TuneStart stream boundaryも確定する。
+                        InternalFrontendOriginSwitch => {
                             demux.stop_dvr_runtime(87).unwrap();
+                            next_dvr = None;
+                        }
+                        FrontendBind => {
+                            demux.stop_dvr_runtime(87).unwrap();
+                            let before = demux.generation();
+                            // 公開Frontend接続のDemuxFrontendSourceTxnと同じ型付き
+                            // stream boundaryを確定してからFrontend入力を開始する。
+                            let prepared = demux
+                                .prepare_stream_boundary_from_typed_request(
+                                    DemuxStreamBoundaryRequest::new(
+                                        PipelineBoundaryReason::TuneStart,
+                                    ),
+                                )
+                                .unwrap();
+                            let report = demux
+                                .commit_stream_boundary_from_typed_request(prepared)
+                                .unwrap();
+                            assert_eq!(report.reason, PipelineBoundaryReason::TuneStart);
+                            assert_eq!(report.next_generation, DemuxStreamGeneration(before + 1));
+                            assert_eq!(demux.generation(), before + 1);
                             next_dvr = None;
                         }
                         StopStart => {
@@ -8638,7 +8669,9 @@ mod tests {
                             demux.configure_dvr_runtime(87).unwrap();
                             demux.start_dvr_runtime(87).unwrap();
                         }
-                        UnusedDvrFlush => {
+                        // 公開上限を超える内部試験。未使用originの失効が現originに
+                        // 波及しないことだけを検査する。
+                        InternalUnusedDvrFlush => {
                             start_record_test_playback(&mut demux, 88);
                             demux.flush_dvr_runtime(88).unwrap();
                         }
@@ -8646,7 +8679,7 @@ mod tests {
                     let first_cc = if complete_table { 5 } else { 4 };
                     for (cc, data, deliver) in [
                         (first_cc, &v4_0, reset),
-                        (first_cc + 1, &v4_1, reset),
+                        (first_cc + 1, &v4_1, reset && table_info),
                         (first_cc + 2, &v3_1, !reset && !complete),
                     ] {
                         feed_test_input(&mut demux, next_dvr, &packet(cc, data));
@@ -8677,7 +8710,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_playback_boundary_preserves_current_table_target() {
+    fn internal_previous_playback_boundary_preserves_current_table_target() {
         let v3_0 = section_table_test_pat(3, 0);
         let v3_1 = section_table_test_pat(3, 1);
         let v4_0 = section_table_test_pat(4, 0);
@@ -8698,6 +8731,8 @@ mod tests {
                     assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), v4_0);
                 }
                 demux.stop_dvr_runtime(87).unwrap();
+                // 公開openDvrでは同一demuxに再生DVRを2個開けない。ここでは
+                // Demux内部の旧originだけを失効し、現originを維持することを検査する。
                 start_record_test_playback(&mut demux, 88);
                 feed_record_test_playback(&mut demux, 88, &packet(4, &v3_0));
                 for id in [73, 74] {
