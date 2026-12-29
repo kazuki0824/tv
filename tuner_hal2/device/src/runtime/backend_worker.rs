@@ -70,13 +70,13 @@ impl std::ops::Deref for BackendSessionFile {
     }
 }
 
-struct Px4LiveReader {
+struct BackendLiveReader {
     file: File,
     // readerがsessionより長く残る場合も、別workerに同じFDを再利用させない。
     _session: Arc<BackendSessionFile>,
 }
 
-impl Read for Px4LiveReader {
+impl Read for BackendLiveReader {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.file.read(buf)
     }
@@ -139,7 +139,8 @@ impl FrontendControlFd {
         Ok(self.lock()?.worker.upgrade().is_some())
     }
 
-    fn has_retained_power(&self) -> Result<bool, HalError> {
+    /// 同一control FDの給電用参照の有無だけを返す。電圧の確定値は管理しない。
+    pub fn has_retained_power(&self) -> Result<bool, HalError> {
         let state = self.lock()?;
         Ok(state.retained_power.as_ref().is_some_and(|retained| {
             state
@@ -316,6 +317,34 @@ impl core::fmt::Debug for FrontendBackendSession {
 }
 
 impl FrontendBackendSession {
+    /// ホスト回帰専用。選局I/Oだけを省いて正規のcontrol FDとreaderの寿命を検証する。
+    #[cfg(any(test, feature = "test-px4-session"))]
+    pub fn open_session_for_test(
+        backend: FrontendBackendKind,
+        control: &FrontendControlFd,
+        file: File,
+    ) -> Result<Self, HalError> {
+        let path = FrontendDevicePath::new("/dev/test-frontend");
+        let kind = match backend {
+            FrontendBackendKind::LinuxDvb => FrontendBackendSessionKind::Dvb {
+                frontend_path: path,
+            },
+            FrontendBackendKind::Px4CharDevice => {
+                FrontendBackendSessionKind::Px4 { control_path: path }
+            }
+        };
+        Ok(Self {
+            kind,
+            file: control.open_worker(|| Ok(file))?,
+            initial_signal_state: FrontendSignalState::NoSignal,
+            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+            px4_channel_apply_result: None,
+            streaming_started: AtomicBool::new(false),
+            #[cfg(feature = "test-px4-session")]
+            test_io: None,
+        })
+    }
+
     /// ホスト回帰専用。実セッションのSTART/STOP状態管理を使い、物理I/Oだけを置換する。
     #[cfg(feature = "test-px4-session")]
     pub fn new_test_px4(
@@ -546,7 +575,7 @@ impl FrontendBackendSession {
                     errno: error.raw_os_error(),
                     detail: HalErrorDetail::new(error.to_string()),
                 })?;
-                Ok(Box::new(Px4LiveReader {
+                Ok(Box::new(BackendLiveReader {
                     file,
                     _session: Arc::clone(&self.file),
                 }))
@@ -566,7 +595,10 @@ impl FrontendBackendSession {
                         errno: error.raw_os_error(),
                         detail: HalErrorDetail::new(error.to_string()),
                     })?;
-                Ok(Box::new(file))
+                Ok(Box::new(BackendLiveReader {
+                    file,
+                    _session: Arc::clone(&self.file),
+                }))
             }
             _ => Err(HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
@@ -1053,7 +1085,6 @@ pub struct FrontendBackendLnbApplyPlan {
     device_path: FrontendDevicePath,
     voltage: FrontendLnbVoltage,
     control_fd: Option<FrontendControlFd>,
-    confirmed_rail_voltage: Option<FrontendLnbVoltage>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1076,14 +1107,7 @@ impl FrontendBackendLnbApplyPlan {
             device_path,
             voltage,
             control_fd: None,
-            confirmed_rail_voltage: None,
         }
-    }
-
-    /// レールauthorityの保持中に観測した物理確定値だけを渡す。
-    pub fn with_confirmed_rail_voltage(mut self, voltage: Option<FrontendLnbVoltage>) -> Self {
-        self.confirmed_rail_voltage = voltage;
-        self
     }
 
     pub fn with_frontend_control_fd(mut self, control_fd: Option<FrontendControlFd>) -> Self {
@@ -1183,16 +1207,6 @@ pub fn apply_frontend_backend_lnb_voltage_classified(
             "DVB LNB requires shared control FD",
         ));
     };
-    // Linux DVB FE_SET_VOLTAGE changes the software tuner state to DISEQC even
-    // for the same voltage, and can supersede an asynchronous DTV_TUNE (RETUNE).
-    if plan.voltage != FrontendLnbVoltage::None && plan.confirmed_rail_voltage == Some(plan.voltage)
-    {
-        match control_fd.has_retained_power() {
-            Ok(true) => return FrontendBackendLnbApplyOutcome::Applied,
-            Ok(false) => {}
-            Err(error) => return FrontendBackendLnbApplyOutcome::Rejected(error),
-        }
-    }
     control_fd.apply_voltage(
         plan.backend,
         plan.voltage,
@@ -1830,23 +1844,9 @@ mod tests {
     }
 
     #[test]
-    fn dvb_confirmed_voltage_reuses_retained_fd_without_interrupting_pending_tune() {
+    fn dvb_device_plan_always_applies_voltage_even_with_retained_fd() {
         let control = FrontendControlFd::default();
         let voltage = FrontendLnbVoltage::Voltage15V;
-        // /dev/null deliberately rejects FE_SET_VOLTAGE. An Applied result
-        // therefore proves the repeated requests issued no voltage ioctl.
-        let plan = FrontendBackendLnbApplyPlan::new(
-            1,
-            FrontendBackendKind::LinuxDvb,
-            FrontendDevicePath::new("/dev/null"),
-            voltage,
-        )
-        .with_frontend_control_fd(Some(control.clone()))
-        .with_confirmed_rail_voltage(Some(voltage));
-        assert!(matches!(
-            apply_frontend_backend_lnb_voltage_classified(&plan),
-            FrontendBackendLnbApplyOutcome::Indeterminate(_)
-        ));
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::LinuxDvb,
@@ -1856,25 +1856,25 @@ mod tests {
             ),
             FrontendBackendLnbApplyOutcome::Applied
         );
-        let worker = control.open_worker(|| panic!("same canonical FD")).unwrap();
-        for _ in 0..2 {
-            // A has accepted DTV_TUNE; B's fixed demand and public demand
-            // must not issue FE_SET_VOLTAGE on A before its tuner loop runs.
-            assert_eq!(
-                apply_frontend_backend_lnb_voltage_classified(&plan),
-                FrontendBackendLnbApplyOutcome::Applied
-            );
-        }
-        for confirmed in [None, Some(FrontendLnbVoltage::None)] {
+        let plan = |voltage| {
+            FrontendBackendLnbApplyPlan::new(
+                1,
+                FrontendBackendKind::LinuxDvb,
+                FrontendDevicePath::new("/dev/null"),
+                voltage,
+            )
+            .with_frontend_control_fd(Some(control.clone()))
+        };
+        let repeated = plan(voltage);
+        // /dev/nullでのFE_SET_VOLTAGE拒否により、公開計画が再適用を省かないことを確認する。
+        for plan in [&repeated, &plan(FrontendLnbVoltage::None), &repeated] {
             assert!(matches!(
-                apply_frontend_backend_lnb_voltage_classified(
-                    &plan.clone().with_confirmed_rail_voltage(confirmed)
-                ),
+                apply_frontend_backend_lnb_voltage_classified(plan),
                 FrontendBackendLnbApplyOutcome::Indeterminate(_)
             ));
+            assert!(control.has_retained_power().unwrap());
         }
-        // Successful OFF releases retained power even while a worker holds
-        // the file. A stale confirmation alone must not suppress real I/O.
+        // 物理OFF成功後は給電参照を保持しない。
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::LinuxDvb,
@@ -1884,11 +1884,7 @@ mod tests {
             ),
             FrontendBackendLnbApplyOutcome::Applied
         );
-        assert!(matches!(
-            apply_frontend_backend_lnb_voltage_classified(&plan),
-            FrontendBackendLnbApplyOutcome::Indeterminate(_)
-        ));
-        drop(worker);
+        assert!(!control.has_retained_power().unwrap());
     }
 
     #[test]
@@ -2542,33 +2538,46 @@ mod tests {
     }
 
     #[test]
-    fn px4_live_reader_uses_existing_fd_without_reopening_path() {
+    fn live_reader_keeps_control_session_until_reader_drop() {
         let path = FrontendDevicePath::new("/dev/null/maleicacid-tuner-px4");
-        let control = FrontendControlFd::default();
-        let session = FrontendBackendSession {
-            kind: FrontendBackendSessionKind::Px4 {
-                control_path: path.clone(),
-            },
-            file: control
+        for backend in [
+            FrontendBackendKind::LinuxDvb,
+            FrontendBackendKind::Px4CharDevice,
+        ] {
+            let control = FrontendControlFd::default();
+            let session = FrontendBackendSession::open_session_for_test(
+                backend,
+                &control,
+                File::open("/dev/null").unwrap(),
+            )
+            .unwrap();
+            let (descriptor, expected) = match backend {
+                FrontendBackendKind::LinuxDvb => (
+                    FrontendLiveReaderDescriptor::dvb_dvr_device(
+                        1,
+                        FrontendDevicePath::new("/dev/zero"),
+                    ),
+                    1,
+                ),
+                FrontendBackendKind::Px4CharDevice => (
+                    FrontendLiveReaderDescriptor::px4_from_control_fd(1, path.clone()),
+                    0,
+                ),
+            };
+            let mut reader = session.open_live_reader(&descriptor).unwrap();
+            session.close().unwrap();
+            assert!(control.has_active_worker().unwrap());
+            assert!(control
+                .open_worker(|| panic!("reader retains original open"))
+                .is_err());
+            // DVBはcontrol FD(/dev/null)でなく独立したDVR FD(/dev/zero)を読む。
+            assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), expected);
+            drop(reader);
+            assert!(!control.has_active_worker().unwrap());
+            assert!(control
                 .open_worker(|| Ok(File::open("/dev/null").unwrap()))
-                .unwrap(),
-            initial_signal_state: FrontendSignalState::NoSignal,
-            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
-            px4_channel_apply_result: None,
-            streaming_started: AtomicBool::new(false),
-            #[cfg(feature = "test-px4-session")]
-            test_io: None,
-        };
-        let descriptor = FrontendLiveReaderDescriptor::px4_from_control_fd(1, path);
-        let mut reader = session.open_live_reader(&descriptor).unwrap();
-        drop(session);
-        assert!(control.has_active_worker().unwrap());
-        assert!(control
-            .open_worker(|| panic!("reader retains original open"))
-            .is_err());
-        assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 0);
-        drop(reader);
-        assert!(!control.has_active_worker().unwrap());
+                .is_ok());
+        }
     }
 
     #[test]

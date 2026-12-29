@@ -2152,12 +2152,95 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         }
     }
 
+    #[cfg(feature = "test-px4-session")]
+    fn public_power_with_reader_after_logical_fixed_release(
+        profile: LnbRegistryProfile,
+        active_frontend: i32,
+    ) -> (
+        crate::frontend_ops::SharedFrontendRuntime,
+        maleicacid_tuner_hal2_device::FrontendControlFd,
+        Box<dyn std::io::Read + Send>,
+    ) {
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use maleicacid_tuner_hal2_common::FrontendDevicePath;
+        use maleicacid_tuner_hal2_device::{FrontendBackendSession, FrontendLiveReaderDescriptor};
+        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+        use std::sync::{Arc, Mutex};
+
+        let mut service = distinct_nodes_on_shared_rail(profile);
+        let a = LnbRuntimeId(10001);
+        let b = LnbRuntimeId(10002);
+        let public = service
+            .lnb_control_txn()
+            .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
+            .unwrap();
+        service
+            .lnb_control_txn()
+            .finish(public.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+        let frontend = FrontendRuntimeId(2);
+        service
+            .registry_mut_for_test()
+            .retain_frontend_fixed_power_lease(frontend, b)
+            .unwrap();
+        let fixed = service
+            .lnb_control_txn()
+            .prepare_internal_fixed_15v(b)
+            .unwrap();
+        service
+            .lnb_control_txn()
+            .finish(fixed.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+        let active_id = FrontendRuntimeId(active_frontend);
+        let active_fd = service
+            .registry()
+            .frontend_runtime(active_id)
+            .unwrap()
+            .frontend_control_fd();
+        let backend = service.registry().frontend(active_id).unwrap().backend;
+        let session = FrontendBackendSession::open_session_for_test(
+            backend,
+            &active_fd,
+            std::fs::File::open(if backend == FrontendBackendKind::LinuxDvb {
+                "/dev/null"
+            } else {
+                "/dev/zero"
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let descriptor = match backend {
+            FrontendBackendKind::LinuxDvb => FrontendLiveReaderDescriptor::dvb_dvr_device(
+                active_frontend,
+                FrontendDevicePath::new("/dev/zero"),
+            ),
+            FrontendBackendKind::Px4CharDevice => {
+                FrontendLiveReaderDescriptor::px4_from_control_fd(
+                    active_frontend,
+                    FrontendDevicePath::new("/dev/test-frontend"),
+                )
+            }
+        };
+        let mut reader = session.open_live_reader(&descriptor).unwrap();
+        session.close().unwrap();
+        assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 1);
+        let runtime = Arc::new(Mutex::new(service));
+        // Aの公開需要が残るのでBの固定給電はreaderを残して論理解放できる。
+        FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend, 0)
+            .unwrap();
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .registry()
+            .frontend_fixed_power_lnb(frontend)
+            .is_none());
+        (runtime, active_fd, reader)
+    }
+
     #[test]
     #[cfg(feature = "test-px4-session")]
     fn last_public_close_waits_for_reader_after_logical_fixed_release() {
-        use crate::frontend_ops::FrontendTuneScanTxn;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
-        use std::sync::{Arc, Mutex};
 
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
@@ -2168,51 +2251,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     LnbLifecycleReason::PublicClose,
                     LnbLifecycleReason::OwnerLoss,
                 ] {
-                    let mut service = distinct_nodes_on_shared_rail(profile);
+                    let (runtime, active_fd, reader) =
+                        public_power_with_reader_after_logical_fixed_release(
+                            profile,
+                            active_frontend,
+                        );
                     let a = LnbRuntimeId(10001);
-                    let b = LnbRuntimeId(10002);
-                    let public = service
-                        .lnb_control_txn()
-                        .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
-                        .unwrap();
-                    service
-                        .lnb_control_txn()
-                        .finish(public.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
-                    let frontend = FrontendRuntimeId(2);
-                    service
-                        .registry_mut_for_test()
-                        .retain_frontend_fixed_power_lease(frontend, b)
-                        .unwrap();
-                    let fixed = service
-                        .lnb_control_txn()
-                        .prepare_internal_fixed_15v(b)
-                        .unwrap();
-                    service
-                        .lnb_control_txn()
-                        .finish(fixed.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
-                    let active_fd = service
-                        .registry()
-                        .frontend_runtime(FrontendRuntimeId(active_frontend))
-                        .unwrap()
-                        .frontend_control_fd();
-                    let mut retained = Some(
-                        active_fd
-                            .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
-                            .unwrap(),
-                    );
-                    let runtime = Arc::new(Mutex::new(service));
-                    // Aの公開需要が残るのでBの固定給電は論理解放できる。
-                    FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
-                        &runtime, frontend, 0,
-                    )
-                    .unwrap();
+                    let mut retained = Some(reader);
                     let mut guard = runtime.lock().unwrap();
-                    assert!(guard
-                        .registry()
-                        .frontend_fixed_power_lnb(frontend)
-                        .is_none());
                     // Aを最後に閉じる場合だけ同一レールの残存readerを待つ必要がある。
                     let close = guard
                         .lnb_mutation_context()
@@ -2230,6 +2276,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             guard.registry().lnb_committed_rail_voltage(a),
                             Some(LnbVoltage::Voltage15V)
                         );
+                        assert_eq!(retained.as_mut().unwrap().read(&mut [0_u8; 1]).unwrap(), 1);
                         drop(retained.take());
                         guard
                             .lnb_mutation_context()
@@ -2254,7 +2301,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         Some(LnbVoltage::None)
                     );
                     assert_eq!(active_fd.has_active_worker().unwrap(), active_frontend == 3);
+                    if let Some(reader) = retained.as_mut() {
+                        assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 1);
+                    }
                     drop(retained);
+                    assert!(!active_fd.has_active_worker().unwrap());
                 }
             }
         }
@@ -2263,60 +2314,18 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     #[test]
     #[cfg(feature = "test-px4-session")]
     fn last_public_voltage_off_waits_for_reader_after_logical_fixed_release() {
-        use crate::frontend_ops::FrontendTuneScanTxn;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
-        use std::sync::{Arc, Mutex};
 
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
             for active_frontend in [1, 2, 3] {
-                let mut service = distinct_nodes_on_shared_rail(profile);
+                let (runtime, active_fd, reader) =
+                    public_power_with_reader_after_logical_fixed_release(profile, active_frontend);
                 let a = LnbRuntimeId(10001);
-                let b = LnbRuntimeId(10002);
-                let public = service
-                    .lnb_control_txn()
-                    .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(public.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
-                let frontend = FrontendRuntimeId(2);
-                service
-                    .registry_mut_for_test()
-                    .retain_frontend_fixed_power_lease(frontend, b)
-                    .unwrap();
-                let fixed = service
-                    .lnb_control_txn()
-                    .prepare_internal_fixed_15v(b)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(fixed.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
-                let active_fd = service
-                    .registry()
-                    .frontend_runtime(FrontendRuntimeId(active_frontend))
-                    .unwrap()
-                    .frontend_control_fd();
-                let mut retained = Some(
-                    active_fd
-                        .retain_worker_for_test(std::fs::File::open("/dev/null").unwrap())
-                        .unwrap(),
-                );
-                let runtime = Arc::new(Mutex::new(service));
-                // Aの公開需要が残るのでBの固定給電は論理解放できる。
-                FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
-                    &runtime, frontend, 0,
-                )
-                .unwrap();
+                let mut retained = Some(reader);
                 let mut guard = runtime.lock().unwrap();
-                assert!(guard
-                    .registry()
-                    .frontend_fixed_power_lnb(frontend)
-                    .is_none());
                 // Aの最後の公開0Vでも同一レールの残存readerを待つ必要がある。
                 let close = guard
                     .lnb_control_txn()
@@ -2334,6 +2343,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         guard.registry().lnb_committed_rail_voltage(a),
                         Some(LnbVoltage::Voltage15V)
                     );
+                    assert_eq!(retained.as_mut().unwrap().read(&mut [0_u8; 1]).unwrap(), 1);
                     drop(retained.take());
                     guard
                         .lnb_control_txn()
@@ -2356,7 +2366,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     Some(LnbVoltage::None)
                 );
                 assert_eq!(active_fd.has_active_worker().unwrap(), active_frontend == 3);
+                if let Some(reader) = retained.as_mut() {
+                    assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 1);
+                }
                 drop(retained);
+                assert!(!active_fd.has_active_worker().unwrap());
             }
         }
     }

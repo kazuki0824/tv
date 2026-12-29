@@ -100,15 +100,36 @@ impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
         }
         if profile != LnbRegistryProfile::NoPower {
             let frontend = &self.snapshot.frontend;
-            let plan = FrontendBackendLnbApplyPlan::new(
-                frontend.frontend_id.0,
-                frontend.backend,
-                FrontendDevicePath::new(frontend.device_path.clone()),
-                device_voltage(state.voltage),
-            )
-            .with_frontend_control_fd(frontend.control_fd.clone())
-            .with_confirmed_rail_voltage(self.snapshot.confirmed_rail_voltage.map(device_voltage));
-            match apply_frontend_backend_lnb_voltage_classified(&plan) {
+            // Linux DVBのFE_SET_VOLTAGEは同値でもDISEQCへ遷移し、非同期DTV_TUNEの
+            // RETUNEを上書きし得る。既存のレール確定値とcanonical FDの保持を同時に確認する。
+            // 確定値は今回の準備済み適用にだけ使用し、同じadapterで再利用しない。
+            let confirmed = self.snapshot.confirmed_rail_voltage.take();
+            let retained = if frontend.backend == FrontendBackendKind::LinuxDvb
+                && state.voltage != LnbVoltage::None
+                && confirmed == Some(state.voltage)
+            {
+                frontend
+                    .control_fd
+                    .as_ref()
+                    .map_or(Ok(false), FrontendControlFd::has_retained_power)
+            } else {
+                Ok(false)
+            };
+            let outcome = match retained {
+                Ok(true) => FrontendBackendLnbApplyOutcome::Applied,
+                Err(error) => FrontendBackendLnbApplyOutcome::Rejected(error),
+                Ok(false) => {
+                    let plan = FrontendBackendLnbApplyPlan::new(
+                        frontend.frontend_id.0,
+                        frontend.backend,
+                        FrontendDevicePath::new(frontend.device_path.clone()),
+                        device_voltage(state.voltage),
+                    )
+                    .with_frontend_control_fd(frontend.control_fd.clone());
+                    apply_frontend_backend_lnb_voltage_classified(&plan)
+                }
+            };
+            match outcome {
                 FrontendBackendLnbApplyOutcome::Applied => {}
                 FrontendBackendLnbApplyOutcome::Rejected(error) => {
                     self.failure_diagnostic = Some(LnbBackendFailureDiagnosticRecord {
@@ -170,5 +191,70 @@ fn profile_accepts_state(profile: LnbRegistryProfile, state: LnbElectricalState)
             state.tone == LnbTone::Off && state.satellite_position.is_none()
         }
         LnbRegistryProfile::NoPower => state == LnbElectricalState::safe(),
+    }
+}
+
+#[cfg(all(test, feature = "test-px4-session"))]
+mod tests {
+    use super::*;
+    use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+    use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+
+    #[test]
+    fn confirmed_voltage_is_only_reusable_for_one_adapter_application() {
+        let id = LnbRuntimeId(10001);
+        for retain_fd in [false, true] {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
+            let authority = service.registry().lnb_physical_io_authority(id).unwrap();
+            authority
+                .execute(|permit| {
+                    let initial = service
+                        .lnb_control_txn()
+                        .prepare_voltage(id.0, LnbVoltageRequest::Voltage15V)?;
+                    let control = service
+                        .registry()
+                        .frontend_runtime(FrontendRuntimeId(1))
+                        .unwrap()
+                        .frontend_control_fd();
+                    if retain_fd {
+                        assert_eq!(
+                            control.retain_dvb_power_for_test(
+                                std::fs::File::open("/dev/null").unwrap()
+                            ),
+                            FrontendBackendLnbApplyOutcome::Applied
+                        );
+                    }
+                    service
+                        .lnb_control_txn()
+                        .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))?;
+                    let snapshot =
+                        ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap();
+                    let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit);
+                    let nonzero = LnbElectricalState {
+                        voltage: LnbVoltage::Voltage15V,
+                        ..LnbElectricalState::safe()
+                    };
+                    let failed =
+                        LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed);
+                    // 確定済みかつ保持中のFDだけを再利用する。/dev/nullへの電圧ioctlは失敗する。
+                    assert_eq!(
+                        adapter.apply_lnb_state(id.0, nonzero),
+                        if retain_fd {
+                            LnbBackendApplyOutcome::Applied
+                        } else {
+                            failed
+                        }
+                    );
+                    assert_eq!(
+                        adapter.apply_lnb_state(id.0, LnbElectricalState::safe()),
+                        failed
+                    );
+                    // OFFの失敗後も復旧用FDは保持されるが、消費済みの確定値は使わない。
+                    assert!(control.has_retained_power()?);
+                    assert_eq!(adapter.apply_lnb_state(id.0, nonzero), failed);
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 }
