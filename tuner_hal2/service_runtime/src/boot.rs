@@ -215,6 +215,30 @@ pub struct FilterEventDeliverySnapshot {
 }
 
 /// AIDL object寿命とFilter配送ownerに結び付いた一回分のcallback配送。
+///
+/// 受付票は取得時に消費する。
+/// ```compile_fail,E0382
+/// use maleicacid_tuner_hal2_demux::FilterCallbackAdmission;
+/// fn duplicate_acquisition(admission: FilterCallbackAdmission) {
+///     let _first = admission.acquire();
+///     let _second = admission.acquire();
+/// }
+/// ```
+/// Demuxの配送票・serviceの配送票も完了時に消費する。
+/// ```compile_fail,E0382
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, FilterCallbackPermit};
+/// fn duplicate_commit(demux: &mut DemuxRuntime, permit: FilterCallbackPermit) {
+///     let _first = demux.commit_callback_delivery(1, permit);
+///     let _second = demux.commit_callback_delivery(1, permit);
+/// }
+/// ```
+/// ```compile_fail,E0382
+/// use maleicacid_tuner_hal2_service_runtime::{FilterCallbackDeliveryPermit, TunerServiceRuntime};
+/// fn duplicate_commit(runtime: &mut TunerServiceRuntime, permit: FilterCallbackDeliveryPermit) {
+///     let _first = runtime.commit_filter_callback_delivery(permit);
+///     let _second = runtime.commit_filter_callback_delivery(permit);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct FilterCallbackDeliveryPermit {
     gate: maleicacid_tuner_hal2_demux::FilterCallbackPermit,
@@ -222,6 +246,13 @@ pub struct FilterCallbackDeliveryPermit {
     object_generation: AidlObjectGeneration,
     filter_id: i32,
 }
+
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackAdmission: Clone, Copy);
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackPermit: Clone, Copy);
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(FilterCallbackDeliveryPermit: Clone, Copy);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FilterEventDelivery {
