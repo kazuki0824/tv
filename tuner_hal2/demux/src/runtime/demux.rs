@@ -3523,8 +3523,8 @@ impl DemuxRuntime {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn write_playback_dvr_queue_bytes_for_test(
+    #[cfg(any(test, feature = "test-playback-fmq"))]
+    pub fn write_playback_dvr_queue_bytes_for_test(
         &mut self,
         dvr_id: i32,
         data: &[u8],

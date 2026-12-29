@@ -7,6 +7,7 @@ use maleicacid_tuner_hal2_common::{
 use maleicacid_tuner_hal2_device::FrontendRuntimeState;
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
 use maleicacid_tuner_hal2_resource_ledger::LedgerId;
+use std::collections::BTreeSet;
 
 use crate::object_table::{RuntimeObjectDiagnosticSnapshot, RuntimeObjectLifecycleSnapshot};
 
@@ -771,6 +772,9 @@ impl TunerServiceRuntime {
             })?;
         }
         let mut events = Vec::new();
+        // 1回の配送で複数TSを消費する。予約は確定せず、同じ公開世代とstartIdの
+        // 投影済み通知だけをこの配送単位内で再挿入しない。
+        let mut start_id_snapshot_emitted = BTreeSet::new();
         loop {
             let (packet, demux_id, demux_generation, requests) = {
                 let mut runtime = lock()?;
@@ -844,7 +848,10 @@ impl TunerServiceRuntime {
                     None,
                 );
             }
-            events.extend(runtime.filter_event_delivery_snapshots_for_playback_report(&consumed)?);
+            events.extend(runtime.filter_event_delivery_snapshots(
+                &consumed.packet_reports,
+                &mut start_id_snapshot_emitted,
+            )?);
         }
         Ok(events)
     }

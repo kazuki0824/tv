@@ -328,7 +328,7 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
             if reports.is_empty() {
                 return Ok(());
             }
-            runtime.filter_event_delivery_snapshots(&reports)?
+            runtime.filter_event_delivery_snapshots(&reports, &mut BTreeSet::new())?
         };
         let wake_result = self.dispatcher.wake();
         let delivery_result = if events.is_empty() {
@@ -1006,9 +1006,9 @@ impl TunerServiceRuntime {
     fn filter_event_delivery_snapshots(
         &mut self,
         reports: &[PipelineReport],
+        start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, i32)>,
     ) -> Result<Vec<FilterEventDeliverySnapshot>, HalError> {
         let mut snapshots = Vec::new();
-        let mut start_id_snapshot_emitted = BTreeSet::new();
         for event in reports
             .iter()
             .flat_map(|report| report.generated_events.iter())
@@ -1088,20 +1088,20 @@ impl TunerServiceRuntime {
                         "event配送準備中にlive filter registry entryがありません",
                     )
                 })?;
-            if start_id_snapshot_emitted.insert(filter_id) {
-                let demux = self
-                    .registry
-                    .demux_runtime(DemuxRuntimeId(owner_demux_id))
-                    .ok_or_else(|| {
-                        HalError::internal(
-                            HalInternalKind::InvariantViolation,
-                            "event配送準備中にlive filter demuxがありません",
-                        )
-                    })?;
-                if let Some(start_id) = demux
-                    .pending_filter_start_id(filter_id)
-                    .map_err(demux_runtime_error_to_hal)?
-                {
+            let demux = self
+                .registry
+                .demux_runtime(DemuxRuntimeId(owner_demux_id))
+                .ok_or_else(|| {
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "event配送準備中にlive filter demuxがありません",
+                    )
+                })?;
+            if let Some(start_id) = demux
+                .pending_filter_start_id(filter_id)
+                .map_err(demux_runtime_error_to_hal)?
+            {
+                if start_id_snapshot_emitted.insert((object_id, generation, start_id)) {
                     snapshots.push(FilterEventDeliverySnapshot {
                         object_id,
                         generation,
@@ -1368,7 +1368,7 @@ mod raw_filter_event_projection_tests {
                 TsInputOrigin::frontend(1),
             ));
         let snapshots = runtime
-            .filter_event_delivery_snapshots(std::slice::from_ref(&report))
+            .filter_event_delivery_snapshots(std::slice::from_ref(&report), &mut BTreeSet::new())
             .expect("試験のfilter event投影は成功する必要があります");
         (report, snapshots)
     }
@@ -1529,6 +1529,52 @@ mod raw_filter_event_projection_tests {
         assert_data_ready_without_typed_event(&snapshots);
     }
 
+    fn attach_test_raw_chain(
+        runtime: &mut TunerServiceRuntime,
+        demux_id: i32,
+        filter_id: i32,
+        pid: i32,
+        depth: usize,
+    ) -> (i32, Option<i32>) {
+        let mut top = filter_id;
+        let mut leaf_source = None;
+        for _ in 0..depth {
+            let source_id = runtime.allocate_filter_runtime(demux_id).unwrap().id.0;
+            runtime
+                .register_demux_filter_runtime(
+                    demux_id,
+                    source_id,
+                    &OpenFilterRequest {
+                        open_type: FilterOpenType::TsRaw,
+                        buffer_size: 4096,
+                        callback_present: false,
+                    },
+                )
+                .unwrap();
+            runtime
+                .configure_filter_runtime_request(
+                    source_id,
+                    FilterConfig {
+                        open_type: FilterOpenType::TsRaw,
+                        tpid: pid,
+                        kind: FilterConfigKind::TsRaw,
+                    },
+                )
+                .unwrap();
+            runtime.transact_stop_filter_runtime(top).unwrap();
+            runtime
+                .set_filter_data_source_non_null(demux_id, top, source_id)
+                .unwrap();
+            runtime.start_filter_runtime(source_id).unwrap();
+            runtime.start_filter_runtime(top).unwrap();
+            if leaf_source.is_none() {
+                leaf_source = Some(source_id);
+            }
+            top = source_id;
+        }
+        (top, leaf_source)
+    }
+
     #[test]
     fn configured_restart_notification_survives_input_and_filter_boundaries() {
         use crate::queue_cleanup_use_case::QueueCleanupUseCase;
@@ -1542,46 +1588,37 @@ mod raw_filter_event_projection_tests {
             }),
         };
         let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3];
+        #[derive(Clone, Copy, Debug)]
+        enum Boundary {
+            Flush,
+            SourceRemove,
+            SourceStopStart,
+            SourceConfigure,
+            StreamBoundary,
+            Disconnect,
+        }
         for depth in [2, 3, 1, 0] {
-            for boundary in 0..=5 {
-                if depth == 0 && matches!(boundary, 1 | 3 | 5) {
+            for boundary in [
+                Boundary::Flush,
+                Boundary::SourceRemove,
+                Boundary::SourceStopStart,
+                Boundary::SourceConfigure,
+                Boundary::StreamBoundary,
+                Boundary::Disconnect,
+            ] {
+                if depth == 0
+                    && matches!(
+                        boundary,
+                        Boundary::SourceRemove | Boundary::SourceConfigure | Boundary::Disconnect
+                    )
+                {
                     continue;
                 }
                 for already_notified in [false, true] {
                     let (mut runtime, demux_id, filter_id) =
                         configured_raw_filter(config.open_type, pid, config.kind.clone());
-                    let mut top = filter_id;
-                    for _ in 0..depth {
-                        let source_id = runtime.allocate_filter_runtime(demux_id).unwrap().id.0;
-                        runtime
-                            .register_demux_filter_runtime(
-                                demux_id,
-                                source_id,
-                                &OpenFilterRequest {
-                                    open_type: FilterOpenType::TsRaw,
-                                    buffer_size: 4096,
-                                    callback_present: false,
-                                },
-                            )
-                            .unwrap();
-                        runtime
-                            .configure_filter_runtime_request(
-                                source_id,
-                                FilterConfig {
-                                    open_type: FilterOpenType::TsRaw,
-                                    tpid: pid,
-                                    kind: FilterConfigKind::TsRaw,
-                                },
-                            )
-                            .unwrap();
-                        runtime.transact_stop_filter_runtime(top).unwrap();
-                        runtime
-                            .set_filter_data_source_non_null(demux_id, top, source_id)
-                            .unwrap();
-                        runtime.start_filter_runtime(source_id).unwrap();
-                        runtime.start_filter_runtime(top).unwrap();
-                        top = source_id;
-                    }
+                    let (top, _) =
+                        attach_test_raw_chain(&mut runtime, demux_id, filter_id, pid, depth);
                     runtime.transact_stop_filter_runtime(filter_id).unwrap();
                     runtime
                         .configure_filter_runtime_request(filter_id, config.clone())
@@ -1629,19 +1666,19 @@ mod raw_filter_event_projection_tests {
                         runtime.transact_stop_filter_runtime(filter_id).unwrap();
                     }
                     match boundary {
-                        0 => QueueCleanupUseCase::filter(&mut runtime, top)
+                        Boundary::Flush => QueueCleanupUseCase::filter(&mut runtime, top)
                             .execute()
                             .unwrap(),
-                        1 => {
+                        Boundary::SourceRemove => {
                             runtime.unregister_filter_runtime(top).unwrap();
                         }
-                        2 => {
+                        Boundary::SourceStopStart => {
                             if depth > 0 {
                                 runtime.transact_stop_filter_runtime(top).unwrap();
                                 runtime.start_filter_runtime(top).unwrap();
                             }
                         }
-                        3 => {
+                        Boundary::SourceConfigure => {
                             runtime.transact_stop_filter_runtime(top).unwrap();
                             runtime
                                 .configure_filter_runtime_request(
@@ -1655,7 +1692,7 @@ mod raw_filter_event_projection_tests {
                                 .unwrap();
                             runtime.start_filter_runtime(top).unwrap();
                         }
-                        4 => {
+                        Boundary::StreamBoundary => {
                             use maleicacid_tuner_hal2_demux::{
                                 DemuxStreamBoundaryRequest, PipelineBoundaryReason,
                             };
@@ -1674,12 +1711,11 @@ mod raw_filter_event_projection_tests {
                                 .commit_stream_boundary_from_typed_request(boundary)
                                 .unwrap();
                         }
-                        5 => {
+                        Boundary::Disconnect => {
                             runtime
                                 .disconnect_filter_data_source(demux_id, filter_id)
                                 .unwrap();
                         }
-                        _ => unreachable!(),
                     }
                     assert_eq!(pending(&runtime), (!already_notified).then_some(1));
                     runtime.start_filter_runtime(filter_id).unwrap();
@@ -1691,13 +1727,254 @@ mod raw_filter_event_projection_tests {
                         } else {
                             vec![1, 0]
                         },
-                        "depth={depth}, boundary={boundary}, notified={already_notified}"
+                        "depth={depth}, boundary={boundary:?}, notified={already_notified}"
                     );
                     if !already_notified {
                         consume(&mut runtime);
                     }
                     let (_, snapshots) = push_and_project(&mut runtime, demux_id, &packet(2));
                     assert_eq!(event_types(snapshots), [0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn playback_batch_projects_each_pending_start_id_once_without_early_commit() {
+        use crate::queue_cleanup_use_case::QueueCleanupUseCase;
+        use maleicacid_tuner_hal2_domain_request::{DvrDataFormat, OpenDvrRequest};
+        let pid = 0x100;
+        let config = FilterConfig {
+            open_type: FilterOpenType::TsPes,
+            tpid: pid,
+            kind: FilterConfigKind::TsPes(PesSettings {
+                stream_id: 0xffff,
+                raw: false,
+            }),
+        };
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3];
+        let generation = AidlObjectGeneration(1);
+        for depth in 0..=3 {
+            for packet_count in 1..=3 {
+                for filter_count in 1..=2 {
+                    let (mut runtime, demux_id, filter_id) =
+                        configured_raw_filter(config.open_type, pid, config.kind.clone());
+                    let demux_object_id = AidlObjectId(10_000 + i64::from(demux_id));
+                    let (top, leaf_source) =
+                        attach_test_raw_chain(&mut runtime, demux_id, filter_id, pid, depth);
+                    let mut filters = vec![filter_id];
+                    if filter_count == 2 {
+                        let second = runtime.allocate_filter_runtime(demux_id).unwrap().id.0;
+                        runtime
+                            .register_demux_filter_runtime(
+                                demux_id,
+                                second,
+                                &OpenFilterRequest {
+                                    open_type: config.open_type,
+                                    buffer_size: 4096,
+                                    callback_present: true,
+                                },
+                            )
+                            .unwrap();
+                        runtime
+                            .configure_filter_runtime_request(second, config.clone())
+                            .unwrap();
+                        if let Some(source) = leaf_source {
+                            runtime
+                                .set_filter_data_source_non_null(demux_id, second, source)
+                                .unwrap();
+                        }
+                        runtime.start_filter_runtime(second).unwrap();
+                        runtime
+                            .object_table
+                            .insert(RuntimeObjectEntry {
+                                last_reference_ended: false,
+                                object_kind: AidlObjectKind::Filter,
+                                object_id: AidlObjectId(20_000 + i64::from(second)),
+                                generation,
+                                ledger_id: LedgerId(i64::from(second)),
+                                ledger_generation: LedgerGeneration(1),
+                                owner: RuntimeOwnerRelation::Demux {
+                                    demux: demux_object_id,
+                                    generation,
+                                },
+                                lifecycle: RuntimeObjectLifecycle::Live,
+                            })
+                            .unwrap();
+                        filters.push(second);
+                    }
+                    for &id in &filters {
+                        runtime.transact_stop_filter_runtime(id).unwrap();
+                        runtime
+                            .configure_filter_runtime_request(id, config.clone())
+                            .unwrap();
+                    }
+                    if depth == 0 {
+                        for &id in &filters {
+                            QueueCleanupUseCase::filter(&mut runtime, id)
+                                .execute()
+                                .unwrap();
+                        }
+                    } else {
+                        QueueCleanupUseCase::filter(&mut runtime, top)
+                            .execute()
+                            .unwrap();
+                    }
+                    for &id in &filters {
+                        runtime.start_filter_runtime(id).unwrap();
+                    }
+                    let dvr_id = runtime.allocate_dvr_runtime(demux_id).unwrap().id.0;
+                    runtime
+                        .register_demux_dvr_runtime(
+                            demux_id,
+                            dvr_id,
+                            &OpenDvrRequest {
+                                kind: DvrOpenKind::Playback,
+                                buffer_size: 4096,
+                            },
+                            true,
+                        )
+                        .unwrap();
+                    runtime
+                        .configure_dvr_runtime_request(
+                            dvr_id,
+                            DvrConfigureRequest {
+                                kind: DvrConfigureKind::Playback,
+                                status_mask: 0,
+                                low_threshold_bytes: 0,
+                                high_threshold_bytes: TS_PACKET_SIZE as i64,
+                                data_format: DvrDataFormat::Ts,
+                                packet_size: TS_PACKET_SIZE as i64,
+                            },
+                        )
+                        .unwrap();
+                    runtime.transact_start_dvr_runtime(dvr_id).unwrap();
+                    let dvr_object_id = AidlObjectId(30_000 + i64::from(dvr_id));
+                    runtime
+                        .object_table
+                        .insert(RuntimeObjectEntry {
+                            last_reference_ended: false,
+                            object_kind: AidlObjectKind::Dvr,
+                            object_id: dvr_object_id,
+                            generation,
+                            ledger_id: LedgerId(i64::from(dvr_id)),
+                            ledger_generation: LedgerGeneration(1),
+                            owner: RuntimeOwnerRelation::Demux {
+                                demux: demux_object_id,
+                                generation,
+                            },
+                            lifecycle: RuntimeObjectLifecycle::Live,
+                        })
+                        .unwrap();
+                    let runtime = Arc::new(Mutex::new(runtime));
+                    let write = |from, to| {
+                        let mut service = runtime.lock().unwrap();
+                        let demux = service
+                            .registry
+                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                            .unwrap();
+                        let mut bytes = Vec::new();
+                        for cc in from..to {
+                            let mut packet = packet_with_payload(pid as u16, true, &pes);
+                            packet[3] |= cc;
+                            bytes.extend_from_slice(&packet);
+                        }
+                        assert_eq!(
+                            demux
+                                .write_playback_dvr_queue_bytes_for_test(dvr_id, &bytes)
+                                .unwrap(),
+                            bytes.len()
+                        );
+                    };
+                    let consume = || {
+                        TunerServiceRuntime::consume_playback_dvr_for_object(
+                            &runtime,
+                            dvr_object_id,
+                            generation,
+                        )
+                        .unwrap()
+                    };
+                    let verify = |snapshots: &[FilterEventDeliverySnapshot], count, pending| {
+                        for &filter in &filters {
+                            let filtered = snapshots
+                                .iter()
+                                .filter(|item| item.filter_id == filter)
+                                .collect::<Vec<_>>();
+                            assert!(!filtered.is_empty());
+                            let start_ids = filtered
+                                .iter()
+                                .filter_map(|item| {
+                                    if let FilterEventDelivery::StartId(id) = item.event {
+                                        Some(id)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect::<Vec<_>>();
+                            assert_eq!(start_ids, if pending { vec![1] } else { vec![] },
+                                "depth={depth}, packet_count={packet_count}, filter_count={filter_count}");
+                            if pending {
+                                assert_eq!(filtered[0].event, FilterEventDelivery::StartId(1));
+                            }
+                            assert_eq!(
+                                filtered
+                                    .iter()
+                                    .filter(|item| matches!(
+                                        item.event,
+                                        FilterEventDelivery::Pes { .. }
+                                    ))
+                                    .count(),
+                                count
+                            );
+                        }
+                    };
+                    write(0, packet_count as u8);
+                    let snapshots = consume();
+                    verify(&snapshots, packet_count, true);
+                    // 最初の配送が確定しない場合、次の読出しでも同じ通知を予約できる。
+                    write(packet_count as u8, packet_count as u8 + 1);
+                    let snapshots = consume();
+                    verify(&snapshots, 1, true);
+                    {
+                        let mut service = runtime.lock().unwrap();
+                        for &id in &filters {
+                            assert_eq!(
+                                service
+                                    .registry
+                                    .demux_runtime(DemuxRuntimeId(demux_id))
+                                    .unwrap()
+                                    .pending_filter_start_id(id)
+                                    .unwrap(),
+                                Some(1)
+                            );
+                        }
+                        // 実際のcallback成功時だけ使用する確定入口へ投影結果を通す。
+                        for snapshot in snapshots {
+                            if let FilterEventDelivery::StartId(id) = snapshot.event {
+                                service
+                                    .commit_filter_start_id_delivery(
+                                        snapshot.object_id,
+                                        snapshot.generation,
+                                        snapshot.filter_id,
+                                        id,
+                                    )
+                                    .unwrap();
+                            }
+                        }
+                        for &id in &filters {
+                            assert_eq!(
+                                service
+                                    .registry
+                                    .demux_runtime(DemuxRuntimeId(demux_id))
+                                    .unwrap()
+                                    .pending_filter_start_id(id)
+                                    .unwrap(),
+                                None
+                            );
+                        }
+                    }
+                    write(packet_count as u8 + 1, packet_count as u8 + 2);
+                    verify(&consume(), 1, false);
                 }
             }
         }
@@ -1739,7 +2016,7 @@ mod raw_filter_event_projection_tests {
             ..PipelineReport::default()
         };
         assert!(matches!(
-            runtime.filter_event_delivery_snapshots(&[report]),
+            runtime.filter_event_delivery_snapshots(&[report], &mut BTreeSet::new()),
             Err(HalError::InvalidState {
                 kind: HalInvalidStateKind::InvalidLifecycle,
                 ..

@@ -1,5 +1,6 @@
 use super::{DemuxRuntimeId, PipelineDiagnostic};
 use crate::descrambler_key_table::DescramblerPacketKeys;
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use super::{
@@ -9,7 +10,6 @@ use super::{
     TsPacketValidationError, TunerServiceRuntime, ValidatedTsPacket, TS_PACKET_SIZE,
 };
 use crate::registry::ResolvedDescramblerPacketFlow;
-use maleicacid_tuner_hal2_demux::PlaybackConsumeReport;
 
 fn descramble_failure_for_ts_validation_error(error: TsPacketValidationError) -> DescrambleFailure {
     match error {
@@ -203,7 +203,7 @@ impl TunerServiceRuntime {
                 reports.push(report);
             }
         }
-        let snapshots = self.filter_event_delivery_snapshots(&reports)?;
+        let snapshots = self.filter_event_delivery_snapshots(&reports, &mut BTreeSet::new())?;
         let next_deadline = demux_ids
             .into_iter()
             .filter_map(|demux_id| {
@@ -213,14 +213,6 @@ impl TunerServiceRuntime {
             })
             .min();
         Ok((snapshots, next_deadline))
-    }
-
-    /// PlaybackConsumeTxnで生成済みのイベントを、live frontendと同一のFilter callback経路へ投影する。
-    pub fn filter_event_delivery_snapshots_for_playback_report(
-        &mut self,
-        report: &PlaybackConsumeReport,
-    ) -> Result<Vec<FilterEventDeliverySnapshot>, HalError> {
-        self.filter_event_delivery_snapshots(&report.packet_reports)
     }
 
     pub(super) fn decide_descrambled_packet<'packet>(
