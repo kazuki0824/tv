@@ -538,11 +538,12 @@ fn collect_px4_probe_candidates(
     candidates
 }
 
-fn probe_frontends() -> Vec<FrontendProbeOutcome> {
-    let mut outcomes = Vec::new();
-    let mut frontend_ids = FrontendIdAllocator::default();
-
-    let px4_candidates = collect_px4_probe_candidates(std::path::Path::try_exists, &mut outcomes);
+fn append_px4_probe_outcomes(
+    px4_candidates: Vec<(i32, PathBuf, String)>,
+    frontend_ids: &mut FrontendIdAllocator,
+    outcomes: &mut Vec<FrontendProbeOutcome>,
+    mut resolve_physical_device: impl FnMut(&std::path::Path) -> Result<PathBuf, HalError>,
+) {
     for (unit, path, name) in px4_candidates {
         for system in px4_frontend_systems(unit, &name) {
             let Some(capability) = px4_capability(unit, &name, system) else {
@@ -550,14 +551,6 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
                     backend: FrontendBackendKind::Px4CharDevice,
                     path: path.clone(),
                     reason: CapabilitySuppressionReason::InvalidCapabilityProfile,
-                });
-                continue;
-            };
-            let Some(frontend_id) = frontend_ids.allocate() else {
-                outcomes.push(FrontendProbeOutcome::CapabilitySuppressed {
-                    backend: FrontendBackendKind::Px4CharDevice,
-                    path: path.clone(),
-                    reason: CapabilitySuppressionReason::RuntimeCapacityExhausted,
                 });
                 continue;
             };
@@ -572,7 +565,7 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
                     // 採用driverのpx4video class nodeは同じ基板groupのdeviceを親にする。
                     // 番号の近さではなく実device識別子から給電レールを確定する。
                     let identity_path = PathBuf::from(format!("/sys/class/px4/{name}/device"));
-                    match physical_device_identity("px4", &identity_path) {
+                    match resolve_physical_device(&identity_path) {
                         Ok(identity) => lnb_board_key(profile, &identity),
                         Err(error) => {
                             outcomes.push(FrontendProbeOutcome::DeviceProbeFailed {
@@ -586,6 +579,14 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
                 }
                 _ => None,
             };
+            let Some(frontend_id) = frontend_ids.allocate() else {
+                outcomes.push(FrontendProbeOutcome::CapabilitySuppressed {
+                    backend: FrontendBackendKind::Px4CharDevice,
+                    path: path.clone(),
+                    reason: CapabilitySuppressionReason::RuntimeCapacityExhausted,
+                });
+                continue;
+            };
             outcomes.push(FrontendProbeOutcome::Available {
                 id: frontend_id,
                 backend: FrontendBackendKind::Px4CharDevice,
@@ -598,6 +599,16 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
             });
         }
     }
+}
+
+fn probe_frontends() -> Vec<FrontendProbeOutcome> {
+    let mut outcomes = Vec::new();
+    let mut frontend_ids = FrontendIdAllocator::default();
+
+    let px4_candidates = collect_px4_probe_candidates(std::path::Path::try_exists, &mut outcomes);
+    append_px4_probe_outcomes(px4_candidates, &mut frontend_ids, &mut outcomes, |path| {
+        physical_device_identity("px4", path)
+    });
 
     let mut dvb_candidates = Vec::new();
     for adapter in 0..16 {
@@ -1031,6 +1042,76 @@ mod tests {
             assert_eq!(px4_frontend_systems(0, name), vec![FrontendSystem::IsdbT]);
         }
         assert!(px4_frontend_systems(0, "unknown0").is_empty());
+    }
+
+    #[test]
+    fn px4_failed_physical_identity_does_not_consume_frontend_id() {
+        let beyond_capacity = ANDROID15_TRM_RESOURCE_ID_MAX + 2;
+        for (count, fail_first) in [(2, true), (beyond_capacity, true), (beyond_capacity, false)] {
+            let candidates = (0..count)
+                .map(|unit| {
+                    let name = format!("px4video{unit}");
+                    (unit, PathBuf::from(format!("/dev/{name}")), name)
+                })
+                .collect();
+            let mut ids = FrontendIdAllocator::default();
+            let mut outcomes = Vec::new();
+            append_px4_probe_outcomes(candidates, &mut ids, &mut outcomes, |path| {
+                if fail_first && path == std::path::Path::new("/sys/class/px4/px4video0/device") {
+                    return Err(probe_io_error(
+                        "px4",
+                        "物理device解決",
+                        path,
+                        std::io::Error::from(std::io::ErrorKind::NotFound),
+                    ));
+                }
+                Ok(path.to_path_buf())
+            });
+            let available: Vec<_> = outcomes
+                .iter()
+                .filter_map(|outcome| match outcome {
+                    FrontendProbeOutcome::Available { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            let expected_count =
+                (count - i32::from(fail_first)).min(ANDROID15_TRM_RESOURCE_ID_MAX + 1);
+            assert_eq!(
+                available,
+                (0..expected_count)
+                    .map(FrontendRuntimeId)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|outcome| matches!(
+                        outcome,
+                        FrontendProbeOutcome::DeviceProbeFailed { .. }
+                    ))
+                    .count(),
+                usize::from(fail_first)
+            );
+            assert_eq!(
+                outcomes
+                    .iter()
+                    .filter(|outcome| matches!(
+                        outcome,
+                        FrontendProbeOutcome::CapabilitySuppressed {
+                            reason: CapabilitySuppressionReason::RuntimeCapacityExhausted,
+                            ..
+                        }
+                    ))
+                    .count(),
+                usize::try_from(count - i32::from(fail_first) - expected_count).unwrap()
+            );
+            // DVB側も同じ採番器から次の公開IDを取得する。
+            assert_eq!(
+                ids.allocate(),
+                (expected_count <= ANDROID15_TRM_RESOURCE_ID_MAX)
+                    .then_some(FrontendRuntimeId(expected_count))
+            );
+        }
     }
 
     #[test]
