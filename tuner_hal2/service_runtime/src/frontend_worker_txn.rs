@@ -12593,9 +12593,7 @@ mod scan_contract_tests {
         use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use crate::{LnbBackendFailureClass, StartupDiagnosticRecord};
-        use maleicacid_tuner_hal2_domain_request::{
-            AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
-        };
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, LnbVoltageRequest};
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState, LnbVoltage};
 
         for profile in [
