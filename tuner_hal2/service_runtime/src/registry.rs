@@ -601,6 +601,15 @@ impl RuntimeRegistry {
         &mut self,
         entry: FrontendRegistryEntry,
     ) -> Result<(), RegistryCommitError> {
+        self.register_probe_candidate(entry, None)
+    }
+
+    /// 起動時候補はFrontend IDと付随LNBの登録を検証してからFrontendを確定する。
+    pub(crate) fn register_probe_candidate(
+        &mut self,
+        entry: FrontendRegistryEntry,
+        lnb: Option<(LnbRegistryEntry, String)>,
+    ) -> Result<(), RegistryCommitError> {
         if self.frontends.contains_key(&entry.id) {
             return Err(RegistryCommitError::DuplicateFrontendId { id: entry.id });
         }
@@ -619,6 +628,10 @@ impl RuntimeRegistry {
             )
         });
         let runtime = FrontendRuntime::new_with_frontend_control_fd(entry.id.0, control_fd);
+        if let Some((lnb_entry, physical_key)) = lnb {
+            self.register_lnb(lnb_entry, physical_key)?;
+        }
+        // ここからのFrontend登録は失敗し得る操作を含まない。
         self.frontend_runtimes.insert(entry.id, runtime);
         self.frontend_demux_start_in_flight
             .insert(entry.id, Arc::new(AtomicBool::new(false)));
@@ -1429,6 +1442,38 @@ impl RuntimeRegistry {
         self.lnb_registry.assignment_leases.remove(&frontend_id);
     }
 
+    fn lnb_profile_matches_rail(&self, physical_key: &str, profile: LnbRegistryProfile) -> bool {
+        self.lnb_registry
+            .rails
+            .first_endpoint_on_key(physical_key)
+            .map_or(true, |existing_id| {
+                self.lnb_registry
+                    .entries
+                    .get(&existing_id)
+                    .is_some_and(|existing| existing.profile == profile)
+            })
+    }
+
+    /// 起動時の候補を検証する。同一control FDを別レールへ分割せず、
+    /// 同一レールのprofileを既登録endpointと一致させる。
+    pub(crate) fn lnb_probe_is_compatible(
+        &self,
+        backend: FrontendBackendKind,
+        path: &std::path::Path,
+        physical_key: &str,
+        profile: LnbRegistryProfile,
+    ) -> bool {
+        self.lnb_profile_matches_rail(physical_key, profile)
+            && self.lnb_registry.entries.values().all(|lnb| {
+                self.frontend(lnb.owner_frontend_id)
+                    .is_some_and(|frontend| {
+                        frontend.backend != backend
+                            || frontend.device_path != path
+                            || self.lnb_physical_key(lnb.id) == Some(physical_key)
+                    })
+            })
+    }
+
     /// probeで検証したレール識別子はLnbRailRegistryだけに保持する。
     pub fn register_lnb(
         &mut self,
@@ -1438,15 +1483,8 @@ impl RuntimeRegistry {
         if self.lnb_registry.entries.contains_key(&entry.id) {
             return Err(RegistryCommitError::DuplicateLnbId { id: entry.id });
         }
-        if let Some(existing_id) = self.lnb_registry.rails.first_endpoint_on_key(&physical_key) {
-            let compatible = self
-                .lnb_registry
-                .entries
-                .get(&existing_id)
-                .is_some_and(|existing| existing.profile == entry.profile);
-            if !compatible {
-                return Err(RegistryCommitError::DuplicateLnbId { id: entry.id });
-            }
+        if !self.lnb_profile_matches_rail(&physical_key, entry.profile) {
+            return Err(RegistryCommitError::DuplicateLnbId { id: entry.id });
         }
         if !self
             .lnb_registry

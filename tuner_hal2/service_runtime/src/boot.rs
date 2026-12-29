@@ -3869,9 +3869,18 @@ impl TunerServiceRuntime {
                                 | LnbRegistryProfile::EarthPt1FixedLnb
                         )
                     );
+                    let rail_is_compatible = match (lnb_profile, lnb_physical_key.as_deref()) {
+                        (Some(profile), Some(key)) => self
+                            .registry
+                            .lnb_probe_is_compatible(backend, &path, key, profile),
+                        _ => true,
+                    };
                     if !frontend_capability_is_consistent(backend, system, capability)
                         || !satellite_power_is_consistent
                         || rail_key_required != lnb_physical_key.is_some()
+                        || (satellite_power_topology == SatellitePowerTopology::InternalFixed15V
+                            && !rail_key_required)
+                        || !rail_is_compatible
                         || path_group_mismatch
                         || px4_group_collision
                     {
@@ -3892,49 +3901,49 @@ impl TunerServiceRuntime {
                         satellite_power_topology,
                         capability,
                     };
-                    match self.registry.register_frontend(entry.clone()) {
+                    // 重複候補はLNBのID採番より先に除外する。
+                    if self.registry.frontend(id).is_some() {
+                        self.diagnostics
+                            .push(StartupDiagnosticRecord::duplicate_frontend_id(
+                                backend, path,
+                            ));
+                        continue;
+                    }
+                    let lnb = if let Some(physical_key) = lnb_physical_key {
+                        let Some(lnb_id) = lnb_ids.allocate() else {
+                            self.diagnostics
+                                .push(StartupDiagnosticRecord::capability_suppressed(
+                                    backend,
+                                    path,
+                                    CapabilitySuppressionReason::RuntimeCapacityExhausted,
+                                ));
+                            continue;
+                        };
+                        let Some(lnb_entry) = default_lnb_entry_for_frontend(&entry, lnb_id) else {
+                            self.diagnostics
+                                .push(StartupDiagnosticRecord::capability_suppressed(
+                                    backend,
+                                    path,
+                                    CapabilitySuppressionReason::InvalidCapabilityProfile,
+                                ));
+                            continue;
+                        };
+                        Some((lnb_entry, physical_key))
+                    } else {
+                        None
+                    };
+                    // 必要なLNBの確定が済んだ候補だけをfrontend選抜に含める。
+                    match self.registry.register_probe_candidate(entry, lnb) {
                         Ok(()) => {
                             physical_group_by_path
                                 .insert(path.clone(), (backend, capability.exclusive_group_id));
                             if backend == FrontendBackendKind::Px4CharDevice {
-                                px4_path_by_group
-                                    .insert(capability.exclusive_group_id, path.clone());
-                            }
-                            if entry.lnb_profile != Some(LnbRegistryProfile::NoPower)
-                                && entry.lnb_profile.is_some()
-                            {
-                                let Some(lnb_id) = lnb_ids.allocate() else {
-                                    self.diagnostics.push(
-                                        StartupDiagnosticRecord::capability_suppressed(
-                                            backend,
-                                            path.clone(),
-                                            CapabilitySuppressionReason::RuntimeCapacityExhausted,
-                                        ),
-                                    );
-                                    continue;
-                                };
-                                if let Some((lnb_entry, physical_key)) =
-                                    default_lnb_entry_for_frontend(&entry, lnb_id)
-                                        .zip(lnb_physical_key)
-                                {
-                                    if let Err(RegistryCommitError::DuplicateLnbId { .. }) =
-                                        self.registry.register_lnb(lnb_entry, physical_key)
-                                    {
-                                        self.diagnostics.push(
-                                            StartupDiagnosticRecord::duplicate_lnb_id(
-                                                backend,
-                                                path.clone(),
-                                            ),
-                                        );
-                                    }
-                                }
+                                px4_path_by_group.insert(capability.exclusive_group_id, path);
                             }
                         }
-                        Err(RegistryCommitError::DuplicateFrontendId { .. }) => {
+                        Err(RegistryCommitError::DuplicateLnbId { .. }) => {
                             self.diagnostics
-                                .push(StartupDiagnosticRecord::duplicate_frontend_id(
-                                    backend, path,
-                                ));
+                                .push(StartupDiagnosticRecord::duplicate_lnb_id(backend, path));
                         }
                         Err(_) => {
                             self.diagnostics
