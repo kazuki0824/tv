@@ -738,42 +738,21 @@ mod tests {
                     connect_raw_source_for_stop_test(&mut demux, 71, 72, pid);
                 }
                 connect_raw_source_for_stop_test(&mut demux, 76, 75, pid);
-                demux
-                    .register_dvr(DemuxRuntime::open_dvr_runtime(
-                        dvr_id,
-                        1,
-                        crate::runtime::DvrKind::Playback,
-                        8192,
-                        true,
-                    ))
-                    .unwrap();
-                demux.configure_dvr_runtime(dvr_id).unwrap();
-                demux.start_dvr_runtime(dvr_id).unwrap();
-                let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| {
-                    assert_eq!(
-                        demux
-                            .write_playback_dvr_queue_bytes_for_test(dvr_id, packet)
-                            .unwrap(),
-                        188
-                    );
-                    assert_eq!(
-                        demux
-                            .consume_playback_dvr_queue_for_test(dvr_id)
-                            .unwrap()
-                            .completed_packets,
-                        1
-                    );
-                };
+                start_record_test_playback(&mut demux, dvr_id);
                 let clock = |demux: &DemuxRuntime, filter| {
                     demux
                         .pcr_anchor_observation_for_test(filter)
                         .map(|(pcr, _)| pcr)
                 };
-                feed(&mut demux, &pcr_payload_packet(pid as u16, 4, 89_991));
+                feed_record_test_playback(
+                    &mut demux,
+                    dvr_id,
+                    &pcr_payload_packet(pid as u16, 4, 89_991),
+                );
                 let source = if depth == 2 { 71 } else { 72 };
                 let mut first = pcr_payload_packet(pid as u16, 5, 90_000);
                 first[5] |= 0x80;
-                feed(&mut demux, &first);
+                feed_record_test_playback(&mut demux, dvr_id, &first);
                 for id in [73, 74, 75] {
                     assert_eq!(clock(&demux, id), None);
                 }
@@ -814,14 +793,18 @@ mod tests {
                 }
                 let mut updated = pcr_payload_packet(pid as u16, 5, 90_009);
                 updated[5] |= 0x80;
-                feed(&mut demux, &updated);
+                feed_record_test_playback(&mut demux, dvr_id, &updated);
                 assert_eq!(clock(&demux, 73), (boundary != 1).then_some(90_009));
                 assert_eq!(
                     clock(&demux, 74),
                     (boundary == 0 || boundary == 3).then_some(90_009)
                 );
                 assert_eq!(clock(&demux, 75), (boundary != 1).then_some(90_009));
-                feed(&mut demux, &pcr_payload_packet(pid as u16, 6, 90_018));
+                feed_record_test_playback(
+                    &mut demux,
+                    dvr_id,
+                    &pcr_payload_packet(pid as u16, 6, 90_018),
+                );
                 for id in [73, 74, 75] {
                     assert_eq!(clock(&demux, id), Some(90_018));
                 }
@@ -874,16 +857,7 @@ mod tests {
                     let mut playback_pes = pes;
                     playback_pes[9] = 0x44;
                     let first = exact_pes_ts(0x100, 0, true, false, &playback_pes[..10]);
-                    demux
-                        .write_playback_dvr_queue_bytes_for_test(dvr_id, &first)
-                        .unwrap();
-                    assert_eq!(
-                        demux
-                            .consume_playback_dvr_queue_for_test(dvr_id)
-                            .unwrap()
-                            .completed_packets,
-                        1
-                    );
+                    feed_record_test_playback(&mut demux, dvr_id, &first);
                     demux.stop_dvr_runtime(dvr_id).unwrap();
                 }
                 demux.push_ts_packet_from_origin(
