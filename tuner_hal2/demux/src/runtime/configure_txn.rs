@@ -226,6 +226,19 @@ impl FilterConfigureTxn {
             });
             return (self, Err(error));
         }
+        // 設定の同異にかかわらず、予約不能ならFMQ・設定を変更する前に拒否する。
+        if snapshot.has_started_once
+            && (snapshot.next_start_id == 0 || snapshot.next_start_id.checked_add(1).is_none())
+        {
+            self.outcome = Some(FilterConfigureOutcome::Failed {
+                failed_step: FilterConfigureStep::Commit,
+            });
+            let filter_id = self.filter_id;
+            return (
+                self,
+                Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))),
+            );
+        }
         if snapshot.pipeline_config.as_ref() == Some(&config)
             && snapshot.pes_stream_id == pes_stream_id
             && snapshot.section_config == section_config
@@ -233,16 +246,6 @@ impl FilterConfigureTxn {
             // 同一設定ではFMQと対応する未配送通知（投影済みを含む）を保持する。
             // 古いstartIdだけを新しい予約で置換する。
             if snapshot.has_started_once {
-                if snapshot.next_start_id == 0 || snapshot.next_start_id.checked_add(1).is_none() {
-                    self.outcome = Some(FilterConfigureOutcome::Failed {
-                        failed_step: FilterConfigureStep::Commit,
-                    });
-                    let filter_id = self.filter_id;
-                    return (
-                        self,
-                        Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))),
-                    );
-                }
                 if let Err(error) =
                     demux.validate_callback_delivery_for_same_configure(self.filter_id)
                 {

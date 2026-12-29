@@ -3888,6 +3888,116 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_start_id_reconfigure_preserves_prior_filter_and_fmq() {
+        for changed in [false, true] {
+            for armed in [false, true] {
+                for exhausted in [false, true] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    let config = FilterPipelineConfig {
+                        tpid: Some(300),
+                        raw: false,
+                        record_index: None,
+                    };
+                    demux
+                        .register_filter(DemuxRuntime::open_filter_runtime_from_request(
+                            72,
+                            1,
+                            &OpenFilterRequest {
+                                open_type: FilterOpenType::TsRaw,
+                                buffer_size: 4096,
+                                callback_present: true,
+                            },
+                            Some(config.clone()),
+                        ))
+                        .unwrap();
+                    demux.create_filter_queue(72).unwrap();
+                    demux.start_filter_runtime(72).unwrap();
+                    let packet = exact_pes_ts(300, 0, true, false, &[0xaa, 0xbb]);
+                    let mut report =
+                        demux.push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
+                    let orders = report.take_callback_orders();
+                    assert!(!orders.is_empty());
+                    demux.stop_filter_runtime(72).unwrap();
+                    // 実FMQを保持したまま最後の発行可能IDを予約する。試験でのみcounterを境界へ置く。
+                    let mut fixture = demux.filter_snapshot(72).unwrap();
+                    fixture.next_start_id = if exhausted {
+                        i32::MAX - 1
+                    } else {
+                        i32::MAX - 2
+                    };
+                    demux.filter_mut(72).unwrap().restore(fixture);
+                    FilterConfigureTxn::new(72)
+                        .configure(&mut demux, PipelineOpenKind::Raw, config.clone())
+                        .1
+                        .unwrap();
+                    if armed {
+                        demux.start_filter_runtime(72).unwrap();
+                        demux.stop_filter_runtime(72).unwrap();
+                    }
+                    let before = demux.filter_snapshot(72).unwrap();
+                    let before_generation = demux.filter_delivery_generation(72).unwrap();
+                    let before_pending_id = demux.pending_filter_start_id(72).unwrap();
+                    let next = FilterPipelineConfig {
+                        tpid: Some(if changed { 301 } else { 300 }),
+                        ..config
+                    };
+                    let (txn, result) = FilterConfigureTxn::new(72).configure(
+                        &mut demux,
+                        PipelineOpenKind::Raw,
+                        next.clone(),
+                    );
+                    if exhausted {
+                        assert_eq!(
+                            result.unwrap_err().kind,
+                            DemuxRuntimeErrorKind::GenerationExhausted
+                        );
+                        assert_eq!(
+                            txn.outcome(),
+                            Some(FilterConfigureOutcome::Failed {
+                                failed_step: FilterConfigureStep::Commit
+                            })
+                        );
+                        assert_eq!(demux.filter_snapshot(72).unwrap(), before);
+                        assert_eq!(
+                            demux.filter_delivery_generation(72).unwrap(),
+                            before_generation
+                        );
+                        assert_eq!(
+                            demux.pending_filter_start_id(72).unwrap(),
+                            before_pending_id
+                        );
+                        assert!(orders.iter().all(|order| demux
+                            .is_filter_callback_order_current(72, order)
+                            .unwrap()));
+                        assert_eq!(demux.read_filter_fmq_bytes_for_test(72).unwrap(), packet);
+                    } else {
+                        assert_eq!(
+                            result.unwrap(),
+                            if changed {
+                                FilterConfigureOutcome::Committed
+                            } else {
+                                FilterConfigureOutcome::Noop
+                            }
+                        );
+                        assert_eq!(
+                            demux.filter_snapshot(72).unwrap().pipeline_config,
+                            Some(next)
+                        );
+                        assert_eq!(
+                            demux.pending_filter_start_id(72).unwrap(),
+                            Some(i32::MAX - 1)
+                        );
+                        assert_eq!(
+                            demux.read_filter_fmq_bytes_for_test(72).unwrap(),
+                            if changed { Vec::new() } else { packet.to_vec() }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn av_configure_uses_av_backing_marker_and_start_stop_preserve_axes() {
         let mut demux = DemuxRuntime::new(1, 1);
         demux
