@@ -2313,7 +2313,9 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     use maleicacid_tuner_hal2_device::{
                         FrontendBackendSession, FrontendLiveReaderDescriptor,
                     };
-                    let backend = guard.registry().frontend(frontend).unwrap().backend;
+                    let binding = guard.registry().frontend(frontend).unwrap();
+                    let backend = binding.backend;
+                    let control_path = FrontendDevicePath::new(binding.device_path.clone());
                     drop(guard);
                     let session = FrontendBackendSession::open_session_for_test(
                         backend,
@@ -2327,10 +2329,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             FrontendDevicePath::new("/dev/zero"),
                         )
                     } else {
-                        FrontendLiveReaderDescriptor::px4_from_control_fd(
-                            peer,
-                            FrontendDevicePath::new("/dev/test-frontend"),
-                        )
+                        FrontendLiveReaderDescriptor::px4_from_control_fd(peer, control_path)
                     };
                     let mut reader = session.open_live_reader(&descriptor).unwrap();
                     session.close().unwrap();
@@ -2721,7 +2720,9 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .frontend_runtime(active_id)
             .unwrap()
             .frontend_control_fd();
-        let backend = service.registry().frontend(active_id).unwrap().backend;
+        let binding = service.registry().frontend(active_id).unwrap();
+        let backend = binding.backend;
+        let control_path = FrontendDevicePath::new(binding.device_path.clone());
         let session = FrontendBackendSession::open_session_for_test(
             backend,
             &active_fd,
@@ -2739,10 +2740,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 FrontendDevicePath::new("/dev/zero"),
             ),
             FrontendBackendKind::Px4CharDevice => {
-                FrontendLiveReaderDescriptor::px4_from_control_fd(
-                    active_frontend,
-                    FrontendDevicePath::new("/dev/test-frontend"),
-                )
+                FrontendLiveReaderDescriptor::px4_from_control_fd(active_frontend, control_path)
             }
         };
         let mut reader = session.open_live_reader(&descriptor).unwrap();
