@@ -11,11 +11,9 @@ use crate::av::{
     AvHandleReleaseDescriptor, AvHandleReleaseInput, AvHandleReleaseKind, AvHandleReleaseOutcome,
     AvHandleReleaseTxn, AvPayloadDeliveryOutcome, AvSharedBacking, AvSharedHandleExport,
 };
+use crate::config::{AvStreamTypeConfig, FilterDelayHint, FilterDelayReadiness, OpenFilterRequest};
 #[cfg(test)]
-use crate::config::ConfigInputPid;
-use crate::config::{
-    AvStreamTypeConfig, FilterDelayHint, FilterDelayReadiness, FilterOpenType, OpenFilterRequest,
-};
+use crate::config::{ConfigInputPid, FilterOpenType};
 use crate::packet_pipeline::{
     FilterPipelineConfig, PacketPipeline, PipelineBoundaryReason, PipelineDeliveryAction,
     PipelineDiagnostic, PipelineDiagnosticCounters, PipelineFilterView, PipelineGeneratedEvent,
