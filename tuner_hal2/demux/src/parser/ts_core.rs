@@ -202,6 +202,7 @@ struct SystemHeaderStreamBounds {
     any: Option<u32>,
     non_ancillary: Option<u32>,
     video_bound_nonzero: bool,
+    csps: bool,
 }
 
 struct PstdBufferSize {
@@ -226,6 +227,8 @@ struct PackHeaderSummary {
 }
 
 const MAX_MPEG2_PES_STUFFING_BYTES: usize = 32;
+// H.222.0 §2.7.9: CSPSの音声入力バッファはADTSの例外でも8976 B以下。
+const MAX_CSPS_AUDIO_BUFFER_BYTES: u32 = 8976;
 
 fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
     #[cfg(test)]
@@ -307,6 +310,7 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
     let mut seen_extended = [false; 128];
     let mut bounds = SystemHeaderStreamBounds {
         video_bound_nonzero: header[10] & 0x1f != 0,
+        csps: mpeg2 && header[9] & 1 != 0,
         ..SystemHeaderStreamBounds::default()
     };
     while let Some(&stream_id) = entries.first() {
@@ -642,6 +646,16 @@ fn parse_pes_optional_fields(
             // audio_boundはC0..DFのうちMPEG-1/2 audioだけを数えるため、
             // 音声codecを特定しないこの解析器では同じ判定を音声に適用しない。
             requires_empty_payload = video && !bounds.video_bound_nonzero;
+            // §2.7.9: CSPSの音声codecが不明でも、PES自身の実サイズは最大の例外を超えられない。
+            // system headerの宣言上限は実サイズ以上の値なので、この絶対上限を適用しない。
+            if audio
+                && bounds.csps
+                && pes_buffer
+                    .as_ref()
+                    .is_some_and(|buffer| buffer.bytes > MAX_CSPS_AUDIO_BUFFER_BYTES)
+            {
+                return None;
+            }
             let applicable = if audio {
                 bounds.audio
             } else if let Some(kind) = known_coding {

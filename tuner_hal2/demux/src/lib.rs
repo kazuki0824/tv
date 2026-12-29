@@ -9176,6 +9176,61 @@ mod tests {
     }
 
     #[test]
+    fn mpeg2_csps_audio_pes_buffer_respects_absolute_decoder_limit() {
+        // §2.7.9のADTS例外まで含めた上限は8976 B。128 B単位なので70は許容、71は超過。
+        // headerの宣言上限そのものは実際の入力バッファサイズではない。
+        for stream_id in [0xc0, 0xdf] {
+            for declared_stream_id in [0xb8, stream_id] {
+                let entry = [declared_stream_id, 0xdf, 0xff];
+                for csps in [false, true] {
+                    for original_mpeg2 in [false, true] {
+                        for packet_rate_restriction in [false, true] {
+                            for (p_std, exceeds) in [
+                                (None, false),
+                                (Some([0x40, 70]), false),
+                                (Some([0x40, 71]), true),
+                                (Some([0x5f, 0xff]), true),
+                            ] {
+                                let mut pes = system_header_pes(
+                                    stream_id,
+                                    &[&entry],
+                                    original_mpeg2,
+                                    None,
+                                    p_std,
+                                );
+                                let system = pes
+                                    .windows(4)
+                                    .position(|bytes| bytes == [0, 0, 1, 0xbb])
+                                    .unwrap();
+                                pes[system + 9] |= u8::from(csps);
+                                pes[system + 11] |= u8::from(packet_rate_restriction) << 7;
+                                assert_shared_pes_validation_all_splits(
+                                    &pes,
+                                    csps && original_mpeg2 && exceeds,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // CSPSでも種別を確定できないprivate streamやcodec依存の映像上限は推定しない。
+        for (stream_id, entry, p_std) in [
+            (0xbd, [0xbd, 0xdf, 0xff], [0x40, 71]),
+            (0xe0, [0xe0, 0xff, 0xff], [0x60, 71]),
+        ] {
+            let mut pes = system_header_pes(stream_id, &[&entry], true, None, Some(p_std));
+            let system = pes
+                .windows(4)
+                .position(|bytes| bytes == [0, 0, 1, 0xbb])
+                .unwrap();
+            pes[system + 9] |= 1;
+            assert_shared_pes_validation_all_splits(&pes, false);
+        }
+    }
+
+    #[test]
     fn mpeg2_ps_pes_buffer_controls_preserve_unknown_origin_and_optional_header() {
         let mpeg1 = [0, 0, 1, 0xba, 0x21, 0, 1, 0, 1, 0x80, 0, 3];
         let mpeg2 = [0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8];
