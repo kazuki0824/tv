@@ -12294,6 +12294,61 @@ mod scan_contract_tests {
         }
     }
 
+    fn reserve_full_reaper_for_test(
+        runtime: &SharedRuntime,
+        frontend_id: FrontendRuntimeId,
+    ) -> (
+        FrontendWorkerReaperHandle,
+        FrontendWorkerReplacementReservation,
+    ) {
+        let reaper = FrontendWorkerReaperHandle::start(
+            Arc::downgrade(runtime),
+            1,
+            Duration::from_millis(20),
+            runtime
+                .lock()
+                .unwrap()
+                .frontend_worker_cleanup_diagnostic_sink(),
+        )
+        .unwrap();
+        runtime
+            .lock()
+            .unwrap()
+            .install_frontend_worker_reaper_handle(reaper.clone());
+        let full = reaper
+            .reserve_replacement(frontend_id.0 + 10, FrontendWorkerKind::Tune, 1)
+            .unwrap();
+        (reaper, full)
+    }
+
+    fn reacquire_fixed_15v_after_public_off_for_test(
+        service: &mut TunerServiceRuntime,
+        frontend_id: FrontendRuntimeId,
+        lnb_id: crate::registry::LnbRuntimeId,
+    ) {
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+
+        let off = service
+            .lnb_control_txn()
+            .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
+            .unwrap();
+        service
+            .lnb_control_txn()
+            .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+        let registry = service.registry_mut_for_test();
+        registry
+            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+            .unwrap();
+        let on = registry
+            .prepare_lnb_state_apply(lnb_id, fixed_15v_state_for_test())
+            .unwrap();
+        registry
+            .finish_lnb_state_apply(lnb_id, on, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+    }
+
     #[test]
     fn busy_fixed_power_begin_distinguishes_old_worker_cleanup_from_lease_lifetime() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
@@ -12305,7 +12360,6 @@ mod scan_contract_tests {
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState};
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        let electrical = fixed_15v_state_for_test();
         let request = fixed_power_isdbs_request(Some(0x4010));
         let off_attempts = |guard: &TunerServiceRuntime| {
             guard.startup_diagnostic_snapshot().records().iter().filter(|entry| {
@@ -12418,53 +12472,15 @@ mod scan_contract_tests {
                                 );
                                 if !public_voltage {
                                     // 旧leaseを解放後、新要求の物理15V適用成功を注入する。
-                                    let off = guard
-                                        .lnb_control_txn()
-                                        .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
-                                        .unwrap();
-                                    guard
-                                        .lnb_control_txn()
-                                        .finish(
-                                            off.complete_for_test(LnbBackendApplyOutcome::Applied),
-                                        )
-                                        .unwrap();
-                                    let registry = guard.registry_mut_for_test();
-                                    registry
-                                        .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                                        .unwrap();
-                                    let on = registry
-                                        .prepare_lnb_state_apply(lnb_id, electrical)
-                                        .unwrap();
-                                    registry
-                                        .finish_lnb_state_apply(
-                                            lnb_id,
-                                            on,
-                                            LnbBackendApplyOutcome::Applied,
-                                        )
-                                        .unwrap();
+                                    reacquire_fixed_15v_after_public_off_for_test(
+                                        &mut guard,
+                                        frontend_id,
+                                        lnb_id,
+                                    );
                                 }
                             }
-                            let reaper = FrontendWorkerReaperHandle::start(
-                                Arc::downgrade(&runtime),
-                                1,
-                                Duration::from_millis(20),
-                                runtime
-                                    .lock()
-                                    .unwrap()
-                                    .frontend_worker_cleanup_diagnostic_sink(),
-                            )
-                            .unwrap();
-                            runtime
-                                .lock()
-                                .unwrap()
-                                .install_frontend_worker_reaper_handle(reaper.clone());
-                            let full = reaper
-                                .reserve_replacement(
-                                    frontend_id.0 + 10,
-                                    FrontendWorkerKind::Tune,
-                                    1,
-                                )
-                                .unwrap();
+                            let (reaper, full) =
+                                reserve_full_reaper_for_test(&runtime, frontend_id);
                             let mut busy_request = request.clone();
                             busy_request.frequency = 1_087_840_000;
                             let result = ObjectMethodUseCase::execute_shared_after_live(
@@ -12738,24 +12754,11 @@ mod scan_contract_tests {
                         if !public_voltage {
                             // Host fixtureでは実デバイスのON/OFF成功を注入する。新leaseの
                             // Busy精算・継続と実際のOFF試行は本番入口で確認する。
-                            let off = guard
-                                .lnb_control_txn()
-                                .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
-                                .unwrap();
-                            guard
-                                .lnb_control_txn()
-                                .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
-                                .unwrap();
-                            let registry = guard.registry_mut_for_test();
-                            registry
-                                .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                                .unwrap();
-                            let on = registry
-                                .prepare_lnb_state_apply(lnb_id, fixed_15v_state_for_test())
-                                .unwrap();
-                            registry
-                                .finish_lnb_state_apply(lnb_id, on, LnbBackendApplyOutcome::Applied)
-                                .unwrap();
+                            reacquire_fixed_15v_after_public_off_for_test(
+                                &mut guard,
+                                frontend_id,
+                                lnb_id,
+                            );
                         }
                         Some(generation)
                     } else {
@@ -12764,23 +12767,7 @@ mod scan_contract_tests {
                     let mut preparation = None;
                     let prior_result = if prior_busy {
                         // 本番と同じ開始処理に置換予約を拒否させ、開始票の精算だけ遅らせる。
-                        let reaper = FrontendWorkerReaperHandle::start(
-                            Arc::downgrade(&runtime),
-                            1,
-                            Duration::from_millis(20),
-                            runtime
-                                .lock()
-                                .unwrap()
-                                .frontend_worker_cleanup_diagnostic_sink(),
-                        )
-                        .unwrap();
-                        runtime
-                            .lock()
-                            .unwrap()
-                            .install_frontend_worker_reaper_handle(reaper.clone());
-                        let full = reaper
-                            .reserve_replacement(frontend_id.0 + 10, FrontendWorkerKind::Tune, 1)
-                            .unwrap();
+                        let (reaper, full) = reserve_full_reaper_for_test(&runtime, frontend_id);
                         let mut busy_request = request.clone();
                         if prior_rejected.is_some() || new_lease.is_some() {
                             busy_request.frequency = 1_087_840_000;
