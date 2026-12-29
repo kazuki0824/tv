@@ -39,18 +39,10 @@ impl DemuxRuntime {
         &mut self,
     ) -> Result<PipelineReport, DemuxRuntimeError> {
         let mut report = PipelineReport::default();
-        for (id, filter) in &self.filters {
-            if !filter.state().is_started() {
-                continue;
-            }
-            let gate = self
-                .filter_producer_gates
-                .get(id)
-                .ok_or(DemuxRuntimeError::filter_missing(*id))?;
-            report.callback_orders.extend(
-                gate.take_deferred_callback_orders()
-                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?,
-            );
+        for id in self.ready_deferred_filter_ids() {
+            report
+                .callback_orders
+                .extend(self.take_deferred_filter_callbacks(id)?);
         }
         report.generated_events = self.take_ready_filter_events()?;
         self.project_committed_filter_callbacks(None, &mut report)?;

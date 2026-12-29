@@ -909,11 +909,29 @@ enum PendingFilterEvents {
     Single(PipelineGeneratedEvent),
     // 一回の録画TS commitに対応する索引を一枠に収める。
     RecordPacket(Vec<PipelineGeneratedEvent>),
-    Deferred {
-        sequence: u64,
-        filter_id: i32,
-        event: FilterCallbackEvent,
-    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CallbackKind {
+    Status,
+    Length,
+    Other,
+}
+impl CallbackKind {
+    fn of(event: &FilterCallbackEvent) -> Self {
+        match event {
+            FilterCallbackEvent::Status(_) => Self::Status,
+            FilterCallbackEvent::Pes { .. } | FilterCallbackEvent::Section { .. } => Self::Length,
+            _ => Self::Other,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ProjectedCallback {
+    revision: u64,
+    kind: CallbackKind,
+    deferred: Option<Box<(i32, FilterCallbackEvent)>>,
 }
 
 #[derive(Debug)]
@@ -924,8 +942,9 @@ struct GateData {
     admitted_producer_count: usize,
     callback_in_flight: Option<(u64, u64)>,
     callback_generation_blocked: bool,
+    callback_length_blocked: bool,
     next_callback_order: u64,
-    projected_callback_orders: BTreeMap<u64, bool>,
+    projected_callback_orders: BTreeMap<u64, ProjectedCallback>,
     pending_events: VecDeque<PendingFilterEvents>,
     pending_event_capacity: usize,
     record_output_byte_offset: u64,
@@ -938,22 +957,55 @@ impl GateData {
             match pending {
                 PendingFilterEvents::Single(event) => events.push(event),
                 PendingFilterEvents::RecordPacket(packet_events) => events.extend(packet_events),
-                PendingFilterEvents::Deferred {
-                    sequence,
-                    filter_id,
-                    event,
-                } => {
-                    self.projected_callback_orders.remove(&sequence);
-                    if let FilterCallbackEvent::Media(descriptor) = event {
-                        events.push(PipelineGeneratedEvent::AvMedia {
-                            filter_id,
-                            descriptor,
-                        });
-                    }
-                }
             }
         }
         events
+    }
+
+    fn drain_deferred_callbacks(&mut self) -> Vec<PipelineGeneratedEvent> {
+        let mut events = Vec::new();
+        self.projected_callback_orders.retain(|_, callback| {
+            let Some(deferred) = callback.deferred.take() else {
+                return true;
+            };
+            if let (filter_id, FilterCallbackEvent::Media(descriptor)) = *deferred {
+                events.push(PipelineGeneratedEvent::AvMedia {
+                    filter_id,
+                    descriptor,
+                });
+            }
+            false
+        });
+        events
+    }
+
+    fn callback_allowed(&self, kind: CallbackKind) -> bool {
+        !self.callback_generation_blocked
+            && !(self.callback_length_blocked && kind == CallbackKind::Length)
+    }
+
+    fn current_callback(
+        &self,
+        generation: u64,
+        sequence: u64,
+        revision: u64,
+    ) -> Option<&ProjectedCallback> {
+        if self.state == GateState::Closed || self.filter_delivery_generation != generation {
+            return None;
+        }
+        self.projected_callback_orders
+            .get(&sequence)
+            .filter(|entry| {
+                entry.revision == revision
+                    && entry.deferred.is_none()
+                    && self.callback_allowed(entry.kind)
+            })
+    }
+
+    fn first_ordered(&self) -> Option<(&u64, &ProjectedCallback)> {
+        self.projected_callback_orders.iter().find(|(_, entry)| {
+            entry.kind != CallbackKind::Status && self.callback_allowed(entry.kind)
+        })
     }
 }
 
@@ -963,6 +1015,8 @@ struct GateInner {
     drained: Condvar,
     // 下位2ビットは局所取消しの種別、bit 2はdataロック汚染、上位ビットは検出回数。
     cleanup_failures: AtomicU64,
+    #[cfg(test)]
+    deferred_extractions: AtomicU64,
 }
 
 impl GateInner {
@@ -1098,20 +1152,55 @@ pub enum FilterCallbackEvent {
 ///     let _ = demux.filter_callback_admission(1, 0, Some(1), None);
 /// }
 /// ```
+/// ```compile_fail,E0624
+/// use maleicacid_tuner_hal2_demux::DemuxRuntime;
+/// fn reserve_during_started(demux: &mut DemuxRuntime) {
+///     let _ = demux.schedule_filter_start_id_after_reconfigure(1);
+/// }
+/// ```
+/// ```compile_fail,E0599
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, FilterCallbackStart};
+/// fn block_old_start(demux: &DemuxRuntime, start: &FilterCallbackStart) {
+///     let _ = demux.block_filter_callback_generation(start);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct FilterCallbackOrder {
+    key: CallbackOrderKey,
+    filter_id: i32,
+    event: FilterCallbackEvent,
+}
+
+#[derive(Debug)]
+struct CallbackOrderKey {
     gate: Arc<GateInner>,
     generation: u64,
     sequence: u64,
-    filter_id: i32,
-    event: Option<FilterCallbackEvent>,
+    revision: u64,
 }
-
+impl Drop for CallbackOrderKey {
+    fn drop(&mut self) {
+        if let Ok(mut data) = self.gate.lock_data() {
+            if data.filter_delivery_generation == self.generation
+                && data
+                    .projected_callback_orders
+                    .get(&self.sequence)
+                    .is_some_and(|entry| {
+                        entry.revision == self.revision && entry.deferred.is_none()
+                    })
+            {
+                data.projected_callback_orders.remove(&self.sequence);
+            }
+        }
+        self.gate.drained.notify_all();
+    }
+}
 impl PartialEq for FilterCallbackOrder {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.gate, &other.gate)
-            && self.generation == other.generation
-            && self.sequence == other.sequence
+        Arc::ptr_eq(&self.key.gate, &other.key.gate)
+            && self.key.generation == other.key.generation
+            && self.key.sequence == other.key.sequence
+            && self.key.revision == other.key.revision
     }
 }
 impl Eq for FilterCallbackOrder {}
@@ -1121,10 +1210,21 @@ impl FilterCallbackOrder {
         self.filter_id
     }
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.key.generation
     }
-    pub fn event(&self) -> Option<&FilterCallbackEvent> {
-        self.event.as_ref()
+    pub fn sequence(&self) -> u64 {
+        self.key.sequence
+    }
+    pub fn was_reprojected(&self) -> bool {
+        self.key.revision != 0
+    }
+    pub fn event(&self) -> &FilterCallbackEvent {
+        &self.event
+    }
+    pub fn immediately_precedes(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.key.gate, &other.key.gate)
+            && self.key.generation == other.key.generation
+            && self.key.sequence.checked_add(1) == Some(other.key.sequence)
     }
 }
 
@@ -1133,6 +1233,7 @@ pub struct FilterCallbackStart {
     filter_id: i32,
     generation: u64,
     sequence: u64,
+    revision: u64,
     start_id: i32,
     gate: Arc<GateInner>,
 }
@@ -1142,6 +1243,7 @@ impl PartialEq for FilterCallbackStart {
             && self.filter_id == other.filter_id
             && self.generation == other.generation
             && self.sequence == other.sequence
+            && self.revision == other.revision
             && self.start_id == other.start_id
     }
 }
@@ -1153,34 +1255,14 @@ impl FilterCallbackStart {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+    pub fn was_reprojected(&self) -> bool {
+        self.revision != 0
+    }
     pub fn start_id(&self) -> i32 {
         self.start_id
-    }
-}
-impl FilterCallbackOrder {
-    pub fn immediately_precedes(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.gate, &other.gate)
-            && self.generation == other.generation
-            && self.sequence.checked_add(1) == Some(other.sequence)
-    }
-}
-
-impl FilterCallbackOrder {
-    fn retire(&self) {
-        if let Ok(mut data) = self.gate.lock_data() {
-            if data.filter_delivery_generation == self.generation {
-                data.projected_callback_orders.remove(&self.sequence);
-            }
-        }
-        self.gate.drained.notify_all();
-    }
-}
-
-impl Drop for FilterCallbackOrder {
-    fn drop(&mut self) {
-        if self.event.is_some() {
-            self.retire();
-        }
     }
 }
 
@@ -1191,6 +1273,7 @@ pub struct FilterCallbackAdmission {
     delivery_generation: u64,
     start_id: Option<i32>,
     order: u64,
+    revision: u64,
 }
 
 /// Binder配送中の一回性権限。producer permitではなく、drainは完了を待たない。
@@ -1200,7 +1283,10 @@ pub struct FilterCallbackPermit {
     delivery_generation: u64,
     start_id: Option<i32>,
     order: u64,
+    revision: u64,
+    kind: CallbackKind,
     started: bool,
+    committed: bool,
 }
 
 impl FilterCallbackAdmission {
@@ -1214,25 +1300,24 @@ impl FilterCallbackAdmission {
             {
                 return Ok(None);
             }
-            if data.callback_generation_blocked
-                || !data.projected_callback_orders.contains_key(&self.order)
+            let Some(entry) =
+                data.current_callback(self.delivery_generation, self.order, self.revision)
+            else {
+                return Ok(None);
+            };
+            let kind = entry.kind;
+            let first_ordered = data.first_ordered();
+            if self.start_id.is_none()
+                && kind != CallbackKind::Status
+                && first_ordered.is_some_and(|(sequence, entry)| {
+                    *sequence < self.order && entry.deferred.is_some()
+                })
             {
                 return Ok(None);
             }
-            // Earlier deferred notification is owned by the next ready poll; do not
-            // let that worker block waiting for its own future poll.
-            let ordered_data = data.projected_callback_orders.get(&self.order) == Some(&true);
-            if self.start_id.is_none() && ordered_data && data.pending_events.iter().any(|pending| matches!(pending, PendingFilterEvents::Deferred { sequence, event, .. } if *sequence < self.order && !matches!(event, FilterCallbackEvent::Status(_)))) {
-                return Ok(None);
-            }
             let first = self.start_id.is_some()
-                || !ordered_data
-                || data
-                    .projected_callback_orders
-                    .iter()
-                    .find(|(_, ordered)| **ordered)
-                    .map(|(sequence, _)| *sequence)
-                    == Some(self.order);
+                || kind == CallbackKind::Status
+                || first_ordered.is_some_and(|(sequence, _)| *sequence == self.order);
             if data.state == GateState::Open && data.callback_in_flight.is_none() && first {
                 data.callback_in_flight = Some((self.delivery_generation, self.order));
                 return Ok(Some(FilterCallbackPermit {
@@ -1240,7 +1325,10 @@ impl FilterCallbackAdmission {
                     delivery_generation: self.delivery_generation,
                     start_id: self.start_id,
                     order: self.order,
+                    revision: self.revision,
+                    kind,
                     started: false,
+                    committed: false,
                 }));
             }
             data = self
@@ -1261,28 +1349,22 @@ impl FilterCallbackPermit {
         if self.started {
             return Ok(false);
         }
+        let mut data = self.inner.lock_data()?;
+        if data
+            .current_callback(self.delivery_generation, self.order, self.revision)
+            .is_none()
+        {
+            return Ok(false);
+        }
         if self.start_id.is_none() {
-            let mut data = self.inner.lock_data()?;
-            if data.filter_delivery_generation != self.delivery_generation
-                || !data.projected_callback_orders.contains_key(&self.order)
-            {
-                return Ok(false);
-            }
             data.projected_callback_orders.remove(&self.order);
         }
         self.started = true;
         Ok(true)
     }
 
-    pub(super) fn complete_order(&self) -> Result<(), QueueRuntimeError> {
-        if self.start_id.is_none() {
-            let mut data = self.inner.lock_data()?;
-            if data.filter_delivery_generation == self.delivery_generation {
-                data.projected_callback_orders.remove(&self.order);
-            }
-            self.inner.drained.notify_all();
-        }
-        Ok(())
+    pub(super) fn mark_committed(&mut self) {
+        self.committed = true;
     }
 
     pub(super) fn started(&self) -> bool {
@@ -1293,26 +1375,34 @@ impl FilterCallbackPermit {
         self.inner.check_cleanup()?;
         let data = self.inner.lock_data()?;
         Ok(data.state == GateState::Open
-            && data.filter_delivery_generation == self.delivery_generation
-            && !data.callback_generation_blocked
-            && data.projected_callback_orders.contains_key(&self.order)
+            && data
+                .current_callback(self.delivery_generation, self.order, self.revision)
+                .is_some()
             && (self.start_id.is_some()
-                || data.projected_callback_orders.get(&self.order) == Some(&false)
+                || self.kind == CallbackKind::Status
                 || data
-                    .projected_callback_orders
-                    .iter()
-                    .find(|(_, ordered)| **ordered)
-                    .map(|(sequence, _)| *sequence)
-                    == Some(self.order)))
+                    .first_ordered()
+                    .is_some_and(|(sequence, _)| *sequence == self.order)))
     }
 }
 
 impl Drop for FilterCallbackPermit {
     fn drop(&mut self) {
-        // callback完了でも失敗でも局所予約だけを解放し、次の配送を許可する。
-        // 汚染時はlock_dataが同ownerの失敗を記録し、後続入口に伝える。
         if let Ok(mut data) = self.inner.lock_data() {
-            data.callback_in_flight = None;
+            // Only the actual begun, uncommitted attempt may invalidate this data generation.
+            if self.started
+                && !self.committed
+                && data.filter_delivery_generation == self.delivery_generation
+            {
+                if self.start_id.is_some() {
+                    data.callback_generation_blocked = true;
+                } else if self.kind == CallbackKind::Length {
+                    data.callback_length_blocked = true;
+                }
+            }
+            if data.callback_in_flight == Some((self.delivery_generation, self.order)) {
+                data.callback_in_flight = None;
+            }
         }
         self.inner.drained.notify_all();
     }
@@ -1342,6 +1432,7 @@ impl FilterProducerDrainGate {
                     admitted_producer_count: 0,
                     callback_in_flight: None,
                     callback_generation_blocked: false,
+                    callback_length_blocked: false,
                     next_callback_order: 0,
                     projected_callback_orders: BTreeMap::new(),
                     pending_events,
@@ -1350,6 +1441,8 @@ impl FilterProducerDrainGate {
                 }),
                 drained: Condvar::new(),
                 cleanup_failures: AtomicU64::new(0),
+                #[cfg(test)]
+                deferred_extractions: AtomicU64::new(0),
             }),
         })
     }
@@ -1372,11 +1465,12 @@ impl FilterProducerDrainGate {
         &self,
         order: &FilterCallbackOrder,
     ) -> Option<FilterCallbackAdmission> {
-        Arc::ptr_eq(&self.inner, &order.gate).then(|| FilterCallbackAdmission {
+        Arc::ptr_eq(&self.inner, &order.key.gate).then(|| FilterCallbackAdmission {
             inner: Arc::clone(&self.inner),
-            delivery_generation: order.generation,
+            delivery_generation: order.key.generation,
             start_id: None,
-            order: order.sequence,
+            order: order.key.sequence,
+            revision: order.key.revision,
         })
     }
     pub(crate) fn callback_start_admission(
@@ -1388,6 +1482,7 @@ impl FilterProducerDrainGate {
             delivery_generation: start.generation,
             start_id: Some(start.start_id),
             order: start.sequence,
+            revision: start.revision,
         })
     }
     pub(crate) fn project_callback_start(
@@ -1400,112 +1495,119 @@ impl FilterProducerDrainGate {
         }
         Ok(Some(FilterCallbackStart {
             filter_id: order.filter_id,
-            generation: order.generation,
-            sequence: order.sequence,
+            generation: order.key.generation,
+            sequence: order.key.sequence,
+            revision: order.key.revision,
             start_id,
             gate: Arc::clone(&self.inner),
         }))
-    }
-    pub(crate) fn block_callback_generation(
-        &self,
-        start: &FilterCallbackStart,
-    ) -> Result<(), QueueRuntimeError> {
-        self.inner.check_cleanup()?;
-        let mut data = self.inner.lock_data()?;
-        if Arc::ptr_eq(&self.inner, &start.gate)
-            && data.filter_delivery_generation == start.generation
-            && data.projected_callback_orders.contains_key(&start.sequence)
-        {
-            data.callback_generation_blocked = true;
-            self.inner.drained.notify_all();
-        }
-        Ok(())
     }
     pub(crate) fn should_defer_callback_order(
         &self,
         order: &FilterCallbackOrder,
     ) -> Result<bool, QueueRuntimeError> {
         let data = self.inner.lock_data()?;
-        Ok(data.projected_callback_orders.get(&order.sequence) == Some(&true) && data.pending_events.iter().any(|pending| matches!(pending, PendingFilterEvents::Deferred { sequence, event, .. } if *sequence < order.sequence && !matches!(event, FilterCallbackEvent::Status(_)))))
+        Ok(data
+            .current_callback(order.key.generation, order.key.sequence, order.key.revision)
+            .is_some_and(|entry| entry.kind != CallbackKind::Status)
+            && data.first_ordered().is_some_and(|(sequence, entry)| {
+                *sequence < order.key.sequence && entry.deferred.is_some()
+            }))
     }
     pub(crate) fn defer_callback_order(
         &self,
-        mut order: FilterCallbackOrder,
-    ) -> Result<bool, QueueRuntimeError> {
-        self.inner.check_cleanup()?;
-        let mut data = self.inner.lock_data()?;
-        if !Arc::ptr_eq(&self.inner, &order.gate)
-            || data.filter_delivery_generation != order.generation
-            || data.callback_generation_blocked
+        order: FilterCallbackOrder,
+    ) -> Result<Option<FilterCallbackOrder>, Box<(QueueRuntimeError, FilterCallbackOrder)>> {
+        let result = (|| {
+            self.inner.check_cleanup()?;
+            self.inner.lock_data()
+        })();
+        let mut data = match result {
+            Ok(data) => data,
+            Err(error) => return Err(Box::new((error, order))),
+        };
+        if !Arc::ptr_eq(&self.inner, &order.key.gate)
             || data.state != GateState::Open
-            || !data.projected_callback_orders.contains_key(&order.sequence)
+            || data
+                .current_callback(order.key.generation, order.key.sequence, order.key.revision)
+                .is_none()
         {
-            return Ok(false);
+            return Ok(Some(order));
         }
-        // 既に抽出済みの通知を、同じ順序番号のまま既存queueへ返す。
-        // pending上限は新規producerの受付に適用される。返却は既存投影数を
-        // 増やさず、次のstart後は新規producerより先に返却分を取り出す。
-        if data.callback_in_flight == Some((order.generation, order.sequence)) {
-            return Err(gate_error(
-                "cannot defer a notification with an admitted callback",
-            ));
+        if data.callback_in_flight == Some((order.key.generation, order.key.sequence)) {
+            return Err(Box::new((
+                gate_error("cannot defer a notification with an admitted callback"),
+                order,
+            )));
         }
-        if data.pending_events.try_reserve(1).is_err() {
-            data.callback_generation_blocked = true;
-            self.inner.drained.notify_all();
-            return Err(gate_error("deferred callback allocation failed"));
-        }
-        let position = data
-            .pending_events
-            .iter()
-            .position(|pending| match pending {
-                PendingFilterEvents::Deferred { sequence, .. } => *sequence > order.sequence,
-                _ => true,
-            })
-            .unwrap_or(data.pending_events.len());
-        data.pending_events.insert(
-            position,
-            PendingFilterEvents::Deferred {
-                sequence: order.sequence,
-                filter_id: order.filter_id,
-                event: order.event.take().ok_or_else(|| {
-                    gate_error("projected notification has already been transferred")
-                })?,
-            },
-        );
+        let Some(revision) = order.key.revision.checked_add(1) else {
+            return Err(Box::new((
+                gate_error("callback transfer revision exhausted"),
+                order,
+            )));
+        };
+        let Some(entry) = data.projected_callback_orders.get_mut(&order.key.sequence) else {
+            return Ok(Some(order));
+        };
+        // The same map entry owns the deferred notice; no producer slot or duplicate notice.
+        entry.revision = revision;
+        let FilterCallbackOrder {
+            key,
+            filter_id,
+            event,
+        } = order;
+        entry.deferred = Some(Box::new((filter_id, event)));
+        drop(data);
+        drop(key); // stale revision cannot retire the transferred order
         self.inner.drained.notify_all();
-        Ok(true)
+        Ok(None)
     }
+    pub(crate) fn has_deferred_callbacks(&self) -> Result<bool, QueueRuntimeError> {
+        self.inner.check_cleanup()?;
+        Ok(self
+            .inner
+            .lock_data()?
+            .projected_callback_orders
+            .values()
+            .any(|entry| entry.deferred.is_some()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn deferred_extractions_for_test(&self) -> u64 {
+        self.inner.deferred_extractions.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn take_deferred_callback_orders(
         &self,
     ) -> Result<Vec<FilterCallbackOrder>, QueueRuntimeError> {
+        #[cfg(test)]
+        self.inner
+            .deferred_extractions
+            .fetch_add(1, Ordering::Relaxed);
         self.inner.check_cleanup()?;
         let mut data = self.inner.lock_data()?;
         let mut orders = Vec::new();
-        if data.state != GateState::Open || data.callback_generation_blocked {
-            return Ok(orders);
+        if data.state != GateState::Open {
+            return Err(gate_error(
+                "deferred callback extraction requires an open gate",
+            ));
         }
-        while matches!(
-            data.pending_events.front(),
-            Some(PendingFilterEvents::Deferred { .. })
-        ) {
-            let Some(PendingFilterEvents::Deferred {
-                sequence,
-                filter_id,
-                event,
-            }) = data.pending_events.pop_front()
-            else {
-                return Err(gate_error(
-                    "deferred callback queue changed during extraction",
-                ));
-            };
-            orders.push(FilterCallbackOrder {
-                gate: Arc::clone(&self.inner),
-                generation: data.filter_delivery_generation,
-                sequence,
-                filter_id,
-                event: Some(event),
-            });
+        let generation = data.filter_delivery_generation;
+        // Even a fenced notice is returned once so the existing dispatch cleanup can release Media.
+        for (sequence, entry) in &mut data.projected_callback_orders {
+            if let Some(deferred) = entry.deferred.take() {
+                let (filter_id, event) = *deferred;
+                orders.push(FilterCallbackOrder {
+                    key: CallbackOrderKey {
+                        gate: Arc::clone(&self.inner),
+                        generation,
+                        sequence: *sequence,
+                        revision: entry.revision,
+                    },
+                    filter_id,
+                    event,
+                });
+            }
         }
         Ok(orders)
     }
@@ -1520,11 +1622,10 @@ impl FilterProducerDrainGate {
     ) -> Result<bool, QueueRuntimeError> {
         self.inner.check_cleanup()?;
         let data = self.inner.lock_data()?;
-        Ok(Arc::ptr_eq(&self.inner, &order.gate)
-            && data.state != GateState::Closed
-            && !data.callback_generation_blocked
-            && data.filter_delivery_generation == order.generation
-            && data.projected_callback_orders.contains_key(&order.sequence))
+        Ok(Arc::ptr_eq(&self.inner, &order.key.gate)
+            && data
+                .current_callback(order.key.generation, order.key.sequence, order.key.revision)
+                .is_some())
     }
 
     pub(crate) fn validate_same_configure(&self) -> Result<(), QueueRuntimeError> {
@@ -1548,21 +1649,31 @@ impl FilterProducerDrainGate {
                 "filter配送順序を投影するgateがOpenではありません",
             ));
         }
-        if data.callback_generation_blocked {
+        let kind = CallbackKind::of(&event);
+        if !data.callback_allowed(kind) {
             return Ok(None);
         }
         let sequence = data.next_callback_order;
         data.next_callback_order = sequence
             .checked_add(1)
             .ok_or_else(|| gate_error("filter配送順序を発行できません"))?;
-        data.projected_callback_orders
-            .insert(sequence, !matches!(event, FilterCallbackEvent::Status(_)));
-        Ok(Some(FilterCallbackOrder {
-            gate: Arc::clone(&self.inner),
-            generation: data.filter_delivery_generation,
+        data.projected_callback_orders.insert(
             sequence,
+            ProjectedCallback {
+                revision: 0,
+                kind,
+                deferred: None,
+            },
+        );
+        Ok(Some(FilterCallbackOrder {
+            key: CallbackOrderKey {
+                gate: Arc::clone(&self.inner),
+                generation: data.filter_delivery_generation,
+                sequence,
+                revision: 0,
+            },
             filter_id,
-            event: Some(event),
+            event,
         }))
     }
 
@@ -1651,8 +1762,9 @@ impl FilterProducerDrainGate {
         self.inner.check_cleanup()?;
         let mut data = self.inner.lock_data()?;
         data.state = GateState::Closed;
+        let mut pending = data.drain_pending_events();
+        pending.extend(data.drain_deferred_callbacks());
         data.projected_callback_orders.clear();
-        let pending = data.drain_pending_events();
         self.inner.drained.notify_all();
         Ok(pending)
     }
@@ -1825,7 +1937,9 @@ impl FilterDrainTxn {
                 "イベント排出前にfilter producerの状態が変化しました",
             ));
         }
-        Ok(data.drain_pending_events())
+        let mut pending = data.drain_pending_events();
+        pending.extend(data.drain_deferred_callbacks());
+        Ok(pending)
     }
 
     pub(crate) fn commit(mut self) -> Result<(), QueueRuntimeError> {
@@ -1847,6 +1961,7 @@ impl FilterDrainTxn {
         }
         data.projected_callback_orders.clear();
         data.callback_generation_blocked = false;
+        data.callback_length_blocked = false;
         data.next_callback_order = 0;
         data.filter_delivery_generation = self.next_delivery_generation;
         data.parser_state_generation = self.next_parser_generation;
@@ -1870,9 +1985,11 @@ impl FilterDrainTxn {
                 "確定前にfilter producerの排出状態が変化しました",
             ));
         }
-        let pending_events = data.drain_pending_events();
+        let mut pending_events = data.drain_pending_events();
+        pending_events.extend(data.drain_deferred_callbacks());
         data.projected_callback_orders.clear();
         data.callback_generation_blocked = false;
+        data.callback_length_blocked = false;
         data.next_callback_order = 0;
         data.filter_delivery_generation = self.next_delivery_generation;
         data.parser_state_generation = self.next_parser_generation;
@@ -1966,12 +2083,13 @@ mod dvr_queue_cleanup_tests {
         let worker = thread::spawn(move || send.send(waiting.acquire().unwrap()).unwrap());
         // Abandoned original notice does not block subsequent notice.
         drop(first);
-        let permit = receive
+        let mut permit = receive
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .unwrap();
         worker.join().unwrap();
-        permit.complete_order().unwrap();
+        assert!(permit.mark_started().unwrap());
+        permit.mark_committed();
         drop(permit);
         assert!(!gate.is_callback_order_current(&second).unwrap());
 
@@ -2001,6 +2119,54 @@ mod dvr_queue_cleanup_tests {
             .is_some());
         gate.close().unwrap();
         assert!(!gate.is_callback_order_current(&fresh).unwrap());
+    }
+
+    #[test]
+    fn callback_transfers_retire_old_admissions_without_using_pending_capacity() {
+        for count in [63, 64, 65, 513] {
+            let gate = FilterProducerDrainGate::new(64).unwrap();
+            let orders: Vec<_> = (0..count).map(|_| projected_notice(&gate)).collect();
+            let old: Vec<_> = orders
+                .iter()
+                .map(|order| gate.callback_admission(order).unwrap())
+                .collect();
+            for order in orders {
+                assert!(gate.defer_callback_order(order).unwrap().is_none());
+            }
+            {
+                let data = gate.inner.data.lock().unwrap();
+                assert_eq!(data.pending_events.len(), 0);
+                assert_eq!(data.pending_event_capacity, 64);
+                assert_eq!(data.projected_callback_orders.len(), count);
+            }
+            let mut old = old.into_iter();
+            // Old admission is invalid both while the event is owner-held and after extraction.
+            assert!(old.next().unwrap().acquire().unwrap().is_none());
+            let returned = gate.take_deferred_callback_orders().unwrap();
+            assert_eq!(returned.len(), count);
+            for stale in old {
+                assert!(stale.acquire().unwrap().is_none());
+            }
+            for (sequence, order) in returned.iter().enumerate() {
+                assert_eq!(order.sequence(), sequence as u64);
+                assert!(order.was_reprojected());
+                let mut permit = gate
+                    .callback_admission(order)
+                    .unwrap()
+                    .acquire()
+                    .unwrap()
+                    .unwrap();
+                assert!(permit.mark_started().unwrap());
+                permit.mark_committed();
+            }
+            assert!(gate
+                .inner
+                .data
+                .lock()
+                .unwrap()
+                .projected_callback_orders
+                .is_empty());
+        }
     }
 
     #[test]

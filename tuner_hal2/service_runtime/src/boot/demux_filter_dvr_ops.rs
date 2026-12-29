@@ -9,6 +9,12 @@ use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, A
 use maleicacid_tuner_hal2_resource_ledger::LedgerId;
 use std::collections::BTreeSet;
 
+#[cfg(all(test, feature = "test-playback-fmq"))]
+thread_local! {
+    // パケット間で実際のconfigure/startを割り込ませる試験用。サービスlock解放後だけ実行する。
+    pub(super) static PLAYBACK_AFTER_PACKET_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
 use crate::object_table::{RuntimeObjectDiagnosticSnapshot, RuntimeObjectLifecycleSnapshot};
 
 use crate::queue_cleanup_use_case::QueueCleanupUseCase;
@@ -837,6 +843,21 @@ impl TunerServiceRuntime {
                 &mut consumed.packet_reports,
                 &mut start_id_snapshot_emitted,
             )?);
+            drop(runtime);
+            #[cfg(all(test, feature = "test-playback-fmq"))]
+            PLAYBACK_AFTER_PACKET_TEST_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().take() {
+                    hook();
+                }
+            });
+        }
+        // 既存の順序票を保留から取り直した場合だけ、同一Filter/配送世代の
+        // 同じconsume内の先行通知より前へ戻す。異なるFilter間に配送順の契約はない。
+        if events
+            .iter()
+            .any(super::FilterEventDeliverySnapshot::was_reprojected)
+        {
+            events.sort_unstable_by_key(super::FilterEventDeliverySnapshot::callback_sort_key);
         }
         Ok(events)
     }

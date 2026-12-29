@@ -1,4 +1,5 @@
 """Compile same-crate construction attempts against the real issuer types."""
+from collections import Counter
 import json
 import re
 from pathlib import Path
@@ -13,7 +14,7 @@ mod issuer_privacy_probe {
         CommittedScanContinuation, FixedPowerReleaseAction, FixedPowerReleaseUpdate,
     };
     use crate::registry::FrontendRuntimeId;
-    use crate::{FilterCallbackDeliveryPermit, FilterEventDeliverySnapshot, FilterEventDelivery};
+    use crate::{FilterCallbackDeliveryPermit, FilterEventDeliverySnapshot};
     use maleicacid_tuner_hal2_demux::FilterCallbackPermit;
     use maleicacid_tuner_hal2_domain_request::{AidlObjectId, AidlObjectGeneration};
     use maleicacid_tuner_hal2_lnb::FixedPowerLeaseIdentity;
@@ -41,7 +42,7 @@ mod issuer_privacy_probe {
     fn forbidden_snapshot() {
         let _ = FilterEventDeliverySnapshot {
             object_id: AidlObjectId(1), generation: AidlObjectGeneration(1), filter_id: 1,
-            delivery_generation: 1, callback_order: None, callback_start: None, event: FilterEventDelivery::StartId(1),
+            delivery_generation: 1, delivery: unreachable!(),
         };
     }
 }
@@ -51,29 +52,29 @@ mod issuer_privacy_probe {
 DEMUX_PROBE = r"""
 #[cfg(test)]
 mod issuer_privacy_probe {
-    use crate::{FilterCallbackAdmission, FilterCallbackOrder, FilterCallbackPermit, FilterCallbackStart};
+    use crate::{FilterCallbackAdmission, FilterCallbackEvent, FilterCallbackOrder, FilterCallbackPermit, FilterCallbackStart, FilterStatusEvent};
 
     fn forbidden_admission() {
         let _ = FilterCallbackAdmission {
-            delivery_generation: 1, start_id: Some(1), order: 1, inner: unreachable!(),
+            delivery_generation: 1, start_id: Some(1), order: 1, revision: 0, inner: unreachable!(),
         };
     }
 
     fn forbidden_order() {
         let _ = FilterCallbackOrder {
-            generation: 1, sequence: 1, filter_id: 1, event: None, gate: unreachable!(),
+            filter_id: 1, event: FilterCallbackEvent::Status(FilterStatusEvent::DataReady), key: unreachable!(),
         };
     }
 
     fn forbidden_start() {
         let _ = FilterCallbackStart {
-            generation: 1, sequence: 1, filter_id: 1, start_id: 1, gate: unreachable!(),
+            generation: 1, sequence: 1, revision: 0, filter_id: 1, start_id: 1, gate: unreachable!(),
         };
     }
 
     fn forbidden_permit() {
         let _ = FilterCallbackPermit {
-            delivery_generation: 1, start_id: Some(1), order: 1, started: true, inner: unreachable!(),
+            delivery_generation: 1, start_id: Some(1), order: 1, revision: 0, kind: unreachable!(), started: true, committed: false, inner: unreachable!(),
         };
     }
 }
@@ -88,15 +89,15 @@ def main():
                 "FixedPowerReleaseUpdate": {"id", "lease", "generation", "action"},
                 "CommittedScanContinuation": {"frontend_id", "generation", "lease", "inherited_release"},
                 "FilterCallbackDeliveryPermit": {"gate", "object_id", "object_generation", "filter_id"},
-                "FilterEventDeliverySnapshot": {"object_id", "generation", "filter_id", "delivery_generation", "callback_order", "callback_start", "event"},
+                "FilterEventDeliverySnapshot": {"object_id", "generation", "filter_id", "delivery_generation", "delivery"},
             },
         ),
         "demux": (
             "demux", DEMUX_PROBE, {
-                "FilterCallbackAdmission": {"inner", "delivery_generation", "start_id", "order"},
-                "FilterCallbackOrder": {"gate", "generation", "sequence", "filter_id", "event"},
-                "FilterCallbackStart": {"gate", "generation", "sequence", "filter_id", "start_id"},
-                "FilterCallbackPermit": {"inner", "delivery_generation", "start_id", "order", "started"},
+                "FilterCallbackAdmission": {"inner", "delivery_generation", "start_id", "order", "revision"},
+                "FilterCallbackOrder": {"key", "filter_id", "event"},
+                "FilterCallbackStart": {"gate", "generation", "sequence", "revision", "filter_id", "start_id"},
+                "FilterCallbackPermit": {"inner", "delivery_generation", "start_id", "order", "revision", "kind", "started", "committed"},
             },
         ),
     }
@@ -133,14 +134,21 @@ def main():
         if code.get("code") == "E0451" and match:
             field, name = match.groups()
             actual.setdefault(name, set()).add(field)
-    # The opaque GateInner fields also emit a private-type error; never accept that
-    # error alone as proof that their fields are private.
-    private_type_errors = sum(error["message"] == "type `GateInner` is private" for error in errors)
-    expected_type_errors = 4 if crate == "demux" else 0
+    # Opaque field types also emit private-type errors. They are not a substitute
+    # for the exact E0451 field diagnostics, nor are unrelated errors permitted.
+    private_type_errors = Counter(
+        match.group(1)
+        for error in errors
+        if (match := re.fullmatch(r"type `(\w+)` is private", error["message"]))
+    )
+    expected_type_errors = (
+        Counter({"GateInner": 3, "CallbackOrderKey": 1, "CallbackKind": 1})
+        if crate == "demux" else Counter({"FilterCallbackSnapshotDelivery": 1})
+    )
     if (
         result.returncode == 0
         or private_type_errors != expected_type_errors
-        or len(errors) != sum(map(len, expected.values())) + expected_type_errors
+        or len(errors) != sum(map(len, expected.values())) + sum(expected_type_errors.values())
         or actual != expected
     ):
         raise SystemExit(

@@ -959,6 +959,7 @@ pub struct DemuxRuntime {
     filters: BTreeMap<i32, FilterRuntime>,
     dvrs: BTreeMap<i32, DvrRuntime>,
     filter_producer_gates: BTreeMap<i32, FilterProducerDrainGate>,
+    deferred_callback_filters: BTreeSet<i32>,
     #[cfg(test)]
     filter_queue_mirror: BTreeMap<i32, VecDeque<Vec<u8>>>,
     filter_queue_runtimes: BTreeMap<i32, QueueRuntime>,
@@ -1252,6 +1253,7 @@ impl DemuxRuntime {
             filters: BTreeMap::new(),
             dvrs: BTreeMap::new(),
             filter_producer_gates: BTreeMap::new(),
+            deferred_callback_filters: BTreeSet::new(),
             #[cfg(test)]
             filter_queue_mirror: BTreeMap::new(),
             filter_queue_runtimes: BTreeMap::new(),
@@ -1547,6 +1549,17 @@ impl DemuxRuntime {
         &mut self,
         snapshot: DemuxRuntimeSnapshot,
     ) -> Result<(), DemuxRuntimeError> {
+        // Snapshot gates share their live Arc; rebuild the derived index from that
+        // ownership state on rollback rather than restoring an older index copy.
+        let mut deferred_callback_filters = BTreeSet::new();
+        for (filter_id, gate) in &snapshot.filter_producer_gates {
+            if gate
+                .has_deferred_callbacks()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*filter_id, error))?
+            {
+                deferred_callback_filters.insert(*filter_id);
+            }
+        }
         let mut filter_av_backings = std::mem::take(&mut self.filter_av_backings);
         filter_av_backings.retain(|filter_id, _| {
             snapshot
@@ -1563,6 +1576,7 @@ impl DemuxRuntime {
         self.filters = snapshot.filters;
         self.dvrs = snapshot.dvrs;
         self.filter_producer_gates = snapshot.filter_producer_gates;
+        self.deferred_callback_filters = deferred_callback_filters;
         #[cfg(test)]
         {
             self.filter_queue_mirror = snapshot.filter_queue_mirror;
@@ -1910,6 +1924,7 @@ impl DemuxRuntime {
                 return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
             }
         }
+        self.deferred_callback_filters.remove(&filter_id);
         self.filters
             .get_mut(&filter_id)
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
@@ -1953,6 +1968,7 @@ impl DemuxRuntime {
                     return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
                 }
             };
+            self.deferred_callback_filters.remove(&filter_id);
             if self
                 .discard_undelivered_filter_events(filter_id, pending_events)
                 .is_err()
@@ -2463,6 +2479,7 @@ impl DemuxRuntime {
                 return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
             }
         };
+        self.deferred_callback_filters.remove(&filter_id);
         if self
             .discard_undelivered_filter_events(filter_id, pending_events)
             .is_err()
@@ -2551,7 +2568,7 @@ impl DemuxRuntime {
         super::configure_txn::configure_filter_runtime(self, request.filter_id, request.config)
     }
 
-    pub fn schedule_filter_start_id_after_reconfigure(
+    pub(super) fn schedule_filter_start_id_after_reconfigure(
         &mut self,
         filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
@@ -2666,26 +2683,27 @@ impl DemuxRuntime {
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?)
     }
     pub fn defer_filter_callback_order(
-        &self,
+        &mut self,
         order: FilterCallbackOrder,
-    ) -> Result<bool, DemuxRuntimeError> {
+    ) -> Result<Option<FilterCallbackOrder>, Box<(DemuxRuntimeError, FilterCallbackOrder)>> {
         let filter_id = order.filter_id();
         let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
-            return Ok(false);
+            return Ok(Some(order));
         };
-        gate.defer_callback_order(order)
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
-    }
-    pub fn block_filter_callback_generation(
-        &self,
-        start: &FilterCallbackStart,
-    ) -> Result<(), DemuxRuntimeError> {
-        let filter_id = start.filter_id();
-        let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
-            return Ok(());
-        };
-        gate.block_callback_generation(start)
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
+        match gate.defer_callback_order(order) {
+            Ok(None) => {
+                self.deferred_callback_filters.insert(filter_id);
+                Ok(None)
+            }
+            Ok(Some(order)) => Ok(Some(order)),
+            Err(failure) => {
+                let (error, order) = *failure;
+                Err(Box::new((
+                    DemuxRuntimeError::queue_runtime_error(filter_id, error),
+                    order,
+                )))
+            }
+        }
     }
 
     pub fn filter_callback_delivery_ready(
@@ -2728,7 +2746,7 @@ impl DemuxRuntime {
     pub fn commit_callback_delivery(
         &mut self,
         filter_id: i32,
-        permit: FilterCallbackPermit,
+        mut permit: FilterCallbackPermit,
     ) -> Result<(), DemuxRuntimeError> {
         if !permit.started() {
             return Err(DemuxRuntimeError::invalid_state(filter_id));
@@ -2740,15 +2758,15 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::invalid_state(filter_id));
         }
         let Some(start_id) = permit.start_id() else {
-            return permit
-                .complete_order()
-                .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error));
+            permit.mark_committed();
+            return Ok(());
         };
         // callback開始後のflushでは既に配送を開始したIDを消費する。
         // 別のreconfigureで置換された予約IDは消費しない。
         if let Some(filter) = self.filters.get_mut(&filter_id) {
             filter.commit_pending_start_id(start_id);
         }
+        permit.mark_committed();
         Ok(())
     }
 
@@ -3000,6 +3018,7 @@ impl DemuxRuntime {
                 ));
             }
         };
+        self.deferred_callback_filters.remove(&plan.filter_id);
         if let Err(error) = self.discard_undelivered_filter_events(plan.filter_id, pending_events) {
             self.quarantine_filter_runtime(plan.filter_id);
             return Err(error);
@@ -4436,6 +4455,7 @@ impl DemuxRuntime {
             let pending_events = drain
                 .take_pending_events()
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
+            self.deferred_callback_filters.remove(&sink_filter_id);
             self.discard_undelivered_filter_events(sink_filter_id, pending_events)?;
         }
         self.pipeline
@@ -4620,7 +4640,10 @@ impl DemuxRuntime {
         let mut pending_events = Vec::new();
         for (filter_id, drain) in prepared.filter_drains {
             match drain.commit_and_take_pending_events() {
-                Ok(events) => pending_events.push((filter_id, events)),
+                Ok(events) => {
+                    self.deferred_callback_filters.remove(&filter_id);
+                    pending_events.push((filter_id, events));
+                }
                 Err(error) => {
                     self.quarantine();
                     return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
@@ -4822,6 +4845,7 @@ impl DemuxRuntime {
     }
 
     fn close_filter_producer_gate(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
+        self.deferred_callback_filters.remove(&filter_id);
         let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
             return Ok(());
         };
@@ -6157,27 +6181,44 @@ impl DemuxRuntime {
         diagnostics
     }
 
+    fn ready_deferred_filter_ids(&self) -> Vec<i32> {
+        // Index only filters that actually returned a projected callback.
+        // Demux mutation serializes drain and extraction; a gate in Draining is not ready.
+        self.deferred_callback_filters
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.filters
+                    .get(id)
+                    .is_some_and(|filter| filter.state().is_started())
+            })
+            .collect()
+    }
+
+    fn take_deferred_filter_callbacks(
+        &mut self,
+        id: i32,
+    ) -> Result<Vec<FilterCallbackOrder>, DemuxRuntimeError> {
+        let result = self
+            .filter_producer_gates
+            .get(&id)
+            .ok_or(DemuxRuntimeError::filter_missing(id))?
+            .take_deferred_callback_orders()
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(id, error));
+        if result.is_ok() {
+            self.deferred_callback_filters.remove(&id);
+        }
+        result
+    }
+
     fn collect_deferred_filter_callbacks(
         &mut self,
         pid: crate::packet_pipeline::PacketPid,
         orders: &mut Vec<FilterCallbackOrder>,
     ) -> Vec<PipelineDiagnostic> {
         let mut diagnostics = Vec::new();
-        let ids: Vec<_> = self
-            .filters
-            .iter()
-            .filter_map(|(id, filter)| filter.state().is_started().then_some(*id))
-            .collect();
-        for id in ids {
-            let result = self
-                .filter_producer_gates
-                .get(&id)
-                .ok_or(DemuxRuntimeError::filter_missing(id))
-                .and_then(|gate| {
-                    gate.take_deferred_callback_orders()
-                        .map_err(|error| DemuxRuntimeError::queue_runtime_error(id, error))
-                });
-            match result {
+        for id in self.ready_deferred_filter_ids() {
+            match self.take_deferred_filter_callbacks(id) {
                 Ok(mut ready) => orders.append(&mut ready),
                 Err(error) => {
                     self.quarantine_filter_runtime(id);
@@ -6388,6 +6429,61 @@ impl DemuxRuntime {
 #[cfg(test)]
 mod record_output_boundary_tests {
     use super::*;
+
+    #[test]
+    fn unrelated_ts_and_delay_poll_do_not_lock_deferred_callback_gates() {
+        for filters in [1, 4, 8] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            for offset in 0..filters {
+                let id = offset + 1;
+                let request = OpenFilterRequest {
+                    open_type: FilterOpenType::TsPes,
+                    buffer_size: 4096,
+                    callback_present: true,
+                };
+                demux
+                    .register_filter(DemuxRuntime::open_filter_runtime_from_request(
+                        id, 1, &request, None,
+                    ))
+                    .unwrap();
+                demux
+                    .configure_filter_runtime(
+                        id,
+                        FilterPipelineConfig {
+                            tpid: Some(301 + offset),
+                            raw: false,
+                            record_index: None,
+                        },
+                    )
+                    .unwrap();
+                demux.start_filter_runtime(id).unwrap();
+            }
+            let mut packet = [0xff; TS_PACKET_SIZE];
+            packet[0] = 0x47;
+            packet[1] = 1;
+            packet[2] = 44; // PID 300, unrelated to every Started PES filter.
+            for index in 0..1000 {
+                packet[3] = 0x10 | (index % 16) as u8;
+                let report = demux.push_ts_packet_from_origin(
+                    &packet,
+                    TsInputOrigin::Frontend {
+                        frontend_generation: 1,
+                    },
+                );
+                assert_eq!(report.accepted_packets, 1);
+                assert!(report.callback_orders.is_empty());
+            }
+            assert!(demux
+                .take_ready_filter_callback_report()
+                .unwrap()
+                .callback_orders
+                .is_empty());
+            assert!(demux
+                .filter_producer_gates
+                .values()
+                .all(|gate| gate.deferred_extractions_for_test() == 0));
+        }
+    }
 
     #[test]
     fn dropped_dvr_cleanup_plan_fail_closes_the_existing_queue_epoch() {

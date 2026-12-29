@@ -460,12 +460,23 @@ fn retry_current_callback_batch(
     }
 }
 
-fn block_failed_start(
+// A failure before Binder invocation is only terminal for a still-current admitted attempt.
+// If a concurrent configure superseded it, replan the ordinary notification instead.
+fn fail_before_callback_call(
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
-    snapshot: &FilterEventDeliverySnapshot,
-) -> Result<(), HalError> {
-    TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter startId配送失敗")?
-        .block_filter_callback_generation(snapshot)
+    mut permit: maleicacid_tuner_hal2_service_runtime::FilterCallbackDeliveryPermit,
+    batch: &mut Vec<FilterEventDeliverySnapshot>,
+    pending: &mut VecDeque<FilterEventDeliverySnapshot>,
+) -> Result<bool, HalError> {
+    let begun =
+        TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback failure authority")?
+            .begin_filter_callback_delivery_call(&mut permit)?;
+    drop(permit);
+    if begun {
+        Ok(false)
+    } else {
+        retry_current_callback_batch(runtime, batch, pending)
+    }
 }
 
 impl FilterEventDispatcher for AidlFilterEventDispatcher {
@@ -485,10 +496,6 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
         let mut failures = FirstErrorCollector::new();
         let mut pending: VecDeque<_> = snapshots.into();
         while let Some(snapshot) = pending.pop_front() {
-            let pending_start_id = match snapshot.event() {
-                FilterEventDelivery::StartId(start_id) => Some(*start_id),
-                _ => None,
-            };
             let handle = AidlObjectHandle::new(
                 AidlObjectKind::Filter,
                 snapshot.object_id(),
@@ -527,20 +534,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     continue;
                 }
             }
-            let context = match self.context.upgrade() {
-                Some(context) => context,
-                None => {
-                    failures.push_error(HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "AIDL service context is not available for filter callback delivery",
-                    ));
-                    if pending_start_id.is_some() {
-                        failures.push_result(block_failed_start(runtime, &batch[0]));
-                    }
-                    failures.push_result(release_undelivered_media(runtime, &batch));
-                    continue;
-                }
-            };
+            let context = self.context.upgrade();
             // 同じFilterのcallback開始を直列化する権限。待機にもBinderにもservice lockを持たない。
             let mut permit =
                 match TunerServiceRuntime::begin_filter_callback_delivery(runtime, &batch[0]) {
@@ -555,42 +549,45 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         continue;
                     }
                     Err(primary) => {
-                        failures.push_result(finish_filter_callback_delivery_failure(
-                            &context,
-                            runtime,
-                            handle,
-                            CallbackDeliveryFailurePhase::RuntimePolicySkip,
-                            primary,
-                        ));
-                        if pending_start_id.is_some() {
-                            failures.push_result(block_failed_start(runtime, &batch[0]));
+                        if let Some(context) = context.as_ref() {
+                            failures.push_result(finish_filter_callback_delivery_failure(
+                                context,
+                                runtime,
+                                handle,
+                                CallbackDeliveryFailurePhase::RuntimePolicySkip,
+                                primary,
+                            ));
+                        } else {
+                            failures.push_error(primary);
                         }
                         failures.push_result(release_undelivered_media(runtime, &batch));
                         continue;
                     }
                 };
-            let callback = match context.filter_callback_for_owner(handle) {
-                Ok(Some(callback)) => callback,
-                Ok(None) => {
-                    let primary = HalError::callback_failed(
-                        "IFilterCallback.onFilterEvent",
-                        "filter callback artifact is not registered",
-                    );
-                    failures.push_result(finish_filter_callback_delivery_failure(
-                        &context,
-                        runtime,
-                        handle,
-                        CallbackDeliveryFailurePhase::CallbackArtifactLookup,
-                        primary,
-                    ));
-                    if pending_start_id.is_some() {
-                        failures.push_result(block_failed_start(runtime, &batch[0]));
-                    }
-                    failures.push_result(release_undelivered_media(runtime, &batch));
-                    continue;
+            let Some(context) = context else {
+                failures.push_error(HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "AIDL service context is not available for filter callback delivery",
+                ));
+                match fail_before_callback_call(runtime, permit, &mut batch, &mut pending) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => failures.push_error(error),
                 }
-                Err(error) => {
-                    let primary = error.into_hal_error("IFilterCallback.onFilterEvent");
+                failures.push_result(release_undelivered_media(runtime, &batch));
+                continue;
+            };
+            let callback = match context.filter_callback_for_owner(handle) {
+                Ok(Some(callback)) => Ok(callback),
+                Ok(None) => Err(HalError::callback_failed(
+                    "IFilterCallback.onFilterEvent",
+                    "filter callback artifact is not registered",
+                )),
+                Err(error) => Err(error.into_hal_error("IFilterCallback.onFilterEvent")),
+            };
+            let callback = match callback {
+                Ok(callback) => callback,
+                Err(primary) => {
                     failures.push_result(finish_filter_callback_delivery_failure(
                         &context,
                         runtime,
@@ -598,8 +595,10 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::CallbackArtifactLookup,
                         primary,
                     ));
-                    if pending_start_id.is_some() {
-                        failures.push_result(block_failed_start(runtime, &batch[0]));
+                    match fail_before_callback_call(runtime, permit, &mut batch, &mut pending) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => failures.push_error(error),
                     }
                     failures.push_result(release_undelivered_media(runtime, &batch));
                     continue;
@@ -607,32 +606,29 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             };
             let mut callback_events = Vec::new();
             let mut callback_status = None;
-            batch.retain(|snapshot| {
-                match event_from_snapshot(snapshot) {
-                    Ok(AidlFilterCallbackDelivery::Event(event)) => callback_events.push(event),
-                    Ok(AidlFilterCallbackDelivery::Status(status)) => {
-                        callback_status = Some(status);
-                    }
-                    Err(primary) => {
-                        failures.push_result(release_undelivered_media(
-                            runtime,
-                            std::slice::from_ref(snapshot),
-                        ));
-                        failures.push_result(finish_filter_callback_delivery_failure(
-                            &context,
-                            runtime,
-                            handle,
-                            CallbackDeliveryFailurePhase::EventConversion,
-                            primary,
-                        ));
-                        if pending_start_id.is_some() {
-                            failures.push_result(block_failed_start(runtime, snapshot));
-                        }
-                        return false;
-                    }
+            let converted = batch.iter().try_for_each(|snapshot| {
+                match event_from_snapshot(snapshot)? {
+                    AidlFilterCallbackDelivery::Event(event) => callback_events.push(event),
+                    AidlFilterCallbackDelivery::Status(status) => callback_status = Some(status),
                 }
-                true
+                Ok(())
             });
+            if let Err(primary) = converted {
+                failures.push_result(finish_filter_callback_delivery_failure(
+                    &context,
+                    runtime,
+                    handle,
+                    CallbackDeliveryFailurePhase::EventConversion,
+                    primary,
+                ));
+                match fail_before_callback_call(runtime, permit, &mut batch, &mut pending) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => failures.push_error(error),
+                }
+                failures.push_result(release_undelivered_media(runtime, &batch));
+                continue;
+            }
             // artifact取得とevent変換の間にflush等が確定しても旧eventを開始しない。
             let ready =
                 TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback開始直前")
@@ -657,9 +653,6 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::RuntimePolicySkip,
                         primary,
                     ));
-                    if pending_start_id.is_some() {
-                        failures.push_result(block_failed_start(runtime, &batch[0]));
-                    }
                     failures.push_result(release_undelivered_media(runtime, &batch));
                     continue;
                 }
@@ -684,9 +677,6 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     CallbackDeliveryFailurePhase::BinderDelivery,
                     primary,
                 ));
-                if pending_start_id.is_some() {
-                    failures.push_result(block_failed_start(runtime, &batch[0]));
-                }
                 continue;
             }
             {
@@ -703,9 +693,6 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::PostDeliveryCommit,
                         error,
                     ));
-                    if pending_start_id.is_some() {
-                        failures.push_result(block_failed_start(runtime, &batch[0]));
-                    }
                 }
             }
         }
