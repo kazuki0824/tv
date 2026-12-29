@@ -129,6 +129,9 @@ jobs:
       - name: 所有境界のcompile_fail試験を実行
         if: matrix.package == 'maleicacid-tuner-hal2-control-host-ci' || matrix.package == 'maleicacid-tuner-hal2-lnb-host-ci' || matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci'
         run: cargo test -p "${{ matrix.package }}" --doc --locked
+      - name: 同一crate内のFrontend発行元制約をコンパイル検査
+        if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci'
+        run: python3 service_runtime/check_frontend_issuer_privacy.py
 
   concurrency-loom:
     runs-on: ubuntu-latest
