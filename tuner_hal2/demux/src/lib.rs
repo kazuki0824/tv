@@ -708,7 +708,7 @@ mod tests {
     fn playback_and_raw_boundaries_invalidate_descendant_pcr_repeat_candidates() {
         let pid = 0x100;
         let dvr_id = 87;
-        // 同じ世代の再送・playback flush・Raw flush・Raw再設定を区別する。
+        // 同じ世代の再送・Playback flush・Raw flush・同一設定の再指定を区別する。
         for depth in [1, 2] {
             for boundary in [0, 1, 2, 3] {
                 let mut demux = DemuxRuntime::new(1, 1);
@@ -778,20 +778,36 @@ mod tests {
                     assert_eq!(clock(&demux, id), None);
                 }
                 match boundary {
-                    1 => demux.flush_dvr_runtime(dvr_id).unwrap(),
-                    2 => demux.flush_filter_runtime(source).unwrap(),
+                    1 => {
+                        let generation = demux.dvr(dvr_id).unwrap().generation();
+                        demux.flush_dvr_runtime(dvr_id).unwrap();
+                        assert_eq!(demux.dvr(dvr_id).unwrap().generation(), generation + 1);
+                    }
+                    2 => {
+                        let generation = demux.filter(source).unwrap().generation();
+                        demux.flush_filter_runtime(source).unwrap();
+                        assert_eq!(demux.filter(source).unwrap().generation(), generation + 1);
+                    }
                     3 => {
+                        let generation = demux.filter(source).unwrap().generation();
                         demux.stop_filter_runtime(source).unwrap();
-                        demux
-                            .configure_filter_runtime(
-                                source,
-                                FilterPipelineConfig {
-                                    tpid: Some(pid),
-                                    raw: true,
-                                    record_index: None,
-                                },
-                            )
-                            .unwrap();
+                        assert_eq!(
+                            demux
+                                .configure_filter_runtime_with_typed_request(
+                                    FilterRuntimeConfigureRequest::new(
+                                        source,
+                                        FilterConfig {
+                                            open_type: FilterOpenType::TsRaw,
+                                            tpid: pid,
+                                            kind: FilterConfigKind::TsRaw,
+                                        },
+                                    )
+                                )
+                                .1
+                                .unwrap(),
+                            FilterConfigureOutcome::Noop
+                        );
+                        assert_eq!(demux.filter(source).unwrap().generation(), generation);
                         demux.start_filter_runtime(source).unwrap();
                     }
                     _ => {}
@@ -800,7 +816,10 @@ mod tests {
                 updated[5] |= 0x80;
                 feed(&mut demux, &updated);
                 assert_eq!(clock(&demux, 73), (boundary != 1).then_some(90_009));
-                assert_eq!(clock(&demux, 74), (boundary == 0).then_some(90_009));
+                assert_eq!(
+                    clock(&demux, 74),
+                    (boundary == 0 || boundary == 3).then_some(90_009)
+                );
                 assert_eq!(clock(&demux, 75), (boundary != 1).then_some(90_009));
                 feed(&mut demux, &pcr_payload_packet(pid as u16, 6, 90_018));
                 for id in [73, 74, 75] {
@@ -5655,34 +5674,13 @@ mod tests {
                                     RECORD_SC_TYPE_NONE,
                                     0,
                                 );
-                                // 初回Raw設定も公開型付き入口を通し、同一設定の再configure対照を正しく作る。
+                                // 初回設定と接続も既存の型付きRaw試験用関数を使用する。
                                 for depth in 0..layers {
                                     let source = 72 - depth;
                                     let sink = if depth == 0 { 74 } else { 73 - depth };
-                                    demux
-                                        .register_filter(open_filter_runtime_with_queue(
-                                            source,
-                                            1,
-                                            FilterOpenType::TsRaw,
-                                            None,
-                                        ))
-                                        .unwrap();
-                                    assert_eq!(
-                                        demux
-                                            .configure_filter_runtime_with_typed_request(
-                                                FilterRuntimeConfigureRequest::new(
-                                                    source,
-                                                    raw_config.clone()
-                                                ),
-                                            )
-                                            .1
-                                            .unwrap(),
-                                        FilterConfigureOutcome::Committed
+                                    connect_raw_source_for_stop_test(
+                                        &mut demux, source, sink, 0x100,
                                     );
-                                    demux.stop_filter_runtime(sink).unwrap();
-                                    demux.set_filter_source_non_null(sink, source).1.unwrap();
-                                    demux.start_filter_runtime(source).unwrap();
-                                    demux.start_filter_runtime(sink).unwrap();
                                 }
                                 if let Some(id) = playback {
                                     start_record_test_playback(&mut demux, id);
@@ -6253,43 +6251,16 @@ mod tests {
         for stop_target in [None, Some(72), Some(74), Some(75)] {
             for playback in [false, true] {
                 for condition in 0..6 {
-                    let mut demux = DemuxRuntime::new(1, 1);
-                    for (id, kind) in [(73, FilterOpenType::TsRaw), (74, FilterOpenType::TsRecord)]
-                    {
-                        demux
-                            .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
-                            .unwrap();
-                        demux
-                            .configure_filter_runtime(
-                                id,
-                                FilterPipelineConfig {
-                                    tpid: Some(0x100),
-                                    raw: kind == FilterOpenType::TsRaw,
-                                    record_index: (id == 74).then_some(RecordIndexSettings {
-                                        ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
-                                        sc_index_type: RECORD_SC_TYPE_NONE,
-                                        sc_index_mask: 0,
-                                    }),
-                                },
-                            )
-                            .unwrap();
-                        demux.start_filter_runtime(id).unwrap();
-                    }
+                    let mut demux = record_index_demux_with_capacity(
+                        Some(FilterOpenType::TsRaw),
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_NONE,
+                        0,
+                        188,
+                    );
                     if stop_target == Some(72) {
                         connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
                     }
-                    demux
-                        .register_dvr(DemuxRuntime::open_dvr_runtime(
-                            75,
-                            1,
-                            DvrKind::Record,
-                            188,
-                            true,
-                        ))
-                        .unwrap();
-                    demux.configure_dvr_runtime(75).unwrap();
-                    demux.attach_dvr_filter(75, 74).unwrap();
-                    demux.start_dvr_runtime(75).unwrap();
                     if playback {
                         start_record_test_playback(&mut demux, 87);
                     }
@@ -8819,18 +8790,8 @@ mod tests {
             );
             connect_raw_source_for_stop_test(&mut demux, 84, 74, 0x100);
             connect_raw_source_for_stop_test(&mut demux, 83, 84, 0x100);
-            let mut pending = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x81, 22];
-            pending.extend_from_slice(&pts_field(90_000));
-            pending.push(0x8e);
-            pending.extend_from_slice(&[0x55; 15]);
-            pending.extend_from_slice(&[0, 0]);
-            let mut next = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
-            next.extend_from_slice(&pts_field(96_006));
-            next.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
-            let packets = [
-                exact_pes_ts(0x100, 4, true, false, &pending),
-                exact_pes_ts(0x100, 5, true, false, &next),
-            ];
+            let [first_packet, second_packet, ..] = delayed_record_index_packets();
+            let packets = [first_packet, second_packet];
             let origin = TsInputOrigin::frontend(1);
             let first = demux.push_ts_packet_from_origin(&packets[0], origin);
             assert!(!first.generated_events.iter().any(|event| matches!(
@@ -8993,23 +8954,7 @@ mod tests {
                 demux
                     .set_filter_delay_hint(74, FilterDelayHint::DataSizeDelayBytes(376))
                     .unwrap();
-                let mut pending = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x81, 22];
-                pending.extend_from_slice(&pts_field(90_000));
-                pending.push(0x8e);
-                pending.extend_from_slice(&[0x55; 15]);
-                pending.extend_from_slice(&[0, 0]);
-                let ordinary_pes = |pts| {
-                    let mut pes = vec![0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5];
-                    pes.extend_from_slice(&pts_field(pts));
-                    pes.extend_from_slice(&[0, 0, 1, 0xb3, 0x55]);
-                    pes
-                };
-                let packets = [
-                    exact_pes_ts(0x100, 4, true, false, &pending),
-                    exact_pes_ts(0x100, 5, true, false, &ordinary_pes(96_006)),
-                    exact_pes_ts(0x100, 6, true, false, &ordinary_pes(102_012)),
-                    exact_pes_ts(0x100, 7, true, false, &ordinary_pes(108_018)),
-                ];
+                let packets = delayed_record_index_packets();
                 let origin = TsInputOrigin::frontend(1);
                 let feed = |demux: &mut DemuxRuntime, packet: &[u8]| -> Vec<_> {
                     demux
@@ -9500,16 +9445,20 @@ mod tests {
                 None,
             ))
             .unwrap();
-        demux
-            .configure_filter_runtime(
-                source,
-                FilterPipelineConfig {
-                    tpid: Some(pid),
-                    raw: true,
-                    record_index: None,
-                },
-            )
-            .unwrap();
+        assert_eq!(
+            demux
+                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                    source,
+                    FilterConfig {
+                        open_type: FilterOpenType::TsRaw,
+                        tpid: pid,
+                        kind: FilterConfigKind::TsRaw,
+                    },
+                ))
+                .1
+                .unwrap(),
+            FilterConfigureOutcome::Committed
+        );
         demux.stop_filter_runtime(sink).unwrap();
         demux.set_filter_source_non_null(sink, source).1.unwrap();
         demux.start_filter_runtime(source).unwrap();
