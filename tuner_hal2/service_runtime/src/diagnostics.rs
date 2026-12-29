@@ -2000,7 +2000,7 @@ mod counter_saturation_tests {
 mod backend_observation_tests {
     use super::*;
     use maleicacid_tuner_hal2_device::{
-        BackendTuneRollbackFailure, BackendTuneRollbackStep, BackendTuneStep,
+        BackendTuneRollbackFailure, BackendTuneRollbackStep, BackendTuneStep, FrontendControlFd,
     };
 
     #[test]
@@ -2009,8 +2009,13 @@ mod backend_observation_tests {
         use maleicacid_tuner_hal2_device::{
             FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendWorkerKind,
         };
-        let mut frontend =
-            FrontendRuntime::new_with_frontend_control_fd(7, FrontendBackendKind::LinuxDvb, None);
+        let mut frontend = FrontendRuntime::new_with_frontend_control_fd(
+            7,
+            FrontendControlFd::new(
+                FrontendBackendKind::LinuxDvb,
+                FrontendDevicePath::new("/dev/dvb/adapter0/frontend0"),
+            ),
+        );
         frontend.fence_for_worker_replacement(1).unwrap();
         frontend
             .install_live_reader_for_fenced_worker_generation(
@@ -2081,7 +2086,13 @@ mod backend_observation_tests {
                 "/dev/dvb/adapter0/frontend0",
             ),
         ] {
-            let mut frontend = FrontendRuntime::new_with_frontend_control_fd(7, backend, None);
+            let mut frontend = FrontendRuntime::new_with_frontend_control_fd(
+                7,
+                FrontendControlFd::new(
+                    backend,
+                    maleicacid_tuner_hal2_common::FrontendDevicePath::new(path),
+                ),
+            );
             let generation = frontend.generation();
             let primary = HalError::IoctlFailed {
                 backend: name,

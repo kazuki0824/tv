@@ -17,8 +17,8 @@ use crate::descrambler_session::{
 use crate::diagnostics::{DescramblerDiagnosticKind, DescramblerDiagnosticRecord};
 use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 use maleicacid_tuner_hal2_common::{
-    FrontendBackendKind, FrontendSystem, HalError, HalInternalKind, HalInvalidArgumentKind,
-    HalInvalidStateKind,
+    FrontendBackendKind, FrontendDevicePath, FrontendSystem, HalError, HalInternalKind,
+    HalInvalidArgumentKind, HalInvalidStateKind,
 };
 pub use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbRuntimeId};
 use maleicacid_tuner_hal2_demux::{
@@ -32,7 +32,7 @@ use maleicacid_tuner_hal2_descrambler::{
     DescrambleFailure, DescrambleOutcome, DescramblerKeySlot, DescramblerKeyToken, DescramblerPid,
     DescramblerPidClaim, PacketPolicyAction,
 };
-use maleicacid_tuner_hal2_device::FrontendRuntime;
+use maleicacid_tuner_hal2_device::{FrontendControlFd, FrontendRuntime};
 use maleicacid_tuner_hal2_lnb::{
     FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseIdentity,
     FixedPowerLeaseRelease, LnbBackendApplyOutcome, LnbElectricalState, LnbFailureRecord,
@@ -612,8 +612,13 @@ impl RuntimeRegistry {
             })
             .and_then(|existing| self.frontend_runtimes.get(&existing.id))
             .map(FrontendRuntime::frontend_control_fd);
-        let runtime =
-            FrontendRuntime::new_with_frontend_control_fd(entry.id.0, entry.backend, control_fd);
+        let control_fd = control_fd.unwrap_or_else(|| {
+            FrontendControlFd::new(
+                entry.backend,
+                FrontendDevicePath::new(entry.device_path.clone()),
+            )
+        });
+        let runtime = FrontendRuntime::new_with_frontend_control_fd(entry.id.0, control_fd);
         self.frontend_runtimes.insert(entry.id, runtime);
         self.frontend_demux_start_in_flight
             .insert(entry.id, Arc::new(AtomicBool::new(false)));

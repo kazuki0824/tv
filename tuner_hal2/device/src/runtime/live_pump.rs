@@ -653,14 +653,17 @@ mod tests {
     #[test]
     fn prepared_active_and_cancelled_progress_follow_real_pump_owner() {
         use crate::runtime::frontend_runtime::FrontendRuntime;
-        use maleicacid_tuner_hal2_common::FrontendBackendKind;
+        use crate::runtime::FrontendControlFd;
+        use maleicacid_tuner_hal2_common::{FrontendBackendKind, FrontendDevicePath};
 
         let prepared = prepare_for_test(Cursor::new(packet(9).to_vec()), VecSink::default());
         let progress = prepared.progress();
         let mut frontend = FrontendRuntime::new_with_frontend_control_fd(
             7,
-            FrontendBackendKind::Px4CharDevice,
-            None,
+            FrontendControlFd::new(
+                FrontendBackendKind::Px4CharDevice,
+                FrontendDevicePath::new("/dev/test-frontend"),
+            ),
         );
         frontend.commit_generation(1).unwrap();
         frontend

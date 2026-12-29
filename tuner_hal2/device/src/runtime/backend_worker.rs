@@ -39,15 +39,13 @@ use crate::runtime::{FrontendSignalState, FrontendWorkerContext};
 /// 電圧・leaseの正本はservice runtimeのLnbRegistryにあり、ここではFDの寿命と
 /// 当該FDのioctl成功を物理適用の証跡として使用できるかだけを管理する。
 #[derive(Clone, Debug)]
-pub struct FrontendControlFd(Arc<PoisonTrackedMutex<FrontendControlFdState>>);
+pub struct FrontendControlFd(Arc<FrontendControlFdInner>);
 
-impl Default for FrontendControlFd {
-    fn default() -> Self {
-        Self(Arc::new(PoisonTrackedMutex::new(
-            FrontendControlFdState::default(),
-            RuntimeLockKind::FrontendControlFd,
-        )))
-    }
+#[derive(Debug)]
+struct FrontendControlFdInner {
+    backend: FrontendBackendKind,
+    device_path: FrontendDevicePath,
+    state: PoisonTrackedMutex<FrontendControlFdState>,
 }
 
 #[derive(Debug, Default)]
@@ -97,14 +95,53 @@ impl PartialEq for FrontendControlFd {
 impl Eq for FrontendControlFd {}
 
 impl FrontendControlFd {
+    /// 同じbackend・control nodeを使う論理FrontendだけがこのFDを共有する。
+    pub fn new(backend: FrontendBackendKind, device_path: FrontendDevicePath) -> Self {
+        Self(Arc::new(FrontendControlFdInner {
+            backend,
+            device_path,
+            state: PoisonTrackedMutex::new(
+                FrontendControlFdState::default(),
+                RuntimeLockKind::FrontendControlFd,
+            ),
+        }))
+    }
+
+    pub(super) fn backend(&self) -> FrontendBackendKind {
+        self.0.backend
+    }
+
+    fn validate_identity(
+        &self,
+        backend: FrontendBackendKind,
+        path: &FrontendDevicePath,
+    ) -> Result<(), HalError> {
+        if self.0.backend == backend && &self.0.device_path == path {
+            return Ok(());
+        }
+        Err(HalError::internal(
+            HalInternalKind::InvariantViolation,
+            format!(
+                "frontend control FDのbackend/nodeが一致しません: bound={}/{} requested={}/{}",
+                self.0.backend.as_hint(),
+                self.0.device_path.display(),
+                backend.as_hint(),
+                path.display()
+            ),
+        ))
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, FrontendControlFdState>, HalError> {
-        self.0.lock().map_err(HalError::LockPoisoned)
+        self.0.state.lock().map_err(HalError::LockPoisoned)
     }
 
     fn open_worker(
         &self,
+        backend: FrontendBackendKind,
+        path: &FrontendDevicePath,
         open: impl FnOnce() -> Result<File, HalError>,
     ) -> Result<Arc<BackendSessionFile>, HalError> {
+        self.validate_identity(backend, path)?;
         let mut state = self.lock()?;
         if state.worker.upgrade().is_some() {
             return Err(HalError::internal(
@@ -124,7 +161,7 @@ impl FrontendControlFd {
         &self,
         open: impl FnOnce() -> Result<File, HalError>,
     ) -> Result<impl core::fmt::Debug, HalError> {
-        self.open_worker(open)
+        self.open_worker(self.0.backend, &self.0.device_path, open)
     }
 
     /// host試験で最初の物理給電成功だけを置き換え、正規のFD保持を検証する。
@@ -132,6 +169,7 @@ impl FrontendControlFd {
     pub fn retain_dvb_power_for_test(&self, file: File) -> FrontendBackendLnbApplyOutcome {
         self.apply_voltage(
             FrontendBackendKind::LinuxDvb,
+            &self.0.device_path,
             FrontendLnbVoltage::Voltage15V,
             || Ok(file),
             |_| Ok(()),
@@ -143,6 +181,7 @@ impl FrontendControlFd {
         // 機器I/Oの完了を待たない。強参照は取得せず、最後のFDをここで閉じない。
         Ok(self
             .0
+            .state
             .try_lock()
             .map_err(HalError::LockPoisoned)?
             .map_or(true, |state| state.worker.strong_count() != 0))
@@ -162,10 +201,14 @@ impl FrontendControlFd {
     fn apply_voltage(
         &self,
         backend: FrontendBackendKind,
+        path: &FrontendDevicePath,
         voltage: FrontendLnbVoltage,
         open: impl FnOnce() -> Result<File, HalError>,
         apply: impl FnOnce(&File) -> Result<(), HalError>,
     ) -> FrontendBackendLnbApplyOutcome {
+        if let Err(error) = self.validate_identity(backend, path) {
+            return FrontendBackendLnbApplyOutcome::Rejected(error);
+        }
         let file = match self.lock().and_then(|mut state| state.open(open)) {
             Ok(file) => file,
             Err(error) => return FrontendBackendLnbApplyOutcome::Rejected(error),
@@ -333,7 +376,8 @@ impl FrontendBackendSession {
         control: &FrontendControlFd,
         file: File,
     ) -> Result<Self, HalError> {
-        let path = FrontendDevicePath::new("/dev/test-frontend");
+        let path = control.0.device_path.clone();
+        let file = control.open_worker(backend, &path, || Ok(file))?;
         let kind = match backend {
             FrontendBackendKind::LinuxDvb => FrontendBackendSessionKind::Dvb {
                 frontend_path: path,
@@ -344,7 +388,7 @@ impl FrontendBackendSession {
         };
         Ok(Self {
             kind,
-            file: control.open_worker(|| Ok(file))?,
+            file,
             initial_signal_state: FrontendSignalState::NoSignal,
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             px4_channel_apply_result: None,
@@ -1185,6 +1229,7 @@ pub fn apply_frontend_backend_lnb_voltage_classified(
         }
         return plan.control_fd.apply_voltage(
             plan.backend,
+            &plan.device_path,
             plan.voltage,
             || open_rw(&plan.device_path),
             |file| {
@@ -1202,6 +1247,7 @@ pub fn apply_frontend_backend_lnb_voltage_classified(
     };
     plan.control_fd.apply_voltage(
         plan.backend,
+        &plan.device_path,
         plan.voltage,
         || open_rw(&plan.device_path),
         |file| {
@@ -1298,7 +1344,9 @@ impl FrontendBackendTuneExecutor {
         previous_request: Option<FrontendTuneRequest>,
     ) -> Result<Self, HalError> {
         let file = match &plan.control_fd {
-            Some(control_fd) => control_fd.open_worker(|| open_rw(&plan.device_path))?,
+            Some(control_fd) => control_fd.open_worker(plan.backend, &plan.device_path, || {
+                open_rw(&plan.device_path)
+            })?,
             None => Arc::new(BackendSessionFile::from(open_rw(&plan.device_path)?)),
         };
         let kind = match plan.backend {
@@ -1787,7 +1835,7 @@ mod tests {
     use maleicacid_tuner_hal2_common::{FrontendStreamIdKind, FrontendSystem};
     use std::thread;
 
-    fn fresh_tune_executor(backend: FrontendBackendKind) -> FrontendBackendTuneExecutor {
+    fn fresh_tune_plan(backend: FrontendBackendKind) -> FrontendBackendTunePlan {
         let request = FrontendTuneRequest {
             system: FrontendSystem::IsdbT,
             frequency: 473_142_857,
@@ -1799,19 +1847,25 @@ mod tests {
             isdbt_layer_settings: Vec::new(),
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
-        let plan = FrontendBackendTunePlan::new(
+        FrontendBackendTunePlan::new(
             10,
             1,
             backend,
             FrontendDevicePath::new("/dev/null"),
             request,
-        );
-        FrontendBackendTuneExecutor::open(plan, None).unwrap()
+        )
+    }
+
+    fn fresh_tune_executor(backend: FrontendBackendKind) -> FrontendBackendTuneExecutor {
+        FrontendBackendTuneExecutor::open(fresh_tune_plan(backend), None).unwrap()
     }
 
     #[test]
     fn frontend_control_fd_poison_keeps_typed_identity_and_count() {
-        let control = FrontendControlFd::default();
+        let control = FrontendControlFd::new(
+            FrontendBackendKind::Px4CharDevice,
+            FrontendDevicePath::new("/dev/null"),
+        );
         let _ = std::panic::catch_unwind(|| {
             let _guard = control.lock().unwrap();
             panic!("inject control FD poison");
@@ -1821,6 +1875,7 @@ mod tests {
             if p.lock == RuntimeLockKind::FrontendControlFd && p.poison_count == 1));
         let outcome = control.apply_voltage(
             FrontendBackendKind::Px4CharDevice,
+            &FrontendDevicePath::new("/dev/null"),
             FrontendLnbVoltage::Voltage15V,
             || panic!("poisoned FD must not open"),
             |_| panic!("poisoned FD must not apply"),
@@ -1830,19 +1885,153 @@ mod tests {
             if p.lock == RuntimeLockKind::FrontendControlFd && p.poison_count == 2)
         );
         assert!(matches!(
-            control.open_worker(|| panic!("poisoned FD must not open")),
+            control.open_worker(FrontendBackendKind::Px4CharDevice, &FrontendDevicePath::new("/dev/null"), || panic!("poisoned FD must not open")),
             Err(HalError::LockPoisoned(p))
                 if p.lock == RuntimeLockKind::FrontendControlFd && p.poison_count == 3
         ));
     }
 
     #[test]
+    fn shared_control_fd_rejects_mismatched_backend_or_node_before_io() {
+        let path = FrontendDevicePath::new("/dev/null");
+        // /dev/nullはディレクトリでないため、存在しない別nodeを確実に指定できる。
+        let missing = FrontendDevicePath::new("/dev/null/other-frontend");
+        for backend in [
+            FrontendBackendKind::LinuxDvb,
+            FrontendBackendKind::Px4CharDevice,
+        ] {
+            let other_backend = if backend == FrontendBackendKind::LinuxDvb {
+                FrontendBackendKind::Px4CharDevice
+            } else {
+                FrontendBackendKind::LinuxDvb
+            };
+            for worker_first in [false, true] {
+                let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
+                let plan = |id, backend, path, voltage| {
+                    FrontendBackendLnbApplyPlan::new(id, backend, path, voltage, control.clone())
+                };
+                // 未openの時点から別backend/nodeに所有先を変えられない。
+                assert!(matches!(
+                    apply_frontend_backend_lnb_voltage_classified(&plan(
+                        1,
+                        backend,
+                        missing.clone(),
+                        FrontendLnbVoltage::Voltage15V
+                    )),
+                    FrontendBackendLnbApplyOutcome::Rejected(HalError::Internal {
+                        kind: HalInternalKind::InvariantViolation,
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    apply_frontend_backend_lnb_voltage_classified(&plan(
+                        2,
+                        other_backend,
+                        path.clone(),
+                        FrontendLnbVoltage::Voltage15V
+                    )),
+                    FrontendBackendLnbApplyOutcome::Rejected(HalError::Internal {
+                        kind: HalInternalKind::InvariantViolation,
+                        ..
+                    })
+                ));
+                for (wrong_backend, wrong_path) in
+                    [(backend, missing.clone()), (other_backend, path.clone())]
+                {
+                    let mut tune = fresh_tune_plan(wrong_backend)
+                        .with_frontend_control_fd(Some(control.clone()));
+                    tune.device_path = wrong_path;
+                    assert!(matches!(
+                        FrontendBackendTuneExecutor::open(tune, None),
+                        Err(HalError::Internal {
+                            kind: HalInternalKind::InvariantViolation,
+                            ..
+                        })
+                    ));
+                }
+                assert!(control.lock().unwrap().file.upgrade().is_none());
+                let worker = if worker_first {
+                    let tune =
+                        fresh_tune_plan(backend).with_frontend_control_fd(Some(control.clone()));
+                    Some(FrontendBackendTuneExecutor::open(tune, None).unwrap())
+                } else {
+                    None
+                };
+                // 実際の/dev/nullへの物理ioctlは失敗し、同じFDが結果不明として保持される。
+                assert!(matches!(
+                    apply_frontend_backend_lnb_voltage_classified(&plan(
+                        1,
+                        backend,
+                        path.clone(),
+                        FrontendLnbVoltage::Voltage15V
+                    )),
+                    FrontendBackendLnbApplyOutcome::Indeterminate(HalError::IoctlFailed { .. })
+                ));
+                let retained = control.lock().unwrap().file.upgrade().unwrap();
+                for (wrong_backend, wrong_path) in
+                    [(backend, missing.clone()), (other_backend, path.clone())]
+                {
+                    assert!(matches!(
+                        apply_frontend_backend_lnb_voltage_classified(&plan(
+                            2,
+                            wrong_backend,
+                            wrong_path.clone(),
+                            FrontendLnbVoltage::None
+                        )),
+                        FrontendBackendLnbApplyOutcome::Rejected(HalError::Internal {
+                            kind: HalInternalKind::InvariantViolation,
+                            ..
+                        })
+                    ));
+                    let mut tune = fresh_tune_plan(wrong_backend)
+                        .with_frontend_control_fd(Some(control.clone()));
+                    tune.device_path = wrong_path;
+                    // 給電だけがFDを保持する場合も、選局入口は同じ所有先を検査する。
+                    assert!(matches!(
+                        FrontendBackendTuneExecutor::open(tune, None),
+                        Err(HalError::Internal {
+                            kind: HalInternalKind::InvariantViolation,
+                            ..
+                        })
+                    ));
+                    assert!(Arc::ptr_eq(
+                        &retained,
+                        control.lock().unwrap().retained_power.as_ref().unwrap()
+                    ));
+                }
+                // 同じbackend/nodeの別論理IDは引き続き同じFDで物理操作できる。
+                assert!(matches!(
+                    apply_frontend_backend_lnb_voltage_classified(&plan(
+                        2,
+                        backend,
+                        path.clone(),
+                        FrontendLnbVoltage::None
+                    )),
+                    FrontendBackendLnbApplyOutcome::Indeterminate(HalError::IoctlFailed { .. })
+                ));
+                drop(worker);
+                let tune = fresh_tune_plan(backend).with_frontend_control_fd(Some(control.clone()));
+                let session = FrontendBackendTuneExecutor::open(tune, None)
+                    .unwrap()
+                    .into_session()
+                    .unwrap();
+                assert_eq!(session.file.as_raw_fd(), retained.as_raw_fd());
+                session.close().unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn dvb_device_plan_always_applies_voltage_even_with_retained_fd() {
-        let control = FrontendControlFd::default();
+        let control = FrontendControlFd::new(
+            FrontendBackendKind::LinuxDvb,
+            FrontendDevicePath::new("/dev/null"),
+        );
         let voltage = FrontendLnbVoltage::Voltage15V;
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::LinuxDvb,
+                &FrontendDevicePath::new("/dev/null"),
                 voltage,
                 || Ok(File::open("/dev/null").unwrap()),
                 |_| Ok(()),
@@ -1871,6 +2060,7 @@ mod tests {
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::LinuxDvb,
+                &FrontendDevicePath::new("/dev/null"),
                 FrontendLnbVoltage::None,
                 || panic!("same canonical FD"),
                 |_| Ok(()),
@@ -1882,12 +2072,16 @@ mod tests {
 
     #[test]
     fn dvb_power_control_fd_survives_idle_to_tune_and_replacement() {
-        let control = FrontendControlFd::default();
+        let control = FrontendControlFd::new(
+            FrontendBackendKind::LinuxDvb,
+            FrontendDevicePath::new("/dev/null"),
+        );
         let mut opened = None;
         let mut writes = 0;
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::LinuxDvb,
+                &FrontendDevicePath::new("/dev/null"),
                 FrontendLnbVoltage::Voltage15V,
                 || Ok(File::open("/dev/null").unwrap()),
                 |file| {
@@ -1919,6 +2113,7 @@ mod tests {
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::LinuxDvb,
+                &FrontendDevicePath::new("/dev/null"),
                 FrontendLnbVoltage::None,
                 || panic!("retained DVB FD disappeared"),
                 |file| {
@@ -1935,7 +2130,10 @@ mod tests {
 
     #[test]
     fn px4_lnb_ioctl_failure_keeps_worker_control_fd_for_retry() {
-        let control = FrontendControlFd::default();
+        let control = FrontendControlFd::new(
+            FrontendBackendKind::Px4CharDevice,
+            FrontendDevicePath::new("/dev/null"),
+        );
         let mut plan = fresh_tune_executor(FrontendBackendKind::Px4CharDevice).plan;
         plan = plan.with_frontend_control_fd(Some(control.clone()));
         let executor = FrontendBackendTuneExecutor::open(plan.clone(), None).unwrap();
@@ -1963,7 +2161,10 @@ mod tests {
     fn px4_off_retry_does_not_accept_driver_noop_after_gpio_failure() {
         // pinned px4_device.cの最後のOFFはGPIO失敗時も端子フラグとカウントを更新する。
         // 初回のGPIO書込み自体は失敗、次回ioctlは同値判定で成功する。
-        let control = FrontendControlFd::default();
+        let control = FrontendControlFd::new(
+            FrontendBackendKind::Px4CharDevice,
+            FrontendDevicePath::new("/dev/null"),
+        );
         let mut fd = None;
         let mut driver_enabled = false;
         let mut gpio_writes = 0;
@@ -1976,6 +2177,7 @@ mod tests {
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::Px4CharDevice,
+                &FrontendDevicePath::new("/dev/null"),
                 FrontendLnbVoltage::Voltage15V,
                 || Ok(File::open("/dev/null").unwrap()),
                 |file| {
@@ -1991,6 +2193,7 @@ mod tests {
             assert_eq!(
                 control.apply_voltage(
                     FrontendBackendKind::Px4CharDevice,
+                    &FrontendDevicePath::new("/dev/null"),
                     FrontendLnbVoltage::None,
                     || panic!("OFF retry must not reopen the powered device"),
                     |file| {
@@ -2015,12 +2218,16 @@ mod tests {
     // PX4固有条件を持ち込まず、I/O成功なら従来通り確定・FD解放する。
     #[test]
     fn dvb_off_retry_can_confirm_new_apply() {
-        let control = FrontendControlFd::default();
+        let control = FrontendControlFd::new(
+            FrontendBackendKind::LinuxDvb,
+            FrontendDevicePath::new("/dev/null"),
+        );
         let mut writes = 0;
         for succeed in [false, true] {
             assert_eq!(
                 control.apply_voltage(
                     FrontendBackendKind::LinuxDvb,
+                    &FrontendDevicePath::new("/dev/null"),
                     FrontendLnbVoltage::None,
                     || Ok(File::open("/dev/null").unwrap()),
                     |_| {
@@ -2048,11 +2255,15 @@ mod tests {
 
     #[test]
     fn px4_fixed_voltage_owns_same_fd_through_worker_replacement_and_off() {
-        let control = FrontendControlFd::default();
+        let control = FrontendControlFd::new(
+            FrontendBackendKind::Px4CharDevice,
+            FrontendDevicePath::new("/dev/null"),
+        );
         let mut opened = None;
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::Px4CharDevice,
+                &FrontendDevicePath::new("/dev/null"),
                 FrontendLnbVoltage::Voltage15V,
                 || Ok(File::open("/dev/null").unwrap()),
                 |file| {
@@ -2082,6 +2293,7 @@ mod tests {
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::Px4CharDevice,
+                &FrontendDevicePath::new("/dev/null"),
                 FrontendLnbVoltage::None,
                 || panic!("off open"),
                 |file| {
@@ -2096,15 +2308,23 @@ mod tests {
 
     #[test]
     fn px4_public_voltage_uses_active_worker_and_preserves_it_on_off() {
-        let control = FrontendControlFd::default();
+        let control = FrontendControlFd::new(
+            FrontendBackendKind::Px4CharDevice,
+            FrontendDevicePath::new("/dev/null"),
+        );
         let worker = control
-            .open_worker(|| Ok(File::open("/dev/null").unwrap()))
+            .open_worker(
+                FrontendBackendKind::Px4CharDevice,
+                &FrontendDevicePath::new("/dev/null"),
+                || Ok(File::open("/dev/null").unwrap()),
+            )
             .unwrap();
         let mut observed = Vec::new();
         for voltage in [FrontendLnbVoltage::Voltage15V, FrontendLnbVoltage::None] {
             assert_eq!(
                 control.apply_voltage(
                     FrontendBackendKind::Px4CharDevice,
+                    &FrontendDevicePath::new("/dev/null"),
                     voltage,
                     || panic!("second open"),
                     |file| {
@@ -2117,18 +2337,28 @@ mod tests {
         }
         assert_eq!(observed, vec![worker.as_raw_fd(); 2]);
         assert!(control.lock().unwrap().retained_power.is_none());
-        assert!(control.open_worker(|| panic!("concurrent open")).is_err());
+        assert!(control
+            .open_worker(
+                FrontendBackendKind::Px4CharDevice,
+                &FrontendDevicePath::new("/dev/null"),
+                || panic!("concurrent open")
+            )
+            .is_err());
         drop(worker);
         assert!(control.lock().unwrap().file.upgrade().is_none());
     }
 
     #[test]
     fn px4_voltage_failures_retain_actual_fd_only_when_apply_is_indeterminate() {
-        let control = FrontendControlFd::default();
+        let control = FrontendControlFd::new(
+            FrontendBackendKind::Px4CharDevice,
+            FrontendDevicePath::new("/dev/null"),
+        );
         let error = HalError::Unsupported("test physical operation failed");
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::Px4CharDevice,
+                &FrontendDevicePath::new("/dev/null"),
                 FrontendLnbVoltage::Voltage15V,
                 || Err(error.clone()),
                 |_| panic!("cannot apply without FD")
@@ -2141,6 +2371,7 @@ mod tests {
             assert_eq!(
                 control.apply_voltage(
                     FrontendBackendKind::Px4CharDevice,
+                    &FrontendDevicePath::new("/dev/null"),
                     voltage,
                     || Ok(File::open("/dev/null").unwrap()),
                     |file| {
@@ -2158,6 +2389,7 @@ mod tests {
         assert_eq!(
             control.apply_voltage(
                 FrontendBackendKind::Px4CharDevice,
+                &FrontendDevicePath::new("/dev/null"),
                 FrontendLnbVoltage::None,
                 || panic!("cleanup retry open"),
                 |file| {
@@ -2537,7 +2769,7 @@ mod tests {
             FrontendBackendKind::LinuxDvb,
             FrontendBackendKind::Px4CharDevice,
         ] {
-            let control = FrontendControlFd::default();
+            let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
             let session = FrontendBackendSession::open_session_for_test(
                 backend,
                 &control,
@@ -2561,14 +2793,18 @@ mod tests {
             session.close().unwrap();
             assert!(control.has_active_worker().unwrap());
             assert!(control
-                .open_worker(|| panic!("reader retains original open"))
+                .open_worker(backend, &FrontendDevicePath::new("/dev/null"), || panic!(
+                    "reader retains original open"
+                ))
                 .is_err());
             // DVBはcontrol FD(/dev/null)でなく独立したDVR FD(/dev/zero)を読む。
             assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), expected);
             drop(reader);
             assert!(!control.has_active_worker().unwrap());
             assert!(control
-                .open_worker(|| Ok(File::open("/dev/null").unwrap()))
+                .open_worker(backend, &FrontendDevicePath::new("/dev/null"), || Ok(
+                    File::open("/dev/null").unwrap()
+                ))
                 .is_ok());
         }
     }
