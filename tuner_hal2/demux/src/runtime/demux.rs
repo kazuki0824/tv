@@ -5079,7 +5079,7 @@ impl DemuxRuntime {
         );
         let downstream = self
             .pipeline
-            .plan_and_assemble_ts_packet_report_after_preflight(
+            .plan_and_assemble_selected_ts_packet_report_after_preflight(
                 validated,
                 origin,
                 &delivery_filters,
@@ -6422,35 +6422,44 @@ impl DemuxRuntime {
 mod record_output_boundary_tests {
     use super::*;
 
+    fn register_started_ts_filter(
+        demux: &mut DemuxRuntime,
+        id: i32,
+        open_type: FilterOpenType,
+        pid: i32,
+    ) {
+        demux
+            .register_filter(DemuxRuntime::open_filter_runtime_from_request(
+                id,
+                1,
+                &OpenFilterRequest {
+                    open_type,
+                    buffer_size: 4096,
+                    callback_present: true,
+                },
+                None,
+            ))
+            .unwrap();
+        demux
+            .configure_filter_runtime(
+                id,
+                FilterPipelineConfig {
+                    tpid: Some(pid),
+                    raw: false,
+                    record_index: None,
+                },
+            )
+            .unwrap();
+        demux.start_filter_runtime(id).unwrap();
+    }
+
     #[test]
     fn unrelated_ts_prepares_each_filter_view_only_once() {
         for open_type in [FilterOpenType::TsSection, FilterOpenType::TsPcr] {
             for count in [1, 8] {
                 let mut demux = DemuxRuntime::new(1, 1);
                 for id in 1..=count {
-                    demux
-                        .register_filter(DemuxRuntime::open_filter_runtime_from_request(
-                            id,
-                            1,
-                            &OpenFilterRequest {
-                                open_type,
-                                buffer_size: 4096,
-                                callback_present: true,
-                            },
-                            None,
-                        ))
-                        .unwrap();
-                    demux
-                        .configure_filter_runtime(
-                            id,
-                            FilterPipelineConfig {
-                                tpid: Some(0x14),
-                                raw: false,
-                                record_index: None,
-                            },
-                        )
-                        .unwrap();
-                    demux.start_filter_runtime(id).unwrap();
+                    register_started_ts_filter(&mut demux, id, open_type, 0x14);
                 }
                 let _ = FilterRuntime::take_pipeline_view_calls_for_test();
                 let mut packet = [0xff; TS_PACKET_SIZE];
@@ -6478,28 +6487,12 @@ mod record_output_boundary_tests {
         for filters in [1, 4, 8] {
             let mut demux = DemuxRuntime::new(1, 1);
             for offset in 0..filters {
-                let id = offset + 1;
-                let request = OpenFilterRequest {
-                    open_type: FilterOpenType::TsPes,
-                    buffer_size: 4096,
-                    callback_present: true,
-                };
-                demux
-                    .register_filter(DemuxRuntime::open_filter_runtime_from_request(
-                        id, 1, &request, None,
-                    ))
-                    .unwrap();
-                demux
-                    .configure_filter_runtime(
-                        id,
-                        FilterPipelineConfig {
-                            tpid: Some(301 + offset),
-                            raw: false,
-                            record_index: None,
-                        },
-                    )
-                    .unwrap();
-                demux.start_filter_runtime(id).unwrap();
+                register_started_ts_filter(
+                    &mut demux,
+                    offset + 1,
+                    FilterOpenType::TsPes,
+                    301 + offset,
+                );
             }
             let mut packet = [0xff; TS_PACKET_SIZE];
             packet[0] = 0x47;

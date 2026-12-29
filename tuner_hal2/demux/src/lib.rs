@@ -504,6 +504,86 @@ mod tests {
     }
 
     #[test]
+    fn ts_delivery_matches_each_filter_once_and_preserves_payload_and_clock() {
+        use crate::packet_pipeline::PipelineFilterView;
+
+        let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for (kind, count, pid, bytes) in [
+            (FilterOpenType::TsSection, 8, 0x14, tdt.as_slice()),
+            (FilterOpenType::TsPes, 1, 0x100, pes.as_slice()),
+            (FilterOpenType::TsPcr, 4, 0x100, &[][..]),
+        ] {
+            for origin in [
+                TsInputOrigin::frontend(1),
+                TsInputOrigin::playback_dvr(90, 1, 1),
+            ] {
+                for matched in [true, false] {
+                    for payload in [true, false] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        for id in 1..=count {
+                            demux
+                                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                                .unwrap();
+                            demux
+                                .configure_filter_runtime(
+                                    id,
+                                    FilterPipelineConfig {
+                                        tpid: Some(pid),
+                                        raw: false,
+                                        record_index: None,
+                                    },
+                                )
+                                .unwrap();
+                            demux.start_filter_runtime(id).unwrap();
+                        }
+                        let packet_pid = if matched { pid } else { pid + 1 } as u16;
+                        let data = if kind == FilterOpenType::TsSection {
+                            [&[0], bytes].concat()
+                        } else {
+                            bytes.to_vec()
+                        };
+                        let _ = PipelineFilterView::take_packet_match_calls_for_test();
+                        for cc in 0..16 {
+                            let base = 90_000 + u64::from(cc) * 90;
+                            let packet = if !payload {
+                                pcr_packet(packet_pid, 0, base)
+                            } else if kind == FilterOpenType::TsPcr {
+                                pcr_payload_packet(packet_pid, cc, base)
+                            } else {
+                                exact_pes_ts(packet_pid, cc, true, false, &data)
+                            };
+                            assert_eq!(
+                                demux
+                                    .push_ts_packet_from_origin(&packet, origin)
+                                    .accepted_packets,
+                                1
+                            );
+                            for id in 1..=count {
+                                if kind == FilterOpenType::TsPcr {
+                                    assert_eq!(
+                                        demux
+                                            .pcr_anchor_observation_for_test(id)
+                                            .map(|anchor| anchor.0),
+                                        matched.then_some(base)
+                                    );
+                                } else {
+                                    assert_eq!(
+                                        demux.read_filter_fmq_bytes_for_test(id).unwrap(),
+                                        if matched && payload { bytes } else { &[][..] }
+                                    );
+                                }
+                            }
+                        }
+                        assert_eq!(PipelineFilterView::take_packet_match_calls_for_test(), count as usize * 16,
+                            "kind={kind:?}, matched={matched}, payload={payload}, origin={origin:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pcr_updated_duplicate_observes_clock_without_second_payload_delivery() {
         let pid = 0x100;
         let origin = TsInputOrigin::frontend(1);

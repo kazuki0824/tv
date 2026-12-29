@@ -954,7 +954,17 @@ pub struct PipelineFilterView {
     pub wants_record_index: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PACKET_MATCH_CALLS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl PipelineFilterView {
+    #[cfg(test)]
+    pub(crate) fn take_packet_match_calls_for_test() -> usize {
+        PACKET_MATCH_CALLS_FOR_TEST.with(|count| count.replace(0))
+    }
+
     pub(crate) fn accepts_packet_pid_from_origin(
         self,
         pid: PacketPid,
@@ -968,6 +978,8 @@ impl PipelineFilterView {
         pid: PacketPid,
         origin: crate::TsInputOrigin,
     ) -> bool {
+        #[cfg(test)]
+        PACKET_MATCH_CALLS_FOR_TEST.with(|count| count.set(count.get() + 1));
         if !pid.matches_config_tpid(self.tpid) {
             return false;
         }
@@ -1225,18 +1237,9 @@ impl PacketPipeline {
         Self::validate_packet(packet).ok()
     }
 
-    pub(crate) fn plan_packet_delivery(
-        &self,
-        pid: PacketPid,
-        origin: crate::TsInputOrigin,
-        filters: &[PipelineFilterView],
-    ) -> Vec<PipelineDeliveryAction> {
+    fn plan_packet_delivery(&self, filters: &[PipelineFilterView]) -> Vec<PipelineDeliveryAction> {
         let mut actions = Vec::new();
-        for filter in filters
-            .iter()
-            .copied()
-            .filter(|filter| filter.accepts_packet_pid_from_origin(pid, origin))
-        {
+        for filter in filters {
             match filter.open_kind {
                 PipelineOpenKind::Raw => actions.push(PipelineDeliveryAction::RawPacket {
                     filter_id: filter.filter_id,
@@ -1257,38 +1260,22 @@ impl PacketPipeline {
         actions
     }
 
-    pub(crate) fn plan_section_filters(
-        &self,
-        pid: PacketPid,
-        origin: crate::TsInputOrigin,
-        filters: &[PipelineFilterView],
-    ) -> Vec<i32> {
+    fn plan_section_filters(&self, filters: &[PipelineFilterView]) -> Vec<i32> {
         filters
             .iter()
-            .copied()
-            .filter(|filter| {
-                filter.accepts_packet_pid_from_origin(pid, origin)
-                    && filter.open_kind == PipelineOpenKind::Section
-            })
+            .filter(|filter| filter.open_kind == PipelineOpenKind::Section)
             .map(|filter| filter.filter_id)
             .collect()
     }
 
-    pub(crate) fn plan_pes_actions(
-        &self,
-        pid: PacketPid,
-        origin: crate::TsInputOrigin,
-        filters: &[PipelineFilterView],
-    ) -> Vec<PipelineDeliveryAction> {
+    fn plan_pes_actions(&self, filters: &[PipelineFilterView]) -> Vec<PipelineDeliveryAction> {
         filters
             .iter()
-            .copied()
             .filter(|filter| {
-                filter.accepts_packet_pid_from_origin(pid, origin)
-                    && matches!(
-                        filter.open_kind,
-                        PipelineOpenKind::Pes | PipelineOpenKind::Av
-                    )
+                matches!(
+                    filter.open_kind,
+                    PipelineOpenKind::Pes | PipelineOpenKind::Av
+                )
             })
             .map(|filter| match filter.open_kind {
                 PipelineOpenKind::Av => PipelineDeliveryAction::AvPayload {
@@ -1301,10 +1288,10 @@ impl PacketPipeline {
             .collect()
     }
 
-    pub(crate) fn plan_ts_packet_report(
+    // 入力元・PID・開始状態を照合済みのFilterだけを配送種別ごとに振り分ける。
+    fn plan_selected_ts_packet_report(
         &self,
         packet: &ValidatedTsPacket<'_>,
-        origin: crate::TsInputOrigin,
         filters: &[PipelineFilterView],
     ) -> PipelineReport {
         let view = packet.view();
@@ -1315,10 +1302,10 @@ impl PacketPipeline {
         };
         report
             .delivery_actions
-            .extend(self.plan_packet_delivery(pid, origin, filters));
+            .extend(self.plan_packet_delivery(filters));
         if view.payload.is_some() {
-            let section_filter_ids = self.plan_section_filters(pid, origin, filters);
-            let pes_actions = self.plan_pes_actions(pid, origin, filters);
+            let section_filter_ids = self.plan_section_filters(filters);
+            let pes_actions = self.plan_pes_actions(filters);
             if view.transport_error_indicator {
                 // TEI付きpacketはrecord/raw TSへは届かせるが、破損payloadを
                 // section/PES/AV assembly へ入れない。TEI診断はpreflight側で出す。
@@ -1380,7 +1367,7 @@ impl PacketPipeline {
         }
         report
     }
-    pub(crate) fn plan_and_assemble_ts_packet_report_after_preflight(
+    pub(crate) fn plan_and_assemble_selected_ts_packet_report_after_preflight(
         &mut self,
         packet: &ValidatedTsPacket<'_>,
         origin: crate::TsInputOrigin,
@@ -1390,7 +1377,7 @@ impl PacketPipeline {
     ) -> PipelineReport {
         let view = packet.view();
         let pid = packet.pid();
-        let mut report = self.plan_ts_packet_report(packet, origin, filters);
+        let mut report = self.plan_selected_ts_packet_report(packet, filters);
         let preflight_tei = preflight_suppression_reasons.iter().any(|reason| {
             matches!(
                 reason,
@@ -2114,7 +2101,46 @@ pub struct PipelineResetReport {
 mod test_support {
     use super::*;
 
+    fn selected_filters(
+        packet: &ValidatedTsPacket<'_>,
+        origin: crate::TsInputOrigin,
+        filters: &[PipelineFilterView],
+    ) -> Vec<PipelineFilterView> {
+        filters
+            .iter()
+            .copied()
+            .filter(|filter| filter.accepts_packet_pid_from_origin(packet.pid(), origin))
+            .collect()
+    }
+
     impl PacketPipeline {
+        // 単体試験は候補一覧の選別も含めて従来の入力条件を検証する。
+        pub(super) fn plan_ts_packet_report(
+            &self,
+            packet: &ValidatedTsPacket<'_>,
+            origin: crate::TsInputOrigin,
+            filters: &[PipelineFilterView],
+        ) -> PipelineReport {
+            self.plan_selected_ts_packet_report(packet, &selected_filters(packet, origin, filters))
+        }
+
+        pub(super) fn plan_and_assemble_ts_packet_report_after_preflight(
+            &mut self,
+            packet: &ValidatedTsPacket<'_>,
+            origin: crate::TsInputOrigin,
+            filters: &[PipelineFilterView],
+            preflight_suppression_reasons: &[PipelineAssemblySuppressionReason],
+            input_observation: Option<PacketHeaderObservation>,
+        ) -> PipelineReport {
+            self.plan_and_assemble_selected_ts_packet_report_after_preflight(
+                packet,
+                origin,
+                &selected_filters(packet, origin, filters),
+                preflight_suppression_reasons,
+                input_observation,
+            )
+        }
+
         pub(crate) fn remove_section_for_filter_ids_origin_pid(
             &mut self,
             origin: crate::TsInputOrigin,
