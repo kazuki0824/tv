@@ -698,11 +698,13 @@ pub(crate) fn build_ts_record_event_data_from_validated(
         return Vec::new();
     }
     let packet_payload = packet_view.payload().unwrap_or(&[]);
+    // PUSIはTSヘッダーの観測値だが、実payloadがない場合はPESの開始・終端を確定しない。
+    let payload_unit_start = packet_view.payload_unit_start() && !packet_payload.is_empty();
     let mut events = Vec::new();
     let index_start_codes =
         sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0;
     let mut previous_sc_indexes = Vec::new();
-    if packet_view.payload_unit_start() && !packet_view.discontinuity_indicator() {
+    if payload_unit_start && !packet_view.discontinuity_indicator() {
         // 次PUSIの暗号化状態によらず、前の平文PESの終端を確定する。
         if let Some(body) = record_state.complete_pending_header_at_boundary(index_start_codes) {
             if let Some(mut pending) = record_state.take_pending_start_index() {
@@ -713,9 +715,9 @@ pub(crate) fn build_ts_record_event_data_from_validated(
                 record_state.scan_start_codes(body, sc_index_type, configured_sc_index_mask_bits);
         }
     }
-    if packet_view.payload_unit_start()
+    if payload_unit_start
         || packet_view.discontinuity_indicator()
-        || packet_view.scrambling_control() != 0
+        || (!packet_payload.is_empty() && packet_view.scrambling_control() != 0)
         || !matches!(record_state.payload_state, PayloadState::Header { .. })
     {
         events.extend(record_state.take_pending_start_index());
@@ -773,11 +775,13 @@ pub(crate) fn build_ts_record_event_data_from_validated(
         }
         _ => {}
     }
-    let (pts, sc_indexes) = if packet_view.scrambling_control() == 0 {
+    let (pts, sc_indexes) = if packet_payload.is_empty() {
+        (RECORD_INDEX_PTS_ABSENT, Vec::new())
+    } else if packet_view.scrambling_control() == 0 {
         let payload_offset = cumulative_bytes + (TS_PACKET_SIZE - packet_payload.len()) as u64;
         let es_payload = record_state.observe_payload(
             packet_payload,
-            packet_view.payload_unit_start(),
+            payload_unit_start,
             payload_offset,
             index_start_codes,
         );
@@ -807,7 +811,7 @@ pub(crate) fn build_ts_record_event_data_from_validated(
     );
     let ts_index_mask = observed_ts_index & configured_ts_index_mask;
     if ts_index_mask != 0 {
-        let ts_pts = if packet_view.payload_unit_start() {
+        let ts_pts = if payload_unit_start {
             pts
         } else {
             RECORD_INDEX_PTS_ABSENT
@@ -823,7 +827,7 @@ pub(crate) fn build_ts_record_event_data_from_validated(
                 pts: ts_pts,
                 first_mb_in_slice: INVALID_FIRST_MB_IN_SLICE,
             });
-        if packet_view.payload_unit_start() && header_pending {
+        if payload_unit_start && header_pending {
             record_state.pending_start_index = event;
         } else {
             events.extend(event);

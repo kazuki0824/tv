@@ -6593,6 +6593,98 @@ mod tests {
     }
 
     #[test]
+    fn record_empty_payload_pusi_preserves_pending_pes_header() {
+        let [first, next_pusi, ..] = delayed_record_index_packets();
+        let pusi = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
+        let adaptation = DEMUX_TS_INDEX_PCR | DEMUX_TS_INDEX_RANDOM_ACCESS;
+        for layers in 0..=3 {
+            for playback in [None, Some(87)] {
+                for empty_pusi in [false, true] {
+                    for discontinuity in [false, true] {
+                        for next_is_pusi in [false, true] {
+                            let mut demux = record_output_test_demux(
+                                layers,
+                                playback,
+                                pusi | adaptation | DEMUX_TS_INDEX_DISCONTINUITY,
+                                RECORD_SC_TYPE_NONE,
+                                0,
+                            );
+                            let mut middle = pcr_packet(0x100, 4, 90_000);
+                            if empty_pusi {
+                                middle[1] |= 0x40;
+                            }
+                            middle[5] |= 0x40;
+                            if discontinuity {
+                                middle[5] |= 0x80;
+                            }
+                            let next = if next_is_pusi {
+                                next_pusi
+                            } else {
+                                exact_pes_ts(0x100, 5, false, false, &[1, 0x55])
+                            };
+                            let feed = |demux: &mut DemuxRuntime, ts| {
+                                feed_test_input(demux, playback, ts)
+                                    .into_iter()
+                                    .filter_map(|event| match event {
+                                        PipelineGeneratedEvent::RecordIndex {
+                                            filter_id: 74,
+                                            data,
+                                        } => Some((data.byte_number, data.ts_index_mask, data.pts)),
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                            };
+
+                            assert!(feed(&mut demux, &first).is_empty());
+                            let mut expected_middle = Vec::new();
+                            if discontinuity {
+                                expected_middle.push((0, pusi, -1));
+                            }
+                            // TSヘッダーとadaptationの索引は保持するが、空のPUSIにPTSを付けない。
+                            expected_middle.push((
+                                188,
+                                adaptation
+                                    | if empty_pusi { pusi } else { 0 }
+                                    | if discontinuity {
+                                        DEMUX_TS_INDEX_DISCONTINUITY
+                                    } else {
+                                        0
+                                    },
+                                -1,
+                            ));
+                            assert_eq!(
+                                feed(&mut demux, &middle),
+                                expected_middle,
+                                "layers={layers} playback={playback:?} empty_pusi={empty_pusi} discontinuity={discontinuity} next_is_pusi={next_is_pusi}",
+                            );
+                            let mut expected_next = Vec::new();
+                            if !discontinuity {
+                                expected_next.push((
+                                    0,
+                                    pusi,
+                                    if next_is_pusi { 90_000 } else { -1 },
+                                ));
+                            }
+                            if next_is_pusi {
+                                expected_next.push((376, pusi, 96_006));
+                            }
+                            assert_eq!(
+                                feed(&mut demux, &next),
+                                expected_next,
+                                "layers={layers} playback={playback:?} empty_pusi={empty_pusi} discontinuity={discontinuity} next_is_pusi={next_is_pusi}",
+                            );
+                            assert_eq!(
+                                demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                                [first, middle, next].concat()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn record_output_boundary_discards_waiting_index_notifications_and_delay_bytes() {
         let packets = delayed_record_index_packets();
         for layers in 0..=3 {
