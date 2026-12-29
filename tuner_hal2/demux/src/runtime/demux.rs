@@ -1105,7 +1105,7 @@ impl DemuxRuntime {
         source_filter_generation: u64,
         filter_generation_boundary: bool,
     ) -> Vec<(i32, i32)> {
-        let mut record_sinks = Vec::new();
+        let mut boundary_sinks = Vec::new();
         let mut sources = vec![(source_filter_id, source_filter_generation)];
         while let Some((source_filter_id, source_filter_generation)) = sources.pop() {
             let origin = TsInputOrigin::SourceFilter {
@@ -1124,13 +1124,15 @@ impl DemuxRuntime {
                     PipelineOpenKind::Record if filter_generation_boundary => {
                         // 明示Filter世代境界では未配送索引ごと失効。公開済み出力位置は保持する。
                         self.pipeline.reset_record_index_state(sink_id);
-                        record_sinks.push((source_filter_id, sink_id));
                     }
                     _ => {}
                 }
+                if filter_generation_boundary {
+                    boundary_sinks.push((source_filter_id, sink_id));
+                }
             }
         }
-        record_sinks
+        boundary_sinks
     }
 
     fn reset_raw_filter_boundary(
@@ -1895,16 +1897,15 @@ impl DemuxRuntime {
             .filters
             .get(&filter_id)
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
-        let failed_record = filter.open_kind() == PipelineOpenKind::Record
-            && filter.state() == FilterRuntimeState::Failed;
+        let failed = filter.state() == FilterRuntimeState::Failed;
         let gate = self
             .filter_producer_gates
             .get(&filter_id)
             .cloned()
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
         let result = (|| {
-            // 隔離済みRecordの確定済み排出は再開しない。閉鎖だけでは排出完了と扱わない。
-            if failed_record && gate.is_closed_and_drained()? {
+            // 隔離済みFilterの確定済み排出は再開しない。閉鎖だけでは排出完了と扱わない。
+            if failed && gate.is_closed_and_drained()? {
                 return Ok(None);
             }
             gate.begin_drain(FilterDrainBoundary::Reconfigure).map(Some)

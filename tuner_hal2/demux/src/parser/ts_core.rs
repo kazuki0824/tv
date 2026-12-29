@@ -168,18 +168,24 @@ std::thread_local! {
     static PACK_HEADER_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn valid_pack_header_field(field: &[u8]) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PackFormat {
+    Mpeg1,
+    Mpeg2,
+}
+
+const MAX_MPEG2_PES_STUFFING_BYTES: usize = 32;
+
+fn validated_pack_format(field: &[u8]) -> Option<PackFormat> {
     #[cfg(test)]
     PACK_HEADER_VALIDATIONS.set(PACK_HEADER_VALIDATIONS.get() + 1);
     // H.222.0 表2-39、および ISO/IEC 11172-1 のpack headerを宣言長内で判別する。
     if !field.starts_with(&[0, 0, 1, 0xba]) {
-        return false;
+        return None;
     }
-    let (header_len, mux_rate, mpeg2) = match field.get(4) {
+    let (header_len, mux_rate, format) = match field.get(4) {
         Some(first) if first & 0xc0 == 0x40 => {
-            let Some(header) = field.get(..14) else {
-                return false;
-            };
+            let header = field.get(..14)?;
             let stuffing_len = usize::from(header[13] & 7);
             let mux_rate = (u32::from(header[10]) << 14)
                 | (u32::from(header[11]) << 6)
@@ -196,14 +202,12 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
                     .get(14..14 + stuffing_len)
                     .is_some_and(|bytes| bytes.iter().all(|&byte| byte == 0xff))
             {
-                return false;
+                return None;
             }
-            (14 + stuffing_len, mux_rate, true)
+            (14 + stuffing_len, mux_rate, PackFormat::Mpeg2)
         }
         Some(first) if first & 0xf0 == 0x20 => {
-            let Some(header) = field.get(..12) else {
-                return false;
-            };
+            let header = field.get(..12)?;
             let mux_rate = (u32::from(header[9] & 0x7f) << 15)
                 | (u32::from(header[10]) << 7)
                 | u32::from(header[11] >> 1);
@@ -214,20 +218,19 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
                 || header[11] & 1 == 0
                 || mux_rate == 0
             {
-                return false;
+                return None;
             }
-            (12, mux_rate, false)
+            (12, mux_rate, PackFormat::Mpeg1)
         }
-        _ => return false,
+        _ => return None,
     };
     let rest = &field[header_len..];
     // pack_header() は任意のsystem_header()を含み得る（表2-40）。
     if rest.is_empty() {
-        return true;
+        return Some(format);
     }
-    let Some(header) = rest.get(..12) else {
-        return false;
-    };
+    let header = rest.get(..12)?;
+    let mpeg2 = format == PackFormat::Mpeg2;
     let rate_bound = (u32::from(header[6] & 0x7f) << 15)
         | (u32::from(header[7]) << 7)
         | u32::from(header[8] >> 1);
@@ -242,7 +245,7 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
         || header[9] >> 2 > 32
         || header[10] & 0x1f > 16
     {
-        return false;
+        return None;
     }
     // 同一packの構文だけを検査し、再多重化のための値や過去のpack状態は保持しない。
     let mut entries = &rest[12..];
@@ -250,15 +253,13 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
     let mut seen_extended = [false; 128];
     while let Some(&stream_id) = entries.first() {
         let length = if mpeg2 && stream_id == 0xb7 { 6 } else { 3 };
-        let Some(entry) = entries.get(..length) else {
-            return false;
-        };
+        let entry = entries.get(..length)?;
         if !(stream_id >= 0xbc || matches!(stream_id, 0xb8 | 0xb9) || (mpeg2 && stream_id == 0xb7))
         {
-            return false;
+            return None;
         }
         if length == 6 && (entry[1] != 0xc0 || entry[2] & 0x80 != 0 || entry[3] != 0xb6) {
-            return false;
+            return None;
         }
         // §2.5.3.6: 同じstreamのP-STD境界は一つのsystem header内で一度だけ指定する。
         let extension = (length == 6).then(|| usize::from(entry[2]));
@@ -288,21 +289,21 @@ fn valid_pack_header_field(field: &[u8]) -> bool {
             duplicate
         };
         if duplicate {
-            return false;
+            return None;
         }
         let bound = entry[length - 2];
         if bound & 0xc0 != 0xc0 {
-            return false;
+            return None;
         }
         // §2.5.3.6: 音声は128バイト単位、映像は1024バイト単位。
         if (matches!(stream_id, 0xb8 | 0xc0..=0xdf) && bound & 0x20 != 0)
             || ((matches!(stream_id, 0xb9 | 0xe0..=0xef) || auxiliary_video) && bound & 0x20 == 0)
         {
-            return false;
+            return None;
         }
         entries = &entries[length..];
     }
-    true
+    Some(format)
 }
 
 const AUXILIARY_VIDEO_EXTENSIONS: std::ops::RangeInclusive<usize> = 0x10..=0x1f;
@@ -382,19 +383,32 @@ fn pes_private_data_range(
     } else {
         None
     };
-    if (extension_flags & 0x40) != 0 {
+    let pack_format = if (extension_flags & 0x40) != 0 {
         let pack_header_len = usize::from(*optional_header.get(cursor)?);
         cursor = cursor.checked_add(1)?;
         let start = cursor;
         advance_optional_field(&mut cursor, pack_header_len, optional_header.len())?;
-        if !valid_pack_header_field(&optional_header[start..cursor]) {
-            return None;
-        }
-    }
+        Some(validated_pack_format(&optional_header[start..cursor])?)
+    } else {
+        None
+    };
     if (extension_flags & 0x20) != 0 {
         let start = cursor;
         advance_optional_field(&mut cursor, 2, optional_header.len())?;
-        if optional_header[start] & 0x80 == 0 || optional_header[start + 1] & 0x80 == 0 {
+        let identifier_and_stuff = optional_header[start + 1];
+        if optional_header[start] & 0x80 == 0 || identifier_and_stuff & 0x80 == 0 {
+            return None;
+        }
+        // H.222.0 §2.4.3.7: 原streamの識別子と同じPES内のpack形式を照合する。
+        // original_stuff_lengthは原streamの上限（ISO/IEC 11172-1:16、H.222.0:32）に従う。
+        let (original_format, max_stuff_length) = if identifier_and_stuff & 0x40 != 0 {
+            (PackFormat::Mpeg1, 16)
+        } else {
+            (PackFormat::Mpeg2, MAX_MPEG2_PES_STUFFING_BYTES)
+        };
+        if pack_format.is_some_and(|format| format != original_format)
+            || usize::from(identifier_and_stuff & 0x3f) > max_stuff_length
+        {
             return None;
         }
     }
@@ -452,7 +466,7 @@ fn pes_private_data_range(
 
 fn valid_pes_stuffing(bytes: &[u8]) -> bool {
     // H.222.0 §2.4.3.7: 外側のPESヘッダーのstuffing_byteは最大32個の0xff。
-    bytes.len() <= 32 && bytes.iter().all(|&byte| byte == 0xff)
+    bytes.len() <= MAX_MPEG2_PES_STUFFING_BYTES && bytes.iter().all(|&byte| byte == 0xff)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

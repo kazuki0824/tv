@@ -7754,6 +7754,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pack_format_and_original_stuffing_agree_in_shared_pes_validation() {
+        let mpeg1 = [0, 0, 1, 0xba, 0x21, 0, 1, 0, 1, 0x80, 0, 3];
+        let mpeg2 = [0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8];
+        let mpeg1_with_system = [
+            mpeg1.as_slice(),
+            &[0, 0, 1, 0xbb, 0, 6, 0x80, 0, 3, 0, 0x20, 0xff],
+        ]
+        .concat();
+        let mpeg2_with_system = [
+            mpeg2.as_slice(),
+            &[0, 0, 1, 0xbb, 0, 6, 0x80, 0, 3, 0, 0x20, 0x7f],
+        ]
+        .concat();
+        // Pack単独とsequence counter単独も有効。packのsystem header有無も区別する。
+        for (pack, mpeg1_pack) in [
+            (None, None),
+            (Some(mpeg1.as_slice()), Some(true)),
+            (Some(mpeg2.as_slice()), Some(false)),
+            (Some(mpeg1_with_system.as_slice()), Some(true)),
+            (Some(mpeg2_with_system.as_slice()), Some(false)),
+        ] {
+            for (sequence, mpeg1_original, malformed) in [
+                (None, None, false),
+                (Some(0x80), Some(false), false),
+                (Some(0xa0), Some(false), false),
+                (Some(0xa1), Some(false), true),
+                (Some(0xc0), Some(true), false),
+                (Some(0xd0), Some(true), false),
+                (Some(0xd1), Some(true), true),
+            ] {
+                if pack.is_none() && sequence.is_none() {
+                    continue;
+                }
+                let inconsistent = mpeg1_pack
+                    .zip(mpeg1_original)
+                    .is_some_and(|(pack, original)| pack != original);
+                let mut optional = pts_field(90_000).to_vec();
+                optional.push(
+                    0x0e | (u8::from(pack.is_some()) << 6) | (u8::from(sequence.is_some()) << 5),
+                );
+                if let Some(bytes) = pack {
+                    optional.push(bytes.len() as u8);
+                    optional.extend_from_slice(bytes);
+                }
+                if let Some(value) = sequence {
+                    optional.extend_from_slice(&[0x80, value]);
+                }
+                let body = [0, 0, 1, 0xb3, 0x55];
+                let mut pes = vec![
+                    0,
+                    0,
+                    1,
+                    0xe0,
+                    0,
+                    (3 + optional.len() + body.len()) as u8,
+                    0x80,
+                    0x81,
+                    optional.len() as u8,
+                ];
+                pes.extend_from_slice(&optional);
+                pes.extend_from_slice(&body);
+                for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
+                    for prior in [false, true] {
+                        assert_shared_pes_validation(&pes, split, prior, malformed || inconsistent);
+                    }
+                }
+            }
+        }
+    }
+
     fn assert_shared_pes_validation(pes: &[u8], split: Option<usize>, prior: bool, invalid: bool) {
         let origin = TsInputOrigin::frontend(1);
         let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
@@ -8018,6 +8089,319 @@ mod tests {
             ] {
                 for prior in [false, true] {
                     assert_shared_pes_validation(&pes, split, prior, invalid);
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum RawAncestorOperation {
+        Flush,
+        Remove,
+        StopStart,
+    }
+
+    fn raw_ancestor_test_demux(
+        kind: FilterOpenType,
+        pid: i32,
+        depth: i32,
+        section_config: Option<crate::config::SectionRuntimeConfig>,
+    ) -> DemuxRuntime {
+        let mut demux = DemuxRuntime::new(1, 1);
+        for id in [73, 74] {
+            demux
+                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                .unwrap();
+            demux
+                .configure_filter_runtime_with_full_config(
+                    id,
+                    FilterPipelineConfig {
+                        tpid: Some(pid),
+                        raw: false,
+                        record_index: None,
+                    },
+                    None,
+                    section_config.clone(),
+                )
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+        }
+        for layer in 0..depth {
+            connect_raw_source_for_stop_test(
+                &mut demux,
+                83 + layer,
+                if layer == 0 { 73 } else { 82 + layer },
+                pid,
+            );
+        }
+        // 同一PIDでも別のRaw枝は境界の対象にならない。
+        connect_raw_source_for_stop_test(&mut demux, 90, 74, pid);
+        demux
+    }
+
+    fn apply_raw_ancestor_test_operation(
+        demux: &mut DemuxRuntime,
+        top: i32,
+        operation: RawAncestorOperation,
+    ) {
+        match operation {
+            RawAncestorOperation::Flush => demux.flush_filter_runtime(top).unwrap(),
+            RawAncestorOperation::Remove => {
+                demux.remove_filter(top).unwrap();
+            }
+            RawAncestorOperation::StopStart => {
+                demux.stop_filter_runtime(top).unwrap();
+                demux.start_filter_runtime(top).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn raw_ancestor_boundary_clears_pending_pes_and_fmq_only_in_affected_branch() {
+        let a = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3];
+        let b = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 4, 5, 6];
+        let c = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 7, 8, 9];
+        let packet = |cc, pes: &[u8]| exact_pes_ts(0x100, cc, true, false, pes);
+        let pending = packet(4, &a);
+        let next = packet(5, &b);
+        let last = packet(6, &c);
+        for depth in 1..=3 {
+            for operation in [
+                RawAncestorOperation::Flush,
+                RawAncestorOperation::Remove,
+                RawAncestorOperation::StopStart,
+            ] {
+                for replay in [false, true] {
+                    for playback in [None, Some(87)] {
+                        let explicit_boundary = operation != RawAncestorOperation::StopStart;
+                        let mut demux =
+                            raw_ancestor_test_demux(FilterOpenType::TsPes, 0x100, depth, None);
+                        for id in [73, 74] {
+                            demux
+                                .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(24))
+                                .unwrap();
+                        }
+                        if let Some(id) = playback {
+                            start_record_test_playback(&mut demux, id);
+                        }
+                        let feed = |demux: &mut DemuxRuntime, packet: &[u8; 188]| {
+                            let mut delivered = [Vec::new(), Vec::new()];
+                            for event in feed_test_input(demux, playback, packet) {
+                                if let PipelineGeneratedEvent::PesPacketReady {
+                                    filter_id,
+                                    packet,
+                                    ..
+                                } = event
+                                {
+                                    delivered[usize::try_from(filter_id - 73).unwrap()]
+                                        .push(packet.raw_bytes);
+                                }
+                            }
+                            delivered
+                        };
+                        assert!(feed(&mut demux, &pending).iter().all(Vec::is_empty));
+                        let top = 82 + depth;
+                        apply_raw_ancestor_test_operation(&mut demux, top, operation);
+                        for raw in 83..=top {
+                            if demux.filter(raw).is_some() {
+                                assert_eq!(
+                                    demux.read_filter_fmq_bytes_for_test(raw).unwrap(),
+                                    if explicit_boundary {
+                                        &[][..]
+                                    } else {
+                                        pending.as_slice()
+                                    },
+                                    "depth={depth} operation={operation:?} raw={raw}"
+                                );
+                            }
+                        }
+                        assert_eq!(demux.read_filter_fmq_bytes_for_test(90).unwrap(), pending);
+                        if replay {
+                            assert!(feed(&mut demux, &pending).iter().all(Vec::is_empty));
+                        }
+                        let ab = vec![a.to_vec(), b.to_vec()];
+                        assert_eq!(
+                            feed(&mut demux, &next),
+                            [
+                                if explicit_boundary && !replay {
+                                    vec![]
+                                } else {
+                                    ab.clone()
+                                },
+                                ab
+                            ],
+                            "depth={depth} operation={operation:?} replay={replay}"
+                        );
+                        assert_eq!(
+                            feed(&mut demux, &last),
+                            [
+                                if explicit_boundary && !replay {
+                                    vec![b.to_vec(), c.to_vec()]
+                                } else {
+                                    vec![]
+                                },
+                                vec![]
+                            ]
+                        );
+                        assert_eq!(
+                            demux.read_filter_fmq_bytes_for_test(73).unwrap(),
+                            if explicit_boundary && !replay {
+                                [b, c].concat()
+                            } else {
+                                [a, b, c].concat()
+                            }
+                        );
+                        assert_eq!(
+                            demux.read_filter_fmq_bytes_for_test(74).unwrap(),
+                            [a, b, c].concat()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_ancestor_boundary_resets_section_table_target_only_in_affected_branch() {
+        use crate::config::{SectionCondition, SectionConditionKind, SectionRuntimeConfig};
+        let section = |version: u8, number: u8| {
+            let mut pat = vec![
+                0,
+                0xb0,
+                13,
+                0x12,
+                0x34,
+                0xc1 | (version << 1),
+                number,
+                1,
+                0,
+                1,
+                0xe1,
+                0,
+            ];
+            let crc = crate::sections::crc32_mpeg(&pat);
+            pat.extend(crc.to_be_bytes());
+            pat
+        };
+        let v3_0 = section(3, 0);
+        let v3_1 = section(3, 1);
+        let v4_0 = section(4, 0);
+        let v4_1 = section(4, 1);
+        let packet =
+            |cc, section: &[u8]| exact_pes_ts(0, cc, true, false, &[&[0], section].concat());
+        for depth in 1..=3 {
+            for operation in [
+                RawAncestorOperation::Flush,
+                RawAncestorOperation::Remove,
+                RawAncestorOperation::StopStart,
+            ] {
+                for playback in [None, Some(87)] {
+                    let explicit_boundary = operation != RawAncestorOperation::StopStart;
+                    let mut demux = raw_ancestor_test_demux(
+                        FilterOpenType::TsSection,
+                        0,
+                        depth,
+                        Some(SectionRuntimeConfig {
+                            check_crc: true,
+                            repeat: false,
+                            length_field_bits: 12,
+                            condition: SectionCondition {
+                                kind: SectionConditionKind::TableInfo,
+                                filter: vec![0],
+                                mask: vec![0xff],
+                                mode: vec![0],
+                                table_id: Some(0),
+                                version: None,
+                            },
+                        }),
+                    );
+                    if let Some(id) = playback {
+                        start_record_test_playback(&mut demux, id);
+                    }
+                    feed_test_input(&mut demux, playback, &packet(4, &v3_0));
+                    for id in [73, 74] {
+                        assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), v3_0);
+                    }
+                    apply_raw_ancestor_test_operation(&mut demux, 82 + depth, operation);
+                    for (cc, data, expected_affected, expected_other) in [
+                        (5, &v4_0, explicit_boundary, false),
+                        (6, &v4_1, explicit_boundary, false),
+                        (7, &v3_1, !explicit_boundary, true),
+                    ] {
+                        feed_test_input(&mut demux, playback, &packet(cc, data));
+                        assert_eq!(
+                            demux.read_filter_fmq_bytes_for_test(73).unwrap(),
+                            if expected_affected {
+                                data.as_slice()
+                            } else {
+                                &[][..]
+                            },
+                            "depth={depth} operation={operation:?} cc={cc}"
+                        );
+                        assert_eq!(
+                            demux.read_filter_fmq_bytes_for_test(74).unwrap(),
+                            if expected_other {
+                                data.as_slice()
+                            } else {
+                                &[][..]
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_ancestor_boundary_keeps_failed_leaf_isolated_without_failing_sibling() {
+        for (kind, pid, bytes) in [
+            (
+                FilterOpenType::TsPes,
+                0x100,
+                vec![0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3],
+            ),
+            (
+                FilterOpenType::TsSection,
+                0x14,
+                vec![0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33],
+            ),
+        ] {
+            let section_config = (kind == FilterOpenType::TsSection)
+                .then(crate::config::SectionRuntimeConfig::match_all_repeat);
+            for depth in 1..=3 {
+                for operation in [RawAncestorOperation::Flush, RawAncestorOperation::Remove] {
+                    let mut demux =
+                        raw_ancestor_test_demux(kind, pid, depth, section_config.clone());
+                    demux.stop_filter_runtime(74).unwrap();
+                    demux.set_filter_source_non_null(74, 83).1.unwrap();
+                    demux.start_filter_runtime(74).unwrap();
+                    demux.quarantine_filter_runtime(73);
+                    assert_eq!(
+                        demux.filter(73).unwrap().state(),
+                        FilterRuntimeState::Failed
+                    );
+                    apply_raw_ancestor_test_operation(&mut demux, 82 + depth, operation);
+                    assert_eq!(
+                        demux.filter(73).unwrap().state(),
+                        FilterRuntimeState::Failed
+                    );
+                    assert_eq!(
+                        demux.filter(74).unwrap().state(),
+                        FilterRuntimeState::Started
+                    );
+                    assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                    let payload = if kind == FilterOpenType::TsSection {
+                        [&[0], bytes.as_slice()].concat()
+                    } else {
+                        bytes.clone()
+                    };
+                    feed_test_input(
+                        &mut demux,
+                        None,
+                        &exact_pes_ts(pid as u16, 4, true, false, &payload),
+                    );
+                    assert_eq!(demux.read_filter_fmq_bytes_for_test(74).unwrap(), bytes);
+                    assert!(demux.read_filter_fmq_bytes_for_test(73).unwrap().is_empty());
                 }
             }
         }

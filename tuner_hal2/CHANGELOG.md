@@ -587,6 +587,8 @@
 
 # 2026-12-28 録画索引とPESヘッダー検査の残存不備を是正する（#344）
 
+- 明示Raw世代境界では直接・間接のPES/Sectionを含む全対象子孫に既存の排出・FMQ・遅延計上・Section配送状態の初期化を適用する。stop/startでは保持する。既排出済みの隔離Filterだけを再排出不要とする共通条件を維持し、1〜3段・全境界・再送/無再送・別枝・隔離後処理を検査する。
+
 - 隔離済みRecordのDVR後片付けおよびRaw上流境界では既存gateの閉鎖、許可済みproducerなし、保留通知なしを確認できた場合だけ排出済みとして扱う。初回失敗・未排出・lock/後片付け失敗は従来通り報告し、正常な他Filterを維持する。同じ排出判定を共用し、直近/多段Rawの境界54条件、試験用通知上限N/N+1/2NのTSと録画先の境界24条件、公開DVR操作16条件で回帰検査する。公開open/configure/closeと同一DVRの2本目Record準備を既存試験から共通化する。
 
 - Record Filterのcloseではproducer gate閉鎖後、登録解除前に既存relationの確定経路で録画DVRとの接続を解除する。公開attach/detachの条件は維持し、隔離されたrelationの後片付けを通常利用再開と区別する。録画DVR出力境界の失敗注入試験では対象FilterのFailed、DemuxのOpen、兄弟FilterのStartedを検査する。
@@ -631,7 +633,7 @@
 # 2026-12-28 PES拡張欄とPCR再送時計の残件を是正する（#344）
 - 後続PUSIがスクランブルされていても直前の平文PESの確定時刻と録画位置を保持する。後続暗号化payloadを解析せず、生TSを維持する。H.222.0表2-21/24に従って映像slow motion/reverseの反復回数0を拒否し、音声の未定義欄は変更しない。
 
-- H.222.0 §2.4.3.7 に従い stream_id_extension は 0xFD に限定し、pack_header_field の宣言長内に MPEG-1 または MPEG-2 の pack header の構造を要求する。既存の共用 PES 判定と録画索引の不正入力経路を用い、生 TS 録画は維持する。
+- H.222.0 §2.4.3.7 に従い stream_id_extension は 0xFD に限定し、pack_header_field の宣言長内に MPEG-1 または MPEG-2 の pack header の構造を要求する。同一PESの原stream識別子とpack形式は一致を要求し、原形式のstuffing上限（16/32）を検査する。MPEG-2の根拠はH.222.0 v9 §2.4.3.7–8、MPEG-1の16はISO CD 11172-1 §2.4.4.3とISO DTR 11172-5のreference encoderで確認した（ISO/IEC 11172-1:1993最終版本文は未取得）。単独欄、両欄、上限と超過、先行無界PESの有無と全分割位置を既存の実Demux/FMQ試験で確認する。既存の共用 PES 判定と録画索引の不正入力経路を用い、生 TS 録画は維持する。
 - PES_private_dataにかかる開始符号の模倣を隣接ヘッダー欄と同一PES本文先頭最大2バイトまで合わせて拒否する。境界で保留した本文の録画位置と中断時診断を維持する。system headerの同一packのmux rateとaudio/video範囲、通常/拡張stream欄の必要長と固定ビット、既知の音声/映像（補助映像を含む）のP-STD尺度、同一system header内の個別・一括指定の重複を検証する。映像freeze_frameの予約欄を検査する。解析結果や過去packの状態を別管理せず、PES/録画索引の既存共用判定を使用する。
 - 実Demux/FMQ試験では単一TS・PTS直後と本文12バイト後の分割に加え、PES本文境界、短い有界/無界PES、中断時、先行PES有無、録画位置と生TSの保持を検査する。system headerは自己重複を一度、異なる指定を両順で検査し、補助映像の2尺度およびprivate stream拡張の両尺度を全分割位置で照合する。映像freeze_frameの予約欄、正常なslow_motion等と非映像の対照も確認する。
 - 明示不連続境界を一度だけ処理し、PCRだけが更新された再送を時計観測へ通す。完全一致再送は時計を更新しない。
