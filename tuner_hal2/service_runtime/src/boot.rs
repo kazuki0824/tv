@@ -2358,8 +2358,7 @@ mod raw_filter_event_projection_tests {
                             TunerServiceRuntime::begin_filter_callback_delivery(&runtime, first)
                                 .unwrap()
                                 .unwrap();
-                        // An unstarted cancelled attempt may be retried; a begun failed
-                        // attempt is fenced (covered by the actual FMQ failure tests).
+                        // 呼び出し前に取り消された配送試行は再試行できるが、呼び出し開始後の失敗は失効させる（実FMQの失敗試験で確認する）。
                         if first_success {
                             assert!(runtime
                                 .lock()
@@ -2639,7 +2638,7 @@ mod raw_filter_event_projection_tests {
     }
 
     #[cfg(feature = "test-playback-fmq")]
-    fn defer_callback_test_pes_and_restart(
+    fn defer_callback_test_length_notice_and_restart(
         runtime: &mut TunerServiceRuntime,
         snapshots: Vec<FilterEventDeliverySnapshot>,
         filter_id: i32,
@@ -2649,15 +2648,22 @@ mod raw_filter_event_projection_tests {
         runtime
             .configure_filter_runtime_request(filter_id, config)
             .unwrap();
+        let mut deferred = 0;
         for snapshot in snapshots.into_iter().filter(|s| {
-            s.filter_id() == filter_id && matches!(s.event(), FilterEventDelivery::Pes { .. })
+            s.filter_id() == filter_id
+                && matches!(
+                    s.event(),
+                    FilterEventDelivery::Pes { .. } | FilterEventDelivery::Section { .. }
+                )
         }) {
             assert!(matches!(
                 runtime.plan_filter_callback_dispatch(&snapshot).unwrap(),
                 FilterCallbackDispatchPlan::Deferred
             ));
             runtime.defer_filter_callback_snapshot(snapshot).unwrap();
+            deferred += 1;
         }
+        assert_eq!(deferred, 1);
         runtime.start_filter_runtime(filter_id).unwrap();
     }
 
@@ -2733,7 +2739,7 @@ mod raw_filter_event_projection_tests {
                 assert!(slot.borrow().is_none());
                 *slot.borrow_mut() = Some(Box::new(move || {
                     let mut runtime = hook_runtime.lock().unwrap();
-                    defer_callback_test_pes_and_restart(
+                    defer_callback_test_length_notice_and_restart(
                         &mut runtime,
                         ready,
                         filter_id,
@@ -2806,19 +2812,6 @@ mod raw_filter_event_projection_tests {
             let is_length = |snapshot: &FilterEventDeliverySnapshot| {
                 matches!(snapshot.event(), FilterEventDelivery::Pes { .. })
             };
-            let return_notices = move |service: &mut TunerServiceRuntime,
-                                       snapshots: Vec<FilterEventDeliverySnapshot>,
-                                       filter_id,
-                                       config: &FilterConfig| {
-                assert_eq!(
-                    snapshots
-                        .iter()
-                        .filter(|s| s.filter_id() == filter_id && is_length(s))
-                        .count(),
-                    1
-                );
-                defer_callback_test_pes_and_restart(service, snapshots, filter_id, config.clone());
-            };
             let immediate = callback_test_payload(&runtime, demux_id, Some(dvr), 0, &a);
             assert_eq!(
                 immediate
@@ -2836,7 +2829,12 @@ mod raw_filter_event_projection_tests {
                 let mut service = runtime.lock().unwrap();
                 set_delay(&mut service, f2, 0);
                 let ready = service.poll_filter_delay_delivery().unwrap().0;
-                return_notices(&mut service, ready, f2, &config);
+                defer_callback_test_length_notice_and_restart(
+                    &mut service,
+                    ready,
+                    f2,
+                    config.clone(),
+                );
                 set_delay(&mut service, f1, delay);
                 set_delay(&mut service, f2, delay);
             }
@@ -2849,7 +2847,12 @@ mod raw_filter_event_projection_tests {
                     let mut service = hook_runtime.lock().unwrap();
                     set_delay(&mut service, f2, 0);
                     let f2_b = service.poll_filter_delay_delivery().unwrap().0;
-                    return_notices(&mut service, f2_b, f2, &hook_config);
+                    defer_callback_test_length_notice_and_restart(
+                        &mut service,
+                        f2_b,
+                        f2,
+                        hook_config,
+                    );
                     set_delay(&mut service, f1, 0);
                     poll_send
                         .send(service.poll_filter_delay_delivery().unwrap().0)
@@ -3183,25 +3186,12 @@ mod raw_filter_event_projection_tests {
                         // 実FMQにAを書き、同一設定の再start待ちで長さ票だけをownerへ戻す。
                         {
                             let mut service = runtime.lock().unwrap();
-                            service.transact_stop_filter_runtime(filter_id).unwrap();
-                            service
-                                .configure_filter_runtime_request(filter_id, config.clone())
-                                .unwrap();
-                            let mut deferred = 0;
-                            for snapshot in initial {
-                                if snapshot.filter_id() == filter_id
-                                    && notice_length(&snapshot).is_some()
-                                {
-                                    assert!(matches!(
-                                        service.plan_filter_callback_dispatch(&snapshot).unwrap(),
-                                        FilterCallbackDispatchPlan::Deferred
-                                    ));
-                                    service.defer_filter_callback_snapshot(snapshot).unwrap();
-                                    deferred += 1;
-                                }
-                            }
-                            assert_eq!(deferred, 1);
-                            service.start_filter_runtime(filter_id).unwrap();
+                            defer_callback_test_length_notice_and_restart(
+                                &mut service,
+                                initial,
+                                filter_id,
+                                config.clone(),
+                            );
                         }
 
                         let hook_runtime = runtime.clone();
@@ -3551,8 +3541,7 @@ mod raw_filter_event_projection_tests {
                                 .configure_filter_runtime_request(filter_id, config.clone())
                                 .unwrap();
                             if consecutive {
-                                // ID1 was admitted but not invoked. Two consecutive
-                                // successful same settings configurations reserve only ID3.
+                                // ID1の配送は許可済みだが未呼び出し。同一設定の再設定が連続2回成功するとID3だけが予約される。
                                 service
                                     .configure_filter_runtime_request(filter_id, config.clone())
                                     .unwrap();
@@ -3608,8 +3597,7 @@ mod raw_filter_event_projection_tests {
                             .unwrap();
                         let mut lengths = Vec::new();
                         if acquired {
-                            // No new packet is required after start: the existing delay poll
-                            // must reproject the retained A independently.
+                            // start後の新規パケットは不要。既存の遅延通知の確認処理だけで保持したAを再投影する必要がある。
                             let (ready, _) = runtime
                                 .lock()
                                 .unwrap()
@@ -3935,7 +3923,7 @@ mod raw_filter_event_projection_tests {
                             .unwrap()
                             .begin_filter_callback_delivery_call(&mut permit)
                             .unwrap());
-                        // Actual attempted callback failed: no commit, no replay.
+                        // 実際に呼び出したコールバックが失敗したため、確定も再配送もしない。
                         drop(permit);
                         for status in old.iter().filter(|s| {
                             s.filter_id == filter_id
@@ -4955,8 +4943,7 @@ mod raw_filter_event_projection_tests {
                         } if *event_filter_id == filter_id && packet.raw_bytes == payload
                     )));
                 }
-                // Owners differ between independent runs; compare all public event
-                // metadata while retiring each run's nonClone receipt separately.
+                // 独立した実行では所有元が異なる。各実行の複製不能な受領票を個別に消費しながら、公開イベントの全付随情報を比較する。
                 let notices: Vec<_> = report
                     .take_callback_orders()
                     .into_iter()
