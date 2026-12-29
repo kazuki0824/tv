@@ -84,9 +84,7 @@ pub use diagnostics::{
 };
 pub use dispatch::{dispatch_target_for, ServiceRuntimeDispatchTarget};
 pub use frontend_ops::{
-    set_frontend_lnb_object_use_case, FrontendOperationEvent, FrontendOperationEventAcceptance,
-    FrontendTuneScanTxn, FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
-    SharedFrontendRuntime,
+    set_frontend_lnb_object_use_case, FrontendTuneScanTxn, SharedFrontendRuntime,
 };
 pub use frontend_worker_termination_use_case::FrontendWorkerTerminationUseCase;
 pub use frontend_worker_txn::{

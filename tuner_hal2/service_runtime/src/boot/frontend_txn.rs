@@ -1047,6 +1047,12 @@ impl<'a> FrontendTxn<'a> {
             .has_uncollected_frontend_cleanup(frontend_id, kind)
     }
 
+    pub(crate) fn owns_frontend_worker_context(&self, context: &FrontendWorkerContext) -> bool {
+        self.runtime
+            .frontend_workers
+            .owns_frontend_worker_context(context)
+    }
+
     pub(crate) fn accept_frontend_physical_cleanup(&mut self, context: &FrontendWorkerContext) {
         self.runtime
             .frontend_workers

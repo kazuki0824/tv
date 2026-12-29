@@ -167,8 +167,7 @@ fn finish_frontend_worker_execution(
         cleanup_proof.is_ok(),
     );
     let terminal_diagnostic_receipt = event.terminal_diagnostic_receipt();
-    let acceptance =
-        FrontendTuneScanTxn::accept_worker_terminal_with_context(runtime, event, Some(ctx));
+    let acceptance = FrontendTuneScanTxn::accept_worker_terminal_with_context(runtime, event, ctx);
     let cleanup_result = match (cleanup_proof, &acceptance) {
         (result, Ok(_)) => result,
         (Ok(()), Err(error)) => Err(error.clone()),
@@ -5447,7 +5446,14 @@ fn accept_frontend_worker_terminal_outcomes(
             });
         }
         if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(outcome) {
-            let acceptance = FrontendTuneScanTxn::accept_worker_terminal_state(runtime, event);
+            // 回収票の再受理では終端状態だけを確定する。給電解放はstop/close txnが所有する。
+            let acceptance = lock_runtime(runtime, "frontend worker terminal acceptance").and_then(
+                |mut guard| {
+                    crate::FrontendWorkerTerminationUseCase::accept_worker_terminal(
+                        &mut guard, event,
+                    )
+                },
+            );
             // 回収票で受領した完了結果は、closeの世代fenceで旧世代になっても操作障害の証跡を残す。
             // 通常の旧世代通知の受理や現世代stateは変更しない。
             if matches!(

@@ -795,6 +795,13 @@ struct FrontendWorkerSlot {
 }
 
 impl FrontendWorkerSlot {
+    fn owns_context(&self, context: &FrontendWorkerContext) -> bool {
+        // 数値ID・世代だけでは別Registryの同じ値を持つslotを認証できない。
+        // 既存のslot固有context資源を照合し、新たなauthorityは発行しない。
+        self.generation == context.generation
+            && Arc::ptr_eq(&self.quarantined_live_pump, &context.quarantined_live_pump)
+    }
+
     fn request_stop_and_wake(&self) -> Result<(), HalError> {
         self.thread_result
             .as_ref()
@@ -939,6 +946,16 @@ impl FrontendWorkerRegistry {
             })
     }
 
+    /// 発行済みcontextがこのRegistryの現行slotを所有するか確認する。
+    pub fn owns_frontend_worker_context(&self, context: &FrontendWorkerContext) -> bool {
+        self.slots
+            .get(&FrontendWorkerKey {
+                frontend_id: context.frontend_id,
+                kind: context.kind,
+            })
+            .is_some_and(|slot| slot.owns_context(context))
+    }
+
     /// 正規の終端受付後、発行済みworker contextと同じslotの物理回収成功だけを記録する。
     pub fn accept_frontend_physical_cleanup(&mut self, context: &FrontendWorkerContext) {
         let key = FrontendWorkerKey {
@@ -946,11 +963,7 @@ impl FrontendWorkerRegistry {
             kind: context.kind,
         };
         if let Some(slot) = self.slots.get_mut(&key) {
-            // 数値ID・世代だけでは別Registryの同じ値を持つslotを認証できない。
-            // 既存のslot固有context資源を照合し、新たなauthorityは発行しない。
-            if slot.generation == context.generation
-                && Arc::ptr_eq(&slot.quarantined_live_pump, &context.quarantined_live_pump)
-            {
+            if slot.owns_context(context) {
                 slot.physical_cleanup_accepted = true;
             }
         }
