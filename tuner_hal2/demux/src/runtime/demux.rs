@@ -37,9 +37,10 @@ use super::filter_producer_drain_gate::{
 };
 use super::pcr_clock_anchor::{PcrClockAnchorStore, PcrObservationOutcome};
 use super::queue_runtime::{
-    DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackOrder, FilterCallbackPermit,
-    FilterDrainTxn, QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn,
-    QueueRuntime, QueueRuntimeError, QueueRuntimeErrorKind,
+    DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackEvent, FilterCallbackOrder,
+    FilterCallbackPermit, FilterCallbackStart, FilterDrainTxn, QueueDescriptorExportPlan,
+    QueueDescriptorExportTarget, QueueEpochDrainTxn, QueueRuntime, QueueRuntimeError,
+    QueueRuntimeErrorKind,
 };
 use super::source_boundary::{
     apply_filter_source_boundary_change, connect_filter_source_boundary_change,
@@ -972,7 +973,7 @@ pub struct DemuxRuntime {
     next_record_relation_commit_fault: Option<RecordDvrFilterRelationCommitFault>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub struct PlaybackConsumeReport {
     pub bytes_read: usize,
     pub completed_packets: usize,
@@ -2603,32 +2604,88 @@ impl DemuxRuntime {
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
     }
 
-    pub fn project_filter_callback_order(
+    pub fn project_filter_callback_start(
         &self,
-        filter_id: i32,
-    ) -> Result<FilterCallbackOrder, DemuxRuntimeError> {
-        self.filter_producer_gates
-            .get(&filter_id)
-            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
-            .project_callback_order()
+        order: &FilterCallbackOrder,
+    ) -> Result<Option<FilterCallbackStart>, DemuxRuntimeError> {
+        let filter_id = order.filter_id();
+        let Some(start_id) = self.active_filter_callback_start_id(filter_id)? else {
+            return Ok(None);
+        };
+        let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
+            return Ok(None);
+        };
+        gate.project_callback_start(order, start_id)
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
     }
-
     pub fn filter_callback_admission(
         &self,
-        filter_id: i32,
-        delivery_generation: u64,
-        start_id: Option<i32>,
-        order: Option<&FilterCallbackOrder>,
+        order: &FilterCallbackOrder,
     ) -> Result<Option<FilterCallbackAdmission>, DemuxRuntimeError> {
-        if self.active_filter_callback_start_id(filter_id)? != start_id {
+        let filter_id = order.filter_id();
+        if self.pending_filter_start_id(filter_id)?.is_some() {
             return Ok(None);
         }
         Ok(self
             .filter_producer_gates
             .get(&filter_id)
-            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
-            .callback_admission(delivery_generation, start_id, order))
+            .and_then(|gate| gate.callback_admission(order)))
+    }
+    pub fn filter_start_callback_admission(
+        &self,
+        start: &FilterCallbackStart,
+    ) -> Result<Option<FilterCallbackAdmission>, DemuxRuntimeError> {
+        let filter_id = start.filter_id();
+        if self.active_filter_callback_start_id(filter_id)? != Some(start.start_id()) {
+            return Ok(None);
+        }
+        Ok(self
+            .filter_producer_gates
+            .get(&filter_id)
+            .and_then(|gate| gate.callback_start_admission(start)))
+    }
+    pub fn should_defer_filter_callback_order(
+        &self,
+        order: &FilterCallbackOrder,
+    ) -> Result<bool, DemuxRuntimeError> {
+        let filter_id = order.filter_id();
+        let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
+            return Ok(false);
+        };
+        if !gate
+            .is_callback_order_current(order)
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?
+        {
+            return Ok(false);
+        }
+        let prepared = self.pending_filter_start_id(filter_id)?.is_some()
+            && self.active_filter_callback_start_id(filter_id)?.is_none();
+        Ok(prepared
+            || gate
+                .should_defer_callback_order(order)
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?)
+    }
+    pub fn defer_filter_callback_order(
+        &self,
+        order: FilterCallbackOrder,
+    ) -> Result<bool, DemuxRuntimeError> {
+        let filter_id = order.filter_id();
+        let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
+            return Ok(false);
+        };
+        gate.defer_callback_order(order)
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
+    }
+    pub fn block_filter_callback_generation(
+        &self,
+        start: &FilterCallbackStart,
+    ) -> Result<(), DemuxRuntimeError> {
+        let filter_id = start.filter_id();
+        let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
+            return Ok(());
+        };
+        gate.block_callback_generation(start)
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
     }
 
     pub fn filter_callback_delivery_ready(
@@ -2645,7 +2702,10 @@ impl DemuxRuntime {
         Ok(permit
             .is_current()
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?
-            && self.active_filter_callback_start_id(filter_id)? == permit.start_id())
+            && match permit.start_id() {
+                Some(id) => self.active_filter_callback_start_id(filter_id)? == Some(id),
+                None => self.pending_filter_start_id(filter_id)?.is_none(),
+            })
     }
 
     pub fn begin_callback_delivery_call(
@@ -2656,7 +2716,10 @@ impl DemuxRuntime {
         if !self.filter_callback_delivery_ready(filter_id, permit)? {
             return Ok(false);
         }
-        if !permit.mark_started() {
+        if !permit
+            .mark_started()
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?
+        {
             return Err(DemuxRuntimeError::invalid_state(filter_id));
         }
         Ok(true)
@@ -4831,6 +4894,9 @@ impl DemuxRuntime {
         origin: TsInputOrigin,
         input_observation: Option<crate::PacketHeaderObservation>,
     ) -> PipelineReport {
+        let pid = validated.pid();
+        let mut deferred = Vec::new();
+        let deferred_errors = self.collect_deferred_filter_callbacks(pid, &mut deferred);
         let mut propagated_source_filters = BTreeSet::new();
         let mut record_index_plan = BTreeMap::new();
         let mut report = self.push_validated_ts_packet_from_origin_inner(
@@ -4841,10 +4907,11 @@ impl DemuxRuntime {
             true,
             &mut record_index_plan,
         );
+        report.callback_orders = deferred;
+        report.diagnostics.extend(deferred_errors);
         if report.accepted_packets == 0 {
             return report;
         }
-        let pid = validated.pid();
         // 同じ入力packetから直結・Raw経由で得た全Recordをまとめ、DVRへ一回だけ書く。
         report.diagnostics.extend(self.mirror_record_dvr_packets(
             validated,
@@ -4855,6 +4922,7 @@ impl DemuxRuntime {
         report
             .diagnostics
             .extend(self.collect_ready_filter_events(pid, &mut report.generated_events));
+        let _ = self.project_committed_filter_callbacks(Some(pid), &mut report);
         report
     }
 
@@ -6087,6 +6155,148 @@ impl DemuxRuntime {
         }
         *generated_events = committed_events;
         diagnostics
+    }
+
+    fn collect_deferred_filter_callbacks(
+        &mut self,
+        pid: crate::packet_pipeline::PacketPid,
+        orders: &mut Vec<FilterCallbackOrder>,
+    ) -> Vec<PipelineDiagnostic> {
+        let mut diagnostics = Vec::new();
+        let ids: Vec<_> = self
+            .filters
+            .iter()
+            .filter_map(|(id, filter)| filter.state().is_started().then_some(*id))
+            .collect();
+        for id in ids {
+            let result = self
+                .filter_producer_gates
+                .get(&id)
+                .ok_or(DemuxRuntimeError::filter_missing(id))
+                .and_then(|gate| {
+                    gate.take_deferred_callback_orders()
+                        .map_err(|error| DemuxRuntimeError::queue_runtime_error(id, error))
+                });
+            match result {
+                Ok(mut ready) => orders.append(&mut ready),
+                Err(error) => {
+                    self.quarantine_filter_runtime(id);
+                    diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
+                        pid, id, error,
+                    ));
+                }
+            }
+        }
+        diagnostics
+    }
+
+    // Only committed ingress and actual delayed extraction invoke this function.
+    fn project_committed_filter_callbacks(
+        &mut self,
+        pid: Option<crate::packet_pipeline::PacketPid>,
+        report: &mut PipelineReport,
+    ) -> Result<(), DemuxRuntimeError> {
+        for event in &report.generated_events {
+            let (id, event) = match event {
+                PipelineGeneratedEvent::FilterStatus { filter_id, status } => {
+                    (*filter_id, FilterCallbackEvent::Status(*status))
+                }
+                PipelineGeneratedEvent::AvMedia {
+                    filter_id,
+                    descriptor,
+                } => (*filter_id, FilterCallbackEvent::Media(descriptor.clone())),
+                PipelineGeneratedEvent::SectionPayloadReady {
+                    filter_id,
+                    raw: false,
+                    bytes,
+                    ..
+                } => {
+                    let Some(header) = crate::parse_section_header(bytes, 12) else {
+                        let error = DemuxRuntimeError::queue_runtime_failure(*filter_id);
+                        self.quarantine_filter_runtime(*filter_id);
+                        if let Some(pid) = pid {
+                            report.diagnostics.push(
+                                PipelineDiagnostic::filter_queue_payload_delivery_failure(
+                                    pid, *filter_id, error,
+                                ),
+                            );
+                            continue;
+                        }
+                        return Err(error);
+                    };
+                    (
+                        *filter_id,
+                        FilterCallbackEvent::Section {
+                            data_length: bytes.len(),
+                            table_id: i32::from(header.table_id),
+                            version: i32::from(header.version.unwrap_or(0)),
+                            section_num: i32::from(header.section_number.unwrap_or(0)),
+                        },
+                    )
+                }
+                PipelineGeneratedEvent::PesPacketReady {
+                    filter_id,
+                    raw: false,
+                    packet,
+                    ..
+                } => (
+                    *filter_id,
+                    FilterCallbackEvent::Pes {
+                        stream_id: i32::from(packet.stream_id),
+                        data_length: packet.raw_bytes.len(),
+                    },
+                ),
+                PipelineGeneratedEvent::RecordIndex { filter_id, data } => {
+                    (*filter_id, FilterCallbackEvent::RecordIndex(*data))
+                }
+                _ => continue,
+            };
+            let result = self
+                .filter_producer_gates
+                .get(&id)
+                .ok_or(DemuxRuntimeError::filter_missing(id))
+                .and_then(|gate| {
+                    gate.project_callback_order(id, event.clone())
+                        .map_err(|error| DemuxRuntimeError::queue_runtime_error(id, error))
+                });
+            match result {
+                Ok(Some(order)) => report.callback_orders.push(order),
+                Ok(None) => {
+                    if let FilterCallbackEvent::Media(descriptor) = event {
+                        if let Err(error) = self.discard_undelivered_filter_events(
+                            id,
+                            vec![PipelineGeneratedEvent::AvMedia {
+                                filter_id: id,
+                                descriptor,
+                            }],
+                        ) {
+                            if let Some(pid) = pid {
+                                report.diagnostics.push(
+                                    PipelineDiagnostic::filter_queue_payload_delivery_failure(
+                                        pid, id, error,
+                                    ),
+                                );
+                            } else {
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    self.quarantine_filter_runtime(id);
+                    if let Some(pid) = pid {
+                        report.diagnostics.push(
+                            PipelineDiagnostic::filter_queue_payload_delivery_failure(
+                                pid, id, error,
+                            ),
+                        );
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn collect_ready_filter_events(

@@ -834,7 +834,7 @@ impl TunerServiceRuntime {
                 );
             }
             events.extend(runtime.filter_event_delivery_snapshots(
-                &consumed.packet_reports,
+                &mut consumed.packet_reports,
                 &mut start_id_snapshot_emitted,
             )?);
         }

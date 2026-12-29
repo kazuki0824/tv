@@ -186,7 +186,7 @@ impl TunerServiceRuntime {
         let demux_ids = self.registry.demux_ids();
         let mut reports = Vec::new();
         for demux_id in &demux_ids {
-            let events = self
+            let report = self
                 .registry
                 .demux_runtime_mut(*demux_id)
                 .ok_or_else(|| {
@@ -195,15 +195,11 @@ impl TunerServiceRuntime {
                         "demux runtime is missing while polling delayed filter events",
                     )
                 })?
-                .take_ready_filter_events()
+                .take_ready_filter_callback_report()
                 .map_err(demux_runtime_error_to_hal)?;
-            if !events.is_empty() {
-                let mut report = PipelineReport::default();
-                report.generated_events = events;
-                reports.push(report);
-            }
+            reports.push(report);
         }
-        let snapshots = self.filter_event_delivery_snapshots(&reports, &mut BTreeSet::new())?;
+        let snapshots = self.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new())?;
         let next_deadline = demux_ids
             .into_iter()
             .filter_map(|demux_id| {

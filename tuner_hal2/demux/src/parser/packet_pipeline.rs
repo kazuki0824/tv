@@ -533,7 +533,7 @@ pub enum PipelineInputKind {
     },
 }
 
-#[derive(Debug, Default, Clone, Eq, PartialEq)]
+#[derive(Debug, Default, Eq, PartialEq)]
 pub struct PipelineReport {
     pub accepted_packets: usize,
     pub dropped_packets: usize,
@@ -542,7 +542,14 @@ pub struct PipelineReport {
     pub assembly_suppression_reasons: Vec<PipelineAssemblySuppressionReason>,
     pub delivery_actions: Vec<PipelineDeliveryAction>,
     pub generated_events: Vec<PipelineGeneratedEvent>,
+    pub(crate) callback_orders: Vec<crate::FilterCallbackOrder>,
     pub diagnostics: Vec<PipelineDiagnostic>,
+}
+
+impl PipelineReport {
+    pub fn take_callback_orders(&mut self) -> Vec<crate::FilterCallbackOrder> {
+        std::mem::take(&mut self.callback_orders)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]

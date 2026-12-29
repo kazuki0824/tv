@@ -584,8 +584,9 @@ fn finish_record_delay(demux: &mut DemuxRuntime) -> Vec<TsRecordEventData> {
         );
     }
     demux
-        .take_ready_filter_events()
+        .take_ready_filter_callback_report()
         .unwrap()
+        .generated_events
         .into_iter()
         .filter_map(|event| match event {
             PipelineGeneratedEvent::RecordIndex { filter_id: 1, data } => Some(data),
@@ -649,7 +650,11 @@ fn recording_delay_capacity_counts_packet_batches_not_slice_count() {
                 .map(|index| index.byte_number),
         );
         assert_eq!(observed, expected);
-        assert!(demux.take_ready_filter_events().unwrap().is_empty());
+        assert!(demux
+            .take_ready_filter_callback_report()
+            .unwrap()
+            .generated_events
+            .is_empty());
         assert_eq!(host_ci_queue_snapshots()[1], recorded);
         assert_eq!(recorded.len(), 3384);
     }
@@ -794,7 +799,11 @@ fn recording_avc_pts_survives_every_access_unit_split() {
             [(expected_offset as i64, 7)],
             "split={split}"
         );
-        assert!(demux.take_ready_filter_events().unwrap().is_empty());
+        assert!(demux
+            .take_ready_filter_callback_report()
+            .unwrap()
+            .generated_events
+            .is_empty());
         assert_eq!(host_ci_queue_snapshots()[1], recorded, "split={split}");
     }
 }

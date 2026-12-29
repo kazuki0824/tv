@@ -1,11 +1,11 @@
 use super::{DemuxRuntime, DemuxRuntimeError};
 use crate::config::FilterDelayReadiness;
-use crate::packet_pipeline::PipelineGeneratedEvent;
+use crate::packet_pipeline::{PipelineGeneratedEvent, PipelineReport};
 
 impl DemuxRuntime {
     /// 既存のFilterDelayHint状態で配送可能になったcallback eventだけを取り出す。
     /// 遅延状態の正本はFilterRuntime、保留eventの正本はFilterProducerDrainGateに置く。
-    pub fn take_ready_filter_events(
+    fn take_ready_filter_events(
         &mut self,
     ) -> Result<Vec<PipelineGeneratedEvent>, DemuxRuntimeError> {
         let ready_filter_ids: Vec<i32> = self
@@ -33,6 +33,28 @@ impl DemuxRuntime {
             events.extend(pending);
         }
         Ok(events)
+    }
+
+    pub fn take_ready_filter_callback_report(
+        &mut self,
+    ) -> Result<PipelineReport, DemuxRuntimeError> {
+        let mut report = PipelineReport::default();
+        for (id, filter) in &self.filters {
+            if !filter.state().is_started() {
+                continue;
+            }
+            let gate = self
+                .filter_producer_gates
+                .get(id)
+                .ok_or(DemuxRuntimeError::filter_missing(*id))?;
+            report.callback_orders.extend(
+                gate.take_deferred_callback_orders()
+                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?,
+            );
+        }
+        report.generated_events = self.take_ready_filter_events()?;
+        self.project_committed_filter_callbacks(None, &mut report)?;
+        Ok(report)
     }
 
     /// FilterRuntimeが保持する正本deadlineのうち、最も早い時刻を返す。
@@ -84,12 +106,19 @@ mod tests {
         demux.filters.insert(7, filter);
         demux.filter_producer_gates.insert(7, gate);
 
-        assert!(demux.take_ready_filter_events().unwrap().is_empty());
+        assert!(demux
+            .take_ready_filter_callback_report()
+            .unwrap()
+            .generated_events
+            .is_empty());
         assert!(demux.next_filter_delivery_deadline().is_some());
 
         std::thread::sleep(Duration::from_millis(10));
 
-        let events = demux.take_ready_filter_events().unwrap();
+        let events = demux
+            .take_ready_filter_callback_report()
+            .unwrap()
+            .generated_events;
         assert_eq!(events.len(), 1);
         assert!(matches!(
             events[0],

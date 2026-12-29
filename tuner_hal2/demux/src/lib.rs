@@ -86,17 +86,18 @@ pub use runtime::{
     DvrQueueCleanupStepOutcome, DvrRuntimeConfigureRequest, DvrRuntimeOperationRequest,
     DvrRuntimeRegistrationRequest, DvrRuntimeSnapshot, DvrRuntimeState, DvrStatusEvent,
     DvrStatusIntervalRuntimeRequest, DvrStatusReportingRequest, FilterAvHandleReleaseRequest,
-    FilterAvStreamTypeRuntimeRequest, FilterCallbackAdmission, FilterCallbackOrder,
-    FilterCallbackPermit, FilterConfigureOutcome, FilterConfigureReport, FilterConfigureStep,
-    FilterDelayHintRuntimeRequest, FilterRuntimeConfigureRequest, FilterRuntimeOperationKind,
-    FilterRuntimeOperationOutcome, FilterRuntimeOperationReport, FilterRuntimeOperationRequest,
-    FilterRuntimeOperationSkipReason, FilterRuntimeOperationStep,
-    FilterRuntimeOperationStepOutcome, FilterRuntimeRegistrationRequest, FilterRuntimeSnapshot,
-    FilterRuntimeState, FilterSourceConnectRequest, FilterSourceDisconnectRequest,
-    FilterStatusEvent, PlaybackConsumeReport, PlaybackFlushDiagnostic, PlaybackQueueReadTxn,
-    PlaybackStats, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
-    QueueDescriptorQueryError, QueueDescriptorSnapshot, QueueGrantorDescriptorSnapshot,
-    QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind, RecordDvrFilterRelationState,
+    FilterAvStreamTypeRuntimeRequest, FilterCallbackAdmission, FilterCallbackEvent,
+    FilterCallbackOrder, FilterCallbackPermit, FilterCallbackStart, FilterConfigureOutcome,
+    FilterConfigureReport, FilterConfigureStep, FilterDelayHintRuntimeRequest,
+    FilterRuntimeConfigureRequest, FilterRuntimeOperationKind, FilterRuntimeOperationOutcome,
+    FilterRuntimeOperationReport, FilterRuntimeOperationRequest, FilterRuntimeOperationSkipReason,
+    FilterRuntimeOperationStep, FilterRuntimeOperationStepOutcome,
+    FilterRuntimeRegistrationRequest, FilterRuntimeSnapshot, FilterRuntimeState,
+    FilterSourceConnectRequest, FilterSourceDisconnectRequest, FilterStatusEvent,
+    PlaybackConsumeReport, PlaybackFlushDiagnostic, PlaybackQueueReadTxn, PlaybackStats,
+    QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueDescriptorQueryError,
+    QueueDescriptorSnapshot, QueueGrantorDescriptorSnapshot, QueueRuntimeError,
+    QueueRuntimeErrorKind, QueueRuntimeLockKind, RecordDvrFilterRelationState,
     SourceBoundaryOutcome, SourceBoundaryReport, SourceBoundaryStep, StreamBoundaryError,
     StreamBoundaryReport, ValidatedPacketIngressRequest, WatermarkClassifier, WatermarkDecision,
     WatermarkPolicy, WatermarkQueueSnapshot,
@@ -6985,8 +6986,9 @@ mod tests {
                         );
                     }
                     let indexes: Vec<_> = demux
-                        .take_ready_filter_events()
+                        .take_ready_filter_callback_report()
                         .unwrap()
+                        .generated_events
                         .into_iter()
                         .filter_map(|event| match event {
                             PipelineGeneratedEvent::RecordIndex {
@@ -7176,8 +7178,9 @@ mod tests {
                         );
                     }
                     let indexes: Vec<_> = demux
-                        .take_ready_filter_events()
+                        .take_ready_filter_callback_report()
                         .unwrap()
+                        .generated_events
                         .into_iter()
                         .filter_map(|event| match event {
                             PipelineGeneratedEvent::RecordIndex { filter_id, data } => {
@@ -7600,7 +7603,13 @@ mod tests {
                 demux
                     .set_filter_delay_hint(76, FilterDelayHint::DataSizeDelayBytes(0))
                     .unwrap();
-                assert!(sibling_indices(demux.take_ready_filter_events().unwrap()).is_empty());
+                assert!(sibling_indices(
+                    demux
+                        .take_ready_filter_callback_report()
+                        .unwrap()
+                        .generated_events
+                )
+                .is_empty());
                 demux
                     .remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(75))
                     .unwrap();

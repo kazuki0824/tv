@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, Weak};
 
 use android_hardware_common::aidl::android::hardware::common::NativeHandle::NativeHandle;
@@ -20,8 +20,9 @@ use maleicacid_tuner_hal2_demux::{
 use maleicacid_tuner_hal2_service_runtime::{
     CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport, ClassifiedWorkerTerminalResult,
     FilterCallbackDeliveryDiagnosticPhase, FilterCallbackDeliveryDiagnosticRecord,
-    FilterEventDelivery, FilterEventDeliverySnapshot, FilterEventDispatcher, TunerServiceRuntime,
-    WorkerContext, WorkerFailureClassifier, WorkerRuntime, WorkerTerminalResult,
+    FilterCallbackDispatchPlan, FilterEventDelivery, FilterEventDeliverySnapshot,
+    FilterEventDispatcher, TunerServiceRuntime, WorkerContext, WorkerFailureClassifier,
+    WorkerRuntime, WorkerTerminalResult,
 };
 
 use crate::object_handle::AidlObjectHandle;
@@ -108,7 +109,7 @@ fn release_undelivered_media(
 ) -> Result<(), HalError> {
     if !batch
         .iter()
-        .any(|snapshot| matches!(snapshot.event, FilterEventDelivery::Media(_)))
+        .any(|snapshot| matches!(snapshot.event(), FilterEventDelivery::Media(_)))
     {
         return Ok(());
     }
@@ -184,7 +185,7 @@ fn aidl_media_timestamp_90khz(
 fn event_from_snapshot(
     snapshot: &FilterEventDeliverySnapshot,
 ) -> Result<AidlFilterCallbackDelivery, HalError> {
-    match snapshot.event.clone() {
+    match snapshot.event().clone() {
         FilterEventDelivery::StartId(start_id) => Ok(AidlFilterCallbackDelivery::Event(
             DemuxFilterEvent::StartId(start_id),
         )),
@@ -384,28 +385,28 @@ fn take_callback_event_batch(
     pending: &mut VecDeque<FilterEventDeliverySnapshot>,
 ) -> Vec<FilterEventDeliverySnapshot> {
     let batchable = matches!(
-        &first.event,
+        first.event(),
         FilterEventDelivery::Media(_)
             | FilterEventDelivery::Section { .. }
             | FilterEventDelivery::Pes { .. }
             | FilterEventDelivery::RecordIndex(_)
     );
-    let object_id = first.object_id;
-    let generation = first.generation;
-    let filter_id = first.filter_id;
-    let delivery_generation = first.delivery_generation;
+    let object_id = first.object_id();
+    let generation = first.generation();
+    let filter_id = first.filter_id();
+    let delivery_generation = first.delivery_generation();
     let mut batch = vec![first];
     if batchable {
         while pending.front().is_some_and(|next| {
-            next.object_id == object_id
-                && next.generation == generation
-                && next.filter_id == filter_id
-                && next.delivery_generation == delivery_generation
+            next.object_id() == object_id
+                && next.generation() == generation
+                && next.filter_id() == filter_id
+                && next.delivery_generation() == delivery_generation
                 && batch
                     .last()
                     .is_some_and(|last| last.immediately_precedes(next))
                 && matches!(
-                    &next.event,
+                    next.event(),
                     FilterEventDelivery::Media(_)
                         | FilterEventDelivery::Section { .. }
                         | FilterEventDelivery::Pes { .. }
@@ -430,15 +431,41 @@ fn retry_current_callback_batch(
     let Some(first) = batch.first() else {
         return Ok(false);
     };
-    if !TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback再確認")?
-        .is_filter_callback_order_current(first)?
-    {
+    // A superseded or already-delivered startId never retries; ordinary notices
+    // alone retain their receipt and can be deferred/replanned.
+    if !first.has_callback_order() {
         return Ok(false);
     }
-    for event in batch.drain(..).rev() {
-        pending.push_front(event);
+    let mut service = TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback再確認")?;
+    match service.plan_filter_callback_dispatch(first)? {
+        FilterCallbackDispatchPlan::Stale => Ok(false),
+        FilterCallbackDispatchPlan::Deferred => {
+            for event in batch.drain(..) {
+                service.defer_filter_callback_snapshot(event)?;
+            }
+            drop(service);
+            maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime)?;
+            Ok(true)
+        }
+        plan => {
+            drop(service);
+            for event in batch.drain(..).rev() {
+                pending.push_front(event);
+            }
+            if let FilterCallbackDispatchPlan::StartId(start) = plan {
+                pending.push_front(start);
+            }
+            Ok(true)
+        }
     }
-    Ok(true)
+}
+
+fn block_failed_start(
+    runtime: &Arc<Mutex<TunerServiceRuntime>>,
+    snapshot: &FilterEventDeliverySnapshot,
+) -> Result<(), HalError> {
+    TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter startId配送失敗")?
+        .block_filter_callback_generation(snapshot)
 }
 
 impl FilterEventDispatcher for AidlFilterEventDispatcher {
@@ -456,53 +483,48 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
         snapshots: Vec<FilterEventDeliverySnapshot>,
     ) -> Result<(), HalError> {
         let mut failures = FirstErrorCollector::new();
-        let mut start_id_blocked = BTreeSet::new();
         let mut pending: VecDeque<_> = snapshots.into();
         while let Some(snapshot) = pending.pop_front() {
-            let delivery_key = (
-                snapshot.object_id.0,
-                snapshot.generation.0,
-                snapshot.delivery_generation,
-            );
-            let pending_start_id = match &snapshot.event {
+            let pending_start_id = match snapshot.event() {
                 FilterEventDelivery::StartId(start_id) => Some(*start_id),
                 _ => None,
             };
             let handle = AidlObjectHandle::new(
                 AidlObjectKind::Filter,
-                snapshot.object_id,
-                snapshot.generation,
+                snapshot.object_id(),
+                snapshot.generation(),
             );
             // startIdとstatusは単独配送。通常eventは同一Filter/世代の連続分だけ集約する。
             let mut batch = take_callback_event_batch(snapshot, &mut pending);
-            if pending_start_id.is_some_and(|id| start_id_blocked.contains(&(delivery_key, id))) {
-                failures.push_result(release_undelivered_media(runtime, &batch));
-                continue;
-            }
-            if pending_start_id.is_none() && batch[0].has_callback_order() {
-                let required =
-                    TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter startId前置確認")
-                        .and_then(|service| service.required_filter_callback_start_id(&batch[0]));
-                match required {
-                    Ok(Some(start)) => {
-                        if let FilterEventDelivery::StartId(id) = &start.event {
-                            if start_id_blocked.contains(&(delivery_key, *id)) {
-                                failures.push_result(release_undelivered_media(runtime, &batch));
-                                continue;
-                            }
-                        }
-                        for event in batch.into_iter().rev() {
-                            pending.push_front(event);
-                        }
-                        pending.push_front(start);
-                        continue;
+            let plan =
+                TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback前置確認")
+                    .and_then(|service| service.plan_filter_callback_dispatch(&batch[0]));
+            match plan {
+                Ok(FilterCallbackDispatchPlan::Ready) => {}
+                Ok(FilterCallbackDispatchPlan::StartId(start)) => {
+                    for event in batch.into_iter().rev() {
+                        pending.push_front(event);
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        failures.push_error(error);
-                        failures.push_result(release_undelivered_media(runtime, &batch));
-                        continue;
+                    pending.push_front(start);
+                    continue;
+                }
+                Ok(FilterCallbackDispatchPlan::Deferred) => {
+                    match retry_current_callback_batch(runtime, &mut batch, &mut pending) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(error) => failures.push_error(error),
                     }
+                    failures.push_result(release_undelivered_media(runtime, &batch));
+                    continue;
+                }
+                Ok(FilterCallbackDispatchPlan::Stale) => {
+                    failures.push_result(release_undelivered_media(runtime, &batch));
+                    continue;
+                }
+                Err(error) => {
+                    failures.push_error(error);
+                    failures.push_result(release_undelivered_media(runtime, &batch));
+                    continue;
                 }
             }
             let context = match self.context.upgrade() {
@@ -512,8 +534,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         HalInternalKind::InvariantViolation,
                         "AIDL service context is not available for filter callback delivery",
                     ));
-                    if let Some(id) = pending_start_id {
-                        start_id_blocked.insert((delivery_key, id));
+                    if pending_start_id.is_some() {
+                        failures.push_result(block_failed_start(runtime, &batch[0]));
                     }
                     failures.push_result(release_undelivered_media(runtime, &batch));
                     continue;
@@ -540,8 +562,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                             CallbackDeliveryFailurePhase::RuntimePolicySkip,
                             primary,
                         ));
-                        if let Some(id) = pending_start_id {
-                            start_id_blocked.insert((delivery_key, id));
+                        if pending_start_id.is_some() {
+                            failures.push_result(block_failed_start(runtime, &batch[0]));
                         }
                         failures.push_result(release_undelivered_media(runtime, &batch));
                         continue;
@@ -561,8 +583,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::CallbackArtifactLookup,
                         primary,
                     ));
-                    if let Some(id) = pending_start_id {
-                        start_id_blocked.insert((delivery_key, id));
+                    if pending_start_id.is_some() {
+                        failures.push_result(block_failed_start(runtime, &batch[0]));
                     }
                     failures.push_result(release_undelivered_media(runtime, &batch));
                     continue;
@@ -576,8 +598,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::CallbackArtifactLookup,
                         primary,
                     ));
-                    if let Some(id) = pending_start_id {
-                        start_id_blocked.insert((delivery_key, id));
+                    if pending_start_id.is_some() {
+                        failures.push_result(block_failed_start(runtime, &batch[0]));
                     }
                     failures.push_result(release_undelivered_media(runtime, &batch));
                     continue;
@@ -603,8 +625,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                             CallbackDeliveryFailurePhase::EventConversion,
                             primary,
                         ));
-                        if let Some(id) = pending_start_id {
-                            start_id_blocked.insert((delivery_key, id));
+                        if pending_start_id.is_some() {
+                            failures.push_result(block_failed_start(runtime, snapshot));
                         }
                         return false;
                     }
@@ -635,8 +657,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::RuntimePolicySkip,
                         primary,
                     ));
-                    if let Some(id) = pending_start_id {
-                        start_id_blocked.insert((delivery_key, id));
+                    if pending_start_id.is_some() {
+                        failures.push_result(block_failed_start(runtime, &batch[0]));
                     }
                     failures.push_result(release_undelivered_media(runtime, &batch));
                     continue;
@@ -662,8 +684,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     CallbackDeliveryFailurePhase::BinderDelivery,
                     primary,
                 ));
-                if let Some(id) = pending_start_id {
-                    start_id_blocked.insert((delivery_key, id));
+                if pending_start_id.is_some() {
+                    failures.push_result(block_failed_start(runtime, &batch[0]));
                 }
                 continue;
             }
@@ -681,8 +703,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::PostDeliveryCommit,
                         error,
                     ));
-                    if let Some(id) = pending_start_id {
-                        start_id_blocked.insert((delivery_key, id));
+                    if pending_start_id.is_some() {
+                        failures.push_result(block_failed_start(runtime, &batch[0]));
                     }
                 }
             }
@@ -778,11 +800,11 @@ mod tests {
             [1, 2, 1, 1]
         );
         assert!(matches!(
-            batches[0][0].event,
+            batches[0][0].event(),
             FilterEventDelivery::StartId(8)
         ));
         assert!(matches!(
-            batches[2][0].event,
+            batches[2][0].event(),
             FilterEventDelivery::Status(FilterStatusEvent::DataReady)
         ));
         let converted = batches
@@ -811,20 +833,28 @@ mod tests {
             version: 1,
             section_num: 0,
         });
-        let mut different_filter = snapshot(FilterEventDelivery::Section {
-            data_length: 30,
-            table_id: 0x42,
-            version: 1,
-            section_num: 0,
-        });
-        different_filter.filter_id = 4;
-        let mut different_generation = snapshot(FilterEventDelivery::Section {
-            data_length: 40,
-            table_id: 0x42,
-            version: 1,
-            section_num: 0,
-        });
-        different_generation.generation = AidlObjectGeneration(3);
+        let different_filter = FilterEventDeliverySnapshot::for_aidl_test(
+            AidlObjectId(1),
+            AidlObjectGeneration(2),
+            4,
+            FilterEventDelivery::Section {
+                data_length: 30,
+                table_id: 0x42,
+                version: 1,
+                section_num: 0,
+            },
+        );
+        let different_generation = FilterEventDeliverySnapshot::for_aidl_test(
+            AidlObjectId(1),
+            AidlObjectGeneration(3),
+            3,
+            FilterEventDelivery::Section {
+                data_length: 40,
+                table_id: 0x42,
+                version: 1,
+                section_num: 0,
+            },
+        );
         let mut pending = vec![first, second, different_filter, different_generation]
             .into_iter()
             .collect::<VecDeque<_>>();

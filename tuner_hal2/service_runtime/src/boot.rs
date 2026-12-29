@@ -19,7 +19,7 @@ use maleicacid_tuner_hal2_demux::config::{
 };
 use maleicacid_tuner_hal2_demux::OpenFilterRequest;
 use maleicacid_tuner_hal2_demux::{
-    AvMediaEventDescriptor, AvSharedBacking, DemuxRuntimeError, DemuxRuntimeErrorKind,
+    AvSharedBacking, DemuxRuntimeError, DemuxRuntimeErrorKind,
     DemuxRuntimeState, DvrKind, DvrRuntimeState, PipelineBoundaryReason, PipelineDiagnostic,
     PipelineReport, PipelineResetReport, StreamBoundaryReport, TsInputOrigin,
     TsPacketValidationError, ValidatedTsPacket,
@@ -207,15 +207,32 @@ pub struct FrontendDemuxPacketSink {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct FilterEventDeliverySnapshot {
-    pub object_id: AidlObjectId,
-    pub generation: AidlObjectGeneration,
-    pub filter_id: i32,
-    pub delivery_generation: u64,
+    object_id: AidlObjectId,
+    generation: AidlObjectGeneration,
+    filter_id: i32,
+    delivery_generation: u64,
     callback_order: Option<maleicacid_tuner_hal2_demux::FilterCallbackOrder>,
-    pub event: FilterEventDelivery,
+    callback_start: Option<maleicacid_tuner_hal2_demux::FilterCallbackStart>,
+    event: FilterEventDelivery,
 }
 
 impl FilterEventDeliverySnapshot {
+    pub fn object_id(&self) -> AidlObjectId {
+        self.object_id
+    }
+    pub fn generation(&self) -> AidlObjectGeneration {
+        self.generation
+    }
+    pub fn filter_id(&self) -> i32 {
+        self.filter_id
+    }
+    pub fn delivery_generation(&self) -> u64 {
+        self.delivery_generation
+    }
+    pub fn event(&self) -> &FilterEventDelivery {
+        &self.event
+    }
+
     pub fn has_callback_order(&self) -> bool {
         self.callback_order.is_some()
     }
@@ -241,9 +258,18 @@ impl FilterEventDeliverySnapshot {
             filter_id,
             delivery_generation: 0,
             callback_order: None,
+            callback_start: None,
             event,
         }
     }
+}
+
+#[derive(Debug)]
+pub enum FilterCallbackDispatchPlan {
+    Ready,
+    StartId(FilterEventDeliverySnapshot),
+    Deferred,
+    Stale,
 }
 
 /// AIDL object寿命とFilter配送ownerに結び付いた一回分のcallback配送。
@@ -284,29 +310,15 @@ static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallb
 #[cfg(test)]
 static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackOrder: Clone, Copy);
 #[cfg(test)]
+static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackStart: Clone, Copy);
+#[cfg(test)]
 static_assertions::assert_not_impl_any!(FilterEventDeliverySnapshot: Clone, Copy);
 #[cfg(test)]
 static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackPermit: Clone, Copy);
 #[cfg(test)]
 static_assertions::assert_not_impl_any!(FilterCallbackDeliveryPermit: Clone, Copy);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum FilterEventDelivery {
-    StartId(i32),
-    Status(maleicacid_tuner_hal2_demux::FilterStatusEvent),
-    Media(AvMediaEventDescriptor),
-    Section {
-        data_length: usize,
-        table_id: i32,
-        version: i32,
-        section_num: i32,
-    },
-    Pes {
-        stream_id: i32,
-        data_length: usize,
-    },
-    RecordIndex(maleicacid_tuner_hal2_demux::TsRecordEventData),
-}
+pub use maleicacid_tuner_hal2_demux::FilterCallbackEvent as FilterEventDelivery;
 
 pub trait FilterEventDispatcher: Send + Sync {
     fn wake(&self) -> Result<(), HalError>;
@@ -396,7 +408,7 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
                 .registry
                 .descrambler_key_refresh_requests_for_frontend(self.frontend_id);
             let packet_keys = runtime.registry.snapshot_descrambler_packet_keys(requests);
-            let reports = runtime.push_frontend_ts_packet_to_bound_demuxes(
+            let mut reports = runtime.push_frontend_ts_packet_to_bound_demuxes(
                 self.frontend_id,
                 packet,
                 &packet_keys,
@@ -405,7 +417,7 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
             if reports.is_empty() {
                 return Ok(());
             }
-            runtime.filter_event_delivery_snapshots(&reports, &mut BTreeSet::new())?
+            runtime.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new())?
         };
         let wake_result = self.dispatcher.wake();
         let delivery_result = if events.is_empty() {
@@ -1082,71 +1094,15 @@ impl TunerServiceRuntime {
 
     fn filter_event_delivery_snapshots(
         &mut self,
-        reports: &[PipelineReport],
+        reports: &mut [PipelineReport],
         start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, u64, i32)>,
     ) -> Result<Vec<FilterEventDeliverySnapshot>, HalError> {
         let mut snapshots = Vec::new();
-        for event in reports
-            .iter()
-            .flat_map(|report| report.generated_events.iter())
+        for order in reports
+            .iter_mut()
+            .flat_map(PipelineReport::take_callback_orders)
         {
-            use maleicacid_tuner_hal2_demux::PipelineGeneratedEvent;
-            let (filter_id, event) = match event {
-                PipelineGeneratedEvent::FilterStatus { filter_id, status } => {
-                    (*filter_id, FilterEventDelivery::Status(*status))
-                }
-                PipelineGeneratedEvent::AvMedia {
-                    filter_id,
-                    descriptor,
-                } => (*filter_id, FilterEventDelivery::Media(descriptor.clone())),
-                PipelineGeneratedEvent::SectionPayloadReady {
-                    filter_id,
-                    raw,
-                    bytes,
-                    ..
-                } => {
-                    if *raw {
-                        continue;
-                    }
-                    let header = maleicacid_tuner_hal2_demux::parse_section_header(bytes, 12)
-                        .ok_or_else(|| {
-                            HalError::internal(
-                                HalInternalKind::InvariantViolation,
-                                "accepted Section event has invalid header",
-                            )
-                        })?;
-                    (
-                        *filter_id,
-                        FilterEventDelivery::Section {
-                            data_length: bytes.len(),
-                            table_id: i32::from(header.table_id),
-                            version: i32::from(header.version.unwrap_or(0)),
-                            section_num: i32::from(header.section_number.unwrap_or(0)),
-                        },
-                    )
-                }
-                PipelineGeneratedEvent::PesPacketReady {
-                    filter_id,
-                    raw,
-                    packet,
-                    ..
-                } => {
-                    if *raw {
-                        continue;
-                    }
-                    (
-                        *filter_id,
-                        FilterEventDelivery::Pes {
-                            stream_id: i32::from(packet.stream_id),
-                            data_length: packet.raw_bytes.len(),
-                        },
-                    )
-                }
-                PipelineGeneratedEvent::RecordIndex { filter_id, data } => {
-                    (*filter_id, FilterEventDelivery::RecordIndex(*data))
-                }
-                _ => continue,
-            };
+            let filter_id = order.filter_id();
             let Some(entry) = self
                 .object_table
                 .live_entry_for_runtime(AidlObjectKind::Filter, LedgerId(i64::from(filter_id)))
@@ -1174,13 +1130,12 @@ impl TunerServiceRuntime {
                         "event配送準備中にlive filter demuxがありません",
                     )
                 })?;
-            let delivery_generation = demux
-                .filter_delivery_generation(filter_id)
-                .map_err(demux_runtime_error_to_hal)?;
-            if let Some(start_id) = demux
-                .active_filter_callback_start_id(filter_id)
+            let delivery_generation = order.generation();
+            if let Some(start) = demux
+                .project_filter_callback_start(&order)
                 .map_err(demux_runtime_error_to_hal)?
             {
+                let start_id = start.start_id();
                 if start_id_snapshot_emitted.insert((
                     object_id,
                     generation,
@@ -1193,25 +1148,27 @@ impl TunerServiceRuntime {
                         filter_id,
                         delivery_generation,
                         callback_order: None,
+                        callback_start: Some(start),
                         event: FilterEventDelivery::StartId(start_id),
                     });
                 }
             }
-            let callback_order = if matches!(event, FilterEventDelivery::Status(_)) {
-                None
-            } else {
-                Some(
-                    demux
-                        .project_filter_callback_order(filter_id)
-                        .map_err(demux_runtime_error_to_hal)?,
-                )
-            };
+            let event = order
+                .event()
+                .ok_or_else(|| {
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "projected callback event is missing",
+                    )
+                })?
+                .clone();
             snapshots.push(FilterEventDeliverySnapshot {
                 object_id,
                 generation,
                 filter_id,
                 delivery_generation,
-                callback_order,
+                callback_order: Some(order),
+                callback_start: None,
                 event,
             });
         }
@@ -1246,7 +1203,7 @@ impl TunerServiceRuntime {
 
     /// 保持された通知の前にも、その時点で必要なstartIdを単独配送する。
     /// 明示的なデータ境界を越えたsnapshotは復活させない。
-    pub fn required_filter_callback_start_id(
+    fn required_filter_callback_start_id(
         &self,
         snapshot: &FilterEventDeliverySnapshot,
     ) -> Result<Option<FilterEventDeliverySnapshot>, HalError> {
@@ -1274,20 +1231,24 @@ impl TunerServiceRuntime {
         {
             return Ok(None);
         }
+        let Some(order) = snapshot.callback_order.as_ref() else {
+            return Ok(None);
+        };
         Ok(demux
-            .active_filter_callback_start_id(snapshot.filter_id)
+            .project_filter_callback_start(order)
             .map_err(demux_runtime_error_to_hal)?
-            .map(|start_id| FilterEventDeliverySnapshot {
+            .map(|start| FilterEventDeliverySnapshot {
                 object_id: snapshot.object_id,
                 generation: snapshot.generation,
                 filter_id: snapshot.filter_id,
                 delivery_generation: snapshot.delivery_generation,
                 callback_order: None,
-                event: FilterEventDelivery::StartId(start_id),
+                event: FilterEventDelivery::StartId(start.start_id()),
+                callback_start: Some(start),
             }))
     }
 
-    pub fn is_filter_callback_order_current(
+    fn is_filter_callback_order_current(
         &self,
         snapshot: &FilterEventDeliverySnapshot,
     ) -> Result<bool, HalError> {
@@ -1313,17 +1274,115 @@ impl TunerServiceRuntime {
             .map_err(demux_runtime_error_to_hal)
     }
 
+    pub fn plan_filter_callback_dispatch(
+        &self,
+        snapshot: &FilterEventDeliverySnapshot,
+    ) -> Result<FilterCallbackDispatchPlan, HalError> {
+        if matches!(snapshot.event, FilterEventDelivery::StartId(_)) {
+            return Ok(FilterCallbackDispatchPlan::Ready);
+        }
+        if !self.is_filter_callback_order_current(snapshot)? {
+            return Ok(FilterCallbackDispatchPlan::Stale);
+        }
+        if self.should_defer_filter_callback_snapshot(snapshot)? {
+            return Ok(FilterCallbackDispatchPlan::Deferred);
+        }
+        if let Some(start) = self.required_filter_callback_start_id(snapshot)? {
+            return Ok(FilterCallbackDispatchPlan::StartId(start));
+        }
+        Ok(FilterCallbackDispatchPlan::Ready)
+    }
+    fn should_defer_filter_callback_snapshot(
+        &self,
+        snapshot: &FilterEventDeliverySnapshot,
+    ) -> Result<bool, HalError> {
+        let Some(order) = snapshot.callback_order.as_ref() else {
+            return Ok(false);
+        };
+        let Some(demux_id) = self.filter_callback_owner_demux(
+            snapshot.object_id,
+            snapshot.generation,
+            snapshot.filter_id,
+        )?
+        else {
+            return Ok(false);
+        };
+        self.registry
+            .demux_runtime(demux_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "live filter demux is missing",
+                )
+            })?
+            .should_defer_filter_callback_order(order)
+            .map_err(demux_runtime_error_to_hal)
+    }
+    pub fn defer_filter_callback_snapshot(
+        &mut self,
+        mut snapshot: FilterEventDeliverySnapshot,
+    ) -> Result<(), HalError> {
+        let Some(order) = snapshot.callback_order.take() else {
+            return Ok(());
+        };
+        let result = (|| match self.filter_callback_owner_demux(
+            snapshot.object_id,
+            snapshot.generation,
+            snapshot.filter_id,
+        )? {
+            Some(demux_id) => self
+                .registry
+                .demux_runtime(demux_id)
+                .ok_or_else(|| {
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "live filter demux is missing",
+                    )
+                })?
+                .defer_filter_callback_order(order)
+                .map_err(demux_runtime_error_to_hal),
+            None => Ok(false),
+        })();
+        let mut failures = FirstErrorCollector::new();
+        match result {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error) => failures.push_error(error),
+        }
+        failures.push_result(self.discard_undelivered_filter_media(&snapshot));
+        failures.into_result()
+    }
+    pub fn block_filter_callback_generation(
+        &self,
+        snapshot: &FilterEventDeliverySnapshot,
+    ) -> Result<(), HalError> {
+        let Some(start) = snapshot.callback_start.as_ref() else {
+            return Ok(());
+        };
+        let Some(demux_id) = self.filter_callback_owner_demux(
+            snapshot.object_id,
+            snapshot.generation,
+            snapshot.filter_id,
+        )?
+        else {
+            return Ok(());
+        };
+        self.registry
+            .demux_runtime(demux_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "live filter demux is missing",
+                )
+            })?
+            .block_filter_callback_generation(start)
+            .map_err(demux_runtime_error_to_hal)
+    }
+
     fn callback_delivery_admission(
         &self,
         snapshot: &FilterEventDeliverySnapshot,
     ) -> Result<Option<maleicacid_tuner_hal2_demux::FilterCallbackAdmission>, HalError> {
-        let data_event = !matches!(
-            snapshot.event,
-            FilterEventDelivery::StartId(_) | FilterEventDelivery::Status(_)
-        );
-        if snapshot.has_callback_order() != data_event {
-            return Ok(None);
-        }
         let Some(demux_id) = self.filter_callback_owner_demux(
             snapshot.object_id,
             snapshot.generation,
@@ -1338,17 +1397,12 @@ impl TunerServiceRuntime {
                 "live filter demux is missing",
             )
         })?;
-        demux
-            .filter_callback_admission(
-                snapshot.filter_id,
-                snapshot.delivery_generation,
-                match snapshot.event {
-                    FilterEventDelivery::StartId(id) => Some(id),
-                    _ => None,
-                },
-                snapshot.callback_order.as_ref(),
-            )
-            .map_err(demux_runtime_error_to_hal)
+        match (&snapshot.callback_order, &snapshot.callback_start) {
+            (Some(order), None) => demux.filter_callback_admission(order),
+            (None, Some(start)) => demux.filter_start_callback_admission(start),
+            _ => return Ok(None),
+        }
+        .map_err(demux_runtime_error_to_hal)
     }
 
     pub fn begin_filter_callback_delivery(
@@ -1461,39 +1515,19 @@ impl TunerServiceRuntime {
     #[cfg(test)]
     fn commit_filter_start_id_delivery_for_test(
         &mut self,
-        object_id: AidlObjectId,
-        object_generation: AidlObjectGeneration,
-        filter_id: i32,
-        start_id: i32,
+        snapshot: &FilterEventDeliverySnapshot,
     ) -> Result<(), HalError> {
-        let demux_id = self
-            .filter_callback_owner_demux(object_id, object_generation, filter_id)?
-            .expect("test filter owner");
-        let generation = self
-            .registry
-            .demux_runtime(demux_id)
-            .unwrap()
-            .filter_delivery_generation(filter_id)
-            .unwrap();
-        let snapshot = FilterEventDeliverySnapshot {
-            object_id,
-            generation: object_generation,
-            filter_id,
-            delivery_generation: generation,
-            callback_order: None,
-            event: FilterEventDelivery::StartId(start_id),
-        };
         let gate = self
-            .callback_delivery_admission(&snapshot)?
+            .callback_delivery_admission(snapshot)?
             .unwrap()
             .acquire()
             .unwrap()
             .unwrap();
         let mut permit = FilterCallbackDeliveryPermit {
             gate,
-            object_id,
-            object_generation,
-            filter_id,
+            object_id: snapshot.object_id,
+            object_generation: snapshot.generation,
+            filter_id: snapshot.filter_id,
         };
         assert!(self.begin_filter_callback_delivery_call(&mut permit)?);
         self.commit_filter_callback_delivery(permit)
@@ -1685,7 +1719,7 @@ mod raw_filter_event_projection_tests {
         packet: &[u8; TS_PACKET_SIZE],
     ) -> (PipelineReport, Vec<FilterEventDeliverySnapshot>) {
         let validated = ValidatedTsPacket::validate(packet).expect("test TS packet is valid");
-        let report = runtime
+        let mut report = runtime
             .registry
             .demux_runtime_mut(DemuxRuntimeId(demux_id))
             .expect("test demux runtime exists")
@@ -1694,7 +1728,10 @@ mod raw_filter_event_projection_tests {
                 TsInputOrigin::frontend(1),
             ));
         let snapshots = runtime
-            .filter_event_delivery_snapshots(std::slice::from_ref(&report), &mut BTreeSet::new())
+            .filter_event_delivery_snapshots(
+                std::slice::from_mut(&mut report),
+                &mut BTreeSet::new(),
+            )
             .expect("試験のfilter event投影は成功する必要があります");
         (report, snapshots)
     }
@@ -1974,21 +2011,20 @@ mod raw_filter_event_projection_tests {
                         p[3] |= cc;
                         p
                     };
-                    let consume = |runtime: &mut TunerServiceRuntime| {
-                        runtime
-                            .commit_filter_start_id_delivery_for_test(
-                                AidlObjectId(20_000 + i64::from(filter_id)),
-                                AidlObjectGeneration(1),
-                                filter_id,
-                                1,
-                            )
-                            .unwrap();
-                    };
                     if already_notified {
                         runtime.start_filter_runtime(filter_id).unwrap();
                         let (_, snapshots) = push_and_project(&mut runtime, demux_id, &packet(0));
+                        let start = snapshots
+                            .iter()
+                            .find(|item| {
+                                item.filter_id == filter_id
+                                    && item.event == FilterEventDelivery::StartId(1)
+                            })
+                            .unwrap();
+                        runtime
+                            .commit_filter_start_id_delivery_for_test(start)
+                            .unwrap();
                         assert_eq!(event_types(snapshots), [1, 0]);
-                        consume(&mut runtime);
                         runtime.transact_stop_filter_runtime(filter_id).unwrap();
                     }
                     match boundary {
@@ -2043,6 +2079,18 @@ mod raw_filter_event_projection_tests {
                     assert_eq!(pending(&runtime), (!already_notified).then_some(1));
                     runtime.start_filter_runtime(filter_id).unwrap();
                     let (_, snapshots) = push_and_project(&mut runtime, demux_id, &packet(1));
+                    if !already_notified {
+                        let start = snapshots
+                            .iter()
+                            .find(|item| {
+                                item.filter_id == filter_id
+                                    && item.event == FilterEventDelivery::StartId(1)
+                            })
+                            .unwrap();
+                        runtime
+                            .commit_filter_start_id_delivery_for_test(start)
+                            .unwrap();
+                    }
                     assert_eq!(
                         event_types(snapshots),
                         if already_notified {
@@ -2052,9 +2100,6 @@ mod raw_filter_event_projection_tests {
                         },
                         "depth={depth}, boundary={boundary:?}, notified={already_notified}"
                     );
-                    if !already_notified {
-                        consume(&mut runtime);
-                    }
                     let (_, snapshots) = push_and_project(&mut runtime, demux_id, &packet(2));
                     assert_eq!(event_types(snapshots), [0]);
                 }
@@ -2340,68 +2385,62 @@ mod raw_filter_event_projection_tests {
                             .begin_filter_callback_delivery_call(&mut first_permit)
                             .unwrap());
                         let worker_runtime = Arc::clone(&runtime);
-                        let second = FilterEventDeliverySnapshot {
-                            object_id: second.object_id,
-                            generation: second.generation,
-                            filter_id: second.filter_id,
-                            delivery_generation: second.delivery_generation,
-                            callback_order: None,
-                            event: second.event.clone(),
-                        };
-                        let (started, waiting) = mpsc::channel();
-                        let (result, received) = mpsc::channel();
-                        let worker = thread::spawn(move || {
-                            started.send(()).unwrap();
-                            result
-                                .send(
-                                    TunerServiceRuntime::begin_filter_callback_delivery(
-                                        &worker_runtime,
-                                        &second,
+                        thread::scope(|scope| {
+                            let (started, waiting) = mpsc::channel();
+                            let (result, received) = mpsc::channel();
+                            let worker = scope.spawn(move || {
+                                started.send(()).unwrap();
+                                result
+                                    .send(
+                                        TunerServiceRuntime::begin_filter_callback_delivery(
+                                            &worker_runtime,
+                                            second,
+                                        )
+                                        .unwrap(),
                                     )
-                                    .unwrap(),
-                                )
-                                .unwrap();
+                                    .unwrap();
+                            });
+                            waiting.recv().unwrap();
+                            // 受理処理の一時的なlock取得と、callback待ち中の保持を区別する。
+                            // callbackを完了させる前に別スレッドがservice lockを取得・解放できることを確認する。
+                            let probe_runtime = Arc::clone(&runtime);
+                            let (probe_send, probe_received) = mpsc::channel();
+                            let probe = thread::spawn(move || {
+                                drop(probe_runtime.lock().unwrap());
+                                probe_send.send(()).unwrap();
+                            });
+                            probe_received.recv_timeout(Duration::from_secs(2)).unwrap();
+                            probe.join().unwrap();
+                            assert!(received.try_recv().is_err());
+                            if first_success {
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .commit_filter_callback_delivery(first_permit)
+                                    .unwrap();
+                                assert!(received
+                                    .recv_timeout(Duration::from_secs(2))
+                                    .unwrap()
+                                    .is_none());
+                            } else {
+                                drop(first_permit);
+                                let mut retry = received
+                                    .recv_timeout(Duration::from_secs(2))
+                                    .unwrap()
+                                    .unwrap();
+                                assert!(runtime
+                                    .lock()
+                                    .unwrap()
+                                    .begin_filter_callback_delivery_call(&mut retry)
+                                    .unwrap());
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .commit_filter_callback_delivery(retry)
+                                    .unwrap();
+                            }
+                            worker.join().unwrap();
                         });
-                        waiting.recv().unwrap();
-                        // 受理処理の一時的なlock取得と、callback待ち中の保持を区別する。
-                        // callbackを完了させる前に別スレッドがservice lockを取得・解放できることを確認する。
-                        let probe_runtime = Arc::clone(&runtime);
-                        let (probe_send, probe_received) = mpsc::channel();
-                        let probe = thread::spawn(move || {
-                            drop(probe_runtime.lock().unwrap());
-                            probe_send.send(()).unwrap();
-                        });
-                        probe_received.recv_timeout(Duration::from_secs(2)).unwrap();
-                        probe.join().unwrap();
-                        assert!(received.try_recv().is_err());
-                        if first_success {
-                            runtime
-                                .lock()
-                                .unwrap()
-                                .commit_filter_callback_delivery(first_permit)
-                                .unwrap();
-                            assert!(received
-                                .recv_timeout(Duration::from_secs(2))
-                                .unwrap()
-                                .is_none());
-                        } else {
-                            drop(first_permit);
-                            let mut retry = received
-                                .recv_timeout(Duration::from_secs(2))
-                                .unwrap()
-                                .unwrap();
-                            assert!(runtime
-                                .lock()
-                                .unwrap()
-                                .begin_filter_callback_delivery_call(&mut retry)
-                                .unwrap());
-                            runtime
-                                .lock()
-                                .unwrap()
-                                .commit_filter_callback_delivery(retry)
-                                .unwrap();
-                        }
-                        worker.join().unwrap();
                         assert!(TunerServiceRuntime::begin_filter_callback_delivery(
                             &runtime, first
                         )
@@ -2652,6 +2691,487 @@ mod raw_filter_event_projection_tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn complete_callback_for_test(
+        runtime: &Arc<Mutex<TunerServiceRuntime>>,
+        snapshot: &FilterEventDeliverySnapshot,
+    ) {
+        let mut permit = TunerServiceRuntime::begin_filter_callback_delivery(runtime, snapshot)
+            .unwrap()
+            .unwrap();
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .begin_filter_callback_delivery_call(&mut permit)
+            .unwrap());
+        runtime
+            .lock()
+            .unwrap()
+            .commit_filter_callback_delivery(permit)
+            .unwrap();
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn deliver_current_for_test(
+        runtime: &Arc<Mutex<TunerServiceRuntime>>,
+        snapshot: &FilterEventDeliverySnapshot,
+    ) {
+        let plan = runtime
+            .lock()
+            .unwrap()
+            .plan_filter_callback_dispatch(snapshot)
+            .unwrap();
+        match plan {
+            FilterCallbackDispatchPlan::StartId(start) => {
+                complete_callback_for_test(runtime, &start)
+            }
+            FilterCallbackDispatchPlan::Ready => {}
+            other => panic!("unexpected dispatch decision: {other:?}"),
+        }
+        assert!(matches!(
+            runtime
+                .lock()
+                .unwrap()
+                .plan_filter_callback_dispatch(snapshot)
+                .unwrap(),
+            FilterCallbackDispatchPlan::Ready
+        ));
+        complete_callback_for_test(runtime, snapshot);
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn callback_test_config(section: bool, raw: bool) -> FilterConfig {
+        if section {
+            FilterConfig {
+                open_type: FilterOpenType::TsSection,
+                tpid: 0x100,
+                kind: FilterConfigKind::TsSection {
+                    check_crc: false,
+                    repeat: true,
+                    raw,
+                    length_field_bits: 12,
+                    condition: SectionCondition {
+                        kind: SectionConditionKind::SectionBits,
+                        filter: Vec::new(),
+                        mask: Vec::new(),
+                        mode: Vec::new(),
+                        table_id: None,
+                        version: None,
+                    },
+                },
+            }
+        } else {
+            FilterConfig {
+                open_type: FilterOpenType::TsPes,
+                tpid: 0x100,
+                kind: FilterConfigKind::TsPes(PesSettings {
+                    stream_id: 0xffff,
+                    raw,
+                }),
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn callback_test_data(section: bool, b: bool) -> (Vec<u8>, Vec<u8>) {
+        let data = if section {
+            vec![0x70, 0x70, 5, 0xea, 0x60, 0x12, 0x34, if b { 2 } else { 1 }]
+        } else if b {
+            vec![0, 0, 1, 0xe0, 0, 8, 0x80, 0, 0, 4, 5, 6, 7, 8]
+        } else {
+            vec![0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3]
+        };
+        let mut ts_payload = data.clone();
+        if section {
+            ts_payload.insert(0, 0);
+        }
+        (ts_payload, data)
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn raw_ready_survives_same_settings_restart_or_explicit_flush() {
+        use crate::queue_cleanup_use_case::QueueCleanupUseCase;
+        for depth in 0..=3 {
+            for playback in [false, true] {
+                for kind in 0..3 {
+                    for mode in 0..4 {
+                        let config = if kind == 0 {
+                            FilterConfig {
+                                open_type: FilterOpenType::TsRaw,
+                                tpid: 0x100,
+                                kind: FilterConfigKind::TsRaw,
+                            }
+                        } else {
+                            callback_test_config(kind == 2, true)
+                        };
+                        let (mut service, demux_id, filter_id) = configured_raw_filter(
+                            config.open_type,
+                            config.tpid,
+                            config.kind.clone(),
+                        );
+                        let (top, _) = attach_test_raw_chain(
+                            &mut service,
+                            demux_id,
+                            filter_id,
+                            config.tpid,
+                            depth,
+                        );
+                        let dvr =
+                            playback.then(|| open_callback_test_playback(&mut service, demux_id));
+                        let runtime = Arc::new(Mutex::new(service));
+                        let (payload, data) = callback_test_data(kind == 2, false);
+                        let snapshots = callback_test_payload(&runtime, demux_id, dvr, 0, &payload);
+                        let ready = snapshots
+                            .iter()
+                            .find(|s| {
+                                s.filter_id == filter_id
+                                    && s.event
+                                        == FilterEventDelivery::Status(FilterStatusEvent::DataReady)
+                            })
+                            .unwrap();
+                        let mut before = (mode == 1).then(|| {
+                            TunerServiceRuntime::begin_filter_callback_delivery(&runtime, ready)
+                                .unwrap()
+                                .unwrap()
+                        });
+                        if mode == 2 {
+                            let mut service = runtime.lock().unwrap();
+                            service.transact_stop_filter_runtime(filter_id).unwrap();
+                            service.start_filter_runtime(filter_id).unwrap();
+                        } else {
+                            restart_callback_test_filter(
+                                &mut runtime.lock().unwrap(),
+                                filter_id,
+                                &config,
+                            );
+                        }
+                        if let Some(mut permit) = before.take() {
+                            assert!(!runtime
+                                .lock()
+                                .unwrap()
+                                .begin_filter_callback_delivery_call(&mut permit)
+                                .unwrap());
+                        }
+                        if mode == 3 {
+                            QueueCleanupUseCase::filter(&mut runtime.lock().unwrap(), top)
+                                .execute()
+                                .unwrap();
+                            assert!(matches!(
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .plan_filter_callback_dispatch(ready)
+                                    .unwrap(),
+                                FilterCallbackDispatchPlan::Stale
+                            ));
+                        } else {
+                            if mode == 2 {
+                                assert!(matches!(
+                                    runtime
+                                        .lock()
+                                        .unwrap()
+                                        .plan_filter_callback_dispatch(ready)
+                                        .unwrap(),
+                                    FilterCallbackDispatchPlan::Ready
+                                ));
+                            } else {
+                                assert!(matches!(
+                                    runtime
+                                        .lock()
+                                        .unwrap()
+                                        .plan_filter_callback_dispatch(ready)
+                                        .unwrap(),
+                                    FilterCallbackDispatchPlan::StartId(_)
+                                ));
+                            }
+                            deliver_current_for_test(&runtime, ready);
+                            assert!(matches!(
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .plan_filter_callback_dispatch(ready)
+                                    .unwrap(),
+                                FilterCallbackDispatchPlan::Stale
+                            ));
+                        }
+                        let bytes = runtime
+                            .lock()
+                            .unwrap()
+                            .registry
+                            .demux_runtime(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .read_filter_fmq_bytes_for_test(filter_id)
+                            .unwrap();
+                        let expected = if mode == 3 {
+                            Vec::new()
+                        } else if kind == 0 {
+                            packet_with_payload(0x100, true, &payload).to_vec()
+                        } else {
+                            data
+                        };
+                        assert_eq!(
+                            bytes, expected,
+                            "depth={depth} playback={playback} kind={kind} mode={mode}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn prepared_supersession_defers_real_receipts_until_start() {
+        for depth in 0..=3 {
+            for playback in [false, true] {
+                for section in [false, true] {
+                    for acquired in [false, true] {
+                        let config = callback_test_config(section, false);
+                        let (mut service, demux_id, filter_id) = configured_raw_filter(
+                            config.open_type,
+                            config.tpid,
+                            config.kind.clone(),
+                        );
+                        attach_test_raw_chain(
+                            &mut service,
+                            demux_id,
+                            filter_id,
+                            config.tpid,
+                            depth,
+                        );
+                        restart_callback_test_filter(&mut service, filter_id, &config);
+                        let dvr =
+                            playback.then(|| open_callback_test_playback(&mut service, demux_id));
+                        let runtime = Arc::new(Mutex::new(service));
+                        let (a, a_bytes) = callback_test_data(section, false);
+                        let (b, b_bytes) = callback_test_data(section, true);
+                        let old = callback_test_payload(&runtime, demux_id, dvr, 0, &a);
+                        let old_start = start_id_snapshot(&old, filter_id, 1);
+                        let mut before = acquired.then(|| {
+                            TunerServiceRuntime::begin_filter_callback_delivery(&runtime, old_start)
+                                .unwrap()
+                                .unwrap()
+                        });
+                        {
+                            let mut service = runtime.lock().unwrap();
+                            service.transact_stop_filter_runtime(filter_id).unwrap();
+                            service
+                                .configure_filter_runtime_request(filter_id, config.clone())
+                                .unwrap();
+                        }
+                        if let Some(mut permit) = before.take() {
+                            assert!(!runtime
+                                .lock()
+                                .unwrap()
+                                .begin_filter_callback_delivery_call(&mut permit)
+                                .unwrap());
+                        }
+                        assert!(TunerServiceRuntime::begin_filter_callback_delivery(
+                            &runtime, old_start
+                        )
+                        .unwrap()
+                        .is_none());
+                        for snapshot in old
+                            .into_iter()
+                            .filter(|s| s.filter_id == filter_id && s.has_callback_order())
+                        {
+                            assert!(matches!(
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .plan_filter_callback_dispatch(&snapshot)
+                                    .unwrap(),
+                                FilterCallbackDispatchPlan::Deferred
+                            ));
+                            assert!(TunerServiceRuntime::begin_filter_callback_delivery(
+                                &runtime, &snapshot
+                            )
+                            .unwrap()
+                            .is_none());
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .defer_filter_callback_snapshot(snapshot)
+                                .unwrap();
+                        }
+                        let (stopped, deadline) = runtime
+                            .lock()
+                            .unwrap()
+                            .poll_filter_delay_delivery()
+                            .unwrap();
+                        assert!(stopped.iter().all(|s| s.filter_id != filter_id));
+                        assert!(deadline.is_none());
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .start_filter_runtime(filter_id)
+                            .unwrap();
+                        let mut lengths = Vec::new();
+                        if acquired {
+                            // No new packet is required after start: the existing delay poll
+                            // must reproject the retained A independently.
+                            let (ready, _) = runtime
+                                .lock()
+                                .unwrap()
+                                .poll_filter_delay_delivery()
+                                .unwrap();
+                            let start = start_id_snapshot(&ready, filter_id, 2);
+                            complete_callback_for_test(&runtime, start);
+                            for s in ready
+                                .iter()
+                                .filter(|s| s.filter_id == filter_id && s.has_callback_order())
+                            {
+                                deliver_current_for_test(&runtime, s);
+                                if let FilterEventDelivery::Pes { data_length, .. }
+                                | FilterEventDelivery::Section { data_length, .. } = s.event
+                                {
+                                    lengths.push(data_length);
+                                }
+                            }
+                            assert_eq!(lengths, vec![a_bytes.len()]);
+                        }
+                        let fresh = callback_test_payload(&runtime, demux_id, dvr, 1, &b);
+                        if !acquired {
+                            let start = start_id_snapshot(&fresh, filter_id, 2);
+                            complete_callback_for_test(&runtime, start);
+                        }
+                        lengths.extend(
+                            fresh
+                                .iter()
+                                .filter(|s| s.filter_id == filter_id && s.has_callback_order())
+                                .filter_map(|s| {
+                                    deliver_current_for_test(&runtime, s);
+                                    match s.event {
+                                        FilterEventDelivery::Pes { data_length, .. }
+                                        | FilterEventDelivery::Section { data_length, .. } => {
+                                            Some(data_length)
+                                        }
+                                        _ => None,
+                                    }
+                                }),
+                        );
+                        assert_eq!(lengths, vec![a_bytes.len(), b_bytes.len()]);
+                        let bytes = runtime
+                            .lock()
+                            .unwrap()
+                            .registry
+                            .demux_runtime(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .read_filter_fmq_bytes_for_test(filter_id)
+                            .unwrap();
+                        assert_eq!(bytes, [a_bytes, b_bytes].concat());
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn failed_start_id_fences_unattempted_notices_until_data_boundary() {
+        use crate::queue_cleanup_use_case::QueueCleanupUseCase;
+        for depth in 0..=3 {
+            for section in [false, true] {
+                for flush in [false, true] {
+                    let config = callback_test_config(section, false);
+                    let (mut service, demux_id, filter_id) =
+                        configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+                    let (top, _) = attach_test_raw_chain(
+                        &mut service,
+                        demux_id,
+                        filter_id,
+                        config.tpid,
+                        depth,
+                    );
+                    let dvr = Some(open_callback_test_playback(&mut service, demux_id));
+                    let runtime = Arc::new(Mutex::new(service));
+                    let (a, a_bytes) = callback_test_data(section, false);
+                    let (b, b_bytes) = callback_test_data(section, true);
+                    let old = callback_test_payload(&runtime, demux_id, dvr, 0, &a);
+                    restart_callback_test_filter(&mut runtime.lock().unwrap(), filter_id, &config);
+                    let old_data = old
+                        .iter()
+                        .find(|s| {
+                            s.filter_id == filter_id
+                                && matches!(
+                                    s.event,
+                                    FilterEventDelivery::Pes { .. }
+                                        | FilterEventDelivery::Section { .. }
+                                )
+                        })
+                        .unwrap();
+                    let FilterCallbackDispatchPlan::StartId(start) = runtime
+                        .lock()
+                        .unwrap()
+                        .plan_filter_callback_dispatch(old_data)
+                        .unwrap()
+                    else {
+                        panic!("missing synthesized start ID")
+                    };
+                    let mut permit =
+                        TunerServiceRuntime::begin_filter_callback_delivery(&runtime, &start)
+                            .unwrap()
+                            .unwrap();
+                    assert!(runtime
+                        .lock()
+                        .unwrap()
+                        .begin_filter_callback_delivery_call(&mut permit)
+                        .unwrap());
+                    runtime
+                        .lock()
+                        .unwrap()
+                        .block_filter_callback_generation(&start)
+                        .unwrap();
+                    drop(permit);
+                    assert!(matches!(
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .plan_filter_callback_dispatch(old_data)
+                            .unwrap(),
+                        FilterCallbackDispatchPlan::Stale
+                    ));
+                    restart_callback_test_filter(&mut runtime.lock().unwrap(), filter_id, &config);
+                    if flush {
+                        QueueCleanupUseCase::filter(&mut runtime.lock().unwrap(), top)
+                            .execute()
+                            .unwrap();
+                    }
+                    let fresh = callback_test_payload(&runtime, demux_id, dvr, 1, &b);
+                    if flush {
+                        let start = start_id_snapshot(&fresh, filter_id, 2);
+                        complete_callback_for_test(&runtime, start);
+                        for s in fresh
+                            .iter()
+                            .filter(|s| s.filter_id == filter_id && s.has_callback_order())
+                        {
+                            deliver_current_for_test(&runtime, s);
+                        }
+                    } else {
+                        assert!(fresh.iter().all(|s| s.filter_id != filter_id));
+                    }
+                    let bytes = runtime
+                        .lock()
+                        .unwrap()
+                        .registry
+                        .demux_runtime(DemuxRuntimeId(demux_id))
+                        .unwrap()
+                        .read_filter_fmq_bytes_for_test(filter_id)
+                        .unwrap();
+                    assert_eq!(
+                        bytes,
+                        if flush {
+                            b_bytes
+                        } else {
+                            [a_bytes, b_bytes].concat()
+                        }
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(feature = "test-playback-fmq")]
@@ -3125,15 +3645,10 @@ mod raw_filter_event_projection_tests {
                     {
                         let mut service = runtime.lock().unwrap();
                         for snapshot in &snapshots {
-                            if let FilterEventDelivery::StartId(id) = snapshot.event {
+                            if let FilterEventDelivery::StartId(_) = snapshot.event {
                                 if snapshot.filter_id != filters[0] {
                                     service
-                                        .commit_filter_start_id_delivery_for_test(
-                                            snapshot.object_id,
-                                            snapshot.generation,
-                                            snapshot.filter_id,
-                                            id,
-                                        )
+                                        .commit_filter_start_id_delivery_for_test(&snapshot)
                                         .unwrap();
                                 }
                             }
@@ -3158,14 +3673,9 @@ mod raw_filter_event_projection_tests {
                         }
                         // 実際のcallback成功時だけ使用する確定入口へ投影結果を通す。
                         for snapshot in snapshots {
-                            if let FilterEventDelivery::StartId(id) = snapshot.event {
+                            if let FilterEventDelivery::StartId(_) = snapshot.event {
                                 service
-                                    .commit_filter_start_id_delivery_for_test(
-                                        snapshot.object_id,
-                                        snapshot.generation,
-                                        snapshot.filter_id,
-                                        id,
-                                    )
+                                    .commit_filter_start_id_delivery_for_test(&snapshot)
                                     .unwrap();
                             }
                         }
@@ -3189,7 +3699,7 @@ mod raw_filter_event_projection_tests {
     }
 
     #[test]
-    fn missing_pending_start_id_owner_rejects_event_batch() {
+    fn forged_report_without_receipt_cannot_publish_callback() {
         let (mut runtime, demux_id, filter_id) = configured_raw_filter(
             FilterOpenType::TsSection,
             0x123,
@@ -3216,20 +3726,23 @@ mod raw_filter_event_projection_tests {
                 maleicacid_tuner_hal2_demux::FilterRuntimeOperationRequest::new(filter_id),
             )
             .unwrap();
-        let report = PipelineReport {
-            generated_events: vec![PipelineGeneratedEvent::FilterStatus {
+        let mut report = PipelineReport::default();
+        report
+            .generated_events
+            .push(PipelineGeneratedEvent::FilterStatus {
                 filter_id,
                 status: FilterStatusEvent::DataReady,
-            }],
-            ..PipelineReport::default()
-        };
-        assert!(matches!(
-            runtime.filter_event_delivery_snapshots(&[report], &mut BTreeSet::new()),
-            Err(HalError::InvalidState {
-                kind: HalInvalidStateKind::InvalidLifecycle,
-                ..
-            })
-        ));
+            });
+        assert!(runtime
+            .filter_event_delivery_snapshots(&mut [report], &mut BTreeSet::new())
+            .unwrap()
+            .is_empty());
+    }
+
+    fn report_with_diagnostics(diagnostics: Vec<PipelineDiagnostic>) -> PipelineReport {
+        let mut report = PipelineReport::default();
+        report.diagnostics = diagnostics;
+        report
     }
 
     #[test]
@@ -3271,27 +3784,26 @@ mod raw_filter_event_projection_tests {
             runtime.record_packet_pipeline_diagnostics(
                 demux_id,
                 1,
-                &PipelineReport {
-                    diagnostics: vec![PipelineDiagnostic::filter_queue_payload_delivery_failure(
+                &report_with_diagnostics(vec![
+                    PipelineDiagnostic::filter_queue_payload_delivery_failure(
                         pid,
                         filter_id,
                         DemuxRuntimeError {
                             kind,
                             id: Some(filter_id),
                         },
-                    )],
-                    ..PipelineReport::default()
-                },
+                    ),
+                ]),
                 None,
             );
         }
         runtime.record_packet_pipeline_diagnostics(
             demux_id,
             1,
-            &PipelineReport {
-                diagnostics: vec![PipelineDiagnostic::FilterQueueWakeDeferred { pid, filter_id }],
-                ..PipelineReport::default()
-            },
+            &report_with_diagnostics(vec![PipelineDiagnostic::FilterQueueWakeDeferred {
+                pid,
+                filter_id,
+            }]),
             None,
         );
         let totals = runtime.packet_delivery_failure_totals();
@@ -3310,10 +3822,7 @@ mod raw_filter_event_projection_tests {
         runtime.record_packet_pipeline_diagnostics(
             demux_id,
             1,
-            &PipelineReport {
-                diagnostics: vec![PipelineDiagnostic::ResidualBytesDrop],
-                ..PipelineReport::default()
-            },
+            &report_with_diagnostics(vec![PipelineDiagnostic::ResidualBytesDrop]),
             None,
         );
         assert_eq!(runtime.packet_delivery_failure_totals(), totals);
@@ -3321,10 +3830,10 @@ mod raw_filter_event_projection_tests {
         runtime.record_packet_pipeline_diagnostics(
             demux_id,
             1,
-            &PipelineReport {
-                diagnostics: vec![PipelineDiagnostic::FilterQueueWakeDeferred { pid, filter_id }],
-                ..PipelineReport::default()
-            },
+            &report_with_diagnostics(vec![PipelineDiagnostic::FilterQueueWakeDeferred {
+                pid,
+                filter_id,
+            }]),
             None,
         );
         assert_eq!(
@@ -3334,10 +3843,10 @@ mod raw_filter_event_projection_tests {
         runtime.record_packet_pipeline_diagnostics(
             demux_id,
             1,
-            &PipelineReport {
-                diagnostics: vec![PipelineDiagnostic::FilterQueueWakeDeferred { pid, filter_id }],
-                ..PipelineReport::default()
-            },
+            &report_with_diagnostics(vec![PipelineDiagnostic::FilterQueueWakeDeferred {
+                pid,
+                filter_id,
+            }]),
             None,
         );
         assert_eq!(
@@ -3382,10 +3891,7 @@ mod raw_filter_event_projection_tests {
         runtime.record_packet_pipeline_diagnostics(
             demux_id,
             1,
-            &PipelineReport {
-                diagnostics: vec![failure.clone()],
-                ..PipelineReport::default()
-            },
+            &report_with_diagnostics(vec![failure.clone()]),
             None,
         );
         assert_eq!(
@@ -3402,10 +3908,7 @@ mod raw_filter_event_projection_tests {
     fn packet_drop_diagnostics_retain_generation_and_bounded_loss_count() {
         let mut runtime = TunerServiceRuntime::new();
         runtime.packet_pipeline_diagnostics = BoundedDiagnosticStore::new(2);
-        let report = PipelineReport {
-            diagnostics: vec![PipelineDiagnostic::ResidualBytesDrop],
-            ..PipelineReport::default()
-        };
+        let report = report_with_diagnostics(vec![PipelineDiagnostic::ResidualBytesDrop]);
         let mut packet = packet_with_payload(0x123, true, &[0, 0, 1]);
         packet[1] |= 0x80;
         packet[3] |= 0x8a;
@@ -3641,7 +4144,20 @@ mod raw_filter_event_projection_tests {
                         } if *event_filter_id == filter_id && packet.raw_bytes == payload
                     )));
                 }
-                reports.push(report);
+                // Owners differ between independent runs; compare all public event
+                // metadata while retiring each run's nonClone receipt separately.
+                let notices: Vec<_> = report
+                    .take_callback_orders()
+                    .into_iter()
+                    .map(|order| {
+                        (
+                            order.filter_id(),
+                            order.generation(),
+                            order.event().cloned(),
+                        )
+                    })
+                    .collect();
+                reports.push((report, notices));
             }
             outcomes.push(reports);
         }

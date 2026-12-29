@@ -660,18 +660,21 @@ impl TunerServiceRuntime {
         &mut self,
         snapshot: &crate::FilterEventDeliverySnapshot,
     ) -> Result<(), HalError> {
-        let crate::FilterEventDelivery::Media(event) = &snapshot.event else {
+        let crate::FilterEventDelivery::Media(event) = snapshot.event() else {
             return Ok(());
         };
-        let entry = self.object_table.entry(snapshot.object_id).ok_or_else(|| {
-            HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "未配送AVのobjectがありません",
-            )
-        })?;
-        if entry.generation != snapshot.generation
+        let entry = self
+            .object_table
+            .entry(snapshot.object_id())
+            .ok_or_else(|| {
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "未配送AVのobjectがありません",
+                )
+            })?;
+        if entry.generation != snapshot.generation()
             || entry.object_kind != maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter
-            || entry.ledger_id.0 != i64::from(snapshot.filter_id)
+            || entry.ledger_id.0 != i64::from(snapshot.filter_id())
         {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -682,13 +685,13 @@ impl TunerServiceRuntime {
         if entry.last_reference_ended
             && self
                 .registry
-                .filter(FilterRuntimeId(snapshot.filter_id))
+                .filter(FilterRuntimeId(snapshot.filter_id()))
                 .is_none()
         {
             return Ok(());
         }
         self.release_filter_av_allocation(
-            snapshot.filter_id,
+            snapshot.filter_id(),
             maleicacid_tuner_hal2_demux::AvHandleReleaseDescriptor::Empty,
             event.data_id.0,
         )
