@@ -2608,6 +2608,60 @@ mod raw_filter_event_projection_tests {
     }
 
     #[cfg(feature = "test-playback-fmq")]
+    fn callback_test_playback_pair(
+        runtime: &Arc<Mutex<TunerServiceRuntime>>,
+        demux_id: i32,
+        dvr: (i32, AidlObjectId),
+        b: &[u8],
+        c: &[u8],
+    ) -> Vec<FilterEventDeliverySnapshot> {
+        let mut b_packet = packet_with_payload(0x100, true, b);
+        b_packet[3] |= 1;
+        let mut c_packet = packet_with_payload(0x100, true, c);
+        c_packet[3] |= 2;
+        runtime
+            .lock()
+            .unwrap()
+            .registry
+            .demux_runtime_mut(DemuxRuntimeId(demux_id))
+            .unwrap()
+            .write_playback_dvr_queue_bytes_for_test(
+                dvr.0,
+                &[b_packet.as_slice(), c_packet.as_slice()].concat(),
+            )
+            .unwrap();
+        TunerServiceRuntime::consume_playback_dvr_for_object(
+            runtime,
+            dvr.1,
+            AidlObjectGeneration(1),
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn defer_callback_test_pes_and_restart(
+        runtime: &mut TunerServiceRuntime,
+        snapshots: Vec<FilterEventDeliverySnapshot>,
+        filter_id: i32,
+        config: FilterConfig,
+    ) {
+        runtime.transact_stop_filter_runtime(filter_id).unwrap();
+        runtime
+            .configure_filter_runtime_request(filter_id, config)
+            .unwrap();
+        for snapshot in snapshots.into_iter().filter(|s| {
+            s.filter_id() == filter_id && matches!(s.event(), FilterEventDelivery::Pes { .. })
+        }) {
+            assert!(matches!(
+                runtime.plan_filter_callback_dispatch(&snapshot).unwrap(),
+                FilterCallbackDispatchPlan::Deferred
+            ));
+            runtime.defer_filter_callback_snapshot(snapshot).unwrap();
+        }
+        runtime.start_filter_runtime(filter_id).unwrap();
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn playback_batch_orders_reprojected_notification_before_local_waiter() {
         use super::demux_filter_dvr_ops::PLAYBACK_AFTER_PACKET_TEST_HOOK;
@@ -2679,45 +2733,15 @@ mod raw_filter_event_projection_tests {
                 assert!(slot.borrow().is_none());
                 *slot.borrow_mut() = Some(Box::new(move || {
                     let mut runtime = hook_runtime.lock().unwrap();
-                    runtime.transact_stop_filter_runtime(filter_id).unwrap();
-                    runtime
-                        .configure_filter_runtime_request(filter_id, hook_config)
-                        .unwrap();
-                    for snapshot in ready {
-                        if snapshot.filter_id() == filter_id
-                            && matches!(snapshot.event(), FilterEventDelivery::Pes { .. })
-                        {
-                            assert!(matches!(
-                                runtime.plan_filter_callback_dispatch(&snapshot).unwrap(),
-                                FilterCallbackDispatchPlan::Deferred
-                            ));
-                            runtime.defer_filter_callback_snapshot(snapshot).unwrap();
-                        }
-                    }
-                    runtime.start_filter_runtime(filter_id).unwrap();
+                    defer_callback_test_pes_and_restart(
+                        &mut runtime,
+                        ready,
+                        filter_id,
+                        hook_config,
+                    );
                 }));
             });
-            let mut b_packet = packet_with_payload(0x100, true, &b);
-            b_packet[3] |= 1;
-            let mut c_packet = packet_with_payload(0x100, true, &c);
-            c_packet[3] |= 2;
-            runtime
-                .lock()
-                .unwrap()
-                .registry
-                .demux_runtime_mut(DemuxRuntimeId(demux_id))
-                .unwrap()
-                .write_playback_dvr_queue_bytes_for_test(
-                    dvr.0,
-                    &[b_packet.as_slice(), c_packet.as_slice()].concat(),
-                )
-                .unwrap();
-            let snapshots = TunerServiceRuntime::consume_playback_dvr_for_object(
-                &runtime,
-                dvr.1,
-                AidlObjectGeneration(1),
-            )
-            .unwrap();
+            let snapshots = callback_test_playback_pair(&runtime, demux_id, dvr, &b, &c);
             let lengths: Vec<_> = snapshots
                 .iter()
                 .filter(|s| s.filter_id() == filter_id)
@@ -2793,21 +2817,7 @@ mod raw_filter_event_projection_tests {
                         .count(),
                     1
                 );
-                service.transact_stop_filter_runtime(filter_id).unwrap();
-                service
-                    .configure_filter_runtime_request(filter_id, config.clone())
-                    .unwrap();
-                for snapshot in snapshots
-                    .into_iter()
-                    .filter(|s| s.filter_id() == filter_id && is_length(s))
-                {
-                    assert!(matches!(
-                        service.plan_filter_callback_dispatch(&snapshot).unwrap(),
-                        FilterCallbackDispatchPlan::Deferred
-                    ));
-                    service.defer_filter_callback_snapshot(snapshot).unwrap();
-                }
-                service.start_filter_runtime(filter_id).unwrap();
+                defer_callback_test_pes_and_restart(service, snapshots, filter_id, config.clone());
             };
             let immediate = callback_test_payload(&runtime, demux_id, Some(dvr), 0, &a);
             assert_eq!(
@@ -2846,27 +2856,7 @@ mod raw_filter_event_projection_tests {
                         .unwrap();
                 }));
             });
-            let mut b_packet = packet_with_payload(0x100, true, &b);
-            b_packet[3] |= 1;
-            let mut c_packet = packet_with_payload(0x100, true, &c);
-            c_packet[3] |= 2;
-            runtime
-                .lock()
-                .unwrap()
-                .registry
-                .demux_runtime_mut(DemuxRuntimeId(demux_id))
-                .unwrap()
-                .write_playback_dvr_queue_bytes_for_test(
-                    dvr.0,
-                    &[b_packet.as_slice(), c_packet.as_slice()].concat(),
-                )
-                .unwrap();
-            let playback = TunerServiceRuntime::consume_playback_dvr_for_object(
-                &runtime,
-                dvr.1,
-                AidlObjectGeneration(1),
-            )
-            .unwrap();
+            let playback = callback_test_playback_pair(&runtime, demux_id, dvr, &b, &c);
             let delayed = poll_receive.recv_timeout(Duration::from_secs(2)).unwrap();
             let lengths = |snapshots: &[FilterEventDeliverySnapshot]| {
                 snapshots
