@@ -3501,6 +3501,7 @@ mod tests {
     fn public_dvr_close_after_record_event_overflow_preserves_other_filters() {
         use crate::registry::DemuxRuntimeId;
         use crate::ObjectMethodUseCase;
+        use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
         use maleicacid_tuner_hal2_demux::{
             DemuxRuntimeState, FilterConfig, FilterConfigKind, FilterOpenType, FilterRuntimeState,
             PesSettings, PipelineGeneratedEvent, RecordIndexSettings, TsInputOrigin,
@@ -3514,7 +3515,8 @@ mod tests {
         use std::sync::{Arc, Mutex};
         let capacity =
             crate::CapabilitySnapshot::product_default().filter_pending_event_capacity_per_filter;
-        assert_eq!(capacity, 64);
+        // N+1個目の通知上限超過より先に遅延通知やDVR容量不足を発生させない。
+        let delay_bytes = (capacity + 2) * TS_PACKET_SIZE;
         for record_sibling in [false, true] {
             for count in [capacity, capacity + 1] {
                 for flush_first in [false, true] {
@@ -3524,7 +3526,7 @@ mod tests {
                         let dvr = open_record_dvr_for_close_test(
                             &runtime,
                             &parent,
-                            if record_sibling { 18_800 } else { 32_768 },
+                            i32::try_from(delay_bytes).unwrap(),
                         );
                         let dvr_call = |method,
                                         operation: fn(
@@ -3646,7 +3648,7 @@ mod tests {
                             )
                             .unwrap();
                         };
-                        delay(&failed, if record_sibling { 12_408 } else { 16_384 });
+                        delay(&failed, i64::try_from(delay_bytes).unwrap());
                         if record_sibling {
                             delay(&sibling, 376);
                         }
