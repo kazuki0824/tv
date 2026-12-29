@@ -2167,6 +2167,218 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn owner_loss_final_off_uses_accepted_peer_cleanup_without_collecting_slot() {
+        use crate::frontend_ops::{
+            FrontendTuneScanTxn, FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
+        };
+        use crate::tests::start_frontend_worker_fixture;
+        use crate::worker_runtime::WorkerTerminalResult;
+        use maleicacid_tuner_hal2_common::{
+            FrontendIsdbtPartialReceptionRequirement, FrontendScanMode, FrontendStreamIdKind,
+            FrontendTuneRequest,
+        };
+        use maleicacid_tuner_hal2_device::{FrontendWorkerCancelReason, FrontendWorkerKind};
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            // 未受付、回収失敗、回収成功の正規終端受付を比較する。別レールでは未回収も無関係。
+            for (peer, cleanup) in [(2, None), (2, Some(false)), (2, Some(true)), (3, None)] {
+                let mut service = distinct_nodes_on_shared_rail(profile);
+                let a = LnbRuntimeId(10001);
+                let b = LnbRuntimeId(10000 + peer);
+                let frontend = FrontendRuntimeId(peer);
+                let on = service
+                    .lnb_control_txn()
+                    .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
+                    .unwrap();
+                service
+                    .lnb_control_txn()
+                    .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                if cleanup == Some(true) {
+                    service
+                        .registry_mut_for_test()
+                        .retain_frontend_fixed_power_lease(frontend, b)
+                        .unwrap();
+                    let on = service
+                        .lnb_control_txn()
+                        .prepare_internal_fixed_15v(b)
+                        .unwrap();
+                    service
+                        .lnb_control_txn()
+                        .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
+                        .unwrap();
+                }
+                let request = FrontendTuneRequest {
+                    system: FrontendSystem::IsdbS,
+                    frequency: 1_049_480_000,
+                    end_frequency: None,
+                    stream_id: Some(0x4010),
+                    stream_id_kind: Some(FrontendStreamIdKind::AbsoluteStreamId),
+                    bandwidth_hz: None,
+                    symbol_rate: Some(28_860_000),
+                    isdbt_layer_settings: Vec::new(),
+                    partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                };
+                let generation = {
+                    let mut txn = service.frontend_txn();
+                    let generation = txn
+                        .prepare_frontend_worker_replacement_generation(peer)
+                        .unwrap();
+                    txn.fence_frontend_worker_replacement_generation(peer, generation)
+                        .unwrap();
+                    txn.commit_frontend_scan_after_fence(
+                        peer,
+                        generation,
+                        (FrontendScanMode::Auto, request.clone()),
+                        vec![request],
+                    )
+                    .unwrap();
+                    txn.mark_frontend_scan_session_locked_reported(peer, generation)
+                        .unwrap();
+                    generation
+                };
+                let runtime = Arc::new(Mutex::new(service));
+                let worker_runtime = runtime.clone();
+                let (accepted, terminal) = mpsc::channel();
+                let (release, waiting) = mpsc::channel();
+                start_frontend_worker_fixture(
+                    &mut runtime.lock().unwrap(),
+                    peer,
+                    FrontendWorkerKind::Scan,
+                    generation,
+                    move |context| {
+                        let acceptance = cleanup.map(|success| {
+                            FrontendTuneScanTxn::accept_worker_terminal_with_context(
+                                &worker_runtime,
+                                FrontendWorkerTerminalEvent::new(
+                                    peer,
+                                    generation,
+                                    FrontendWorkerKind::Scan,
+                                    WorkerTerminalResult::Normal(()),
+                                    success,
+                                ),
+                                &context,
+                            )
+                            .unwrap()
+                        });
+                        accepted.send(acceptance).unwrap();
+                        // slotを回収せず、物理回収の受付だけが保持される状態にする。
+                        let _ = waiting.recv();
+                        if cleanup == Some(false) {
+                            Err(HalError::Unsupported("injected scan cleanup failure"))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    terminal.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    cleanup.map(|_| FrontendWorkerTerminalEventAcceptance::Accepted)
+                );
+                let recovered = cleanup == Some(true);
+                let mut guard = runtime.lock().unwrap();
+                assert!(guard
+                    .frontend_txn()
+                    .has_uncollected_frontend_cleanup(frontend, None));
+                assert_eq!(
+                    guard
+                        .frontend_txn()
+                        .has_frontend_cleanup_obligations(frontend, None),
+                    !recovered
+                );
+                assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend), None);
+                assert!(!guard.registry().lnb_has_active_control_worker(a).unwrap());
+                guard.record_lnb_drop_leak(a.0).unwrap();
+                let reason = LnbLifecycleReason::OwnerLoss;
+                assert!(guard
+                    .registry()
+                    .lnb_close_requires_backend_io(a, reason)
+                    .unwrap());
+                #[cfg(feature = "test-px4-session")]
+                if recovered {
+                    // 回収票が受理済みでも、独立して残るFD/readerは物理OFFを許可しない。
+                    let fd = guard
+                        .registry()
+                        .frontend_runtime(frontend)
+                        .unwrap()
+                        .frontend_control_fd();
+                    use maleicacid_tuner_hal2_common::FrontendDevicePath;
+                    use maleicacid_tuner_hal2_device::{
+                        FrontendBackendSession, FrontendLiveReaderDescriptor,
+                    };
+                    let backend = guard.registry().frontend(frontend).unwrap().backend;
+                    drop(guard);
+                    let session = FrontendBackendSession::open_session_for_test(
+                        backend,
+                        &fd,
+                        std::fs::File::open("/dev/zero").unwrap(),
+                    )
+                    .unwrap();
+                    let descriptor = if backend == FrontendBackendKind::LinuxDvb {
+                        FrontendLiveReaderDescriptor::dvb_dvr_device(
+                            peer,
+                            FrontendDevicePath::new("/dev/zero"),
+                        )
+                    } else {
+                        FrontendLiveReaderDescriptor::px4_from_control_fd(
+                            peer,
+                            FrontendDevicePath::new("/dev/test-frontend"),
+                        )
+                    };
+                    let mut reader = session.open_live_reader(&descriptor).unwrap();
+                    session.close().unwrap();
+                    assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 1);
+                    guard = runtime.lock().unwrap();
+                    assert!(guard
+                        .lnb_mutation_context()
+                        .prepare_lnb_lifecycle_close(a, reason)
+                        .is_err());
+                    drop(guard);
+                    drop(reader);
+                    guard = runtime.lock().unwrap();
+                }
+                let close = guard
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(a, reason);
+                if recovered || peer == 3 {
+                    let close = close.unwrap();
+                    guard
+                        .lnb_mutation_context()
+                        .finish_lnb_lifecycle_close(
+                            close.complete_for_test(LnbBackendApplyOutcome::Applied),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(a),
+                        Some(LnbVoltage::None)
+                    );
+                } else {
+                    assert!(close.is_err());
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(a),
+                        Some(LnbVoltage::Voltage15V)
+                    );
+                }
+                let ticket = guard.frontend_txn().request_worker_stop_for_join(
+                    peer,
+                    FrontendWorkerKind::Scan,
+                    FrontendWorkerCancelReason::FrontendClosing,
+                );
+                drop(guard);
+                release.send(()).unwrap();
+                let _ = ticket.complete();
+            }
+        }
+    }
+
+    #[test]
     #[cfg(feature = "test-px4-session")]
     fn same_confirmed_pt1_voltage_commits_new_fixed_and_public_demands_without_io() {
         use maleicacid_tuner_hal2_device::FrontendBackendLnbApplyOutcome;

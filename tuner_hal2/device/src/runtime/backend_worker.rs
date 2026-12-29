@@ -140,12 +140,12 @@ impl FrontendControlFd {
 
     pub fn has_active_worker(&self) -> Result<bool, HalError> {
         // service lock内からも照会する。物理open中のFDは使用中として扱い、
-        // 機器I/Oの完了を待たない。空いている場合は従来のworker/reader寿命を照合する。
+        // 機器I/Oの完了を待たない。強参照は取得せず、最後のFDをここで閉じない。
         Ok(self
             .0
             .try_lock()
             .map_err(HalError::LockPoisoned)?
-            .map_or(true, |state| state.worker.upgrade().is_some()))
+            .map_or(true, |state| state.worker.strong_count() != 0))
     }
 
     /// 同一control FDの給電用参照の有無だけを返す。電圧の確定値は管理しない。

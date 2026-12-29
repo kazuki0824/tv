@@ -236,10 +236,11 @@ impl<'a> LnbMutationContext<'a> {
                 if !physical_recovery && frontend_id != owner_frontend_id {
                     continue;
                 }
+                // 固定給電解放と同じく正規の物理回収受付を照合し、slotの残存だけでは拒否しない。
                 if self
                     .runtime
                     .frontend_txn()
-                    .has_uncollected_frontend_cleanup(frontend_id, None)
+                    .has_frontend_cleanup_obligations(frontend_id, None)
                 {
                     return Err(HalError::invalid_state(
                         HalInvalidStateKind::InvalidLifecycle,
