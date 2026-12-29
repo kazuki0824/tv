@@ -4027,10 +4027,9 @@ mod px4_stop_before_join_tests {
                     }
                 },
             );
-            let mut workers = FrontendWorkerRegistry::default();
             let worker_runtime = runtime.clone();
-            start_registry_worker_fixture(
-                &mut workers,
+            crate::tests::start_frontend_worker_fixture(
+                &mut runtime.lock().unwrap(),
                 frontend_id,
                 FrontendWorkerKind::Tune,
                 generation,
@@ -4126,17 +4125,30 @@ mod px4_stop_before_join_tests {
             }
             resume_tx.send(()).unwrap();
             let deadline = Instant::now() + Duration::from_secs(2);
-            let outcome = loop {
-                if let Some(outcome) = take_registry_completed_fixture(
-                    &mut workers,
+            // runtimeの正規slotが終端を受付けた後に回収する。別Registryでは所有者照合に失敗する。
+            while runtime
+                .lock()
+                .unwrap()
+                .frontend_txn()
+                .is_frontend_worker_running_for_generation(
                     frontend_id,
                     FrontendWorkerKind::Tune,
-                ) {
-                    break outcome;
-                }
+                    generation,
+                )
+            {
                 assert!(Instant::now() < deadline);
                 std::thread::yield_now();
-            };
+            }
+            let ticket = runtime
+                .lock()
+                .unwrap()
+                .frontend_txn()
+                .request_worker_stop_for_join(
+                    frontend_id,
+                    FrontendWorkerKind::Tune,
+                    FrontendWorkerCancelReason::StopRequested,
+                );
+            let outcome = ticket.complete();
             assert!(stop_rx.try_recv().is_err(), "EOFに対するSTOPは1回");
             assert!(
                 notify_rx.try_recv().is_err(),
@@ -4165,7 +4177,11 @@ mod px4_stop_before_join_tests {
                     }
                 ));
                 assert_eq!(after.state, FrontendRuntimeState::Failed);
-                assert!(workers.has_cleanup_obligations());
+                assert!(runtime
+                    .lock()
+                    .unwrap()
+                    .frontend_txn()
+                    .has_frontend_cleanup_obligations(FrontendRuntimeId(frontend_id), None));
                 assert!(status().is_err());
                 assert!(
                     matches!(readiness().unwrap(), ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![ObjectFrontendStatusReadinessValue::Unavailable])
@@ -4179,7 +4195,11 @@ mod px4_stop_before_join_tests {
                         ..
                     }
                 ));
-                assert!(!workers.has_cleanup_obligations());
+                assert!(!runtime
+                    .lock()
+                    .unwrap()
+                    .frontend_txn()
+                    .has_frontend_cleanup_obligations(FrontendRuntimeId(frontend_id), None));
                 if stale {
                     assert_eq!(
                         after.state,
