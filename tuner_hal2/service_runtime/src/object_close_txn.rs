@@ -2936,6 +2936,7 @@ mod tests {
                 backend: FrontendBackendKind::Px4CharDevice,
                 system: FrontendSystem::IsdbT,
                 path: "/dev/px4video0".into(),
+                lnb_physical_key: None,
                 lnb_profile: None,
                 satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                 capability: FrontendCapabilitySnapshot {
@@ -3538,6 +3539,7 @@ mod frontend_root_reopen_tests {
                 backend: FrontendBackendKind::Px4CharDevice,
                 system: FrontendSystem::IsdbT,
                 path: "/dev/null".into(),
+                lnb_physical_key: None,
                 lnb_profile: None,
                 satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                 capability: FrontendCapabilitySnapshot {
@@ -5055,6 +5057,7 @@ mod frontend_root_reopen_tests {
             .registry_mut_for_test()
             .register_lnb(LnbRegistryEntry {
                 id: LnbRuntimeId(10000 + id),
+                physical_key: rail_name.into(),
                 name: Some(rail_name.into()),
                 owner_frontend_id: FrontendRuntimeId(id),
                 profile,
@@ -6419,6 +6422,7 @@ mod frontend_root_reopen_tests {
                     .registry_mut_for_test()
                     .register_lnb(LnbRegistryEntry {
                         id: b,
+                        physical_key: if same_rail { "test-lnb" } else { "other-lnb" }.into(),
                         name: Some(if same_rail { "test-lnb" } else { "other-lnb" }.into()),
                         owner_frontend_id: FrontendRuntimeId(2),
                         profile,

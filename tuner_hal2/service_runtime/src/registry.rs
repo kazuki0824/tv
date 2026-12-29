@@ -150,6 +150,8 @@ pub enum SatellitePowerTopology {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LnbRegistryEntry {
     pub id: LnbRuntimeId,
+    /// 検証済み物理給電レールの識別子。公開名・独立した選局資源とは区別する。
+    pub physical_key: String,
     pub name: Option<String>,
     pub owner_frontend_id: FrontendRuntimeId,
     pub profile: LnbRegistryProfile,
@@ -227,13 +229,6 @@ impl LnbRegistry {
             .filter(|lnb_id| self.rails.physical_key(*lnb_id) == Some(key))
             .count();
         Some(fixed + assignment_count)
-    }
-
-    fn physical_key_for_entry(entry: &LnbRegistryEntry) -> String {
-        entry
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("lnb-endpoint-{}", entry.id.0))
     }
 }
 
@@ -592,17 +587,14 @@ impl RuntimeRegistry {
         if self.frontends.contains_key(&entry.id) {
             return Err(RegistryCommitError::DuplicateFrontendId { id: entry.id });
         }
-        let control_fd = if entry.backend == FrontendBackendKind::Px4CharDevice {
-            self.frontends
-                .values()
-                .find(|existing| {
-                    existing.backend == entry.backend && existing.device_path == entry.device_path
-                })
-                .and_then(|existing| self.frontend_runtimes.get(&existing.id))
-                .and_then(FrontendRuntime::px4_control_fd)
-        } else {
-            None
-        };
+        let control_fd = self
+            .frontends
+            .values()
+            .find(|existing| {
+                existing.backend == entry.backend && existing.device_path == entry.device_path
+            })
+            .and_then(|existing| self.frontend_runtimes.get(&existing.id))
+            .and_then(FrontendRuntime::px4_control_fd);
         let runtime =
             FrontendRuntime::new_with_px4_control_fd(entry.id.0, entry.backend, control_fd);
         self.frontend_runtimes.insert(entry.id, runtime);
@@ -997,6 +989,18 @@ impl RuntimeRegistry {
         self.lnb_registry.physical_io.get(key).cloned()
     }
 
+    /// 物理レールの同一制御nodeを選び、最後のOFFまで同じdriver給電要求を解除する。
+    pub(crate) fn lnb_control_frontend(&self, id: LnbRuntimeId) -> Option<&FrontendRegistryEntry> {
+        let key = self.lnb_registry.rails.physical_key(id)?;
+        let control_id = self.lnb_registry.rails.first_endpoint_on_key(key)?;
+        let owner = self
+            .lnb_registry
+            .entries
+            .get(&control_id)?
+            .owner_frontend_id;
+        self.frontends.get(&owner)
+    }
+
     pub(crate) fn retain_frontend_fixed_power_lease(
         &mut self,
         frontend_id: FrontendRuntimeId,
@@ -1192,7 +1196,7 @@ impl RuntimeRegistry {
         if self.lnb_registry.entries.contains_key(&entry.id) {
             return Err(RegistryCommitError::DuplicateLnbId { id: entry.id });
         }
-        let physical_key = LnbRegistry::physical_key_for_entry(&entry);
+        let physical_key = entry.physical_key.clone();
         if let Some(existing_id) = self.lnb_registry.rails.first_endpoint_on_key(&physical_key) {
             let compatible = self
                 .lnb_registry

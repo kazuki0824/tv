@@ -140,6 +140,7 @@ pub enum FrontendProbeOutcome {
         system: FrontendSystem,
         path: PathBuf,
         lnb_profile: Option<LnbRegistryProfile>,
+        lnb_physical_key: Option<String>,
         satellite_power_topology: SatellitePowerTopology,
         capability: crate::registry::FrontendCapabilitySnapshot,
     },
@@ -246,6 +247,7 @@ impl LnbIdAllocator {
 fn default_lnb_entry_for_frontend(
     entry: &FrontendRegistryEntry,
     id: LnbRuntimeId,
+    physical_key: Option<String>,
 ) -> Option<LnbRegistryEntry> {
     let profile = match entry.lnb_profile? {
         // ExternalOrSharedは衛星frontendへの給電を維持する製品配線上の根拠である。
@@ -269,6 +271,7 @@ fn default_lnb_entry_for_frontend(
     };
     Some(LnbRegistryEntry {
         id,
+        physical_key: physical_key?,
         name,
         owner_frontend_id: entry.id,
         profile,
@@ -3837,6 +3840,7 @@ impl TunerServiceRuntime {
                     backend,
                     system,
                     path,
+                    lnb_physical_key,
                     lnb_profile,
                     satellite_power_topology,
                     capability,
@@ -3860,8 +3864,16 @@ impl TunerServiceRuntime {
                         }
                         FrontendSystem::IsdbS3 | FrontendSystem::DvbS => false,
                     };
+                    let rail_key_required = matches!(
+                        lnb_profile,
+                        Some(
+                            LnbRegistryProfile::Px4Device15VOnly
+                                | LnbRegistryProfile::EarthPt1FixedLnb
+                        )
+                    );
                     if !frontend_capability_is_consistent(backend, system, capability)
                         || !satellite_power_is_consistent
+                        || rail_key_required != lnb_physical_key.is_some()
                         || path_group_mismatch
                         || px4_group_collision
                     {
@@ -3904,7 +3916,7 @@ impl TunerServiceRuntime {
                                     continue;
                                 };
                                 if let Some(lnb_entry) =
-                                    default_lnb_entry_for_frontend(&entry, lnb_id)
+                                    default_lnb_entry_for_frontend(&entry, lnb_id, lnb_physical_key)
                                 {
                                     if let Err(RegistryCommitError::DuplicateLnbId { .. }) =
                                         self.registry.register_lnb(lnb_entry)

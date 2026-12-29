@@ -115,6 +115,15 @@ fn probe_lnb_profile_for_frontend(
     })
 }
 
+fn lnb_board_key(profile: LnbRegistryProfile, identity: &std::path::Path) -> Option<String> {
+    let backend = match profile {
+        LnbRegistryProfile::Px4Device15VOnly => "px4",
+        LnbRegistryProfile::EarthPt1FixedLnb => "pt1",
+        LnbRegistryProfile::NoPower => return None,
+    };
+    Some(format!("{backend}-board-{}", identity.display()))
+}
+
 fn probe_satellite_power_topology(
     system: FrontendSystem,
     profile: Option<LnbRegistryProfile>,
@@ -390,8 +399,15 @@ fn dvb_physical_device_identity(adapter: i32, frontend_index: i32) -> Result<Pat
     let path = PathBuf::from(format!(
         "/sys/class/dvb/dvb{adapter}.frontend{frontend_index}/device"
     ));
-    std::fs::canonicalize(&path)
-        .map_err(|error| probe_io_error("dvb", "物理device解決", &path, error))
+    physical_device_identity("dvb", &path)
+}
+
+fn physical_device_identity(
+    backend: &'static str,
+    path: &std::path::Path,
+) -> Result<PathBuf, HalError> {
+    std::fs::canonicalize(path)
+        .map_err(|error| probe_io_error(backend, "物理device解決", path, error))
 }
 
 fn systems_from_dvb_delsys_buffer(buffer: DtvPropertyBuffer) -> Vec<FrontendSystem> {
@@ -551,11 +567,31 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
                 &path,
                 Some(&name),
             );
+            let lnb_physical_key = match lnb_profile {
+                Some(profile @ LnbRegistryProfile::Px4Device15VOnly) => {
+                    // 採用driverのpx4video class nodeは同じ基板groupのdeviceを親にする。
+                    // 番号の近さではなく実device識別子から給電レールを確定する。
+                    let identity_path = PathBuf::from(format!("/sys/class/px4/{name}/device"));
+                    match physical_device_identity("px4", &identity_path) {
+                        Ok(identity) => lnb_board_key(profile, &identity),
+                        Err(error) => {
+                            outcomes.push(FrontendProbeOutcome::DeviceProbeFailed {
+                                backend: FrontendBackendKind::Px4CharDevice,
+                                path: path.clone(),
+                                error,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                _ => None,
+            };
             outcomes.push(FrontendProbeOutcome::Available {
                 id: frontend_id,
                 backend: FrontendBackendKind::Px4CharDevice,
                 system,
                 path: path.clone(),
+                lnb_physical_key,
                 lnb_profile,
                 satellite_power_topology: probe_satellite_power_topology(system, lnb_profile),
                 capability,
@@ -630,7 +666,11 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
             path,
             ..
         } = candidate;
-        let Some(exclusive_group_id) = group_ids.get(&(adapter, frontend_index)).copied() else {
+        let Some((exclusive_group_id, topology_key)) = group_ids
+            .get(&(adapter, frontend_index))
+            .copied()
+            .zip(topology_keys.get(&(adapter, frontend_index)))
+        else {
             outcomes.push(FrontendProbeOutcome::CapabilitySuppressed {
                 backend: FrontendBackendKind::LinuxDvb,
                 path,
@@ -670,11 +710,15 @@ fn probe_frontends() -> Vec<FrontendProbeOutcome> {
                             });
                             continue;
                         };
+                        let lnb_physical_key = lnb_profile.and_then(|profile| {
+                            lnb_board_key(profile, &topology_key.physical_device_identity)
+                        });
                         outcomes.push(FrontendProbeOutcome::Available {
                             id: frontend_id,
                             backend: FrontendBackendKind::LinuxDvb,
                             system: variant.system,
                             path: path.clone(),
+                            lnb_physical_key,
                             lnb_profile,
                             satellite_power_topology: probe_satellite_power_topology(
                                 variant.system,
@@ -1076,6 +1120,40 @@ mod tests {
 
         assert_eq!(group_ids[&(0, 0)], group_ids[&(1, 0)]);
         assert_ne!(group_ids[&(0, 0)], group_ids[&(2, 0)]);
+    }
+
+    #[test]
+    fn physical_lnb_board_key_is_not_the_independent_stream_key() {
+        let profile = LnbRegistryProfile::EarthPt1FixedLnb;
+        let candidates = (0..8)
+            .map(|adapter| {
+                candidate(
+                    adapter,
+                    if adapter % 2 == 0 {
+                        "/sys/devices/pt1-a"
+                    } else {
+                        "/sys/devices/pt1-b"
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let topology = earth_pt1_verified_topology_keys(&candidates);
+        assert_eq!(topology.len(), 8);
+        assert_ne!(topology[&(0, 0)], topology[&(2, 0)]);
+        assert_eq!(
+            lnb_board_key(profile, &topology[&(0, 0)].physical_device_identity),
+            lnb_board_key(profile, &topology[&(2, 0)].physical_device_identity)
+        );
+        assert_ne!(
+            lnb_board_key(profile, &topology[&(0, 0)].physical_device_identity),
+            lnb_board_key(profile, &topology[&(1, 0)].physical_device_identity)
+        );
+
+        let profile = LnbRegistryProfile::Px4Device15VOnly;
+        let a = std::path::Path::new("/sys/devices/usb1/1-1/1-1:1.0");
+        let b = std::path::Path::new("/sys/devices/usb1/1-2/1-2:1.0");
+        assert_ne!(lnb_board_key(profile, a), lnb_board_key(profile, b));
+        assert!(lnb_board_key(LnbRegistryProfile::NoPower, a).is_none());
     }
 
     #[test]

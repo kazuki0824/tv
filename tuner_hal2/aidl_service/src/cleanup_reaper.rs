@@ -2267,6 +2267,7 @@ mod tests {
                 backend: FrontendBackendKind::Px4CharDevice,
                 system: FrontendSystem::IsdbT,
                 path: "/dev/null".into(),
+                lnb_physical_key: None,
                 lnb_profile: None,
                 satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                 capability: FrontendCapabilitySnapshot {

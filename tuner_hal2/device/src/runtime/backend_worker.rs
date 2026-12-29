@@ -1144,26 +1144,31 @@ pub fn apply_frontend_backend_lnb_voltage_classified(
             },
         );
     }
-    let file = match open_rw(&plan.device_path) {
-        Ok(file) => file,
-        Err(error) => return FrontendBackendLnbApplyOutcome::Rejected(error),
-    };
     let mode = match dvb_lnb_voltage_mode(plan.voltage) {
         Ok(mode) => mode,
         Err(error) => return FrontendBackendLnbApplyOutcome::Rejected(error),
     };
-    let result = ioctl_word(
-        "dvb",
-        Some(plan.device_path.as_path().to_path_buf()),
-        file.as_raw_fd(),
-        FE_SET_VOLTAGE,
-        mode,
-        "FE_SET_VOLTAGE",
-    );
-    match result {
-        Ok(()) => FrontendBackendLnbApplyOutcome::Applied,
-        Err(error) => FrontendBackendLnbApplyOutcome::Indeterminate(error),
-    }
+    let Some(control_fd) = &plan.control_fd else {
+        return FrontendBackendLnbApplyOutcome::Rejected(HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "DVB LNB requires shared control FD",
+        ));
+    };
+    control_fd.apply_voltage(
+        plan.backend,
+        plan.voltage,
+        || open_rw(&plan.device_path),
+        |file| {
+            ioctl_word(
+                "dvb",
+                Some(plan.device_path.as_path().to_path_buf()),
+                file.as_raw_fd(),
+                FE_SET_VOLTAGE,
+                mode,
+                "FE_SET_VOLTAGE",
+            )
+        },
+    )
 }
 
 fn apply_px4_lnb_voltage_with_ops<O: Px4LnbApplyOps>(
@@ -1783,6 +1788,59 @@ mod tests {
             Err(HalError::LockPoisoned(p))
                 if p.lock == RuntimeLockKind::Px4ControlFd && p.poison_count == 3
         ));
+    }
+
+    #[test]
+    fn dvb_power_control_fd_survives_idle_to_tune_and_replacement() {
+        let control = Px4ControlFd::default();
+        let mut opened = None;
+        let mut writes = 0;
+        assert_eq!(
+            control.apply_voltage(
+                FrontendBackendKind::LinuxDvb,
+                FrontendLnbVoltage::Voltage15V,
+                || Ok(File::open("/dev/null").unwrap()),
+                |file| {
+                    opened = Some(file.as_raw_fd());
+                    writes += 1;
+                    Ok(())
+                },
+            ),
+            FrontendBackendLnbApplyOutcome::Applied
+        );
+        let plan = fresh_tune_executor(FrontendBackendKind::LinuxDvb)
+            .plan
+            .with_px4_control_fd(Some(control.clone()));
+        // 最後の書込みFDが閉じればLinux DVBがOFFへ戻すため、workerがなくても
+        // 同じopen file descriptionが生存することが電圧確定値の根拠になる。
+        for _ in 0..2 {
+            let session = FrontendBackendTuneExecutor::open(plan.clone(), None)
+                .unwrap()
+                .into_session()
+                .unwrap();
+            assert_eq!(Some(session.file.as_raw_fd()), opened);
+            session.close().unwrap();
+            assert_eq!(
+                control.lock().unwrap().file.upgrade().unwrap().as_raw_fd(),
+                opened.unwrap()
+            );
+        }
+        assert_eq!(writes, 1);
+        assert_eq!(
+            control.apply_voltage(
+                FrontendBackendKind::LinuxDvb,
+                FrontendLnbVoltage::None,
+                || panic!("retained DVB FD disappeared"),
+                |file| {
+                    assert_eq!(Some(file.as_raw_fd()), opened);
+                    writes += 1;
+                    Ok(())
+                },
+            ),
+            FrontendBackendLnbApplyOutcome::Applied
+        );
+        assert_eq!(writes, 2);
+        assert!(control.lock().unwrap().file.upgrade().is_none());
     }
 
     #[test]

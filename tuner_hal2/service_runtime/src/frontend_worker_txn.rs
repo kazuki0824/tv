@@ -4810,6 +4810,7 @@ mod backend_submit_terminal_policy_tests {
                     backend,
                     system: FrontendSystem::IsdbT,
                     path: "/unused-delayed-submit-test".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -7980,6 +7981,7 @@ mod scan_contract_tests {
                 backend: FrontendBackendKind::LinuxDvb,
                 system: FrontendSystem::IsdbT,
                 path: "/dev/null".into(),
+                lnb_physical_key: None,
                 lnb_profile: None,
                 satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                 capability: FrontendCapabilitySnapshot {
@@ -9488,6 +9490,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/null".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -9731,6 +9734,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/null".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -9953,6 +9957,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/null".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -10111,6 +10116,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/null".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -10216,6 +10222,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::Px4CharDevice,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/px4video0".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -10370,6 +10377,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::Px4CharDevice,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/px4video1".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -10491,6 +10499,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::Px4CharDevice,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/px4video2".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -10615,6 +10624,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::Px4CharDevice,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/px4video100".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -10745,6 +10755,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::Px4CharDevice,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/px4video0".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -11881,6 +11892,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/null".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -12042,6 +12054,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/null".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -12202,6 +12215,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/null".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -12346,6 +12360,7 @@ mod scan_contract_tests {
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
                     path: "/dev/null".into(),
+                    lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
                     capability: FrontendCapabilitySnapshot {
@@ -12722,6 +12737,7 @@ mod scan_contract_tests {
                 backend: FrontendBackendKind::Px4CharDevice,
                 system: FrontendSystem::IsdbS,
                 path: "/dev/px4video0".into(),
+                lnb_physical_key: Some("test-px4-rail".into()),
                 lnb_profile: Some(crate::registry::LnbRegistryProfile::Px4Device15VOnly),
                 satellite_power_topology: SatellitePowerTopology::InternalFixed15V,
                 capability: FrontendCapabilitySnapshot {

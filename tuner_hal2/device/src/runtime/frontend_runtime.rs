@@ -247,8 +247,7 @@ impl FrontendRuntime {
         Self {
             frontend_id,
             backend_kind,
-            px4_control_fd: (backend_kind == FrontendBackendKind::Px4CharDevice)
-                .then(|| control_fd.unwrap_or_default()),
+            px4_control_fd: Some(control_fd.unwrap_or_default()),
             state: FrontendRuntimeState::Idle,
             generation: 0,
             live_reader_descriptor: None,

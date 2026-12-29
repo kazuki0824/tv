@@ -1376,6 +1376,7 @@ mod demux_frontend_source_diagnostic_tests {
             backend: FrontendBackendKind::Px4CharDevice,
             system: FrontendSystem::IsdbT,
             path: PathBuf::from("/dev/px4video0"),
+            lnb_physical_key: None,
             lnb_profile: None,
             satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
             capability: FrontendCapabilitySnapshot {

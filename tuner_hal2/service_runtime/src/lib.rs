@@ -431,6 +431,11 @@ mod tests {
             backend,
             system,
             path: path(path_name),
+            lnb_physical_key: matches!(
+                lnb_profile,
+                Some(LnbRegistryProfile::Px4Device15VOnly | LnbRegistryProfile::EarthPt1FixedLnb)
+            )
+            .then(|| path_name.to_string()),
             lnb_profile,
             satellite_power_topology: match (system, lnb_profile) {
                 (
@@ -1618,6 +1623,190 @@ mod tests {
         );
         let lnb = runtime.query().lnb_for_frontend_id(2_000_001).unwrap();
         assert_eq!(lnb.profile, LnbRegistryProfile::EarthPt1FixedLnb);
+    }
+
+    #[test]
+    fn board_rail_from_probe_is_independent_of_endpoint_name_and_order() {
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
+        for (backend, profile, ids, paths) in [
+            (
+                FrontendBackendKind::LinuxDvb,
+                LnbRegistryProfile::EarthPt1FixedLnb,
+                [2_000_001, 2_000_002],
+                ["/dev/dvb/adapter0/frontend0", "/dev/dvb/adapter2/frontend0"],
+            ),
+            (
+                FrontendBackendKind::Px4CharDevice,
+                LnbRegistryProfile::Px4Device15VOnly,
+                [1_010_001, 1_010_011],
+                ["/dev/px4video0", "/dev/px4video1"],
+            ),
+        ] {
+            for same_board in [true, false] {
+                for reverse in [false, true] {
+                    let [a, b] = if reverse { [1, 0] } else { [0, 1] };
+                    let mut probes = [a, b].map(|i| {
+                        let mut probe = available(
+                            ids[i],
+                            backend,
+                            FrontendSystem::IsdbS,
+                            paths[i],
+                            Some(profile),
+                        );
+                        if let FrontendProbeOutcome::Available {
+                            lnb_physical_key, ..
+                        } = &mut probe
+                        {
+                            *lnb_physical_key = Some(
+                                if i == 0 || same_board {
+                                    "board-a"
+                                } else {
+                                    "board-b"
+                                }
+                                .into(),
+                            );
+                        }
+                        probe
+                    });
+                    let mut service = TunerServiceRuntime::new();
+                    assert_eq!(
+                        service.boot_from_probe_results(probes.iter().cloned()),
+                        ServiceBootOutcome::Ready
+                    );
+                    let lnb = ids.map(|id| service.query().lnb_for_frontend_id(id).unwrap().id);
+                    assert_ne!(
+                        service.registry().lnb(lnb[0]).unwrap().name,
+                        service.registry().lnb(lnb[1]).unwrap().name
+                    );
+                    for i in [a, b] {
+                        let route = service.registry().lnb_control_frontend(lnb[i]).unwrap();
+                        assert_eq!(route.id.0, ids[if same_board { a } else { i }]);
+                    }
+                    let frontends = ids.map(FrontendRuntimeId);
+                    let control_fd = |i: usize| {
+                        service
+                            .registry()
+                            .frontend_runtime(frontends[i])
+                            .unwrap()
+                            .px4_control_fd()
+                            .unwrap()
+                    };
+                    assert_ne!(control_fd(0), control_fd(1));
+
+                    if profile == LnbRegistryProfile::EarthPt1FixedLnb {
+                        // 異なる電圧要求を受理してから固定給電、および逆順を比較する。
+                        let voltage = service
+                            .lnb_control_txn()
+                            .prepare_voltage(lnb[a].0, LnbVoltageRequest::Voltage11V)
+                            .unwrap();
+                        service
+                            .lnb_control_txn()
+                            .finish(voltage.complete_for_test(LnbBackendApplyOutcome::Applied))
+                            .unwrap();
+                        let fixed = service
+                            .registry_mut_for_test()
+                            .retain_frontend_fixed_power_lease(frontends[b], lnb[b]);
+                        assert_eq!(fixed.is_err(), same_board);
+                        if let Ok(Some(acquisition)) = fixed {
+                            service
+                                .registry_mut_for_test()
+                                .rollback_frontend_fixed_power_acquisition(acquisition)
+                                .unwrap();
+                        }
+                        service = TunerServiceRuntime::new();
+                        assert_eq!(
+                            service.boot_from_probe_results(probes.iter().cloned()),
+                            ServiceBootOutcome::Ready
+                        );
+                        let acquisition = service
+                            .registry_mut_for_test()
+                            .retain_frontend_fixed_power_lease(frontends[b], lnb[b])
+                            .unwrap();
+                        let fixed = service
+                            .lnb_control_txn()
+                            .prepare_internal_fixed_15v(lnb[b])
+                            .unwrap();
+                        service
+                            .lnb_control_txn()
+                            .finish(fixed.complete_for_test(LnbBackendApplyOutcome::Applied))
+                            .unwrap();
+                        // 適用完了は取得取消権を消費するため、追加の取消は不要。
+                        drop(acquisition);
+                        let voltage = service
+                            .lnb_control_txn()
+                            .prepare_voltage(lnb[a].0, LnbVoltageRequest::Voltage11V);
+                        assert_eq!(voltage.is_err(), same_board);
+                        if let Ok(voltage) = voltage {
+                            service
+                                .lnb_control_txn()
+                                .finish(voltage.complete_for_test(LnbBackendApplyOutcome::Applied))
+                                .unwrap();
+                        }
+                        service = TunerServiceRuntime::new();
+                        assert_eq!(
+                            service.boot_from_probe_results(probes.iter().cloned()),
+                            ServiceBootOutcome::Ready
+                        );
+                    }
+
+                    // 同じ電圧を両端子が要求しても、物理制御先は常に同じになる。
+                    for i in [a, b] {
+                        let prepared = service
+                            .lnb_control_txn()
+                            .prepare_voltage(lnb[i].0, LnbVoltageRequest::Voltage15V)
+                            .unwrap();
+                        service
+                            .lnb_control_txn()
+                            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                            .unwrap();
+                    }
+                    for i in [a, b] {
+                        let close = service
+                            .registry_mut_for_test()
+                            .prepare_lnb_close(lnb[i], LnbLifecycleReason::PublicClose)
+                            .unwrap();
+                        assert_eq!(close.requires_backend_io(), !same_board || i == b);
+                        assert_eq!(
+                            service
+                                .registry()
+                                .lnb_control_frontend(lnb[i])
+                                .unwrap()
+                                .id
+                                .0,
+                            ids[if same_board { a } else { i }]
+                        );
+                        service
+                            .registry_mut_for_test()
+                            .finish_lnb_close(lnb[i], close, LnbBackendApplyOutcome::Applied)
+                            .unwrap();
+                        assert_eq!(
+                            service.registry().lnb_committed_rail_voltage(lnb[i]),
+                            Some(if same_board && i == a {
+                                LnbVoltage::Voltage15V
+                            } else {
+                                LnbVoltage::None
+                            })
+                        );
+                    }
+                    // 給電トポロジが未確認なら、satellite frontendを公開しない。
+                    for probe in &mut probes {
+                        if let FrontendProbeOutcome::Available {
+                            lnb_physical_key, ..
+                        } = probe
+                        {
+                            *lnb_physical_key = None;
+                        }
+                    }
+                    service = TunerServiceRuntime::new();
+                    assert_eq!(
+                        service.boot_from_probe_results(probes),
+                        ServiceBootOutcome::Degraded
+                    );
+                    assert!(service.query().frontend_ids().is_empty());
+                }
+            }
+        }
     }
 
     #[test]

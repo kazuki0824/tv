@@ -36,13 +36,16 @@ impl ServiceRuntimeLnbBackendSnapshot {
         let entry = registry
             .lnb(target_lnb_id)
             .ok_or(LnbFailureKind::BackendApplyFailed)?;
-        let frontend_entry = registry.validated_lnb_frontend(entry)?;
+        registry.validated_lnb_frontend(entry)?;
+        let frontend_entry = registry
+            .lnb_control_frontend(target_lnb_id)
+            .ok_or(LnbFailureKind::BackendApplyFailed)?;
         let frontend = LnbFrontendIoSnapshot {
-            frontend_id: entry.owner_frontend_id,
+            frontend_id: frontend_entry.id,
             backend: frontend_entry.backend,
             device_path: frontend_entry.device_path.clone(),
             control_fd: registry
-                .frontend_runtime(entry.owner_frontend_id)
+                .frontend_runtime(frontend_entry.id)
                 .and_then(|runtime| runtime.px4_control_fd()),
         };
         Ok(Self {

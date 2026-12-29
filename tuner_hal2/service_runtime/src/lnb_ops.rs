@@ -434,6 +434,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .registry_mut_for_test()
             .register_lnb(LnbRegistryEntry {
                 id: LnbRuntimeId(10001),
+                physical_key: "test-lnb".to_string(),
                 name: Some("test-lnb".to_string()),
                 owner_frontend_id: FrontendRuntimeId(1),
                 profile,
@@ -716,6 +717,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .registry_mut_for_test()
                 .register_lnb(LnbRegistryEntry {
                     id: LnbRuntimeId(10002),
+                    physical_key: "test-lnb".into(),
                     name: Some("test-lnb".into()),
                     owner_frontend_id: FrontendRuntimeId(2),
                     profile,
@@ -872,6 +874,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .registry_mut_for_test()
             .register_lnb(LnbRegistryEntry {
                 id: replacement,
+                physical_key: "other-lnb".into(),
                 name: Some("other-lnb".into()),
                 owner_frontend_id: frontend,
                 profile: LnbRegistryProfile::NoPower,
@@ -1466,6 +1469,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .registry_mut_for_test()
             .register_lnb(LnbRegistryEntry {
                 id: other_lnb,
+                physical_key: "test-lnb".into(),
                 name: Some("test-lnb".into()),
                 owner_frontend_id: FrontendRuntimeId(2),
                 profile: LnbRegistryProfile::Px4Device15VOnly,
@@ -1805,6 +1809,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .registry_mut_for_test()
                 .register_lnb(LnbRegistryEntry {
                     id: other_lnb,
+                    physical_key: if same_rail { "test-lnb" } else { "another-lnb" }.into(),
                     name: Some(if same_rail { "test-lnb" } else { "another-lnb" }.into()),
                     owner_frontend_id: FrontendRuntimeId(2),
                     profile: LnbRegistryProfile::EarthPt1FixedLnb,
@@ -1880,6 +1885,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .registry_mut_for_test()
             .register_lnb(LnbRegistryEntry {
                 id: LnbRuntimeId(10002),
+                physical_key: "test-lnb".into(),
                 name: Some("test-lnb".into()),
                 owner_frontend_id: FrontendRuntimeId(2),
                 profile,
@@ -2283,6 +2289,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .registry_mut_for_test()
                 .register_lnb(LnbRegistryEntry {
                     id: LnbRuntimeId(10000 + id),
+                    physical_key: name.into(),
                     name: Some(name.into()),
                     owner_frontend_id: FrontendRuntimeId(id),
                     profile: LnbRegistryProfile::Px4Device15VOnly,

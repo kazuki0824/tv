@@ -606,7 +606,16 @@ impl FrontendTuneScanTxn {
                     {
                         return Ok(());
                     }
-                    (snapshot.generation, frontend.px4_control_fd())
+                    (
+                        snapshot.generation,
+                        guard
+                            .registry()
+                            .lnb_control_frontend(lnb_id)
+                            .and_then(|entry| guard.registry().frontend_runtime(entry.id))
+                            .and_then(
+                                maleicacid_tuner_hal2_device::FrontendRuntime::px4_control_fd,
+                            ),
+                    )
                 };
                 // 自Frontendの回収義務を確認する。現世代の正常終端の証跡だけを例外とする。
                 let proven_generation = match release {
@@ -661,7 +670,7 @@ impl FrontendTuneScanTxn {
                     if control_fd.has_active_worker()? {
                         return Err(HalError::cleanup_failed(
                             "fixed LNB power release",
-                            "PX4 frontend worker or reader remains owned",
+                            "frontend control FD worker or reader remains owned",
                         ));
                     }
                 }
