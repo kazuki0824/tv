@@ -690,6 +690,7 @@ impl FrontendTuneScanTxn {
         scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<CommittedScanContinuation, HalError> {
+        // 旧workerの正常回収と置換fenceの照合を完了したscan継続だけがここへ進む。
         let snapshot = runtime.query().frontend_runtime_snapshot(frontend_id)?;
         let previous_generation = snapshot
             .scan_session
@@ -1967,6 +1968,16 @@ mod fixed_power_begin_tests {
                 .frontend_txn()
                 .fence_frontend_worker_replacement_generation(frontend.0, generation + 1)
                 .unwrap();
+            // fenceの後に取得した寿命へ、さらに古いscanの回収を適用しない。
+            assert!(update_fixed_power_release(
+                &mut service,
+                frontend,
+                generation + 1,
+                Action::AdvanceContinuation {
+                    previous_generation: generation - 1,
+                },
+            )
+            .is_none());
             assert!(update_fixed_power_release(
                 &mut service,
                 frontend,
@@ -1974,6 +1985,28 @@ mod fixed_power_begin_tests {
                 Action::Terminal
             )
             .is_some());
+            // 次の独立scanが正常に回収され、継続を確定した場合だけ
+            // より古い操作の証跡を新scanの証跡で更新する。
+            service
+                .frontend_txn()
+                .fence_frontend_worker_replacement_generation(frontend.0, generation + 2)
+                .unwrap();
+            service
+                .frontend_txn()
+                .fence_frontend_worker_replacement_generation(frontend.0, generation + 3)
+                .unwrap();
+            let proof = update_fixed_power_release(
+                &mut service,
+                frontend,
+                generation + 3,
+                Action::AdvanceContinuation {
+                    previous_generation: generation + 2,
+                },
+            )
+            .unwrap();
+            assert_eq!(proof.generation, generation + 3);
+            assert!(proof.continuation);
+            assert!(!proof.attempted);
         }
     }
 

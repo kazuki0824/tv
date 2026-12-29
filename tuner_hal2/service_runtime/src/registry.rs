@@ -1241,18 +1241,23 @@ impl RuntimeRegistry {
                     return None;
                 }
                 if let Some(proof) = state.evidence.as_mut() {
-                    if proof.generation != previous_generation {
+                    if proof.generation > previous_generation {
                         return None;
                     }
-                    // 新規の給電を取得しない継続は未試行・試行済みの両方を承継する。
-                    proof.generation = generation;
-                    proof.continuation = true;
-                    return Some(proof.clone());
+                    if proof.generation == previous_generation {
+                        // 新規の給電を取得しない継続は未試行・試行済みの両方を承継する。
+                        proof.generation = generation;
+                        proof.continuation = true;
+                        return Some(proof.clone());
+                    }
                 }
-                // 旧scanの回収後、別の開始要求だけが取得した新しいleaseには旧証跡がない。
-                // 現世代を進める継続は物理探索なしで確定済みなので、その取得寿命の
-                // 解放を継続側が所有する。開始票が残る場合も既存の解放延期を用いる。
-                if state.acquired_after != Some(previous_generation) {
+                // 継続確定は旧scanの正常回収後に限る。旧終端が世代fenceで棄却された
+                // 場合も、そのscanが保持したleaseについて現世代の証跡を発行する。
+                // 旧scanの解放後の再取得も含むが、fence後の新しい取得寿命は対象外。
+                if state
+                    .acquired_after
+                    .is_some_and(|floor| floor > previous_generation)
+                {
                     return None;
                 }
                 let proof = FixedPowerReleaseEvidence {
