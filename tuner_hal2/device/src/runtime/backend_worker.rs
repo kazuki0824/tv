@@ -124,8 +124,29 @@ impl FrontendControlFd {
         self.open_worker(|| Ok(file))
     }
 
+    /// host試験で最初の物理給電成功だけを置き換え、正規のFD保持を検証する。
+    #[cfg(feature = "test-px4-session")]
+    pub fn retain_dvb_power_for_test(&self, file: File) -> FrontendBackendLnbApplyOutcome {
+        self.apply_voltage(
+            FrontendBackendKind::LinuxDvb,
+            FrontendLnbVoltage::Voltage15V,
+            || Ok(file),
+            |_| Ok(()),
+        )
+    }
+
     pub fn has_active_worker(&self) -> Result<bool, HalError> {
         Ok(self.lock()?.worker.upgrade().is_some())
+    }
+
+    fn has_retained_power(&self) -> Result<bool, HalError> {
+        let state = self.lock()?;
+        Ok(state.retained_power.as_ref().is_some_and(|retained| {
+            state
+                .file
+                .upgrade()
+                .is_some_and(|file| Arc::ptr_eq(&file, retained))
+        }))
     }
 
     fn apply_voltage(
@@ -1032,6 +1053,7 @@ pub struct FrontendBackendLnbApplyPlan {
     device_path: FrontendDevicePath,
     voltage: FrontendLnbVoltage,
     control_fd: Option<FrontendControlFd>,
+    confirmed_rail_voltage: Option<FrontendLnbVoltage>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1054,7 +1076,14 @@ impl FrontendBackendLnbApplyPlan {
             device_path,
             voltage,
             control_fd: None,
+            confirmed_rail_voltage: None,
         }
+    }
+
+    /// レールauthorityの保持中に観測した物理確定値だけを渡す。
+    pub fn with_confirmed_rail_voltage(mut self, voltage: Option<FrontendLnbVoltage>) -> Self {
+        self.confirmed_rail_voltage = voltage;
+        self
     }
 
     pub fn with_frontend_control_fd(mut self, control_fd: Option<FrontendControlFd>) -> Self {
@@ -1154,6 +1183,16 @@ pub fn apply_frontend_backend_lnb_voltage_classified(
             "DVB LNB requires shared control FD",
         ));
     };
+    // Linux DVB FE_SET_VOLTAGE changes the software tuner state to DISEQC even
+    // for the same voltage, and can supersede an asynchronous DTV_TUNE (RETUNE).
+    if plan.voltage != FrontendLnbVoltage::None && plan.confirmed_rail_voltage == Some(plan.voltage)
+    {
+        match control_fd.has_retained_power() {
+            Ok(true) => return FrontendBackendLnbApplyOutcome::Applied,
+            Ok(false) => {}
+            Err(error) => return FrontendBackendLnbApplyOutcome::Rejected(error),
+        }
+    }
     control_fd.apply_voltage(
         plan.backend,
         plan.voltage,
@@ -1788,6 +1827,68 @@ mod tests {
             Err(HalError::LockPoisoned(p))
                 if p.lock == RuntimeLockKind::FrontendControlFd && p.poison_count == 3
         ));
+    }
+
+    #[test]
+    fn dvb_confirmed_voltage_reuses_retained_fd_without_interrupting_pending_tune() {
+        let control = FrontendControlFd::default();
+        let voltage = FrontendLnbVoltage::Voltage15V;
+        // /dev/null deliberately rejects FE_SET_VOLTAGE. An Applied result
+        // therefore proves the repeated requests issued no voltage ioctl.
+        let plan = FrontendBackendLnbApplyPlan::new(
+            1,
+            FrontendBackendKind::LinuxDvb,
+            FrontendDevicePath::new("/dev/null"),
+            voltage,
+        )
+        .with_frontend_control_fd(Some(control.clone()))
+        .with_confirmed_rail_voltage(Some(voltage));
+        assert!(matches!(
+            apply_frontend_backend_lnb_voltage_classified(&plan),
+            FrontendBackendLnbApplyOutcome::Indeterminate(_)
+        ));
+        assert_eq!(
+            control.apply_voltage(
+                FrontendBackendKind::LinuxDvb,
+                voltage,
+                || Ok(File::open("/dev/null").unwrap()),
+                |_| Ok(()),
+            ),
+            FrontendBackendLnbApplyOutcome::Applied
+        );
+        let worker = control.open_worker(|| panic!("same canonical FD")).unwrap();
+        for _ in 0..2 {
+            // A has accepted DTV_TUNE; B's fixed demand and public demand
+            // must not issue FE_SET_VOLTAGE on A before its tuner loop runs.
+            assert_eq!(
+                apply_frontend_backend_lnb_voltage_classified(&plan),
+                FrontendBackendLnbApplyOutcome::Applied
+            );
+        }
+        for confirmed in [None, Some(FrontendLnbVoltage::None)] {
+            assert!(matches!(
+                apply_frontend_backend_lnb_voltage_classified(
+                    &plan.clone().with_confirmed_rail_voltage(confirmed)
+                ),
+                FrontendBackendLnbApplyOutcome::Indeterminate(_)
+            ));
+        }
+        // Successful OFF releases retained power even while a worker holds
+        // the file. A stale confirmation alone must not suppress real I/O.
+        assert_eq!(
+            control.apply_voltage(
+                FrontendBackendKind::LinuxDvb,
+                FrontendLnbVoltage::None,
+                || panic!("same canonical FD"),
+                |_| Ok(()),
+            ),
+            FrontendBackendLnbApplyOutcome::Applied
+        );
+        assert!(matches!(
+            apply_frontend_backend_lnb_voltage_classified(&plan),
+            FrontendBackendLnbApplyOutcome::Indeterminate(_)
+        ));
+        drop(worker);
     }
 
     #[test]

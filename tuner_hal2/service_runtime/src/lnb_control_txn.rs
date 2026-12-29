@@ -109,6 +109,21 @@ impl LnbControlTxn<'_> {
             .map(|runtime| runtime.registry_state())
             .ok_or_else(missing_lnb_error)?;
         candidate.voltage = validate_voltage_for_profile(entry.profile, request)?;
+        // 公開0Vが受理される場合は最後の物理OFFとなる。既に論理解放された
+        // peerのreaderも給電を失うため、close/固定給電OFFと同様に回収を待つ。
+        if public_voltage
+            && candidate.voltage == maleicacid_tuner_hal2_lnb::LnbVoltage::None
+            && entry.profile != crate::registry::LnbRegistryProfile::NoPower
+            && self
+                .runtime
+                .registry()
+                .lnb_has_active_control_worker(lnb_key)?
+        {
+            return Err(HalError::invalid_state(
+                maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+                "LNB physical voltage off still has an active worker",
+            ));
+        }
         self.prepare_candidate(
             lnb_key,
             candidate,

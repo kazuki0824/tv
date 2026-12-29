@@ -6049,7 +6049,8 @@ mod frontend_root_reopen_tests {
                 .frontend_txn()
                 .has_uncollected_frontend_cleanup(peer, None));
             #[cfg(feature = "test-px4-session")]
-            if let Some(fd) = &fd {
+            {
+                let fd = &fd;
                 assert!(fd.has_active_worker().unwrap());
             }
             #[cfg(feature = "test-px4-session")]

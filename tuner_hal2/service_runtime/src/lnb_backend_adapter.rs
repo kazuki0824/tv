@@ -25,6 +25,7 @@ struct LnbFrontendIoSnapshot {
 pub(crate) struct ServiceRuntimeLnbBackendSnapshot {
     target_lnb_id: LnbRuntimeId,
     profile: LnbRegistryProfile,
+    confirmed_rail_voltage: Option<LnbVoltage>,
     frontend: LnbFrontendIoSnapshot,
 }
 
@@ -51,6 +52,7 @@ impl ServiceRuntimeLnbBackendSnapshot {
         Ok(Self {
             target_lnb_id,
             profile: entry.profile,
+            confirmed_rail_voltage: registry.lnb_committed_rail_voltage(target_lnb_id),
             frontend,
         })
     }
@@ -104,7 +106,8 @@ impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
                 FrontendDevicePath::new(frontend.device_path.clone()),
                 device_voltage(state.voltage),
             )
-            .with_frontend_control_fd(frontend.control_fd.clone());
+            .with_frontend_control_fd(frontend.control_fd.clone())
+            .with_confirmed_rail_voltage(self.snapshot.confirmed_rail_voltage.map(device_voltage));
             match apply_frontend_backend_lnb_voltage_classified(&plan) {
                 FrontendBackendLnbApplyOutcome::Applied => {}
                 FrontendBackendLnbApplyOutcome::Rejected(error) => {
