@@ -872,7 +872,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     owner_frontend_id: frontend,
                     profile: LnbRegistryProfile::NoPower,
                 },
-                "other-lnb".into(),
+                "test-lnb".into(),
             )
             .unwrap();
         runtime.set_frontend_lnb(frontend.0, first.0).unwrap();
@@ -910,7 +910,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             registry.selected_frontends_for_lnb(replacement),
             vec![frontend]
         );
-        assert_eq!(registry.lnb_registry().rail_reference_count(first), Some(0));
+        // 別の論理LNBでも同一制御ノードの物理レール参照数は共通。
+        assert_eq!(registry.lnb_registry().rail_reference_count(first), Some(1));
         assert_eq!(
             registry.lnb_registry().rail_reference_count(replacement),
             Some(1)
