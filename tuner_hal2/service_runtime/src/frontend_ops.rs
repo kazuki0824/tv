@@ -25,6 +25,13 @@ use maleicacid_tuner_hal2_lnb::{
     FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseRelease,
 };
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FIXED_POWER_AFTER_BEGIN_SETTLEMENT: std::cell::RefCell<
+        Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+}
+
 pub type SharedFrontendRuntime = std::sync::Arc<std::sync::Mutex<TunerServiceRuntime>>;
 
 pub enum FrontendOperationEvent {
@@ -196,6 +203,7 @@ pub(crate) fn is_locked_scan_continuation(
 #[derive(Clone, Copy)]
 enum FixedPowerRelease {
     Generation(u64),
+    PendingGeneration(u64),
     BeginFailure(Option<u64>),
     Close,
 }
@@ -203,7 +211,9 @@ enum FixedPowerRelease {
 impl FixedPowerRelease {
     fn matches_generation(self, generation: u64) -> bool {
         match self {
-            Self::Generation(expected) => expected == generation,
+            Self::Generation(expected) | Self::PendingGeneration(expected) => {
+                expected == generation
+            }
             Self::BeginFailure(_) | Self::Close => true,
         }
     }
@@ -388,11 +398,39 @@ impl FrontendTuneScanTxn {
         let frontend_id = FrontendRuntimeId(event.frontend_id());
         let generation = event.owner_generation();
         let cleanup_succeeded = event.cleanup_succeeded;
-        let acceptance = Self::accept_worker_terminal_state(runtime, event)?;
+        let is_normal_scan =
+            event.worker_kind() == FrontendWorkerKind::Scan && event.completed_normally();
+        let (acceptance, pending_release) = {
+            let mut guard = TunerServiceRuntime::lock_shared(
+                runtime.as_ref(),
+                "frontendワーカー終端受付中にservice runtimeのロックが汚染されました",
+            )?;
+            let acceptance =
+                FrontendWorkerTerminationUseCase::accept_worker_terminal(&mut guard, event)?;
+            // 正常終端受理と同じロックで、継続scanに引継ぎ可能な解放証跡を確定する。
+            let pending_release = cleanup_succeeded
+                && is_normal_scan
+                && acceptance == FrontendWorkerTerminalEventAcceptance::Accepted
+                && guard
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id.0)?
+                    .scan_session
+                    .is_some_and(|session| {
+                        session.generation() == generation
+                            && session.phase() == FrontendScanPhase::LockedReported
+                    })
+                && guard
+                    .registry_mut()
+                    .request_fixed_power_release(frontend_id, generation);
+            (acceptance, pending_release)
+        };
         if cleanup_succeeded && acceptance == FrontendWorkerTerminalEventAcceptance::Accepted {
-            if let Err(error) =
-                Self::release_frontend_fixed_power_for_generation(runtime, frontend_id, generation)
-            {
+            let release = if pending_release {
+                FixedPowerRelease::PendingGeneration(generation)
+            } else {
+                FixedPowerRelease::Generation(generation)
+            };
+            if let Err(error) = Self::release_fixed_power(runtime, frontend_id, release) {
                 // 終端受理と物理worker回収は完了済み。給電の回復義務だけが残る。
                 return Ok(FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(error));
             }
@@ -594,6 +632,18 @@ impl FrontendTuneScanTxn {
         )
     }
 
+    pub(crate) fn release_pending_frontend_fixed_power(
+        runtime: &SharedFrontendRuntime,
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+    ) -> Result<(), HalError> {
+        Self::release_fixed_power(
+            runtime,
+            frontend_id,
+            FixedPowerRelease::PendingGeneration(generation),
+        )
+    }
+
     fn release_fixed_power(
         runtime: &SharedFrontendRuntime,
         frontend_id: FrontendRuntimeId,
@@ -642,9 +692,15 @@ impl FrontendTuneScanTxn {
                     }
                     snapshot.generation
                 };
+                if let FixedPowerRelease::PendingGeneration(expected) = release {
+                    if guard.registry().pending_fixed_power_release(frontend_id) != Some(expected) {
+                        return Ok(());
+                    }
+                }
                 // 自Frontendの回収義務を確認する。現世代の正常終端の証跡だけを例外とする。
                 let proven_generation = match release {
-                    FixedPowerRelease::Generation(proven) => Some(proven),
+                    FixedPowerRelease::Generation(proven)
+                    | FixedPowerRelease::PendingGeneration(proven) => Some(proven),
                     FixedPowerRelease::BeginFailure(proven) => {
                         proven.filter(|proven| *proven == generation)
                     }
@@ -753,52 +809,55 @@ impl FrontendTuneScanTxn {
         let cleanup = (|| {
             let mut guard =
                 TunerServiceRuntime::lock_shared(runtime.as_ref(), "finish fixed-power begin")?;
-            let deferred_generation = guard.registry_mut().finish_fixed_power_begin(reservation)?;
+            let mut deferred_generation =
+                guard.registry_mut().finish_fixed_power_begin(reservation)?;
             if let Some(generation) = committed_continuation_generation {
-                let diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
-                drop(guard);
-                // この準備の間に旧scanがLOCKEDへ進んだ場合、実際の新規探索は始まらない。
-                // 旧workerの回収後に継続ENDの世代で解放し、後続世代の給電は取り消さない。
-                // 後続要求自身が正常終端して解放を保留した場合、その世代の証跡は捨てない。
-                let release_generation = deferred_generation
-                    .filter(|deferred| *deferred > generation)
-                    .unwrap_or(generation);
-                return match Self::release_frontend_fixed_power_for_generation(
-                    runtime,
-                    frontend_id,
-                    release_generation,
-                ) {
-                    Err(error) if result.is_ok() => {
-                        // 確定済みの継続結果は維持し、別世代も含む解放失敗を回収診断へ記録する。
-                        record_deferred_fixed_power_release_failure(
-                            &diagnostic_sink,
-                            frontend_id,
-                            release_generation,
-                            error,
-                        );
-                        Ok(())
-                    }
-                    cleanup => cleanup,
-                };
-            }
-            drop(guard);
-            match &result {
-                Ok(()) => {
-                    if let Some(generation) = deferred_generation {
-                        Self::release_frontend_fixed_power_for_generation(
-                            runtime,
-                            frontend_id,
-                            generation,
-                        )?;
-                    }
-                    Ok(())
+                if guard
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id.0)?
+                    .generation
+                    == generation
+                {
+                    // 新しい物理探索を行わなかった準備の精算も、既存の解放証跡を使う。
+                    guard
+                        .registry_mut()
+                        .request_fixed_power_release(frontend_id, generation);
+                    deferred_generation = Some(generation);
                 }
-                Err(_) => Self::release_fixed_power(
+            }
+            let diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
+            drop(guard);
+            #[cfg(test)]
+            if let Some((ready, proceed)) =
+                FIXED_POWER_AFTER_BEGIN_SETTLEMENT.with(|barrier| barrier.borrow_mut().take())
+            {
+                ready.send(()).unwrap();
+                proceed
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .unwrap();
+            }
+            if result.is_err() && committed_continuation_generation.is_none() {
+                return Self::release_fixed_power(
                     runtime,
                     frontend_id,
                     FixedPowerRelease::BeginFailure(deferred_generation),
-                ),
+                );
             }
+            if let Some(generation) = deferred_generation {
+                match Self::release_pending_frontend_fixed_power(runtime, frontend_id, generation) {
+                    Err(error) if result.is_ok() && committed_continuation_generation.is_some() => {
+                        // 確定済みの継続結果を解放失敗で変更しない。
+                        record_deferred_fixed_power_release_failure(
+                            &diagnostic_sink,
+                            frontend_id,
+                            generation,
+                            error,
+                        );
+                    }
+                    cleanup => cleanup?,
+                }
+            }
+            Ok(())
         })();
         match (result, cleanup) {
             (Ok(()), Ok(())) => Ok(()),

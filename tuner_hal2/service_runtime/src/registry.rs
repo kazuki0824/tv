@@ -1113,6 +1113,38 @@ impl RuntimeRegistry {
             .map_err(|(error, _)| error)
     }
 
+    pub(crate) fn request_fixed_power_release(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+    ) -> bool {
+        self.lnb_registry
+            .rails
+            .request_fixed_power_release(frontend_id, generation)
+    }
+
+    pub(crate) fn pending_fixed_power_release(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Option<u64> {
+        self.lnb_registry
+            .rails
+            .pending_fixed_power_release(frontend_id)
+    }
+
+    pub(crate) fn transfer_fixed_power_release(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        previous_generation: u64,
+        generation: u64,
+    ) -> bool {
+        self.lnb_registry.rails.transfer_fixed_power_release(
+            frontend_id,
+            previous_generation,
+            generation,
+        )
+    }
+
     pub(crate) fn defer_fixed_power_release_if_preparing(
         &mut self,
         frontend_id: FrontendRuntimeId,

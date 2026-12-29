@@ -18,7 +18,7 @@ struct FixedPowerLease {
     owner_identity: LnbOwnerIdentity,
     lnb_id: LnbRuntimeId,
     pending_begins: usize,
-    deferred_release_generation: Option<u64>,
+    pending_release_generation: Option<u64>,
     rollback_available: bool,
     reopened_closed: bool,
 }
@@ -868,7 +868,7 @@ impl LnbRailRegistry {
                 owner_identity: owner_identity.clone(),
                 lnb_id,
                 pending_begins: 0,
-                deferred_release_generation: None,
+                pending_release_generation: None,
                 rollback_available: true,
                 reopened_closed: false,
             },
@@ -1023,10 +1023,40 @@ impl LnbRailRegistry {
         };
         lease.pending_begins = remaining;
         Ok(if lease.pending_begins == 0 {
-            lease.deferred_release_generation.take()
+            lease.pending_release_generation
         } else {
             None
         })
+    }
+
+    /// 正常回収の証跡は実際の解放試行までleaseに残す。
+    pub fn request_fixed_power_release(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+    ) -> bool {
+        let Some(lease) = self.fixed_power_leases.get_mut(&frontend_id) else {
+            return false;
+        };
+        lease.pending_release_generation = Some(generation);
+        true
+    }
+
+    pub fn pending_fixed_power_release(&self, frontend_id: FrontendRuntimeId) -> Option<u64> {
+        self.fixed_power_leases
+            .get(&frontend_id)
+            .and_then(|lease| lease.pending_release_generation)
+    }
+
+    /// 物理探索を開始しない同一scanの継続確定にだけ使用する。
+    pub fn transfer_fixed_power_release(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        previous_generation: u64,
+        generation: u64,
+    ) -> bool {
+        self.pending_fixed_power_release(frontend_id) == Some(previous_generation)
+            && self.request_fixed_power_release(frontend_id, generation)
     }
 
     pub fn defer_fixed_power_release_if_preparing(
@@ -1038,9 +1068,11 @@ impl LnbRailRegistry {
             return false;
         };
         if lease.pending_begins == 0 {
+            // 一度試行したOFF失敗を継続scanが再試行しない。
+            lease.pending_release_generation = None;
             return false;
         }
-        lease.deferred_release_generation = Some(generation);
+        lease.pending_release_generation = Some(generation);
         true
     }
 
