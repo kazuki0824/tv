@@ -1165,6 +1165,7 @@ pub enum FrontendWorkerCleanupDiagnosticKind {
     ScanBackendRollbackStateRestore,
     WorkerReaperDeadline,
     WorkerReaperCompletion,
+    DeferredFixedPowerRelease,
     FrontendClose,
     FrontendCloseOwnerLoss,
 }
@@ -1256,6 +1257,7 @@ pub enum FrontendWorkerCleanupStep {
     RestoreBoundDemuxes,
     CompleteReplacement(FrontendWorkerKind),
     CompleteStopObject(FrontendWorkerKind),
+    ReleaseFixedPower,
     CloseOwnedLnb(i32),
     CloseFrontendWorkersAndLiveData,
 }
@@ -1315,6 +1317,11 @@ pub enum FrontendWorkerCleanupStepOutcome {
         target: FrontendWorkerCleanupTarget,
         worker_kind: FrontendWorkerKind,
         worker_generation: FrontendWorkerCleanupWorkerGeneration,
+        result: Result<(), HalError>,
+    },
+    ReleaseFixedPower {
+        target: FrontendWorkerCleanupTarget,
+        operation_generation: u64,
         result: Result<(), HalError>,
     },
     CloseOwnedLnb {
@@ -1469,6 +1476,7 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::RestoreBoundDemuxes { target, .. }
             | Self::CompleteReplacement { target, .. }
             | Self::CompleteStopObject { target, .. }
+            | Self::ReleaseFixedPower { target, .. }
             | Self::CloseOwnedLnb { target, .. }
             | Self::CloseFrontendWorkersAndLiveData { target, .. } => *target,
         }
@@ -1499,6 +1507,7 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::RestoreFrontendSnapshot { .. }
             | Self::TakeDemuxRollbackTokens { .. }
             | Self::RestoreBoundDemuxes { .. }
+            | Self::ReleaseFixedPower { .. }
             | Self::CloseOwnedLnb { .. }
             | Self::CloseFrontendWorkersAndLiveData { .. } => None,
         }
@@ -1528,6 +1537,7 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::RestoreFrontendSnapshot { .. }
             | Self::TakeDemuxRollbackTokens { .. }
             | Self::RestoreBoundDemuxes { .. }
+            | Self::ReleaseFixedPower { .. }
             | Self::CloseOwnedLnb { .. }
             | Self::CloseFrontendWorkersAndLiveData { .. } => None,
         }
@@ -1562,6 +1572,7 @@ impl FrontendWorkerCleanupStepOutcome {
             Self::CompleteStopObject { worker_kind, .. } => {
                 FrontendWorkerCleanupStep::CompleteStopObject(*worker_kind)
             }
+            Self::ReleaseFixedPower { .. } => FrontendWorkerCleanupStep::ReleaseFixedPower,
             Self::CloseOwnedLnb { lnb_id, .. } => FrontendWorkerCleanupStep::CloseOwnedLnb(*lnb_id),
             Self::CloseFrontendWorkersAndLiveData { .. } => {
                 FrontendWorkerCleanupStep::CloseFrontendWorkersAndLiveData
@@ -1582,6 +1593,7 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::RestoreBoundDemuxes { result, .. }
             | Self::CompleteReplacement { result, .. }
             | Self::CompleteStopObject { result, .. }
+            | Self::ReleaseFixedPower { result, .. }
             | Self::CloseOwnedLnb { result, .. }
             | Self::CloseFrontendWorkersAndLiveData { result, .. } => result.clone(),
         }
@@ -1600,6 +1612,7 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::RestoreBoundDemuxes { result, .. }
             | Self::CompleteReplacement { result, .. }
             | Self::CompleteStopObject { result, .. }
+            | Self::ReleaseFixedPower { result, .. }
             | Self::CloseOwnedLnb { result, .. }
             | Self::CloseFrontendWorkersAndLiveData { result, .. } => result,
         }
@@ -1753,6 +1766,30 @@ fn record_frontend_cleanup_diagnostic_after_terminal(
     if record_frontend_cleanup_diagnostic(sink, record).is_err() {
         // sink内のrecord failure counterを残す。呼び出し元を失った終端結果は再実行しない。
     }
+}
+
+pub(crate) fn record_deferred_fixed_power_release_failure(
+    sink: &SharedFrontendWorkerCleanupDiagnostics,
+    frontend_id: FrontendRuntimeId,
+    operation_generation: u64,
+    error: HalError,
+) {
+    let target = FrontendWorkerCleanupTarget::frontend(frontend_id.0);
+    let mut report = FrontendWorkerCleanupExecutionReport::new();
+    report.push(FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
+        target,
+        operation_generation,
+        result: Err(error),
+    });
+    record_frontend_cleanup_diagnostic_after_terminal(
+        sink,
+        FrontendWorkerCleanupDiagnosticRecord::new(
+            FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease,
+            target,
+            report,
+            None,
+        ),
+    );
 }
 
 type BoundDemuxGenerationSnapshot = Vec<(crate::registry::DemuxRuntimeId, u64)>;
@@ -11700,12 +11737,19 @@ mod scan_contract_tests {
             LnbRegistryProfile::Px4Device15VOnly,
         ] {
             for shared in [false, true] {
-                for (before_prepare, public_voltage, newer_scan) in [
+                for (before_prepare, public_voltage, newer_operation) in [
                     (true, true, None),
                     (false, true, None),
+                    (false, false, None),
                     (true, false, None),
-                    (false, true, Some(false)),
-                    (false, true, Some(true)),
+                    (false, true, Some((FrontendWorkerKind::Scan, false))),
+                    (false, true, Some((FrontendWorkerKind::Scan, true))),
+                    (false, false, Some((FrontendWorkerKind::Scan, false))),
+                    (false, false, Some((FrontendWorkerKind::Scan, true))),
+                    (false, true, Some((FrontendWorkerKind::Tune, false))),
+                    (false, true, Some((FrontendWorkerKind::Tune, true))),
+                    (false, false, Some((FrontendWorkerKind::Tune, false))),
+                    (false, false, Some((FrontendWorkerKind::Tune, true))),
                 ] {
                     let frontend_id = FrontendRuntimeId(1);
                     let lnb_id = LnbRuntimeId(10001);
@@ -11850,7 +11894,7 @@ mod scan_contract_tests {
                                     FrontendScanMode::Auto,
                                     Arc::new(move |_, generation, event| {
                                         notified.send(event).unwrap();
-                                        if let Some(ends) = newer_scan {
+                                        if let Some((kind, ends)) = newer_operation {
                                             // END callbackから、次要求が同じ固定leaseを予約し、
                                             // 新世代を確定した後に旧準備の精算を行う場合。
                                             let preparation = FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
@@ -11869,12 +11913,24 @@ mod scan_contract_tests {
                                                 next_generation,
                                             )
                                             .unwrap();
-                                            txn.commit_frontend_scan_after_fence(
-                                                frontend_id.0,
-                                                next_generation,
-                                                (FrontendScanMode::Auto, next_request.clone()),
-                                                vec![next_request.clone()],
-                                            )
+                                            match kind {
+                                                FrontendWorkerKind::Scan => txn
+                                                    .commit_frontend_scan_after_fence(
+                                                        frontend_id.0,
+                                                        next_generation,
+                                                        (
+                                                            FrontendScanMode::Auto,
+                                                            next_request.clone(),
+                                                        ),
+                                                        vec![next_request.clone()],
+                                                    ),
+                                                FrontendWorkerKind::Tune => txn
+                                                    .commit_frontend_tune_after_fence(
+                                                        frontend_id.0,
+                                                        next_generation,
+                                                        next_request.clone(),
+                                                    ),
+                                            }
                                             .unwrap();
                                             drop(guard);
                                             FrontendTuneScanTxn::finish_fixed_power_after_begin(
@@ -11885,15 +11941,17 @@ mod scan_contract_tests {
                                             )
                                             .unwrap();
                                             if ends {
-                                                callback_runtime
-                                                    .lock()
-                                                    .unwrap()
-                                                    .frontend_txn()
-                                                    .mark_frontend_scan_session_locked_reported(
-                                                        frontend_id.0,
-                                                        next_generation,
-                                                    )
-                                                    .unwrap();
+                                                if kind == FrontendWorkerKind::Scan {
+                                                    callback_runtime
+                                                        .lock()
+                                                        .unwrap()
+                                                        .frontend_txn()
+                                                        .mark_frontend_scan_session_locked_reported(
+                                                            frontend_id.0,
+                                                            next_generation,
+                                                        )
+                                                        .unwrap();
+                                                }
                                                 // 後続要求自身の正常回収も旧準備中は保留される。
                                                 assert_eq!(
                                                     FrontendTuneScanTxn::accept_worker_terminal(
@@ -11901,7 +11959,7 @@ mod scan_contract_tests {
                                                         FrontendWorkerTerminalEvent::new(
                                                             frontend_id.0,
                                                             next_generation,
-                                                            FrontendWorkerKind::Scan,
+                                                            kind,
                                                             WorkerTerminalResult::Normal(()),
                                                             true,
                                                         ),
@@ -11922,7 +11980,7 @@ mod scan_contract_tests {
                     lock_tx.send(()).unwrap();
                     let (result, cleanup) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                     assert_eq!(cleanup, Ok(()));
-                    assert_eq!(result.is_ok(), public_voltage);
+                    assert_eq!(result.is_ok(), public_voltage || !before_prepare);
                     // 旧workerのLOCKED+終端受理・給電解放（又は保留）を同期点で完了させる。
                     proceed_tx.send(()).unwrap();
                     begin.join().unwrap().unwrap();
@@ -11937,30 +11995,77 @@ mod scan_contract_tests {
                         .unwrap();
                     assert_eq!(
                         snapshot.generation,
-                        old_generation + 1 + u64::from(newer_scan.is_some())
+                        old_generation + 1 + u64::from(newer_operation.is_some())
                     );
-                    assert_eq!(
-                        snapshot.scan_session.unwrap().phase(),
-                        match newer_scan {
-                            Some(false) => FrontendScanPhase::Running,
-                            Some(true) => FrontendScanPhase::LockedReported,
-                            None => FrontendScanPhase::Completed,
-                        },
-                    );
+                    match newer_operation {
+                        Some((FrontendWorkerKind::Tune, ends)) => {
+                            assert!(snapshot.scan_session.is_none());
+                            assert_eq!(
+                                snapshot.state,
+                                if ends {
+                                    FrontendRuntimeState::Idle
+                                } else {
+                                    FrontendRuntimeState::Tuning {
+                                        generation: snapshot.generation,
+                                    }
+                                }
+                            );
+                        }
+                        _ => assert_eq!(
+                            snapshot.scan_session.unwrap().phase(),
+                            match newer_operation {
+                                Some((_, false)) => FrontendScanPhase::Running,
+                                Some((_, true)) => FrontendScanPhase::LockedReported,
+                                None => FrontendScanPhase::Completed,
+                            }
+                        ),
+                    }
+                    let newer_active = newer_operation.is_some_and(|(_, ends)| !ends);
                     assert_eq!(
                         guard.registry().frontend_fixed_power_lnb(frontend_id),
-                        (!public_voltage || newer_scan == Some(false)).then_some(lnb_id),
-                        "profile={profile:?} shared={shared} before_prepare={before_prepare} public_voltage={public_voltage} newer_scan={newer_scan:?}",
+                        (!public_voltage || newer_active).then_some(lnb_id),
+                        "profile={profile:?} shared={shared} before_prepare={before_prepare} public_voltage={public_voltage} newer_operation={newer_operation:?}",
                     );
                     assert_eq!(
                         guard.registry().lnb_runtime(lnb_id).unwrap().state(),
-                        if public_voltage {
+                        if public_voltage || newer_active {
                             LnbRuntimeState::Open
                         } else {
                             LnbRuntimeState::Quarantined
                         },
                     );
-                    if public_voltage && newer_scan != Some(false) {
+                    let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
+                    let deferred_failures = diagnostics
+                        .records()
+                        .iter()
+                        .flat_map(|record| {
+                            record.report().outcomes().iter().filter_map(move |step| {
+                                if let FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
+                                    operation_generation,
+                                    result,
+                                    ..
+                                } = step
+                                {
+                                    assert_eq!(record.kind(), FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease);
+                                    assert!(frontend_cleanup_diagnostic_is_error(record));
+                                    assert_eq!(record.public_error(), None);
+                                    assert!(result.is_err());
+                                    Some(*operation_generation)
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    if !before_prepare && !public_voltage && !newer_active {
+                        assert_eq!(
+                            deferred_failures,
+                            vec![old_generation + 1 + u64::from(newer_operation.is_some())]
+                        );
+                    } else {
+                        assert!(deferred_failures.is_empty());
+                    }
+                    if public_voltage && !newer_active {
                         // 公開電圧だけが残るので、後続の0Vの準備と確定も成功する。
                         let off = guard
                             .lnb_control_txn()

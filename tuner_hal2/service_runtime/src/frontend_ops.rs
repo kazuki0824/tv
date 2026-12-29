@@ -1,9 +1,9 @@
 use crate::boot::TunerServiceRuntime;
 use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCase;
 use crate::frontend_worker_txn::{
-    start_frontend_backend_scan_session_worker, start_frontend_backend_tune_worker,
-    stop_frontend_scan_object, stop_frontend_tune_object, FrontendScanNotification,
-    FrontendScanNotifier, FrontendTuneNotification, FrontendTuneNotifier,
+    record_deferred_fixed_power_release_failure, start_frontend_backend_scan_session_worker,
+    start_frontend_backend_tune_worker, stop_frontend_scan_object, stop_frontend_tune_object,
+    FrontendScanNotification, FrontendScanNotifier, FrontendTuneNotification, FrontendTuneNotifier,
 };
 use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::registry::{FrontendRuntimeId, LnbRuntimeId, SatellitePowerTopology};
@@ -751,23 +751,37 @@ impl FrontendTuneScanTxn {
         };
         let frontend_id = reservation.frontend_id();
         let cleanup = (|| {
-            let deferred_generation =
-                TunerServiceRuntime::lock_shared(runtime.as_ref(), "finish fixed-power begin")?
-                    .registry_mut()
-                    .finish_fixed_power_begin(reservation)?;
+            let mut guard =
+                TunerServiceRuntime::lock_shared(runtime.as_ref(), "finish fixed-power begin")?;
+            let deferred_generation = guard.registry_mut().finish_fixed_power_begin(reservation)?;
             if let Some(generation) = committed_continuation_generation {
+                let diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
+                drop(guard);
                 // この準備の間に旧scanがLOCKEDへ進んだ場合、実際の新規探索は始まらない。
                 // 旧workerの回収後に継続ENDの世代で解放し、後続世代の給電は取り消さない。
                 // 後続要求自身が正常終端して解放を保留した場合、その世代の証跡は捨てない。
                 let release_generation = deferred_generation
                     .filter(|deferred| *deferred > generation)
                     .unwrap_or(generation);
-                return Self::release_frontend_fixed_power_for_generation(
+                return match Self::release_frontend_fixed_power_for_generation(
                     runtime,
                     frontend_id,
                     release_generation,
-                );
+                ) {
+                    Err(error) if result.is_ok() => {
+                        // 確定済みの継続結果は維持し、別世代も含む解放失敗を回収診断へ記録する。
+                        record_deferred_fixed_power_release_failure(
+                            &diagnostic_sink,
+                            frontend_id,
+                            release_generation,
+                            error,
+                        );
+                        Ok(())
+                    }
+                    cleanup => cleanup,
+                };
             }
+            drop(guard);
             match &result {
                 Ok(()) => {
                     if let Some(generation) = deferred_generation {
@@ -1467,6 +1481,74 @@ mod fixed_power_begin_tests {
             .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
             .unwrap();
         (service, object)
+    }
+
+    #[test]
+    fn committed_scan_continuation_preserves_acceptance_and_reservation_errors() {
+        let profile = LnbRegistryProfile::Px4Device15VOnly;
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        let primary = HalError::Unsupported("injected END acceptance failure");
+        for public_voltage in [false, true] {
+            let (mut service, _) = fixed_power_reentry_fixture(profile, false);
+            let registry = service.registry_mut_for_test();
+            if public_voltage {
+                let voltage = registry
+                    .prepare_public_lnb_voltage_apply(
+                        lnb_id,
+                        LnbElectricalState {
+                            voltage: LnbVoltage::Voltage15V,
+                            ..LnbElectricalState::safe()
+                        },
+                    )
+                    .unwrap();
+                registry
+                    .finish_lnb_state_apply(lnb_id, voltage, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+            }
+            let reservation = registry.reserve_fixed_power_begin(frontend_id).unwrap();
+            let runtime = std::sync::Arc::new(std::sync::Mutex::new(service));
+            let error = FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                &runtime,
+                FrontendFixedPowerPreparation::Reserved(reservation),
+                Err(primary.clone()),
+                Some(0),
+            )
+            .unwrap_err();
+            assert_eq!(error.primary_error(), &primary);
+            assert_eq!(error.cleanup_error().is_some(), !public_voltage);
+            let guard = runtime.lock().unwrap();
+            assert_eq!(
+                guard.registry().frontend_fixed_power_lnb(frontend_id),
+                (!public_voltage).then_some(lnb_id)
+            );
+        }
+
+        // 別所有者の準備票を完了できない場合は、継続成功へ読み替えない。
+        let (mut issuer, _) = fixed_power_reentry_fixture(profile, false);
+        let reservation = issuer
+            .registry_mut()
+            .reserve_fixed_power_begin(frontend_id)
+            .unwrap();
+        let (receiver, _) = fixed_power_reentry_fixture(profile, false);
+        let runtime = std::sync::Arc::new(std::sync::Mutex::new(receiver));
+        assert!(matches!(
+            FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                &runtime,
+                FrontendFixedPowerPreparation::Reserved(reservation),
+                Ok(()),
+                Some(0),
+            ),
+            Err(HalError::InvalidState { .. })
+        ));
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .registry()
+                .frontend_fixed_power_lnb(frontend_id),
+            Some(lnb_id)
+        );
     }
 
     #[test]
