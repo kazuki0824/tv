@@ -2103,7 +2103,7 @@ mod raw_filter_event_projection_tests {
                                 filter_id,
                                 FilterDelayHintRequest {
                                     kind: FilterDelayHintKind::TimeDelayMs,
-                                    value: 30,
+                                    value: 100,
                                 },
                             )
                             .unwrap();
@@ -2125,13 +2125,25 @@ mod raw_filter_event_projection_tests {
                         )
                         .unwrap()
                         .is_none());
-                        thread::sleep(Duration::from_millis(35));
-                        let delayed = runtime
+                        let (mut delayed, deadline) = runtime
                             .lock()
                             .unwrap()
                             .poll_filter_delay_delivery()
-                            .unwrap()
-                            .0;
+                            .unwrap();
+                        if delayed.is_empty() {
+                            thread::sleep(
+                                deadline
+                                    .unwrap()
+                                    .saturating_duration_since(std::time::Instant::now())
+                                    + Duration::from_millis(1),
+                            );
+                            delayed = runtime
+                                .lock()
+                                .unwrap()
+                                .poll_filter_delay_delivery()
+                                .unwrap()
+                                .0;
+                        }
                         let delayed_start = start_id_snapshot(&delayed, filter_id, 1);
                         assert!(delayed.iter().any(|s| s.filter_id == filter_id
                             && matches!(
@@ -2172,9 +2184,17 @@ mod raw_filter_event_projection_tests {
                                 .unwrap();
                         });
                         waiting.recv().unwrap();
-                        // callback進行中でもservice lockは解放され、別workerは同じIDを取得できない。
-                        assert!(received.recv_timeout(Duration::from_millis(5)).is_err());
-                        assert!(runtime.try_lock().is_ok());
+                        // 受理処理の一時的なlock取得と、callback待ち中の保持を区別する。
+                        // callbackを完了させる前に別スレッドがservice lockを取得・解放できることを確認する。
+                        let probe_runtime = Arc::clone(&runtime);
+                        let (probe_send, probe_received) = mpsc::channel();
+                        let probe = thread::spawn(move || {
+                            drop(probe_runtime.lock().unwrap());
+                            probe_send.send(()).unwrap();
+                        });
+                        probe_received.recv_timeout(Duration::from_secs(2)).unwrap();
+                        probe.join().unwrap();
+                        assert!(received.try_recv().is_err());
                         if first_success {
                             runtime
                                 .lock()
