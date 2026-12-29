@@ -113,6 +113,7 @@ mod issuer_privacy_probe {
     use crate::object_domain_cleanup::{ObjectDomainCleanupCommand, ObjectDomainCleanupKind};
     use crate::object_table::RuntimeObjectTable;
     use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
+    use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
 
     fn forbidden_root(fence: ObjectCleanupExecutionFence) {
         let _ = ObjectDomainCleanupCommand::for_root(fence, AidlObjectKind::Lnb);
@@ -121,6 +122,18 @@ mod issuer_privacy_probe {
     fn forbidden_fence(table: &RuntimeObjectTable) {
         let _ = ObjectCleanupExecutionFence::new(
             table, AidlObjectId(1), AidlObjectGeneration(1), None,
+        );
+    }
+
+    fn forbidden_owner_loss_list(table: &mut RuntimeObjectTable) {
+        let root = AidlObjectId(1);
+        let generation = AidlObjectGeneration(1);
+        let arbitrary_lnbs = [(AidlObjectId(2), generation)];
+        let _ = table.begin_close_cascade_with_owned_lnbs(
+            root, generation, CleanupStep::StopWorker, &arbitrary_lnbs,
+        );
+        let _ = table.begin_quarantine_cleanup_with_owned_lnbs(
+            root, generation, &arbitrary_lnbs,
         );
     }
 
@@ -220,11 +233,11 @@ def main():
         )
     if crate == "service-runtime":
         result, errors = compile_probe(crate, directory, METHOD_PROBE)
-        expected_methods = ["for_root", "new", "new"]
+        expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new"]
         actual_methods = sorted(
             match.group(1) for error in errors
             if (error.get("code") or {}).get("code") == "E0624"
-            and (match := re.fullmatch(r"associated function `(\w+)` is private", error["message"]))
+            and (match := re.fullmatch(r"(?:associated function|method) `(\w+)` is private", error["message"]))
         )
         if result.returncode == 0 or len(errors) != len(expected_methods) or actual_methods != expected_methods:
             raise SystemExit(
