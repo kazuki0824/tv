@@ -1,11 +1,12 @@
-"""Compile same-crate construction attempts against the real issuer types."""
+"""実際の発行票の型を使い、同一crate内からの不正な構築が拒否されることを確認する。"""
 import json
 import re
 from pathlib import Path
+import shutil
 import subprocess
+import tempfile
 
 HOST_CI = Path(__file__).resolve().parents[1]
-SOURCE = HOST_CI.parent / "service_runtime/src/lib.rs"
 PROBE = r"""
 #[cfg(test)]
 mod issuer_privacy_probe {
@@ -19,7 +20,7 @@ mod issuer_privacy_probe {
         let update = FixedPowerReleaseUpdate {
             id, lease, generation: 1, action: FixedPowerReleaseAction::Terminal,
         };
-        // The receiving module may consume the real ticket.
+        // 受取側のモジュールは正規の票を消費できる。
         let _ = update.into_parts();
     }
 
@@ -33,21 +34,26 @@ mod issuer_privacy_probe {
 
 
 def main():
-    original = SOURCE.read_bytes()
-    try:
-        SOURCE.write_bytes(original + PROBE.encode())
+    # 検査中の編集や並行実行を妨げないよう、元の作業ツリーには書き込まない。
+    with tempfile.TemporaryDirectory(prefix="tuner-hal2-issuer-privacy-") as temporary:
+        copied = Path(temporary) / HOST_CI.parent.name
+        shutil.copytree(
+            HOST_CI.parent, copied,
+            ignore=shutil.ignore_patterns("target", "__pycache__"),
+        )
+        source = copied / "service_runtime/src/lib.rs"
+        source.write_bytes(source.read_bytes() + PROBE.encode())
         result = subprocess.run(
             [
                 "cargo", "check", "-p", "maleicacid-tuner-hal2-service-runtime-host-ci",
                 "--tests", "--locked", "--message-format=json",
+                "--target-dir", str(Path(temporary) / "target"),
             ],
-            cwd=HOST_CI,
+            cwd=copied / HOST_CI.name,
             capture_output=True,
             text=True,
             check=False,
         )
-    finally:
-        SOURCE.write_bytes(original)
 
     errors = []
     for line in result.stdout.splitlines():
