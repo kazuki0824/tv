@@ -4664,6 +4664,7 @@ impl DemuxRuntime {
         let missed_payload = validated.view().transport_error_indicator()
             || ((validated.view().payload().is_some() || validated.discontinuity_indicator())
                 && !repeated);
+        let mut record_mode = None;
         for (filter_id, filter) in &mut self.filters {
             if !filter
                 .pipeline_view()
@@ -4704,6 +4705,13 @@ impl DemuxRuntime {
                         );
                         filter.reset_av_timestamp_association_for_origin(origin);
                     }
+                }
+                PipelineOpenKind::Record if forwarded => {
+                    // 録画索引の連続性判断は入力元のpreflightで確定する。
+                    let mode = *record_mode.get_or_insert_with(|| {
+                        Self::record_index_commit_mode(&report, confirmed_pusi_boundary)
+                    });
+                    record_index_plan.insert(*filter_id, (origin, mode));
                 }
                 PipelineOpenKind::Record if misses_current && !forwarded => {
                     self.pipeline.note_uncommitted_record_input(
@@ -4882,16 +4890,6 @@ impl DemuxRuntime {
             }
         }
         let packet_pid = validated.pid();
-        let mode = Self::record_index_commit_mode(&report, confirmed_pusi_boundary);
-        for (filter_id, filter) in &self.filters {
-            if filter.open_kind() == PipelineOpenKind::Record
-                && filter
-                    .pipeline_view()
-                    .matches_packet_pid_from_origin(packet_pid, origin)
-            {
-                record_index_plan.insert(*filter_id, (origin, mode));
-            }
-        }
         let queue_payload_diagnostics = self.commit_generated_filter_events(
             packet,
             &mut report.generated_events,
