@@ -8827,6 +8827,107 @@ mod tests {
     }
 
     #[test]
+    fn mpeg2_ps_known_extended_stream_requires_same_kind_candidate() {
+        let audio = [0xc0, 0xc0, 127];
+        let video = [0xe0, 0xe0, 127];
+        let all_video = [0xb9, 0xe0, 127];
+        let private = [0xbd, 0xe0, 127];
+        let aux = [0xb7, 0xc0, 0x10, 0xb6, 0xe0, 127];
+        let reserved = [0xb7, 0xc0, 0x20, 0xb6, 0xe0, 127];
+        let private_extension = [0xb7, 0xc0, 0x40, 0xb6, 0xe0, 127];
+        // 表2-27のIPMP control/dataは別種、14496-17 textは14個の同種番号。
+        for selector in 0x00..=0x0f {
+            let same_selector = match selector {
+                0x00 | 0x01 => selector,
+                0x0f => 0x02,
+                _ => selector + 1,
+            };
+            for p_std in [None, Some([0x40, 9])] {
+                let pes = system_header_pes(0xfd, &[&audio], true, Some(selector), p_std);
+                assert_shared_pes_validation_all_splits(&pes, true);
+            }
+            for (scale, size) in [(0xc0, 8), (0xe0, 1)] {
+                let own = [0xb7, 0xc0, same_selector, 0xb6, scale, size];
+                let all_extended = [0xfd, scale, size];
+                for candidate in [own.as_slice(), all_extended.as_slice()] {
+                    // §2.5.3.6の両尺度を許し、ESの個別番号は要求しない。
+                    for (p_std, invalid) in [
+                        (None, false),
+                        (Some([0x40, 8]), false),
+                        (Some([0x40, 9]), true),
+                        (Some([0x60, 1]), false),
+                        (Some([0x60, 2]), true),
+                    ] {
+                        let pes =
+                            system_header_pes(0xfd, &[candidate], true, Some(selector), p_std);
+                        assert_shared_pes_validation_all_splits(&pes, invalid);
+                    }
+                    // 検出した上限が前後の無関係な指定で救済されない。
+                    for entries in [[candidate, audio.as_slice()], [audio.as_slice(), candidate]] {
+                        let pes = system_header_pes(
+                            0xfd,
+                            &entries,
+                            true,
+                            Some(selector),
+                            Some([0x40, 9]),
+                        );
+                        assert_shared_pes_validation_all_splits(&pes, true);
+                    }
+                }
+            }
+        }
+
+        // 各既知種別の境界で異種の全候補と原PS未確定の対照を確認する。
+        for selector in [0x00, 0x01, 0x02, 0x0f] {
+            let other_ipmp = [0xb7, 0xc0, u8::from(selector == 0), 0xb6, 0xe0, 127];
+            let other_text = [0xb7, 0xc0, 0x0f, 0xb6, 0xe0, 127];
+            let candidates = [
+                video.as_slice(),
+                all_video.as_slice(),
+                private.as_slice(),
+                aux.as_slice(),
+                reserved.as_slice(),
+                private_extension.as_slice(),
+                other_ipmp.as_slice(),
+            ];
+            for unrelated in candidates
+                .into_iter()
+                .chain((selector <= 1).then_some(other_text.as_slice()))
+            {
+                let pes =
+                    system_header_pes(0xfd, &[unrelated], true, Some(selector), Some([0x60, 2]));
+                assert_shared_pes_validation_all_splits(&pes, true);
+                let unknown = system_header_pes(0xfd, &[unrelated], false, Some(selector), None);
+                assert_shared_pes_validation_all_splits(&unknown, false);
+            }
+
+            // FD一括とB9の併記は補助映像にだけ重なるので、テキスト/IPMPでは有効。
+            let all_extended = [0xfd, 0xc0, 8];
+            let pes = system_header_pes(
+                0xfd,
+                &[&all_video, &all_extended],
+                true,
+                Some(selector),
+                Some([0x60, 1]),
+            );
+            assert_shared_pes_validation_all_splits(&pes, false);
+        }
+
+        // 同じstream codingの複数指定から最大値を順序に依存せず選ぶ。
+        let small_text = [0xb7, 0xc0, 0x03, 0xb6, 0xc0, 7];
+        let large_text = [0xb7, 0xc0, 0x04, 0xb6, 0xe0, 1];
+        for entries in [
+            [small_text.as_slice(), large_text.as_slice()],
+            [large_text.as_slice(), small_text.as_slice()],
+        ] {
+            for (p_std, invalid) in [([0x40, 8], false), ([0x40, 9], true)] {
+                let pes = system_header_pes(0xfd, &entries, true, Some(0x02), Some(p_std));
+                assert_shared_pes_validation_all_splits(&pes, invalid);
+            }
+        }
+    }
+
+    #[test]
     fn mpeg2_ps_pes_buffer_scale_and_size_match_applicable_bounds() {
         let audio = [0xc1, 0xc0, 8];
         let video = [0xe1, 0xe0, 8];
