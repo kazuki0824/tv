@@ -297,27 +297,31 @@ impl LnbRuntime {
         self.quarantine(kind, step)
     }
 
+    fn is_indeterminate_backend_failure(record: &LnbFailureRecord) -> bool {
+        record.kind == LnbFailureKind::BackendApplyFailed
+            && matches!(
+                record.step,
+                LnbFailureStep::ApplyBackend | LnbFailureStep::SendDiseqc
+            )
+    }
+
     fn fixed_power_off_recovery_record(&self) -> Option<&LnbFailureRecord> {
         if self.state != LnbRuntimeState::Quarantined || self.public_voltage_requested.is_some() {
             return None;
         }
         self.last_failure.as_ref().filter(|record| {
-            matches!(
-                (record.kind, record.step),
-                (
-                    LnbFailureKind::BackendApplyFailed,
-                    LnbFailureStep::ApplyBackend
-                ) | (
-                    LnbFailureKind::DropWithoutClose,
-                    LnbFailureStep::DropLeakRecord
-                )
-            )
+            Self::is_indeterminate_backend_failure(record)
+                || (record.kind == LnbFailureKind::DropWithoutClose
+                    && record.step == LnbFailureStep::DropLeakRecord)
         })
     }
 
     pub(crate) fn can_take_fixed_power_lease(&self) -> bool {
         matches!(self.state, LnbRuntimeState::Open | LnbRuntimeState::Closed)
-            || self.fixed_power_off_recovery_record().is_some()
+            // DiSEqC結果不明からは既存需要の回収だけを許し、新しいleaseは受理しない。
+            || self
+                .fixed_power_off_recovery_record()
+                .is_some_and(|record| record.step != LnbFailureStep::SendDiseqc)
     }
 
     pub(crate) fn begin_fixed_power_off_recovery(
@@ -369,8 +373,7 @@ impl LnbRuntime {
                     return Ok(None);
                 }
                 if let Some(record) = self.last_failure.as_ref().filter(|record| {
-                    let backend_failure = record.kind == LnbFailureKind::BackendApplyFailed
-                        && record.step == LnbFailureStep::ApplyBackend;
+                    let backend_failure = Self::is_indeterminate_backend_failure(record);
                     let drop_only = record.kind == LnbFailureKind::DropWithoutClose
                         && record.step == LnbFailureStep::DropLeakRecord;
                     if self.drop_leak_recorded {

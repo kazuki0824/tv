@@ -3819,6 +3819,202 @@ mod tests {
     }
 
     #[test]
+    fn indeterminate_diseqc_recovers_only_final_demand_and_preserves_failure_until_off() {
+        let failure = LnbFailureKind::BackendApplyFailed;
+        for (id, peer) in [(LNB_1, LNB_2), (LNB_2, LNB_1)] {
+            for (fixed, reason) in [
+                (false, LnbLifecycleReason::PublicClose),
+                (false, LnbLifecycleReason::OwnerLoss),
+                (true, LnbLifecycleReason::OwnerLoss),
+            ] {
+                for dropped in [false, true] {
+                    for peer_demand in [false, true] {
+                        for diseqc in [false, true] {
+                            let mut rails = LnbRailRegistry::default();
+                            assert!(rails.register_endpoint(id, "rail".into()));
+                            assert!(rails.register_endpoint(peer, "rail".into()));
+                            assert!(rails.register_endpoint(LNB_3, "other".into()));
+                            let frontend = FrontendRuntimeId(id.0);
+                            if fixed {
+                                rails.retain_fixed_power_lease(frontend, id).unwrap();
+                                apply_internal_15v(&mut rails, id.0);
+                            } else {
+                                request_15v(&mut rails, id.0);
+                            }
+                            if peer_demand {
+                                request_15v(&mut rails, peer.0);
+                            }
+                            request_15v(&mut rails, LNB_3.0);
+                            let original = if diseqc {
+                                let command = rails.prepare_diseqc(id).unwrap();
+                                rails
+                                    .finish_diseqc(
+                                        id,
+                                        command,
+                                        LnbBackendApplyOutcome::Indeterminate(failure),
+                                    )
+                                    .unwrap_err()
+                                    .into_failure()
+                            } else {
+                                let apply =
+                                    rails.prepare_state_apply(id, POWER_15V, !fixed).unwrap();
+                                rails
+                                    .finish_state_apply(
+                                        id,
+                                        apply,
+                                        LnbBackendApplyOutcome::Indeterminate(failure),
+                                    )
+                                    .unwrap_err()
+                                    .into_failure()
+                            };
+                            assert_eq!(
+                                original.step,
+                                if diseqc {
+                                    LnbFailureStep::SendDiseqc
+                                } else {
+                                    LnbFailureStep::ApplyBackend
+                                }
+                            );
+                            if dropped {
+                                rails.record_drop_leak(id).unwrap();
+                            }
+                            assert_eq!(rails.runtime(id).unwrap().last_failure(), Some(&original));
+                            assert_eq!(rails.rail_committed_voltage(id), None);
+                            assert_eq!(rails.rail_committed_voltage(peer), None);
+                            assert!(rails.prepare_state_apply(id, POWER_15V, !fixed).is_err());
+                            assert!(rails.prepare_diseqc(id).is_err());
+                            assert!(rails.prepare_state_apply(peer, POWER_15V, true).is_err());
+                            if diseqc {
+                                assert!(rails
+                                    .retain_fixed_power_lease(FrontendRuntimeId(3), id)
+                                    .is_err());
+                            }
+                            let other = rails.prepare_state_apply(LNB_3, POWER_15V, true).unwrap();
+                            rails
+                                .finish_state_apply(LNB_3, other, LnbBackendApplyOutcome::Applied)
+                                .unwrap();
+                            if peer_demand {
+                                if fixed {
+                                    assert!(rails.prepare_fixed_power_off(id, frontend).is_err());
+                                    assert!(rails.prepare_close(id, reason).is_err());
+                                } else {
+                                    assert!(rails
+                                        .prepare_close(id, LnbLifecycleReason::PublicClose)
+                                        .is_err());
+                                    assert!(rails
+                                        .prepare_close(id, LnbLifecycleReason::OwnerLoss)
+                                        .is_err());
+                                }
+                                let close = rails
+                                    .prepare_close(peer, LnbLifecycleReason::PublicClose)
+                                    .unwrap();
+                                assert!(!close.requires_backend_io());
+                                rails
+                                    .finish_close(peer, close, LnbBackendApplyOutcome::Applied)
+                                    .unwrap();
+                                assert_eq!(rails.rail_committed_voltage(id), None);
+                            }
+
+                            if dropped && !fixed && reason == LnbLifecycleReason::PublicClose {
+                                // Drop隔離は公開closeから解除できない。OwnerLossだけが回収できる。
+                                assert!(rails.prepare_close(id, reason).is_err());
+                            }
+                            let reason = if dropped {
+                                LnbLifecycleReason::OwnerLoss
+                            } else {
+                                reason
+                            };
+                            for outcome in [
+                                LnbBackendApplyOutcome::Rejected(failure),
+                                LnbBackendApplyOutcome::Indeterminate(failure),
+                                LnbBackendApplyOutcome::Applied,
+                            ] {
+                                let result = if fixed {
+                                    assert_eq!(
+                                        rails.release_fixed_power_lease(frontend).unwrap(),
+                                        FixedPowerLeaseRelease::RequiresOff(id)
+                                    );
+                                    let off = rails.prepare_fixed_power_off(id, frontend).unwrap();
+                                    assert_eq!(off.target_state(), LnbElectricalState::safe());
+                                    rails
+                                        .finish_state_apply(id, off, outcome)
+                                        .map(|_| ())
+                                        .map_err(LnbCompletionFailure::into_failure)
+                                } else {
+                                    let close = rails.prepare_close(id, reason).unwrap();
+                                    assert!(close.requires_backend_io());
+                                    rails
+                                        .finish_close(id, close, outcome)
+                                        .map_err(LnbCompletionFailure::into_failure)
+                                };
+                                assert_eq!(
+                                    rails.rail_committed_voltage(LNB_3),
+                                    Some(LnbVoltage::Voltage15V)
+                                );
+                                if outcome != LnbBackendApplyOutcome::Applied {
+                                    assert_eq!(result, Err(original.clone()));
+                                    assert_eq!(
+                                        rails.runtime(id).unwrap().state(),
+                                        LnbRuntimeState::Quarantined
+                                    );
+                                    assert_eq!(
+                                        rails.runtime(id).unwrap().last_failure(),
+                                        Some(&original)
+                                    );
+                                    assert_eq!(rails.rail_committed_voltage(id), None);
+                                    assert_eq!(
+                                        rails.fixed_power_lnb(frontend),
+                                        fixed.then_some(id)
+                                    );
+                                    assert_eq!(
+                                        rails.runtime(id).unwrap().public_voltage_demand(),
+                                        (!fixed).then_some(LnbVoltage::Voltage15V)
+                                    );
+                                    assert!(rails
+                                        .prepare_state_apply(peer, POWER_15V, true)
+                                        .is_err());
+                                } else {
+                                    assert_eq!(result, Ok(()));
+                                    assert_eq!(
+                                        rails.rail_committed_voltage(id),
+                                        Some(LnbVoltage::None)
+                                    );
+                                    assert_eq!(rails.fixed_power_lnb(frontend), None);
+                                    assert_eq!(
+                                        rails.runtime(id).unwrap().public_voltage_demand(),
+                                        None
+                                    );
+                                    assert_eq!(
+                                        rails.runtime(id).unwrap().state(),
+                                        if dropped {
+                                            LnbRuntimeState::Quarantined
+                                        } else if fixed {
+                                            LnbRuntimeState::Open
+                                        } else {
+                                            LnbRuntimeState::Closed
+                                        }
+                                    );
+                                    if dropped {
+                                        assert!(rails
+                                            .runtime(id)
+                                            .unwrap()
+                                            .has_released_drop_leak());
+                                        assert!(rails.reopen(id).is_err());
+                                    }
+                                }
+                            }
+                            if peer_demand {
+                                rails.reopen(peer).unwrap();
+                            }
+                            request_15v(&mut rails, peer.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stale_diseqc_receipt_after_registry_reset_cannot_change_new_rail_voltage() {
         let mut rails = LnbRailRegistry::default();
         assert!(rails.register_endpoint(LNB_1, "rail".into()));
