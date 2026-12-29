@@ -3850,19 +3850,21 @@ mod tests {
             .1
             .unwrap();
         assert_eq!(demux.pending_filter_start_id(72).unwrap(), Some(1));
+        assert!(!demux.commit_pending_filter_start_id(72, 1).unwrap());
+        demux.start_filter_runtime(72).unwrap();
         assert!(demux.commit_pending_filter_start_id(72, 1).unwrap());
         assert_eq!(demux.pending_filter_start_id(72).unwrap(), None);
 
-        demux.start_filter_runtime(72).unwrap();
         demux.stop_filter_runtime(72).unwrap();
         FilterConfigureTxn::new(72)
             .configure(&mut demux, PipelineOpenKind::Raw, config)
             .1
             .unwrap();
         assert_eq!(demux.pending_filter_start_id(72).unwrap(), Some(2));
+        assert!(!demux.commit_pending_filter_start_id(72, 2).unwrap());
+        demux.start_filter_runtime(72).unwrap();
         assert!(demux.commit_pending_filter_start_id(72, 2).unwrap());
 
-        demux.start_filter_runtime(72).unwrap();
         demux.stop_filter_runtime(72).unwrap();
         FilterConfigureTxn::new(72)
             .configure(
