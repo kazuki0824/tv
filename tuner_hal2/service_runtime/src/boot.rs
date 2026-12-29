@@ -2827,12 +2827,21 @@ mod raw_filter_event_projection_tests {
                                     sent.send(permit).unwrap();
                                 });
                                 entered_rx.recv().unwrap();
+                                let (first_sent, first_received) = mpsc::channel();
+                                let first_runtime = Arc::clone(&runtime);
+                                let first_worker = scope.spawn(move || {
+                                    let permit =
+                                        TunerServiceRuntime::begin_filter_callback_delivery(
+                                            &first_runtime,
+                                            old_event,
+                                        )
+                                        .unwrap()
+                                        .unwrap();
+                                    first_sent.send(permit).unwrap();
+                                });
                                 let mut old_permit =
-                                    TunerServiceRuntime::begin_filter_callback_delivery(
-                                        &runtime, old_event,
-                                    )
-                                    .unwrap()
-                                    .unwrap();
+                                    first_received.recv_timeout(Duration::from_secs(2)).unwrap();
+                                first_worker.join().unwrap();
                                 assert!(received.try_recv().is_err());
                                 assert!(runtime
                                     .lock()
