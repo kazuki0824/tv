@@ -400,6 +400,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     use maleicacid_tuner_hal2_lnb::{LnbElectricalState, LnbRuntimeState};
 
     pub(crate) fn runtime_with_lnb(profile: LnbRegistryProfile) -> TunerServiceRuntime {
+        runtime_with_lnb_on_device(profile, "/dev/null")
+    }
+
+    fn runtime_with_lnb_on_device(
+        profile: LnbRegistryProfile,
+        device_path: &str,
+    ) -> TunerServiceRuntime {
         let mut runtime = TunerServiceRuntime::new();
         runtime
             .registry_mut_for_test()
@@ -411,7 +418,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     FrontendBackendKind::Px4CharDevice
                 },
                 system: FrontendSystem::IsdbS,
-                device_path: "/dev/null".into(),
+                device_path: device_path.into(),
                 lnb_profile: Some(profile),
                 satellite_power_topology: match profile {
                     LnbRegistryProfile::Px4Device15VOnly | LnbRegistryProfile::EarthPt1FixedLnb => {
@@ -1887,7 +1894,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     pub(crate) fn shared_power_profile_runtime(profile: LnbRegistryProfile) -> TunerServiceRuntime {
-        let mut service = runtime_with_lnb(profile);
+        shared_power_profile_runtime_on_device(profile, "/dev/null")
+    }
+
+    fn shared_power_profile_runtime_on_device(
+        profile: LnbRegistryProfile,
+        device_path: &str,
+    ) -> TunerServiceRuntime {
+        let mut service = runtime_with_lnb_on_device(profile, device_path);
         let mut other = service
             .registry()
             .frontend(FrontendRuntimeId(1))
@@ -2003,6 +2017,128 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         Some(LnbVoltage::None)
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn owner_loss_after_drop_and_rejected_open_reuses_peer_confirmed_off() {
+        use crate::{LnbBackendFailureClass, StartupDiagnosticRecord};
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbFailureKind, LnbFailureStep, LnbLifecycleReason, LnbVoltage,
+        };
+        use std::sync::{Arc, Mutex};
+
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for (first, peer) in [(1, 2), (2, 1)] {
+                let mut service =
+                    shared_power_profile_runtime_on_device(profile, "/dev/null/missing");
+                let a = LnbRuntimeId(10000 + first);
+                let b = LnbRuntimeId(10000 + peer);
+                let frontend = FrontendRuntimeId(first);
+                let peer_frontend = FrontendRuntimeId(peer);
+                service.set_frontend_lnb(first, a.0).unwrap();
+                service.record_lnb_drop_leak(a.0).unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                // 初期値だけの間は実OFFを試み、open失敗は完了扱いしない。
+                for _ in 0..2 {
+                    let outcomes = super::close_lnbs_from_frontend_owner_loss_report(
+                        Arc::clone(&runtime),
+                        frontend,
+                    );
+                    assert_eq!(outcomes.len(), 1);
+                    assert_eq!(outcomes[0].0, a.0);
+                    assert!(outcomes[0].1.is_err());
+                    let guard = runtime.lock().unwrap();
+                    assert_eq!(
+                        guard.registry().selected_lnb_for_frontend(frontend),
+                        Some(a)
+                    );
+                    assert_eq!(guard.registry().lnb_committed_rail_voltage(a), None);
+                }
+                let mut guard = runtime.lock().unwrap();
+                let diagnostics = guard.startup_diagnostic_snapshot();
+                let records: Vec<_> = diagnostics
+                    .records()
+                    .iter()
+                    .filter_map(|entry| {
+                        if let StartupDiagnosticRecord::LnbBackendFailure { record } = entry {
+                            Some(record)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert_eq!(records.len(), 2);
+                for record in records {
+                    assert_eq!(record.lnb_id, a.0);
+                    assert_eq!(record.class, LnbBackendFailureClass::Rejected);
+                    assert!(matches!(record.error, HalError::OpenFailed { .. }));
+                }
+                // 同一レールのpeerで実OFF成功を注入する。以後Aのopenは依然失敗する。
+                let off = guard
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(b, LnbLifecycleReason::PublicClose)
+                    .unwrap();
+                guard
+                    .lnb_mutation_context()
+                    .finish_lnb_lifecycle_close(
+                        off.complete_for_test(LnbBackendApplyOutcome::Applied),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    guard.registry().lnb_committed_rail_voltage(a),
+                    Some(LnbVoltage::None)
+                );
+                drop(guard);
+                assert_eq!(
+                    super::close_lnbs_from_frontend_owner_loss_report(
+                        Arc::clone(&runtime),
+                        frontend
+                    ),
+                    vec![(a.0, Ok(()))],
+                    "{profile:?}, {first}"
+                );
+                let mut guard = runtime.lock().unwrap();
+                let dropped = guard.registry().lnb_runtime(a).unwrap();
+                assert_eq!(dropped.state(), LnbRuntimeState::Quarantined);
+                assert!(dropped.drop_leak_recorded());
+                assert_eq!(
+                    dropped.last_failure().map(|r| (r.kind, r.step)),
+                    Some((
+                        LnbFailureKind::DropWithoutClose,
+                        LnbFailureStep::DropLeakRecord
+                    ))
+                );
+                assert_eq!(guard.registry().selected_lnb_for_frontend(frontend), None);
+                assert!(guard
+                    .lnb_control_txn()
+                    .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
+                    .is_err());
+                guard.registry_mut_for_test().reopen_lnb(b).unwrap();
+                guard
+                    .registry_mut_for_test()
+                    .retain_frontend_fixed_power_lease(peer_frontend, b)
+                    .unwrap();
+                let on = guard
+                    .lnb_control_txn()
+                    .prepare_internal_fixed_15v(b)
+                    .unwrap();
+                guard
+                    .lnb_control_txn()
+                    .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
+                    .unwrap();
+                assert_eq!(
+                    guard.registry().lnb_committed_rail_voltage(a),
+                    Some(LnbVoltage::Voltage15V)
+                );
+                assert_eq!(
+                    guard.startup_diagnostic_snapshot().records().len(),
+                    diagnostics.records().len()
+                );
             }
         }
     }

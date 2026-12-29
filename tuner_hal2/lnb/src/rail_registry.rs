@@ -3361,6 +3361,125 @@ mod tests {
     }
 
     #[test]
+    fn dropped_owner_loss_reuses_only_current_off_after_rejected_not_unknown_recovery() {
+        let failure = LnbFailureKind::BackendApplyFailed;
+        for outcome in [
+            LnbBackendApplyOutcome::Rejected(failure),
+            LnbBackendApplyOutcome::Indeterminate(failure),
+        ] {
+            for (same_rail, verify_off, uncertain_again) in [
+                (true, false, false),
+                (false, true, false),
+                (true, true, true),
+                (true, true, false),
+            ] {
+                let mut rails = LnbRailRegistry::default();
+                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                assert!(
+                    rails.register_endpoint(LNB_2, if same_rail { "rail" } else { "other" }.into())
+                );
+                rails.record_drop_leak(LNB_1).unwrap();
+                let reason = LnbLifecycleReason::OwnerLoss;
+                let first = rails.prepare_close(LNB_1, reason).unwrap();
+                assert!(first.requires_backend_io());
+                let result = rails
+                    .finish_close(LNB_1, first, outcome)
+                    .unwrap_err()
+                    .into_failure();
+                assert_eq!(result.kind, failure);
+                assert_eq!(result.step, LnbFailureStep::ApplyBackend);
+                // 明示拒否で物理結果不明の隔離に変化しない。結果不明後の再拒否は元の隔離を保つ。
+                let unknown = matches!(outcome, LnbBackendApplyOutcome::Indeterminate(_));
+                let retry = rails.prepare_close(LNB_1, reason).unwrap();
+                assert!(retry.requires_backend_io());
+                assert!(rails
+                    .finish_close(LNB_1, retry, LnbBackendApplyOutcome::Rejected(failure))
+                    .is_err());
+                assert_eq!(rails.runtime(LNB_1).unwrap().has_only_drop_leak(), !unknown);
+                if verify_off {
+                    let off = rails
+                        .prepare_close(LNB_2, LnbLifecycleReason::PublicClose)
+                        .unwrap();
+                    rails
+                        .finish_close(LNB_2, off, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                    if uncertain_again {
+                        rails.reopen(LNB_2).unwrap();
+                        let off = rails
+                            .prepare_close(LNB_2, LnbLifecycleReason::PublicClose)
+                            .unwrap();
+                        assert!(rails
+                            .finish_close(
+                                LNB_2,
+                                off,
+                                LnbBackendApplyOutcome::Indeterminate(failure)
+                            )
+                            .is_err());
+                    }
+                }
+                let requires_io = unknown || !(same_rail && verify_off && !uncertain_again);
+                assert_eq!(
+                    rails.close_requires_backend_io(LNB_1, reason),
+                    Ok(requires_io)
+                );
+                let close = rails.prepare_close(LNB_1, reason).unwrap();
+                assert_eq!(close.requires_backend_io(), requires_io);
+                rails
+                    .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                assert!(rails.runtime(LNB_1).unwrap().has_released_drop_leak());
+                assert!(rails.reopen(LNB_1).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_fixed_off_rejection_preserves_drop_only_but_not_the_release() {
+        let failure = LnbFailureKind::BackendApplyFailed;
+        for first_outcome in [
+            LnbBackendApplyOutcome::Rejected(failure),
+            LnbBackendApplyOutcome::Indeterminate(failure),
+        ] {
+            let mut rails = LnbRailRegistry::default();
+            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_2, "rail".into()));
+            let frontend = FrontendRuntimeId(1);
+            rails.retain_fixed_power_lease(frontend, LNB_1).unwrap();
+            apply_internal_15v(&mut rails, LNB_1.0);
+            rails.record_drop_leak(LNB_1).unwrap();
+            let off = rails.prepare_fixed_power_off(LNB_1, frontend).unwrap();
+            let result = rails
+                .finish_state_apply(LNB_1, off, first_outcome)
+                .unwrap_err()
+                .into_failure();
+            assert_eq!(result.kind, failure);
+            assert_eq!(result.step, LnbFailureStep::ApplyBackend);
+            let unknown = matches!(first_outcome, LnbBackendApplyOutcome::Indeterminate(_));
+            assert_eq!(rails.runtime(LNB_1).unwrap().has_only_drop_leak(), !unknown);
+            assert_eq!(rails.fixed_power_lnb(frontend), Some(LNB_1));
+            assert_eq!(
+                rails.rail_committed_voltage(LNB_1),
+                (!unknown).then_some(LnbVoltage::Voltage15V)
+            );
+            assert!(rails.other_endpoint_blocks_nonzero_apply(LNB_2));
+            let retry = rails.prepare_fixed_power_off(LNB_1, frontend).unwrap();
+            assert!(rails
+                .finish_state_apply(LNB_1, retry, LnbBackendApplyOutcome::Rejected(failure))
+                .is_err());
+            assert_eq!(rails.runtime(LNB_1).unwrap().has_only_drop_leak(), !unknown);
+            assert_eq!(rails.fixed_power_lnb(frontend), Some(LNB_1));
+            let retry = rails.prepare_fixed_power_off(LNB_1, frontend).unwrap();
+            rails
+                .finish_state_apply(LNB_1, retry, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+            assert!(rails.runtime(LNB_1).unwrap().has_released_drop_leak());
+            assert_eq!(rails.fixed_power_lnb(frontend), None);
+            assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
+            assert!(!rails.other_endpoint_blocks_nonzero_apply(LNB_2));
+        }
+    }
+
+    #[test]
     fn owner_loss_reuses_confirmed_last_fixed_off_only() {
         for (confirmed_off, public_15v) in [(false, false), (true, false), (true, true)] {
             let mut rails = LnbRailRegistry::default();

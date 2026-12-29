@@ -173,10 +173,8 @@ pub(crate) fn finish_lnb_close(
         return Ok(());
     }
     if let Some(original) = prepared.recovery {
-        if let LnbBackendApplyOutcome::Rejected(kind)
-        | LnbBackendApplyOutcome::Indeterminate(kind) = backend_result
-        {
-            return Err(runtime.quarantine_recovery_failure(original, kind));
+        if let Some(failure) = runtime.record_recovery_failure(original, backend_result) {
+            return Err(failure);
         }
     }
     match backend_result {

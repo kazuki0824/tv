@@ -450,17 +450,33 @@ impl LnbRuntime {
         record
     }
 
-    /// 漏れだけの隔離から始めた物理回収で初めてbackendが失敗した場合は、その事実を保持する。
+    /// 明示拒否は失敗として返すが、漏れだけの隔離を物理結果不明へ昇格させない。
     /// 既に実結果不明なら再失敗で元の原因を上書きしない。
-    pub(crate) fn quarantine_recovery_failure(
+    pub(crate) fn record_recovery_failure(
         &mut self,
         original: LnbFailureRecord,
-        kind: LnbFailureKind,
-    ) -> LnbFailureRecord {
-        if original.kind == LnbFailureKind::DropWithoutClose {
-            self.quarantine(kind, LnbFailureStep::ApplyBackend)
-        } else {
-            self.quarantine(original.kind, original.step)
+        outcome: LnbBackendApplyOutcome,
+    ) -> Option<LnbFailureRecord> {
+        match outcome {
+            LnbBackendApplyOutcome::Applied => None,
+            LnbBackendApplyOutcome::Rejected(kind)
+                if original.kind == LnbFailureKind::DropWithoutClose =>
+            {
+                let restored = self.quarantine(original.kind, original.step);
+                Some(LnbFailureRecord {
+                    kind,
+                    step: LnbFailureStep::ApplyBackend,
+                    ..restored
+                })
+            }
+            LnbBackendApplyOutcome::Rejected(kind)
+            | LnbBackendApplyOutcome::Indeterminate(kind) => {
+                Some(if original.kind == LnbFailureKind::DropWithoutClose {
+                    self.quarantine(kind, LnbFailureStep::ApplyBackend)
+                } else {
+                    self.quarantine(original.kind, original.step)
+                })
+            }
         }
     }
 
