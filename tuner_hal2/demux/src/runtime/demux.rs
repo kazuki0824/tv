@@ -38,9 +38,9 @@ use super::filter_producer_drain_gate::{
 use super::pcr_clock_anchor::{PcrClockAnchorStore, PcrObservationOutcome};
 use super::queue_runtime::{
     DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackEvent, FilterCallbackOrder,
-    FilterCallbackPermit, FilterCallbackStart, FilterDrainTxn, QueueDescriptorExportPlan,
-    QueueDescriptorExportTarget, QueueEpochDrainTxn, QueueRuntime, QueueRuntimeError,
-    QueueRuntimeErrorKind,
+    FilterCallbackOrderPlan, FilterCallbackPermit, FilterCallbackStart, FilterDrainTxn,
+    QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn, QueueRuntime,
+    QueueRuntimeError, QueueRuntimeErrorKind,
 };
 use super::source_boundary::{
     apply_filter_source_boundary_change, connect_filter_source_boundary_change,
@@ -2590,7 +2590,11 @@ impl DemuxRuntime {
             .pending_start_id())
     }
 
-    pub fn filter_delivery_generation(&self, filter_id: i32) -> Result<u64, DemuxRuntimeError> {
+    #[cfg(test)]
+    pub(crate) fn filter_delivery_generation(
+        &self,
+        filter_id: i32,
+    ) -> Result<u64, DemuxRuntimeError> {
         self.filter_producer_gates
             .get(&filter_id)
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
@@ -2609,7 +2613,8 @@ impl DemuxRuntime {
         Ok(filter.callback_start_id())
     }
 
-    pub fn is_filter_callback_order_current(
+    #[cfg(test)]
+    pub(crate) fn is_filter_callback_order_current(
         &self,
         filter_id: i32,
         order: &FilterCallbackOrder,
@@ -2661,26 +2666,24 @@ impl DemuxRuntime {
             .get(&filter_id)
             .and_then(|gate| gate.callback_start_admission(start)))
     }
-    pub fn should_defer_filter_callback_order(
+    /// serviceが保持する同一ロック内でFilterの予約状態を読み、gateの現行票を
+    /// 一度だけ照合して計画する。待機後の受理・開始時の再照合は別の正規入口で行う。
+    pub fn plan_filter_callback_order(
         &self,
         order: &FilterCallbackOrder,
-    ) -> Result<bool, DemuxRuntimeError> {
+    ) -> Result<FilterCallbackOrderPlan, DemuxRuntimeError> {
         let filter_id = order.filter_id();
         let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
-            return Ok(false);
+            return Ok(FilterCallbackOrderPlan::Stale);
         };
-        if !gate
-            .is_callback_order_current(order)
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?
-        {
-            return Ok(false);
-        }
-        let prepared = self.pending_filter_start_id(filter_id)?.is_some()
-            && self.active_filter_callback_start_id(filter_id)?.is_none();
-        Ok(prepared
-            || gate
-                .should_defer_callback_order(order)
-                .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?)
+        let filter = self
+            .filters
+            .get(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
+        let active_start_id = filter.callback_start_id();
+        let prepared = filter.pending_start_id().is_some() && active_start_id.is_none();
+        gate.plan_callback_order(order, prepared, active_start_id)
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
     }
     pub fn defer_filter_callback_order(
         &mut self,

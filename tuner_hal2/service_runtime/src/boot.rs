@@ -20,8 +20,8 @@ use maleicacid_tuner_hal2_demux::config::{
 use maleicacid_tuner_hal2_demux::OpenFilterRequest;
 use maleicacid_tuner_hal2_demux::{
     AvSharedBacking, DemuxRuntimeError, DemuxRuntimeErrorKind,
-    DemuxRuntimeState, DvrKind, DvrRuntimeState, PipelineBoundaryReason, PipelineDiagnostic,
-    PipelineReport, PipelineResetReport, StreamBoundaryReport, TsInputOrigin,
+    DemuxRuntimeState, DvrKind, DvrRuntimeState, FilterCallbackOrderPlan, PipelineBoundaryReason,
+    PipelineDiagnostic, PipelineReport, PipelineResetReport, StreamBoundaryReport, TsInputOrigin,
     TsPacketValidationError, ValidatedTsPacket,
 };
 #[cfg(test)]
@@ -1235,80 +1235,8 @@ impl TunerServiceRuntime {
             })
     }
 
-    /// 保持された通知の前にも、その時点で必要なstartIdを単独配送する。
+    /// 現行ownerのgateで通常通知の可否、保留、必要なstartIdを一度に判断する。
     /// 明示的なデータ境界を越えたsnapshotは復活させない。
-    fn required_filter_callback_start_id(
-        &self,
-        snapshot: &FilterEventDeliverySnapshot,
-    ) -> Result<Option<FilterEventDeliverySnapshot>, HalError> {
-        if matches!(snapshot.event(), FilterEventDelivery::StartId(_)) {
-            return Ok(None);
-        }
-        let Some(demux_id) = self.filter_callback_owner_demux(
-            snapshot.object_id,
-            snapshot.generation,
-            snapshot.filter_id,
-        )?
-        else {
-            return Ok(None);
-        };
-        let demux = self.registry.demux_runtime(demux_id).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "live filter demux is missing",
-            )
-        })?;
-        if demux
-            .filter_delivery_generation(snapshot.filter_id)
-            .map_err(demux_runtime_error_to_hal)?
-            != snapshot.delivery_generation
-        {
-            return Ok(None);
-        }
-        let Some(order) = snapshot.callback_order() else {
-            return Ok(None);
-        };
-        Ok(demux
-            .project_filter_callback_start(order)
-            .map_err(demux_runtime_error_to_hal)?
-            .map(|start| FilterEventDeliverySnapshot {
-                object_id: snapshot.object_id,
-                generation: snapshot.generation,
-                filter_id: snapshot.filter_id,
-                delivery_generation: snapshot.delivery_generation,
-                delivery: FilterCallbackSnapshotDelivery::Start {
-                    event: FilterEventDelivery::StartId(start.start_id()),
-                    receipt: start,
-                },
-            }))
-    }
-
-    fn is_filter_callback_order_current(
-        &self,
-        snapshot: &FilterEventDeliverySnapshot,
-    ) -> Result<bool, HalError> {
-        let Some(order) = snapshot.callback_order() else {
-            return Ok(false);
-        };
-        let Some(demux_id) = self.filter_callback_owner_demux(
-            snapshot.object_id,
-            snapshot.generation,
-            snapshot.filter_id,
-        )?
-        else {
-            return Ok(false);
-        };
-        let demux = self.registry.demux_runtime(demux_id).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "live filter demux is missing",
-            )
-        })?;
-        demux
-            .is_filter_callback_order_current(snapshot.filter_id, order)
-            .map_err(demux_runtime_error_to_hal)
-    }
-
     pub fn plan_filter_callback_dispatch(
         &self,
         snapshot: &FilterEventDeliverySnapshot,
@@ -1316,23 +1244,8 @@ impl TunerServiceRuntime {
         if matches!(snapshot.event(), FilterEventDelivery::StartId(_)) {
             return Ok(FilterCallbackDispatchPlan::Ready);
         }
-        if !self.is_filter_callback_order_current(snapshot)? {
-            return Ok(FilterCallbackDispatchPlan::Stale);
-        }
-        if self.should_defer_filter_callback_snapshot(snapshot)? {
-            return Ok(FilterCallbackDispatchPlan::Deferred);
-        }
-        if let Some(start) = self.required_filter_callback_start_id(snapshot)? {
-            return Ok(FilterCallbackDispatchPlan::StartId(start));
-        }
-        Ok(FilterCallbackDispatchPlan::Ready)
-    }
-    fn should_defer_filter_callback_snapshot(
-        &self,
-        snapshot: &FilterEventDeliverySnapshot,
-    ) -> Result<bool, HalError> {
         let Some(order) = snapshot.callback_order() else {
-            return Ok(false);
+            return Ok(FilterCallbackDispatchPlan::Stale);
         };
         let Some(demux_id) = self.filter_callback_owner_demux(
             snapshot.object_id,
@@ -1340,18 +1253,36 @@ impl TunerServiceRuntime {
             snapshot.filter_id,
         )?
         else {
-            return Ok(false);
+            return Ok(FilterCallbackDispatchPlan::Stale);
         };
-        self.registry
-            .demux_runtime(demux_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "live filter demux is missing",
-                )
-            })?
-            .should_defer_filter_callback_order(order)
-            .map_err(demux_runtime_error_to_hal)
+        let demux = self.registry.demux_runtime(demux_id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "live filter demux is missing",
+            )
+        })?;
+        Ok(
+            match demux
+                .plan_filter_callback_order(order)
+                .map_err(demux_runtime_error_to_hal)?
+            {
+                FilterCallbackOrderPlan::Ready => FilterCallbackDispatchPlan::Ready,
+                FilterCallbackOrderPlan::Deferred => FilterCallbackDispatchPlan::Deferred,
+                FilterCallbackOrderPlan::Stale => FilterCallbackDispatchPlan::Stale,
+                FilterCallbackOrderPlan::StartId(start) => {
+                    FilterCallbackDispatchPlan::StartId(FilterEventDeliverySnapshot {
+                        object_id: snapshot.object_id,
+                        generation: snapshot.generation,
+                        filter_id: snapshot.filter_id,
+                        delivery_generation: snapshot.delivery_generation,
+                        delivery: FilterCallbackSnapshotDelivery::Start {
+                            event: FilterEventDelivery::StartId(start.start_id()),
+                            receipt: start,
+                        },
+                    })
+                }
+            },
+        )
     }
     pub fn defer_filter_callback_snapshot(
         &mut self,
@@ -3938,22 +3869,26 @@ mod raw_filter_event_projection_tests {
                         let required = runtime
                             .lock()
                             .unwrap()
-                            .required_filter_callback_start_id(first)
+                            .plan_filter_callback_dispatch(first)
                             .unwrap();
                         if mode == 1 {
-                            assert!(required.is_none());
+                            assert!(matches!(required, FilterCallbackDispatchPlan::Ready));
                         } else {
-                            let required = required.unwrap();
+                            let FilterCallbackDispatchPlan::StartId(required) = required else {
+                                panic!("startId配送計画がありません");
+                            };
                             assert_eq!(required.event().clone(), FilterEventDelivery::StartId(1));
                             assert!(deliver(&runtime, &required));
                             assert!(!deliver(&runtime, &required));
                         }
-                        assert!(runtime
-                            .lock()
-                            .unwrap()
-                            .required_filter_callback_start_id(first)
-                            .unwrap()
-                            .is_none());
+                        assert!(matches!(
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .plan_filter_callback_dispatch(first)
+                                .unwrap(),
+                            FilterCallbackDispatchPlan::Ready
+                        ));
                         if mode < 2 {
                             // B配送workerが先に受付しても、実FMQの先頭Aの通知を追い越せない。
                             let worker_runtime = Arc::clone(&runtime);
@@ -4077,10 +4012,10 @@ mod raw_filter_event_projection_tests {
                 .configure_filter_runtime_request(filter_id, invalid.clone())
                 .is_err());
             // 失敗した再設定は元の予約を保持する。configureの予約はstartまでは配送しない。
-            assert!(service
-                .required_filter_callback_start_id(old_data)
-                .unwrap()
-                .is_none());
+            assert!(matches!(
+                service.plan_filter_callback_dispatch(old_data).unwrap(),
+                FilterCallbackDispatchPlan::Deferred
+            ));
             service.start_filter_runtime(filter_id).unwrap();
         }
         let started = callback_test_input(&runtime, demux_id, None, 1);
@@ -4096,15 +4031,12 @@ mod raw_filter_event_projection_tests {
                 .configure_filter_runtime_request(filter_id, invalid)
                 .is_err());
             // 一度startした後のstopでは、未通知IDが保留データより後にならない。
-            assert_eq!(
-                service
-                    .required_filter_callback_start_id(old_data)
-                    .unwrap()
-                    .unwrap()
-                    .event()
-                    .clone(),
-                FilterEventDelivery::StartId(1)
-            );
+            let FilterCallbackDispatchPlan::StartId(start) =
+                service.plan_filter_callback_dispatch(old_data).unwrap()
+            else {
+                panic!("停止後のstartId配送計画がありません");
+            };
+            assert_eq!(start.event(), &FilterEventDelivery::StartId(1));
         }
         assert!(
             TunerServiceRuntime::begin_filter_callback_delivery(&runtime, old_data)
@@ -4141,12 +4073,14 @@ mod raw_filter_event_projection_tests {
                 .commit_filter_callback_delivery(permit)
                 .unwrap();
         }
-        assert!(runtime
-            .lock()
-            .unwrap()
-            .required_filter_callback_start_id(started_data)
-            .unwrap()
-            .is_none());
+        assert!(matches!(
+            runtime
+                .lock()
+                .unwrap()
+                .plan_filter_callback_dispatch(started_data)
+                .unwrap(),
+            FilterCallbackDispatchPlan::Stale
+        ));
     }
 
     // ホストのFMQ書込み用featureが依存先のDemuxにも有効なときだけ試験する。
