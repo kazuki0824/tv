@@ -112,7 +112,7 @@ pub(crate) fn prepare_lnb_close(
 ) -> Result<PreparedLnbClose, LnbFailureRecord> {
     let released_drop_cleanup = reason == LnbLifecycleReason::OwnerLoss
         && runtime.has_released_drop_leak()
-        && runtime.backend_committed_state() == LnbElectricalState::safe();
+        && runtime.last_committed_backend_state_is_safe();
     prepare_lnb_close_with_shared_rail(runtime, reason, false, released_drop_cleanup)
 }
 
@@ -303,11 +303,13 @@ mod tests {
 
     struct TestBackend {
         applied: Vec<LnbElectricalState>,
+        outcome: LnbBackendApplyOutcome,
     }
     impl TestBackend {
         fn new() -> Self {
             Self {
                 applied: Vec::new(),
+                outcome: LnbBackendApplyOutcome::Applied,
             }
         }
     }
@@ -318,7 +320,7 @@ mod tests {
             state: LnbElectricalState,
         ) -> LnbBackendApplyOutcome {
             self.applied.push(state);
-            LnbBackendApplyOutcome::Applied
+            self.outcome
         }
         fn send_diseqc_message(
             &mut self,
@@ -450,6 +452,117 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn standalone_drop_requires_real_off_confirmation_after_initial_or_rejected_apply() {
+        for (rejected_apply, rejected_close) in [(false, false), (true, false), (false, true)] {
+            let mut runtime = LnbRuntime::new(2);
+            let mut backend = TestBackend::new();
+            let safe = LnbElectricalState::safe();
+            if rejected_apply {
+                let prepared = crate::prepare_lnb_state_apply(&mut runtime, safe).unwrap();
+                let failure = crate::finish_lnb_state_apply(
+                    &mut runtime,
+                    prepared,
+                    LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+                );
+                assert!(matches!(
+                    failure,
+                    Err(crate::LnbCompletionFailure::Failed(_))
+                ));
+            }
+            if rejected_close {
+                backend.outcome =
+                    LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed);
+                let result = close_lnb_lifecycle(
+                    &mut runtime,
+                    &mut backend,
+                    LnbLifecycleReason::PublicClose,
+                );
+                assert!(result.steps.contains(&LnbLifecycleStep::ApplySafeState));
+                assert!(result.result.is_err());
+            }
+            assert_eq!(runtime.generation(), 0);
+            assert_eq!(runtime.backend_committed_state(), safe);
+            assert!(!runtime.last_committed_backend_state_is_safe());
+            assert!(record_lnb_drop_leak_lifecycle(&mut runtime).result.is_err());
+
+            // 初回の未確定OFFは実適用を要求し、その明示拒否も完了扱いしない。
+            backend.outcome = LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed);
+            let result =
+                close_lnb_lifecycle(&mut runtime, &mut backend, LnbLifecycleReason::OwnerLoss);
+            assert!(result.steps.contains(&LnbLifecycleStep::ApplySafeState));
+            assert!(result.result.is_err());
+            assert!(!runtime.last_committed_backend_state_is_safe());
+
+            // 確定済みOFFになった後でのみ、次のOwnerLossでI/Oを省略できる。
+            backend.outcome = LnbBackendApplyOutcome::Applied;
+            for attempt in 0..2 {
+                let result =
+                    close_lnb_lifecycle(&mut runtime, &mut backend, LnbLifecycleReason::OwnerLoss);
+                assert!(result.result.is_ok());
+                assert_eq!(
+                    result.steps.contains(&LnbLifecycleStep::ApplySafeState),
+                    attempt == 0
+                );
+                assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
+                assert!(runtime.last_committed_backend_state_is_safe());
+                assert!(runtime.drop_leak_recorded());
+            }
+            assert_eq!(backend.applied, vec![safe; 2 + usize::from(rejected_close)]);
+        }
+    }
+
+    #[test]
+    fn standalone_indeterminate_close_requires_recovery_despite_historical_safe_state() {
+        let mut runtime = LnbRuntime::new(2);
+        let mut backend = TestBackend::new();
+        let safe = LnbElectricalState::safe();
+        assert!(
+            crate::apply_lnb_state_with_txn(&mut runtime, &mut backend, safe)
+                .result
+                .is_ok()
+        );
+        assert!(runtime.last_committed_backend_state_is_safe());
+        backend.outcome = LnbBackendApplyOutcome::Indeterminate(LnbFailureKind::BackendApplyFailed);
+        assert!(
+            close_lnb_lifecycle(&mut runtime, &mut backend, LnbLifecycleReason::PublicClose)
+                .result
+                .is_err()
+        );
+        assert!(record_lnb_drop_leak_lifecycle(&mut runtime).result.is_err());
+        assert!(runtime.last_committed_backend_state_is_safe());
+        assert!(!runtime.has_released_drop_leak());
+        backend.outcome = LnbBackendApplyOutcome::Applied;
+        let recovery =
+            close_lnb_lifecycle(&mut runtime, &mut backend, LnbLifecycleReason::OwnerLoss);
+        assert!(recovery.result.is_ok());
+        assert!(recovery.steps.contains(&LnbLifecycleStep::ApplySafeState));
+        let repeated =
+            close_lnb_lifecycle(&mut runtime, &mut backend, LnbLifecycleReason::OwnerLoss);
+        assert!(repeated.result.is_ok());
+        assert!(!repeated.steps.contains(&LnbLifecycleStep::ApplySafeState));
+        assert_eq!(backend.applied, vec![safe; 3]);
+    }
+
+    #[test]
+    fn standalone_confirmed_close_at_generation_zero_is_reused_after_reopen_and_drop() {
+        let mut runtime = LnbRuntime::new(2);
+        let mut backend = TestBackend::new();
+        assert!(
+            close_lnb_lifecycle(&mut runtime, &mut backend, LnbLifecycleReason::PublicClose)
+                .result
+                .is_ok()
+        );
+        assert_eq!(runtime.generation(), 0);
+        assert!(runtime.last_committed_backend_state_is_safe());
+        runtime.reopen_after_public_open().unwrap();
+        assert!(record_lnb_drop_leak_lifecycle(&mut runtime).result.is_err());
+        let result = close_lnb_lifecycle(&mut runtime, &mut backend, LnbLifecycleReason::OwnerLoss);
+        assert!(result.result.is_ok());
+        assert!(!result.steps.contains(&LnbLifecycleStep::ApplySafeState));
+        assert_eq!(backend.applied, vec![LnbElectricalState::safe()]);
     }
 
     #[test]

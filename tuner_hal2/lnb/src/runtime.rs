@@ -107,7 +107,7 @@ pub struct LnbRuntime {
     lnb_id: i32,
     state: LnbRuntimeState,
     registry_state: LnbElectricalState,
-    backend_committed_state: LnbElectricalState,
+    backend_committed_state: Option<LnbElectricalState>,
     public_voltage_requested: Option<LnbVoltage>,
     callback_registered: bool,
     generation: u64,
@@ -123,7 +123,7 @@ impl LnbRuntime {
             lnb_id,
             state: LnbRuntimeState::Open,
             registry_state: safe,
-            backend_committed_state: safe,
+            backend_committed_state: None,
             public_voltage_requested: None,
             callback_registered: false,
             generation: 0,
@@ -145,8 +145,14 @@ impl LnbRuntime {
     pub fn registry_state(&self) -> LnbElectricalState {
         self.registry_state
     }
+    /// 最後の実適用値。未適用時の表示上の初期値は物理OFFの確定証跡ではない。
     pub fn backend_committed_state(&self) -> LnbElectricalState {
         self.backend_committed_state
+            .unwrap_or_else(LnbElectricalState::safe)
+    }
+
+    pub(crate) fn last_committed_backend_state_is_safe(&self) -> bool {
+        self.backend_committed_state == Some(LnbElectricalState::safe())
     }
     pub fn public_voltage_demand(&self) -> Option<LnbVoltage> {
         self.public_voltage_requested
@@ -251,7 +257,7 @@ impl LnbRuntime {
         generation: u64,
         public_voltage: bool,
     ) {
-        self.backend_committed_state = state;
+        self.backend_committed_state = Some(state);
         self.registry_state = state;
         self.generation = generation;
         if public_voltage {
@@ -394,7 +400,7 @@ impl LnbRuntime {
 
     /// backend確認済みcloseをallocationや追加I/Oなしで完了する。
     pub(crate) fn commit_successful_close(&mut self) {
-        self.backend_committed_state = LnbElectricalState::safe();
+        self.backend_committed_state = Some(LnbElectricalState::safe());
         self.commit_logical_close();
     }
 
