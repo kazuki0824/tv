@@ -13,7 +13,7 @@ mod issuer_privacy_probe {
         CommittedScanContinuation, FixedPowerReleaseAction, FixedPowerReleaseUpdate,
     };
     use crate::registry::FrontendRuntimeId;
-    use crate::FilterCallbackDeliveryPermit;
+    use crate::{FilterCallbackDeliveryPermit, FilterEventDeliverySnapshot, FilterEventDelivery};
     use maleicacid_tuner_hal2_demux::FilterCallbackPermit;
     use maleicacid_tuner_hal2_domain_request::{AidlObjectId, AidlObjectGeneration};
     use maleicacid_tuner_hal2_lnb::FixedPowerLeaseIdentity;
@@ -35,6 +35,13 @@ mod issuer_privacy_probe {
     fn forbidden_callback(gate: FilterCallbackPermit) {
         let _ = FilterCallbackDeliveryPermit {
             gate, object_id: AidlObjectId(1), object_generation: AidlObjectGeneration(1), filter_id: 1,
+        };
+    }
+
+    fn forbidden_snapshot() {
+        let _ = FilterEventDeliverySnapshot {
+            object_id: AidlObjectId(1), generation: AidlObjectGeneration(1), filter_id: 1,
+            delivery_generation: 1, callback_order: None, event: FilterEventDelivery::StartId(1),
         };
     }
 }
@@ -75,6 +82,7 @@ def main():
                 "FixedPowerReleaseUpdate": {"id", "lease", "generation", "action"},
                 "CommittedScanContinuation": {"frontend_id", "generation", "lease", "inherited_release"},
                 "FilterCallbackDeliveryPermit": {"gate", "object_id", "object_generation", "filter_id"},
+                "FilterEventDeliverySnapshot": {"callback_order"},
             },
         ),
         "demux": (
