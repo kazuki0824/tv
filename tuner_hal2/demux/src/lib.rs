@@ -8762,6 +8762,71 @@ mod tests {
     }
 
     #[test]
+    fn mpeg2_ps_unknown_stream_does_not_use_ancillary_bounds() {
+        // §2.4.3.8の7種はTS F9に収容される。F9自体も表2-22注7によりTS専用。
+        for ancillary_id in [0xbc, 0xbe, 0xbf, 0xf0, 0xf1, 0xf2, 0xff, 0xf9] {
+            // 同じP-STD上限でも尺度違いで実byte数が異なる。
+            for scale in [0xc0, 0xe0] {
+                let ancillary = [ancillary_id, scale, 127];
+                for (stream_id, extension) in [(0xbd, None), (0xfd, Some(0x40)), (0xfd, None)] {
+                    for p_std in [None, Some([0x40, 8]), Some([0x60, 1])] {
+                        let pes =
+                            system_header_pes(stream_id, &[&ancillary], true, extension, p_std);
+                        assert_shared_pes_validation_all_splits(&pes, true);
+                        let unknown =
+                            system_header_pes(stream_id, &[&ancillary], false, extension, p_std);
+                        assert_shared_pes_validation_all_splits(&unknown, false);
+                    }
+
+                    // 通常の個別指定だけで1,024byte。補助的な指定は併記可能だが、
+                    // そのサイズで直接ESの上限を救済してはならない。
+                    let private = [0xbd, 0xc0, 8];
+                    for entries in [
+                        [private.as_slice(), ancillary.as_slice()],
+                        [ancillary.as_slice(), private.as_slice()],
+                    ] {
+                        for (p_std, invalid) in [
+                            (None, false),
+                            (Some([0x40, 8]), false),
+                            (Some([0x40, 9]), true),
+                            (Some([0x60, 1]), false),
+                            (Some([0x60, 2]), true),
+                        ] {
+                            let pes =
+                                system_header_pes(stream_id, &entries, true, extension, p_std);
+                            assert_shared_pes_validation_all_splits(&pes, invalid);
+                        }
+                    }
+                }
+            }
+        }
+        // 実際にpadding packetを収容するTS F9は従来の候補を維持する。
+        // §2.4.3.8: 先頭3byteのprefixを除いた元packet（BE、長さ、padding）。
+        for scale in [0xc0, 0xe0] {
+            let mut pes = system_header_pes(0xf9, &[&[0xbe, scale, 127]], true, None, None);
+            let payload_offset = 9 + usize::from(pes[8]);
+            pes[payload_offset..].copy_from_slice(&[0xbe, 0, 2, 0xff, 0xff]);
+            for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
+                for prior in [false, true] {
+                    assert_shared_pes_validation(&pes, split, prior, false, false);
+                }
+            }
+        }
+        // F8はPES任意ヘッダーを持たないがH.222.1 type Eであり、7種に含まれない。
+        // 候補の除外とPES任意ヘッダーの有無は別の規則。
+        for (stream_id, extension) in [(0xbd, None), (0xfd, Some(0x40)), (0xfd, None)] {
+            let pes = system_header_pes(
+                stream_id,
+                &[&[0xf8, 0xc0, 8]],
+                true,
+                extension,
+                Some([0x60, 1]),
+            );
+            assert_shared_pes_validation_all_splits(&pes, false);
+        }
+    }
+
+    #[test]
     fn mpeg2_ps_pes_buffer_scale_and_size_match_applicable_bounds() {
         let audio = [0xc1, 0xc0, 8];
         let video = [0xe1, 0xe0, 8];

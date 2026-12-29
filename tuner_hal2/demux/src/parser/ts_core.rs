@@ -200,6 +200,7 @@ struct SystemHeaderStreamBounds {
     video: Option<u32>,
     auxiliary_video: Option<u32>,
     any: Option<u32>,
+    non_ancillary: Option<u32>,
     video_bound_nonzero: bool,
 }
 
@@ -357,6 +358,14 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
         }
         // ES番号の一致を仮定しないため、該当し得る指定の最大値を同一PES内で照合する。
         bounds.any = bounds.any.max(Some(bound.bytes));
+        // §2.4.3.8: これらの原PSのpacketはTSではancillary_streamに収容される。
+        // 表2-22注7のF9もTS専用なので、直接収容するESの候補には含めない。
+        if !matches!(
+            stream_id,
+            0xbc | 0xbe | 0xbf | 0xf0 | 0xf1 | 0xf2 | 0xf9 | 0xff
+        ) {
+            bounds.non_ancillary = bounds.non_ancillary.max(Some(bound.bytes));
+        }
         if audio {
             bounds.audio = bounds.audio.max(Some(bound.bytes));
         }
@@ -576,9 +585,12 @@ fn parse_pes_optional_fields(
                 bounds.auxiliary_video
             } else if video {
                 bounds.video
-            } else {
-                // 種別不明の場合は元ESを推定せず、全指定の最大値で矛盾だけを判定する。
+            } else if stream_id == 0xf9 {
+                // ancillary_streamは原PSの補助packetを収容するため、従来の候補を維持する。
                 bounds.any
+            } else {
+                // 種別不明の場合は元ESを推定せず、直接収容し得る指定の最大値だけで照合する。
+                bounds.non_ancillary
             };
             if (audio || video || pes_buffer.is_some())
                 && !applicable.is_some_and(|max_bytes| {
