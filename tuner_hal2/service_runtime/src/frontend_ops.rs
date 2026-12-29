@@ -14,8 +14,7 @@ use maleicacid_tuner_hal2_common::{
 };
 use maleicacid_tuner_hal2_control_core::WorkerExit;
 use maleicacid_tuner_hal2_device::{
-    FrontendRuntimeSnapshot, FrontendRuntimeState, FrontendScanPhase, FrontendWorkerCancelReason,
-    FrontendWorkerKind, FrontendWorkerStopOutcome,
+    FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerKind, FrontendWorkerStopOutcome,
 };
 use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, FrontendSettingsRequest,
@@ -193,17 +192,6 @@ pub(crate) enum FrontendFixedPowerPreparation {
     LockedScanContinuation,
 }
 
-pub(crate) fn is_locked_scan_continuation(
-    snapshot: &FrontendRuntimeSnapshot,
-    request: &FrontendScanRequest,
-) -> bool {
-    snapshot.scan_session.as_ref().is_some_and(|session| {
-        session.phase() == FrontendScanPhase::LockedReported
-            && session.generation() == snapshot.generation
-            && session.scan_request() == request
-    })
-}
-
 enum FixedPowerRelease {
     Generation(u64),
     Pending(crate::registry::FixedPowerReleaseEvidence),
@@ -361,7 +349,11 @@ impl FrontendTuneScanTxn {
                 runtime.as_ref(),
                 "TMCC stream ID受付中にservice runtimeのロックが汚染されました",
             )?;
-            if guard.query().frontend_runtime_generation(frontend_id)? != operation_generation {
+            if guard
+                .query()
+                .frontend_runtime_generation(FrontendRuntimeId(frontend_id))?
+                != operation_generation
+            {
                 return Ok(FrontendOperationEventAcceptance::DiscardedStale);
             }
             guard.frontend_txn().record_frontend_stream_id_list(
@@ -377,7 +369,7 @@ impl FrontendTuneScanTxn {
             "frontend操作event検証中にservice runtimeのロックが汚染されました",
         )?
         .query()
-        .frontend_runtime_generation(frontend_id)?
+        .frontend_runtime_generation(FrontendRuntimeId(frontend_id))?
             == operation_generation;
         if !is_current {
             return Ok(FrontendOperationEventAcceptance::DiscardedStale);
@@ -425,7 +417,7 @@ impl FrontendTuneScanTxn {
                     runtime.as_ref(),
                     "scan END fixed-power release",
                 )?;
-                if guard.query().frontend_runtime_generation(frontend_id)? == operation_generation {
+                if guard.query().frontend_runtime_generation(id)? == operation_generation {
                     update_fixed_power_release(
                         &mut guard,
                         id,
@@ -576,10 +568,11 @@ impl FrontendTuneScanTxn {
                 // 初回のRunning判定後に旧workerがLOCKEDへ進む場合がある。
                 // 物理gateとservice lockの両方を保持して再確認してからleaseを取得する。
                 if let Some(request) = scan_request {
-                    if is_locked_scan_continuation(
-                        &guard.query().frontend_runtime_snapshot(frontend_id.0)?,
-                        request,
-                    ) {
+                    if guard
+                        .query()
+                        .frontend_runtime(frontend_id)?
+                        .is_locked_scan_continuation(request)
+                    {
                         return Ok(FrontendFixedPowerPreparation::LockedScanContinuation);
                     }
                 }
@@ -697,10 +690,10 @@ impl FrontendTuneScanTxn {
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<CommittedScanContinuation, HalError> {
         // 旧workerの正常回収と置換fenceの照合を完了したscan継続だけがここへ進む。
-        let snapshot = runtime.query().frontend_runtime_snapshot(frontend_id)?;
-        let previous_generation = snapshot
-            .scan_session
-            .as_ref()
+        let previous_generation = runtime
+            .query()
+            .frontend_runtime(FrontendRuntimeId(frontend_id))?
+            .active_scan_session()
             .map(|session| session.generation());
         runtime
             .frontend_txn()
@@ -1023,15 +1016,7 @@ impl FrontendTuneScanTxn {
                         && commit.lease == guard.registry().fixed_power_lease_identity(frontend_id)
                 })
                 .map(|commit| commit.generation);
-            let current_generation = guard.query().frontend_runtime_generation(frontend_id.0)?;
-            if committed_continuation_generation == Some(current_generation) {
-                update_fixed_power_release(
-                    &mut guard,
-                    frontend_id,
-                    current_generation,
-                    FixedPowerReleaseAction::Continuation,
-                );
-            }
+            let current_generation = guard.query().frontend_runtime_generation(frontend_id)?;
             let evidence = guard
                 .registry()
                 .fixed_power_release_evidence(frontend_id)
@@ -1882,13 +1867,6 @@ mod fixed_power_begin_tests {
                     &mut service,
                     frontend,
                     2,
-                    Action::Continuation
-                )
-                .is_none());
-                assert!(update_fixed_power_release(
-                    &mut service,
-                    frontend,
-                    2,
                     Action::Claim(current.clone())
                 )
                 .is_none());
@@ -1906,13 +1884,6 @@ mod fixed_power_begin_tests {
                 )
                 .unwrap();
                 assert!(attempted.attempted);
-                assert!(update_fixed_power_release(
-                    &mut service,
-                    frontend,
-                    3,
-                    Action::Continuation
-                )
-                .is_none());
                 // 明示の回復はその現世代の解放票によって許可される。
                 assert!(update_fixed_power_release(
                     &mut service,
@@ -1961,13 +1932,6 @@ mod fixed_power_begin_tests {
                 frontend,
                 generation,
                 Action::Terminal
-            )
-            .is_none());
-            assert!(update_fixed_power_release(
-                &mut service,
-                frontend,
-                generation,
-                Action::Continuation
             )
             .is_none());
             service
@@ -2022,6 +1986,51 @@ mod fixed_power_begin_tests {
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
         let primary = HalError::Unsupported("injected END acceptance failure");
+        let commit_continuation = |service: &mut TunerServiceRuntime| {
+            let tune_request = isdbs_tune_request();
+            let scan_request = (FrontendScanMode::Auto, tune_request.clone());
+            let mut txn = service.frontend_txn();
+            let locked_generation = txn
+                .prepare_frontend_worker_replacement_generation(frontend_id.0)
+                .unwrap();
+            txn.fence_frontend_worker_replacement_generation(frontend_id.0, locked_generation)
+                .unwrap();
+            txn.begin_frontend_scan_session(
+                frontend_id.0,
+                locked_generation,
+                scan_request.clone(),
+                vec![tune_request.clone()],
+            )
+            .unwrap();
+            txn.mark_frontend_scan_session_locked_reported(frontend_id.0, locked_generation)
+                .unwrap();
+            let continuation_generation = txn
+                .prepare_frontend_worker_replacement_generation(frontend_id.0)
+                .unwrap();
+            txn.fence_frontend_worker_replacement_generation(
+                frontend_id.0,
+                continuation_generation,
+            )
+            .unwrap();
+            let continuation = FrontendTuneScanTxn::complete_locked_scan_continuation(
+                service,
+                frontend_id.0,
+                continuation_generation,
+                scan_request,
+                vec![tune_request],
+            )
+            .unwrap();
+            let proof = service
+                .registry()
+                .fixed_power_release_evidence(frontend_id)
+                .unwrap();
+            assert_eq!(proof.generation, continuation_generation);
+            assert_eq!(Some(&proof.lease), continuation.lease.as_ref());
+            assert!(proof.continuation);
+            assert!(!proof.attempted);
+            assert!(continuation.inherited_release);
+            continuation
+        };
         for public_voltage in [false, true] {
             let (mut service, _) = fixed_power_reentry_fixture(profile, false);
             let registry = service.registry_mut_for_test();
@@ -2040,12 +2049,7 @@ mod fixed_power_begin_tests {
                     .unwrap();
             }
             let reservation = registry.reserve_fixed_power_begin(frontend_id).unwrap();
-            let continuation = CommittedScanContinuation {
-                frontend_id,
-                generation: 0,
-                lease: registry.fixed_power_lease_identity(frontend_id),
-                inherited_release: false,
-            };
+            let continuation = commit_continuation(&mut service);
             let runtime = std::sync::Arc::new(std::sync::Mutex::new(service));
             let error = FrontendTuneScanTxn::finish_fixed_power_after_begin(
                 &runtime,
@@ -2069,13 +2073,8 @@ mod fixed_power_begin_tests {
             .registry_mut()
             .reserve_fixed_power_begin(frontend_id)
             .unwrap();
-        let (receiver, _) = fixed_power_reentry_fixture(profile, false);
-        let continuation = CommittedScanContinuation {
-            frontend_id,
-            generation: 0,
-            lease: receiver.registry().fixed_power_lease_identity(frontend_id),
-            inherited_release: false,
-        };
+        let (mut receiver, _) = fixed_power_reentry_fixture(profile, false);
+        let continuation = commit_continuation(&mut receiver);
         let runtime = std::sync::Arc::new(std::sync::Mutex::new(receiver));
         assert!(matches!(
             FrontendTuneScanTxn::finish_fixed_power_after_begin(

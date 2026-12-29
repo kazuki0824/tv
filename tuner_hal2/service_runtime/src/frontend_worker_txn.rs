@@ -17,8 +17,8 @@ use crate::worker_runtime::{
 };
 use crate::{
     frontend_ops::{
-        is_locked_scan_continuation, FrontendFixedPowerPreparation, FrontendOperationEvent,
-        FrontendTuneScanTxn, FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
+        FrontendFixedPowerPreparation, FrontendOperationEvent, FrontendTuneScanTxn,
+        FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
     },
     object_lifecycle::{aidl_frontend_public_runtime_id_for_domain_cleanup, aidl_object_live},
     object_method_use_case::ObjectMethodExecutionToken,
@@ -638,7 +638,9 @@ fn quarantine_frontend_reaper_failure(
         "service runtime lock poisoned during local reaper quarantine",
     )?;
     let mut failures = FirstErrorCollector::new();
-    let generation = guard.query().frontend_runtime_generation(frontend_id)?;
+    let generation = guard
+        .query()
+        .frontend_runtime_generation(FrontendRuntimeId(frontend_id))?;
     failures.push_result(
         guard
             .frontend_txn()
@@ -5906,7 +5908,9 @@ pub(crate) fn start_frontend_backend_tune_worker(
         .frontend_txn()
         .is_stable_locked_tune_reentry(frontend_id, &request)?
     {
-        let generation = guard.query().frontend_runtime_generation(frontend_id)?;
+        let generation = guard
+            .query()
+            .frontend_runtime_generation(FrontendRuntimeId(frontend_id))?;
         drop(guard);
         deliver_committed_tune_notification(
             &runtime,
@@ -6825,7 +6829,7 @@ fn start_frontend_backend_scan_session_worker_impl(
     )?;
     let (frontend_id, _) =
         resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
-    let (entry, candidates, frontend_snapshot, is_locked_continuation) = loop {
+    let (entry, candidates, running_scan_generation, is_locked_continuation) = loop {
         if reaper.has_pending_frontend(frontend_id)? {
             let budget =
                 Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
@@ -6852,13 +6856,23 @@ fn start_frontend_backend_scan_session_worker_impl(
             }
         }
         let entry = guard.validate_frontend_request_for_id(frontend_id, &scan_request.1)?;
-        let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
-        let is_locked_continuation = is_locked_scan_continuation(&frontend_snapshot, &scan_request);
+        let query = guard.query();
+        let frontend = query.frontend_runtime(FrontendRuntimeId(frontend_id))?;
+        let is_locked_continuation = frontend.is_locked_scan_continuation(&scan_request);
         // 継続ENDは物理探索を行わない。現世代の判定からfenceまで状態ロックを維持する。
         if is_locked_continuation || fixed_power.is_some() {
             let candidates =
                 guard.scan_candidates_for_frontend_entry(&entry, &scan_request.1, scan_mode)?;
-            break (entry, candidates, frontend_snapshot, is_locked_continuation);
+            let running_scan_generation = frontend
+                .active_scan_session()
+                .filter(|session| session.phase() == FrontendScanPhase::Running)
+                .map(|_| frontend.generation());
+            break (
+                entry,
+                candidates,
+                running_scan_generation,
+                is_locked_continuation,
+            );
         }
         drop(guard);
         #[cfg(test)]
@@ -6913,15 +6927,10 @@ fn start_frontend_backend_scan_session_worker_impl(
     } else {
         guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?
     };
-    if !is_locked_continuation
-        && frontend_snapshot
-            .scan_session
-            .as_ref()
-            .is_some_and(|session| session.phase() == FrontendScanPhase::Running)
-    {
+    if let Some(running_scan_generation) = running_scan_generation {
         if let Err(error) = guard.frontend_txn().cancel_frontend_scan_session(
             frontend_id,
-            frontend_snapshot.generation,
+            running_scan_generation,
             FrontendWorkerCancelReason::SupersededByNewRequest,
         ) {
             return match guard

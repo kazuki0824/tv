@@ -366,9 +366,16 @@ impl FrontendRuntime {
     pub fn stream_id_list(&self) -> Option<&[i32]> {
         self.stream_id_list.as_deref()
     }
-    #[cfg(test)]
-    fn active_scan_session(&self) -> Option<&FrontendScanSession> {
+    pub fn active_scan_session(&self) -> Option<&FrontendScanSession> {
         self.scan_session.as_ref()
+    }
+
+    pub fn is_locked_scan_continuation(&self, request: &FrontendScanRequest) -> bool {
+        self.active_scan_session().is_some_and(|session| {
+            session.phase() == FrontendScanPhase::LockedReported
+                && session.generation() == self.generation
+                && session.scan_request() == request
+        })
     }
     pub fn snapshot(&self) -> FrontendRuntimeSnapshot {
         FrontendRuntimeSnapshot {
@@ -1086,12 +1093,7 @@ impl FrontendRuntime {
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         let previous_generation = self.generation;
-        let is_matching_continuation = self.scan_session.as_ref().is_some_and(|session| {
-            session.generation() == previous_generation
-                && session.phase() == FrontendScanPhase::LockedReported
-                && session.scan_request() == &scan_request
-        });
-        if !is_matching_continuation {
+        if !self.is_locked_scan_continuation(&scan_request) {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "scan continuation requires a matching locked-report session",

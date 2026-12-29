@@ -647,25 +647,28 @@ impl<'a> RuntimeQuery<'a> {
         &self,
         frontend_id: i32,
     ) -> Result<FrontendRuntimeSnapshot, HalError> {
-        Ok(self.frontend_runtime(frontend_id)?.snapshot())
+        Ok(self
+            .frontend_runtime(FrontendRuntimeId(frontend_id))?
+            .snapshot())
     }
 
-    pub(crate) fn frontend_runtime_generation(&self, frontend_id: i32) -> Result<u64, HalError> {
+    pub(crate) fn frontend_runtime_generation(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<u64, HalError> {
         Ok(self.frontend_runtime(frontend_id)?.generation())
     }
 
-    fn frontend_runtime(
+    pub(crate) fn frontend_runtime(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<&maleicacid_tuner_hal2_device::FrontendRuntime, HalError> {
-        self.registry
-            .frontend_runtime(FrontendRuntimeId(frontend_id))
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })
+        self.registry.frontend_runtime(frontend_id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend runtime is missing for advertised frontend",
+            )
+        })
     }
 
     pub(crate) fn bound_demux_runtime_generations(

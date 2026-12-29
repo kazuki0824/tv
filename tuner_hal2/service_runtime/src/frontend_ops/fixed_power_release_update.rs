@@ -13,7 +13,6 @@ pub(crate) struct FixedPowerReleaseUpdate {
 
 pub(crate) enum FixedPowerReleaseAction {
     Terminal,
-    Continuation,
     DeferRecovery,
     AdvanceContinuation { previous_generation: u64 },
     Claim(crate::registry::FixedPowerReleaseEvidence),

@@ -1291,11 +1291,8 @@ impl RuntimeRegistry {
                 state.evidence = Some(proof.clone());
                 Some(proof)
             }
-            note => {
-                let continuation = matches!(note, FixedPowerReleaseAction::Continuation);
-                let terminal_or_continuation =
-                    !matches!(note, FixedPowerReleaseAction::DeferRecovery);
-                if terminal_or_continuation
+            note @ (FixedPowerReleaseAction::Terminal | FixedPowerReleaseAction::DeferRecovery) => {
+                if matches!(note, FixedPowerReleaseAction::Terminal)
                     && state
                         .acquired_after
                         .is_some_and(|floor| generation <= floor)
@@ -1310,7 +1307,7 @@ impl RuntimeRegistry {
                 let proof = FixedPowerReleaseEvidence {
                     lease,
                     generation,
-                    continuation,
+                    continuation: false,
                     attempted: false,
                 };
                 state.evidence = Some(proof.clone());
