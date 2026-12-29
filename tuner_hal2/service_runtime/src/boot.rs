@@ -2975,7 +2975,44 @@ mod raw_filter_event_projection_tests {
                     scope.spawn(move || {
                         for snapshot in batch.iter().filter(|s| is_length(s)) {
                             // AIDLと同じ配送計画で必要なstartIdを先行確定する。
-                            deliver_current_for_test(runtime, snapshot);
+                            // 他workerが同じIDを先に確定した場合は再照合する。
+                            loop {
+                                let plan = runtime
+                                    .lock()
+                                    .unwrap()
+                                    .plan_filter_callback_dispatch(snapshot)
+                                    .unwrap();
+                                let start = match plan {
+                                    FilterCallbackDispatchPlan::StartId(start) => Some(start),
+                                    FilterCallbackDispatchPlan::Ready => None,
+                                    other => panic!("unexpected delivery plan: {other:?}"),
+                                };
+                                let delivery = start.as_ref().unwrap_or(snapshot);
+                                let Some(mut permit) =
+                                    TunerServiceRuntime::begin_filter_callback_delivery(
+                                        runtime, delivery,
+                                    )
+                                    .unwrap()
+                                else {
+                                    continue;
+                                };
+                                if !runtime
+                                    .lock()
+                                    .unwrap()
+                                    .begin_filter_callback_delivery_call(&mut permit)
+                                    .unwrap()
+                                {
+                                    continue;
+                                }
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .commit_filter_callback_delivery(permit)
+                                    .unwrap();
+                                if start.is_none() {
+                                    break;
+                                }
+                            }
                         }
                         send.send(()).unwrap();
                     });
