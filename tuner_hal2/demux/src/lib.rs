@@ -9624,6 +9624,7 @@ mod tests {
                         sc_index_type: RECORD_SC_TYPE_NONE,
                         sc_index_mask: 0,
                     }),
+                    // この試験のkindは直上のSection/PES/Recordの3種類に限定される。
                     _ => unreachable!(),
                 },
             };
@@ -9929,6 +9930,14 @@ mod tests {
 
     #[test]
     fn stopped_assembler_recovers_retransmitted_continuation_or_discards_actual_gap() {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Recovery {
+            SameRetransmission,
+            PcrUpdateRetransmission,
+            ActualGap,
+            AdaptationOnly,
+        }
+
         let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
         let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
         for (kind, pid, expected) in [
@@ -9939,8 +9948,12 @@ mod tests {
                 for stop_target in std::iter::once(73).chain((0..layers).map(|depth| 72 - depth)) {
                     for playback_id in [None, Some(87)] {
                         for split in [2, 6] {
-                            // 0: 同一再送、1: PCR更新再送、2: 実欠落の次CC、3: adaptation-onlyで再送候補失効。
-                            for recovery in 0..4 {
+                            for recovery in [
+                                Recovery::SameRetransmission,
+                                Recovery::PcrUpdateRetransmission,
+                                Recovery::ActualGap,
+                                Recovery::AdaptationOnly,
+                            ] {
                                 let mut demux = DemuxRuntime::new(1, 1);
                                 for id in [73, 74] {
                                     demux
@@ -9989,7 +10002,7 @@ mod tests {
                                 demux.stop_filter_runtime(stop_target).unwrap();
                                 let mut tail =
                                     exact_pes_ts(pid as u16, 4, false, false, &expected[split..]);
-                                if recovery == 1 {
+                                if recovery == Recovery::PcrUpdateRetransmission {
                                     tail[5] |= 0x10;
                                     tail[6..12]
                                         .copy_from_slice(&pcr_packet(pid as u16, 4, 90_000)[6..12]);
@@ -9997,26 +10010,29 @@ mod tests {
                                 feed_test_input(&mut demux, playback_id, &tail);
                                 demux.start_filter_runtime(stop_target).unwrap();
                                 match recovery {
-                                    0 => {}
-                                    1 => tail[6..12]
+                                    Recovery::SameRetransmission => {}
+                                    Recovery::PcrUpdateRetransmission => tail[6..12]
                                         .copy_from_slice(&pcr_packet(pid as u16, 4, 90_100)[6..12]),
-                                    2 => tail[3] = (tail[3] & 0xf0) | 5,
-                                    3 => {
+                                    Recovery::ActualGap => tail[3] = (tail[3] & 0xf0) | 5,
+                                    Recovery::AdaptationOnly => {
                                         feed_test_input(
                                             &mut demux,
                                             playback_id,
                                             &pcr_packet(pid as u16, 4, 90_000),
                                         );
                                     }
-                                    _ => unreachable!(),
                                 }
                                 feed_test_input(&mut demux, playback_id, &tail);
                                 assert_eq!(
                                     demux.read_filter_fmq_bytes_for_test(74).unwrap(),
                                     expected
                                 );
-                                assert_eq!(demux.read_filter_fmq_bytes_for_test(73).unwrap(), if recovery < 2 { expected } else { &[] }, "kind={kind:?} layers={layers} stop={stop_target} playback={playback_id:?} split={split} recovery={recovery}");
-                                let next_cc = if recovery == 2 { 6 } else { 5 };
+                                assert_eq!(demux.read_filter_fmq_bytes_for_test(73).unwrap(), if matches!(recovery, Recovery::SameRetransmission | Recovery::PcrUpdateRetransmission) { expected } else { &[] }, "kind={kind:?} layers={layers} stop={stop_target} playback={playback_id:?} split={split} recovery={recovery:?}");
+                                let next_cc = if recovery == Recovery::ActualGap {
+                                    6
+                                } else {
+                                    5
+                                };
                                 let next = exact_pes_ts(
                                     pid as u16,
                                     next_cc,
