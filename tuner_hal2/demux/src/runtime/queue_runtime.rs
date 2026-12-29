@@ -1405,7 +1405,7 @@ impl FilterCallbackPermit {
 impl Drop for FilterCallbackPermit {
     fn drop(&mut self) {
         if let Ok(mut data) = self.inner.lock_data() {
-            // Only the actual begun, uncommitted attempt may invalidate this data generation.
+            // この配送世代を失効できるのは実際に開始済みで成功未確定の試行だけ。
             if self.started
                 && !self.committed
                 && data.filter_delivery_generation == self.delivery_generation
@@ -1596,7 +1596,7 @@ impl FilterProducerDrainGate {
         let Some(entry) = data.projected_callback_orders.get_mut(&order.key.sequence) else {
             return Ok(Some(order));
         };
-        // The same map entry owns the deferred notice; no producer slot or duplicate notice.
+        // 同じmap要素が保留通知を所有する。producer枠も通知の複製も使わない。
         entry.revision = revision;
         let FilterCallbackOrder {
             key,
@@ -1640,7 +1640,7 @@ impl FilterProducerDrainGate {
             ));
         }
         let generation = data.filter_delivery_generation;
-        // Even a fenced notice is returned once so the existing dispatch cleanup can release Media.
+        // 遮断済み通知も既存の配送回収処理でMediaを解放できるよう一度返す。
         for (sequence, entry) in &mut data.projected_callback_orders {
             if let Some(deferred) = entry.deferred.take() {
                 let (filter_id, event) = *deferred;
@@ -2149,7 +2149,7 @@ mod dvr_queue_cleanup_tests {
         let (send, receive) = mpsc::channel();
         let worker = thread::spawn(move || send.send(waiting.acquire().unwrap()).unwrap());
         wait_for_ordered_callback_wait(&gate, 0);
-        // Abandoned original notice does not block subsequent notice.
+        // 未配送のまま破棄された先行通知が後続通知を妨げない。
         drop(first);
         let result = receive.recv_timeout(Duration::from_secs(2));
         if result.is_err() {
@@ -2365,7 +2365,7 @@ mod dvr_queue_cleanup_tests {
                 assert_eq!(data.projected_callback_orders.len(), count);
             }
             let mut old = old.into_iter();
-            // Old admission is invalid both while the event is owner-held and after extraction.
+            // 旧受付票は通知をownerが保留している間も再抽出後も失効している。
             assert!(old.next().unwrap().acquire().unwrap().is_none());
             let returned = gate.take_deferred_callback_orders().unwrap();
             assert_eq!(returned.len(), count);

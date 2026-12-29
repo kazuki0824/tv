@@ -1049,23 +1049,7 @@ impl PacketPipeline {
         self.accept_validated_ts_packet(&validated, kind, true).0
     }
 
-    pub(crate) fn push_validated_ts_packet(
-        &mut self,
-        validated: &ValidatedTsPacket<'_>,
-        kind: PipelineInputKind,
-    ) -> (PipelineReport, RecordIndexCommitMode, bool) {
-        self.accept_validated_ts_packet(validated, kind, true)
-    }
-
-    pub(crate) fn observe_unforwarded_ts_packet(
-        &mut self,
-        validated: &ValidatedTsPacket<'_>,
-        kind: PipelineInputKind,
-    ) -> (PipelineReport, RecordIndexCommitMode, bool) {
-        self.accept_validated_ts_packet(validated, kind, false)
-    }
-
-    fn accept_validated_ts_packet(
+    pub(crate) fn accept_validated_ts_packet(
         &mut self,
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
@@ -3649,11 +3633,12 @@ mod pes_observation_tests {
         open_kind: PipelineOpenKind,
     ) -> PipelineReport {
         let validated = ValidatedTsPacket::validate(packet).unwrap();
-        let (preflight, _, _) = pipeline.push_validated_ts_packet(
+        let (preflight, _, _) = pipeline.accept_validated_ts_packet(
             &validated,
             PipelineInputKind::Frontend {
                 frontend_generation: generation,
             },
+            true,
         );
         pipeline.plan_and_assemble_ts_packet_report_after_preflight(
             &validated,

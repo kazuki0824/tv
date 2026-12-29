@@ -1172,26 +1172,17 @@ impl DemuxRuntime {
     fn observe_pcr_clock(
         &mut self,
         validated: &crate::packet_pipeline::ValidatedTsPacket<'_>,
-        origin: TsInputOrigin,
+        delivery_filters: &[PipelineFilterView],
         suppression_reasons: &[crate::packet_pipeline::PipelineAssemblySuppressionReason],
     ) {
         use crate::packet_pipeline::PipelineAssemblySuppressionReason as Suppression;
 
         let view = validated.view();
-        let packet_pid = validated.pid();
-        let targets: Vec<(i32, u64)> = self
-            .filters
-            .values()
-            .filter_map(|filter| {
-                let snapshot = filter.snapshot();
-                (snapshot.open_type == FilterOpenType::TsPcr
-                    && snapshot.state.is_started()
-                    && filter
-                        .pipeline_view()
-                        .accepts_packet_pid_from_origin(packet_pid, origin))
-                .then_some((filter.filter_id(), snapshot.generation))
-            })
-            .collect();
+        // 配送対象として選択済みのPCR Filterだけを見る。PCRは下流のRaw入力元にならない。
+        let targets = delivery_filters
+            .iter()
+            .filter(|filter| filter.open_kind == PipelineOpenKind::Pcr)
+            .map(|filter| filter.filter_id);
         let repeated = suppression_reasons.iter().any(|reason| {
             matches!(
                 reason,
@@ -1199,7 +1190,7 @@ impl DemuxRuntime {
             )
         });
         if view.discontinuity_indicator() && !repeated {
-            for (filter_id, _) in targets {
+            for filter_id in targets {
                 self.invalidate_pcr_clock_anchor(filter_id);
             }
             return;
@@ -1217,7 +1208,11 @@ impl DemuxRuntime {
         let Some(raw_pcr_base_33) = view.pcr_base_90khz() else {
             return;
         };
-        for (filter_id, generation) in targets {
+        for filter_id in targets {
+            let Some(generation) = self.filters.get(&filter_id).map(FilterRuntime::generation)
+            else {
+                continue;
+            };
             match self
                 .pcr_clock_anchor_store
                 .observe(filter_id, generation, raw_pcr_base_33, false)
@@ -1549,8 +1544,8 @@ impl DemuxRuntime {
         &mut self,
         snapshot: DemuxRuntimeSnapshot,
     ) -> Result<(), DemuxRuntimeError> {
-        // Snapshot gates share their live Arc; rebuild the derived index from that
-        // ownership state on rollback rather than restoring an older index copy.
+        // snapshotのgateは現行のArcを共有する。rollbackでは古い索引の複製を戻さず、
+        // 現在の保留所有状態から派生索引を再構築する。
         let mut deferred_callback_filters = BTreeSet::new();
         for (filter_id, gate) in &snapshot.filter_producer_gates {
             if gate
@@ -4877,13 +4872,6 @@ impl DemuxRuntime {
         Ok(())
     }
 
-    pub fn filter_views(&self) -> Vec<PipelineFilterView> {
-        self.filters
-            .values()
-            .map(FilterRuntime::pipeline_view)
-            .collect()
-    }
-
     pub const fn pipeline_diagnostic_counters(&self) -> PipelineDiagnosticCounters {
         self.pipeline.diagnostic_counters()
     }
@@ -4986,11 +4974,9 @@ impl DemuxRuntime {
                 source_filter_generation,
             },
         };
-        let (mut report, record_mode, recoverable_missed_payload) = if forwarded {
-            self.pipeline.push_validated_ts_packet(validated, kind)
-        } else {
-            self.pipeline.observe_unforwarded_ts_packet(validated, kind)
-        };
+        let (mut report, record_mode, recoverable_missed_payload) = self
+            .pipeline
+            .accept_validated_ts_packet(validated, kind, forwarded);
         if report.accepted_packets == 0 {
             return report;
         }
@@ -5007,12 +4993,14 @@ impl DemuxRuntime {
             || ((validated.view().payload().is_some() || validated.discontinuity_indicator())
                 && !repeated);
         let mut raw_sources = Vec::new();
+        let mut delivery_filters = Vec::new();
         for (filter_id, filter) in &mut self.filters {
-            if !filter
-                .pipeline_view()
-                .matches_packet_pid_from_origin(validated.pid(), origin)
-            {
+            let view = filter.pipeline_view();
+            if !view.matches_packet_pid_from_origin(validated.pid(), origin) {
                 continue;
+            }
+            if forwarded && view.started {
+                delivery_filters.push(view);
             }
             // 直結Sectionのtargetは実際に対象PIDの入力元が切り替わった時点で失効する。
             filter.reset_section_delivery_state_on_input_switch(origin);
@@ -5086,14 +5074,17 @@ impl DemuxRuntime {
             );
             return skipped;
         }
-        self.observe_pcr_clock(validated, origin, &report.assembly_suppression_reasons);
-        let filters = self.filter_views();
+        self.observe_pcr_clock(
+            validated,
+            &delivery_filters,
+            &report.assembly_suppression_reasons,
+        );
         let downstream = self
             .pipeline
             .plan_and_assemble_ts_packet_report_after_preflight(
                 validated,
                 origin,
-                &filters,
+                &delivery_filters,
                 &report.assembly_suppression_reasons,
                 input_observation,
             );
@@ -6185,8 +6176,8 @@ impl DemuxRuntime {
     }
 
     fn ready_deferred_filter_ids(&self) -> Vec<i32> {
-        // Index only filters that actually returned a projected callback.
-        // Demux mutation serializes drain and extraction; a gate in Draining is not ready.
+        // 実際に投影済み通知が返却されたFilterだけを索引に登録する。
+        // Demuxの変更処理が排出と抽出を直列化し、Draining中のgateは配送対象にしない。
         self.deferred_callback_filters
             .iter()
             .copied()
@@ -6234,7 +6225,7 @@ impl DemuxRuntime {
         diagnostics
     }
 
-    // Only committed ingress and actual delayed extraction invoke this function.
+    // 入力の確定または遅延配送の実抽出からだけこの処理を呼ぶ。
     fn project_committed_filter_callbacks(
         &mut self,
         pid: Option<crate::packet_pipeline::PacketPid>,
@@ -6434,6 +6425,57 @@ mod record_output_boundary_tests {
     use super::*;
 
     #[test]
+    fn unrelated_ts_prepares_each_filter_view_only_once() {
+        for open_type in [FilterOpenType::TsSection, FilterOpenType::TsPcr] {
+            for count in [1, 8] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                for id in 1..=count {
+                    demux
+                        .register_filter(DemuxRuntime::open_filter_runtime_from_request(
+                            id,
+                            1,
+                            &OpenFilterRequest {
+                                open_type,
+                                buffer_size: 4096,
+                                callback_present: true,
+                            },
+                            None,
+                        ))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            id,
+                            FilterPipelineConfig {
+                                tpid: Some(0x14),
+                                raw: false,
+                                record_index: None,
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(id).unwrap();
+                }
+                let _ = FilterRuntime::take_pipeline_view_calls_for_test();
+                let mut packet = [0xff; TS_PACKET_SIZE];
+                packet[0] = 0x47;
+                packet[1] = 1;
+                packet[2] = 0; // 対象外のPID 0x100。
+                for cc in 0..16 {
+                    packet[3] = 0x10 | cc;
+                    let report =
+                        demux.push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
+                    assert_eq!(report.accepted_packets, 1);
+                    assert!(report.delivery_actions.is_empty());
+                    assert!(report.callback_orders.is_empty());
+                }
+                assert_eq!(
+                    FilterRuntime::take_pipeline_view_calls_for_test(),
+                    count as usize * 16
+                );
+            }
+        }
+    }
+
+    #[test]
     fn unrelated_ts_and_delay_poll_do_not_lock_deferred_callback_gates() {
         for filters in [1, 4, 8] {
             let mut demux = DemuxRuntime::new(1, 1);
@@ -6464,7 +6506,7 @@ mod record_output_boundary_tests {
             let mut packet = [0xff; TS_PACKET_SIZE];
             packet[0] = 0x47;
             packet[1] = 1;
-            packet[2] = 44; // PID 300, unrelated to every Started PES filter.
+            packet[2] = 44; // 全ての開始済みPES Filterに対して対象外のPID 300。
             for index in 0..1000 {
                 packet[3] = 0x10 | (index % 16) as u8;
                 let report = demux.push_ts_packet_from_origin(

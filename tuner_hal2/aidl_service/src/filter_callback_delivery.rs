@@ -431,8 +431,8 @@ fn retry_current_callback_batch(
     let Some(first) = batch.first() else {
         return Ok(false);
     };
-    // A superseded or already-delivered startId never retries; ordinary notices
-    // alone retain their receipt and can be deferred/replanned.
+    // 置換済み・配送済みのstartIdは再送しない。通常通知だけが順序票を保持し、
+    // 保留への移管と配送計画の再評価を行える。
     if !first.has_callback_order() {
         return Ok(false);
     }
@@ -460,8 +460,8 @@ fn retry_current_callback_batch(
     }
 }
 
-// A failure before Binder invocation is only terminal for a still-current admitted attempt.
-// If a concurrent configure superseded it, replan the ordinary notification instead.
+// Binder呼出し前の失敗が終端となるのは、受付済みの試行がまだ有効な場合だけ。
+// 並行configureで置換された通常通知は配送計画を再評価する。
 fn fail_before_callback_call(
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
     mut permit: maleicacid_tuner_hal2_service_runtime::FilterCallbackDeliveryPermit,
@@ -626,8 +626,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         required_failure = Some(primary);
                     }
                     Err(primary) => {
-                        // Independent Media/Record conversion errors retain the previous
-                        // per-item cleanup contract; only byte-length batches are indivisible.
+                        // 独立したMedia/Recordの変換失敗は従来の項目別回収契約を維持する。
+                        // まとめて扱う必要があるのはバイト長通知だけ。
                         failures.push_result(release_undelivered_media(
                             runtime,
                             std::slice::from_ref(snapshot),

@@ -17,6 +17,11 @@ use crate::ts_core::PesPacket;
 use crate::TsInputOrigin;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+std::thread_local! {
+    static PIPELINE_VIEW_CALLS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilterStatusEvent {
     DataReady,
@@ -845,7 +850,14 @@ impl FilterRuntime {
         self.source_relation_generation = generation;
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_pipeline_view_calls_for_test() -> usize {
+        PIPELINE_VIEW_CALLS_FOR_TEST.with(|count| count.replace(0))
+    }
+
     pub fn pipeline_view(&self) -> PipelineFilterView {
+        #[cfg(test)]
+        PIPELINE_VIEW_CALLS_FOR_TEST.with(|count| count.set(count.get() + 1));
         PipelineFilterView {
             filter_id: self.filter_id,
             tpid: self.tpid,
