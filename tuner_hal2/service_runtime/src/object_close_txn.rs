@@ -4354,13 +4354,40 @@ mod frontend_root_reopen_tests {
         );
     }
 
+    fn register_lnb_callback_and_apply_peer_voltage(
+        service: &mut TunerServiceRuntime,
+        lnb: &RuntimeObjectEntry,
+        peer: crate::registry::LnbRuntimeId,
+    ) {
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+
+        let callback = service.record_callback_artifact_after_owner_ready_use_case(
+            AidlObjectKind::Lnb,
+            lnb.object_id(),
+            lnb.generation(),
+            AidlApi::LnbSetCallback,
+            Ok(()),
+        );
+        service
+            .finish_callback_registration_after_artifact_result_use_case(callback, None)
+            .unwrap();
+        let prepared = service
+            .lnb_control_txn()
+            .prepare_voltage(peer.0, LnbVoltageRequest::Voltage15V)
+            .unwrap();
+        service
+            .lnb_control_txn()
+            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+            .unwrap();
+    }
+
     #[test]
     fn frontend_owner_loss_closes_public_lnb_and_callback_in_same_cascade() {
         use crate::boot::CallbackArtifactCleanupResult;
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
         use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
-        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState};
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
         use std::sync::{Arc, Mutex};
 
         let open_method_lnb = AidlMethodCall::PublicApi {
@@ -4393,24 +4420,7 @@ mod frontend_root_reopen_tests {
                             .unwrap()
                     });
                     service.set_frontend_lnb(1, lnb_id.0).unwrap();
-                    let callback = service.record_callback_artifact_after_owner_ready_use_case(
-                        AidlObjectKind::Lnb,
-                        lnb.object_id(),
-                        lnb.generation(),
-                        AidlApi::LnbSetCallback,
-                        Ok(()),
-                    );
-                    service
-                        .finish_callback_registration_after_artifact_result_use_case(callback, None)
-                        .unwrap();
-                    let prepared = service
-                        .lnb_control_txn()
-                        .prepare_voltage(peer.0, LnbVoltageRequest::Voltage15V)
-                        .unwrap();
-                    service
-                        .lnb_control_txn()
-                        .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
+                    register_lnb_callback_and_apply_peer_voltage(&mut service, &lnb, peer);
                     service
                         .registry_mut_for_test()
                         .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), peer)
@@ -4567,8 +4577,7 @@ mod frontend_root_reopen_tests {
         use crate::boot::CallbackArtifactCleanupResult;
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
         use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
-        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::{LnbRuntimeState, LnbVoltage};
         use std::sync::{Arc, Mutex};
 
         #[derive(Clone, Copy)]
@@ -4606,24 +4615,7 @@ mod frontend_root_reopen_tests {
                     .open_lnb_root_object_for_id(id.0, open_lnb_method.clone())
                     .unwrap();
                 service.set_frontend_lnb(owner.0, id.0).unwrap();
-                let callback = service.record_callback_artifact_after_owner_ready_use_case(
-                    AidlObjectKind::Lnb,
-                    lnb.object_id(),
-                    lnb.generation(),
-                    AidlApi::LnbSetCallback,
-                    Ok(()),
-                );
-                service
-                    .finish_callback_registration_after_artifact_result_use_case(callback, None)
-                    .unwrap();
-                let prepared = service
-                    .lnb_control_txn()
-                    .prepare_voltage(peer.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                register_lnb_callback_and_apply_peer_voltage(&mut service, &lnb, peer);
                 for (owner_id, lnb_id) in [(owner, id), (peer_owner, peer)] {
                     service
                         .registry_mut_for_test()
@@ -4801,8 +4793,7 @@ mod frontend_root_reopen_tests {
         use crate::boot::CallbackArtifactCleanupResult;
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
         use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
-        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState};
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
         use std::sync::{Arc, Mutex};
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
@@ -4825,24 +4816,7 @@ mod frontend_root_reopen_tests {
                     },
                 )
                 .unwrap();
-            let callback = service.record_callback_artifact_after_owner_ready_use_case(
-                AidlObjectKind::Lnb,
-                lnb.object_id(),
-                lnb.generation(),
-                AidlApi::LnbSetCallback,
-                Ok(()),
-            );
-            service
-                .finish_callback_registration_after_artifact_result_use_case(callback, None)
-                .unwrap();
-            let prepared = service
-                .lnb_control_txn()
-                .prepare_voltage(peer.0, LnbVoltageRequest::Voltage15V)
-                .unwrap();
-            service
-                .lnb_control_txn()
-                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            register_lnb_callback_and_apply_peer_voltage(&mut service, &lnb, peer);
             service
                 .registry_mut_for_test()
                 .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), peer)
