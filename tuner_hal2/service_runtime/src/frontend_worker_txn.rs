@@ -17,8 +17,8 @@ use crate::worker_runtime::{
 };
 use crate::{
     frontend_ops::{
-        FrontendFixedPowerPreparation, FrontendOperationEvent, FrontendTuneScanTxn,
-        FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
+        is_locked_scan_continuation, FrontendFixedPowerPreparation, FrontendOperationEvent,
+        FrontendTuneScanTxn, FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
     },
     object_lifecycle::{aidl_frontend_public_runtime_id_for_domain_cleanup, aidl_object_live},
     object_method_use_case::ObjectMethodExecutionToken,
@@ -3188,6 +3188,14 @@ thread_local! {
     > = const { std::cell::RefCell::new(None) };
 
     static STOP_AFTER_PENDING_LOOKUP: std::cell::RefCell<
+        Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+
+    static SCAN_BEFORE_POWER_PREPARATION: std::cell::RefCell<
+        Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+
+    static SCAN_AFTER_POWER_PREPARATION: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
 
@@ -6437,6 +6445,7 @@ fn finish_committed_scan_replacement(
     deadline_elapsed: bool,
     reaper: &FrontendWorkerReaperHandle,
     reservation: &mut Option<FrontendWorkerReplacementReservation>,
+    fixed_power: &mut Option<FrontendFixedPowerPreparation>,
 ) -> Result<(), HalError> {
     let terminal_acceptance_result = accept_frontend_worker_terminal_outcomes(runtime, &outcomes);
     let frontend_id = transition.frontend_id;
@@ -6529,17 +6538,26 @@ fn finish_committed_scan_replacement(
                 ready.send(()).unwrap();
                 proceed.recv_timeout(Duration::from_secs(2)).unwrap();
             }
-            // 継続ENDは新しい物理探索の終端ではない。旧workerの固定給電の
-            // 回収義務は既存leaseに残し、継続の配送結果に混ぜない。
-            FrontendTuneScanTxn::accept_operation_event(
+            // 継続ENDは新しい物理探索の終端ではない。準備していない旧workerの
+            // 回収義務は既存leaseに残す。準備中に継続へ移った場合だけ準備を精算する。
+            let delivered = FrontendTuneScanTxn::accept_operation_event(
                 runtime,
                 frontend_id,
                 generation,
                 FrontendOperationEvent::ScanContinuationEnd {
                     notifier: transition.scan_notifier,
                 },
-            )?;
-            return Ok(());
+            )
+            .map(|_| ());
+            return match fixed_power.take() {
+                Some(preparation) => FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                    runtime,
+                    preparation,
+                    delivered,
+                    Some(generation),
+                ),
+                None => delivered,
+            };
         }
         let first_candidate = transition.candidates.first().cloned().ok_or_else(|| {
             HalError::internal(
@@ -6726,7 +6744,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
     );
     match fixed_power {
         Some(preparation) => {
-            FrontendTuneScanTxn::finish_fixed_power_after_begin(&runtime, preparation, result)
+            FrontendTuneScanTxn::finish_fixed_power_after_begin(&runtime, preparation, result, None)
         }
         None => result,
     }
@@ -6781,15 +6799,7 @@ fn start_frontend_backend_scan_session_worker_impl(
         }
         let entry = guard.validate_frontend_request_for_id(frontend_id, &scan_request.1)?;
         let frontend_snapshot = guard.query().frontend_runtime_snapshot(frontend_id)?;
-        let is_locked_continuation =
-            frontend_snapshot
-                .scan_session
-                .as_ref()
-                .is_some_and(|session| {
-                    session.phase() == FrontendScanPhase::LockedReported
-                        && session.generation() == frontend_snapshot.generation
-                        && session.scan_request() == &scan_request
-                });
+        let is_locked_continuation = is_locked_scan_continuation(&frontend_snapshot, &scan_request);
         // 継続ENDは物理探索を行わない。現世代の判定からfenceまで状態ロックを維持する。
         if is_locked_continuation || fixed_power.is_some() {
             let candidates =
@@ -6797,11 +6807,33 @@ fn start_frontend_backend_scan_session_worker_impl(
             break (entry, candidates, frontend_snapshot, is_locked_continuation);
         }
         drop(guard);
-        *fixed_power = Some(FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+        #[cfg(test)]
+        if let Some((ready, proceed)) =
+            SCAN_BEFORE_POWER_PREPARATION.with(|barrier| barrier.borrow_mut().take())
+        {
+            ready.send(()).unwrap();
+            proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        let preparation = FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
             &runtime,
             object_id,
             object_generation,
-        )?);
+            Some(&scan_request),
+        )?;
+        // skip時は、runtime lock再取得後に必ず継続条件を再確認する。
+        if !matches!(
+            preparation,
+            FrontendFixedPowerPreparation::LockedScanContinuation
+        ) {
+            *fixed_power = Some(preparation);
+        }
+        #[cfg(test)]
+        if let Some((ready, proceed)) =
+            SCAN_AFTER_POWER_PREPARATION.with(|barrier| barrier.borrow_mut().take())
+        {
+            ready.send(()).unwrap();
+            proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
         guard = lock_runtime(
             &runtime,
             "frontend scan power preparation runtime lock poisoned",
@@ -7036,6 +7068,7 @@ fn start_frontend_backend_scan_session_worker_impl(
                 false,
                 &reaper,
                 &mut reservation,
+                fixed_power,
             );
             finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
         }
@@ -7082,6 +7115,7 @@ fn start_frontend_backend_scan_session_worker_impl(
                         false,
                         &reaper,
                         &mut reservation,
+                        fixed_power,
                     );
                     finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
                 }
@@ -11644,6 +11678,301 @@ mod scan_contract_tests {
                 guard.registry().lnb_runtime(lnb_id).unwrap().state(),
                 LnbRuntimeState::Quarantined
             );
+        }
+    }
+
+    #[test]
+    fn scan_continuation_racing_fixed_power_preparation_releases_only_its_lease() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::{
+            runtime_with_lnb, shared_power_profile_runtime,
+        };
+        use crate::object_method_use_case::ObjectMethodUseCase;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_domain_request::{
+            AidlApi, AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
+        };
+        use maleicacid_tuner_hal2_lnb::{
+            LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
+        };
+
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            for shared in [false, true] {
+                for (before_prepare, public_voltage, newer_scan) in [
+                    (true, true, None),
+                    (false, true, None),
+                    (true, false, None),
+                    (false, true, Some(false)),
+                    (false, true, Some(true)),
+                ] {
+                    let frontend_id = FrontendRuntimeId(1);
+                    let lnb_id = LnbRuntimeId(10001);
+                    let mut service = if shared {
+                        shared_power_profile_runtime(profile)
+                    } else {
+                        runtime_with_lnb(profile)
+                    };
+                    let object = service
+                        .root_open_txn()
+                        .open_frontend_root_object_for_id(
+                            frontend_id.0,
+                            AidlMethodCall::PublicApi {
+                                object: AidlObjectKind::Tuner,
+                                api: AidlApi::TunerOpenFrontendById,
+                            },
+                        )
+                        .unwrap();
+                    let registry = service.registry_mut_for_test();
+                    registry
+                        .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                        .unwrap();
+                    let electrical = LnbElectricalState {
+                        voltage: LnbVoltage::Voltage15V,
+                        ..LnbElectricalState::safe()
+                    };
+                    let prepared = if public_voltage {
+                        registry.prepare_public_lnb_voltage_apply(lnb_id, electrical)
+                    } else {
+                        registry.prepare_lnb_state_apply(lnb_id, electrical)
+                    }
+                    .unwrap();
+                    registry
+                        .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                    let request = FrontendTuneRequest {
+                        system: FrontendSystem::IsdbS,
+                        frequency: 1_049_480_000,
+                        end_frequency: None,
+                        stream_id: Some(0x4010),
+                        stream_id_kind: Some(
+                            maleicacid_tuner_hal2_common::FrontendStreamIdKind::AbsoluteStreamId,
+                        ),
+                        bandwidth_hz: None,
+                        symbol_rate: Some(28_860_000),
+                        isdbt_layer_settings: Vec::new(),
+                        partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                    };
+                    let old_generation = {
+                        let mut txn = service.frontend_txn();
+                        let generation = txn
+                            .prepare_frontend_worker_replacement_generation(frontend_id.0)
+                            .unwrap();
+                        txn.fence_frontend_worker_replacement_generation(frontend_id.0, generation)
+                            .unwrap();
+                        txn.commit_frontend_scan_after_fence(
+                            frontend_id.0,
+                            generation,
+                            (FrontendScanMode::Auto, request.clone()),
+                            vec![request.clone()],
+                        )
+                        .unwrap();
+                        generation
+                    };
+                    let runtime = Arc::new(Mutex::new(service));
+                    let worker_runtime = runtime.clone();
+                    let (lock_tx, lock_rx) = mpsc::channel();
+                    let (done_tx, done_rx) = mpsc::channel();
+                    crate::tests::start_frontend_worker_fixture(
+                        &mut runtime.lock().unwrap(),
+                        frontend_id.0,
+                        FrontendWorkerKind::Scan,
+                        old_generation,
+                        move |ctx| {
+                            lock_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            let notifier: FrontendScanNotifier = Arc::new(|_, _, event| {
+                                assert_eq!(event, FrontendScanNotification::Locked);
+                                Ok(())
+                            });
+                            commit_and_deliver_frontend_scan_lock(
+                                &worker_runtime,
+                                &notifier,
+                                frontend_id.0,
+                                ctx.generation(),
+                                None,
+                            )
+                            .unwrap();
+                            let completion = finish_frontend_worker_execution(
+                                &worker_runtime,
+                                &ctx,
+                                Ok(()),
+                                Some(Ok(())),
+                            );
+                            done_tx
+                                .send((
+                                    completion.result.clone(),
+                                    completion.cleanup_result.clone(),
+                                ))
+                                .unwrap();
+                            completion
+                        },
+                    )
+                    .unwrap();
+                    let object_id = object.object_id();
+                    let object_generation = object.generation();
+                    let (ready_tx, ready_rx) = mpsc::channel();
+                    let (proceed_tx, proceed_rx) = mpsc::channel();
+                    let (notified, notifications) = mpsc::channel();
+                    let begin_runtime = runtime.clone();
+                    let callback_runtime = runtime.clone();
+                    let begin = std::thread::spawn(move || {
+                        if before_prepare {
+                            SCAN_BEFORE_POWER_PREPARATION.with(|barrier| {
+                                *barrier.borrow_mut() = Some((ready_tx, proceed_rx));
+                            });
+                        } else {
+                            SCAN_AFTER_POWER_PREPARATION.with(|barrier| {
+                                *barrier.borrow_mut() = Some((ready_tx, proceed_rx));
+                            });
+                        }
+                        let next_request = request.clone();
+                        ObjectMethodUseCase::execute_shared_after_live(
+                            &begin_runtime,
+                            object_id,
+                            object_generation,
+                            AidlObjectKind::Frontend,
+                            || {
+                                Ok::<_, HalError>((
+                                    AidlMethodCall::FrontendScan(request.clone()),
+                                    FrontendSettingsRequest {
+                                        request,
+                                        requested_settings: Vec::new(),
+                                    },
+                                ))
+                            },
+                            |shared, token, settings| {
+                                FrontendTuneScanTxn::begin_scan(
+                                    shared,
+                                    object_id,
+                                    object_generation,
+                                    settings,
+                                    FrontendScanMode::Auto,
+                                    Arc::new(move |_, generation, event| {
+                                        notified.send(event).unwrap();
+                                        if let Some(ends) = newer_scan {
+                                            // END callbackから、次要求が同じ固定leaseを予約し、
+                                            // 新世代を確定した後に旧準備の精算を行う場合。
+                                            let preparation = FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+                                            &callback_runtime, object_id, object_generation, None,
+                                        ).unwrap();
+                                            let mut guard = callback_runtime.lock().unwrap();
+                                            let mut txn = guard.frontend_txn();
+                                            let next_generation = txn
+                                                .prepare_frontend_worker_replacement_generation(
+                                                    frontend_id.0,
+                                                )
+                                                .unwrap();
+                                            assert_eq!(next_generation, generation + 1);
+                                            txn.fence_frontend_worker_replacement_generation(
+                                                frontend_id.0,
+                                                next_generation,
+                                            )
+                                            .unwrap();
+                                            txn.commit_frontend_scan_after_fence(
+                                                frontend_id.0,
+                                                next_generation,
+                                                (FrontendScanMode::Auto, next_request.clone()),
+                                                vec![next_request.clone()],
+                                            )
+                                            .unwrap();
+                                            drop(guard);
+                                            FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                                                &callback_runtime,
+                                                preparation,
+                                                Ok(()),
+                                                None,
+                                            )
+                                            .unwrap();
+                                            if ends {
+                                                callback_runtime
+                                                    .lock()
+                                                    .unwrap()
+                                                    .frontend_txn()
+                                                    .mark_frontend_scan_session_locked_reported(
+                                                        frontend_id.0,
+                                                        next_generation,
+                                                    )
+                                                    .unwrap();
+                                                // 後続要求自身の正常回収も旧準備中は保留される。
+                                                assert_eq!(
+                                                    FrontendTuneScanTxn::accept_worker_terminal(
+                                                        &callback_runtime,
+                                                        FrontendWorkerTerminalEvent::new(
+                                                            frontend_id.0,
+                                                            next_generation,
+                                                            FrontendWorkerKind::Scan,
+                                                            WorkerTerminalResult::Normal(()),
+                                                            true,
+                                                        ),
+                                                    )
+                                                    .unwrap(),
+                                                    FrontendWorkerTerminalEventAcceptance::Accepted,
+                                                );
+                                            }
+                                        }
+                                        Ok(())
+                                    }),
+                                    token,
+                                )
+                            },
+                        )
+                    });
+                    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    lock_tx.send(()).unwrap();
+                    let (result, cleanup) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert_eq!(cleanup, Ok(()));
+                    assert_eq!(result.is_ok(), public_voltage);
+                    // 旧workerのLOCKED+終端受理・給電解放（又は保留）を同期点で完了させる。
+                    proceed_tx.send(()).unwrap();
+                    begin.join().unwrap().unwrap();
+                    assert_eq!(
+                        notifications.try_iter().collect::<Vec<_>>(),
+                        vec![FrontendScanNotification::End],
+                    );
+                    let mut guard = runtime.lock().unwrap();
+                    let snapshot = guard
+                        .query()
+                        .frontend_runtime_snapshot(frontend_id.0)
+                        .unwrap();
+                    assert_eq!(
+                        snapshot.generation,
+                        old_generation + 1 + u64::from(newer_scan.is_some())
+                    );
+                    assert_eq!(
+                        snapshot.scan_session.unwrap().phase(),
+                        match newer_scan {
+                            Some(false) => FrontendScanPhase::Running,
+                            Some(true) => FrontendScanPhase::LockedReported,
+                            None => FrontendScanPhase::Completed,
+                        },
+                    );
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend_id),
+                        (!public_voltage || newer_scan == Some(false)).then_some(lnb_id),
+                        "profile={profile:?} shared={shared} before_prepare={before_prepare} public_voltage={public_voltage} newer_scan={newer_scan:?}",
+                    );
+                    assert_eq!(
+                        guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                        if public_voltage {
+                            LnbRuntimeState::Open
+                        } else {
+                            LnbRuntimeState::Quarantined
+                        },
+                    );
+                    if public_voltage && newer_scan != Some(false) {
+                        // 公開電圧だけが残るので、後続の0Vの準備と確定も成功する。
+                        let off = guard
+                            .lnb_control_txn()
+                            .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
+                            .unwrap();
+                        guard
+                            .lnb_control_txn()
+                            .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
+                            .unwrap();
+                    }
+                }
+            }
         }
     }
 

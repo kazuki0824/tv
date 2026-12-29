@@ -9,11 +9,13 @@ use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::registry::{FrontendRuntimeId, LnbRuntimeId, SatellitePowerTopology};
 use crate::worker_runtime::WorkerTerminalResult;
 use maleicacid_tuner_hal2_common::{
-    compose_primary_cleanup_failure, FrontendScanMode, HalError, HalInternalKind,
+    compose_primary_cleanup_failure, FrontendScanMode, FrontendScanRequest, HalError,
+    HalInternalKind,
 };
 use maleicacid_tuner_hal2_control_core::WorkerExit;
 use maleicacid_tuner_hal2_device::{
-    FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerKind, FrontendWorkerStopOutcome,
+    FrontendRuntimeSnapshot, FrontendRuntimeState, FrontendScanPhase, FrontendWorkerCancelReason,
+    FrontendWorkerKind, FrontendWorkerStopOutcome,
 };
 use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, FrontendSettingsRequest,
@@ -174,8 +176,21 @@ pub struct FrontendTuneScanTxn;
 
 #[derive(Debug)]
 #[must_use = "frontend固定電源の準備値は完了またはrollbackで消費する必要があります"]
-pub(crate) struct FrontendFixedPowerPreparation {
-    reservation: Option<FixedPowerBeginReservation>,
+pub(crate) enum FrontendFixedPowerPreparation {
+    NotRequired,
+    Reserved(FixedPowerBeginReservation),
+    LockedScanContinuation,
+}
+
+pub(crate) fn is_locked_scan_continuation(
+    snapshot: &FrontendRuntimeSnapshot,
+    request: &FrontendScanRequest,
+) -> bool {
+    snapshot.scan_session.as_ref().is_some_and(|session| {
+        session.phase() == FrontendScanPhase::LockedReported
+            && session.generation() == snapshot.generation
+            && session.scan_request() == request
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -205,8 +220,12 @@ impl FrontendTuneScanTxn {
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
         Self::preflight_begin(&runtime, object_id, object_generation, &converted, None)?;
-        let fixed_power =
-            Self::ensure_frontend_fixed_power_for_object(&runtime, object_id, object_generation)?;
+        let fixed_power = Self::ensure_frontend_fixed_power_for_object(
+            &runtime,
+            object_id,
+            object_generation,
+            None,
+        )?;
         let result = start_frontend_backend_tune_worker(
             std::sync::Arc::clone(&runtime),
             object_id,
@@ -216,7 +235,7 @@ impl FrontendTuneScanTxn {
             notifier,
             dispatch,
         );
-        Self::finish_fixed_power_after_begin(&runtime, fixed_power, result)
+        Self::finish_fixed_power_after_begin(&runtime, fixed_power, result, None)
     }
 
     pub fn begin_scan(
@@ -418,6 +437,7 @@ impl FrontendTuneScanTxn {
         runtime: &SharedFrontendRuntime,
         object_id: AidlObjectId,
         object_generation: AidlObjectGeneration,
+        scan_request: Option<&FrontendScanRequest>,
     ) -> Result<FrontendFixedPowerPreparation, HalError> {
         let (frontend_id, lnb_id, authority) = {
             let guard = TunerServiceRuntime::lock_shared(
@@ -427,7 +447,7 @@ impl FrontendTuneScanTxn {
             let frontend = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
             let frontend_id = frontend.id;
             if frontend.satellite_power_topology != SatellitePowerTopology::InternalFixed15V {
-                return Ok(FrontendFixedPowerPreparation { reservation: None });
+                return Ok(FrontendFixedPowerPreparation::NotRequired);
             }
             let lnb_id = guard
                 .registry()
@@ -458,6 +478,16 @@ impl FrontendTuneScanTxn {
                         "frontend fixed-power topology changed before rail preparation",
                     ));
                 }
+                // 初回のRunning判定後に旧workerがLOCKEDへ進む場合がある。
+                // 物理gateとservice lockの両方を保持して再確認してからleaseを取得する。
+                if let Some(request) = scan_request {
+                    if is_locked_scan_continuation(
+                        &guard.query().frontend_runtime_snapshot(frontend_id.0)?,
+                        request,
+                    ) {
+                        return Ok(FrontendFixedPowerPreparation::LockedScanContinuation);
+                    }
+                }
                 let newly_retained = guard
                     .registry_mut()
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)?;
@@ -479,9 +509,7 @@ impl FrontendTuneScanTxn {
                     let reservation = guard
                         .registry_mut()
                         .reserve_fixed_power_begin(frontend_id)?;
-                    return Ok(FrontendFixedPowerPreparation {
-                        reservation: Some(reservation),
-                    });
+                    return Ok(FrontendFixedPowerPreparation::Reserved(reservation));
                 }
                 if guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
                     lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Closed
@@ -528,9 +556,7 @@ impl FrontendTuneScanTxn {
                     let reservation = guard
                         .registry_mut()
                         .reserve_fixed_power_begin(frontend_id)?;
-                    Ok(FrontendFixedPowerPreparation {
-                        reservation: Some(reservation),
-                    })
+                    Ok(FrontendFixedPowerPreparation::Reserved(reservation))
                 }
                 Err(error)
                     if matches!(
@@ -718,8 +744,9 @@ impl FrontendTuneScanTxn {
         runtime: &SharedFrontendRuntime,
         preparation: FrontendFixedPowerPreparation,
         result: Result<(), HalError>,
+        committed_continuation_generation: Option<u64>,
     ) -> Result<(), HalError> {
-        let Some(reservation) = preparation.reservation else {
+        let FrontendFixedPowerPreparation::Reserved(reservation) = preparation else {
             return result;
         };
         let frontend_id = reservation.frontend_id();
@@ -728,6 +755,19 @@ impl FrontendTuneScanTxn {
                 TunerServiceRuntime::lock_shared(runtime.as_ref(), "finish fixed-power begin")?
                     .registry_mut()
                     .finish_fixed_power_begin(reservation)?;
+            if let Some(generation) = committed_continuation_generation {
+                // この準備の間に旧scanがLOCKEDへ進んだ場合、実際の新規探索は始まらない。
+                // 旧workerの回収後に継続ENDの世代で解放し、後続世代の給電は取り消さない。
+                // 後続要求自身が正常終端して解放を保留した場合、その世代の証跡は捨てない。
+                let release_generation = deferred_generation
+                    .filter(|deferred| *deferred > generation)
+                    .unwrap_or(generation);
+                return Self::release_frontend_fixed_power_for_generation(
+                    runtime,
+                    frontend_id,
+                    release_generation,
+                );
+            }
             match &result {
                 Ok(()) => {
                     if let Some(generation) = deferred_generation {
@@ -1156,13 +1196,19 @@ mod fixed_power_begin_tests {
                 &runtime,
                 object.object_id(),
                 object.generation(),
+                None,
             );
             if voltage == LnbVoltage::Voltage11V {
                 assert!(matches!(preparation, Err(HalError::InvalidState { .. })));
             } else {
                 let preparation = preparation.unwrap();
-                FrontendTuneScanTxn::finish_fixed_power_after_begin(&runtime, preparation, Ok(()))
-                    .unwrap();
+                FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                    &runtime,
+                    preparation,
+                    Ok(()),
+                    None,
+                )
+                .unwrap();
                 FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                     &runtime,
                     frontend_id,
@@ -1797,7 +1843,8 @@ mod fixed_power_begin_tests {
             assert!(FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
                 &runtime,
                 object.object_id(),
-                object.generation()
+                object.generation(),
+                None,
             )
             .is_err());
             let guard = runtime.lock().unwrap();
@@ -1854,10 +1901,9 @@ mod fixed_power_begin_tests {
             assert_eq!(
                 FrontendTuneScanTxn::finish_fixed_power_after_begin(
                     &runtime,
-                    FrontendFixedPowerPreparation {
-                        reservation: Some(reservation)
-                    },
-                    Err(primary.clone())
+                    FrontendFixedPowerPreparation::Reserved(reservation),
+                    Err(primary.clone()),
+                    None,
                 ),
                 Err(primary)
             );
@@ -1942,10 +1988,9 @@ mod fixed_power_begin_tests {
                     result_tx
                         .send(FrontendTuneScanTxn::finish_fixed_power_after_begin(
                             &failure_runtime,
-                            FrontendFixedPowerPreparation {
-                                reservation: Some(reservation),
-                            },
+                            FrontendFixedPowerPreparation::Reserved(reservation),
                             Err(HalError::Unsupported("injected begin failure")),
+                            None,
                         ))
                         .unwrap();
                 });
@@ -2052,10 +2097,9 @@ mod fixed_power_begin_tests {
                 let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
                 let result = FrontendTuneScanTxn::finish_fixed_power_after_begin(
                     &runtime,
-                    FrontendFixedPowerPreparation {
-                        reservation: Some(reservation),
-                    },
+                    FrontendFixedPowerPreparation::Reserved(reservation),
                     Err(error.clone()),
+                    None,
                 );
                 let guard = runtime.lock().unwrap();
                 assert_eq!(
