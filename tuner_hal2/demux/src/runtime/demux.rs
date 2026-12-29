@@ -2660,9 +2660,11 @@ impl DemuxRuntime {
         let result = self
             .filter_producer_gates
             .get(&filter_id)
-            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
-            .advance_callback_delivery_generation()
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error));
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))
+            .and_then(|gate| {
+                gate.advance_callback_delivery_generation()
+                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
+            });
         if result.is_err() {
             self.quarantine_filter_runtime(filter_id);
         }
