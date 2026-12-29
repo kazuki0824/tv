@@ -851,8 +851,8 @@ impl TunerServiceRuntime {
                 }
             });
         }
-        // Merge the chronological TS projections using the same owner order as
-        // Frontend and delay poll, including re-extracted earlier notifications.
+        // 複数TS分の投影を、保留からの再抽出分も含めてFrontend・遅延pollと
+        // 同じowner順に揃える。
         super::FilterEventDeliverySnapshot::order_delivery_batch(&mut events);
         Ok(events)
     }

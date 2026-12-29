@@ -271,8 +271,8 @@ impl FilterEventDeliverySnapshot {
             phase,
         )
     }
-    // Every callback executor can wait for the same per-Filter FIFO. A common
-    // owner order prevents two mixed-Filter batches from waiting on each other.
+    // 各配送経路は同じFilterのFIFOを待つ。複数Filterが混在する配送単位も
+    // 共通のowner順に揃え、互いの先行通知を待ち続けないようにする。
     fn order_delivery_batch(events: &mut [Self]) {
         if events
             .windows(2)
@@ -2958,7 +2958,7 @@ mod raw_filter_event_projection_tests {
                     })
                     .collect::<Vec<_>>()
             };
-            // Negative control detects the original cycle before starting unbounded gate waits.
+            // 旧順序の相互待ちは、gateの待機開始前に検出する。
             assert_eq!(
                 lengths(&playback),
                 [(f1, c.len()), (f2, a_bytes.len()), (f2, c.len())]
@@ -2974,7 +2974,7 @@ mod raw_filter_event_projection_tests {
                     let runtime = &runtime;
                     scope.spawn(move || {
                         for snapshot in batch.iter().filter(|s| is_length(s)) {
-                            // StartId is synthesized by the same dispatch plan as AIDL.
+                            // AIDLと同じ配送計画で必要なstartIdを先行確定する。
                             deliver_current_for_test(runtime, snapshot);
                         }
                         send.send(()).unwrap();

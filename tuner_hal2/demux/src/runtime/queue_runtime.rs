@@ -1564,8 +1564,7 @@ impl FilterProducerDrainGate {
         } = order;
         entry.deferred = Some(Box::new((filter_id, event)));
         drop(data);
-        // Drop observes the stale revision and wakes waiters once; it cannot retire
-        // the returned order now owned by this gate.
+        // 旧revisionのDropが待機者を一度起こす。移管先の順序票は退役させない。
         drop(key);
         Ok(None)
     }
