@@ -12465,12 +12465,30 @@ mod scan_contract_tests {
                             );
                             continue;
                         }
-                        let deferred_failures =
-                            guard.frontend_worker_cleanup_diagnostics().unwrap();
-                        let deferred_count = deferred_failures.records().iter().filter(|record| {
-                            record.kind() == FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease
-                        }).count();
-                        assert_eq!(deferred_count, usize::from(!old_worker_completed));
+                        let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
+                        let release_generations = diagnostics
+                            .records()
+                            .iter()
+                            .flat_map(|record| {
+                                record
+                                    .report()
+                                    .outcomes()
+                                    .iter()
+                                    .filter_map(|step| match step {
+                                        FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
+                                            operation_generation,
+                                            result: Err(_),
+                                            ..
+                                        } => Some(*operation_generation),
+                                        _ => None,
+                                    })
+                            })
+                            .collect::<Vec<_>>();
+                        // 物理worker自身の終端と、後続の継続ENDのどちらが解放を試みても一度だけ。
+                        assert_eq!(
+                            release_generations,
+                            vec![generation + u64::from(!old_worker_completed)]
+                        );
                     }
                     // 正常回収後のOFF失敗ではleaseを保持し、明示停止だけが再試行できる。
                     stop_operation_for_test(
@@ -13053,10 +13071,14 @@ mod scan_contract_tests {
                             })
                         })
                         .collect::<Vec<_>>();
-                    if !before_prepare && !public_voltage && !newer_active {
+                    if !public_voltage && !newer_active {
                         assert_eq!(
                             deferred_failures,
-                            vec![old_generation + 1 + u64::from(newer_operation.is_some())]
+                            vec![if before_prepare {
+                                old_generation
+                            } else {
+                                old_generation + 1 + u64::from(newer_operation.is_some())
+                            }]
                         );
                     } else {
                         assert!(deferred_failures.is_empty());
@@ -13835,10 +13857,9 @@ mod scan_contract_tests {
                     }
                     assert_eq!(
                         deferred_failures,
-                        if public_voltage
-                            || prior_rejected.is_some()
-                            || (new_lease.is_some() && !continued)
-                        {
+                        if prior_rejected.is_some() {
+                            vec![prior_generation.unwrap()]
+                        } else if public_voltage || (new_lease.is_some() && !continued) {
                             vec![]
                         } else {
                             vec![expected_generation]
