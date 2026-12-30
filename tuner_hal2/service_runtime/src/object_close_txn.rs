@@ -2581,18 +2581,30 @@ pub(crate) fn finish_simulated_public_close(
     plan: ObjectCloseUseCasePlan,
 ) -> Result<(), HalError> {
     let attempt = plan.begin_cleanup_attempt(runtime)?;
-    ObjectRuntimeCleanupCommand::new(
-        attempt.cascade_entries.clone(),
-        ObjectCleanupExecutionFence::new(
-            runtime.object_table(),
-            attempt.completion.object_id,
-            attempt.completion.generation,
-            Some(attempt.completion.key),
-        ),
-    )
-    .execute(runtime)
-    .map_err(ObjectCloseCleanupFailure::into_error)?;
-    finish_simulated_close(runtime, attempt.completion, Ok(()))
+    let fence = ObjectCleanupExecutionFence {
+        owner: attempt.completion.owner.clone(),
+        object_id: attempt.completion.object_id,
+        generation: attempt.completion.generation,
+        close_attempt: Some(attempt.completion.key),
+    };
+    // Binder実体・通知workerのないpublic runtime試験でも、callback登録簿は実所有者で解除する。
+    for command in attempt.artifact_cleanup_commands {
+        if command.kind != ObjectCloseArtifactCleanupKind::DvrStatusNotifier {
+            runtime.finish_object_close_callback_cleanup_outcome(
+                ObjectArtifactCleanupCommand::from_close(command, fence.clone()),
+                Ok(crate::CallbackArtifactCleanupResult::Cleared),
+            )?;
+        }
+    }
+    ObjectRuntimeCleanupCommand::new(attempt.cascade_entries.clone(), fence)
+        .execute(runtime)
+        .map_err(ObjectCloseCleanupFailure::into_error)?;
+    finish_simulated_close(runtime, attempt.completion, Ok(()))?;
+    assert!(attempt
+        .cascade_entries
+        .iter()
+        .all(|entry| !entry_has_callback_registration(runtime, entry)));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3376,10 +3388,7 @@ mod tests {
 
     #[test]
     fn public_child_commit_registers_callbacks_and_close_clears_only_its_owner() {
-        use crate::boot::{
-            CallbackArtifactCleanupResult, CallbackDeliveryFailurePhase,
-            CallbackDeliveryFailureReport,
-        };
+        use crate::boot::{CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport};
         use maleicacid_tuner_hal2_demux::FilterOpenType;
         use std::sync::{Arc, Mutex};
 
@@ -3465,43 +3474,16 @@ mod tests {
             assert!(guard
                 .commit_prepared_child_object(entry.object_id(), entry.generation())
                 .is_err());
-            let mut attempt = close_object_use_case(
+            let plan = close_object_use_case(
                 &mut guard,
                 entry.object_id(),
                 entry.generation(),
                 entry.object_kind(),
                 method,
             )
-            .unwrap()
-            .begin_cleanup_attempt(&mut guard)
             .unwrap();
-            let index = attempt
-                .artifact_cleanup_commands
-                .iter()
-                .position(|command| {
-                    command.kind == ObjectCloseArtifactCleanupKind::OwnerCallbackRegistration
-                })
-                .unwrap();
-            let fence = ObjectCleanupExecutionFence {
-                owner: attempt.completion.owner.clone(),
-                object_id: attempt.completion.object_id,
-                generation: attempt.completion.generation,
-                close_attempt: Some(attempt.completion.key),
-            };
-            let command = ObjectArtifactCleanupCommand::from_close(
-                attempt.artifact_cleanup_commands.remove(index),
-                fence,
-            );
-            guard
-                .finish_object_close_callback_cleanup_outcome(
-                    command,
-                    Ok(CallbackArtifactCleanupResult::Cleared),
-                )
-                .unwrap();
+            finish_simulated_public_close(&mut guard, plan).unwrap();
             assert!(!registered(&guard, entry, api));
-            unregister_public_runtime_entries_for_close(&mut guard, &attempt.cascade_entries)
-                .unwrap();
-            finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
             if entry.object_kind() == AidlObjectKind::Filter {
                 assert!(registered(&guard, &dvr, AidlApi::DemuxOpenDvr));
             }
@@ -3961,24 +3943,15 @@ mod tests {
                                 step: CleanupStep::ReleaseBackend,
                             },
                         );
-                        let completion = close_object_use_case(
+                        let plan = close_object_use_case(
                             &mut runtime,
                             entry.object_id(),
                             entry.generation(),
                             entry.object_kind(),
                             method,
                         )
-                        .unwrap()
-                        .begin_cleanup_attempt(&mut runtime)
-                        .unwrap()
-                        .completion;
-                        runtime
-                            .validate_public_runtime_for_closed_aidl_entry(&entry)
-                            .unwrap();
-                        runtime
-                            .unregister_public_runtime_for_closed_aidl_entry(&entry)
-                            .unwrap();
-                        finish_simulated_close(&mut runtime, completion, Ok(())).unwrap();
+                        .unwrap();
+                        finish_simulated_public_close(&mut runtime, plan).unwrap();
                     }
                     let _ = finished_tx.send((entry.object_id(), entry.generation()));
                     // 失敗時も送信側のdropでworkerを解放する。
@@ -4160,14 +4133,15 @@ mod tests {
                 admission.unwrap();
                 saturated.push(key);
             }
-            let completion = begin_close(&mut runtime);
-            runtime
-                .validate_public_runtime_for_closed_aidl_entry(&entry)
-                .unwrap();
-            runtime
-                .unregister_public_runtime_for_closed_aidl_entry(&entry)
-                .unwrap();
-            finish_simulated_close(&mut runtime, completion, Ok(())).unwrap();
+            let plan = close_object_use_case(
+                &mut runtime,
+                key.0,
+                key.1,
+                AidlObjectKind::Dvr,
+                AidlMethodCall::DvrClose,
+            )
+            .unwrap();
+            finish_simulated_public_close(&mut runtime, plan).unwrap();
         }
         assert_eq!(saturated.len(), capacity);
         for key in &saturated {

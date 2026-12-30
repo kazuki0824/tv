@@ -1496,7 +1496,7 @@ pub(crate) mod tests {
         context: &SharedAidlServiceContext,
         demux: AidlObjectHandle,
         kind: DvrOpenKind,
-    ) -> AidlObjectHandle {
+    ) -> (AidlObjectHandle, Arc<CallbackState>) {
         let runtime = context.runtime();
         let dvr_open = ObjectMethodUseCase::execute_after_live(
             &runtime,
@@ -1527,7 +1527,8 @@ pub(crate) mod tests {
             dvr_open.runtime_entry.object_id(),
             dvr_open.runtime_entry.generation(),
         );
-        let callback = new_test_callback(Arc::new(CallbackState::default()));
+        let state = Arc::new(CallbackState::default());
+        let callback = new_test_callback(Arc::clone(&state));
         let artifact = context
             .prepare_dvr_callback_artifact(handle, &callback)
             .unwrap();
@@ -1539,13 +1540,14 @@ pub(crate) mod tests {
             .unwrap()
             .commit_prepared_child_object(handle.object_id(), handle.generation())
             .expect("DVRを公開確定する");
-        handle
+        (handle, state)
     }
 
     fn build_started_playback_dvr_context() -> (
         SharedAidlServiceContext,
         SharedTunerRuntime,
         AidlObjectHandle,
+        Arc<CallbackState>,
     ) {
         let runtime = Arc::new(Mutex::new(
             maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::new(),
@@ -1566,7 +1568,7 @@ pub(crate) mod tests {
             demux_entry.object_id(),
             demux_entry.generation(),
         );
-        let handle = open_dvr_for_test(&context, demux, DvrOpenKind::Playback);
+        let (handle, state) = open_dvr_for_test(&context, demux, DvrOpenKind::Playback);
         ObjectMethodUseCase::execute_after_live(
             &runtime,
             handle.object_id(),
@@ -1606,7 +1608,7 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        (context, runtime, handle)
+        (context, runtime, handle, state)
     }
 
     #[test]
@@ -1670,7 +1672,7 @@ pub(crate) mod tests {
 
     #[test]
     fn notifier_diagnostic_record_does_not_disable_healthy_dvr() {
-        let (context, runtime, handle) = build_started_playback_dvr_context();
+        let (context, runtime, handle, _state) = build_started_playback_dvr_context();
         let failure_state = runtime.lock().unwrap().failure_state();
         record_dvr_notifier_cleanup_control_failure(
             &context,
@@ -1686,7 +1688,7 @@ pub(crate) mod tests {
 
     #[test]
     fn notifier_reap_without_cleanup_obligation_keeps_service_ready() {
-        let (context, runtime, handle) = build_started_playback_dvr_context();
+        let (context, runtime, handle, _state) = build_started_playback_dvr_context();
         let failure_state = runtime.lock().unwrap().failure_state();
         enqueue_cleanup_retry_after_notifier_reap(&context, handle);
         assert!(!failure_state.snapshot().service_critical);
@@ -1696,7 +1698,7 @@ pub(crate) mod tests {
     fn notifier_failure_during_owned_close_keeps_service_ready() {
         use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
         use maleicacid_tuner_hal2_service_runtime::close_object_use_case;
-        let (context, runtime, handle) = build_started_playback_dvr_context();
+        let (context, runtime, handle, _state) = build_started_playback_dvr_context();
         let mut guard = runtime.lock().unwrap();
         let plan = close_object_use_case(
             &mut guard,
@@ -3330,8 +3332,11 @@ crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context,None),
             .unwrap();
         let demux =
             AidlObjectHandle::new(AidlObjectKind::Demux, entry.object_id(), entry.generation());
-        let first = open_dvr_for_test(&context, demux, DvrOpenKind::Playback);
-        let second = open_dvr_for_test(&context, demux, DvrOpenKind::Record);
+        let (first, _) = open_dvr_for_test(&context, demux, DvrOpenKind::Playback);
+        let (second, _) = open_dvr_for_test(&context, demux, DvrOpenKind::Record);
+        for handle in [first, second] {
+            assert!(context.dvr_callback_for_owner(handle).unwrap().is_some());
+        }
         let spawn = |handle: AidlObjectHandle| {
             let registration = DvrNotifierStart::register(
                 &mut runtime.lock().unwrap(),
@@ -3410,7 +3415,7 @@ crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context,None),
 
     #[test]
     fn notifier_retry_after_quarantine_does_not_stop_service() {
-        let (context, runtime, handle) = build_started_playback_dvr_context();
+        let (context, runtime, handle, _state) = build_started_playback_dvr_context();
         let failure_state = runtime.lock().unwrap().failure_state();
         // 隔離planの作成だけでは物理cleanupの証明にならない。
         let outcome = crate::object_runtime::quarantine_drop_leak_object(&context, handle)
@@ -3445,12 +3450,7 @@ crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context,None),
     fn old_dvr_worker_after_quarantine_cannot_consume_or_deliver_callback() {
         // 本番のPlayback消費・IDvrCallback配送入口を通す。
         // 通常の隔離前にはcallbackが配送可能であることも確認する。
-        let (context, _runtime, handle) = build_started_playback_dvr_context();
-        let state = Arc::new(CallbackState::default());
-        let callback = new_test_callback(Arc::clone(&state));
-        context
-            .retain_dvr_callback_for_test(handle, &callback)
-            .expect("DVR callback登録");
+        let (context, _runtime, handle, state) = build_started_playback_dvr_context();
         deliver_started_dvr_status(&context, handle).expect("隔離前の通知成功");
         assert_eq!(
             state.playback_statuses.lock().unwrap().as_slice(),
@@ -3493,13 +3493,7 @@ crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context,None),
 
     #[test]
     fn deliver_started_dvr_status_emits_current_playback_status() {
-        let (context, runtime, handle) = build_started_playback_dvr_context();
-        let state = Arc::new(CallbackState::default());
-        let callback = new_test_callback(Arc::clone(&state));
-        context.clear_owner_callbacks_for_test(handle).unwrap();
-        context
-            .retain_dvr_callback_for_test(handle, &callback)
-            .unwrap();
+        let (context, runtime, handle, state) = build_started_playback_dvr_context();
 
         deliver_started_dvr_status(&context, handle).unwrap();
 
@@ -3513,19 +3507,12 @@ crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context,None),
             .dvr_status_poll_snapshot_for_aidl_object(handle.object_id(), handle.generation())
             .unwrap();
         assert!(!snapshot.callback_unhealthy);
-        context.clear_owner_callbacks_for_test(handle).unwrap();
     }
 
     #[test]
     fn deliver_started_dvr_status_marks_unhealthy_on_binder_failure() {
-        let (context, runtime, handle) = build_started_playback_dvr_context();
-        let state = Arc::new(CallbackState::default());
+        let (context, runtime, handle, state) = build_started_playback_dvr_context();
         state.fail_delivery.store(true, Ordering::Relaxed);
-        let callback = new_test_callback(Arc::clone(&state));
-        context.clear_owner_callbacks_for_test(handle).unwrap();
-        context
-            .retain_dvr_callback_for_test(handle, &callback)
-            .unwrap();
 
         assert!(deliver_started_dvr_status(&context, handle).is_err());
 
@@ -3535,7 +3522,6 @@ crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context,None),
             .dvr_status_poll_snapshot_for_aidl_object(handle.object_id(), handle.generation())
             .unwrap();
         assert!(snapshot.callback_unhealthy);
-        context.clear_owner_callbacks_for_test(handle).unwrap();
     }
 }
 
