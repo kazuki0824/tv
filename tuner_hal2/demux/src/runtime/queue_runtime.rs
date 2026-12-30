@@ -2577,29 +2577,32 @@ mod dvr_queue_cleanup_tests {
         assert!(!gate.is_callback_order_current(&status).unwrap());
     }
 
-    fn wait_for_ordered_callback_wait(gate: &FilterProducerDrainGate, previous_calls: usize) {
-        use std::{
-            thread,
-            time::{Duration, Instant},
-        };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            // 判定はgate lock内で行われる。workerが許可を取れない条件を維持したまま
-            // 判定後に同じlockを取得できれば、Condvar待機に入ったことを確認できる。
-            if gate.inner.data.lock().unwrap().first_ordered_calls.get() > previous_calls {
-                return;
-            }
-            if Instant::now() >= deadline {
-                gate.close().unwrap();
-                panic!("後続callbackが待機判定へ到達しませんでした");
-            }
-            thread::yield_now();
+    fn spawn_ordered_callback_waiter(
+        gate: &FilterProducerDrainGate,
+        admission: FilterCallbackAdmission,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<Option<FilterCallbackPermit>>,
+    ) {
+        use std::{sync::mpsc, thread, time::Duration};
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (send, receive) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            FilterCallbackAdmission::set_wait_notification_for_test(entered_tx);
+            send.send(admission.acquire().unwrap()).unwrap();
+        });
+        // 順序検索の実行ではなく、受付が実際に待機を選んだ地点まで進んだことを確認する。
+        if entered_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+            gate.close().unwrap();
+            worker.join().unwrap();
+            panic!("後続callbackが受付待機へ到達しませんでした");
         }
+        (worker, receive)
     }
 
     #[test]
     fn callback_projected_order_retires_abandoned_and_flushed_notices() {
-        use std::{sync::mpsc, thread, time::Duration};
+        use std::time::Duration;
         let gate = FilterProducerDrainGate::new(4).unwrap();
         let other = FilterProducerDrainGate::new(4).unwrap();
         let first = projected_notice(&gate);
@@ -2607,9 +2610,7 @@ mod dvr_queue_cleanup_tests {
         assert!(first.immediately_precedes(&second));
         assert!(other.callback_admission(&first).is_none());
         let waiting = gate.callback_admission(&second).unwrap();
-        let (send, receive) = mpsc::channel();
-        let worker = thread::spawn(move || send.send(waiting.acquire().unwrap()).unwrap());
-        wait_for_ordered_callback_wait(&gate, 0);
+        let (worker, receive) = spawn_ordered_callback_waiter(&gate, waiting);
         // 未配送のまま破棄された先行通知が後続通知を妨げない。
         drop(first);
         let result = receive.recv_timeout(Duration::from_secs(2));
@@ -2629,10 +2630,7 @@ mod dvr_queue_cleanup_tests {
         let old = projected_notice(&gate);
         let later = projected_notice(&gate);
         let waiting = gate.callback_admission(&later).unwrap();
-        let (send, receive) = mpsc::channel();
-        let previous_calls = gate.inner.data.lock().unwrap().first_ordered_calls.get();
-        let worker = thread::spawn(move || send.send(waiting.acquire().unwrap()).unwrap());
-        wait_for_ordered_callback_wait(&gate, previous_calls);
+        let (worker, receive) = spawn_ordered_callback_waiter(&gate, waiting);
         gate.begin_drain(FilterDrainBoundary::Flush)
             .unwrap()
             .commit()
@@ -2774,14 +2772,12 @@ mod dvr_queue_cleanup_tests {
 
     #[test]
     fn callback_transfer_wakes_waiter_for_owner_held_predecessor() {
-        use std::{sync::mpsc, thread, time::Duration};
+        use std::time::Duration;
         let gate = FilterProducerDrainGate::new(64).unwrap();
         let first = projected_notice(&gate);
         let second = projected_notice(&gate);
         let admission = gate.callback_admission(&second).unwrap();
-        let (send, receive) = mpsc::channel();
-        let worker = thread::spawn(move || send.send(admission.acquire().unwrap()).unwrap());
-        wait_for_ordered_callback_wait(&gate, 0);
+        let (worker, receive) = spawn_ordered_callback_waiter(&gate, admission);
         assert!(matches!(
             gate.defer_callback_order(first).unwrap(),
             FilterCallbackDeferOutcome::Deferred
@@ -2866,7 +2862,7 @@ mod dvr_queue_cleanup_tests {
 
     #[test]
     fn callback_reservation_never_holds_up_flush_or_close() {
-        use std::{sync::mpsc, thread, time::Duration};
+        use std::time::Duration;
         let gate = FilterProducerDrainGate::new(4).unwrap();
         let current_order = projected_notice(&gate);
         let old_order = projected_notice(&gate);
@@ -2877,10 +2873,7 @@ mod dvr_queue_cleanup_tests {
             .unwrap()
             .unwrap();
         let old_wait = gate.callback_admission(&old_order).unwrap();
-        let (send_old, receive_old) = mpsc::channel();
-        let previous_calls = gate.inner.data.lock().unwrap().first_ordered_calls.get();
-        let old_worker = thread::spawn(move || send_old.send(old_wait.acquire().unwrap()).unwrap());
-        wait_for_ordered_callback_wait(&gate, previous_calls);
+        let (old_worker, receive_old) = spawn_ordered_callback_waiter(&gate, old_wait);
 
         // callback進行中でもproducer排出は確定し、待機中の旧配送は失効する。
         gate.begin_drain(FilterDrainBoundary::Flush)
@@ -2896,10 +2889,7 @@ mod dvr_queue_cleanup_tests {
 
         let new_order = projected_notice(&gate);
         let new_wait = gate.callback_admission(&new_order).unwrap();
-        let (send_new, receive_new) = mpsc::channel();
-        let previous_calls = gate.inner.data.lock().unwrap().first_ordered_calls.get();
-        let new_worker = thread::spawn(move || send_new.send(new_wait.acquire().unwrap()).unwrap());
-        wait_for_ordered_callback_wait(&gate, previous_calls);
+        let (new_worker, receive_new) = spawn_ordered_callback_waiter(&gate, new_wait);
         // 旧callbackがまだ終わっていない状態でcloseしても待たない。
         gate.close().unwrap();
         assert!(receive_new
@@ -2914,9 +2904,7 @@ mod dvr_queue_cleanup_tests {
         let pending_order = projected_notice(&gate);
         let admission = gate.callback_admission(&pending_order).unwrap();
         let drain = gate.begin_drain(FilterDrainBoundary::Reconfigure).unwrap();
-        let (send, receive) = mpsc::channel();
-        let worker = thread::spawn(move || send.send(admission.acquire().unwrap()).unwrap());
-        wait_for_ordered_callback_wait(&gate, 0);
+        let (worker, receive) = spawn_ordered_callback_waiter(&gate, admission);
         drop(drain);
         let result = receive.recv_timeout(Duration::from_secs(2));
         if result.is_err() {
