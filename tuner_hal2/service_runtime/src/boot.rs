@@ -1369,14 +1369,15 @@ impl TunerServiceRuntime {
             failures.push_result(self.discard_unprojected_filter_media(&order));
             return failures.into_result();
         };
+        // 登録簿が別の現存gateを指していても、そのgate向けの通知に変換しない。
+        if !demux.owns_filter_callback_order(&order) {
+            return self.discard_unprojected_filter_media(&order);
+        }
         let delivery_generation = order.generation();
         if !entry.lifecycle.is_live() {
-            if demux.owns_filter_callback_order(&order) {
-                return demux
-                    .discard_unprojected_filter_media(&order)
-                    .map_err(demux_runtime_error_to_hal);
-            }
-            return self.discard_unprojected_filter_media(&order);
+            return demux
+                .discard_unprojected_filter_media(&order)
+                .map_err(demux_runtime_error_to_hal);
         }
         let start = match demux.project_filter_callback_start(&order) {
             Ok(start) => start,
@@ -2902,6 +2903,129 @@ mod raw_filter_event_projection_tests {
         }
         assert_eq!(flow(&a).active_event_local, 0);
         assert_eq!(flow(&b).active_event_local, 4);
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn live_projection_rejects_wrong_registered_gate_with_equal_ids() {
+        use crate::registry::FilterRegistryEntry;
+        use maleicacid_tuner_hal2_demux::{
+            AvSettings, FilterRuntimeConfigureRequest, FilterRuntimeOperationRequest,
+            FilterRuntimeRegistrationRequest,
+        };
+        let config = FilterConfig {
+            open_type: FilterOpenType::TsAudio,
+            tpid: 0x100,
+            kind: FilterConfigKind::TsAv(AvSettings {
+                is_passthrough: false,
+                is_secure_memory: false,
+            }),
+        };
+        let make = || configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+        let packet = packet_with_payload(0x100, true, &callback_test_audio_pes());
+        let validated = ValidatedTsPacket::validate(&packet).unwrap();
+        let push = |service: &mut TunerServiceRuntime, id| {
+            service
+                .registry
+                .demux_runtime_mut(DemuxRuntimeId(id))
+                .unwrap()
+                .push_validated_ts_packet_from_typed_request(ValidatedPacketIngressRequest::new(
+                    &validated,
+                    TsInputOrigin::frontend(1),
+                ))
+        };
+        let flow = |service: &TunerServiceRuntime, demux_id, filter_id| {
+            service
+                .registry
+                .demux_runtime(DemuxRuntimeId(demux_id))
+                .unwrap()
+                .av_flow_diagnostic_snapshot(filter_id)
+                .unwrap()
+        };
+        for issuer_present in [false, true] {
+            let (mut service, d1, filter_id) = make();
+            let d2 = service.allocate_demux_runtime().unwrap().id.0;
+            let wrong = service
+                .registry
+                .demux_runtime_mut(DemuxRuntimeId(d2))
+                .unwrap();
+            // 独立gateに同じfilter IDを持たせる不変条件違反を注入する。
+            wrong
+                .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
+                    filter_id,
+                    &OpenFilterRequest {
+                        open_type: config.open_type,
+                        buffer_size: 4096,
+                        callback_present: true,
+                    },
+                    16,
+                ))
+                .unwrap();
+            wrong
+                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                    filter_id,
+                    config.clone(),
+                ))
+                .1
+                .unwrap();
+            wrong
+                .start_filter_runtime_from_typed_request(FilterRuntimeOperationRequest::new(
+                    filter_id,
+                ))
+                .unwrap();
+            let mut wrong_report = push(&mut service, d2);
+            let (mut foreign, df, ff) = make();
+            assert_eq!(ff, filter_id);
+            let mut report = if issuer_present {
+                push(&mut service, d1)
+            } else {
+                push(&mut foreign, df)
+            };
+            let previous = service
+                .registry
+                .unregister_filter(FilterRuntimeId(filter_id))
+                .unwrap();
+            service
+                .registry
+                .register_filter(FilterRegistryEntry {
+                    id: previous.id,
+                    owner_demux_id: d2,
+                })
+                .unwrap();
+            assert_eq!(flow(&service, d2, filter_id).active_event_local, 4);
+            let snapshots = service
+                .filter_event_delivery_snapshots(
+                    std::slice::from_mut(&mut report),
+                    &mut BTreeSet::new(),
+                )
+                .unwrap();
+            assert!(snapshots.is_empty());
+            assert_eq!(flow(&service, d2, filter_id).active_event_local, 4);
+            assert_eq!(flow(&service, d1, filter_id).active_event_local, 0);
+            assert_eq!(
+                flow(&service, d1, filter_id).discarded_undelivered,
+                if issuer_present { 4 } else { 0 }
+            );
+            assert_eq!(
+                flow(&foreign, df, ff).active_event_local,
+                if issuer_present { 0 } else { 4 }
+            );
+            // 現行登録先自身の通知は通常通り投影され、解放されない。
+            let healthy = service
+                .filter_event_delivery_snapshots(
+                    std::slice::from_mut(&mut wrong_report),
+                    &mut BTreeSet::new(),
+                )
+                .unwrap();
+            assert_eq!(
+                healthy
+                    .iter()
+                    .filter(|s| matches!(s.event(), FilterEventDelivery::Media(_)))
+                    .count(),
+                4
+            );
+            assert_eq!(flow(&service, d2, filter_id).active_event_local, 4);
+        }
     }
 
     #[cfg(feature = "test-playback-fmq")]
