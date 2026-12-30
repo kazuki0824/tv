@@ -400,7 +400,7 @@ mod tests {
             .unwrap();
         demux.start_filter_runtime(filter_id).unwrap();
 
-        demux.push_ts_packet_from_origin(
+        let _ = demux.push_ts_packet_from_origin(
             &pcr_packet(pid as u16, 0, 90_000),
             TsInputOrigin::frontend(1),
         );
@@ -408,10 +408,10 @@ mod tests {
 
         let mut discontinuity = pcr_packet(pid as u16, 1, 180_000);
         discontinuity[5] |= 0x80;
-        demux.push_ts_packet_from_origin(&discontinuity, TsInputOrigin::frontend(1));
+        let _ = demux.push_ts_packet_from_origin(&discontinuity, TsInputOrigin::frontend(1));
         assert_eq!(demux.pcr_clock_time_90khz(filter_id), None);
 
-        demux.push_ts_packet_from_origin(
+        let _ = demux.push_ts_packet_from_origin(
             &pcr_packet(pid as u16, 2, 270_000),
             TsInputOrigin::frontend(1),
         );
@@ -444,13 +444,13 @@ mod tests {
             )
             .unwrap();
         demux.start_filter_runtime(filter_id).unwrap();
-        demux.push_ts_packet_from_origin(
+        let _ = demux.push_ts_packet_from_origin(
             &pcr_packet(pid as u16, 0, 90_000),
             TsInputOrigin::frontend(1),
         );
         assert!(demux.pcr_clock_time_90khz(filter_id).is_some());
 
-        demux.push_ts_packet_from_origin(
+        let _ = demux.push_ts_packet_from_origin(
             &discontinuity_packet_without_pcr(pid as u16, 1),
             TsInputOrigin::frontend(1),
         );
@@ -483,17 +483,17 @@ mod tests {
             .unwrap();
         demux.start_filter_runtime(filter_id).unwrap();
         let first = pcr_payload_packet(pid as u16, 0, 90_000);
-        demux.push_ts_packet_from_origin(&first, TsInputOrigin::frontend(1));
+        let _ = demux.push_ts_packet_from_origin(&first, TsInputOrigin::frontend(1));
         let clean_anchor = demux.pcr_anchor_observation_for_test(filter_id).unwrap();
 
-        demux.push_ts_packet_from_origin(&first, TsInputOrigin::frontend(1));
+        let _ = demux.push_ts_packet_from_origin(&first, TsInputOrigin::frontend(1));
         assert_eq!(
             demux.pcr_anchor_observation_for_test(filter_id),
             Some(clean_anchor)
         );
         let mut tei = pcr_payload_packet(pid as u16, 1, 1_800_000);
         tei[1] |= 0x80;
-        demux.push_ts_packet_from_origin(&tei, TsInputOrigin::frontend(1));
+        let _ = demux.push_ts_packet_from_origin(&tei, TsInputOrigin::frontend(1));
 
         assert_eq!(
             demux.pcr_anchor_observation_for_test(filter_id),
@@ -619,10 +619,10 @@ mod tests {
                     };
                     let first = make(0, 90_000);
                     let second = make(cc, updated);
-                    demux.push_ts_packet_from_origin(&first, origin);
+                    let _ = demux.push_ts_packet_from_origin(&first, origin);
                     let initial = demux.pcr_anchor_observation_for_test(73);
                     assert_eq!(initial.is_none(), explicit);
-                    demux.push_ts_packet_from_origin(&second, origin);
+                    let _ = demux.push_ts_packet_from_origin(&second, origin);
                     let observed = demux.pcr_anchor_observation_for_test(73);
                     if (explicit && (cc != 0 || updated == 90_000))
                         || (!explicit && updated < 90_000)
@@ -690,19 +690,21 @@ mod tests {
                     p
                 };
                 let first = make(90_000);
-                demux.push_ts_packet_from_origin(&first, origin);
+                let _ = demux.push_ts_packet_from_origin(&first, origin);
                 if let Some(stop) = stop {
                     demux.stop_filter_runtime(stop).unwrap();
                 }
                 match between {
                     0 => {
-                        demux.push_ts_packet_from_origin(&make(90_009), origin);
+                        let _ = demux.push_ts_packet_from_origin(&make(90_009), origin);
                     }
                     1 => {
-                        demux.push_ts_packet_from_origin(&pcr_packet(0x100, 5, 90_009), origin);
+                        let _ =
+                            demux.push_ts_packet_from_origin(&pcr_packet(0x100, 5, 90_009), origin);
                     }
                     2 => {
-                        demux.push_ts_packet_from_origin(&pcr_packet(0x101, 5, 90_009), origin);
+                        let _ =
+                            demux.push_ts_packet_from_origin(&pcr_packet(0x101, 5, 90_009), origin);
                     }
                     _ => {}
                 }
@@ -765,7 +767,7 @@ mod tests {
                 connect_raw_source_for_stop_test(&mut demux, 71, 72, 0x100);
             }
             let first = pcr_payload_packet(0x100, 5, 90_000);
-            demux.push_ts_packet_from_origin(&first, origin);
+            let _ = demux.push_ts_packet_from_origin(&first, origin);
             assert_eq!(demux.pcr_anchor_observation_for_test(74).unwrap().0, 90_000);
             assert_eq!(demux.pcr_anchor_observation_for_test(75).unwrap().0, 90_000);
             let source = if depth == 2 { 71 } else { 72 };
@@ -774,20 +776,21 @@ mod tests {
             assert_eq!(demux.pcr_anchor_observation_for_test(75).unwrap().0, 90_000);
             match during {
                 1 => {
-                    demux.push_ts_packet_from_origin(&pcr_packet(0x101, 5, 90_009), origin);
+                    let _ = demux.push_ts_packet_from_origin(&pcr_packet(0x101, 5, 90_009), origin);
                 }
                 2 => {
-                    demux.push_ts_packet_from_origin(&first, origin);
+                    let _ = demux.push_ts_packet_from_origin(&first, origin);
                 }
                 3 => {
-                    demux.push_ts_packet_from_origin(&pcr_payload_packet(0x100, 5, 90_009), origin);
+                    let _ = demux
+                        .push_ts_packet_from_origin(&pcr_payload_packet(0x100, 5, 90_009), origin);
                 }
                 _ => {}
             }
             demux.start_filter_runtime(source).unwrap();
             assert!(demux.pcr_clock_time_90khz(74).is_none());
             assert!(demux.pcr_clock_time_90khz(75).is_some());
-            demux.push_ts_packet_from_origin(&pcr_packet(0x100, 5, 90_018), origin);
+            let _ = demux.push_ts_packet_from_origin(&pcr_packet(0x100, 5, 90_018), origin);
             assert_eq!(demux.pcr_anchor_observation_for_test(74).unwrap().0, 90_018);
             assert_eq!(demux.pcr_anchor_observation_for_test(75).unwrap().0, 90_018);
         }
@@ -928,7 +931,7 @@ mod tests {
                     feed_record_test_playback(&mut demux, dvr_id, &first);
                     demux.stop_dvr_runtime(dvr_id).unwrap();
                 }
-                demux.push_ts_packet_from_origin(
+                let _ = demux.push_ts_packet_from_origin(
                     &exact_pes_ts(0x100, 0, true, false, &pes[..10]),
                     origin,
                 );
@@ -938,7 +941,7 @@ mod tests {
                     3 => demux.configure_dvr_runtime(dvr_id).unwrap(),
                     _ => {}
                 }
-                demux.push_ts_packet_from_origin(
+                let _ = demux.push_ts_packet_from_origin(
                     &exact_pes_ts(0x100, 1, false, false, &pes[10..]),
                     origin,
                 );
@@ -991,7 +994,7 @@ mod tests {
                     connect_raw_source_for_stop_test(&mut demux, sink - 10, sink, 0x100);
                 }
             }
-            demux.push_ts_packet_from_origin(&first, origin);
+            let _ = demux.push_ts_packet_from_origin(&first, origin);
             let stopped: Vec<_> = (0..branches)
                 .map(|i| if upstream { 80 + i } else { 90 + i })
                 .collect();
@@ -1061,7 +1064,7 @@ mod tests {
             )
             .unwrap();
         demux.start_filter_runtime(filter_id).unwrap();
-        demux.push_ts_packet_from_origin(
+        let _ = demux.push_ts_packet_from_origin(
             &pcr_packet(pid as u16, 0, 90_000),
             TsInputOrigin::frontend(1),
         );
@@ -1431,7 +1434,7 @@ mod tests {
         demux.start_dvr_runtime(56).unwrap();
 
         let first = raw_ts_packet(0x0100, 0, &[1, 2, 3, 4]);
-        demux.push_ts_packet_from_origin(&first, TsInputOrigin::frontend(1));
+        let _ = demux.push_ts_packet_from_origin(&first, TsInputOrigin::frontend(1));
         assert_eq!(
             demux.snapshot_filter_queue_bytes_for_test(54).unwrap(),
             first.to_vec()
@@ -1458,7 +1461,7 @@ mod tests {
         );
 
         let second = raw_ts_packet(0x0100, 1, &[5, 6, 7, 8]);
-        demux.push_ts_packet_from_origin(&second, TsInputOrigin::frontend(1));
+        let _ = demux.push_ts_packet_from_origin(&second, TsInputOrigin::frontend(1));
         assert_eq!(
             demux.snapshot_filter_queue_bytes_for_test(54).unwrap(),
             second.to_vec()
@@ -1478,7 +1481,7 @@ mod tests {
             FilterSource::DemuxInput
         );
         let third = raw_ts_packet(0x0100, 2, &[9, 10, 11, 12]);
-        demux.push_ts_packet_from_origin(&third, TsInputOrigin::frontend(1));
+        let _ = demux.push_ts_packet_from_origin(&third, TsInputOrigin::frontend(1));
         assert_eq!(
             demux.read_record_dvr_queue_bytes_for_test(56).unwrap(),
             third.to_vec()
@@ -5084,7 +5087,8 @@ mod tests {
             origin,
         );
         assert!(av_metadata(&reanchored, filter_id).is_some());
-        demux.push_ts_packet_from_origin(&discontinuity_packet_without_pcr(pid as u16, 3), origin);
+        let _ = demux
+            .push_ts_packet_from_origin(&discontinuity_packet_without_pcr(pid as u16, 3), origin);
         let after_discontinuity = demux.push_ts_packet_from_origin(
             &pes_start_packet(pid as u16, 3, &bounded_audio_pes(&frame, None)),
             origin,
@@ -5124,7 +5128,7 @@ mod tests {
         short_packet[4] = (payload_start - 5) as u8;
         short_packet[5] = 0;
         short_packet[payload_start..].copy_from_slice(&short);
-        demux.push_ts_packet_from_origin(&short_packet, origin);
+        let _ = demux.push_ts_packet_from_origin(&short_packet, origin);
         let report = demux.push_ts_packet_from_origin(
             &pes_start_packet(pid as u16, 2, &bounded_audio_pes(&frame, None)),
             origin,
@@ -5701,7 +5705,8 @@ mod tests {
             PipelineGeneratedEvent::PesPacketReady { filter_id: 22, .. }
         )));
         assert!(demux.read_filter_fmq_bytes_for_test(22).unwrap().is_empty());
-        demux.push_ts_packet_from_origin(&exact_pes_ts(0x100, 2, true, false, &pes), origin);
+        let _ =
+            demux.push_ts_packet_from_origin(&exact_pes_ts(0x100, 2, true, false, &pes), origin);
         assert_eq!(demux.read_filter_fmq_bytes_for_test(22).unwrap(), pes);
     }
 
@@ -8504,7 +8509,7 @@ mod tests {
         let mut written = Vec::new();
         for i in 0..capacity_packets {
             let ts = packet(i);
-            demux.push_ts_packet_from_origin(&ts, origin);
+            let _ = demux.push_ts_packet_from_origin(&ts, origin);
             written.extend_from_slice(&ts);
         }
         let missed = packet(capacity_packets);
@@ -11063,8 +11068,9 @@ mod tests {
                 first[3] |= prior << 6;
                 let mut foreign_first = raw_ts_packet(0x100, 4, &[1, 2, 3]);
                 foreign_first[3] |= (2 - prior) << 6;
-                current.push_ts_packet_from_origin(&first, TsInputOrigin::frontend(1));
-                other.push_ts_packet_from_origin(&foreign_first, TsInputOrigin::frontend(1));
+                let _ = current.push_ts_packet_from_origin(&first, TsInputOrigin::frontend(1));
+                let _ =
+                    other.push_ts_packet_from_origin(&foreign_first, TsInputOrigin::frontend(1));
                 let request = DemuxStreamBoundaryRequest::new(PipelineBoundaryReason::TuneStart);
                 let generation = current.generation();
                 let report = current
@@ -11393,7 +11399,7 @@ mod tests {
                         .unwrap();
                     demux.start_filter_runtime(id).unwrap();
                     let first = [&[0], &old[..split]].concat();
-                    demux.push_ts_packet_from_origin(
+                    let _ = demux.push_ts_packet_from_origin(
                         &exact_pes_ts(0x14, 0, true, false, &first),
                         origin,
                     );
@@ -12722,15 +12728,15 @@ mod tests {
                 connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x14);
             }
             let prefix_a = [&[0], &a[..5]].concat();
-            demux
+            let _ = demux
                 .push_ts_packet_from_origin(&exact_pes_ts(0x14, 0, true, false, &prefix_a), origin);
             demux.stop_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
-            demux
+            let _ = demux
                 .push_ts_packet_from_origin(&exact_pes_ts(0x15, 0, true, false, &prefix_a), origin);
             let complete = [&[0], b.as_slice()].concat();
             let resume_at_start = missed == 15;
             if missed != 0 {
-                demux.push_ts_packet_from_origin(
+                let _ = demux.push_ts_packet_from_origin(
                     &exact_pes_ts(0x14, 1, false, false, &a[5..]),
                     origin,
                 );
@@ -12738,7 +12744,7 @@ mod tests {
                     let last_partial = cc == missed && !resume_at_start;
                     let prefix_b = [&[0], &b[..5]].concat();
                     let bytes = if last_partial { &prefix_b } else { &complete };
-                    demux.push_ts_packet_from_origin(
+                    let _ = demux.push_ts_packet_from_origin(
                         &exact_pes_ts(0x14, cc & 0x0f, true, false, bytes),
                         origin,
                     );
@@ -12885,13 +12891,13 @@ mod tests {
                     .attach_dvr_filter(if separate_dvr { 76 } else { 75 }, 74)
                     .unwrap();
                 let prefix = exact_pes_ts(0x100, 0, false, false, &[0, 0]);
-                demux.push_ts_packet_from_origin(&prefix, origin);
+                let _ = demux.push_ts_packet_from_origin(&prefix, origin);
                 if stop_dvr {
                     demux.stop_dvr_runtime(75).unwrap();
                 } else {
                     demux.stop_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
                 }
-                demux.push_ts_packet_from_origin(
+                let _ = demux.push_ts_packet_from_origin(
                     &exact_pes_ts(0x101, 0, false, false, &[0x55]),
                     origin,
                 );
@@ -12901,7 +12907,7 @@ mod tests {
                     let bytes: &[u8] = if cc == missed { &[0x55, 0, 0] } else { &[0x55] };
                     let packet = exact_pes_ts(0x100, cc & 0x0f, false, false, bytes);
                     middle.push(packet);
-                    demux.push_ts_packet_from_origin(&packet, origin);
+                    let _ = demux.push_ts_packet_from_origin(&packet, origin);
                 }
                 if stop_dvr {
                     demux.start_dvr_runtime(75).unwrap();
@@ -13001,7 +13007,7 @@ mod tests {
                         let split = 16;
                         let first = exact_pes_ts(0x100, 0, true, false, &pes[..split]);
                         let last = exact_pes_ts(0x100, 1, false, false, &pes[split..]);
-                        demux.push_ts_packet_from_origin(&first, origin);
+                        let _ = demux.push_ts_packet_from_origin(&first, origin);
                         if stop_dvr {
                             demux.stop_dvr_runtime(75).unwrap();
                         } else {
@@ -13011,7 +13017,7 @@ mod tests {
                         if transport_error {
                             timing[1] |= 0x80;
                         }
-                        demux.push_ts_packet_from_origin(&timing, origin);
+                        let _ = demux.push_ts_packet_from_origin(&timing, origin);
                         if stop_dvr {
                             demux.start_dvr_runtime(75).unwrap();
                         } else {
@@ -13076,21 +13082,22 @@ mod tests {
                 }
             }
             let first = exact_pes_ts(0x100, 0, true, false, &a[..10]);
-            demux.push_ts_packet_from_origin(&first, origin);
+            let _ = demux.push_ts_packet_from_origin(&first, origin);
             demux.stop_filter_runtime(raw_stop.unwrap_or(73)).unwrap();
             // 無関係PIDと再送は取りこぼしではない。
-            demux.push_ts_packet_from_origin(&exact_pes_ts(0x101, 0, true, false, &a), origin);
-            demux.push_ts_packet_from_origin(&first, origin);
+            let _ =
+                demux.push_ts_packet_from_origin(&exact_pes_ts(0x101, 0, true, false, &a), origin);
+            let _ = demux.push_ts_packet_from_origin(&first, origin);
             let resume_at_start = missed == 15;
             if missed != 0 {
-                demux.push_ts_packet_from_origin(
+                let _ = demux.push_ts_packet_from_origin(
                     &exact_pes_ts(0x100, 1, false, false, &a[10..]),
                     origin,
                 );
                 for cc in 2..=missed {
                     let last_partial = cc == missed && !resume_at_start;
                     let bytes = if last_partial { &b[..10] } else { b.as_slice() };
-                    demux.push_ts_packet_from_origin(
+                    let _ = demux.push_ts_packet_from_origin(
                         &exact_pes_ts(0x100, cc & 0x0f, true, false, bytes),
                         origin,
                     );
@@ -13225,7 +13232,7 @@ mod tests {
             assert_eq!(av_descriptors(&anchor, 39).len(), 2);
             let incomplete = bounded_audio_pes(&two, Some(93_840));
             let partial_len = if has_payload { 14 + frame.len() } else { 14 };
-            demux.push_ts_packet_from_origin(
+            let _ = demux.push_ts_packet_from_origin(
                 &exact_pes_ts(0x101, 1, true, false, &incomplete[..partial_len]),
                 origin,
             );
@@ -13283,13 +13290,16 @@ mod tests {
         demux.start_filter_runtime(73).unwrap();
         let origin = TsInputOrigin::frontend(1);
         let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
-        demux.push_ts_packet_from_origin(&exact_pes_ts(0x100, 0, true, false, &pes[..5]), origin);
+        let _ = demux
+            .push_ts_packet_from_origin(&exact_pes_ts(0x100, 0, true, false, &pes[..5]), origin);
         demux.stop_filter_runtime(73).unwrap();
         demux.start_filter_runtime(73).unwrap();
-        demux.push_ts_packet_from_origin(&exact_pes_ts(0x100, 1, false, false, &pes[5..]), origin);
+        let _ = demux
+            .push_ts_packet_from_origin(&exact_pes_ts(0x100, 1, false, false, &pes[5..]), origin);
         assert_eq!(demux.read_filter_fmq_bytes_for_test(73).unwrap(), pes);
 
-        demux.push_ts_packet_from_origin(&exact_pes_ts(0x100, 2, true, false, &pes[..5]), origin);
+        let _ = demux
+            .push_ts_packet_from_origin(&exact_pes_ts(0x100, 2, true, false, &pes[..5]), origin);
         demux.flush_filter_runtime(73).unwrap();
         let tail = demux
             .push_ts_packet_from_origin(&exact_pes_ts(0x100, 3, false, false, &pes[5..]), origin);
@@ -13298,7 +13308,8 @@ mod tests {
             PipelineGeneratedEvent::PesPacketReady { filter_id: 73, .. }
         )));
         assert!(demux.read_filter_fmq_bytes_for_test(73).unwrap().is_empty());
-        demux.push_ts_packet_from_origin(&exact_pes_ts(0x100, 4, true, false, &pes), origin);
+        let _ =
+            demux.push_ts_packet_from_origin(&exact_pes_ts(0x100, 4, true, false, &pes), origin);
         assert_eq!(demux.read_filter_fmq_bytes_for_test(73).unwrap(), pes);
     }
 

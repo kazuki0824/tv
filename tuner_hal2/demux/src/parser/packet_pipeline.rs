@@ -533,7 +533,21 @@ pub enum PipelineInputKind {
     },
 }
 
+/// 通知の順序票を含む場合があるため、正常結果も配送・回収経路へ渡す。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::DemuxRuntime;
+/// fn discard(runtime: &mut DemuxRuntime) { runtime.take_ready_filter_callback_report().unwrap(); }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, ValidatedPacketIngressRequest};
+/// fn discard(runtime: &mut DemuxRuntime, req: ValidatedPacketIngressRequest<'_>) {
+///     runtime.push_validated_ts_packet_from_typed_request(req);
+/// }
+/// ```
 #[derive(Debug, Default, Eq, PartialEq)]
+#[must_use = "取得済み通知を含む報告は配送または回収する必要があります"]
 pub struct PipelineReport {
     pub accepted_packets: usize,
     pub dropped_packets: usize,
@@ -547,6 +561,12 @@ pub struct PipelineReport {
 }
 
 impl PipelineReport {
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// use maleicacid_tuner_hal2_demux::PipelineReport;
+    /// fn discard(report: &mut PipelineReport) { report.take_callback_orders(); }
+    /// ```
+    #[must_use = "取得した順序票は配送または回収する必要があります"]
     pub fn take_callback_orders(&mut self) -> Vec<crate::FilterCallbackOrder> {
         std::mem::take(&mut self.callback_orders)
     }
@@ -2643,7 +2663,7 @@ mod continuity_duplicate_tests {
         let mut changed = first;
         changed[20] ^= 0x01;
         let mut pipeline = PacketPipeline::default();
-        pipeline.push_ts_packet(
+        let _ = pipeline.push_ts_packet(
             &first,
             PipelineInputKind::Frontend {
                 frontend_generation: 7,
@@ -2731,7 +2751,7 @@ mod continuity_duplicate_tests {
     fn continuity_gap_diagnostic_carries_origin_generation() {
         let origin = crate::TsInputOrigin::playback_dvr(9, 11, 0);
         let mut pipeline = PacketPipeline::default();
-        pipeline.push_ts_packet(
+        let _ = pipeline.push_ts_packet(
             &payload_packet(0x0101, 0),
             PipelineInputKind::PlaybackDvr {
                 dvr_id: 9,
@@ -3259,7 +3279,7 @@ mod record_raw_passthrough_policy_tests {
         let mut changed = first;
         changed[20] ^= 0x01;
         let mut pipeline = PacketPipeline::default();
-        pipeline.push_ts_packet(
+        let _ = pipeline.push_ts_packet(
             &first,
             PipelineInputKind::Frontend {
                 frontend_generation: 1,
@@ -3540,7 +3560,7 @@ mod validated_packet_boundary_additional_tests {
     fn duplicate_packet_diagnostic_carries_validated_packet_pid() {
         let packet = payload_packet(0x0124, 2);
         let mut pipeline = PacketPipeline::default();
-        pipeline.push_ts_packet(
+        let _ = pipeline.push_ts_packet(
             &packet,
             PipelineInputKind::Frontend {
                 frontend_generation: 1,
@@ -3848,8 +3868,8 @@ mod pes_observation_tests {
         let next = packet(0x100, 4, true, &[0, 0]);
         let bad = packet(0x100, 5, false, &[2, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
         let mut pipeline = PacketPipeline::default();
-        feed(&mut pipeline, 1, &old, true);
-        feed(&mut pipeline, 1, &next, true);
+        let _ = feed(&mut pipeline, 1, &old, true);
+        let _ = feed(&mut pipeline, 1, &next, true);
         let report = feed(&mut pipeline, 1, &bad, true);
         let observed = boundary(&report).unwrap();
         assert_eq!(observed.start.unwrap().input.cc, 3);
@@ -3857,8 +3877,8 @@ mod pes_observation_tests {
         assert_eq!(observed.detected.input.cc, 5);
         for (generation, gap) in [(1, false), (1, true), (2, false)] {
             let mut pipeline = PacketPipeline::default();
-            feed(&mut pipeline, 1, &old, true);
-            feed(&mut pipeline, 1, &next, true);
+            let _ = feed(&mut pipeline, 1, &old, true);
+            let _ = feed(&mut pipeline, 1, &next, true);
             let mut reset = bad;
             if gap {
                 reset[3] = 0x36;

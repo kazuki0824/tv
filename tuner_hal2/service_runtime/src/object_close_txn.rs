@@ -3670,7 +3670,7 @@ mod tests {
                                 )
                         };
                         for i in 0..count {
-                            feed(0x100, (i & 15) as u8);
+                            let _ = feed(0x100, (i & 15) as u8);
                         }
                         let assert_states = |failed_expected| {
                             let guard = runtime.lock().unwrap();
