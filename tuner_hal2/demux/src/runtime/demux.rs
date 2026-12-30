@@ -1803,22 +1803,21 @@ impl DemuxRuntime {
         filter_id: i32,
     ) -> Result<ReleaseOnlyFilterAvRetention, DemuxRuntimeError> {
         self.close_filter_producer_gate(filter_id)?;
-        if !self.filter_av_backings.contains_key(&filter_id) {
+        let std::collections::btree_map::Entry::Occupied(entry) =
+            self.filter_av_backings.entry(filter_id)
+        else {
             return Ok(ReleaseOnlyFilterAvRetention::NotRetained);
-        }
+        };
         let gate = self
             .filter_producer_gates
             .get(&filter_id)
             .cloned()
             .ok_or(DemuxRuntimeError::av_backing_failure(filter_id))?;
-        Ok(self.filter_av_backings.remove(&filter_id).map_or(
-            ReleaseOnlyFilterAvRetention::NotRetained,
-            |backing| {
-                ReleaseOnlyFilterAvRetention::Retained(ReleaseOnlyFilterAvBacking {
-                    filter_id,
-                    gate,
-                    backing,
-                })
+        Ok(ReleaseOnlyFilterAvRetention::Retained(
+            ReleaseOnlyFilterAvBacking {
+                filter_id,
+                gate,
+                backing: entry.remove(),
             },
         ))
     }
@@ -7198,8 +7197,9 @@ mod record_output_boundary_tests {
                         let (orders, error) = if delayed {
                             match demux.take_ready_filter_callback_report() {
                                 Ok(mut report) => (report.take_callback_orders(), None),
-                                Err(mut failure) => {
-                                    (failure.report.take_callback_orders(), Some(failure.error))
+                                Err(failure) => {
+                                    let (error, mut report) = failure.into_parts();
+                                    (report.take_callback_orders(), Some(error))
                                 }
                             }
                         } else {
@@ -7501,6 +7501,13 @@ mod undelivered_av_tests {
             demux.take_filter_av_backing_for_release_only(20).unwrap(),
             ReleaseOnlyFilterAvRetention::NotRetained
         ));
+        // gateが失われてもまだ保持中のbackingは移管しない。
+        let gate = demux.filter_producer_gates.remove(&media_id).unwrap();
+        assert!(demux
+            .take_filter_av_backing_for_release_only(media_id)
+            .is_err());
+        assert!(demux.filter_av_backings.contains_key(&media_id));
+        demux.filter_producer_gates.insert(media_id, gate);
         let mut backing = demux
             .take_filter_av_backing_for_release_only(media_id)
             .unwrap()

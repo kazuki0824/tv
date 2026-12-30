@@ -451,8 +451,9 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
             )
             .map(|batch| assert!(batch.snapshots.is_empty()))
             .map_err(|failure| {
-                assert!(failure.snapshots.is_empty());
-                failure.error
+                let (error, snapshots) = failure.into_parts();
+                assert!(snapshots.is_empty());
+                error
             })
         },
         || {},

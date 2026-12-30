@@ -3226,9 +3226,26 @@ mod tests {
         )
         .unwrap()
         .runtime_entry;
-        runtime
-            .lock()
-            .unwrap()
+        let mut guard = runtime.lock().unwrap();
+        assert!(!guard.has_callback_registration(
+            AidlObjectKind::Dvr,
+            entry.object_id(),
+            entry.generation(),
+            AidlApi::DemuxOpenDvr
+        ));
+        assert!(guard
+            .commit_prepared_child_object(
+                entry.object_id(),
+                AidlObjectGeneration(entry.generation().0 + 1)
+            )
+            .is_err());
+        assert!(!guard.has_callback_registration(
+            AidlObjectKind::Dvr,
+            entry.object_id(),
+            entry.generation(),
+            AidlApi::DemuxOpenDvr
+        ));
+        guard
             .commit_prepared_child_object(entry.object_id(), entry.generation())
             .unwrap();
         entry
@@ -3274,9 +3291,26 @@ mod tests {
         )
         .unwrap()
         .runtime_entry;
-        runtime
-            .lock()
-            .unwrap()
+        let mut guard = runtime.lock().unwrap();
+        assert!(!guard.has_callback_registration(
+            AidlObjectKind::Filter,
+            entry.object_id(),
+            entry.generation(),
+            AidlApi::DemuxOpenFilter
+        ));
+        assert!(guard
+            .commit_prepared_child_object(
+                entry.object_id(),
+                AidlObjectGeneration(entry.generation().0 + 1)
+            )
+            .is_err());
+        assert!(!guard.has_callback_registration(
+            AidlObjectKind::Filter,
+            entry.object_id(),
+            entry.generation(),
+            AidlApi::DemuxOpenFilter
+        ));
+        guard
             .commit_prepared_child_object(entry.object_id(), entry.generation())
             .unwrap();
         entry
@@ -3355,6 +3389,96 @@ mod tests {
                 .lifecycle,
             crate::RuntimeObjectLifecycle::Closed
         );
+    }
+
+    #[test]
+    fn public_child_commit_registers_callbacks_and_close_clears_only_its_owner() {
+        use crate::boot::{
+            CallbackArtifactCleanupResult, CallbackDeliveryFailurePhase,
+            CallbackDeliveryFailureReport,
+        };
+        use maleicacid_tuner_hal2_demux::FilterOpenType;
+        use std::sync::{Arc, Mutex};
+
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let parent = open_demux_for_close_test(&runtime);
+        let filter = open_filter_for_close_test(&runtime, &parent, FilterOpenType::TsSection, 4096);
+        let dvr = open_record_dvr_for_close_test(&runtime, &parent, 188);
+        let mut guard = runtime.lock().unwrap();
+        let registered = |runtime: &TunerServiceRuntime, entry: &RuntimeObjectEntry, api| {
+            runtime.has_callback_registration(
+                entry.object_kind(),
+                entry.object_id(),
+                entry.generation(),
+                api,
+            )
+        };
+        assert!(registered(&guard, &filter, AidlApi::DemuxOpenFilter));
+        assert!(registered(&guard, &dvr, AidlApi::DemuxOpenDvr));
+        assert!(!registered(&guard, &filter, AidlApi::DemuxOpenDvr));
+        let primary = HalError::callback_failed("filter wake", "wake failure");
+        assert_eq!(
+            guard.finish_callback_delivery_failure_use_case(CallbackDeliveryFailureReport::filter(
+                filter.object_id(),
+                filter.generation(),
+                CallbackDeliveryFailurePhase::RuntimePolicySkip,
+                primary.clone(),
+            )),
+            Err(primary)
+        );
+        assert_eq!(guard.filter_callback_delivery_diagnostics().len(), 1);
+        for (entry, api, method) in [
+            (
+                &filter,
+                AidlApi::DemuxOpenFilter,
+                AidlMethodCall::FilterClose,
+            ),
+            (&dvr, AidlApi::DemuxOpenDvr, AidlMethodCall::DvrClose),
+        ] {
+            assert!(guard
+                .commit_prepared_child_object(entry.object_id(), entry.generation())
+                .is_err());
+            let mut attempt = close_object_use_case(
+                &mut guard,
+                entry.object_id(),
+                entry.generation(),
+                entry.object_kind(),
+                method,
+            )
+            .unwrap()
+            .begin_cleanup_attempt(&mut guard)
+            .unwrap();
+            let index = attempt
+                .artifact_cleanup_commands
+                .iter()
+                .position(|command| {
+                    command.kind == ObjectCloseArtifactCleanupKind::OwnerCallbackRegistration
+                })
+                .unwrap();
+            let fence = ObjectCleanupExecutionFence {
+                owner: attempt.completion.owner.clone(),
+                object_id: attempt.completion.object_id,
+                generation: attempt.completion.generation,
+                close_attempt: Some(attempt.completion.key),
+            };
+            let command = ObjectArtifactCleanupCommand::from_close(
+                attempt.artifact_cleanup_commands.remove(index),
+                fence,
+            );
+            guard
+                .finish_object_close_callback_cleanup_outcome(
+                    command,
+                    Ok(CallbackArtifactCleanupResult::Cleared),
+                )
+                .unwrap();
+            assert!(!registered(&guard, entry, api));
+            unregister_public_runtime_entries_for_close(&mut guard, &attempt.cascade_entries)
+                .unwrap();
+            finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
+            if entry.object_kind() == AidlObjectKind::Filter {
+                assert!(registered(&guard, &dvr, AidlApi::DemuxOpenDvr));
+            }
+        }
     }
 
     #[test]

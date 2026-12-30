@@ -347,11 +347,36 @@ pub struct FilterCallbackBatch {
 ///     TunerServiceRuntime::consume_playback_dvr_for_object(runtime, AidlObjectId(1), AidlObjectGeneration(1)).unwrap_err();
 /// }
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// fn discard(runtime: &mut TunerServiceRuntime) {
+///     let _result = runtime.poll_filter_delay_delivery().map_err(|failure| failure.error);
+/// }
+/// ```
+/// ```compile_fail,E0616
+/// use std::sync::{Arc, Mutex};
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// use maleicacid_tuner_hal2_domain_request::{AidlObjectId, AidlObjectGeneration};
+/// fn discard(runtime: &Arc<Mutex<TunerServiceRuntime>>) {
+///     let _result = TunerServiceRuntime::consume_playback_dvr_for_object(runtime, AidlObjectId(1), AidlObjectGeneration(1))
+///         .map_err(|failure| failure.error);
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "失敗結果に含まれる取得済み通知を配送または回収する必要があります"]
 pub struct FilterCallbackBatchFailure {
-    pub error: HalError,
-    pub snapshots: Vec<FilterEventDeliverySnapshot>,
+    error: HalError,
+    snapshots: Vec<FilterEventDeliverySnapshot>,
+}
+
+impl FilterCallbackBatchFailure {
+    pub fn error(&self) -> &HalError {
+        &self.error
+    }
+
+    pub fn into_parts(self) -> (HalError, Vec<FilterEventDeliverySnapshot>) {
+        (self.error, self.snapshots)
+    }
 }
 
 /// 保留移管の発行元違いでは、呼出し元が正しいownerで回収できるよう未消費の票を返す。
@@ -8919,9 +8944,30 @@ impl TunerServiceRuntime {
                 "root object cannot be committed by child open",
             ));
         }
-        self.object_table
+        let entry = self
+            .object_table
             .commit_prepared(object_id, generation)
-            .map_err(object_table_error_to_hal)
+            .map_err(object_table_error_to_hal)?;
+        // Binder artifactのstage成功後だけ呼ばれる公開確定点。同じruntime lock内で
+        // callback登録を確定し、失敗したprepared openには登録を残さない。
+        let registration_api = match entry.object_kind() {
+            AidlObjectKind::Filter => Some(AidlApi::DemuxOpenFilter),
+            AidlObjectKind::Dvr => Some(AidlApi::DemuxOpenDvr),
+            _ => None,
+        };
+        if let Some(api) = registration_api {
+            let prepared = crate::callback_registry::CallbackRegistrationUseCase::prepare(
+                entry.object_kind(),
+                object_id,
+                generation,
+                api,
+            );
+            crate::callback_registry::CallbackRegistrationUseCase::commit(
+                &mut self.callback_registry,
+                prepared,
+            );
+        }
+        Ok(entry)
     }
 
     pub(crate) fn record_child_open_rollback_diagnostic(

@@ -272,10 +272,8 @@ fn run_filter_delay_delivery(
         };
         let (snapshots, deadline) = match polled {
             Ok(batch) => (batch.snapshots, batch.next_deadline),
-            Err(maleicacid_tuner_hal2_service_runtime::FilterCallbackBatchFailure {
-                error,
-                snapshots,
-            }) => {
+            Err(failure) => {
+                let (error, snapshots) = failure.into_parts();
                 // 抽出失敗でも既に取得済みの正常な票を既存配送経路へ渡す。
                 return fail_after_cleanup(
                     "filter delay extraction and committed callback delivery failed",
@@ -1144,22 +1142,6 @@ mod tests {
                             filter.generation(),
                         );
                         assert!(context.filter_callback_for_owner(handle).unwrap().is_some());
-                        {
-                            let mut guard = runtime.lock().unwrap();
-                            let outcome = guard
-                                .record_callback_artifact_after_owner_ready_use_case(
-                                    AidlObjectKind::Filter,
-                                    handle.object_id(),
-                                    handle.generation(),
-                                    AidlApi::DemuxOpenFilter,
-                                    Ok(()),
-                                );
-                            guard
-                                .finish_callback_registration_after_artifact_result_use_case(
-                                    outcome, None,
-                                )
-                                .unwrap();
-                        }
 
                         if let Some(error) = prior.clone() {
                             assert_eq!(

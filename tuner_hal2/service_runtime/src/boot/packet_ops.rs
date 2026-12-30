@@ -200,7 +200,8 @@ impl TunerServiceRuntime {
                         reports.push(report);
                     }
                 }
-                Err(maleicacid_tuner_hal2_demux::FilterDelayReportFailure { error, report }) => {
+                Err(failure) => {
+                    let (error, report) = failure.into_parts();
                     failures.push_error(demux_runtime_error_to_hal(error));
                     if report.has_callback_orders() {
                         reports.push(*report);

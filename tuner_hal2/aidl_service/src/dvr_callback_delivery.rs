@@ -17,7 +17,7 @@ use maleicacid_tuner_hal2_service_runtime::{
     ClassifiedWorkerTerminalResult, DvrNotifierStart, DvrNotifierWorker,
     DvrPostCommitNotificationDiagnosticRecord, DvrPostCommitNotificationFailureKind,
     DvrPostCommitNotificationPhase, DvrStatusNotifierCleanupDiagnosticRecord,
-    DvrStatusPollSnapshot, FilterCallbackBatchFailure, ObjectArtifactCleanupCommand, ObjectCloseCleanupFailure,
+    DvrStatusPollSnapshot, ObjectArtifactCleanupCommand, ObjectCloseCleanupFailure,
     TunerServiceRuntime, WorkerBodyCompletionObservation, WorkerFailureClassifier,
     WorkerReaperRelease, WorkerRuntime, WorkerRuntimeOwnerFailure, WorkerRuntimeSupervisor,
     WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
@@ -372,7 +372,10 @@ fn consume_playback_dvr_once(
         handle.generation(),
     ) {
         Ok(batch) => (batch.snapshots, Ok(())),
-        Err(FilterCallbackBatchFailure { error, snapshots }) => (snapshots, Err(error)),
+        Err(failure) => {
+            let (error, snapshots) = failure.into_parts();
+            (snapshots, Err(error))
+        }
     };
     wake_and_dispatch_playback_filter_events(
         consume_result,
@@ -1487,23 +1490,6 @@ pub(crate) mod tests {
 
     fn new_test_callback(state: Arc<CallbackState>) -> Strong<dyn IDvrCallback> {
         BnDvrCallback::new_binder(TestDvrCallback { state }, BinderFeatures::default())
-    }
-
-    fn record_dvr_callback_registration_for_test(
-        runtime: &SharedTunerRuntime,
-        handle: AidlObjectHandle,
-    ) {
-        let mut guard = runtime.lock().unwrap();
-        let outcome = guard.record_callback_artifact_after_owner_ready_use_case(
-            AidlObjectKind::Dvr,
-            handle.object_id(),
-            handle.generation(),
-            AidlApi::DemuxOpenDvr,
-            Ok(()),
-        );
-        guard
-            .finish_callback_registration_after_artifact_result_use_case(outcome, None)
-            .unwrap();
     }
 
     fn open_dvr_for_test(
@@ -3378,13 +3364,12 @@ pub(crate) mod tests {
     fn old_dvr_worker_after_quarantine_cannot_consume_or_deliver_callback() {
         // 本番のPlayback消費・IDvrCallback配送入口を通す。
         // 通常の隔離前にはcallbackが配送可能であることも確認する。
-        let (context, runtime, handle) = build_started_playback_dvr_context();
+        let (context, _runtime, handle) = build_started_playback_dvr_context();
         let state = Arc::new(CallbackState::default());
         let callback = new_test_callback(Arc::clone(&state));
         context
             .retain_dvr_callback_for_test(handle, &callback)
             .expect("DVR callback登録");
-        record_dvr_callback_registration_for_test(&runtime, handle);
         deliver_started_dvr_status(&context, handle).expect("隔離前の通知成功");
         assert_eq!(
             state.playback_statuses.lock().unwrap().as_slice(),
@@ -3434,7 +3419,6 @@ pub(crate) mod tests {
         context
             .retain_dvr_callback_for_test(handle, &callback)
             .unwrap();
-        record_dvr_callback_registration_for_test(&runtime, handle);
 
         deliver_started_dvr_status(&context, handle).unwrap();
 
@@ -3461,7 +3445,6 @@ pub(crate) mod tests {
         context
             .retain_dvr_callback_for_test(handle, &callback)
             .unwrap();
-        record_dvr_callback_registration_for_test(&runtime, handle);
 
         assert!(deliver_started_dvr_status(&context, handle).is_err());
 

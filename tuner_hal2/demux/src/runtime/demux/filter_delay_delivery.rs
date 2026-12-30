@@ -8,11 +8,27 @@ use maleicacid_tuner_hal2_common::FirstErrorCollector;
 /// use maleicacid_tuner_hal2_demux::DemuxRuntime;
 /// fn discard(demux: &mut DemuxRuntime) { demux.take_ready_filter_callback_report().unwrap_err(); }
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_demux::DemuxRuntime;
+/// fn discard(demux: &mut DemuxRuntime) {
+///     let _result = demux.take_ready_filter_callback_report().map_err(|failure| failure.error);
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "失敗結果に含まれる取得済み通知を配送または回収する必要があります"]
 pub struct FilterDelayReportFailure {
-    pub error: DemuxRuntimeError,
-    pub report: Box<PipelineReport>,
+    error: DemuxRuntimeError,
+    report: Box<PipelineReport>,
+}
+
+impl FilterDelayReportFailure {
+    pub fn error(&self) -> &DemuxRuntimeError {
+        &self.error
+    }
+
+    pub fn into_parts(self) -> (DemuxRuntimeError, Box<PipelineReport>) {
+        (self.error, self.report)
+    }
 }
 
 impl DemuxRuntime {
@@ -272,8 +288,10 @@ mod tests {
                             }
                             Fault::Projection => gate.exhaust_callback_orders_after_for_test(0),
                         }
-                        let FilterDelayReportFailure { error, mut report } =
-                            demux.take_ready_filter_callback_report().unwrap_err();
+                        let (error, mut report) = demux
+                            .take_ready_filter_callback_report()
+                            .unwrap_err()
+                            .into_parts();
                         assert_eq!(error.id, Some(fail_id));
                         let mut orders = report.take_callback_orders();
                         let healthy_lengths =
