@@ -184,7 +184,7 @@ impl TunerServiceRuntime {
         &mut self,
     ) -> Result<FilterCallbackBatch, FilterCallbackBatchFailure> {
         let demux_ids = self.registry.demux_ids();
-        let mut reports = Vec::new();
+        let mut orders = Vec::new();
         let mut failures = FirstErrorCollector::new();
         for demux_id in &demux_ids {
             let Some(demux_runtime) = self.registry.demux_runtime_mut(*demux_id) else {
@@ -195,28 +195,22 @@ impl TunerServiceRuntime {
                 continue;
             };
             match demux_runtime.take_ready_filter_callback_report() {
-                Ok(report) => {
-                    if report.has_callback_orders() {
-                        reports.push(report);
-                    }
-                }
+                Ok(mut report) => orders.extend(report.take_callback_orders()),
                 Err(failure) => {
-                    let (error, report) = failure.into_parts();
+                    let (error, mut report) = failure.into_parts();
                     failures.push_error(demux_runtime_error_to_hal(error));
-                    if report.has_callback_orders() {
-                        reports.push(*report);
-                    }
+                    orders.extend(report.take_callback_orders());
                 }
             }
         }
-        let mut snapshots =
-            match self.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new()) {
-                Ok(snapshots) => snapshots,
-                Err(FilterCallbackBatchFailure { error, snapshots }) => {
-                    failures.push_error(error);
-                    snapshots
-                }
-            };
+        let mut snapshots = match self.filter_order_delivery_snapshots(orders, &mut BTreeSet::new())
+        {
+            Ok(snapshots) => snapshots,
+            Err(FilterCallbackBatchFailure { error, snapshots }) => {
+                failures.push_error(error);
+                snapshots
+            }
+        };
         FilterEventDeliverySnapshot::order_delivery_batch(&mut snapshots);
         let next_deadline = demux_ids
             .into_iter()

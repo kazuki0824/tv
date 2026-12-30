@@ -1417,12 +1417,22 @@ impl TunerServiceRuntime {
         reports: &mut [PipelineReport],
         start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, u64, i32)>,
     ) -> Result<Vec<FilterEventDeliverySnapshot>, FilterCallbackBatchFailure> {
+        self.filter_order_delivery_snapshots(
+            reports
+                .iter_mut()
+                .flat_map(PipelineReport::take_callback_orders),
+            start_id_snapshot_emitted,
+        )
+    }
+
+    fn filter_order_delivery_snapshots(
+        &mut self,
+        orders: impl IntoIterator<Item = maleicacid_tuner_hal2_demux::FilterCallbackOrder>,
+        start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, u64, i32)>,
+    ) -> Result<Vec<FilterEventDeliverySnapshot>, FilterCallbackBatchFailure> {
         let mut snapshots = Vec::new();
         let mut failures = FirstErrorCollector::new();
-        for order in reports
-            .iter_mut()
-            .flat_map(PipelineReport::take_callback_orders)
-        {
+        for order in orders {
             failures.push_result(self.project_filter_delivery_snapshot(
                 order,
                 start_id_snapshot_emitted,
@@ -1570,7 +1580,7 @@ impl TunerServiceRuntime {
             }
             Err(failure) => {
                 // gate異常または移管revision枯渇は配送不能として報告する。後続も遮断される。
-                let (error, _order) = *failure;
+                let (error, _order) = failure.into_parts();
                 Err(demux_runtime_error_to_hal(error))
             }
         }
@@ -1802,7 +1812,7 @@ impl TunerServiceRuntime {
                 (order, None)
             }
             Err(failure) => {
-                let (error, order) = *failure;
+                let (error, order) = failure.into_parts();
                 (order, Some(demux_runtime_error_to_hal(error)))
             }
         };

@@ -1,6 +1,48 @@
 use super::{DemuxRuntime, DemuxRuntimeError};
-use crate::packet_pipeline::{PipelineOpenKind, PipelineReport};
+use crate::packet_pipeline::{PipelineGeneratedEvent, PipelineOpenKind};
+use crate::FilterCallbackOrder;
 use maleicacid_tuner_hal2_common::FirstErrorCollector;
+
+/// 保留から取得した配送票と、借用でのみ参照できる観測結果。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::DemuxRuntime;
+/// fn discard(runtime: &mut DemuxRuntime) { runtime.take_ready_filter_callback_report().unwrap(); }
+/// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_demux::DemuxRuntime;
+/// fn discard(demux: &mut DemuxRuntime) {
+///     let _result = demux.take_ready_filter_callback_report().map(|r| r.generated_events);
+/// }
+/// ```
+/// ```compile_fail,E0515
+/// use maleicacid_tuner_hal2_demux::DemuxRuntime;
+/// fn discard(demux: &mut DemuxRuntime) {
+///     let _result = demux.take_ready_filter_callback_report().map(|r| r.generated_events());
+/// }
+/// ```
+#[derive(Debug, Default)]
+#[must_use = "取得済み通知を配送または回収する必要があります"]
+pub struct FilterDelayReport {
+    generated_events: Vec<PipelineGeneratedEvent>,
+    callback_orders: Vec<FilterCallbackOrder>,
+}
+
+impl FilterDelayReport {
+    pub fn generated_events(&self) -> &[PipelineGeneratedEvent] {
+        &self.generated_events
+    }
+
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// use maleicacid_tuner_hal2_demux::FilterDelayReport;
+    /// fn discard(report: &mut FilterDelayReport) { report.take_callback_orders(); }
+    /// ```
+    #[must_use = "取得した順序票は配送または回収する必要があります"]
+    pub fn take_callback_orders(&mut self) -> Vec<FilterCallbackOrder> {
+        std::mem::take(&mut self.callback_orders)
+    }
+}
 
 /// 取得済みの正常な通知を含む失敗結果。通知は通常の配送経路で処理する。
 /// ```compile_fail
@@ -25,7 +67,7 @@ use maleicacid_tuner_hal2_common::FirstErrorCollector;
 #[must_use = "失敗結果に含まれる取得済み通知を配送または回収する必要があります"]
 pub struct FilterDelayReportFailure {
     error: DemuxRuntimeError,
-    report: Box<PipelineReport>,
+    report: Box<FilterDelayReport>,
 }
 
 impl FilterDelayReportFailure {
@@ -33,7 +75,7 @@ impl FilterDelayReportFailure {
         &self.error
     }
 
-    pub fn into_parts(self) -> (DemuxRuntimeError, Box<PipelineReport>) {
+    pub fn into_parts(self) -> (DemuxRuntimeError, Box<FilterDelayReport>) {
         (self.error, self.report)
     }
 }
@@ -41,8 +83,8 @@ impl FilterDelayReportFailure {
 impl DemuxRuntime {
     pub fn take_ready_filter_callback_report(
         &mut self,
-    ) -> Result<PipelineReport, FilterDelayReportFailure> {
-        let mut report = PipelineReport::default();
+    ) -> Result<FilterDelayReport, FilterDelayReportFailure> {
+        let mut report = FilterDelayReport::default();
         let mut failures = FirstErrorCollector::new();
         // 各gateは独立する。後続の失敗で既に取得済みの正常な票を捨てない。
         for id in self.ready_deferred_filter_ids() {
@@ -162,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn delayed_poll_returns_healthy_fmq_notifications_despite_other_gate_failure() {
+    fn delayed_poll_preserves_fmq_notifications_with_or_without_other_gate_failure() {
         use crate::{
             FilterCallbackEvent, FilterCallbackOrderPlan, FilterConfig, FilterConfigKind,
             FilterRuntimeConfigureRequest, FilterRuntimeRegistrationRequest, OpenFilterRequest,
@@ -170,6 +212,7 @@ mod tests {
         };
         #[derive(Clone, Copy, Debug)]
         enum Fault {
+            None,
             DeferredClosed,
             DeferredPoisoned,
             TimedClosed,
@@ -223,6 +266,7 @@ mod tests {
             for fail_id in [1, 2] {
                 let healthy = 3 - fail_id;
                 for fault in [
+                    Fault::None,
                     Fault::DeferredClosed,
                     Fault::DeferredPoisoned,
                     Fault::TimedClosed,
@@ -231,8 +275,10 @@ mod tests {
                 ] {
                     for boundary in [Boundary::Continue, Boundary::Flush, Boundary::Close] {
                         let mut demux = DemuxRuntime::new(1, 1);
-                        let deferred =
-                            matches!(fault, Fault::DeferredClosed | Fault::DeferredPoisoned);
+                        let deferred = matches!(
+                            fault,
+                            Fault::None | Fault::DeferredClosed | Fault::DeferredPoisoned
+                        );
                         for id in [1, 2] {
                             demux
                                 .register_filter_from_typed_request(
@@ -287,6 +333,7 @@ mod tests {
                         }
                         let gate = demux.filter_producer_gates.get(&fail_id).unwrap();
                         match fault {
+                            Fault::None => {}
                             Fault::DeferredClosed | Fault::TimedClosed => {
                                 gate.close().unwrap();
                             }
@@ -295,11 +342,20 @@ mod tests {
                             }
                             Fault::Projection => gate.exhaust_callback_orders_after_for_test(0),
                         }
-                        let (error, mut report) = demux
-                            .take_ready_filter_callback_report()
-                            .unwrap_err()
-                            .into_parts();
-                        assert_eq!(error.id, Some(fail_id));
+                        let mut report = match demux.take_ready_filter_callback_report() {
+                            Ok(report) => {
+                                assert!(matches!(fault, Fault::None));
+                                assert!(report.generated_events().is_empty());
+                                report
+                            }
+                            Err(failure) => {
+                                assert!(!matches!(fault, Fault::None));
+                                assert_eq!(failure.error().id, Some(fail_id));
+                                let (error, report) = failure.into_parts();
+                                assert_eq!(error.id, Some(fail_id));
+                                *report
+                            }
+                        };
                         let mut orders = report.take_callback_orders();
                         let healthy_lengths =
                             |orders: &[crate::FilterCallbackOrder]| -> Vec<usize> {
@@ -328,39 +384,66 @@ mod tests {
                             }
                             Boundary::Continue => {}
                         }
-                        for order in orders.iter().filter(|order| order.filter_id() == healthy) {
+                        let deliver = |demux: &mut DemuxRuntime, order: &FilterCallbackOrder| {
+                            let mut permit = demux
+                                .filter_callback_admission(order)
+                                .unwrap()
+                                .unwrap()
+                                .acquire()
+                                .unwrap()
+                                .unwrap();
+                            assert!(demux
+                                .begin_callback_delivery_call(
+                                    order.filter_id(),
+                                    &mut permit,
+                                    &[order]
+                                )
+                                .unwrap());
+                            demux
+                                .commit_callback_delivery(order.filter_id(), permit)
+                                .unwrap();
+                        };
+                        for order in orders.iter().filter(|order| {
+                            order.filter_id() == healthy || matches!(fault, Fault::None)
+                        }) {
                             let plan = demux.plan_filter_callback_order(order).unwrap();
-                            if matches!(boundary, Boundary::Continue) {
+                            if matches!(boundary, Boundary::Continue)
+                                || order.filter_id() != healthy
+                            {
                                 assert!(matches!(plan, FilterCallbackOrderPlan::Ready));
-                                let mut permit = demux
-                                    .filter_callback_admission(order)
-                                    .unwrap()
-                                    .unwrap()
-                                    .acquire()
-                                    .unwrap()
-                                    .unwrap();
-                                assert!(demux
-                                    .begin_callback_delivery_call(healthy, &mut permit, &[order])
-                                    .unwrap());
-                                demux.commit_callback_delivery(healthy, permit).unwrap();
+                                deliver(&mut demux, order);
                             } else {
                                 assert!(matches!(plan, FilterCallbackOrderPlan::Stale));
                             }
                         }
                         if matches!(boundary, Boundary::Continue) {
                             // 障害を注入したFilterを隔離した後も、先行byteを失わず後続入力を配送する。
-                            demux.filters.get_mut(&fail_id).unwrap().mark_failed();
+                            if !matches!(fault, Fault::None) {
+                                demux.filters.get_mut(&fail_id).unwrap().mark_failed();
+                            }
                             let (b, b_bytes) = data(true);
                             let mut next =
                                 demux.push_ts_packet_from_origin(&b, TsInputOrigin::frontend(1));
                             let mut next_orders = next.take_callback_orders();
                             assert_eq!(healthy_lengths(&next_orders), [b_bytes.len()]);
+                            if matches!(fault, Fault::None) {
+                                for order in &next_orders {
+                                    deliver(&mut demux, order);
+                                }
+                            }
                             orders.append(&mut next_orders);
                             assert_eq!(healthy_lengths(&orders), [a_bytes.len(), b_bytes.len()]);
                             assert_eq!(
                                 demux.read_filter_fmq_bytes_for_test(healthy).unwrap(),
                                 [a_bytes, b_bytes].concat()
                             );
+                            if matches!(fault, Fault::None) {
+                                assert!(demux
+                                    .take_ready_filter_callback_report()
+                                    .unwrap()
+                                    .take_callback_orders()
+                                    .is_empty());
+                            }
                         }
                     }
                 }

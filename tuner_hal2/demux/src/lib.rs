@@ -87,12 +87,13 @@ pub use runtime::{
     DvrRuntimeConfigureRequest, DvrRuntimeOperationRequest, DvrRuntimeRegistrationRequest,
     DvrRuntimeSnapshot, DvrRuntimeState, DvrStatusEvent, DvrStatusIntervalRuntimeRequest,
     DvrStatusReportingRequest, FilterAvHandleReleaseRequest, FilterAvStreamTypeRuntimeRequest,
-    FilterCallbackAdmission, FilterCallbackCompletionRejection, FilterCallbackDeferOutcome,
-    FilterCallbackEvent, FilterCallbackOrder, FilterCallbackOrderPlan, FilterCallbackPermit,
-    FilterCallbackStart, FilterConfigureOutcome, FilterConfigureReport, FilterConfigureStep,
-    FilterDelayHintRuntimeRequest, FilterDelayReportFailure, FilterRuntimeConfigureRequest,
-    FilterRuntimeOperationKind, FilterRuntimeOperationOutcome, FilterRuntimeOperationReport,
-    FilterRuntimeOperationRequest, FilterRuntimeOperationSkipReason, FilterRuntimeOperationStep,
+    FilterCallbackAdmission, FilterCallbackCompletionRejection, FilterCallbackDeferFailure,
+    FilterCallbackDeferOutcome, FilterCallbackEvent, FilterCallbackOrder, FilterCallbackOrderPlan,
+    FilterCallbackPermit, FilterCallbackStart, FilterConfigureOutcome, FilterConfigureReport,
+    FilterConfigureStep, FilterDelayHintRuntimeRequest, FilterDelayReport,
+    FilterDelayReportFailure, FilterRuntimeConfigureRequest, FilterRuntimeOperationKind,
+    FilterRuntimeOperationOutcome, FilterRuntimeOperationReport, FilterRuntimeOperationRequest,
+    FilterRuntimeOperationSkipReason, FilterRuntimeOperationStep,
     FilterRuntimeOperationStepOutcome, FilterRuntimeRegistrationRequest, FilterRuntimeSnapshot,
     FilterRuntimeState, FilterSourceConnectRequest, FilterSourceDisconnectRequest,
     FilterStatusEvent, PlaybackConsumeReport, PlaybackFlushDiagnostic, PlaybackQueueReadTxn,
@@ -9462,7 +9463,7 @@ mod tests {
     }
 
     fn take_record_index_callback_positions_for_test(
-        report: &mut PipelineReport,
+        report: &mut FilterDelayReport,
     ) -> Vec<(i32, i64, i64)> {
         report
             .take_callback_orders()
@@ -9718,8 +9719,8 @@ mod tests {
                     let callback_indexes =
                         take_record_index_callback_positions_for_test(&mut report);
                     let indexes: Vec<_> = report
-                        .generated_events
-                        .into_iter()
+                        .generated_events()
+                        .iter()
                         .filter_map(|event| match event {
                             PipelineGeneratedEvent::RecordIndex {
                                 filter_id: 74,
@@ -9922,11 +9923,11 @@ mod tests {
                     let callback_indexes =
                         take_record_index_callback_positions_for_test(&mut report);
                     let indexes: Vec<_> = report
-                        .generated_events
-                        .into_iter()
+                        .generated_events()
+                        .iter()
                         .filter_map(|event| match event {
                             PipelineGeneratedEvent::RecordIndex { filter_id, data } => {
-                                Some((filter_id, data.byte_number, data.pts))
+                                Some((*filter_id, data.byte_number, data.pts))
                             }
                             _ => None,
                         })
@@ -10312,9 +10313,9 @@ mod tests {
                 .unwrap();
             let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
             let first = record_output_test_ts(4, &pes, None);
-            let sibling_indices = |events: Vec<PipelineGeneratedEvent>| -> Vec<_> {
+            let sibling_indices = |events: &[PipelineGeneratedEvent]| -> Vec<_> {
                 events
-                    .into_iter()
+                    .iter()
                     .filter_map(|event| match event {
                         PipelineGeneratedEvent::RecordIndex {
                             filter_id: 76,
@@ -10324,7 +10325,7 @@ mod tests {
                     })
                     .collect()
             };
-            assert!(sibling_indices(feed_test_input(&mut demux, None, &first)).is_empty());
+            assert!(sibling_indices(&feed_test_input(&mut demux, None, &first)).is_empty());
             demux.close_filter_producer_gate_for_test(74);
             demux.stop_dvr_runtime(75).unwrap();
             let result = if remove {
@@ -10350,7 +10351,7 @@ mod tests {
                     .unwrap();
                 let mut report = demux.take_ready_filter_callback_report().unwrap();
                 assert!(take_record_index_callback_positions_for_test(&mut report).is_empty());
-                assert!(sibling_indices(report.generated_events).is_empty());
+                assert!(sibling_indices(report.generated_events()).is_empty());
                 demux
                     .remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(75))
                     .unwrap();
@@ -10360,10 +10361,10 @@ mod tests {
             demux.flush_dvr_runtime(75).unwrap();
             demux.start_dvr_runtime(75).unwrap();
             let next = record_output_test_ts(5, &pes, None);
-            assert!(sibling_indices(feed_test_input(&mut demux, None, &next)).is_empty());
+            assert!(sibling_indices(&feed_test_input(&mut demux, None, &next)).is_empty());
             let third = record_output_test_ts(6, &pes, None);
             assert_eq!(
-                sibling_indices(feed_test_input(&mut demux, None, &third)),
+                sibling_indices(&feed_test_input(&mut demux, None, &third)),
                 [188, 376]
             );
             assert_eq!(

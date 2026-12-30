@@ -583,16 +583,44 @@ fn finish_record_delay(demux: &mut DemuxRuntime) -> Vec<TsRecordEventData> {
                 + std::time::Duration::from_millis(1),
         );
     }
-    demux
-        .take_ready_filter_callback_report()
-        .unwrap()
-        .generated_events
-        .into_iter()
+    let mut report = demux.take_ready_filter_callback_report().unwrap();
+    let indexes: Vec<_> = report
+        .generated_events()
+        .iter()
         .filter_map(|event| match event {
-            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data } => Some(data),
+            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data } => Some(data.clone()),
             _ => None,
         })
-        .collect()
+        .collect();
+    let orders = report.take_callback_orders();
+    let callback_indexes: Vec<_> = orders
+        .iter()
+        .filter_map(|order| match order.event() {
+            maleicacid_tuner_hal2_demux::FilterCallbackEvent::RecordIndex(data)
+                if order.filter_id() == 1 =>
+            {
+                Some(data.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(indexes, callback_indexes);
+    for order in &orders {
+        let mut permit = demux
+            .filter_callback_admission(order)
+            .unwrap()
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .unwrap();
+        assert!(demux
+            .begin_callback_delivery_call(order.filter_id(), &mut permit, &[order])
+            .unwrap());
+        demux
+            .commit_callback_delivery(order.filter_id(), permit)
+            .unwrap();
+    }
+    indexes
 }
 
 #[test]
@@ -650,11 +678,9 @@ fn recording_delay_capacity_counts_packet_batches_not_slice_count() {
                 .map(|index| index.byte_number),
         );
         assert_eq!(observed, expected);
-        assert!(demux
-            .take_ready_filter_callback_report()
-            .unwrap()
-            .generated_events
-            .is_empty());
+        let mut report = demux.take_ready_filter_callback_report().unwrap();
+        assert!(report.generated_events().is_empty());
+        assert!(report.take_callback_orders().is_empty());
         assert_eq!(host_ci_queue_snapshots()[1], recorded);
         assert_eq!(recorded.len(), 3384);
     }
@@ -799,11 +825,9 @@ fn recording_avc_pts_survives_every_access_unit_split() {
             [(expected_offset as i64, 7)],
             "split={split}"
         );
-        assert!(demux
-            .take_ready_filter_callback_report()
-            .unwrap()
-            .generated_events
-            .is_empty());
+        let mut report = demux.take_ready_filter_callback_report().unwrap();
+        assert!(report.generated_events().is_empty());
+        assert!(report.take_callback_orders().is_empty());
         assert_eq!(host_ci_queue_snapshots()[1], recorded, "split={split}");
     }
 }

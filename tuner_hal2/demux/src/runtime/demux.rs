@@ -50,7 +50,7 @@ use super::source_boundary::{
     PreparedSourceRelationMutation, SourceBoundaryReport, SourceBoundaryTxn,
 };
 mod filter_delay_delivery;
-pub use filter_delay_delivery::FilterDelayReportFailure;
+pub use filter_delay_delivery::{FilterDelayReport, FilterDelayReportFailure};
 #[cfg(test)]
 mod gate_poison_tests;
 const TUNER_EVENT_DATA_READY: u32 = 1 << 0;
@@ -727,6 +727,37 @@ impl FilterCallbackCompletionRejection {
     /// 配送権限を保持したまま失敗理由を参照する。
     pub fn error(&self) -> &DemuxRuntimeError {
         &self.error
+    }
+}
+
+/// 保留拒否時に未配送の順序票を発行元へ返す。
+/// ```compile_fail,E0609
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, FilterCallbackOrder};
+/// fn discard(demux: &mut DemuxRuntime, order: FilterCallbackOrder) {
+///     let _error = demux.defer_filter_callback_order(order).unwrap_err().0;
+/// }
+/// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_demux::FilterCallbackDeferFailure;
+/// fn discard(failure: FilterCallbackDeferFailure) {
+///     let _error = failure.error;
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "保留拒否時の順序票は配送または回収する必要があります"]
+pub struct FilterCallbackDeferFailure {
+    error: DemuxRuntimeError,
+    order: FilterCallbackOrder,
+}
+
+impl FilterCallbackDeferFailure {
+    pub fn error(&self) -> &DemuxRuntimeError {
+        &self.error
+    }
+
+    #[must_use = "返却された順序票は配送または回収する必要があります"]
+    pub fn into_parts(self) -> (DemuxRuntimeError, FilterCallbackOrder) {
+        (self.error, self.order)
     }
 }
 
@@ -3335,7 +3366,7 @@ impl DemuxRuntime {
     pub fn defer_filter_callback_order(
         &mut self,
         order: FilterCallbackOrder,
-    ) -> Result<FilterCallbackDeferOutcome, Box<(DemuxRuntimeError, FilterCallbackOrder)>> {
+    ) -> Result<FilterCallbackDeferOutcome, Box<FilterCallbackDeferFailure>> {
         let filter_id = order.filter_id();
         let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
             return Ok(FilterCallbackDeferOutcome::Unconsumed(order));
@@ -3350,10 +3381,10 @@ impl DemuxRuntime {
             }
             Err(failure) => {
                 let (error, order) = *failure;
-                Err(Box::new((
-                    DemuxRuntimeError::queue_runtime_error(filter_id, error),
+                Err(Box::new(FilterCallbackDeferFailure {
+                    error: DemuxRuntimeError::queue_runtime_error(filter_id, error),
                     order,
-                )))
+                }))
             }
         }
     }
@@ -7418,7 +7449,7 @@ mod record_output_boundary_tests {
             assert!(demux
                 .take_ready_filter_callback_report()
                 .unwrap()
-                .callback_orders
+                .take_callback_orders()
                 .is_empty());
             assert!(demux
                 .filter_producer_gates
@@ -7650,6 +7681,86 @@ mod undelivered_av_tests {
             .unwrap()
             .unwrap();
         (demux, order, data_id)
+    }
+
+    #[test]
+    fn deferred_media_rejection_returns_original_order_for_reclaim() {
+        for admitted in [false, true] {
+            let (mut demux, order, _) = projected_media();
+            let id = order.filter_id();
+            let gate = demux.filter_producer_gates.get(&id).unwrap().clone();
+            let mut orders = vec![order];
+            for _ in 0..3 {
+                let AvPayloadDeliveryOutcome::Delivered(descriptor) =
+                    demux.allocate_filter_av_payload_for_test(id, 13).unwrap()
+                else {
+                    panic!("AV backing allocation failed")
+                };
+                orders.push(
+                    gate.project_callback_order(id, FilterCallbackEvent::Media(descriptor))
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            let before = demux.av_flow_diagnostic_snapshot(id).unwrap();
+            assert_eq!((before.active_event_local, before.active_bytes), (4, 52));
+            for order in orders {
+                let identity = (order.filter_id(), order.generation(), order.sequence());
+                if admitted {
+                    let permit = demux
+                        .filter_callback_admission(&order)
+                        .unwrap()
+                        .unwrap()
+                        .acquire()
+                        .unwrap()
+                        .unwrap();
+                    let failure = demux.defer_filter_callback_order(order).unwrap_err();
+                    assert_eq!(
+                        failure.error().kind,
+                        DemuxRuntimeErrorKind::QueueRuntimeFailure
+                    );
+                    let (error, returned) = failure.into_parts();
+                    assert_eq!(error.id, Some(id));
+                    assert_eq!(
+                        (
+                            returned.filter_id(),
+                            returned.generation(),
+                            returned.sequence()
+                        ),
+                        identity
+                    );
+                    drop(permit);
+                    demux.discard_owned_undelivered_media(&returned).unwrap();
+                } else {
+                    assert!(matches!(
+                        demux.defer_filter_callback_order(order).unwrap(),
+                        FilterCallbackDeferOutcome::Deferred
+                    ));
+                    let mut report = demux.take_ready_filter_callback_report().unwrap();
+                    assert!(report.generated_events().is_empty());
+                    let returned = report.take_callback_orders();
+                    assert_eq!(returned.len(), 1);
+                    assert_eq!(
+                        (
+                            returned[0].filter_id(),
+                            returned[0].generation(),
+                            returned[0].sequence()
+                        ),
+                        identity
+                    );
+                    demux.discard_owned_undelivered_media(&returned[0]).unwrap();
+                }
+            }
+            let after = demux.av_flow_diagnostic_snapshot(id).unwrap();
+            assert_eq!(
+                (
+                    after.active_event_local,
+                    after.active_bytes,
+                    after.discarded_undelivered
+                ),
+                (0, 0, 4)
+            );
+        }
     }
 
     #[test]

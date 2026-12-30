@@ -536,11 +536,6 @@ pub enum PipelineInputKind {
 /// 通知の順序票を含む場合があるため、正常結果も配送・回収経路へ渡す。
 /// ```compile_fail
 /// #![deny(unused_must_use)]
-/// use maleicacid_tuner_hal2_demux::DemuxRuntime;
-/// fn discard(runtime: &mut DemuxRuntime) { runtime.take_ready_filter_callback_report().unwrap(); }
-/// ```
-/// ```compile_fail
-/// #![deny(unused_must_use)]
 /// use maleicacid_tuner_hal2_demux::{DemuxRuntime, ValidatedPacketIngressRequest};
 /// fn discard(runtime: &mut DemuxRuntime, req: ValidatedPacketIngressRequest<'_>) {
 ///     runtime.push_validated_ts_packet_from_typed_request(req);
