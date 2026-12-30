@@ -620,6 +620,16 @@ struct DemuxRollbackEntry {
     snapshot: DemuxRuntimeSnapshot,
 }
 
+/// 発行済みの復元票は複製できない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
+/// fn duplicate(token: DemuxRuntimeRollbackToken) { let _ = token.clone(); }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
+/// fn require_copy<T: Copy>() {}
+/// require_copy::<DemuxRuntimeRollbackToken>();
+/// ```
 #[derive(Debug, Eq, PartialEq)]
 #[must_use = "復元票は復元または確定で消費する必要があります"]
 pub struct DemuxRuntimeRollbackToken {

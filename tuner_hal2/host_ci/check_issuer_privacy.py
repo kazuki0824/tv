@@ -103,7 +103,11 @@ mod issuer_privacy_probe {
 DEMUX_PROBE = r"""
 #[cfg(test)]
 mod issuer_privacy_probe {
-    use crate::{FilterCallbackAdmission, FilterCallbackEvent, FilterCallbackOrder, FilterCallbackPermit, FilterCallbackStart, FilterStatusEvent};
+    use crate::{DemuxRuntimeRollbackToken, FilterCallbackAdmission, FilterCallbackEvent, FilterCallbackOrder, FilterCallbackPermit, FilterCallbackStart, FilterStatusEvent};
+
+    fn forbidden_rollback(token: DemuxRuntimeRollbackToken) {
+        let _ = DemuxRuntimeRollbackToken { ..token };
+    }
 
     fn forbidden_admission() {
         let _ = FilterCallbackAdmission {
@@ -292,6 +296,7 @@ def main():
         ),
         "demux": (
             "demux", DEMUX_PROBE, {
+                "DemuxRuntimeRollbackToken": {"identity", "demux_id", "token_id", "generation"},
                 "FilterCallbackAdmission": {"inner", "delivery_generation", "start_id", "order", "revision", "media_terminal"},
                 "FilterCallbackOrder": {"key", "filter_id", "event"},
                 "FilterCallbackStart": {"gate", "generation", "sequence", "revision", "filter_id", "start_id"},
