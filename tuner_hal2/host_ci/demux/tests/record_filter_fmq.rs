@@ -588,7 +588,7 @@ fn finish_record_delay(demux: &mut DemuxRuntime) -> Vec<TsRecordEventData> {
         .generated_events()
         .iter()
         .filter_map(|event| match event {
-            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data } => Some(data.clone()),
+            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data } => Some(*data),
             _ => None,
         })
         .collect();
@@ -599,7 +599,7 @@ fn finish_record_delay(demux: &mut DemuxRuntime) -> Vec<TsRecordEventData> {
             maleicacid_tuner_hal2_demux::FilterCallbackEvent::RecordIndex(data)
                 if order.filter_id() == 1 =>
             {
-                Some(data.clone())
+                Some(*data)
             }
             _ => None,
         })
