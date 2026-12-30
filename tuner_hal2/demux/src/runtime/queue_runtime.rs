@@ -1459,7 +1459,20 @@ pub struct FilterCallbackPermit {
     committed: bool,
 }
 
+#[cfg(any(test, feature = "test-playback-fmq"))]
+std::thread_local! {
+    static CALLBACK_WAIT_NOTIFICATION_FOR_TEST: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl FilterCallbackAdmission {
+    #[cfg(any(test, feature = "test-playback-fmq"))]
+    pub fn set_wait_notification_for_test(sender: std::sync::mpsc::Sender<()>) {
+        CALLBACK_WAIT_NOTIFICATION_FOR_TEST.with(|slot| {
+            assert!(slot.borrow_mut().replace(sender).is_none());
+        });
+    }
+
     pub fn acquire(self) -> Result<Option<FilterCallbackPermit>, QueueRuntimeError> {
         self.inner.check_cleanup()?;
         let mut data = self.inner.lock_data()?;
@@ -1501,6 +1514,13 @@ impl FilterCallbackAdmission {
                     committed: false,
                 }));
             }
+            // 試験では受付開始ではなく、gate lock内で待機が必要と判定した地点を通知する。
+            #[cfg(any(test, feature = "test-playback-fmq"))]
+            CALLBACK_WAIT_NOTIFICATION_FOR_TEST.with(|slot| {
+                if let Some(sender) = slot.borrow_mut().take() {
+                    sender.send(()).unwrap();
+                }
+            });
             data = self
                 .inner
                 .drained
@@ -2417,12 +2437,14 @@ mod dvr_queue_cleanup_tests {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            entered_tx.send(()).unwrap();
+            FilterCallbackAdmission::set_wait_notification_for_test(entered_tx);
             acquired_tx
                 .send(admission.acquire().unwrap().unwrap())
                 .unwrap();
         });
-        entered_rx.recv().unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
         // 旧permitのDropまで進行中の枠を占有し、移管後の票を先行させない。
         assert!(acquired_rx.try_recv().is_err());
         drop(old);

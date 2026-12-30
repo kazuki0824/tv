@@ -3943,6 +3943,52 @@ mod raw_filter_event_projection_tests {
     }
 
     #[cfg(feature = "test-playback-fmq")]
+    fn assert_foreign_callback_fixture(
+        events: &[FilterEventDeliverySnapshot],
+        filter_id: i32,
+        open_type: FilterOpenType,
+    ) {
+        start_id_snapshot(events, filter_id, 1);
+        let events = events.iter().filter(|event| event.filter_id() == filter_id);
+        if open_type == FilterOpenType::TsAudio {
+            let media_lengths: Vec<_> = events
+                .filter_map(|event| match event.event() {
+                    FilterEventDelivery::Media(media) => Some(media.data_length),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(media_lengths, vec![13; 4]);
+        } else {
+            let events: Vec<_> = events.map(|event| event.event()).collect();
+            assert!(events.contains(&&FilterEventDelivery::Status(FilterStatusEvent::DataReady)));
+            let lengths: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    FilterEventDelivery::Pes { data_length, .. }
+                        if open_type == FilterOpenType::TsPes =>
+                    {
+                        Some(*data_length)
+                    }
+                    FilterEventDelivery::Section { data_length, .. }
+                        if open_type == FilterOpenType::TsSection =>
+                    {
+                        Some(*data_length)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                lengths,
+                vec![if open_type == FilterOpenType::TsPes {
+                    12
+                } else {
+                    8
+                }]
+            );
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn foreign_callback_defer_returns_start_status_and_length_to_their_origin() {
         for playback in [false, true] {
@@ -3968,6 +4014,7 @@ mod raw_filter_event_projection_tests {
                         let runtime = Arc::new(Mutex::new(service));
                         let (data, _) = callback_test_data(section, false);
                         let snapshots = callback_test_payload(&runtime, demux_id, dvr, 0, &data);
+                        assert_foreign_callback_fixture(&snapshots, filter_id, config.open_type);
                         (runtime, snapshots)
                     };
                     let (a, events_a) = make();
@@ -4031,6 +4078,7 @@ mod raw_filter_event_projection_tests {
                             callback_test_data(kind == 1, false).0
                         };
                         let events = callback_test_payload(&runtime, demux_id, dvr, 0, &payload);
+                        assert_foreign_callback_fixture(&events, filter_id, config.open_type);
                         (runtime, demux_id, events)
                     };
                     let (a, demux_id, events_a) = make();
@@ -4989,7 +5037,7 @@ mod raw_filter_event_projection_tests {
                             let (started, waiting) = mpsc::channel();
                             let (result, received) = mpsc::channel();
                             let worker = scope.spawn(move || {
-                                started.send(()).unwrap();
+                                maleicacid_tuner_hal2_demux::FilterCallbackAdmission::set_wait_notification_for_test(started);
                                 result
                                     .send(
                                         TunerServiceRuntime::begin_filter_callback_delivery(
@@ -5000,7 +5048,7 @@ mod raw_filter_event_projection_tests {
                                     )
                                     .unwrap();
                             });
-                            waiting.recv().unwrap();
+                            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
                             // 受理処理の一時的なlock取得と、callback待ち中の保持を区別する。
                             // callbackを完了させる前に別スレッドがservice lockを取得・解放できることを確認する。
                             let probe_runtime = Arc::clone(&runtime);
@@ -7197,7 +7245,7 @@ mod raw_filter_event_projection_tests {
                                 let (entered, entered_rx) = mpsc::channel();
                                 let (sent, received) = mpsc::channel();
                                 let worker = scope.spawn(move || {
-                                    entered.send(()).unwrap();
+                                    maleicacid_tuner_hal2_demux::FilterCallbackAdmission::set_wait_notification_for_test(entered);
                                     let permit =
                                         TunerServiceRuntime::begin_filter_callback_delivery(
                                             &worker_runtime,
@@ -7207,7 +7255,7 @@ mod raw_filter_event_projection_tests {
                                         .unwrap();
                                     sent.send(permit).unwrap();
                                 });
-                                entered_rx.recv().unwrap();
+                                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                                 let (first_sent, first_received) = mpsc::channel();
                                 let first_runtime = Arc::clone(&runtime);
                                 let first_worker = scope.spawn(move || {
