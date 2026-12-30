@@ -26,7 +26,7 @@ use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, fail_after_cleanup, FirstErrorCollector, FrontendBackendKind,
     FrontendDevicePath, FrontendIsdbtPartialReceptionRequirement, FrontendRuntimeId,
     FrontendScanMode, FrontendScanRequest, FrontendSystem, FrontendTuneRequest, HalError,
-    HalInternalKind, HalInvalidStateKind,
+    HalInternalKind, HalInvalidStateKind, LnbRuntimeId,
 };
 #[cfg(test)]
 use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
@@ -1258,7 +1258,9 @@ pub enum FrontendWorkerCleanupStep {
     CompleteReplacement(FrontendWorkerKind),
     CompleteStopObject(FrontendWorkerKind),
     ReleaseFixedPower,
+    EnumerateOwnedLnbs,
     CloseOwnedLnb(i32),
+    ReleaseFrontendLnbAssignment,
     CloseFrontendWorkersAndLiveData,
 }
 
@@ -1324,9 +1326,17 @@ pub enum FrontendWorkerCleanupStepOutcome {
         operation_generation: u64,
         result: Result<(), HalError>,
     },
+    EnumerateOwnedLnbs {
+        target: FrontendWorkerCleanupTarget,
+        result: Result<(), HalError>,
+    },
     CloseOwnedLnb {
         target: FrontendWorkerCleanupTarget,
         lnb_id: i32,
+        result: Result<(), HalError>,
+    },
+    ReleaseFrontendLnbAssignment {
+        target: FrontendWorkerCleanupTarget,
         result: Result<(), HalError>,
     },
     CloseFrontendWorkersAndLiveData {
@@ -1446,12 +1456,12 @@ impl FrontendWorkerCleanupStepOutcome {
 
     fn close_owned_lnb(
         target: FrontendWorkerCleanupTarget,
-        lnb_id: i32,
+        lnb_id: LnbRuntimeId,
         result: Result<(), HalError>,
     ) -> Self {
         Self::CloseOwnedLnb {
             target,
-            lnb_id,
+            lnb_id: lnb_id.0,
             result,
         }
     }
@@ -1477,7 +1487,9 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::CompleteReplacement { target, .. }
             | Self::CompleteStopObject { target, .. }
             | Self::ReleaseFixedPower { target, .. }
+            | Self::EnumerateOwnedLnbs { target, .. }
             | Self::CloseOwnedLnb { target, .. }
+            | Self::ReleaseFrontendLnbAssignment { target, .. }
             | Self::CloseFrontendWorkersAndLiveData { target, .. } => *target,
         }
     }
@@ -1508,7 +1520,9 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::TakeDemuxRollbackTokens { .. }
             | Self::RestoreBoundDemuxes { .. }
             | Self::ReleaseFixedPower { .. }
+            | Self::EnumerateOwnedLnbs { .. }
             | Self::CloseOwnedLnb { .. }
+            | Self::ReleaseFrontendLnbAssignment { .. }
             | Self::CloseFrontendWorkersAndLiveData { .. } => None,
         }
     }
@@ -1538,7 +1552,9 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::TakeDemuxRollbackTokens { .. }
             | Self::RestoreBoundDemuxes { .. }
             | Self::ReleaseFixedPower { .. }
+            | Self::EnumerateOwnedLnbs { .. }
             | Self::CloseOwnedLnb { .. }
+            | Self::ReleaseFrontendLnbAssignment { .. }
             | Self::CloseFrontendWorkersAndLiveData { .. } => None,
         }
     }
@@ -1573,7 +1589,11 @@ impl FrontendWorkerCleanupStepOutcome {
                 FrontendWorkerCleanupStep::CompleteStopObject(*worker_kind)
             }
             Self::ReleaseFixedPower { .. } => FrontendWorkerCleanupStep::ReleaseFixedPower,
+            Self::EnumerateOwnedLnbs { .. } => FrontendWorkerCleanupStep::EnumerateOwnedLnbs,
             Self::CloseOwnedLnb { lnb_id, .. } => FrontendWorkerCleanupStep::CloseOwnedLnb(*lnb_id),
+            Self::ReleaseFrontendLnbAssignment { .. } => {
+                FrontendWorkerCleanupStep::ReleaseFrontendLnbAssignment
+            }
             Self::CloseFrontendWorkersAndLiveData { .. } => {
                 FrontendWorkerCleanupStep::CloseFrontendWorkersAndLiveData
             }
@@ -1594,7 +1614,9 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::CompleteReplacement { result, .. }
             | Self::CompleteStopObject { result, .. }
             | Self::ReleaseFixedPower { result, .. }
+            | Self::EnumerateOwnedLnbs { result, .. }
             | Self::CloseOwnedLnb { result, .. }
+            | Self::ReleaseFrontendLnbAssignment { result, .. }
             | Self::CloseFrontendWorkersAndLiveData { result, .. } => result.clone(),
         }
     }
@@ -1613,7 +1635,9 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::CompleteReplacement { result, .. }
             | Self::CompleteStopObject { result, .. }
             | Self::ReleaseFixedPower { result, .. }
+            | Self::EnumerateOwnedLnbs { result, .. }
             | Self::CloseOwnedLnb { result, .. }
+            | Self::ReleaseFrontendLnbAssignment { result, .. }
             | Self::CloseFrontendWorkersAndLiveData { result, .. } => result,
         }
     }
@@ -7710,6 +7734,140 @@ pub(crate) fn stop_frontend_scan_object(
     )
 }
 
+fn append_owner_loss_lnb_report(
+    report: &mut FrontendWorkerCleanupExecutionReport,
+    target: FrontendWorkerCleanupTarget,
+    lnb_report: crate::lnb_ops::OwnerLossLnbCloseReport,
+) -> Vec<i32> {
+    use crate::lnb_ops::OwnerLossLnbCloseReport;
+    match lnb_report {
+        OwnerLossLnbCloseReport::EnumerationFailed(error) => {
+            report.push(FrontendWorkerCleanupStepOutcome::EnumerateOwnedLnbs {
+                target,
+                result: Err(error),
+            });
+            Vec::new()
+        }
+        OwnerLossLnbCloseReport::Enumerated {
+            lnb_outcomes,
+            assignment_release_error,
+        } => {
+            let mut closed_lnb_ids = Vec::with_capacity(lnb_outcomes.len());
+            for (lnb_id, result) in lnb_outcomes {
+                if result.is_ok() {
+                    closed_lnb_ids.push(lnb_id.0);
+                }
+                report.push(FrontendWorkerCleanupStepOutcome::close_owned_lnb(
+                    target, lnb_id, result,
+                ));
+            }
+            if let Some(error) = assignment_release_error {
+                report.push(
+                    FrontendWorkerCleanupStepOutcome::ReleaseFrontendLnbAssignment {
+                        target,
+                        result: Err(error),
+                    },
+                );
+            }
+            closed_lnb_ids
+        }
+    }
+}
+
+#[test]
+fn owner_loss_diagnostic_keeps_frontend_failure_separate_from_lnb_results() {
+    use crate::lnb_ops::OwnerLossLnbCloseReport;
+    let target = FrontendWorkerCleanupTarget::object(1, AidlObjectId(2), AidlObjectGeneration(3));
+    let lock_error = HalError::ServiceRuntimeLockPoisoned {
+        operation: "test lock",
+    };
+    let prior_error = HalError::Unsupported("prior worker cleanup");
+    for prior_failure in [false, true] {
+        for final_failure in [false, true] {
+            let mut report = FrontendWorkerCleanupExecutionReport::new();
+            report.push(
+                FrontendWorkerCleanupStepOutcome::close_frontend_workers_and_live_data(
+                    target,
+                    if prior_failure {
+                        Err(prior_error.clone())
+                    } else {
+                        Ok(())
+                    },
+                ),
+            );
+            let lnb_report = if final_failure {
+                OwnerLossLnbCloseReport::Enumerated {
+                    lnb_outcomes: vec![(LnbRuntimeId(10001), Ok(()))],
+                    assignment_release_error: Some(lock_error.clone()),
+                }
+            } else {
+                OwnerLossLnbCloseReport::EnumerationFailed(lock_error.clone())
+            };
+            let closed = append_owner_loss_lnb_report(&mut report, target, lnb_report);
+            let steps: Vec<_> = report
+                .outcomes()
+                .iter()
+                .map(FrontendWorkerCleanupStepOutcome::step)
+                .collect();
+            if final_failure {
+                assert_eq!(closed, [10001]);
+                assert_eq!(
+                    &steps[1..],
+                    [
+                        FrontendWorkerCleanupStep::CloseOwnedLnb(10001),
+                        FrontendWorkerCleanupStep::ReleaseFrontendLnbAssignment
+                    ]
+                );
+                assert_eq!(report.outcomes()[1].result(), Ok(()));
+            } else {
+                assert!(closed.is_empty());
+                assert_eq!(&steps[1..], [FrontendWorkerCleanupStep::EnumerateOwnedLnbs]);
+            }
+            assert!(report
+                .outcomes()
+                .iter()
+                .all(|outcome| outcome.target() == target));
+            assert_eq!(
+                report.outcomes().last().unwrap().result(),
+                Err(lock_error.clone())
+            );
+            assert_eq!(
+                report.into_result(),
+                Err(if prior_failure {
+                    prior_error.clone()
+                } else {
+                    lock_error.clone()
+                })
+            );
+        }
+    }
+    // 個別失敗を含む列挙結果は全項目をそのまま報告する。
+    let mut report = FrontendWorkerCleanupExecutionReport::new();
+    let closed = append_owner_loss_lnb_report(
+        &mut report,
+        target,
+        OwnerLossLnbCloseReport::Enumerated {
+            lnb_outcomes: vec![
+                (LnbRuntimeId(10001), Err(prior_error.clone())),
+                (LnbRuntimeId(10002), Ok(())),
+            ],
+            assignment_release_error: None,
+        },
+    );
+    assert_eq!(closed, [10002]);
+    assert_eq!(
+        report.outcomes()[0].step(),
+        FrontendWorkerCleanupStep::CloseOwnedLnb(10001)
+    );
+    assert_eq!(report.outcomes()[0].result(), Err(prior_error.clone()));
+    assert_eq!(
+        report.outcomes()[1].step(),
+        FrontendWorkerCleanupStep::CloseOwnedLnb(10002)
+    );
+    assert_eq!(report.outcomes()[1].result(), Ok(()));
+    assert_eq!(report.into_result(), Err(prior_error));
+}
+
 pub(crate) fn cleanup_frontend_object_after_close_begin(
     runtime: SharedRuntime,
     command: ObjectDomainCleanupCommand,
@@ -7747,15 +7905,7 @@ pub(crate) fn cleanup_frontend_object_after_close_begin(
         Arc::clone(&runtime),
         FrontendRuntimeId(frontend_id),
     );
-    let mut closed_lnb_ids = Vec::with_capacity(lnb_outcomes.len());
-    for (lnb_id, result) in lnb_outcomes {
-        if result.is_ok() {
-            closed_lnb_ids.push(lnb_id);
-        }
-        report.push(FrontendWorkerCleanupStepOutcome::close_owned_lnb(
-            target, lnb_id, result,
-        ));
-    }
+    let closed_lnb_ids = append_owner_loss_lnb_report(&mut report, target, lnb_outcomes);
     let cleanup_result = report.clone().into_result();
     let public_error = cleanup_result.clone().err();
     let record = FrontendWorkerCleanupDiagnosticRecord::new(

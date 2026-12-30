@@ -355,34 +355,66 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
     })
 }
 
-pub(crate) fn close_lnbs_from_frontend_owner_loss_report(
-    runtime: SharedLnbRuntime,
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum OwnerLossLnbCloseReport {
+    EnumerationFailed(HalError),
+    Enumerated {
+        lnb_outcomes: Vec<(LnbRuntimeId, Result<(), HalError>)>,
+        assignment_release_error: Option<HalError>,
+    },
+}
+
+fn close_owned_lnbs_for_owner_loss(
+    runtime: &SharedLnbRuntime,
     frontend_id: FrontendRuntimeId,
-) -> Vec<(i32, Result<(), HalError>)> {
-    let owned_lnb_ids = match lock_shared_lnb_runtime(&runtime) {
-        Ok(guard) => guard.registry().owned_lnb_ids_for_frontend(frontend_id),
-        Err(error) => return vec![(frontend_id.0, Err(error))],
-    };
+) -> Result<Vec<(LnbRuntimeId, Result<(), HalError>)>, HalError> {
+    let owned_lnb_ids = lock_shared_lnb_runtime(runtime)?
+        .registry()
+        .owned_lnb_ids_for_frontend(frontend_id);
     let mut outcomes = Vec::with_capacity(owned_lnb_ids.len());
     for lnb_id in owned_lnb_ids {
-        let result = lnb_io_authority_for_runtime_id(&runtime, lnb_id).and_then(|authority| {
+        let result = lnb_io_authority_for_runtime_id(runtime, lnb_id).and_then(|authority| {
             close_lnb_runtime_with_authority(
-                &runtime,
+                runtime,
                 lnb_id,
                 authority,
                 maleicacid_tuner_hal2_lnb::LnbLifecycleReason::OwnerLoss,
             )
         });
-        outcomes.push((lnb_id.0, result));
+        outcomes.push((lnb_id, result));
     }
-    if outcomes.iter().all(|(_, result)| result.is_ok()) {
-        if let Err(error) = lock_shared_lnb_runtime(&runtime).map(|mut guard| {
-            crate::registry::FrontendLnbRelationTxn::release(&mut guard, frontend_id)
-        }) {
-            return vec![(frontend_id.0, Err(error))];
-        }
+    Ok(outcomes)
+}
+
+fn finish_owner_loss_lnb_report(
+    runtime: &SharedLnbRuntime,
+    frontend_id: FrontendRuntimeId,
+    lnb_outcomes: Vec<(LnbRuntimeId, Result<(), HalError>)>,
+) -> OwnerLossLnbCloseReport {
+    // 割当解除の失敗はFrontendの失敗であり、既に確定した各LNBの結果は保持する。
+    let assignment_release_error = if lnb_outcomes.iter().all(|(_, result)| result.is_ok()) {
+        lock_shared_lnb_runtime(runtime)
+            .map(|mut guard| {
+                crate::registry::FrontendLnbRelationTxn::release(&mut guard, frontend_id)
+            })
+            .err()
+    } else {
+        None
+    };
+    OwnerLossLnbCloseReport::Enumerated {
+        lnb_outcomes,
+        assignment_release_error,
     }
-    outcomes
+}
+
+pub(crate) fn close_lnbs_from_frontend_owner_loss_report(
+    runtime: SharedLnbRuntime,
+    frontend_id: FrontendRuntimeId,
+) -> OwnerLossLnbCloseReport {
+    match close_owned_lnbs_for_owner_loss(&runtime, frontend_id) {
+        Ok(outcomes) => finish_owner_loss_lnb_report(&runtime, frontend_id, outcomes),
+        Err(error) => OwnerLossLnbCloseReport::EnumerationFailed(error),
+    }
 }
 
 #[cfg(test)]
@@ -1906,6 +1938,65 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn owner_loss_report_distinguishes_enumeration_and_assignment_lock_failures() {
+        use super::{
+            close_owned_lnbs_for_owner_loss, finish_owner_loss_lnb_report, OwnerLossLnbCloseReport,
+        };
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::sync::{Arc, Mutex};
+
+        let frontend = FrontendRuntimeId(1);
+        let lnb = LnbRuntimeId(10001);
+        for fail_before_enumeration in [true, false] {
+            let mut service = runtime_with_lnb(LnbRegistryProfile::NoPower);
+            service.set_frontend_lnb(frontend.0, lnb.0).unwrap();
+            let failure_state = service.failure_state();
+            let runtime = Arc::new(Mutex::new(service));
+            let outcomes = if fail_before_enumeration {
+                None
+            } else {
+                // 実際のLNB closeを確定した後、次のFrontend割当解除だけを失敗させる。
+                let outcomes = close_owned_lnbs_for_owner_loss(&runtime, frontend).unwrap();
+                assert_eq!(outcomes, vec![(lnb, Ok(()))]);
+                let guard = runtime.lock().unwrap();
+                assert_eq!(
+                    guard.registry().lnb_runtime(lnb).unwrap().state(),
+                    LnbRuntimeState::Closed
+                );
+                assert_eq!(
+                    guard.registry().selected_lnb_for_frontend(frontend),
+                    Some(lnb)
+                );
+                drop(guard);
+                Some(outcomes)
+            };
+            assert!(catch_unwind(AssertUnwindSafe(|| {
+                let _guard = runtime.lock().unwrap();
+                panic!("service runtime lock poison fixture");
+            }))
+            .is_err());
+            let report = match outcomes {
+                None => super::close_lnbs_from_frontend_owner_loss_report(
+                    Arc::clone(&runtime),
+                    frontend,
+                ),
+                Some(outcomes) => finish_owner_loss_lnb_report(&runtime, frontend, outcomes),
+            };
+            assert!(failure_state.snapshot().service_critical);
+            match report {
+                OwnerLossLnbCloseReport::EnumerationFailed(
+                    HalError::ServiceRuntimeLockPoisoned { .. },
+                ) if fail_before_enumeration => {}
+                OwnerLossLnbCloseReport::Enumerated {
+                    lnb_outcomes,
+                    assignment_release_error: Some(HalError::ServiceRuntimeLockPoisoned { .. }),
+                } if !fail_before_enumeration => assert_eq!(lnb_outcomes, vec![(lnb, Ok(()))]),
+                other => panic!("unexpected owner loss result: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn owner_loss_closes_failed_endpoint_after_peer_confirms_off() {
         use maleicacid_tuner_hal2_lnb::{
             LnbBackendApplyOutcome, LnbFailureKind, LnbLifecycleReason, LnbVoltage,
@@ -1965,7 +2056,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             Arc::clone(&runtime),
                             FrontendRuntimeId(first)
                         ),
-                        vec![(a.0, Ok(()))]
+                        super::OwnerLossLnbCloseReport::Enumerated {
+                            lnb_outcomes: vec![(a, Ok(()))],
+                            assignment_release_error: None,
+                        }
                     );
                     let guard = runtime.lock().unwrap();
                     assert_eq!(
@@ -2019,9 +2113,17 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         Arc::clone(&runtime),
                         frontend,
                     );
-                    assert_eq!(outcomes.len(), 1);
-                    assert_eq!(outcomes[0].0, a.0);
-                    assert!(outcomes[0].1.is_err());
+                    let super::OwnerLossLnbCloseReport::Enumerated {
+                        lnb_outcomes,
+                        assignment_release_error,
+                    } = outcomes
+                    else {
+                        panic!("owned LNB enumeration failed");
+                    };
+                    assert_eq!(assignment_release_error, None);
+                    assert_eq!(lnb_outcomes.len(), 1);
+                    assert_eq!(lnb_outcomes[0].0, a);
+                    assert!(lnb_outcomes[0].1.is_err());
                     let guard = runtime.lock().unwrap();
                     assert_eq!(
                         guard.registry().selected_lnb_for_frontend(frontend),
@@ -2072,7 +2174,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         Arc::clone(&runtime),
                         frontend
                     ),
-                    vec![(a.0, Ok(()))],
+                    super::OwnerLossLnbCloseReport::Enumerated {
+                        lnb_outcomes: vec![(a, Ok(()))],
+                        assignment_release_error: None,
+                    },
                     "{profile:?}, {first}"
                 );
                 let mut guard = runtime.lock().unwrap();

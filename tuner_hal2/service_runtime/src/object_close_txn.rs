@@ -6654,7 +6654,13 @@ mod frontend_root_reopen_tests {
                 Arc::clone(&runtime),
                 FrontendRuntimeId(1),
             );
-            assert_eq!(outcomes, vec![(a.0, Ok(()))]);
+            assert_eq!(
+                outcomes,
+                crate::lnb_ops::OwnerLossLnbCloseReport::Enumerated {
+                    lnb_outcomes: vec![(a, Ok(()))],
+                    assignment_release_error: None,
+                }
+            );
             let mut guard = runtime.lock().unwrap();
             assert!(released_drop_leak_for_test(
                 guard.registry().lnb_runtime(a).unwrap()
