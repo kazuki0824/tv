@@ -931,6 +931,7 @@ pub(crate) fn start_cleanup_reaper(
 
 #[cfg(test)]
 mod tests {
+    use maleicacid_tuner_hal2_domain_request::AidlApi;
     use maleicacid_tuner_hal2_service_runtime::RootOpenRequest;
 
     // 競合の検査対象は実ObjectCloseTxn。物理操作の成功は既存executor境界から注入する。
@@ -1112,6 +1113,9 @@ mod tests {
             .unwrap()
             .commit_prepared_child_object(child_id, generation)
             .expect("子DVRを公開確定");
+        assert!(context
+            .has_callback_for_owner(child_handle, AidlApi::DemuxOpenDvr)
+            .unwrap());
 
         let parent_handle = AidlObjectHandle::new(
             AidlObjectKind::Demux,
@@ -1165,20 +1169,22 @@ mod tests {
             .enqueue_reserved(job, [(CleanupJobKey::from_handle(child_handle), job)])
             .expect("子reaperが唯一の予約枠を保持する");
 
-        for _ in 0..200 {
-            assert!(!failure.snapshot().service_critical);
-            if context
-                .cleanup_retry_disposition(parent_handle)
-                .is_ok_and(AidlObjectCleanupDisposition::recovery_settled)
-                && context
-                    .cleanup_retry_disposition(child_handle)
-                    .is_ok_and(AidlObjectCleanupDisposition::recovery_settled)
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(5));
+        let parent_key = CleanupJobKey::from_handle(parent_handle);
+        let child_key = CleanupJobKey::from_handle(child_handle);
+        queue
+            .wait_until_released([&parent_key, &child_key], Duration::from_secs(10))
+            .unwrap();
+        assert!(!queue.any_pending([&parent_key, &child_key]).unwrap());
+        assert!(!failure.snapshot().service_critical);
+        for handle in [parent_handle, child_handle] {
+            assert!(context
+                .cleanup_retry_disposition(handle)
+                .unwrap()
+                .recovery_settled());
         }
-        panic!("親cleanupの回収または隔離移管が完了しませんでした");
+        assert!(!context
+            .has_callback_for_owner(child_handle, AidlApi::DemuxOpenDvr)
+            .unwrap());
     }
 
     #[test]
@@ -1196,6 +1202,9 @@ mod tests {
         .unwrap();
         crate::object_runtime::retry_cleanup_from_reaper(&context, child, AidlMethodCall::DvrClose)
             .unwrap();
+        assert!(!context
+            .has_callback_for_owner(child, AidlApi::DemuxOpenDvr)
+            .unwrap());
         assert!(stale
             .begin_cleanup_attempt(&mut runtime.lock().unwrap())
             .is_err());
@@ -1320,6 +1329,9 @@ mod tests {
             .unwrap();
         assert!(!queue.any_pending([&parent_key, &child_key]).unwrap());
         assert!(!state.snapshot().service_critical);
+        assert!(!context
+            .has_callback_for_owner(child, AidlApi::DemuxOpenDvr)
+            .unwrap());
         let diagnostics = runtime
             .lock()
             .unwrap()
