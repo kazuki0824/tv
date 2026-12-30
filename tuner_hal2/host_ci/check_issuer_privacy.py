@@ -210,6 +210,12 @@ mod issuer_privacy_probe {
         let _ = registry.register_verified_lnb(lnb, key);
     }
 
+    fn forbidden_raw_assignment_registry(registry: &mut crate::registry::RuntimeRegistry) {
+        use crate::registry::{FrontendLnbRelationTxn, FrontendRuntimeId, LnbRuntimeId};
+        let _ = FrontendLnbRelationTxn::commit(registry, FrontendRuntimeId(1), LnbRuntimeId(10001));
+        FrontendLnbRelationTxn::release(registry, FrontendRuntimeId(1));
+    }
+
     fn forbidden_drop(table: &RuntimeObjectTable) {
         let _ = ObjectDomainCleanupCommand::new(
             table, AidlObjectKind::Lnb, AidlObjectId(1), AidlObjectGeneration(1),
@@ -377,9 +383,21 @@ def main():
             if (error.get("code") or {}).get("code") == "E0624"
             and (match := re.fullmatch(r"(?:associated function|method) `(\w+)` is private", error["message"]))
         )
-        if result.returncode == 0 or len(errors) != len(expected_methods) or actual_methods != expected_methods:
+        # registry全体を上位処理から渡す旧入口は型検査で拒否される。
+        expected_raw_assignment = ["commit", "release"]
+        actual_raw_assignment = sorted(
+            match.group(1) for error in errors
+            if (error.get("code") or {}).get("code") == "E0308"
+            for span in error["spans"] if span["is_primary"]
+            for line in span["text"]
+            if (match := re.search(r"FrontendLnbRelationTxn::(commit|release)\(registry,", line["text"]))
+        )
+        if (result.returncode == 0
+                or len(errors) != len(expected_methods) + len(expected_raw_assignment)
+                or actual_methods != expected_methods
+                or actual_raw_assignment != expected_raw_assignment):
             raise SystemExit(
-                f"Expected only private issuer methods {expected_methods}; got {actual_methods}\n"
+                f"Expected only private issuer methods {expected_methods} and raw assignment errors {expected_raw_assignment}; got {actual_methods}, {actual_raw_assignment}\n"
                 + "\n".join(error.get("rendered") or error["message"] for error in errors)
                 + result.stderr
             )
