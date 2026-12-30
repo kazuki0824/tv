@@ -857,10 +857,16 @@ impl TunerServiceRuntime {
                     None,
                 );
             }
-            events.extend(runtime.filter_event_delivery_snapshots(
+            match runtime.filter_event_delivery_snapshots(
                 &mut consumed.packet_reports,
                 &mut start_id_snapshot_emitted,
-            )?);
+            ) {
+                Ok(mut projected) => events.append(&mut projected),
+                Err((error, mut projected)) => {
+                    events.append(&mut projected);
+                    return Err(error);
+                }
+            }
             drop(runtime);
             #[cfg(all(test, feature = "test-playback-fmq"))]
             PLAYBACK_AFTER_PACKET_TEST_HOOK.with(|slot| {

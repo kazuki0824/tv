@@ -686,7 +686,23 @@ pub struct FilterCallbackCompletionRejection {
     pub permit: FilterCallbackPermit,
 }
 
+/// 拒否結果に含まれる復元票は発行元へ返す必要がある。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, DemuxRuntimeRollbackToken, DemuxRuntimeRollbackRestoreRequest};
+/// fn reject(receiver: &mut DemuxRuntime, token: DemuxRuntimeRollbackToken) {
+///     receiver.restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token)).unwrap_err();
+/// }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, DemuxRuntimeRollbackToken, DemuxRuntimeRollbackCommitRequest};
+/// fn reject(receiver: &mut DemuxRuntime, token: DemuxRuntimeRollbackToken) {
+///     receiver.commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(token)).unwrap_err();
+/// }
+/// ```
 #[derive(Debug)]
+#[must_use = "拒否された復元票は発行元へ返す必要があります"]
 pub enum DemuxRuntimeRollbackFailure {
     Rejected {
         error: DemuxRuntimeError,
@@ -715,7 +731,13 @@ impl DemuxRuntimeRollbackTokenPrepareRequest {
     }
 }
 
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntimeRollbackRestoreRequest, DemuxRuntimeRollbackToken};
+/// fn discard(token: DemuxRuntimeRollbackToken) { DemuxRuntimeRollbackRestoreRequest::new(token); }
+/// ```
 #[derive(Debug)]
+#[must_use = "復元票を復元要求で消費する必要があります"]
 pub struct DemuxRuntimeRollbackRestoreRequest {
     token: DemuxRuntimeRollbackToken,
 }
@@ -726,7 +748,13 @@ impl DemuxRuntimeRollbackRestoreRequest {
     }
 }
 
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackToken};
+/// fn discard(token: DemuxRuntimeRollbackToken) { DemuxRuntimeRollbackCommitRequest::new(token); }
+/// ```
 #[derive(Debug)]
+#[must_use = "復元票を確定要求で消費する必要があります"]
 pub struct DemuxRuntimeRollbackCommitRequest {
     token: DemuxRuntimeRollbackToken,
 }
@@ -2123,8 +2151,8 @@ impl DemuxRuntime {
         self.reset_filter_source_boundary(filter_id)
     }
 
-    #[cfg(test)]
-    pub(crate) fn close_filter_producer_gate_for_test(&self, filter_id: i32) {
+    #[cfg(any(test, feature = "test-playback-fmq"))]
+    pub fn close_filter_producer_gate_for_test(&self, filter_id: i32) {
         self.filter_producer_gates
             .get(&filter_id)
             .expect("record FilterのGateが存在すること")

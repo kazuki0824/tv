@@ -133,13 +133,29 @@ fn run_filter_delay_delivery(
             return Ok(());
         };
         let runtime = context.runtime();
-        let (snapshots, deadline) = {
+        let polled = {
             let mut guard =
                 maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::lock_shared(
                     runtime.as_ref(),
                     "service runtime lock poisoned while polling delayed filter events",
                 )?;
-            guard.poll_filter_delay_delivery()?
+            guard.poll_filter_delay_delivery()
+        };
+        let (snapshots, deadline) = match polled {
+            Ok(batch) => batch,
+            Err((error, snapshots)) => {
+                // 抽出失敗でも既に取得済みの正常な票を既存配送経路へ渡す。
+                return match dispatch_filter_event_snapshots(&context, snapshots) {
+                    Ok(()) => Err(error),
+                    Err(delivery_error) => Err(
+                        maleicacid_tuner_hal2_common::compose_primary_cleanup_failure(
+                            "filter delay extraction and committed callback delivery failed",
+                            error,
+                            delivery_error,
+                        ),
+                    ),
+                };
+            }
         };
         if !snapshots.is_empty() {
             let _recorded_failure = dispatch_filter_event_snapshots(&context, snapshots);

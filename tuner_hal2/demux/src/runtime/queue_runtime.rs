@@ -1576,6 +1576,11 @@ impl FilterProducerDrainGate {
     }
 
     #[cfg(test)]
+    pub(super) fn exhaust_callback_orders_for_test(&self) {
+        self.inner.data.lock().unwrap().next_callback_order = u64::MAX;
+    }
+
+    #[cfg(test)]
     pub(crate) fn delivery_generation(&self) -> Result<u64, QueueRuntimeError> {
         self.inner.check_cleanup()?;
         Ok(self.inner.lock_data()?.filter_delivery_generation)

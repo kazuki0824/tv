@@ -537,7 +537,7 @@ impl FrontendDemuxPacketSink {
 
 impl FrontendLivePacketSink for FrontendDemuxPacketSink {
     fn deliver_ts_packet(&mut self, packet: &[u8; TS_PACKET_SIZE]) -> Result<(), HalError> {
-        let mut events = {
+        let projection = {
             let mut runtime = TunerServiceRuntime::lock_shared(
                 self.runtime.as_ref(),
                 "frontend TS packet配送中にservice runtimeのロックが汚染されました",
@@ -569,7 +569,11 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
             if reports.is_empty() {
                 return Ok(());
             }
-            runtime.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new())?
+            runtime.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new())
+        };
+        let (mut events, projection_result) = match projection {
+            Ok(events) => (events, Ok(())),
+            Err((error, events)) => (events, Err(error)),
         };
         FilterEventDeliverySnapshot::order_delivery_batch(&mut events);
         let wake_result = self.dispatcher.wake();
@@ -578,12 +582,20 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
         } else {
             self.dispatcher.dispatch(&self.runtime, events)
         };
-        match (wake_result, delivery_result) {
+        let dispatch_result = match (wake_result, delivery_result) {
             (Ok(()), result) | (result, Ok(())) => result,
             (Err(wake_error), Err(delivery_error)) => Err(compose_primary_cleanup_failure(
                 "filter worker wake and immediate delivery failed",
                 wake_error,
                 delivery_error,
+            )),
+        };
+        match (projection_result, dispatch_result) {
+            (Ok(()), result) | (result, Ok(())) => result,
+            (Err(primary), Err(cleanup)) => Err(compose_primary_cleanup_failure(
+                "filter event projection and immediate delivery failed",
+                primary,
+                cleanup,
             )),
         }
     }
@@ -1249,75 +1261,94 @@ impl TunerServiceRuntime {
         &mut self,
         reports: &mut [PipelineReport],
         start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, u64, i32)>,
-    ) -> Result<Vec<FilterEventDeliverySnapshot>, HalError> {
+    ) -> Result<Vec<FilterEventDeliverySnapshot>, (HalError, Vec<FilterEventDeliverySnapshot>)>
+    {
         let mut snapshots = Vec::new();
+        let mut failures = FirstErrorCollector::new();
         for order in reports
             .iter_mut()
             .flat_map(PipelineReport::take_callback_orders)
         {
-            let filter_id = order.filter_id();
-            let Some(entry) = self
-                .object_table
-                .live_entry_for_runtime(AidlObjectKind::Filter, LedgerId(i64::from(filter_id)))
-            else {
-                continue;
-            };
-            let object_id = entry.object_id;
-            let generation = entry.generation;
-            let owner_demux_id = self
-                .registry
-                .filter(FilterRuntimeId(filter_id))
-                .map(|filter| filter.owner_demux_id)
-                .ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "event配送準備中にlive filter registry entryがありません",
-                    )
-                })?;
-            let demux = self
-                .registry
-                .demux_runtime(DemuxRuntimeId(owner_demux_id))
-                .ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "event配送準備中にlive filter demuxがありません",
-                    )
-                })?;
-            let delivery_generation = order.generation();
-            if let Some(start) = demux
-                .project_filter_callback_start(&order)
-                .map_err(demux_runtime_error_to_hal)?
-            {
-                let start_id = start.start_id();
-                if start_id_snapshot_emitted.insert((
-                    object_id,
-                    generation,
-                    delivery_generation,
-                    start_id,
-                )) {
-                    snapshots.push(FilterEventDeliverySnapshot {
-                        origin: Some(self.registry.callback_snapshot_origin()),
-                        object_id,
-                        generation,
-                        filter_id,
-                        delivery_generation,
-                        delivery: FilterCallbackSnapshotDelivery::Start {
-                            receipt: start,
-                            event: FilterEventDelivery::StartId(start_id),
-                        },
-                    });
-                }
-            }
-            snapshots.push(FilterEventDeliverySnapshot {
-                origin: Some(self.registry.callback_snapshot_origin()),
+            failures.push_result(self.project_filter_delivery_snapshot(
+                order,
+                start_id_snapshot_emitted,
+                &mut snapshots,
+            ));
+        }
+        match failures.into_result() {
+            Ok(()) => Ok(snapshots),
+            Err(error) => Err((error, snapshots)),
+        }
+    }
+
+    fn project_filter_delivery_snapshot(
+        &mut self,
+        order: maleicacid_tuner_hal2_demux::FilterCallbackOrder,
+        start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, u64, i32)>,
+        snapshots: &mut Vec<FilterEventDeliverySnapshot>,
+    ) -> Result<(), HalError> {
+        let filter_id = order.filter_id();
+        let Some(entry) = self
+            .object_table
+            .live_entry_for_runtime(AidlObjectKind::Filter, LedgerId(i64::from(filter_id)))
+        else {
+            return Ok(());
+        };
+        let object_id = entry.object_id;
+        let generation = entry.generation;
+        let owner_demux_id = self
+            .registry
+            .filter(FilterRuntimeId(filter_id))
+            .map(|filter| filter.owner_demux_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "event配送準備中にlive filter registry entryがありません",
+                )
+            })?;
+        let demux = self
+            .registry
+            .demux_runtime(DemuxRuntimeId(owner_demux_id))
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "event配送準備中にlive filter demuxがありません",
+                )
+            })?;
+        let delivery_generation = order.generation();
+        if let Some(start) = demux
+            .project_filter_callback_start(&order)
+            .map_err(demux_runtime_error_to_hal)?
+        {
+            let start_id = start.start_id();
+            if start_id_snapshot_emitted.insert((
                 object_id,
                 generation,
-                filter_id,
                 delivery_generation,
-                delivery: FilterCallbackSnapshotDelivery::Ordinary(order),
-            });
+                start_id,
+            )) {
+                snapshots.push(FilterEventDeliverySnapshot {
+                    origin: Some(self.registry.callback_snapshot_origin()),
+                    object_id,
+                    generation,
+                    filter_id,
+                    delivery_generation,
+                    delivery: FilterCallbackSnapshotDelivery::Start {
+                        receipt: start,
+                        event: FilterEventDelivery::StartId(start_id),
+                    },
+                });
+            }
         }
-        Ok(snapshots)
+        snapshots.push(FilterEventDeliverySnapshot {
+            origin: Some(self.registry.callback_snapshot_origin()),
+            object_id,
+            generation,
+            filter_id,
+            delivery_generation,
+            delivery: FilterCallbackSnapshotDelivery::Ordinary(order),
+        });
+        Ok(())
     }
 
     fn filter_callback_owner_demux(
@@ -4511,6 +4542,233 @@ mod raw_filter_event_projection_tests {
             ts_payload.insert(0, 0);
         }
         (ts_payload, data)
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn delayed_poll_returns_healthy_snapshots_across_demux_and_projection_failure() {
+        for section in [false, true] {
+            let config = callback_test_config(section, false);
+            for separate_demux in [false, true] {
+                for fail_first in [false, true] {
+                    for deferred in [false, true] {
+                        for projection_fault in [false, true] {
+                            let (mut service, d1, f1) = configured_raw_filter(
+                                config.open_type,
+                                config.tpid,
+                                config.kind.clone(),
+                            );
+                            let (mut service, d2, f2) = if separate_demux {
+                                configured_raw_filter_in(
+                                    service,
+                                    config.open_type,
+                                    config.tpid,
+                                    config.kind.clone(),
+                                )
+                            } else {
+                                let f2 = add_callback_test_filter(&mut service, d1, &config, None);
+                                (service, d1, f2)
+                            };
+                            let ((failed_demux, failed), (healthy_demux, healthy)) = if fail_first {
+                                ((d1, f1), (d2, f2))
+                            } else {
+                                ((d2, f2), (d1, f1))
+                            };
+                            let delay = |service: &mut TunerServiceRuntime, filter_id, value| {
+                                service
+                                    .set_filter_delay_hint_request(
+                                        filter_id,
+                                        FilterDelayHintRequest {
+                                            kind: FilterDelayHintKind::TimeDelayMs,
+                                            value,
+                                        },
+                                    )
+                                    .unwrap();
+                            };
+                            if !deferred {
+                                delay(&mut service, f1, 60_000);
+                                delay(&mut service, f2, 60_000);
+                            }
+                            let (a, a_bytes) = callback_test_data(section, false);
+                            let packet = packet_with_payload(0x100, true, &a);
+                            let mut initial = push_and_project(&mut service, d1, &packet).1;
+                            if separate_demux {
+                                initial.extend(push_and_project(&mut service, d2, &packet).1);
+                            }
+                            if deferred {
+                                assert!(initial.iter().any(|s| s.filter_id() == healthy));
+                                for snapshot in initial {
+                                    service.defer_filter_callback_snapshot(snapshot).unwrap();
+                                }
+                            } else {
+                                assert!(initial.iter().all(|snapshot| matches!(
+                                    snapshot.event(),
+                                    FilterEventDelivery::Status(_)
+                                )));
+                                drop(initial);
+                                delay(&mut service, f1, 0);
+                                delay(&mut service, f2, 0);
+                            }
+                            if projection_fault {
+                                // Objectはlive、registryだけを除去して投影の不変条件違反を注入する。
+                                service
+                                    .registry
+                                    .unregister_filter(FilterRuntimeId(failed))
+                                    .unwrap();
+                            } else {
+                                service
+                                    .registry
+                                    .demux_runtime(DemuxRuntimeId(failed_demux))
+                                    .unwrap()
+                                    .close_filter_producer_gate_for_test(failed);
+                            }
+                            let (error, snapshots) =
+                                service.poll_filter_delay_delivery().unwrap_err();
+                            if projection_fault {
+                                assert_eq!(
+                                    error,
+                                    HalError::internal(
+                                        HalInternalKind::InvariantViolation,
+                                        "event配送準備中にlive filter registry entryがありません"
+                                    )
+                                );
+                            } else {
+                                assert_eq!(
+                                    error,
+                                    HalError::internal(
+                                        HalInternalKind::InvariantViolation,
+                                        "demux runtime queue操作に失敗しました"
+                                    )
+                                );
+                            }
+                            assert!(snapshots.iter().all(|s| s.filter_id() == healthy));
+                            let lengths =
+                                |snapshots: &[FilterEventDeliverySnapshot]| -> Vec<usize> {
+                                    snapshots
+                                        .iter()
+                                        .filter_map(|s| match s.event() {
+                                            FilterEventDelivery::Pes { data_length, .. }
+                                            | FilterEventDelivery::Section {
+                                                data_length, ..
+                                            } => Some(*data_length),
+                                            _ => None,
+                                        })
+                                        .collect()
+                                };
+                            assert_eq!(lengths(&snapshots), [a_bytes.len()]);
+                            let runtime = Arc::new(Mutex::new(service));
+                            for snapshot in &snapshots {
+                                deliver_current_for_test(&runtime, snapshot);
+                            }
+                            assert_eq!(
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .registry
+                                    .demux_runtime(DemuxRuntimeId(healthy_demux))
+                                    .unwrap()
+                                    .read_filter_fmq_bytes_for_test(healthy)
+                                    .unwrap(),
+                                a_bytes
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn immediate_and_playback_projection_failure_return_preceding_and_following_healthy_snapshots()
+    {
+        for section in [false, true] {
+            let config = callback_test_config(section, false);
+            for fail_first in [false, true] {
+                for playback in [false, true] {
+                    let (mut service, demux_id, f1) =
+                        configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+                    let f2 = add_callback_test_filter(&mut service, demux_id, &config, None);
+                    let dvr = playback.then(|| open_callback_test_playback(&mut service, demux_id));
+                    let (failed, healthy) = if fail_first { (f1, f2) } else { (f2, f1) };
+                    service
+                        .registry
+                        .unregister_filter(FilterRuntimeId(failed))
+                        .unwrap();
+                    let (a, a_bytes) = callback_test_data(section, false);
+                    let packet = packet_with_payload(0x100, true, &a);
+                    let runtime = Arc::new(Mutex::new(service));
+                    let (error, snapshots) = if let Some((dvr, object)) = dvr {
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .registry
+                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .write_playback_dvr_queue_bytes_for_test(dvr, &packet)
+                            .unwrap();
+                        TunerServiceRuntime::consume_playback_dvr_for_object(
+                            &runtime,
+                            object,
+                            AidlObjectGeneration(1),
+                        )
+                        .unwrap_err()
+                    } else {
+                        let mut guard = runtime.lock().unwrap();
+                        let mut report = guard
+                            .registry
+                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .push_validated_ts_packet_from_typed_request(
+                                ValidatedPacketIngressRequest::new(
+                                    &ValidatedTsPacket::validate(&packet).unwrap(),
+                                    TsInputOrigin::frontend(1),
+                                ),
+                            );
+                        guard
+                            .filter_event_delivery_snapshots(
+                                std::slice::from_mut(&mut report),
+                                &mut BTreeSet::new(),
+                            )
+                            .unwrap_err()
+                    };
+                    assert_eq!(
+                        error,
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "event配送準備中にlive filter registry entryがありません"
+                        )
+                    );
+                    assert!(snapshots.iter().all(|s| s.filter_id() == healthy));
+                    assert_eq!(
+                        snapshots
+                            .iter()
+                            .filter_map(|s| match s.event() {
+                                FilterEventDelivery::Pes { data_length, .. }
+                                | FilterEventDelivery::Section { data_length, .. } =>
+                                    Some(*data_length),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>(),
+                        [a_bytes.len()]
+                    );
+                    for snapshot in &snapshots {
+                        deliver_current_for_test(&runtime, snapshot);
+                    }
+                    assert_eq!(
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .registry
+                            .demux_runtime(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .read_filter_fmq_bytes_for_test(healthy)
+                            .unwrap(),
+                        a_bytes
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(feature = "test-playback-fmq")]

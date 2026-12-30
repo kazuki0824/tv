@@ -5,9 +5,9 @@ use std::time::Instant;
 
 use super::{
     demux_runtime_error_to_hal, DescrambleFailure, DescramblePacketDecision, DescramblePacketFlow,
-    FilterEventDeliverySnapshot, FrontendRuntimeId, HalError, HalInvalidStateKind,
-    PipelineBoundaryReason, PipelineReport, StreamBoundaryReport, TsInputOrigin,
-    TsPacketValidationError, TunerServiceRuntime, ValidatedTsPacket, TS_PACKET_SIZE,
+    FilterEventDeliverySnapshot, FirstErrorCollector, FrontendRuntimeId, HalError,
+    HalInvalidStateKind, PipelineBoundaryReason, PipelineReport, StreamBoundaryReport,
+    TsInputOrigin, TsPacketValidationError, TunerServiceRuntime, ValidatedTsPacket, TS_PACKET_SIZE,
 };
 use crate::registry::ResolvedDescramblerPacketFlow;
 
@@ -182,25 +182,37 @@ impl TunerServiceRuntime {
     /// 独立した遅延状態を持たず、確定済みイベントを既存のcallback配送経路へ投影する。
     pub fn poll_filter_delay_delivery(
         &mut self,
-    ) -> Result<(Vec<FilterEventDeliverySnapshot>, Option<Instant>), HalError> {
+    ) -> Result<
+        (Vec<FilterEventDeliverySnapshot>, Option<Instant>),
+        (HalError, Vec<FilterEventDeliverySnapshot>),
+    > {
         let demux_ids = self.registry.demux_ids();
         let mut reports = Vec::new();
+        let mut failures = FirstErrorCollector::new();
         for demux_id in &demux_ids {
-            let report = self
-                .registry
-                .demux_runtime_mut(*demux_id)
-                .ok_or_else(|| {
-                    HalError::invalid_state(
-                        HalInvalidStateKind::InvalidLifecycle,
-                        "demux runtime is missing while polling delayed filter events",
-                    )
-                })?
-                .take_ready_filter_callback_report()
-                .map_err(demux_runtime_error_to_hal)?;
-            reports.push(report);
+            let Some(demux_runtime) = self.registry.demux_runtime_mut(*demux_id) else {
+                failures.push_error(HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "demux runtime is missing while polling delayed filter events",
+                ));
+                continue;
+            };
+            match demux_runtime.take_ready_filter_callback_report() {
+                Ok(report) => reports.push(report),
+                Err((error, report)) => {
+                    failures.push_error(demux_runtime_error_to_hal(error));
+                    reports.push(*report);
+                }
+            }
         }
         let mut snapshots =
-            self.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new())?;
+            match self.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new()) {
+                Ok(snapshots) => snapshots,
+                Err((error, snapshots)) => {
+                    failures.push_error(error);
+                    snapshots
+                }
+            };
         FilterEventDeliverySnapshot::order_delivery_batch(&mut snapshots);
         let next_deadline = demux_ids
             .into_iter()
@@ -210,7 +222,10 @@ impl TunerServiceRuntime {
                     .and_then(|demux| demux.next_filter_delivery_deadline())
             })
             .min();
-        Ok((snapshots, next_deadline))
+        match failures.into_result() {
+            Ok(()) => Ok((snapshots, next_deadline)),
+            Err(error) => Err((error, snapshots)),
+        }
     }
 
     pub(super) fn decide_descrambled_packet<'packet>(

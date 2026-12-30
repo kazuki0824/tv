@@ -1,13 +1,16 @@
 use super::{DemuxRuntime, DemuxRuntimeError};
 use crate::config::FilterDelayReadiness;
 use crate::packet_pipeline::{PipelineGeneratedEvent, PipelineReport};
+use maleicacid_tuner_hal2_common::FirstErrorCollector;
 
 impl DemuxRuntime {
     /// 既存のFilterDelayHint状態で配送可能になったcallback eventだけを取り出す。
     /// 遅延状態の正本はFilterRuntime、保留eventの正本はFilterProducerDrainGateに置く。
     fn take_ready_filter_events(
         &mut self,
-    ) -> Result<Vec<PipelineGeneratedEvent>, DemuxRuntimeError> {
+        events: &mut Vec<PipelineGeneratedEvent>,
+        failures: &mut FirstErrorCollector<DemuxRuntimeError>,
+    ) {
         let ready_filter_ids: Vec<i32> = self
             .filters
             .iter()
@@ -18,38 +21,53 @@ impl DemuxRuntime {
             })
             .collect();
 
-        let mut events = Vec::new();
         for filter_id in ready_filter_ids {
             let pending = self
                 .filter_producer_gates
                 .get(&filter_id)
-                .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
-                .take_pending_events()
-                .map_err(|_| DemuxRuntimeError::queue_runtime_failure(filter_id))?;
-            self.filters
-                .get_mut(&filter_id)
-                .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
-                .commit_delivery_batch();
-            events.extend(pending);
+                .ok_or(DemuxRuntimeError::filter_missing(filter_id))
+                .and_then(|gate| {
+                    gate.take_pending_events()
+                        .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
+                });
+            match pending {
+                Ok(mut pending) => {
+                    let Some(filter) = self.filters.get_mut(&filter_id) else {
+                        failures.push_error(DemuxRuntimeError::filter_missing(filter_id));
+                        continue;
+                    };
+                    filter.commit_delivery_batch();
+                    events.append(&mut pending);
+                }
+                Err(error) => failures.push_error(error),
+            }
         }
-        Ok(events)
     }
 
     pub fn take_ready_filter_callback_report(
         &mut self,
-    ) -> Result<PipelineReport, DemuxRuntimeError> {
+    ) -> Result<PipelineReport, (DemuxRuntimeError, Box<PipelineReport>)> {
         let mut report = PipelineReport::default();
+        let mut failures = FirstErrorCollector::new();
+        // 各gateは独立する。後続の失敗で既に取得済みの正常な票を捨てない。
         for id in self.ready_deferred_filter_ids() {
-            report
-                .callback_orders
-                .extend(self.take_deferred_filter_callbacks(id)?);
+            match self.take_deferred_filter_callbacks(id) {
+                Ok(mut orders) => report.callback_orders.append(&mut orders),
+                Err(error) => failures.push_error(error),
+            }
         }
-        report.generated_events = self.take_ready_filter_events()?;
+        self.take_ready_filter_events(&mut report.generated_events, &mut failures);
         for event in &report.generated_events {
-            self.project_committed_filter_callback(event, &mut report.callback_orders)
-                .map_err(|(_, error)| error)?;
+            if let Err((_, error)) =
+                self.project_committed_filter_callback(event, &mut report.callback_orders)
+            {
+                failures.push_error(error);
+            }
         }
-        Ok(report)
+        match failures.into_result() {
+            Ok(()) => Ok(report),
+            Err(error) => Err((error, Box::new(report))),
+        }
     }
 
     /// FilterRuntimeが保持する正本deadlineのうち、最も早い時刻を返す。
@@ -79,6 +97,211 @@ mod tests {
     use crate::runtime::filter::{FilterRuntime, FilterStatusEvent};
     use crate::runtime::filter_producer_drain_gate::FilterProducerDrainGate;
     use std::time::Duration;
+
+    #[test]
+    fn delayed_poll_returns_healthy_fmq_notifications_despite_other_gate_failure() {
+        use crate::{
+            FilterCallbackEvent, FilterCallbackOrderPlan, FilterConfig, FilterConfigKind,
+            FilterRuntimeConfigureRequest, FilterRuntimeRegistrationRequest, OpenFilterRequest,
+            PesSettings, TsInputOrigin, PES_STREAM_ID_WILDCARD,
+        };
+        #[derive(Clone, Copy, Debug)]
+        enum Fault {
+            DeferredClosed,
+            DeferredPoisoned,
+            TimedClosed,
+            TimedPoisoned,
+            Projection,
+        }
+        #[derive(Clone, Copy, Debug)]
+        enum Boundary {
+            Continue,
+            Flush,
+            Close,
+        }
+        for section in [false, true] {
+            let kind = if section {
+                FilterOpenType::TsSection
+            } else {
+                FilterOpenType::TsPes
+            };
+            let data = |second| {
+                let bytes = if section {
+                    vec![
+                        0x70,
+                        0x70,
+                        5,
+                        0xea,
+                        0x60,
+                        0x12,
+                        0x34,
+                        if second { 2 } else { 1 },
+                    ]
+                } else if second {
+                    vec![0, 0, 1, 0xe0, 0, 8, 0x80, 0, 0, 4, 5, 6, 7, 8]
+                } else {
+                    vec![0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3]
+                };
+                let mut payload = bytes.clone();
+                if section {
+                    payload.insert(0, 0);
+                }
+                let mut packet = [0xff; 188];
+                packet[0] = 0x47;
+                packet[1] = 0x41;
+                packet[2] = 0;
+                packet[3] = 0x30 | u8::from(second);
+                let adaptation = 183 - payload.len();
+                packet[4] = adaptation as u8;
+                packet[5] = 0;
+                packet[5 + adaptation..].copy_from_slice(&payload);
+                (packet, bytes)
+            };
+            for fail_id in [1, 2] {
+                let healthy = 3 - fail_id;
+                for fault in [
+                    Fault::DeferredClosed,
+                    Fault::DeferredPoisoned,
+                    Fault::TimedClosed,
+                    Fault::TimedPoisoned,
+                    Fault::Projection,
+                ] {
+                    for boundary in [Boundary::Continue, Boundary::Flush, Boundary::Close] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        let deferred =
+                            matches!(fault, Fault::DeferredClosed | Fault::DeferredPoisoned);
+                        for id in [1, 2] {
+                            demux
+                                .register_filter_from_typed_request(
+                                    FilterRuntimeRegistrationRequest::new(
+                                        id,
+                                        &OpenFilterRequest {
+                                            open_type: kind,
+                                            buffer_size: 4096,
+                                            callback_present: true,
+                                        },
+                                        64,
+                                    ),
+                                )
+                                .unwrap();
+                            demux.configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(id, FilterConfig {
+                                open_type: kind, tpid: 0x100,
+                                kind: if section { FilterConfigKind::TsSection {
+                                    check_crc: false, repeat: true, raw: false, length_field_bits: 12,
+                                    condition: crate::config::SectionRuntimeConfig::match_all_repeat().condition,
+                                }} else { FilterConfigKind::TsPes(PesSettings { stream_id: PES_STREAM_ID_WILDCARD, raw: false }) },
+                            })).1.unwrap();
+                            demux.start_filter_runtime(id).unwrap();
+                            if !deferred {
+                                demux
+                                    .set_filter_delay_hint(id, FilterDelayHint::TimeDelayMs(60_000))
+                                    .unwrap();
+                            }
+                        }
+                        let (a, a_bytes) = data(false);
+                        let mut first =
+                            demux.push_ts_packet_from_origin(&a, TsInputOrigin::frontend(1));
+                        let orders = first.take_callback_orders();
+                        if deferred {
+                            assert!(!orders.is_empty());
+                            for order in orders {
+                                assert!(demux
+                                    .defer_filter_callback_order(order)
+                                    .unwrap()
+                                    .is_none());
+                            }
+                        } else {
+                            assert!(orders.iter().all(|order| matches!(
+                                order.event(),
+                                FilterCallbackEvent::Status(_)
+                            )));
+                            drop(orders);
+                            for id in [1, 2] {
+                                demux
+                                    .set_filter_delay_hint(id, FilterDelayHint::TimeDelayMs(0))
+                                    .unwrap();
+                            }
+                        }
+                        let gate = demux.filter_producer_gates.get(&fail_id).unwrap();
+                        match fault {
+                            Fault::DeferredClosed | Fault::TimedClosed => {
+                                gate.close().unwrap();
+                            }
+                            Fault::DeferredPoisoned | Fault::TimedPoisoned => {
+                                gate.poison_data_lock_for_test()
+                            }
+                            Fault::Projection => gate.exhaust_callback_orders_for_test(),
+                        }
+                        let (error, mut report) =
+                            demux.take_ready_filter_callback_report().unwrap_err();
+                        assert_eq!(error.id, Some(fail_id));
+                        let mut orders = report.take_callback_orders();
+                        let healthy_lengths =
+                            |orders: &[crate::FilterCallbackOrder]| -> Vec<usize> {
+                                orders
+                                    .iter()
+                                    .filter(|order| order.filter_id() == healthy)
+                                    .filter_map(|order| match order.event() {
+                                        FilterCallbackEvent::Pes { data_length, .. }
+                                        | FilterCallbackEvent::Section { data_length, .. } => {
+                                            Some(*data_length)
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            };
+                        assert_eq!(
+                            healthy_lengths(&orders),
+                            [a_bytes.len()],
+                            "{section} {fault:?} {boundary:?} fail={fail_id}"
+                        );
+                        // Returned receipts retain the original gate and generation, including a subsequent lifecycle boundary.
+                        match boundary {
+                            Boundary::Flush => demux.flush_filter_runtime(healthy).unwrap(),
+                            Boundary::Close => {
+                                demux.remove_filter(healthy).unwrap();
+                            }
+                            Boundary::Continue => {}
+                        }
+                        for order in orders.iter().filter(|order| order.filter_id() == healthy) {
+                            let plan = demux.plan_filter_callback_order(order).unwrap();
+                            if matches!(boundary, Boundary::Continue) {
+                                assert!(matches!(plan, FilterCallbackOrderPlan::Ready));
+                                let mut permit = demux
+                                    .filter_callback_admission(order)
+                                    .unwrap()
+                                    .unwrap()
+                                    .acquire()
+                                    .unwrap()
+                                    .unwrap();
+                                assert!(demux
+                                    .begin_callback_delivery_call(healthy, &mut permit, &[order])
+                                    .unwrap());
+                                demux.commit_callback_delivery(healthy, permit).unwrap();
+                            } else {
+                                assert!(matches!(plan, FilterCallbackOrderPlan::Stale));
+                            }
+                        }
+                        if matches!(boundary, Boundary::Continue) {
+                            // After isolating the injected failing Filter, the next payload must arrive without losing the earlier bytes.
+                            demux.filters.get_mut(&fail_id).unwrap().mark_failed();
+                            let (b, b_bytes) = data(true);
+                            let mut next =
+                                demux.push_ts_packet_from_origin(&b, TsInputOrigin::frontend(1));
+                            let mut next_orders = next.take_callback_orders();
+                            assert_eq!(healthy_lengths(&next_orders), [b_bytes.len()]);
+                            orders.append(&mut next_orders);
+                            assert_eq!(healthy_lengths(&orders), [a_bytes.len(), b_bytes.len()]);
+                            assert_eq!(
+                                demux.read_filter_fmq_bytes_for_test(healthy).unwrap(),
+                                [a_bytes, b_bytes].concat()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn time_delay_releases_pending_event_without_another_packet() {
