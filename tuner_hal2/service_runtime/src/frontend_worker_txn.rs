@@ -755,7 +755,7 @@ impl FrontendWorkerReaperHandle {
         self.runtime.enqueue_with_reservation(job, reservation)
     }
 
-    fn has_pending_frontend(&self, frontend_id: i32) -> Result<bool, HalError> {
+    pub(crate) fn has_pending_frontend(&self, frontend_id: i32) -> Result<bool, HalError> {
         let tune = (frontend_id, FrontendWorkerKind::Tune);
         let scan = (frontend_id, FrontendWorkerKind::Scan);
         self.runtime.any_pending([&tune, &scan])
@@ -5902,7 +5902,7 @@ fn finish_committed_tune_replacement(
     )
 }
 
-fn wait_for_frontend_reaper_release<'a>(
+pub(crate) fn wait_for_frontend_reaper_release<'a>(
     runtime: &'a SharedRuntime,
     reaper: &FrontendWorkerReaperHandle,
     mut guard: MutexGuard<'a, TunerServiceRuntime>,
@@ -12201,6 +12201,283 @@ mod scan_contract_tests {
                         guard.registry().lnb_runtime(lnb_id).unwrap().state(),
                         LnbRuntimeState::Quarantined
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_fixed_power_begin_waits_for_scan_continuation_reap_before_acquisition() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId, AFTER_LNB_PHYSICAL_IO};
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FrontendSettingsRequest};
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
+
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            for competing in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                // 回収待機timeout、期限内の回収成功、既に回収済みの対照。
+                for (pending, timeout) in [(true, true), (true, false), (false, false)] {
+                    let frontend_id = FrontendRuntimeId(1);
+                    let lnb_id = LnbRuntimeId(10001);
+                    let mut service = runtime_with_lnb(profile);
+                    service.set_worker_reaper_deadline_for_test(if timeout { 300 } else { 5_000 });
+                    let object = open_frontend_with_fixed_15v_for_test(
+                        &mut service,
+                        frontend_id,
+                        lnb_id,
+                        Some(lnb_id),
+                    );
+                    let object_id = object.object_id();
+                    let object_generation = object.generation();
+                    let request = fixed_power_isdbs_request(Some(0x4010));
+                    let old_generation = crate::tests::commit_single_candidate_auto_scan_for_test(
+                        &mut service,
+                        frontend_id.0,
+                        &request,
+                    );
+                    let runtime = Arc::new(Mutex::new(service));
+                    let worker_runtime = runtime.clone();
+                    let (finish_tx, finish_rx) = mpsc::channel();
+                    let (finished_tx, finished_rx) = mpsc::channel();
+                    let (return_tx, return_rx) = mpsc::channel();
+                    crate::tests::start_frontend_worker_fixture(
+                        &mut runtime.lock().unwrap(),
+                        frontend_id.0,
+                        FrontendWorkerKind::Scan,
+                        old_generation,
+                        move |ctx| {
+                            finish_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            let notifier: FrontendScanNotifier = Arc::new(|_, _, _| Ok(()));
+                            commit_and_deliver_frontend_scan_lock(
+                                &worker_runtime,
+                                &notifier,
+                                frontend_id.0,
+                                ctx.generation(),
+                                None,
+                            )
+                            .unwrap();
+                            let completion = finish_frontend_worker_execution(
+                                &worker_runtime,
+                                &ctx,
+                                Ok(()),
+                                Some(Ok(())),
+                            );
+                            finished_tx.send(completion.cleanup_result.clone()).unwrap();
+                            // 終端受理とlease解放は完了したがworkerのreturnはまだ。
+                            return_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                            completion
+                        },
+                    )
+                    .unwrap();
+                    let (begin_ready_tx, begin_ready_rx) = mpsc::channel();
+                    let (begin_go_tx, begin_go_rx) = mpsc::channel();
+                    let (acquire_tx, acquire_rx) = mpsc::channel();
+                    let (acquired_tx, acquired_rx) = mpsc::channel();
+                    let (acquired_go_tx, acquired_go_rx) = mpsc::channel();
+                    let competing_runtime = runtime.clone();
+                    let mut competing_request = request.clone();
+                    competing_request.frequency = 1_087_840_000;
+                    let new_begin = std::thread::spawn(move || {
+                        if competing == FrontendWorkerKind::Scan && pending {
+                            // Scanは最初の回収確認を済ませた後、固定給電準備の前で停止。
+                            SCAN_BEFORE_POWER_PREPARATION.with(|barrier| {
+                                *barrier.borrow_mut() = Some((begin_ready_tx, begin_go_rx));
+                            });
+                        } else {
+                            begin_ready_tx.send(()).unwrap();
+                            begin_go_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
+                        let observed_runtime = competing_runtime.clone();
+                        AFTER_LNB_PHYSICAL_IO.with(|hook| {
+                            *hook.borrow_mut() = Some(Box::new(move || {
+                                acquire_tx
+                                    .send(
+                                        observed_runtime
+                                            .lock()
+                                            .unwrap()
+                                            .registry()
+                                            .frontend_fixed_power_lnb(frontend_id),
+                                    )
+                                    .unwrap();
+                                if !timeout {
+                                    let acquired_barrier = move || {
+                                        acquired_tx.send(()).unwrap();
+                                        acquired_go_rx
+                                            .recv_timeout(Duration::from_secs(2))
+                                            .unwrap();
+                                    };
+                                    if pending {
+                                        // 回収待機後に新leaseの取得が完了した点で停止する。
+                                        AFTER_LNB_PHYSICAL_IO.with(|next| {
+                                            *next.borrow_mut() = Some(Box::new(acquired_barrier));
+                                        });
+                                    } else {
+                                        acquired_barrier();
+                                    }
+                                }
+                            }));
+                        });
+                        ObjectMethodUseCase::execute_shared_after_live(
+                            &competing_runtime,
+                            object_id,
+                            object_generation,
+                            AidlObjectKind::Frontend,
+                            || {
+                                Ok::<_, HalError>((
+                                    match competing {
+                                        FrontendWorkerKind::Tune => {
+                                            AidlMethodCall::FrontendTune(competing_request.clone())
+                                        }
+                                        FrontendWorkerKind::Scan => {
+                                            AidlMethodCall::FrontendScan(competing_request.clone())
+                                        }
+                                    },
+                                    FrontendSettingsRequest {
+                                        request: competing_request,
+                                        requested_settings: Vec::new(),
+                                    },
+                                ))
+                            },
+                            |shared, token, settings| match competing {
+                                FrontendWorkerKind::Tune => FrontendTuneScanTxn::begin_tune(
+                                    shared,
+                                    object_id,
+                                    object_generation,
+                                    settings,
+                                    competing,
+                                    Arc::new(|_, _, _| Ok(())),
+                                    token,
+                                ),
+                                FrontendWorkerKind::Scan => FrontendTuneScanTxn::begin_scan(
+                                    shared,
+                                    object_id,
+                                    object_generation,
+                                    settings,
+                                    FrontendScanMode::Auto,
+                                    Arc::new(|_, _, _| Ok(())),
+                                    token,
+                                ),
+                            },
+                        )
+                    });
+                    begin_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    finish_tx.send(()).unwrap();
+                    assert_eq!(
+                        finished_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        Ok(())
+                    );
+                    assert_eq!(
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .registry()
+                            .frontend_fixed_power_lnb(frontend_id),
+                        None
+                    );
+                    if !pending {
+                        return_tx.send(()).unwrap();
+                    }
+                    let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
+                    let continuation_runtime = runtime.clone();
+                    let continuation = std::thread::spawn(move || {
+                        begin_auto_scan_for_test(
+                            &continuation_runtime,
+                            object_id,
+                            object_generation,
+                            request,
+                            Arc::new(|_, _, _| Ok(())),
+                        )
+                    });
+                    let continuation = if pending {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        loop {
+                            let guard = runtime.lock().unwrap();
+                            if reaper.has_pending_frontend(frontend_id.0).unwrap() {
+                                assert_eq!(
+                                    guard
+                                        .query()
+                                        .frontend_runtime_snapshot(frontend_id.0)
+                                        .unwrap()
+                                        .generation,
+                                    old_generation + 1
+                                );
+                                break;
+                            }
+                            assert!(Instant::now() < deadline);
+                            drop(guard);
+                            std::thread::yield_now();
+                        }
+                        Some(continuation)
+                    } else {
+                        continuation.join().unwrap().unwrap();
+                        None
+                    };
+                    begin_go_tx.send(()).unwrap();
+                    let first_lease = acquire_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    if timeout {
+                        assert!(matches!(
+                            new_begin.join().unwrap(),
+                            Err(ObjectMethodUseCaseBuildError::Runtime(_))
+                        ));
+                        assert!(continuation.unwrap().join().unwrap().is_err());
+                        return_tx.send(()).unwrap();
+                        reaper
+                            .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
+                            .unwrap();
+                        let guard = runtime.lock().unwrap();
+                        assert_eq!(
+                            first_lease, None,
+                            "profile={profile:?} competing={competing:?}"
+                        );
+                        assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+                        assert!(!guard.registry().fixed_power_begin_pending(frontend_id));
+                        assert_eq!(
+                            guard.registry().lnb_committed_rail_voltage(lnb_id),
+                            Some(LnbVoltage::Voltage15V)
+                        );
+                    } else {
+                        if let Some(continuation) = continuation {
+                            return_tx.send(()).unwrap();
+                            continuation.join().unwrap().unwrap();
+                        }
+                        acquired_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        {
+                            let guard = runtime.lock().unwrap();
+                            assert_eq!(
+                                first_lease,
+                                (!pending).then_some(lnb_id),
+                                "profile={profile:?} competing={competing:?}"
+                            );
+                            assert_eq!(
+                                guard.registry().frontend_fixed_power_lnb(frontend_id),
+                                Some(lnb_id)
+                            );
+                            assert_eq!(
+                                guard
+                                    .query()
+                                    .frontend_runtime_snapshot(frontend_id.0)
+                                    .unwrap()
+                                    .generation,
+                                old_generation + 1
+                            );
+                        }
+                        acquired_go_tx.send(()).unwrap();
+                        new_begin.join().unwrap().unwrap();
+                        assert_eq!(
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .query()
+                                .frontend_runtime_snapshot(frontend_id.0)
+                                .unwrap()
+                                .generation,
+                            old_generation + 2
+                        );
+                    }
                 }
             }
         }

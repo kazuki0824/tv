@@ -3,7 +3,8 @@ use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCas
 use crate::frontend_worker_txn::{
     record_deferred_fixed_power_release_failure, start_frontend_backend_scan_session_worker,
     start_frontend_backend_tune_worker, stop_frontend_scan_object, stop_frontend_tune_object,
-    FrontendScanNotification, FrontendScanNotifier, FrontendTuneNotification, FrontendTuneNotifier,
+    wait_for_frontend_reaper_release, FrontendScanNotification, FrontendScanNotifier,
+    FrontendTuneNotification, FrontendTuneNotifier,
 };
 use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::registry::{FrontendRuntimeId, LnbRuntimeId, SatellitePowerTopology};
@@ -676,7 +677,7 @@ impl FrontendTuneScanTxn {
             (frontend_id, lnb_id, authority)
         };
 
-        authority.execute(|permit| {
+        let attempt = |permit: crate::registry::LnbPhysicalIoPermit<'_>| {
             let (prepared, newly_retained) = {
                 let mut guard = TunerServiceRuntime::lock_shared(
                     runtime.as_ref(),
@@ -699,8 +700,36 @@ impl FrontendTuneScanTxn {
                         .frontend_runtime(frontend_id)?
                         .is_locked_scan_continuation(request)
                     {
-                        return Ok(FrontendFixedPowerPreparation::LockedScanContinuation);
+                        return Ok(Some(FrontendFixedPowerPreparation::LockedScanContinuation));
                     }
+                }
+                // 旧workerの回収待機に先行して新規leaseを取得すると、begin失敗時の
+                // 解放が旧workerの回収義務に阻まれる。既存leaseはその回収元で処理する。
+                if guard
+                    .registry()
+                    .frontend_fixed_power_lnb(frontend_id)
+                    .is_none()
+                {
+                    if let Some(reaper) = guard.frontend_worker_reaper_handle() {
+                        if reaper.has_pending_frontend(frontend_id.0)? {
+                            return Ok(None);
+                        }
+                    }
+                }
+                if guard
+                    .registry()
+                    .lnb_for_frontend(frontend_id)
+                    .map(|lnb| lnb.id)
+                    != Some(lnb_id)
+                    || !guard
+                        .registry()
+                        .lnb_physical_io_authority(lnb_id)
+                        .is_some_and(|current| current.matches_permit(&permit))
+                {
+                    return Err(HalError::invalid_state(
+                        maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+                        "frontend fixed-power rail changed before lease acquisition",
+                    ));
                 }
                 let newly_retained = guard
                     .registry_mut()
@@ -723,10 +752,10 @@ impl FrontendTuneScanTxn {
                     let reservation = guard
                         .registry_mut()
                         .reserve_fixed_power_begin(frontend_id)?;
-                    return Ok(FrontendFixedPowerPreparation::reserved(
+                    return Ok(Some(FrontendFixedPowerPreparation::reserved(
                         runtime,
                         reservation,
-                    ));
+                    )));
                 }
                 if guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
                     lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Closed
@@ -776,10 +805,10 @@ impl FrontendTuneScanTxn {
                     let reservation = guard
                         .registry_mut()
                         .reserve_fixed_power_begin(frontend_id)?;
-                    Ok(FrontendFixedPowerPreparation::reserved(
+                    Ok(Some(FrontendFixedPowerPreparation::reserved(
                         runtime,
                         reservation,
-                    ))
+                    )))
                 }
                 Err(error)
                     if matches!(
@@ -795,6 +824,34 @@ impl FrontendTuneScanTxn {
                 }
                 Err(error) => Err(error),
             }
+        };
+        if let Some(preparation) = authority.execute(&attempt)? {
+            return Ok(preparation);
+        }
+        // 回収には物理gateとservice lockが必要となる。両方を解放して既存の期限で待つ。
+        let guard = TunerServiceRuntime::lock_shared(
+            runtime.as_ref(),
+            "固定給電のworker回収待機中にservice runtimeのロックが汚染されました",
+        )?;
+        let reaper = guard.frontend_worker_reaper_handle().ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend worker reaper is missing",
+            )
+        })?;
+        drop(wait_for_frontend_reaper_release(
+            runtime,
+            &reaper,
+            guard,
+            object_id,
+            object_generation,
+            frontend_id.0,
+        )?);
+        authority.execute(attempt)?.ok_or_else(|| {
+            HalError::cleanup_failed(
+                "frontend worker reaperの受付",
+                "runtime再取得中に新しいfrontend reaper ownershipが開始されました",
+            )
         })
     }
 
