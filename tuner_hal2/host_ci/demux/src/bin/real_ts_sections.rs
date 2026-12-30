@@ -214,10 +214,10 @@ impl Capture {
 
     fn packet(&mut self, packet: &[u8]) -> Result<(), String> {
         let validated = checked(ValidatedTsPacket::validate(packet))?;
-        let report = self.runtime.push_validated_ts_packet_from_typed_request(
+        let mut report = self.runtime.push_validated_ts_packet_from_typed_request(
             ValidatedPacketIngressRequest::new(&validated, TsInputOrigin::frontend(1)),
         );
-        for diagnostic in &report.diagnostics {
+        for diagnostic in report.observations().diagnostics {
             if !matches!(
                 diagnostic,
                 PipelineDiagnostic::NoPayloadAssemblySuppressed { .. }
@@ -225,11 +225,26 @@ impl Capture {
                 return Err(format!("packet {}: {diagnostic:?}", self.packets));
             }
         }
-        if report.malformed_packets != 0 || report.dropped_packets != 0 {
+        if *report.observations().malformed_packets != 0
+            || *report.observations().dropped_packets != 0
+        {
             return Err(format!("packet {}: rejected", self.packets));
         }
         self.packets += 1;
-        for event in report.generated_events {
+        for order in report.take_callback_orders() {
+            let id = order.filter_id();
+            let admission = checked(self.runtime.filter_callback_admission(&order))?
+                .ok_or("callback admission missing")?;
+            let mut permit = checked(admission.acquire())?.ok_or("callback permit missing")?;
+            if !checked(
+                self.runtime
+                    .begin_callback_delivery_call(id, &mut permit, &[&order]),
+            )? {
+                return Err("callback delivery refused".into());
+            }
+            checked(self.runtime.commit_callback_delivery(id, permit))?;
+        }
+        for event in report.observations().generated_events {
             if let PipelineGeneratedEvent::SectionPayloadReady {
                 filter_id,
                 pid,
@@ -238,24 +253,24 @@ impl Capture {
                 ..
             } = event
             {
-                if raw {
+                if *raw {
                     return Err("raw section".into());
                 }
                 let index = self
                     .filters
                     .iter()
                     .position(|&(id, expected_pid)| {
-                        id == filter_id && expected_pid == pid.to_i32_for_aidl_boundary()
+                        id == *filter_id && expected_pid == pid.to_i32_for_aidl_boundary()
                     })
                     .ok_or("unknown filter")?;
-                self.payloads[index].extend_from_slice(&bytes);
+                self.payloads[index].extend_from_slice(bytes);
                 self.output.extend_from_slice(&self.sections.to_be_bytes());
                 self.output.extend_from_slice(&self.packets.to_be_bytes());
                 self.output
                     .extend_from_slice(&pid.to_i32_for_aidl_boundary().to_be_bytes());
                 self.output
                     .extend_from_slice(&checked(u32::try_from(bytes.len()))?.to_be_bytes());
-                self.output.extend_from_slice(&bytes);
+                self.output.extend_from_slice(bytes);
                 self.sections += 1;
                 if self.output.len() > 1024 * 1024 {
                     return Err("output limit".into());
@@ -265,7 +280,7 @@ impl Capture {
                 descriptor,
             } = event
             {
-                self.record_video(filter_id, descriptor)?;
+                self.record_video(*filter_id, descriptor.clone())?;
             }
         }
         Ok(())

@@ -113,15 +113,23 @@ fn record_payload_stays_on_dvr_fmq_and_byte_number_follows_dvr_commits() {
     let first_report = demux.push_validated_ts_packet_from_typed_request(
         ValidatedPacketIngressRequest::new(&first_validated, TsInputOrigin::frontend(1)),
     );
-    assert!(first_report.generated_events.iter().any(|event| matches!(
-        event,
-        PipelineGeneratedEvent::RecordIndex { filter_id: 1, data }
-            if data.byte_number == 0
-    )));
-    assert!(first_report.generated_events.iter().all(|event| !matches!(
-        event,
-        PipelineGeneratedEvent::FilterStatus { filter_id: 1, .. }
-    )));
+    assert!(first_report
+        .observations()
+        .generated_events
+        .iter()
+        .any(|event| matches!(
+            event,
+            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data }
+                if data.byte_number == 0
+        )));
+    assert!(first_report
+        .observations()
+        .generated_events
+        .iter()
+        .all(|event| !matches!(
+            event,
+            PipelineGeneratedEvent::FilterStatus { filter_id: 1, .. }
+        )));
 
     let second = record_packet(0x0100, 1);
     let second_validated =
@@ -129,15 +137,23 @@ fn record_payload_stays_on_dvr_fmq_and_byte_number_follows_dvr_commits() {
     let second_report = demux.push_validated_ts_packet_from_typed_request(
         ValidatedPacketIngressRequest::new(&second_validated, TsInputOrigin::frontend(1)),
     );
-    assert!(second_report.generated_events.iter().any(|event| matches!(
-        event,
-        PipelineGeneratedEvent::RecordIndex { filter_id: 1, data }
-            if data.byte_number == 188
-    )));
-    assert!(second_report.generated_events.iter().all(|event| !matches!(
-        event,
-        PipelineGeneratedEvent::FilterStatus { filter_id: 1, .. }
-    )));
+    assert!(second_report
+        .observations()
+        .generated_events
+        .iter()
+        .any(|event| matches!(
+            event,
+            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data }
+                if data.byte_number == 188
+        )));
+    assert!(second_report
+        .observations()
+        .generated_events
+        .iter()
+        .all(|event| !matches!(
+            event,
+            PipelineGeneratedEvent::FilterStatus { filter_id: 1, .. }
+        )));
 
     let queues = host_ci_queue_snapshots();
     assert_eq!(
@@ -158,18 +174,33 @@ fn record_payload_stays_on_dvr_fmq_and_byte_number_follows_dvr_commits() {
 
 fn record_events(demux: &mut DemuxRuntime, packet: &[u8; 188]) -> Vec<TsRecordEventData> {
     let validated = ValidatedTsPacket::validate(packet).unwrap();
-    demux
-        .push_validated_ts_packet_from_typed_request(ValidatedPacketIngressRequest::new(
-            &validated,
-            TsInputOrigin::frontend(1),
-        ))
+    let mut report = demux.push_validated_ts_packet_from_typed_request(
+        ValidatedPacketIngressRequest::new(&validated, TsInputOrigin::frontend(1)),
+    );
+    let indexes = report
+        .observations()
         .generated_events
-        .into_iter()
+        .iter()
         .filter_map(|event| match event {
-            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data } => Some(data),
+            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data } => Some(*data),
             _ => None,
         })
-        .collect()
+        .collect();
+    for order in report.take_callback_orders() {
+        let id = order.filter_id();
+        let mut permit = demux
+            .filter_callback_admission(&order)
+            .unwrap()
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .unwrap();
+        assert!(demux
+            .begin_callback_delivery_call(id, &mut permit, &[&order])
+            .unwrap());
+        demux.commit_callback_delivery(id, permit).unwrap();
+    }
+    indexes
 }
 
 fn payload_packet(cc: u8, pusi: bool, payload: &[u8]) -> [u8; 188] {

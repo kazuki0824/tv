@@ -544,18 +544,62 @@ pub enum PipelineInputKind {
 #[derive(Debug, Default, Eq, PartialEq)]
 #[must_use = "取得済み通知を含む報告は配送または回収する必要があります"]
 pub struct PipelineReport {
-    pub accepted_packets: usize,
-    pub dropped_packets: usize,
-    pub malformed_packets: usize,
-    pub drop_reasons: Vec<PipelineDropReason>,
-    pub assembly_suppression_reasons: Vec<PipelineAssemblySuppressionReason>,
-    pub delivery_actions: Vec<PipelineDeliveryAction>,
-    pub generated_events: Vec<PipelineGeneratedEvent>,
+    pub(crate) accepted_packets: usize,
+    pub(crate) dropped_packets: usize,
+    pub(crate) malformed_packets: usize,
+    pub(crate) drop_reasons: Vec<PipelineDropReason>,
+    pub(crate) assembly_suppression_reasons: Vec<PipelineAssemblySuppressionReason>,
+    pub(crate) delivery_actions: Vec<PipelineDeliveryAction>,
+    pub(crate) generated_events: Vec<PipelineGeneratedEvent>,
     pub(crate) callback_orders: Vec<crate::FilterCallbackOrder>,
-    pub diagnostics: Vec<PipelineDiagnostic>,
+    pub(crate) diagnostics: Vec<PipelineDiagnostic>,
+}
+
+/// 配送票の所有権を伴わない入力処理の観測値。
+pub struct PipelineReportObservations<'a> {
+    pub accepted_packets: &'a usize,
+    pub dropped_packets: &'a usize,
+    pub malformed_packets: &'a usize,
+    pub drop_reasons: &'a [PipelineDropReason],
+    pub assembly_suppression_reasons: &'a [PipelineAssemblySuppressionReason],
+    pub delivery_actions: &'a [PipelineDeliveryAction],
+    pub generated_events: &'a [PipelineGeneratedEvent],
+    pub diagnostics: &'a [PipelineDiagnostic],
 }
 
 impl PipelineReport {
+    /// ```compile_fail,E0616
+    /// use maleicacid_tuner_hal2_demux::PipelineReport;
+    /// fn discard(report: PipelineReport) {
+    ///     let _events = report.generated_events;
+    /// }
+    /// ```
+    /// ```compile_fail,E0515
+    /// use maleicacid_tuner_hal2_demux::PipelineReport;
+    /// fn discard(report: PipelineReport) {
+    ///     let _events = Some(report).map(|r| r.observations().generated_events);
+    /// }
+    /// ```
+    pub fn observations(&self) -> PipelineReportObservations<'_> {
+        PipelineReportObservations {
+            accepted_packets: &self.accepted_packets,
+            dropped_packets: &self.dropped_packets,
+            malformed_packets: &self.malformed_packets,
+            drop_reasons: &self.drop_reasons,
+            assembly_suppression_reasons: &self.assembly_suppression_reasons,
+            delivery_actions: &self.delivery_actions,
+            generated_events: &self.generated_events,
+            diagnostics: &self.diagnostics,
+        }
+    }
+
+    pub fn extend_diagnostics(
+        &mut self,
+        diagnostics: impl IntoIterator<Item = PipelineDiagnostic>,
+    ) {
+        self.diagnostics.extend(diagnostics);
+    }
+
     /// 再取得した保留票も含め、配送または回収すべき順序票の有無を返す。
     pub fn has_callback_orders(&self) -> bool {
         !self.callback_orders.is_empty()

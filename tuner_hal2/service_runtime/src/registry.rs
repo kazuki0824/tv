@@ -2277,13 +2277,14 @@ impl RuntimeRegistry {
         demux_generation: u64,
         report: &PipelineReport,
     ) -> Vec<DescramblerDiagnosticRecord> {
-        if !report
+        if !report.observations()
             .assembly_suppression_reasons
             .contains(&maleicacid_tuner_hal2_demux::PipelineAssemblySuppressionReason::KeylessScrambledWithoutDescrambler)
         {
             return Vec::new();
         }
         report
+            .observations()
             .diagnostics
             .iter()
             .filter_map(|diagnostic| match diagnostic {

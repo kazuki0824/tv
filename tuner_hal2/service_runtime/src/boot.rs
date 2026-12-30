@@ -2385,15 +2385,19 @@ mod raw_filter_event_projection_tests {
             &packet_with_payload(pid as u16, true, &payload),
         );
 
-        assert!(report.generated_events.iter().any(|event| matches!(
-            event,
-            PipelineGeneratedEvent::SectionPayloadReady {
-                filter_id: event_filter_id,
-                raw: true,
-                bytes,
-                ..
-            } if *event_filter_id == filter_id && bytes.as_slice() == section.as_slice()
-        )));
+        assert!(report
+            .observations()
+            .generated_events
+            .iter()
+            .any(|event| matches!(
+                event,
+                PipelineGeneratedEvent::SectionPayloadReady {
+                    filter_id: event_filter_id,
+                    raw: true,
+                    bytes,
+                    ..
+                } if *event_filter_id == filter_id && bytes.as_slice() == section.as_slice()
+            )));
         assert_data_ready_without_typed_event(&snapshots);
     }
 
@@ -7988,7 +7992,7 @@ mod raw_filter_event_projection_tests {
     }
 
     #[test]
-    fn forged_report_without_receipt_cannot_publish_callback() {
+    fn consumed_report_observations_cannot_publish_callback_again() {
         let (mut runtime, demux_id, filter_id) = configured_raw_filter(
             FilterOpenType::TsSection,
             0x123,
@@ -8007,21 +8011,16 @@ mod raw_filter_event_projection_tests {
                 },
             },
         );
-        runtime
-            .registry
-            .demux_runtime_mut(DemuxRuntimeId(demux_id))
-            .unwrap()
-            .remove_filter_from_typed_request(
-                maleicacid_tuner_hal2_demux::FilterRuntimeOperationRequest::new(filter_id),
-            )
-            .unwrap();
-        let mut report = PipelineReport::default();
-        report
-            .generated_events
-            .push(PipelineGeneratedEvent::FilterStatus {
-                filter_id,
-                status: FilterStatusEvent::DataReady,
-            });
+        let packet = packet_with_payload(
+            0x123,
+            true,
+            &[0, 0x7f, 0x00, 0x05, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+        );
+        let (report, snapshots) = push_and_project(&mut runtime, demux_id, &packet);
+        assert!(report.observations().generated_events.iter().any(|event| matches!(event,
+            PipelineGeneratedEvent::SectionPayloadReady { filter_id: id, .. } if *id == filter_id
+        )));
+        assert!(!snapshots.is_empty());
         assert!(runtime
             .filter_event_delivery_snapshots(&mut [report], &mut BTreeSet::new())
             .unwrap()
@@ -8030,7 +8029,7 @@ mod raw_filter_event_projection_tests {
 
     fn report_with_diagnostics(diagnostics: Vec<PipelineDiagnostic>) -> PipelineReport {
         let mut report = PipelineReport::default();
-        report.diagnostics = diagnostics;
+        report.extend_diagnostics(diagnostics);
         report
     }
 
@@ -8348,16 +8347,21 @@ mod raw_filter_event_projection_tests {
                     .unwrap();
                 assert_eq!(delivered.len(), 1);
                 let mut report = delivered.remove(0);
-                assert_eq!(report.accepted_packets, 1);
+                assert_eq!(*report.observations().accepted_packets, 1);
                 if cc == 1 {
-                    assert_eq!(report.dropped_packets, 1);
-                    assert!(!report.generated_events.iter().any(|event| matches!(
-                        event,
-                        PipelineGeneratedEvent::PesPacketReady { .. }
-                    )));
+                    assert_eq!(*report.observations().dropped_packets, 1);
+                    assert!(!report
+                        .observations()
+                        .generated_events
+                        .iter()
+                        .any(|event| matches!(
+                            event,
+                            PipelineGeneratedEvent::PesPacketReady { .. }
+                        )));
                     let diagnostic = report
+                        .observations()
                         .diagnostics
-                        .iter_mut()
+                        .iter()
                         .find(|diagnostic| {
                             matches!(
                                 diagnostic,
@@ -8377,7 +8381,7 @@ mod raw_filter_event_projection_tests {
                         assert!(boundary.is_none());
                         assert!(runtime.packet_pipeline_diagnostics().records().is_empty());
                     } else {
-                        let observed = boundary.take().expect("有効時の境界診断");
+                        let observed = boundary.expect("有効時の境界診断");
                         assert_eq!(observed.start, Some(observed.detected));
                         assert!(observed.next_start.is_none());
                         assert_eq!(observed.detected.input, observed.detected.processed);
@@ -8423,15 +8427,19 @@ mod raw_filter_event_projection_tests {
                         );
                     }
                 } else {
-                    assert_eq!(report.dropped_packets, 0);
-                    assert!(report.generated_events.iter().any(|event| matches!(
-                        event,
-                        PipelineGeneratedEvent::PesPacketReady {
-                            filter_id: event_filter_id,
-                            packet,
-                            ..
-                        } if *event_filter_id == filter_id && packet.raw_bytes == payload
-                    )));
+                    assert_eq!(*report.observations().dropped_packets, 0);
+                    assert!(report
+                        .observations()
+                        .generated_events
+                        .iter()
+                        .any(|event| matches!(
+                            event,
+                            PipelineGeneratedEvent::PesPacketReady {
+                                filter_id: event_filter_id,
+                                packet,
+                                ..
+                            } if *event_filter_id == filter_id && packet.raw_bytes == payload
+                        )));
                 }
                 // 独立した実行では所有元が異なる。各実行の複製不能な受領票を個別に消費しながら、公開イベントの全付随情報を比較する。
                 let notices: Vec<_> = report
@@ -8472,15 +8480,19 @@ mod raw_filter_event_projection_tests {
             &packet_with_payload(pid as u16, true, &pes),
         );
 
-        assert!(report.generated_events.iter().any(|event| matches!(
-            event,
-            PipelineGeneratedEvent::PesPacketReady {
-                filter_id: event_filter_id,
-                raw: true,
-                packet,
-                ..
-            } if *event_filter_id == filter_id && packet.raw_bytes.as_slice() == pes.as_slice()
-        )));
+        assert!(report
+            .observations()
+            .generated_events
+            .iter()
+            .any(|event| matches!(
+                event,
+                PipelineGeneratedEvent::PesPacketReady {
+                    filter_id: event_filter_id,
+                    raw: true,
+                    packet,
+                    ..
+                } if *event_filter_id == filter_id && packet.raw_bytes.as_slice() == pes.as_slice()
+            )));
         assert_data_ready_without_typed_event(&snapshots);
     }
 }

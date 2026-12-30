@@ -579,9 +579,10 @@ mod tests {
             let output = ValidatedTsPacket::validate(&decision.packet).unwrap();
             let report = txn.consume(&mut demux, pending, Some(&output)).unwrap();
             assert_eq!(report.completed_packets, 1);
-            assert_eq!(report.packet_reports[0].accepted_packets, 1);
+            assert_eq!(*report.packet_reports[0].observations().accepted_packets, 1);
             assert_eq!(
                 report.packet_reports[0]
+                    .observations()
                     .assembly_suppression_reasons
                     .is_empty(),
                 has_key

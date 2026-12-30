@@ -57,7 +57,7 @@ pub use parser::packet_pipeline::{
     PesPacketObservation, PesPrefixObservation, PipelineAssemblySuppressionReason,
     PipelineBoundaryReason, PipelineDeliveryAction, PipelineDiagnostic, PipelineDiagnosticCounters,
     PipelineDiagnosticPidContext, PipelineDropReason, PipelineGeneratedEvent, PipelineReport,
-    PipelineResetReport, TsPacketValidationError, ValidatedTsPacket,
+    PipelineReportObservations, PipelineResetReport, TsPacketValidationError, ValidatedTsPacket,
 };
 pub use parser::record_index::{
     supported_record_sc_index_mask, supported_record_ts_index_mask, TsRecordEventData,

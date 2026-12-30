@@ -115,7 +115,7 @@ impl TunerServiceRuntime {
             let packet_for_demux = match decision.flow {
                 DescramblePacketFlow::Drop | DescramblePacketFlow::DiagnoseOnly => {
                     let mut report = PipelineReport::default();
-                    report.diagnostics.extend(decision.diagnostics);
+                    report.extend_diagnostics(decision.diagnostics);
                     self.record_packet_pipeline_diagnostics(
                         demux_id.0,
                         generation,
@@ -166,7 +166,7 @@ impl TunerServiceRuntime {
                 let report = demux_runtime.push_validated_ts_packet_from_typed_request(request);
                 (demux_generation, report)
             };
-            report.diagnostics.extend(pending_descrambler_diagnostics);
+            report.extend_diagnostics(pending_descrambler_diagnostics);
             self.record_packet_pipeline_diagnostics(
                 demux_id.0,
                 demux_generation,
@@ -350,7 +350,7 @@ impl TunerServiceRuntime {
                 );
             }
         }
-        for diagnostic in &report.diagnostics {
+        for diagnostic in report.observations().diagnostics {
             // 正常な無ペイロードと、既存の鍵診断の保持対象は重複記録しない。
             if matches!(diagnostic,
                 maleicacid_tuner_hal2_demux::PipelineDiagnostic::NoPayloadAssemblySuppressed { .. }

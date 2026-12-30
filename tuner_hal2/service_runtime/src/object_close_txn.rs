@@ -3857,7 +3857,7 @@ mod tests {
                         } else {
                             // 無関係のPESはclose後も別PIDのpayloadを配送する。
                             let report = feed(0x101, 0);
-                            assert!(report.generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::PesPacketReady { filter_id, packet, .. } if *filter_id == sibling_id && packet.raw_bytes == [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55])));
+                            assert!(report.observations().generated_events.iter().any(|event| matches!(event, PipelineGeneratedEvent::PesPacketReady { filter_id, packet, .. } if *filter_id == sibling_id && packet.raw_bytes == [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55])));
                         }
                     }
                 }

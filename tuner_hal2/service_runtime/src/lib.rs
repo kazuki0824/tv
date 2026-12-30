@@ -5075,12 +5075,13 @@ mod tests {
             .unwrap();
         let report = reports.first().expect("bound demux report exists");
 
-        assert!(report
-            .delivery_actions
-            .contains(&PipelineDeliveryAction::PesPayload {
+        assert!(report.observations().delivery_actions.contains(
+            &PipelineDeliveryAction::PesPayload {
                 filter_id: filter.id.0
-            }));
+            }
+        ));
         assert!(!report
+            .observations()
             .assembly_suppression_reasons
             .contains(&PipelineAssemblySuppressionReason::KeylessScrambledWithoutDescrambler));
         assert!(runtime.descrambler_diagnostics().iter().any(|record| {
@@ -5138,6 +5139,7 @@ mod tests {
             )
             .unwrap();
         let boundary = reports[0]
+            .observations()
             .diagnostics
             .iter()
             .find_map(|diagnostic| match diagnostic {

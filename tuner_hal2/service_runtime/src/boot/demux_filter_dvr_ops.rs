@@ -809,7 +809,7 @@ impl TunerServiceRuntime {
                     txn.consume(demux, packet, output.as_ref())
                 })?;
             for report in &mut consumed.packet_reports {
-                report.diagnostics.extend(diagnostics.clone());
+                report.extend_diagnostics(diagnostics.clone());
                 runtime.record_packet_pipeline_diagnostics(
                     demux_id,
                     demux_generation,

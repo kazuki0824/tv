@@ -213,6 +213,7 @@ mod tests {
         #[derive(Clone, Copy, Debug)]
         enum Fault {
             None,
+            Ingress,
             DeferredClosed,
             DeferredPoisoned,
             TimedClosed,
@@ -267,6 +268,7 @@ mod tests {
                 let healthy = 3 - fail_id;
                 for fault in [
                     Fault::None,
+                    Fault::Ingress,
                     Fault::DeferredClosed,
                     Fault::DeferredPoisoned,
                     Fault::TimedClosed,
@@ -274,10 +276,18 @@ mod tests {
                     Fault::Projection,
                 ] {
                     for boundary in [Boundary::Continue, Boundary::Flush, Boundary::Close] {
+                        if matches!(fault, Fault::Ingress)
+                            && !matches!(boundary, Boundary::Continue)
+                        {
+                            continue;
+                        }
                         let mut demux = DemuxRuntime::new(1, 1);
                         let deferred = matches!(
                             fault,
-                            Fault::None | Fault::DeferredClosed | Fault::DeferredPoisoned
+                            Fault::None
+                                | Fault::Ingress
+                                | Fault::DeferredClosed
+                                | Fault::DeferredPoisoned
                         );
                         for id in [1, 2] {
                             demux
@@ -331,9 +341,69 @@ mod tests {
                                     .unwrap();
                             }
                         }
+                        let healthy_lengths =
+                            |orders: &[crate::FilterCallbackOrder]| -> Vec<usize> {
+                                orders
+                                    .iter()
+                                    .filter(|order| order.filter_id() == healthy)
+                                    .filter_map(|order| match order.event() {
+                                        FilterCallbackEvent::Pes { data_length, .. }
+                                        | FilterCallbackEvent::Section { data_length, .. } => {
+                                            Some(*data_length)
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect()
+                            };
+                        let deliver = |demux: &mut DemuxRuntime, order: &FilterCallbackOrder| {
+                            let mut permit = demux
+                                .filter_callback_admission(order)
+                                .unwrap()
+                                .unwrap()
+                                .acquire()
+                                .unwrap()
+                                .unwrap();
+                            assert!(demux
+                                .begin_callback_delivery_call(
+                                    order.filter_id(),
+                                    &mut permit,
+                                    &[order]
+                                )
+                                .unwrap());
+                            demux
+                                .commit_callback_delivery(order.filter_id(), permit)
+                                .unwrap();
+                        };
+                        if matches!(fault, Fault::Ingress) {
+                            let (b, b_bytes) = data(true);
+                            let validated = crate::ValidatedTsPacket::validate(&b).unwrap();
+                            let mut report = demux.push_validated_ts_packet_from_typed_request(
+                                crate::ValidatedPacketIngressRequest::new(
+                                    &validated,
+                                    TsInputOrigin::frontend(1),
+                                ),
+                            );
+                            // 入力側も既に保留から戻った票を含む。観測を借用しても失われない。
+                            assert_eq!(*report.observations().accepted_packets, 1);
+                            let orders = report.take_callback_orders();
+                            assert_eq!(healthy_lengths(&orders), [a_bytes.len(), b_bytes.len()]);
+                            for order in &orders {
+                                deliver(&mut demux, order);
+                            }
+                            assert_eq!(
+                                demux.read_filter_fmq_bytes_for_test(healthy).unwrap(),
+                                [a_bytes, b_bytes].concat()
+                            );
+                            assert!(demux
+                                .take_ready_filter_callback_report()
+                                .unwrap()
+                                .take_callback_orders()
+                                .is_empty());
+                            continue;
+                        }
                         let gate = demux.filter_producer_gates.get(&fail_id).unwrap();
                         match fault {
-                            Fault::None => {}
+                            Fault::None | Fault::Ingress => {}
                             Fault::DeferredClosed | Fault::TimedClosed => {
                                 gate.close().unwrap();
                             }
@@ -357,20 +427,6 @@ mod tests {
                             }
                         };
                         let mut orders = report.take_callback_orders();
-                        let healthy_lengths =
-                            |orders: &[crate::FilterCallbackOrder]| -> Vec<usize> {
-                                orders
-                                    .iter()
-                                    .filter(|order| order.filter_id() == healthy)
-                                    .filter_map(|order| match order.event() {
-                                        FilterCallbackEvent::Pes { data_length, .. }
-                                        | FilterCallbackEvent::Section { data_length, .. } => {
-                                            Some(*data_length)
-                                        }
-                                        _ => None,
-                                    })
-                                    .collect()
-                            };
                         assert_eq!(
                             healthy_lengths(&orders),
                             [a_bytes.len()],
@@ -384,25 +440,6 @@ mod tests {
                             }
                             Boundary::Continue => {}
                         }
-                        let deliver = |demux: &mut DemuxRuntime, order: &FilterCallbackOrder| {
-                            let mut permit = demux
-                                .filter_callback_admission(order)
-                                .unwrap()
-                                .unwrap()
-                                .acquire()
-                                .unwrap()
-                                .unwrap();
-                            assert!(demux
-                                .begin_callback_delivery_call(
-                                    order.filter_id(),
-                                    &mut permit,
-                                    &[order]
-                                )
-                                .unwrap());
-                            demux
-                                .commit_callback_delivery(order.filter_id(), permit)
-                                .unwrap();
-                        };
                         for order in orders.iter().filter(|order| {
                             order.filter_id() == healthy || matches!(fault, Fault::None)
                         }) {

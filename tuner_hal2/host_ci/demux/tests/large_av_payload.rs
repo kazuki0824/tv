@@ -99,10 +99,24 @@ fn encoded_large_access_unit_reaches_media_event() {
     let mut completed = 0;
     for bytes in bytes.chunks_exact(188) {
         let packet = ValidatedTsPacket::validate(bytes).unwrap();
-        let report = demux.push_validated_ts_packet_from_typed_request(
+        let mut report = demux.push_validated_ts_packet_from_typed_request(
             ValidatedPacketIngressRequest::new(&packet, TsInputOrigin::frontend(1)),
         );
-        for event in report.generated_events {
+        for order in report.take_callback_orders() {
+            let id = order.filter_id();
+            let mut permit = demux
+                .filter_callback_admission(&order)
+                .unwrap()
+                .unwrap()
+                .acquire()
+                .unwrap()
+                .unwrap();
+            assert!(demux
+                .begin_callback_delivery_call(id, &mut permit, &[&order])
+                .unwrap());
+            demux.commit_callback_delivery(id, permit).unwrap();
+        }
+        for event in report.observations().generated_events {
             if let PipelineGeneratedEvent::AvMedia { descriptor, .. } = event {
                 completed += 1;
                 if descriptor.data_length > 1024 * 1024 {
@@ -111,6 +125,7 @@ fn encoded_large_access_unit_reaches_media_event() {
                     let mut payload = vec![0; descriptor.data_length];
                     descriptor
                         .event_local_file
+                        .as_ref()
                         .unwrap()
                         .read_exact_at(&mut payload, 0)
                         .unwrap();
