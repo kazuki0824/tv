@@ -28,7 +28,7 @@ struct RetransmissionCandidate {
     original_counter_gap: bool,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContinuityTracker {
     states: BTreeMap<PacketPid, ContinuityState>,
 }
@@ -110,12 +110,6 @@ impl ContinuityTracker {
         } else {
             ContinuityOutcome::Discontinuity
         }
-    }
-
-    pub(crate) fn has_new_input_history_since(&self, saved: Option<&Self>) -> bool {
-        self.states
-            .iter()
-            .any(|(pid, state)| saved.and_then(|saved| saved.states.get(pid)) != Some(state))
     }
 
     pub(crate) fn is_duplicate(&self, pid: PacketPid, packet: &[u8; TS_PACKET_SIZE]) -> bool {
@@ -906,7 +900,7 @@ impl PesDropReason {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct PesAssemblyDrop {
     pub(crate) reason: PesDropReason,
     pub(crate) generation: u64,
@@ -914,7 +908,7 @@ pub(crate) struct PesAssemblyDrop {
     pub(crate) completed_before: usize,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PesAssembler {
     pid: Option<PacketPid>,
     buf: Vec<u8>,

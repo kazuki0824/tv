@@ -56,7 +56,7 @@ pub const DEMUX_TS_INDEX_SPLICING_POINT: i32 = 1 << 10;
 pub const DEMUX_TS_INDEX_PRIVATE_DATA: i32 = 1 << 11;
 pub const DEMUX_TS_INDEX_ADAPTATION_EXTENSION: i32 = 1 << 12;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PositionedByte {
     value: u8,
     offset: u64,
@@ -70,7 +70,7 @@ struct RecordPayload<'a> {
     held_body: Option<PositionedByte>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 enum PayloadState {
     #[default]
     Raw,
@@ -89,14 +89,14 @@ enum PayloadState {
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct AccessUnitPts {
     pts: Option<i64>,
     boundary_seen: bool,
     body_offset: u64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RecordEventState {
     origin: Option<crate::TsInputOrigin>,
     // 同一入力PIDの直前の再送候補をこのRecordへcommitしたか。

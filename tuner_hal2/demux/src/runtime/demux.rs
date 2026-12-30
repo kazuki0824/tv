@@ -1970,11 +1970,9 @@ impl DemuxRuntime {
                 saved.preserve_input_history_for_rollback(current);
             }
         } else {
-            if self
-                .pipeline
-                .has_new_input_history_since(&snapshot.pipeline)
-                // 入力不連続で消去された履歴やPCR失効も旧設定と混在させない。
-                || snapshot.pipeline.has_new_input_history_since(&self.pipeline)
+            // 最終CC/TSが同じでも周回後や不連続後の組立内容は変わり得る。
+            // 旧設定を戻す場合は組立・再送・録画解析・resync等の実際の状態が一致する必要がある。
+            if self.pipeline != snapshot.pipeline
                 || self.pcr_clock_anchor_store != snapshot.pcr_clock_anchor_store
                 || incompatible_queued_payload
             {

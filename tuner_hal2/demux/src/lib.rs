@@ -4890,9 +4890,10 @@ mod tests {
                 for cc in 1..=16 {
                     deliver(&mut demux, cc & 0x0f);
                 }
-                assert!(!demux
-                    .pipeline()
-                    .has_new_input_history_since(&initial_pipeline));
+                assert_eq!(
+                    demux.pipeline().continuity_trackers,
+                    initial_pipeline.continuity_trackers
+                );
                 assert_eq!(demux.filter_snapshot(id).unwrap().queued_bytes, 0);
                 let saved = demux.filter_snapshot(id).unwrap();
                 demux
@@ -5473,6 +5474,115 @@ mod tests {
                         .count(),
                     if changed { 4 } else { 2 }
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn incompatible_rollback_rejects_assembly_changes_even_when_last_ts_matches() {
+        let mut section = vec![0x80, 0x70, 0x60];
+        section.resize(3 + 0x60, 0x55);
+        let mut pes = vec![0, 0, 1, 0xe0, 0, 0x60, 0x80, 0, 0];
+        pes.resize(6 + 0x60, 0x55);
+        for (kind, pid, expected) in [
+            (FilterOpenType::TsSection, 0x14, section.as_slice()),
+            (FilterOpenType::TsPes, 0x100, pes.as_slice()),
+        ] {
+            for count in [0, 15, 16, 17, 31, 32, 33] {
+                for discontinuity in [false, true] {
+                    // No-input control has no discontinuity; all other cases alter assembly.
+                    let mut demux = started_filter_pair_for_input_test(kind, pid);
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(
+                            75,
+                            1,
+                            FilterOpenType::TsVideo,
+                            None,
+                        ))
+                        .unwrap();
+                    let split = 10;
+                    let start = if kind == FilterOpenType::TsSection {
+                        [&[0], &expected[..split]].concat()
+                    } else {
+                        expected[..split].to_vec()
+                    };
+                    feed_test_input(
+                        &mut demux,
+                        None,
+                        &exact_pes_ts(pid as u16, 0, true, false, &start),
+                    );
+                    let last =
+                        exact_pes_ts(pid as u16, 1, false, false, &expected[split..split + 1]);
+                    feed_test_input(&mut demux, None, &last);
+                    let prior = demux.pipeline().clone();
+                    let token = demux
+                        .rollback_token_from_typed_request(
+                            DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                        )
+                        .unwrap();
+                    demux
+                        .configure_filter_av_stream_type(
+                            75,
+                            AvStreamTypeConfig {
+                                kind: AvStreamKind::Video,
+                                stream_type: 5,
+                            },
+                        )
+                        .unwrap();
+                    for n in 1..=count {
+                        feed_test_input(
+                            &mut demux,
+                            None,
+                            &exact_pes_ts(pid as u16, ((1 + n) & 0xf) as u8, false, false, &[0x55]),
+                        );
+                    }
+                    if discontinuity {
+                        feed_test_input(
+                            &mut demux,
+                            None,
+                            &discontinuity_packet_without_pcr(pid as u16, 1),
+                        );
+                        feed_test_input(&mut demux, None, &last);
+                    }
+                    if count % 16 == 0 || discontinuity {
+                        assert_eq!(
+                            demux.pipeline().continuity_trackers,
+                            prior.continuity_trackers
+                        );
+                    }
+                    let current = demux.pipeline().clone();
+                    let changed = count != 0 || discontinuity;
+                    let result = demux.restore_from_rollback_request(
+                        DemuxRuntimeRollbackRestoreRequest::new(token),
+                    );
+                    if changed {
+                        assert_eq!(
+                            result.unwrap_err().into_issuer_failure().kind,
+                            DemuxRuntimeErrorKind::InvalidState,
+                            "kind={kind:?} count={count} discontinuity={discontinuity}"
+                        );
+                    } else {
+                        result.unwrap();
+                    }
+                    assert_eq!(demux.pipeline(), &current);
+                    let (next_cc, rest) = if discontinuity {
+                        (2, &expected[split + 1..])
+                    } else {
+                        (((2 + count) & 0xf) as u8, &expected[split + 1 + count..])
+                    };
+                    feed_test_input(
+                        &mut demux,
+                        None,
+                        &exact_pes_ts(pid as u16, next_cc, false, false, rest),
+                    );
+                    for id in [73, 74] {
+                        assert_eq!(
+                            demux.read_filter_fmq_bytes_for_test(id).unwrap(),
+                            if discontinuity { &[][..] } else { expected },
+                            "kind={kind:?} count={count} discontinuity={discontinuity}"
+                        );
+                    }
+                }
             }
         }
     }

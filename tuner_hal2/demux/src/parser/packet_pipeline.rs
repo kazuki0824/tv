@@ -435,7 +435,7 @@ impl PipelineSectionState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PipelinePesState {
     inner: crate::ts_core::PesAssembler,
     missed_candidate: bool,
@@ -463,7 +463,7 @@ impl PipelinePesState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PipelineContinuityState {
     inner: crate::ts_core::ContinuityTracker,
     // SourceFilterの出力originが共有されるため、観測した直前の上流originを同じ寿命で保持する。
@@ -503,7 +503,7 @@ impl PipelineResyncState {
 /// `DemuxHandle` はこの構造体を1つだけ保持し、assembler/tracker/resyncを
 /// 個別フィールドとして持たない。これにより stream境界、source filter経路、
 /// DVR/record配送が同じpacket pipeline状態を共有する。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PacketPipeline {
     pub(crate) section_assemblers:
         BTreeMap<(crate::TsInputOrigin, PacketPid, i32), PipelineSectionState>,
@@ -1766,20 +1766,6 @@ impl PacketPipeline {
         if let Some(state) = self.record_event_states.get_mut(&filter_id) {
             state.clear_parser_preserving_receipt();
         }
-    }
-
-    // 新しい入力観測を含む状態は、異なる組立設定や入力世代の復元票と混ぜない。
-    // 境界に伴う履歴の消去だけは新たな入力の受理ではない。
-    pub(crate) fn has_new_input_history_since(&self, saved: &Self) -> bool {
-        self.continuity_trackers.iter().any(|(origin, state)| {
-            let saved = saved.continuity_trackers.get(origin);
-            state
-                .inner
-                .has_new_input_history_since(saved.map(|entry| &entry.inner))
-                || state.upstream_origin.is_some_and(|upstream| {
-                    saved.and_then(|entry| entry.upstream_origin) != Some(upstream)
-                })
-        })
     }
 
     pub(crate) fn raw_output_upstream_origin(
