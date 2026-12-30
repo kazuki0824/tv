@@ -1,14 +1,13 @@
 use super::{DemuxRuntimeId, PipelineDiagnostic};
 use crate::descrambler_key_table::DescramblerPacketKeys;
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 use super::{
     demux_runtime_error_to_hal, DescrambleFailure, DescramblePacketDecision, DescramblePacketFlow,
-    FilterCallbackBatchFailure, FilterEventDeliverySnapshot, FirstErrorCollector,
-    FrontendRuntimeId, HalError, HalInvalidStateKind, PipelineBoundaryReason, PipelineReport,
-    StreamBoundaryReport, TsInputOrigin, TsPacketValidationError, TunerServiceRuntime,
-    ValidatedTsPacket, TS_PACKET_SIZE,
+    FilterCallbackBatch, FilterCallbackBatchFailure, FilterEventDeliverySnapshot,
+    FirstErrorCollector, FrontendRuntimeId, HalError, HalInvalidStateKind, PipelineBoundaryReason,
+    PipelineReport, StreamBoundaryReport, TsInputOrigin, TsPacketValidationError,
+    TunerServiceRuntime, ValidatedTsPacket, TS_PACKET_SIZE,
 };
 use crate::registry::ResolvedDescramblerPacketFlow;
 
@@ -183,8 +182,7 @@ impl TunerServiceRuntime {
     /// 独立した遅延状態を持たず、確定済みイベントを既存のcallback配送経路へ投影する。
     pub fn poll_filter_delay_delivery(
         &mut self,
-    ) -> Result<(Vec<FilterEventDeliverySnapshot>, Option<Instant>), FilterCallbackBatchFailure>
-    {
+    ) -> Result<FilterCallbackBatch, FilterCallbackBatchFailure> {
         let demux_ids = self.registry.demux_ids();
         let mut reports = Vec::new();
         let mut failures = FirstErrorCollector::new();
@@ -222,7 +220,10 @@ impl TunerServiceRuntime {
             })
             .min();
         match failures.into_result() {
-            Ok(()) => Ok((snapshots, next_deadline)),
+            Ok(()) => Ok(FilterCallbackBatch {
+                snapshots,
+                next_deadline,
+            }),
             Err(error) => Err(FilterCallbackBatchFailure { error, snapshots }),
         }
     }

@@ -1191,6 +1191,21 @@ pub struct FilterCallbackOrder {
     event: FilterCallbackEvent,
 }
 
+/// 保留移管されなかった順序票は呼出し元が配送または回収する。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, FilterCallbackOrder};
+/// fn discard(demux: &mut DemuxRuntime, order: FilterCallbackOrder) {
+///     demux.defer_filter_callback_order(order).unwrap();
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "未消費のcallback配送権限を正規の配送入口で処理してください"]
+pub enum FilterCallbackDeferOutcome {
+    Deferred,
+    Unconsumed(FilterCallbackOrder),
+}
+
 #[derive(Debug)]
 struct CallbackOrderKey {
     gate: Arc<GateInner>,
@@ -1670,7 +1685,7 @@ impl FilterProducerDrainGate {
     pub(crate) fn defer_callback_order(
         &self,
         order: FilterCallbackOrder,
-    ) -> Result<Option<FilterCallbackOrder>, Box<(QueueRuntimeError, FilterCallbackOrder)>> {
+    ) -> Result<FilterCallbackDeferOutcome, Box<(QueueRuntimeError, FilterCallbackOrder)>> {
         let result = (|| {
             self.inner.check_cleanup()?;
             self.inner.lock_data()
@@ -1685,7 +1700,7 @@ impl FilterProducerDrainGate {
                 .current_callback(order.key.generation, order.key.sequence, order.key.revision)
                 .is_none()
         {
-            return Ok(Some(order));
+            return Ok(FilterCallbackDeferOutcome::Unconsumed(order));
         }
         if data.callback_in_flight == Some((order.key.generation, order.key.sequence)) {
             return Err(Box::new((
@@ -1700,7 +1715,7 @@ impl FilterProducerDrainGate {
             )));
         };
         let Some(entry) = data.projected_callback_orders.get_mut(&order.key.sequence) else {
-            return Ok(Some(order));
+            return Ok(FilterCallbackDeferOutcome::Unconsumed(order));
         };
         // 同じmap要素が保留通知を所有する。producer枠も通知の複製も使わない。
         entry.revision = revision;
@@ -1717,7 +1732,7 @@ impl FilterProducerDrainGate {
         drop(data);
         // 旧revisionのDropが待機者を一度起こす。移管先の順序票は退役させない。
         drop(key);
-        Ok(None)
+        Ok(FilterCallbackDeferOutcome::Deferred)
     }
     pub(crate) fn has_deferred_callbacks(&self) -> Result<bool, QueueRuntimeError> {
         self.inner.check_cleanup()?;
@@ -2380,7 +2395,10 @@ mod dvr_queue_cleanup_tests {
         assert!(
             matches!(gate.plan_callback_order(&first, false, Some(1)).unwrap(), StartId(id) if id.start_id() == 1)
         );
-        gate.defer_callback_order(first).unwrap();
+        assert!(matches!(
+            gate.defer_callback_order(first).unwrap(),
+            FilterCallbackDeferOutcome::Deferred
+        ));
         assert!(matches!(
             gate.plan_callback_order(&next, false, Some(1)).unwrap(),
             Deferred
@@ -2472,7 +2490,10 @@ mod dvr_queue_cleanup_tests {
         let (send, receive) = mpsc::channel();
         let worker = thread::spawn(move || send.send(admission.acquire().unwrap()).unwrap());
         wait_for_ordered_callback_wait(&gate, 0);
-        assert!(gate.defer_callback_order(first).unwrap().is_none());
+        assert!(matches!(
+            gate.defer_callback_order(first).unwrap(),
+            FilterCallbackDeferOutcome::Deferred
+        ));
         let result = receive.recv_timeout(Duration::from_secs(2));
         if result.is_err() {
             // 起床しない対照でも、gateを閉じてworkerを回収してから失敗とする。
@@ -2510,7 +2531,10 @@ mod dvr_queue_cleanup_tests {
                 .map(|order| gate.callback_admission(order).unwrap())
                 .collect();
             for order in orders {
-                assert!(gate.defer_callback_order(order).unwrap().is_none());
+                assert!(matches!(
+                    gate.defer_callback_order(order).unwrap(),
+                    FilterCallbackDeferOutcome::Deferred
+                ));
             }
             {
                 let data = gate.inner.data.lock().unwrap();

@@ -35,10 +35,10 @@ use super::filter_producer_drain_gate::{
 };
 use super::pcr_clock_anchor::{PcrClockAnchorStore, PcrObservationOutcome};
 use super::queue_runtime::{
-    DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackEvent, FilterCallbackOrder,
-    FilterCallbackOrderPlan, FilterCallbackPermit, FilterCallbackStart, FilterDrainTxn,
-    QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn, QueueRuntime,
-    QueueRuntimeError, QueueRuntimeErrorKind,
+    DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackDeferOutcome, FilterCallbackEvent,
+    FilterCallbackOrder, FilterCallbackOrderPlan, FilterCallbackPermit, FilterCallbackStart,
+    FilterDrainTxn, QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn,
+    QueueRuntime, QueueRuntimeError, QueueRuntimeErrorKind,
 };
 use super::source_boundary::{
     apply_filter_source_boundary_change, connect_filter_source_boundary_change,
@@ -2887,17 +2887,19 @@ impl DemuxRuntime {
     pub fn defer_filter_callback_order(
         &mut self,
         order: FilterCallbackOrder,
-    ) -> Result<Option<FilterCallbackOrder>, Box<(DemuxRuntimeError, FilterCallbackOrder)>> {
+    ) -> Result<FilterCallbackDeferOutcome, Box<(DemuxRuntimeError, FilterCallbackOrder)>> {
         let filter_id = order.filter_id();
         let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
-            return Ok(Some(order));
+            return Ok(FilterCallbackDeferOutcome::Unconsumed(order));
         };
         match gate.defer_callback_order(order) {
-            Ok(None) => {
+            Ok(FilterCallbackDeferOutcome::Deferred) => {
                 self.deferred_callback_filters.insert(filter_id);
-                Ok(None)
+                Ok(FilterCallbackDeferOutcome::Deferred)
             }
-            Ok(Some(order)) => Ok(Some(order)),
+            Ok(FilterCallbackDeferOutcome::Unconsumed(order)) => {
+                Ok(FilterCallbackDeferOutcome::Unconsumed(order))
+            }
             Err(failure) => {
                 let (error, order) = *failure;
                 Err(Box::new((

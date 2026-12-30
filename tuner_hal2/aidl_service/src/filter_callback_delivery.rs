@@ -142,7 +142,7 @@ fn run_filter_delay_delivery(
             guard.poll_filter_delay_delivery()
         };
         let (snapshots, deadline) = match polled {
-            Ok(batch) => batch,
+            Ok(batch) => (batch.snapshots, batch.next_deadline),
             Err(maleicacid_tuner_hal2_service_runtime::FilterCallbackBatchFailure {
                 error,
                 snapshots,

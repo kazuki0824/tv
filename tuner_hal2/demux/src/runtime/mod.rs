@@ -45,8 +45,8 @@ pub use dvr::{
 pub use filter::{FilterRuntimeSnapshot, FilterRuntimeState, FilterStatusEvent};
 pub use generation_boundary::{DemuxStreamGeneration, StreamBoundaryError, StreamBoundaryReport};
 pub use queue_runtime::{
-    FilterCallbackAdmission, FilterCallbackEvent, FilterCallbackOrder, FilterCallbackOrderPlan,
-    FilterCallbackPermit, FilterCallbackStart, QueueDescriptorExportPlan,
+    FilterCallbackAdmission, FilterCallbackDeferOutcome, FilterCallbackEvent, FilterCallbackOrder,
+    FilterCallbackOrderPlan, FilterCallbackPermit, FilterCallbackStart, QueueDescriptorExportPlan,
     QueueDescriptorExportTarget, QueueDescriptorSnapshot, QueueGrantorDescriptorSnapshot,
     QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind,
 };

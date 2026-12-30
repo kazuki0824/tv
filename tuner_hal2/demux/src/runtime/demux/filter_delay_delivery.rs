@@ -82,6 +82,63 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn defer_outcome_preserves_unconsumed_order_and_only_indexes_successful_transfer() {
+        use crate::{FilterCallbackDeferOutcome, FilterCallbackEvent};
+        let mut issuer = DemuxRuntime::new(1, 1);
+        let mut receiver = DemuxRuntime::new(2, 1);
+        let gate = FilterProducerDrainGate::new(4).unwrap();
+        issuer.filter_producer_gates.insert(7, gate.clone());
+        let event = FilterCallbackEvent::Status(FilterStatusEvent::DataReady);
+        let mut order = gate
+            .project_callback_order(7, event.clone())
+            .unwrap()
+            .unwrap();
+        let origin = (order.filter_id(), order.generation(), order.sequence());
+        // IDがないreceiverと、同じ数値IDだが別gateのreceiverの両方で、元の票を返す。
+        for same_filter_id in [false, true] {
+            if same_filter_id {
+                receiver
+                    .filter_producer_gates
+                    .insert(7, FilterProducerDrainGate::new(4).unwrap());
+            }
+            let FilterCallbackDeferOutcome::Unconsumed(returned) =
+                receiver.defer_filter_callback_order(order).unwrap()
+            else {
+                panic!("foreign gate must not acquire callback order")
+            };
+            assert_eq!(
+                (
+                    returned.filter_id(),
+                    returned.generation(),
+                    returned.sequence()
+                ),
+                origin
+            );
+            assert_eq!(returned.event(), &event);
+            assert!(receiver.deferred_callback_filters.is_empty());
+            assert!(!gate.has_deferred_callbacks().unwrap());
+            order = returned;
+        }
+        assert!(matches!(
+            issuer.defer_filter_callback_order(order).unwrap(),
+            FilterCallbackDeferOutcome::Deferred
+        ));
+        assert!(issuer.deferred_callback_filters.contains(&7));
+        assert!(gate.has_deferred_callbacks().unwrap());
+        let returned = gate.take_deferred_callback_orders().unwrap();
+        assert_eq!(returned.len(), 1);
+        assert_eq!(returned[0].event(), &event);
+        assert_eq!(
+            (
+                returned[0].filter_id(),
+                returned[0].generation(),
+                returned[0].sequence()
+            ),
+            origin
+        );
+    }
+
+    #[test]
     fn delayed_poll_returns_healthy_fmq_notifications_despite_other_gate_failure() {
         use crate::{
             FilterCallbackEvent, FilterCallbackOrderPlan, FilterConfig, FilterConfigKind,
@@ -188,10 +245,10 @@ mod tests {
                         if deferred {
                             assert!(!orders.is_empty());
                             for order in orders {
-                                assert!(demux
-                                    .defer_filter_callback_order(order)
-                                    .unwrap()
-                                    .is_none());
+                                assert!(matches!(
+                                    demux.defer_filter_callback_order(order).unwrap(),
+                                    crate::FilterCallbackDeferOutcome::Deferred
+                                ));
                             }
                         } else {
                             assert!(orders.iter().all(|order| matches!(

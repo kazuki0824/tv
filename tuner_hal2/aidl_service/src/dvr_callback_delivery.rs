@@ -364,7 +364,7 @@ fn consume_playback_dvr_once(
         handle.object_id(),
         handle.generation(),
     ) {
-        Ok(events) => (events, Ok(())),
+        Ok(batch) => (batch.snapshots, Ok(())),
         Err(FilterCallbackBatchFailure { error, snapshots }) => (snapshots, Err(error)),
     };
     wake_and_dispatch_playback_filter_events(

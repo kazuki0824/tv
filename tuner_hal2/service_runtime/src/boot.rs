@@ -310,6 +310,28 @@ impl FilterEventDeliverySnapshot {
     }
 }
 
+/// 取得済み通知の束。Playbackは期限を所有しないため `next_deadline` はNone。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// fn discard(runtime: &mut TunerServiceRuntime) { runtime.poll_filter_delay_delivery().unwrap(); }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use std::sync::{Arc, Mutex};
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// use maleicacid_tuner_hal2_domain_request::{AidlObjectId, AidlObjectGeneration};
+/// fn discard(runtime: &Arc<Mutex<TunerServiceRuntime>>) {
+///     TunerServiceRuntime::consume_playback_dvr_for_object(runtime, AidlObjectId(1), AidlObjectGeneration(1)).unwrap();
+/// }
+/// ```
+#[derive(Debug)]
+#[must_use = "取得済み通知を配送または回収する必要があります"]
+pub struct FilterCallbackBatch {
+    pub snapshots: Vec<FilterEventDeliverySnapshot>,
+    pub next_deadline: Option<std::time::Instant>,
+}
+
 /// 部分失敗時も既に取得済みの正常な通知を呼出し元へ返す。
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -487,6 +509,10 @@ static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallb
 static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackStart: Clone, Copy);
 #[cfg(test)]
 static_assertions::assert_not_impl_any!(FilterEventDeliverySnapshot: Clone, Copy);
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(FilterCallbackBatch: Clone, Copy);
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackDeferOutcome: Clone, Copy);
 #[cfg(test)]
 static_assertions::assert_not_impl_any!(maleicacid_tuner_hal2_demux::FilterCallbackPermit: Clone, Copy);
 #[cfg(test)]
@@ -1523,8 +1549,8 @@ impl TunerServiceRuntime {
             return Ok(());
         };
         let order = match demux.defer_filter_callback_order(order) {
-            Ok(None) => return Ok(()),
-            Ok(Some(order)) => order,
+            Ok(maleicacid_tuner_hal2_demux::FilterCallbackDeferOutcome::Deferred) => return Ok(()),
+            Ok(maleicacid_tuner_hal2_demux::FilterCallbackDeferOutcome::Unconsumed(order)) => order,
             Err(failure) => {
                 let (error, order) = *failure;
                 failures.push_error(demux_runtime_error_to_hal(error));
@@ -2489,6 +2515,7 @@ mod raw_filter_event_projection_tests {
                 AidlObjectGeneration(1),
             )
             .unwrap()
+            .snapshots
         } else {
             push_and_project(&mut runtime.lock().unwrap(), demux_id, &packet).1
         }
@@ -3340,7 +3367,10 @@ mod raw_filter_event_projection_tests {
                                 }
                                 service.start_filter_runtime(filter_id).unwrap();
                             }
-                            let (ready, _) = runtime
+                            let FilterCallbackBatch {
+                                snapshots: ready,
+                                next_deadline: _,
+                            } = runtime
                                 .lock()
                                 .unwrap()
                                 .poll_filter_delay_delivery()
@@ -3730,7 +3760,10 @@ mod raw_filter_event_projection_tests {
                         )
                         .unwrap()
                         .is_none());
-                        let (mut delayed, deadline) = runtime
+                        let FilterCallbackBatch {
+                            snapshots: mut delayed,
+                            next_deadline: deadline,
+                        } = runtime
                             .lock()
                             .unwrap()
                             .poll_filter_delay_delivery()
@@ -3747,7 +3780,7 @@ mod raw_filter_event_projection_tests {
                                 .unwrap()
                                 .poll_filter_delay_delivery()
                                 .unwrap()
-                                .0;
+                                .snapshots;
                         }
                         let delayed_start = start_id_snapshot(&delayed, filter_id, 1);
                         assert!(delayed.iter().any(|s| s.filter_id == filter_id
@@ -4044,6 +4077,7 @@ mod raw_filter_event_projection_tests {
             AidlObjectGeneration(1),
         )
         .unwrap()
+        .snapshots
     }
 
     #[cfg(feature = "test-playback-fmq")]
@@ -4107,7 +4141,10 @@ mod raw_filter_event_projection_tests {
                 deliver_current_for_test(&runtime, snapshot);
             }
             drop(immediate);
-            let (mut ready, deadline) = runtime
+            let FilterCallbackBatch {
+                snapshots: mut ready,
+                next_deadline: deadline,
+            } = runtime
                 .lock()
                 .unwrap()
                 .poll_filter_delay_delivery()
@@ -4120,7 +4157,7 @@ mod raw_filter_event_projection_tests {
                         .unwrap()
                         .poll_filter_delay_delivery()
                         .unwrap()
-                        .0,
+                        .snapshots,
                 );
             }
             assert_eq!(
@@ -4237,7 +4274,7 @@ mod raw_filter_event_projection_tests {
             {
                 let mut service = runtime.lock().unwrap();
                 set_delay(&mut service, f2, 0);
-                let ready = service.poll_filter_delay_delivery().unwrap().0;
+                let ready = service.poll_filter_delay_delivery().unwrap().snapshots;
                 defer_callback_test_length_notice_and_restart(
                     &mut service,
                     ready,
@@ -4255,7 +4292,7 @@ mod raw_filter_event_projection_tests {
                 *slot.borrow_mut() = Some(Box::new(move || {
                     let mut service = hook_runtime.lock().unwrap();
                     set_delay(&mut service, f2, 0);
-                    let f2_b = service.poll_filter_delay_delivery().unwrap().0;
+                    let f2_b = service.poll_filter_delay_delivery().unwrap().snapshots;
                     defer_callback_test_length_notice_and_restart(
                         &mut service,
                         f2_b,
@@ -4264,7 +4301,7 @@ mod raw_filter_event_projection_tests {
                     );
                     set_delay(&mut service, f1, 0);
                     poll_send
-                        .send(service.poll_filter_delay_delivery().unwrap().0)
+                        .send(service.poll_filter_delay_delivery().unwrap().snapshots)
                         .unwrap();
                 }));
             });
@@ -4910,7 +4947,7 @@ mod raw_filter_event_projection_tests {
                             );
                             snapshots
                         } else {
-                            result.unwrap()
+                            result.unwrap().snapshots
                         };
                         let notices = snapshots
                             .iter()
@@ -4941,7 +4978,7 @@ mod raw_filter_event_projection_tests {
                             .unwrap()
                             .poll_filter_delay_delivery()
                             .unwrap()
-                            .0
+                            .snapshots
                             .iter()
                             .all(|s| notice_length(s).is_none()));
 
@@ -5219,7 +5256,10 @@ mod raw_filter_event_projection_tests {
                                 .defer_filter_callback_snapshot(snapshot)
                                 .unwrap();
                         }
-                        let (stopped, deadline) = runtime
+                        let FilterCallbackBatch {
+                            snapshots: stopped,
+                            next_deadline: deadline,
+                        } = runtime
                             .lock()
                             .unwrap()
                             .poll_filter_delay_delivery()
@@ -5234,7 +5274,10 @@ mod raw_filter_event_projection_tests {
                         let mut lengths = Vec::new();
                         if acquired {
                             // start後の新規パケットは不要。既存の遅延通知の確認処理だけで保持したAを再投影する必要がある。
-                            let (ready, _) = runtime
+                            let FilterCallbackBatch {
+                                snapshots: ready,
+                                next_deadline: _,
+                            } = runtime
                                 .lock()
                                 .unwrap()
                                 .poll_filter_delay_delivery()
@@ -5453,7 +5496,8 @@ mod raw_filter_event_projection_tests {
                 object_id,
                 AidlObjectGeneration(1),
             )
-            .unwrap();
+            .unwrap()
+            .snapshots;
             let count = snapshots.len();
             assert_eq!(
                 snapshots
@@ -5475,10 +5519,17 @@ mod raw_filter_event_projection_tests {
                     ));
                     service.defer_filter_callback_snapshot(snapshot).unwrap();
                 }
-                assert!(service.poll_filter_delay_delivery().unwrap().0.is_empty());
+                assert!(service
+                    .poll_filter_delay_delivery()
+                    .unwrap()
+                    .snapshots
+                    .is_empty());
                 service.start_filter_runtime(filter_id).unwrap();
             }
-            let (reprojected, _) = runtime
+            let FilterCallbackBatch {
+                snapshots: reprojected,
+                next_deadline: _,
+            } = runtime
                 .lock()
                 .unwrap()
                 .poll_filter_delay_delivery()
@@ -5996,6 +6047,7 @@ mod raw_filter_event_projection_tests {
                             generation,
                         )
                         .unwrap()
+                        .snapshots
                     };
                     let verify = |snapshots: &[FilterEventDeliverySnapshot],
                                   count,
