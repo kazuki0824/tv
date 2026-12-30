@@ -5099,29 +5099,7 @@ mod tests {
         let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
         for new_input in [false, true] {
             let mut demux = DemuxRuntime::new(1, 1);
-            demux
-                .register_filter(open_filter_runtime_with_queue(
-                    id,
-                    1,
-                    FilterOpenType::TsPes,
-                    None,
-                ))
-                .unwrap();
-            demux
-                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
-                    id,
-                    FilterConfig {
-                        open_type: FilterOpenType::TsPes,
-                        tpid: pid,
-                        kind: FilterConfigKind::TsPes(PesSettings {
-                            stream_id: PES_STREAM_ID_WILDCARD,
-                            raw: false,
-                        }),
-                    },
-                ))
-                .1
-                .unwrap();
-            demux.start_filter_runtime(id).unwrap();
+            start_wildcard_pes_filter_for_test(&mut demux, id, pid);
             let deliver = |demux: &mut DemuxRuntime, cc| {
                 let packet = exact_pes_ts(pid as u16, cc, true, false, &pes);
                 let orders = demux
@@ -5199,29 +5177,7 @@ mod tests {
         let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
         for new_input in [false, true] {
             let mut demux = DemuxRuntime::new(1, 1);
-            demux
-                .register_filter(open_filter_runtime_with_queue(
-                    id,
-                    1,
-                    FilterOpenType::TsPes,
-                    None,
-                ))
-                .unwrap();
-            demux
-                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
-                    id,
-                    FilterConfig {
-                        open_type: FilterOpenType::TsPes,
-                        tpid: pid,
-                        kind: FilterConfigKind::TsPes(PesSettings {
-                            stream_id: PES_STREAM_ID_WILDCARD,
-                            raw: false,
-                        }),
-                    },
-                ))
-                .1
-                .unwrap();
-            demux.start_filter_runtime(id).unwrap();
+            start_wildcard_pes_filter_for_test(&mut demux, id, pid);
             let packet = exact_pes_ts(pid as u16, 0, true, false, &pes);
             let count_data = |orders: &[FilterCallbackOrder]| {
                 orders
@@ -13775,7 +13731,7 @@ mod tests {
         demux.start_filter_runtime(sink).unwrap();
     }
 
-    fn start_raw_gap_test_pes(demux: &mut DemuxRuntime, id: i32, pid: i32) {
+    fn start_wildcard_pes_filter_for_test(demux: &mut DemuxRuntime, id: i32, pid: i32) {
         demux
             .register_filter(open_filter_runtime_with_queue(
                 id,
@@ -13818,7 +13774,7 @@ mod tests {
                     }
                     let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
 
-                    start_raw_gap_test_pes(&mut demux, 73, pid);
+                    start_wildcard_pes_filter_for_test(&mut demux, 73, pid);
                     connect_raw_source_for_stop_test(&mut demux, 72, 73, pid);
                     let output = TsInputOrigin::SourceFilter {
                         source_filter_id: 72,
@@ -13840,7 +13796,7 @@ mod tests {
                                 73,
                             ))
                             .unwrap();
-                        start_raw_gap_test_pes(&mut demux, 76, pid);
+                        start_wildcard_pes_filter_for_test(&mut demux, 76, pid);
                         demux.stop_filter_runtime(76).unwrap();
                         76
                     } else {
@@ -13948,7 +13904,7 @@ mod tests {
                     let mut residual_at_commit = 0;
                     for i in 0..64 {
                         let sink = 100 + i;
-                        start_raw_gap_test_pes(&mut demux, sink, pid);
+                        start_wildcard_pes_filter_for_test(&mut demux, sink, pid);
                         demux.stop_filter_runtime(sink).unwrap();
                         demux.set_filter_source_non_null(sink, 72).1.unwrap();
                         demux.start_filter_runtime(72).unwrap();
@@ -14069,11 +14025,11 @@ mod tests {
                         for sibling in [false, true] {
                             let mut demux = DemuxRuntime::new(1, 1);
 
-                            start_raw_gap_test_pes(&mut demux, 73, pid);
-                            start_raw_gap_test_pes(&mut demux, 74, pid);
+                            start_wildcard_pes_filter_for_test(&mut demux, 73, pid);
+                            start_wildcard_pes_filter_for_test(&mut demux, 74, pid);
                             connect_raw_source_for_stop_test(&mut demux, 72, 73, pid);
                             if sibling {
-                                start_raw_gap_test_pes(&mut demux, 75, pid);
+                                start_wildcard_pes_filter_for_test(&mut demux, 75, pid);
                                 demux.stop_filter_runtime(75).unwrap();
                                 demux
                                     .set_filter_source_non_null_from_typed_request(
@@ -14163,7 +14119,7 @@ mod tests {
                                 );
                             }
                             if relation == 2 {
-                                start_raw_gap_test_pes(&mut demux, sink, pid);
+                                start_wildcard_pes_filter_for_test(&mut demux, sink, pid);
                                 demux.stop_filter_runtime(sink).unwrap();
                             }
                             if relation != 0 {
