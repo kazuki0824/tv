@@ -99,9 +99,10 @@ pub use runtime::{
     PlaybackStats, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
     QueueDescriptorQueryError, QueueDescriptorSnapshot, QueueGrantorDescriptorSnapshot,
     QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind, RecordDvrFilterRelationState,
-    ReleaseOnlyFilterAvBacking, SourceBoundaryOutcome, SourceBoundaryReport, SourceBoundaryStep,
-    StreamBoundaryError, StreamBoundaryReport, ValidatedPacketIngressRequest, WatermarkClassifier,
-    WatermarkDecision, WatermarkPolicy, WatermarkQueueSnapshot,
+    ReleaseOnlyFilterAvBacking, ReleaseOnlyFilterAvRetention, SourceBoundaryOutcome,
+    SourceBoundaryReport, SourceBoundaryStep, StreamBoundaryError, StreamBoundaryReport,
+    ValidatedPacketIngressRequest, WatermarkClassifier, WatermarkDecision, WatermarkPolicy,
+    WatermarkQueueSnapshot,
 };
 
 #[cfg(test)]

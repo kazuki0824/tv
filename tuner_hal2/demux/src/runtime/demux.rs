@@ -1199,15 +1199,42 @@ impl<'a> ValidatedPacketIngressRequest<'a> {
     }
 }
 
-/// Filterの登録解除後も保持する割当てと、その実際のcallback発行元。
-/// 外部から別のgate・backingの組を構成できない。
+/// Filterの登録解除後の割当て保持結果。保持物がある場合はその所有権を呼出し元へ返す。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, DemuxRuntimeError};
+/// fn discard(runtime: &mut DemuxRuntime) -> Result<(), DemuxRuntimeError> {
+///     runtime.take_filter_av_backing_for_release_only(7)?;
+///     Ok(())
+/// }
+/// ```
 /// ```compile_fail
 /// #![deny(unused_must_use)]
 /// use maleicacid_tuner_hal2_demux::DemuxRuntime;
 /// fn discard(runtime: &mut DemuxRuntime) {
-///     runtime.take_filter_av_backing_for_release_only(1).unwrap().unwrap();
+///     runtime.take_filter_av_backing_for_release_only(7).unwrap();
 /// }
 /// ```
+#[derive(Debug)]
+#[must_use = "保持された解放専用AV backingを正規の所有者へ渡してください"]
+pub enum ReleaseOnlyFilterAvRetention {
+    NotRetained,
+    Retained(ReleaseOnlyFilterAvBacking),
+}
+
+#[cfg(test)]
+impl ReleaseOnlyFilterAvRetention {
+    #[track_caller]
+    fn expect_retained(self) -> ReleaseOnlyFilterAvBacking {
+        match self {
+            Self::Retained(backing) => backing,
+            Self::NotRetained => panic!("解放専用AV backingが期待されます"),
+        }
+    }
+}
+
+/// Filterの登録解除後も保持する割当てと、その実際のcallback発行元。
+/// 外部から別のgate・backingの組を構成できない。
 /// ```compile_fail
 /// #![deny(unused_must_use)]
 /// use maleicacid_tuner_hal2_demux::{DemuxRuntime, ReleaseOnlyFilterAvBacking};
@@ -1774,24 +1801,26 @@ impl DemuxRuntime {
     pub fn take_filter_av_backing_for_release_only(
         &mut self,
         filter_id: i32,
-    ) -> Result<Option<ReleaseOnlyFilterAvBacking>, DemuxRuntimeError> {
+    ) -> Result<ReleaseOnlyFilterAvRetention, DemuxRuntimeError> {
         self.close_filter_producer_gate(filter_id)?;
         if !self.filter_av_backings.contains_key(&filter_id) {
-            return Ok(None);
+            return Ok(ReleaseOnlyFilterAvRetention::NotRetained);
         }
         let gate = self
             .filter_producer_gates
             .get(&filter_id)
             .cloned()
             .ok_or(DemuxRuntimeError::av_backing_failure(filter_id))?;
-        Ok(self
-            .filter_av_backings
-            .remove(&filter_id)
-            .map(|backing| ReleaseOnlyFilterAvBacking {
-                filter_id,
-                gate,
-                backing,
-            }))
+        Ok(self.filter_av_backings.remove(&filter_id).map_or(
+            ReleaseOnlyFilterAvRetention::NotRetained,
+            |backing| {
+                ReleaseOnlyFilterAvRetention::Retained(ReleaseOnlyFilterAvBacking {
+                    filter_id,
+                    gate,
+                    backing,
+                })
+            },
+        ))
     }
 
     pub fn restore_filter_av_backing_after_failed_remove(
@@ -7456,6 +7485,38 @@ mod undelivered_av_tests {
         delivered.data_id
     }
 
+    #[test]
+    fn release_only_retention_distinguishes_non_av_and_transferred_backing() {
+        let (mut demux, order, _) = projected_media();
+        let media_id = order.filter_id();
+        demux
+            .register_filter(DemuxRuntime::open_filter_runtime(
+                20,
+                1,
+                PipelineOpenKind::Section,
+                None,
+            ))
+            .unwrap();
+        assert!(matches!(
+            demux.take_filter_av_backing_for_release_only(20).unwrap(),
+            ReleaseOnlyFilterAvRetention::NotRetained
+        ));
+        let mut backing = demux
+            .take_filter_av_backing_for_release_only(media_id)
+            .unwrap()
+            .expect_retained();
+        // Demuxからの再取得は新しい解放権限を作らない。
+        assert!(matches!(
+            demux
+                .take_filter_av_backing_for_release_only(media_id)
+                .unwrap(),
+            ReleaseOnlyFilterAvRetention::NotRetained
+        ));
+        backing.discard_owned_undelivered_media(&order).unwrap();
+        assert!(backing.release_is_complete());
+        drop(backing);
+    }
+
     fn projected_media() -> (DemuxRuntime, FilterCallbackOrder, AvDataId) {
         let mut demux = DemuxRuntime::new(1, 1);
         let id = 19;
@@ -7557,11 +7618,11 @@ mod undelivered_av_tests {
             let mut a_backing = a
                 .take_filter_av_backing_for_release_only(id)
                 .unwrap()
-                .unwrap();
+                .expect_retained();
             let b_backing = b
                 .take_filter_av_backing_for_release_only(id)
                 .unwrap()
-                .unwrap();
+                .expect_retained();
             // 別gateへ復元することも出来ない。元のbackingを返す。
             let mut b_backing = *a
                 .restore_filter_av_backing_after_failed_remove(b_backing)
@@ -7654,7 +7715,7 @@ mod undelivered_av_tests {
                             if missing.is_some() {
                                 assert_eq!(result.unwrap_err(), error);
                             } else {
-                                let backing = result.unwrap().unwrap();
+                                let backing = result.unwrap().expect_retained();
                                 assert_eq!(backing.active_allocation_count(), 1);
                                 assert_eq!(backing.diagnostic_snapshot().active_bytes, 13);
                                 demux
@@ -7856,7 +7917,7 @@ mod undelivered_av_tests {
                         Cleanup::Close => match demux.take_filter_av_backing_for_release_only(19) {
                             Ok(backing) => {
                                 assert!(expected.is_ok(), "{context}");
-                                closed_backing = backing;
+                                closed_backing = Some(backing.expect_retained());
                             }
                             Err(error) => assert_eq!(Err(error), expected, "{context}"),
                         },
@@ -7880,7 +7941,7 @@ mod undelivered_av_tests {
                             .unwrap_or_else(|error| {
                                 panic!("{context}: release-only failed: {error:?}")
                             })
-                            .unwrap(),
+                            .expect_retained(),
                     };
                     assert_eq!(
                         backing.active_allocation_count(),

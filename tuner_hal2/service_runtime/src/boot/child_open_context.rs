@@ -18,7 +18,8 @@ use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::open_rollback::finish_open_rollback;
 use maleicacid_tuner_hal2_common::{compose_primary_cleanup_failure, FirstErrorCollector};
 use maleicacid_tuner_hal2_demux::{
-    DvrDataFormat as RuntimeDvrDataFormat, FilterRuntimeState, SourceBoundaryReport,
+    DvrDataFormat as RuntimeDvrDataFormat, FilterRuntimeState, ReleaseOnlyFilterAvRetention,
+    SourceBoundaryReport,
 };
 use maleicacid_tuner_hal2_domain_request::DvrDataFormat as DomainDvrDataFormat;
 
@@ -273,7 +274,7 @@ impl TunerServiceRuntime {
             )
             .is_err()
         {
-            if let Some(backing) = release_only_backing {
+            if let ReleaseOnlyFilterAvRetention::Retained(backing) = release_only_backing {
                 if let Err(backing) =
                     demux_runtime.restore_filter_av_backing_after_failed_remove(backing)
                 {
@@ -291,7 +292,7 @@ impl TunerServiceRuntime {
             ));
         }
         let removed = self.registry.unregister_filter(FilterRuntimeId(id));
-        if let Some(backing) = release_only_backing {
+        if let ReleaseOnlyFilterAvRetention::Retained(backing) = release_only_backing {
             if last_reference_ended || backing.release_is_complete() {
                 // 最終参照終了または解放完了が確定した保有物だけを破棄する。
                 drop(backing);

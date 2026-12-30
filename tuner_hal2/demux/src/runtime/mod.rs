@@ -37,7 +37,7 @@ pub use demux::{
     FilterRuntimeOperationStepOutcome, FilterRuntimeRegistrationRequest,
     FilterSourceConnectRequest, FilterSourceDisconnectRequest, PlaybackConsumeReport,
     PlaybackQueueReadTxn, QueueDescriptorQueryError, ReleaseOnlyFilterAvBacking,
-    ValidatedPacketIngressRequest,
+    ReleaseOnlyFilterAvRetention, ValidatedPacketIngressRequest,
 };
 pub use dvr::{
     DvrDataFormat, DvrKind, DvrRuntimeSnapshot, DvrRuntimeState, DvrStatusEvent,
