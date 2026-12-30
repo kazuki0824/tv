@@ -199,7 +199,6 @@ struct SystemHeaderStreamBounds {
     audio: Option<u32>,
     video: Option<u32>,
     known_coding: [Option<u32>; KnownStreamCoding::COUNT],
-    any: Option<u32>,
     non_ancillary: Option<u32>,
     video_bound_nonzero: bool,
     csps: bool,
@@ -366,7 +365,6 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
             return None;
         }
         // ES番号の一致を仮定しないため、該当し得る指定の最大値を同一PES内で照合する。
-        bounds.any = bounds.any.max(Some(bound.bytes));
         // §2.4.3.8: これらの原PSのpacketはTSではancillary_streamに収容される。
         // 表2-22注7のF9もTS専用なので、直接収容するESの候補には含めない。
         if !matches!(
@@ -628,11 +626,11 @@ fn parse_pes_optional_fields(
     // TS/PS変換後の個別ES番号の同一性やprivate streamの種別は仮定しない。
     let audio = (0xc0..=0xdf).contains(&stream_id);
     let mut requires_empty_payload = false;
-    if original_format == Some(PackFormat::Mpeg2) {
+    // §2.4.3.8: F9は原PSの補助packetを収容するためTS用に新設されるPES。
+    // 外側のP-STD欄は構文だけ検査し、原PSのESに対する容量・上限の照合から除外する。
+    if original_format == Some(PackFormat::Mpeg2) && stream_id != 0xf9 {
         // §§2.4.3.7, 2.5.2.3: 0byteの入力バッファにはES本文を入れられない。
-        // F9は原PSのESでなく補助packetを収容するため、この判定の対象外。
-        requires_empty_payload =
-            stream_id != 0xf9 && pes_buffer.as_ref().is_some_and(|buffer| buffer.bytes == 0);
+        requires_empty_payload = pes_buffer.as_ref().is_some_and(|buffer| buffer.bytes == 0);
         if (audio || video)
             && pes_buffer
                 .as_ref()
@@ -668,9 +666,6 @@ fn parse_pes_optional_fields(
                 bounds.known_coding[kind as usize]
             } else if video {
                 bounds.video
-            } else if stream_id == 0xf9 {
-                // ancillary_streamは原PSの補助packetを収容するため、従来の候補を維持する。
-                bounds.any
             } else {
                 // 種別不明の場合は元ESを推定せず、直接収容し得る指定の最大値だけで照合する。
                 bounds.non_ancillary
@@ -685,10 +680,8 @@ fn parse_pes_optional_fields(
                 return None;
             }
             // §2.5.3.6: 適用可能な上限がないか最大値が0のsystem headerは
-            // ES本文とは両立しない。補助packetのF9の0指定はES容量と解釈しない。
-            // 本文のないPESだけからESの存在を確定しない。
-            requires_empty_payload |=
-                applicable.is_none() || (stream_id != 0xf9 && applicable == Some(0));
+            // ES本文とは両立しない。本文のないPESだけからESの存在を確定しない。
+            requires_empty_payload |= applicable.is_none() || applicable == Some(0);
         }
     }
     (valid_pes_stuffing(&optional_header[cursor..])

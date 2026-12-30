@@ -8983,7 +8983,11 @@ mod tests {
         assert_eq!(starts.len(), 1 + usize::from(prior));
         assert_eq!(
             starts.last().unwrap().pts,
-            if invalid { -1 } else { 90_000 }
+            if invalid || pes[7] & 0x80 == 0 {
+                -1
+            } else {
+                90_000
+            }
         );
         let sequence: Vec<_> = indices
             .iter()
@@ -9270,18 +9274,6 @@ mod tests {
                             assert_shared_pes_validation_all_splits(&pes, invalid);
                         }
                     }
-                }
-            }
-        }
-        // 実際にpadding packetを収容するTS F9は従来の候補を維持する。
-        // §2.4.3.8: 先頭3byteのprefixを除いた元packet（BE、長さ、padding）。
-        for scale in [0xc0, 0xe0] {
-            let mut pes = system_header_pes(0xf9, &[&[0xbe, scale, 127]], true, None, None);
-            let payload_offset = 9 + usize::from(pes[8]);
-            pes[payload_offset..].copy_from_slice(&[0xbe, 0, 2, 0xff, 0xff]);
-            for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
-                for prior in [false, true] {
-                    assert_shared_pes_validation(&pes, split, prior, false, false);
                 }
             }
         }
@@ -9848,20 +9840,115 @@ mod tests {
                 }
             }
         }
-        // F9はESでなくpadding packet等を運ぶ。原PSのpacket headerを含む本文は0容量でも有効。
-        for scale in [0x40, 0x60] {
-            for field in [None, Some([scale, 0])] {
-                let mut pes =
-                    system_header_pes(0xf9, &[&[0xbe, scale | 0x80, 0]], true, None, field);
-                let payload_offset = 9 + usize::from(pes[8]);
-                pes[payload_offset..].copy_from_slice(&[0xbe, 0, 2, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn ancillary_outer_buffer_is_not_an_original_es_capacity() {
+        let check = |mut pes: Vec<u8>, invalid: bool| {
+            let payload_offset = 9 + usize::from(pes[8]);
+            // §2.4.3.8: 元のpadding packetの先頭3byteのprefixだけを除く。
+            pes[payload_offset..].copy_from_slice(&[0xbe, 0, 2, 0xff, 0xff]);
+            for pts_present in [true, false] {
+                if !pts_present {
+                    pes.drain(9..14);
+                    pes[7] &= !0x80;
+                    pes[8] -= 5;
+                    let packet_length = (pes.len() - 6) as u16;
+                    pes[4..6].copy_from_slice(&packet_length.to_be_bytes());
+                }
                 for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
                     for prior in [false, true] {
-                        assert_shared_pes_validation(&pes, split, prior, false, false);
+                        assert_shared_pes_validation(&pes, split, prior, invalid, false);
+                    }
+                }
+            }
+        };
+        // 原PSの音声・映像・privateの上限値・尺度にかかわらず外側の正しい構文を受理する。
+        // 0、宣言値未満/一致/超過、13bit全体、任意欄なし、固定bit違反を確認する。
+        for (stream_id, bound_scale) in [
+            (0xc0, 0xc0),
+            (0xe0, 0xe0),
+            (0xbd, 0xc0),
+            (0xbd, 0xe0),
+            (0xbe, 0xc0),
+            (0xbe, 0xe0),
+        ] {
+            for bound in [0, 32] {
+                let entry = [stream_id, bound_scale, bound];
+                for scale in [0x40, 0x60] {
+                    for (field, invalid) in [
+                        (None, false),
+                        (Some([scale, 0]), false),
+                        (Some([scale, 31]), false),
+                        (Some([scale, 32]), false),
+                        (Some([scale, 33]), false),
+                        (Some([scale | 0x1f, 0xff]), false),
+                        (Some([scale ^ 0x40, 33]), true),
+                        (Some([scale ^ 0x80, 33]), true),
+                    ] {
+                        check(
+                            system_header_pes(0xf9, &[&entry], true, None, field),
+                            invalid,
+                        );
                     }
                 }
             }
         }
+        for scale in [0xc0, 0xe0] {
+            check(
+                system_header_pes(0xf9, &[&[0xbe, scale, 127]], true, None, None),
+                false,
+            );
+        }
+        let audio = [0xc0, 0xc0, 32];
+        let private = [0xbd, 0xe0, 1];
+        for entries in [
+            [audio.as_slice(), private.as_slice()],
+            [private.as_slice(), audio.as_slice()],
+        ] {
+            for sequence in [false, true] {
+                check(
+                    system_header_pes(0xf9, &entries, sequence, None, Some([0x7f, 0xff])),
+                    false,
+                );
+            }
+        }
+        // 同一PES内のsystem headerにES指定がない場合も、補助packet本文をESと見なさない。
+        // pack自体または原形式識別子なし、MPEG-1由来でも同じ欄の構文検査を維持する。
+        let mpeg1 = [0, 0, 1, 0xba, 0x21, 0, 1, 0, 1, 0x80, 0, 3];
+        let mpeg2 = [0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8];
+        for scale in [0x40, 0x60] {
+            for (field, invalid) in [
+                (None, false),
+                (Some([scale, 0]), false),
+                (Some([scale | 0x1f, 0xff]), false),
+                (Some([scale ^ 0x40, 33]), true),
+            ] {
+                check(system_header_pes(0xf9, &[], true, None, field), invalid);
+                for (pack, sequence) in [
+                    (None, None),
+                    (None, Some(0x80)),
+                    (Some(mpeg2.as_slice()), Some(0x80)),
+                    (Some(mpeg2.as_slice()), None),
+                    (Some(mpeg1.as_slice()), Some(0xc0)),
+                ] {
+                    check(
+                        pes_with_pack_fields(0xf9, pack, sequence, field, None),
+                        invalid,
+                    );
+                }
+            }
+        }
+        // F9の意味検査を省略しても、pack/system headerやsequence counterの構文は検査する。
+        let mut pes = system_header_pes(0xf9, &[&[0xc0, 0xc0, 32]], true, None, Some([0x40, 33]));
+        for idx in [20, 36, 45] {
+            let mut malformed = pes.clone();
+            malformed[idx] ^= 0x80;
+            check(malformed, true);
+        }
+        // MPEG-2 packとMPEG-1原形式の不一致。
+        pes[46] ^= 0x40;
+        check(pes, true);
     }
 
     #[test]
