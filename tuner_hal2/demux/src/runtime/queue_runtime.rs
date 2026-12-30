@@ -1734,14 +1734,21 @@ impl FilterProducerDrainGate {
         drop(key);
         Ok(FilterCallbackDeferOutcome::Deferred)
     }
-    pub(crate) fn has_deferred_callbacks(&self) -> Result<bool, QueueRuntimeError> {
+    // 閉鎖済みgateには生存状態の復元票を適用できない。drain中の保留は有効なまま扱う。
+    pub(crate) fn deferred_callbacks_for_rollback(
+        &self,
+    ) -> Result<Option<bool>, QueueRuntimeError> {
         self.inner.check_cleanup()?;
-        Ok(self
-            .inner
-            .lock_data()?
-            .projected_callback_orders
-            .values()
-            .any(|entry| entry.deferred.is_some()))
+        let data = self.inner.lock_data()?;
+        self.inner.check_cleanup()?;
+        if data.state == GateState::Closed {
+            return Ok(None);
+        }
+        Ok(Some(
+            data.projected_callback_orders
+                .values()
+                .any(|entry| entry.deferred.is_some()),
+        ))
     }
 
     #[cfg(test)]

@@ -4361,6 +4361,148 @@ mod tests {
     }
 
     #[test]
+    fn rollback_rejects_closed_delay_gate_without_reviving_pending_delivery() {
+        let id = 74;
+        let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for (kind, pid, payload, data_length) in [
+            (
+                FilterOpenType::TsSection,
+                0x14,
+                [&[0], tdt.as_slice()].concat(),
+                8,
+            ),
+            (FilterOpenType::TsPes, 0x100, pes.to_vec(), 12),
+        ] {
+            for capacity in [1, 64] {
+                for time_hint in [false, true] {
+                    for scenario in 0..3 {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        demux
+                            .register_filter_from_typed_request(
+                                FilterRuntimeRegistrationRequest::new(
+                                    id,
+                                    &OpenFilterRequest {
+                                        open_type: kind,
+                                        buffer_size: 4096,
+                                        callback_present: true,
+                                    },
+                                    capacity,
+                                ),
+                            )
+                            .unwrap();
+                        demux.configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                            id, FilterConfig {
+                                open_type: kind, tpid: pid,
+                                kind: if kind == FilterOpenType::TsSection {
+                                    FilterConfigKind::TsSection {
+                                        check_crc: false, repeat: true, raw: false, length_field_bits: 12,
+                                        condition: crate::config::SectionRuntimeConfig::match_all_repeat().condition,
+                                    }
+                                } else {
+                                    FilterConfigKind::TsPes(PesSettings { stream_id: PES_STREAM_ID_WILDCARD, raw: false })
+                                },
+                            },
+                        )).1.unwrap();
+                        demux.start_filter_runtime(id).unwrap();
+                        let hint = if time_hint {
+                            FilterDelayHint::TimeDelayMs(250)
+                        } else {
+                            FilterDelayHint::DataSizeDelayBytes((capacity + 2) * data_length)
+                        };
+                        demux.set_filter_delay_hint(id, hint).unwrap();
+                        let token = demux
+                            .rollback_token_from_typed_request(
+                                DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                            )
+                            .unwrap();
+                        for index in 0..(capacity + usize::from(scenario == 0)) {
+                            let mut data = payload.clone();
+                            *data.last_mut().unwrap() ^= index as u8;
+                            let packet =
+                                exact_pes_ts(pid as u16, (index & 15) as u8, true, false, &data);
+                            let mut report = demux
+                                .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
+                            assert!(!report.take_callback_orders().iter().any(|order| matches!(
+                                order.event(),
+                                FilterCallbackEvent::Section { .. }
+                                    | FilterCallbackEvent::Pes { .. }
+                            )));
+                        }
+                        if scenario == 1 {
+                            demux.quarantine_runtime_from_typed_request(
+                                DemuxRuntimeQuarantineRequest::new(),
+                            );
+                        }
+                        let before = demux.filter_snapshot(id).unwrap();
+                        let state = demux.state();
+                        if scenario < 2 {
+                            assert_eq!(before.state, FilterRuntimeState::Failed);
+                            assert_eq!(demux.next_filter_delivery_deadline(), None);
+                            let result = demux.restore_from_rollback_request(
+                                DemuxRuntimeRollbackRestoreRequest::new(token),
+                            );
+                            assert_eq!(
+                                result.unwrap_err().into_issuer_failure().kind,
+                                DemuxRuntimeErrorKind::InvalidState
+                            );
+                            assert_eq!(demux.state(), state);
+                            for _ in 0..3 {
+                                let mut report = demux.take_ready_filter_callback_report().unwrap();
+                                assert!(report.take_callback_orders().is_empty());
+                                assert_eq!(demux.filter_snapshot(id).unwrap(), before);
+                                assert_eq!(demux.next_filter_delivery_deadline(), None);
+                            }
+                        } else {
+                            assert_eq!(before.state, FilterRuntimeState::Started);
+                            assert_eq!(before.queued_bytes, capacity * data_length);
+                            demux
+                                .restore_from_rollback_request(
+                                    DemuxRuntimeRollbackRestoreRequest::new(token),
+                                )
+                                .unwrap();
+                            let restored = demux.filter_snapshot(id).unwrap();
+                            assert_eq!(restored.state, before.state);
+                            assert_eq!(restored.queued_bytes, before.queued_bytes);
+                            assert_eq!(restored.delivery_not_before, before.delivery_not_before);
+                            if time_hint {
+                                let deadline = demux.next_filter_delivery_deadline().unwrap();
+                                std::thread::sleep(
+                                    deadline.saturating_duration_since(std::time::Instant::now())
+                                        + std::time::Duration::from_millis(1),
+                                );
+                            } else {
+                                demux
+                                    .set_filter_delay_hint(
+                                        id,
+                                        FilterDelayHint::DataSizeDelayBytes(capacity * data_length),
+                                    )
+                                    .unwrap();
+                            }
+                            for count in [capacity, 0, 0] {
+                                let mut report = demux.take_ready_filter_callback_report().unwrap();
+                                let payload_count = report
+                                    .take_callback_orders()
+                                    .iter()
+                                    .filter(|order| {
+                                        matches!(
+                                            order.event(),
+                                            FilterCallbackEvent::Section { .. }
+                                                | FilterCallbackEvent::Pes { .. }
+                                        )
+                                    })
+                                    .count();
+                                assert_eq!(payload_count, count);
+                                assert_eq!(demux.next_filter_delivery_deadline(), None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn foreign_rollback_token_cannot_consume_matching_recipient_token() {
         // 同じAV allocatorを共有しても、Demuxの復元票は各取得で異なる。
         for foreign_commit in [false, true] {

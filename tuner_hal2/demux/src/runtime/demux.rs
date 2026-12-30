@@ -1763,11 +1763,21 @@ impl DemuxRuntime {
         // 現在の保留所有状態から派生索引を再構築する。
         let mut deferred_callback_filters = BTreeSet::new();
         for (filter_id, gate) in &snapshot.filter_producer_gates {
-            if gate
-                .has_deferred_callbacks()
+            match gate
+                .deferred_callbacks_for_rollback()
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(*filter_id, error))?
             {
-                deferred_callback_filters.insert(*filter_id);
+                Some(true) => {
+                    deferred_callback_filters.insert(*filter_id);
+                }
+                None if snapshot
+                    .filters
+                    .get(filter_id)
+                    .is_some_and(|saved| !saved.state().is_closed_or_failed()) =>
+                {
+                    return Err(DemuxRuntimeError::invalid_state(*filter_id));
+                }
+                _ => {}
             }
         }
         // 同じ生存Filterの配送確定は外部作用なのでsnapshotで取り消さない。
@@ -1781,6 +1791,7 @@ impl DemuxRuntime {
                 return Err(DemuxRuntimeError::invalid_state(*filter_id));
             };
             if !current_gate.same_owner(saved_gate)
+                || (current.state().is_closed_or_failed() && !saved.state().is_closed_or_failed())
                 || !saved.reconcile_callback_start_for_rollback(current)
                 || !saved.reconcile_pending_delivery_for_rollback(current)
             {
