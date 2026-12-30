@@ -574,7 +574,7 @@ fn plan_current_callback_batch(
     handle: AidlObjectHandle,
     batch: &mut Vec<FilterEventDeliverySnapshot>,
 ) -> Result<FilterCallbackDispatchPlan, HalError> {
-    let result = (|| {
+    let result: Result<FilterCallbackDispatchPlan, HalError> = (|| {
         let Some(first) = batch.first() else {
             return Ok(FilterCallbackDispatchPlan::Stale);
         };
