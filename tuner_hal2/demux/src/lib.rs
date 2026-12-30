@@ -5029,6 +5029,209 @@ mod tests {
     }
 
     #[test]
+    fn rollback_preserves_successful_first_start_for_next_reconfigure() {
+        let id = 74;
+        let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for (kind, pid, payload) in [
+            (FilterOpenType::TsRaw, 0x100, pes.to_vec()),
+            (
+                FilterOpenType::TsSection,
+                0x14,
+                [&[0], tdt.as_slice()].concat(),
+            ),
+            (FilterOpenType::TsPes, 0x100, pes.to_vec()),
+        ] {
+            for extra in [
+                None,
+                Some(None),
+                Some(Some(DvrKind::Record)),
+                Some(Some(DvrKind::Playback)),
+            ] {
+                for changed_pid in [false, true] {
+                    // 保存後に初回startした復元は各追加owner・配送有無で確認する。
+                    // 未開始・保存前に開始済み・commit対照はowner追加なしだけで確認する。
+                    for (started_before, started_after, restore, delivered) in [
+                        (false, true, true, false),
+                        (false, true, true, true),
+                        (false, false, true, false),
+                        (true, false, true, true),
+                        (false, true, false, true),
+                    ] {
+                        if extra.is_some() && (started_before || !started_after || !restore) {
+                            continue;
+                        }
+                        let ever_started = started_before || started_after;
+                        let config = |pid| FilterConfig {
+                            open_type: kind,
+                            tpid: pid,
+                            kind: match kind {
+                                FilterOpenType::TsRaw => FilterConfigKind::TsRaw,
+                                FilterOpenType::TsSection => FilterConfigKind::TsSection {
+                                    check_crc: false,
+                                    repeat: true,
+                                    raw: false,
+                                    length_field_bits: 12,
+                                    condition:
+                                        crate::config::SectionRuntimeConfig::match_all_repeat()
+                                            .condition,
+                                },
+                                FilterOpenType::TsPes => FilterConfigKind::TsPes(PesSettings {
+                                    stream_id: PES_STREAM_ID_WILDCARD,
+                                    raw: false,
+                                }),
+                                _ => unreachable!(),
+                            },
+                        };
+                        let configure = |demux: &mut DemuxRuntime, pid| {
+                            demux
+                                .configure_filter_runtime_with_typed_request(
+                                    FilterRuntimeConfigureRequest::new(id, config(pid)),
+                                )
+                                .1
+                                .unwrap();
+                        };
+                        let start_stop = |demux: &mut DemuxRuntime| {
+                            demux
+                                .start_filter_runtime_from_typed_request(
+                                    FilterRuntimeOperationRequest::new(id),
+                                )
+                                .unwrap();
+                            assert_eq!(demux.active_filter_callback_start_id(id).unwrap(), None);
+                            if delivered {
+                                let orders = demux
+                                    .push_ts_packet_from_origin(
+                                        &exact_pes_ts(pid as u16, 0, true, false, &payload),
+                                        TsInputOrigin::frontend(1),
+                                    )
+                                    .take_callback_orders();
+                                assert!(!orders.is_empty());
+                                for order in &orders {
+                                    assert!(matches!(
+                                        demux.plan_filter_callback_order(order).unwrap(),
+                                        FilterCallbackOrderPlan::Ready
+                                    ));
+                                    let mut permit = demux
+                                        .filter_callback_admission(order)
+                                        .unwrap()
+                                        .unwrap()
+                                        .acquire()
+                                        .unwrap()
+                                        .unwrap();
+                                    assert!(demux
+                                        .begin_callback_delivery_call(id, &mut permit, &[order])
+                                        .unwrap());
+                                    demux.commit_callback_delivery(id, permit).unwrap();
+                                }
+                            }
+                            demux
+                                .stop_filter_runtime_with_typed_request(
+                                    FilterRuntimeOperationRequest::new(id),
+                                )
+                                .1
+                                .unwrap();
+                        };
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        demux
+                            .register_filter_from_typed_request(
+                                FilterRuntimeRegistrationRequest::new(
+                                    id,
+                                    &OpenFilterRequest {
+                                        open_type: kind,
+                                        buffer_size: 4096,
+                                        callback_present: true,
+                                    },
+                                    64,
+                                ),
+                            )
+                            .unwrap();
+                        configure(&mut demux, pid);
+                        if started_before {
+                            start_stop(&mut demux);
+                        }
+                        let token = demux
+                            .rollback_token_from_typed_request(
+                                DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                            )
+                            .unwrap();
+                        if let Some(added) = extra {
+                            add_empty_rollback_owner(&mut demux, added);
+                        }
+                        if started_after {
+                            start_stop(&mut demux);
+                        }
+                        if restore {
+                            demux
+                                .restore_from_rollback_request(
+                                    DemuxRuntimeRollbackRestoreRequest::new(token),
+                                )
+                                .unwrap();
+                            assert!(demux.filter_snapshot(99).is_err());
+                            assert!(demux.dvr_snapshot(99).is_err());
+                        } else {
+                            demux
+                                .commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(
+                                    token,
+                                ))
+                                .unwrap();
+                        }
+                        let next_pid = if changed_pid { pid + 1 } else { pid };
+                        configure(&mut demux, next_pid);
+                        let expected = ever_started.then_some(1);
+                        assert_eq!(
+                            demux.pending_filter_start_id(id).unwrap(),
+                            expected,
+                            "kind={kind:?} extra={extra:?} changed_pid={changed_pid} started_before={started_before} started_after={started_after} restore={restore} delivered={delivered}",
+                        );
+                        assert_eq!(demux.active_filter_callback_start_id(id).unwrap(), None);
+                        demux
+                            .start_filter_runtime_from_typed_request(
+                                FilterRuntimeOperationRequest::new(id),
+                            )
+                            .unwrap();
+                        assert_eq!(demux.active_filter_callback_start_id(id).unwrap(), expected);
+                        // startId-only通知が必要な場合には先頭eventから実配送票を取得できる。
+                        let mut next_payload = payload.clone();
+                        *next_payload.last_mut().unwrap() ^= 1;
+                        let orders = demux
+                            .push_ts_packet_from_origin(
+                                &exact_pes_ts(next_pid as u16, 1, true, false, &next_payload),
+                                TsInputOrigin::frontend(1),
+                            )
+                            .take_callback_orders();
+                        let order = orders.iter().find(|order| order.filter_id() == id).unwrap();
+                        match (demux.plan_filter_callback_order(order).unwrap(), expected) {
+                            (FilterCallbackOrderPlan::Ready, None) => {}
+                            (FilterCallbackOrderPlan::StartId(start), Some(id_value)) => {
+                                assert_eq!(start.start_id(), id_value);
+                                let mut permit = demux
+                                    .filter_start_callback_admission(&start)
+                                    .unwrap()
+                                    .unwrap()
+                                    .acquire()
+                                    .unwrap()
+                                    .unwrap();
+                                assert!(demux
+                                    .begin_callback_delivery_call(id, &mut permit, &[])
+                                    .unwrap());
+                                demux.commit_callback_delivery(id, permit).unwrap();
+                                assert_eq!(demux.pending_filter_start_id(id).unwrap(), None);
+                                assert!(matches!(
+                                    demux.plan_filter_callback_order(order).unwrap(),
+                                    FilterCallbackOrderPlan::Ready
+                                ));
+                            }
+                            (actual, expected) => panic!(
+                                "unexpected callback plan: {actual:?}, expected={expected:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rollback_of_added_empty_owner_retains_existing_payload_and_discontinuity() {
         let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
         let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];

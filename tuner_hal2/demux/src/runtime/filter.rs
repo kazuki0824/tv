@@ -901,6 +901,8 @@ impl FilterRuntime {
         if self.next_start_id != current.next_start_id {
             return false;
         }
+        // 初回startの成功も同じFilter lifetimeの確定事実であり、保存時点へ巻き戻さない。
+        self.has_started_once |= current.has_started_once;
         // 同じ発行済みIDが現行ownerで消費された場合には、古いpendingを戻さない。
         if current.pending_start_id.is_none() {
             self.pending_start_id = None;
