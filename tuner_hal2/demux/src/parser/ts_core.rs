@@ -742,12 +742,8 @@ pub(crate) fn parse_pes_header_at_boundary(
     if packet_length == 0 && !(0xe0..=0xef).contains(&stream_id) {
         return PesHeaderParseStatus::Malformed(PesHeaderError::ZeroLengthNonVideo);
     }
+    let expected_len = (packet_length != 0).then_some(6 + packet_length);
     if !pes_stream_has_optional_header(stream_id) {
-        let expected_len = if packet_length == 0 {
-            None
-        } else {
-            Some(6 + packet_length)
-        };
         return PesHeaderParseStatus::Complete(PesHeaderSummary {
             stream_id,
             payload_offset: 6,
@@ -805,11 +801,6 @@ pub(crate) fn parse_pes_header_at_boundary(
             None => return PesHeaderParseStatus::Malformed(PesHeaderError::InvalidDts),
         },
         _ => None,
-    };
-    let expected_len = if packet_length == 0 {
-        None
-    } else {
-        Some(6 + packet_length)
     };
     let Some(optional_fields) =
         parse_pes_optional_fields(stream_id, flags2, &bytes[9..payload_offset])

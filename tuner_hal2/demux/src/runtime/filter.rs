@@ -871,11 +871,9 @@ impl FilterRuntime {
         if !self.has_started_once {
             return Ok(());
         }
+        // 初期値1とchecked_addだけが採番元。0に戻る経路はない。
         let start_id = self.next_start_id;
         let next_start_id = start_id.checked_add(1).ok_or(())?;
-        if start_id == 0 {
-            return Err(());
-        }
         self.pending_start_id = Some(PendingStartId::Prepared(start_id));
         self.next_start_id = next_start_id;
         Ok(())

@@ -227,9 +227,7 @@ impl FilterConfigureTxn {
             return (self, Err(error));
         }
         // 設定の同異にかかわらず、予約不能ならFMQ・設定を変更する前に拒否する。
-        if snapshot.has_started_once
-            && (snapshot.next_start_id == 0 || snapshot.next_start_id.checked_add(1).is_none())
-        {
+        if snapshot.has_started_once && snapshot.next_start_id.checked_add(1).is_none() {
             self.outcome = Some(FilterConfigureOutcome::Failed {
                 failed_step: FilterConfigureStep::Commit,
             });
