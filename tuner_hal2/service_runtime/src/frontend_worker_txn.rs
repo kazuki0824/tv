@@ -5784,14 +5784,11 @@ fn finish_committed_tune_replacement(
                         HalInternalKind::InvariantViolation,
                         "フロントエンド選局ワーカーの起動チャネルが切断されました",
                     );
-                    match complete_prepared_submit_cleanup(ticket) {
-                        Ok(()) => Err(primary),
-                        Err(cleanup) => Err(compose_primary_cleanup_failure(
-                            "フロントエンド選局ワーカーの起動チャネル切断後の後片付けにも失敗しました",
-                            primary,
-                            cleanup,
-                        )),
-                    }
+                    fail_after_cleanup(
+                        "フロントエンド選局ワーカーの起動チャネル切断後の後片付けにも失敗しました",
+                        primary,
+                        complete_prepared_submit_cleanup(ticket),
+                    )
                 }
             };
             finish_frontend_worker_execution(&runtime_for_worker, &ctx, result, cleanup_proof)
@@ -6109,14 +6106,11 @@ pub(crate) fn start_frontend_backend_tune_worker(
     if let Err(error) = commit_tokens_result {
         guard.mark_service_critical();
         let release_result = release_pending_replacement_reservation(&reaper, tickets);
-        return match release_result {
-            Ok(()) => Err(error),
-            Err(release_error) => Err(compose_primary_cleanup_failure(
-                "frontend tune commit failed and replacement reservation release failed",
-                error,
-                release_error,
-            )),
-        };
+        return fail_after_cleanup(
+            "frontend tune commit failed and replacement reservation release failed",
+            error,
+            release_result,
+        );
     }
     if let Err(error) = boundary_result {
         let public_error = match crate::object_close_txn::quarantine_object_cascade(
@@ -6135,14 +6129,11 @@ pub(crate) fn start_frontend_backend_tune_worker(
             }
         };
         let release_result = release_pending_replacement_reservation(&reaper, tickets);
-        return match release_result {
-            Ok(()) => Err(public_error),
-            Err(release_error) => Err(compose_primary_cleanup_failure(
-                "frontend tune boundary failed and replacement reservation release failed",
-                public_error,
-                release_error,
-            )),
-        };
+        return fail_after_cleanup(
+            "frontend tune boundary failed and replacement reservation release failed",
+            public_error,
+            release_result,
+        );
     }
     let worker_reaper_deadline =
         Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
@@ -6152,14 +6143,11 @@ pub(crate) fn start_frontend_backend_tune_worker(
             Err(error) => {
                 guard.mark_service_critical();
                 let release_result = release_pending_replacement_reservation(&reaper, tickets);
-                return match release_result {
-                    Ok(()) => Err(error),
-                    Err(release_error) => Err(compose_primary_cleanup_failure(
-                        "frontend tune demux snapshot failed and replacement reservation release failed",
-                        error,
-                        release_error,
-                    )),
-                };
+                return fail_after_cleanup(
+                    "frontend tune demux snapshot failed and replacement reservation release failed",
+                    error,
+                    release_result,
+                );
             }
         }
     } else {
@@ -6705,14 +6693,11 @@ fn finish_committed_scan_replacement(
                         HalInternalKind::InvariantViolation,
                         "フロントエンド走査ワーカーの起動チャネルが切断されました",
                     );
-                    match complete_prepared_submit_cleanup(ticket) {
-                        Ok(()) => Err(primary),
-                        Err(cleanup) => Err(compose_primary_cleanup_failure(
-                            "フロントエンド走査ワーカーの起動チャネル切断後の後片付けにも失敗しました",
-                            primary,
-                            cleanup,
-                        )),
-                    }
+                    fail_after_cleanup(
+                        "フロントエンド走査ワーカーの起動チャネル切断後の後片付けにも失敗しました",
+                        primary,
+                        complete_prepared_submit_cleanup(ticket),
+                    )
                 }
             };
             finish_frontend_worker_execution(&runtime_for_worker, &ctx, result, cleanup_proof)
@@ -7064,14 +7049,11 @@ fn start_frontend_backend_scan_session_worker_impl(
     if let Err(error) = commit_tokens_result {
         guard.mark_service_critical();
         let release_result = release_pending_replacement_reservation(&reaper, tickets);
-        return match release_result {
-            Ok(()) => Err(error),
-            Err(release_error) => Err(compose_primary_cleanup_failure(
-                "frontend scan commit failed and replacement reservation release failed",
-                error,
-                release_error,
-            )),
-        };
+        return fail_after_cleanup(
+            "frontend scan commit failed and replacement reservation release failed",
+            error,
+            release_result,
+        );
     }
     if let Err(error) = boundary_result {
         let public_error = match crate::object_close_txn::quarantine_object_cascade(
@@ -7090,14 +7072,11 @@ fn start_frontend_backend_scan_session_worker_impl(
             }
         };
         let release_result = release_pending_replacement_reservation(&reaper, tickets);
-        return match release_result {
-            Ok(()) => Err(public_error),
-            Err(release_error) => Err(compose_primary_cleanup_failure(
-                "frontend scan boundary failed and replacement reservation release failed",
-                public_error,
-                release_error,
-            )),
-        };
+        return fail_after_cleanup(
+            "frontend scan boundary failed and replacement reservation release failed",
+            public_error,
+            release_result,
+        );
     }
     let worker_reaper_deadline =
         Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
@@ -7107,14 +7086,11 @@ fn start_frontend_backend_scan_session_worker_impl(
             Err(error) => {
                 guard.mark_service_critical();
                 let release_result = release_pending_replacement_reservation(&reaper, tickets);
-                return match release_result {
-                    Ok(()) => Err(error),
-                    Err(release_error) => Err(compose_primary_cleanup_failure(
-                        "frontend scan demux snapshot failed and replacement reservation release failed",
-                        error,
-                        release_error,
-                    )),
-                };
+                return fail_after_cleanup(
+                    "frontend scan demux snapshot failed and replacement reservation release failed",
+                    error,
+                    release_result,
+                );
             }
         }
     } else {
