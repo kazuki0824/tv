@@ -1852,6 +1852,16 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::invalid_state(self.demux_id));
         }
         self.validate_dvr_rollback_positions(&snapshot, dvr_positions)?;
+        for (id, saved) in &mut snapshot.dvrs {
+            let current = self
+                .dvrs
+                .get(id)
+                .ok_or_else(|| DemuxRuntimeError::invalid_state(*id))?;
+            if !saved.reconcile_delivery_for_rollback(current) {
+                return Err(DemuxRuntimeError::invalid_state(*id));
+            }
+        }
+
         // snapshotのgateは現行のArcを共有する。rollbackでは古い索引の複製を戻さず、
         // 現在の保留所有状態から派生索引を再構築する。
         let mut deferred_callback_filters = BTreeSet::new();

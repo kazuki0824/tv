@@ -365,6 +365,32 @@ impl DvrRuntime {
         self.callback_unhealthy = snapshot.callback_unhealthy;
     }
 
+    // FMQの読み書きと通知受付は同じqueue epochでも確定する。
+    // 設定票を戻す際も現行ownerの確定済み配送・受理状態を取り消さない。
+    pub(super) fn reconcile_delivery_for_rollback(&mut self, current: &Self) -> bool {
+        let same_watermark_policy = self.status_mask == current.status_mask
+            && self.low_threshold_bytes == current.low_threshold_bytes
+            && self.high_threshold_bytes == current.high_threshold_bytes;
+        if let Some(status) = current.last_watermark_status.get() {
+            if !same_watermark_policy {
+                // 新設定で受付済みの通知を旧設定の通知履歴に混在させない。
+                return false;
+            }
+            self.last_watermark_status.set(Some(status));
+        }
+        // configureだけが未確定で現在のwatermarkが未観測なら、旧設定の履歴を保持する。
+        self.pending_overflow.set(current.pending_overflow.get());
+        self.pending_data_ready
+            .set(current.pending_data_ready.get());
+        self.playback_stats = current.playback_stats;
+        self.playback_flush_diagnostic = current.playback_flush_diagnostic;
+        #[cfg(test)]
+        {
+            self.playback_completion = current.playback_completion.clone();
+        }
+        true
+    }
+
     pub fn configure_with_generation(&mut self, generation: u64) {
         self.generation = generation;
         self.queue_present = true;
