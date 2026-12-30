@@ -14,7 +14,7 @@ SERVICE_PROBE = r"""
 mod issuer_privacy_probe {
     use crate::frontend_ops::{
         CommittedScanContinuation, FixedPowerReleaseAction, FixedPowerReleaseUpdate,
-        ReservedFixedPowerBegin,
+        ReservedFixedPowerBegin, LockedScanReplacement,
     };
     use crate::registry::FrontendRuntimeId;
     use crate::boot::lnb_txn::{
@@ -64,10 +64,12 @@ mod issuer_privacy_probe {
         let _ = update.into_parts();
     }
 
-    fn forbidden_continuation(frontend_id: FrontendRuntimeId) {
-        let _ = CommittedScanContinuation {
-            frontend_id, generation: 1, lease: None, inherited_release: false,
-        };
+    fn forbidden_continuation(prepared: CommittedScanContinuation) {
+        let _ = CommittedScanContinuation { ..prepared };
+    }
+
+    fn forbidden_scan_origin(prepared: LockedScanReplacement<'_>) {
+        let _ = LockedScanReplacement { ..prepared };
     }
 
     fn forbidden_fixed_power_begin(prepared: ReservedFixedPowerBegin) {
@@ -281,7 +283,8 @@ def main():
         "service-runtime": (
             "service_runtime", SERVICE_PROBE, {
                 "FixedPowerReleaseUpdate": {"id", "lease", "generation", "action"},
-                "CommittedScanContinuation": {"frontend_id", "generation", "lease", "inherited_release"},
+                "CommittedScanContinuation": {"runtime", "frontend_id", "generation", "lease", "inherited_release"},
+                "LockedScanReplacement": {"runtime", "guard"},
                 "ReservedFixedPowerBegin": {"runtime", "reservation"},
                 "ObjectDomainCleanupCommand": {"fence", "object_kind", "cleanup_kind"},
                 "PreparedLnbControlTxn": {"lnb_key", "runtime_apply", "backend", "reuse_confirmed_voltage"},
