@@ -3501,27 +3501,56 @@ crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context,None),
             *state.playback_statuses.lock().unwrap(),
             vec![PlaybackStatus::SPACE_EMPTY]
         );
-        let snapshot = runtime
-            .lock()
-            .unwrap()
+        let guard = runtime.lock().unwrap();
+        let snapshot = guard
             .dvr_status_poll_snapshot_for_aidl_object(handle.object_id(), handle.generation())
             .unwrap();
+        assert!(snapshot.started);
         assert!(!snapshot.callback_unhealthy);
+        let diagnostics = guard.dvr_post_commit_notification_diagnostics().unwrap();
+        assert!(diagnostics.records().is_empty());
+        assert_eq!(diagnostics.dropped_count(), 0);
+        assert_eq!(diagnostics.record_failure_count(), 0);
     }
 
     #[test]
-    fn deliver_started_dvr_status_marks_unhealthy_on_binder_failure() {
-        let (context, runtime, handle, state) = build_started_playback_dvr_context();
-        state.fail_delivery.store(true, Ordering::Relaxed);
+    fn deliver_started_dvr_status_distinguishes_binder_failure_from_missing_artifact() {
+        for missing_artifact in [false, true] {
+            let (context, runtime, handle, state) = build_started_playback_dvr_context();
+            assert!(context.dvr_callback_for_owner(handle).unwrap().is_some());
+            let expected_kind = if missing_artifact {
+                // 欠損を明示注入する対照。runtime登録は残し、配送失敗との区別を検査する。
+                context.clear_owner_callbacks_for_test(handle).unwrap();
+                DvrPostCommitNotificationFailureKind::CallbackArtifactLookup
+            } else {
+                state.fail_delivery.store(true, Ordering::Relaxed);
+                DvrPostCommitNotificationFailureKind::BinderDelivery
+            };
 
-        assert!(deliver_started_dvr_status(&context, handle).is_err());
+            // 確定済みstartの公開結果は成功のまま、配送失敗は局所診断へ記録する。
+            deliver_started_dvr_status(&context, handle).unwrap();
 
-        let snapshot = runtime
-            .lock()
-            .unwrap()
-            .dvr_status_poll_snapshot_for_aidl_object(handle.object_id(), handle.generation())
-            .unwrap();
-        assert!(snapshot.callback_unhealthy);
+            let guard = runtime.lock().unwrap();
+            let snapshot = guard
+                .dvr_status_poll_snapshot_for_aidl_object(handle.object_id(), handle.generation())
+                .unwrap();
+            assert!(snapshot.started);
+            assert_eq!(snapshot.callback_unhealthy, !missing_artifact);
+            assert!(state.playback_statuses.lock().unwrap().is_empty());
+            let diagnostics = guard.dvr_post_commit_notification_diagnostics().unwrap();
+            assert_eq!(diagnostics.dropped_count(), 0);
+            assert_eq!(diagnostics.record_failure_count(), 0);
+            assert_eq!(diagnostics.records().len(), 1);
+            let record = &diagnostics.records()[0];
+            assert_eq!(record.object_id, handle.object_id());
+            assert_eq!(record.generation, handle.generation());
+            assert_eq!(
+                record.phase,
+                DvrPostCommitNotificationPhase::InitialStatusDelivery
+            );
+            assert_eq!(record.failure_kind, expected_kind);
+            assert!(matches!(&record.error, HalError::CallbackFailed { .. }));
+        }
     }
 }
 
