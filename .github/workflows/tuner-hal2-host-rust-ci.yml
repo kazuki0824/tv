@@ -141,6 +141,9 @@ jobs:
         run: |
           crate="${PACKAGE#maleicacid-tuner-hal2-}"
           python3 check_issuer_privacy.py "${crate%-host-ci}"
+          if [ "$crate" = "service-runtime-host-ci" ]; then
+            python3 service_runtime/check_lnb_io_boundary.py
+          fi
 
   concurrency-loom:
     runs-on: ubuntu-latest
