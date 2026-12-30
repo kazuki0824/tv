@@ -634,9 +634,20 @@ impl FrontendBackendSession {
                 }))
             }
             (
-                FrontendBackendSessionKind::Dvb { .. },
+                FrontendBackendSessionKind::Dvb { frontend_path },
                 FrontendLiveReaderDescriptorKind::DvbDvrDevice { dvr_path },
             ) => {
+                let expected_path = dvb::dvr_path_for_frontend_path(frontend_path.as_path());
+                if expected_path.as_deref() != Some(dvr_path.as_path()) {
+                    return Err(HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        format!(
+                            "DVB frontendとlive readerのadapterが一致しません: frontend={} dvr={}",
+                            frontend_path.display(),
+                            dvr_path.display()
+                        ),
+                    ));
+                }
                 let file = OpenOptions::new()
                     .read(true)
                     .custom_flags(dvb::abi::O_NONBLOCK)
@@ -2728,11 +2739,11 @@ mod tests {
 
     #[test]
     fn dvb_live_reader_open_failure_keeps_io_context() {
-        let path = FrontendDevicePath::new("/dev/null/maleicacid-tuner-dvr");
+        let path = FrontendDevicePath::new("/dev/null/dvr0");
         let expected_errno = File::open(path.as_path()).unwrap_err().raw_os_error();
         let session = FrontendBackendSession {
             kind: FrontendBackendSessionKind::Dvb {
-                frontend_path: FrontendDevicePath::new("/dev/null"),
+                frontend_path: FrontendDevicePath::new("/dev/null/frontend0"),
             },
             file: Arc::new(BackendSessionFile::from(File::open("/dev/null").unwrap())),
             initial_signal_state: FrontendSignalState::NoSignal,
@@ -2764,47 +2775,113 @@ mod tests {
 
     #[test]
     fn live_reader_keeps_control_session_until_reader_drop() {
-        let path = FrontendDevicePath::new("/dev/null/maleicacid-tuner-px4");
-        for backend in [
-            FrontendBackendKind::LinuxDvb,
-            FrontendBackendKind::Px4CharDevice,
-        ] {
-            let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
+        let backend = FrontendBackendKind::Px4CharDevice;
+        let path = FrontendDevicePath::new("/dev/null");
+        let control = FrontendControlFd::new(backend, path.clone());
+        let session = FrontendBackendSession::open_session_for_test(
+            backend,
+            &control,
+            File::open("/dev/null").unwrap(),
+        )
+        .unwrap();
+        // PX4 descriptorのpathではなく、既存control FDそのものを複製する。
+        let descriptor = FrontendLiveReaderDescriptor::px4_from_control_fd(
+            1,
+            FrontendDevicePath::new("/dev/null/maleicacid-tuner-px4"),
+        );
+        let mut reader = session.open_live_reader(&descriptor).unwrap();
+        session.close().unwrap();
+        assert!(control.has_active_worker().unwrap());
+        assert!(control
+            .open_worker(backend, &path, || panic!("reader retains original open"))
+            .is_err());
+        assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 0);
+        drop(reader);
+        assert!(!control.has_active_worker().unwrap());
+        assert!(control
+            .open_worker(backend, &path, || Ok(File::open("/dev/null").unwrap()))
+            .is_ok());
+    }
+
+    #[test]
+    fn dvb_live_reader_rejects_other_adapter_and_retains_only_own_session() {
+        let adapters = [
+            dvb::DvbTestAdapter::new("/dev/null"),
+            dvb::DvbTestAdapter::new("/dev/null"),
+        ];
+        for (i, adapter) in adapters.iter().enumerate() {
+            std::fs::write(adapter.dvr_path(), [i as u8 + 1; 2]).unwrap();
+        }
+        let backend = FrontendBackendKind::LinuxDvb;
+        let paths = adapters
+            .each_ref()
+            .map(|adapter| FrontendDevicePath::new(adapter.frontend_path()));
+        let controls = paths
+            .each_ref()
+            .map(|path| FrontendControlFd::new(backend, path.clone()));
+        for (active, other) in [(0, 1), (1, 0)] {
             let session = FrontendBackendSession::open_session_for_test(
                 backend,
-                &control,
-                File::open("/dev/null").unwrap(),
+                &controls[active],
+                File::open(paths[active].as_path()).unwrap(),
             )
             .unwrap();
-            let (descriptor, expected) = match backend {
-                FrontendBackendKind::LinuxDvb => (
-                    FrontendLiveReaderDescriptor::dvb_dvr_device(
-                        1,
-                        FrontendDevicePath::new("/dev/zero"),
-                    ),
-                    1,
-                ),
-                FrontendBackendKind::Px4CharDevice => (
-                    FrontendLiveReaderDescriptor::px4_from_control_fd(1, path.clone()),
-                    0,
-                ),
-            };
-            let mut reader = session.open_live_reader(&descriptor).unwrap();
+            // 対向adapterは存在するため、I/Oの成功／不成功に依存して拒否しない。
+            let other_reader = FrontendLiveReaderDescriptor::dvb_dvr_device(
+                other as i32,
+                FrontendDevicePath::new(adapters[other].dvr_path()),
+            );
+            assert!(matches!(
+                session.open_live_reader(&other_reader),
+                Err(HalError::Internal {
+                    kind: HalInternalKind::InvariantViolation,
+                    ..
+                })
+            ));
+            // 同じadapterでもDVR node以外のdescriptorは拒否する。
+            let wrong_node =
+                FrontendLiveReaderDescriptor::dvb_dvr_device(active as i32, paths[active].clone());
+            assert!(matches!(
+                session.open_live_reader(&wrong_node),
+                Err(HalError::Internal {
+                    kind: HalInternalKind::InvariantViolation,
+                    ..
+                })
+            ));
+            let descriptor = FrontendLiveReaderDescriptor::dvb_dvr_device(
+                active as i32,
+                FrontendDevicePath::new(adapters[active].dvr_path()),
+            );
+            let mut first = session.open_live_reader(&descriptor).unwrap();
+            // 同じ物理nodeの論理aliasはIDで拒否しない。
+            let alias = FrontendLiveReaderDescriptor::dvb_dvr_device(
+                active as i32 + 10,
+                FrontendDevicePath::new(adapters[active].dvr_path()),
+            );
+            let mut second = session.open_live_reader(&alias).unwrap();
             session.close().unwrap();
-            assert!(control.has_active_worker().unwrap());
-            assert!(control
-                .open_worker(backend, &FrontendDevicePath::new("/dev/null"), || panic!(
-                    "reader retains original open"
+            assert!(controls[active].has_active_worker().unwrap());
+            assert!(!controls[other].has_active_worker().unwrap());
+            for reader in [&mut first, &mut second] {
+                let mut byte = [0_u8; 1];
+                assert_eq!(reader.read(&mut byte).unwrap(), 1);
+                assert_eq!(byte, [active as u8 + 1]);
+            }
+            drop(first);
+            assert!(controls[active].has_active_worker().unwrap());
+            assert!(controls[active]
+                .open_worker(backend, &paths[active], || panic!(
+                    "last reader retains session"
                 ))
                 .is_err());
-            // DVBはcontrol FD(/dev/null)でなく独立したDVR FD(/dev/zero)を読む。
-            assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), expected);
-            drop(reader);
-            assert!(!control.has_active_worker().unwrap());
-            assert!(control
-                .open_worker(backend, &FrontendDevicePath::new("/dev/null"), || Ok(
-                    File::open("/dev/null").unwrap()
-                ))
+            drop(second);
+            assert!(!controls[active].has_active_worker().unwrap());
+            assert!(!controls[other].has_active_worker().unwrap());
+            assert!(controls[active]
+                .open_worker(backend, &paths[active], || Ok(File::open(
+                    paths[active].as_path()
+                )
+                .unwrap()))
                 .is_ok());
         }
     }

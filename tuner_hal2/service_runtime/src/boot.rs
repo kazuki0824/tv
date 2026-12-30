@@ -30,6 +30,7 @@ use maleicacid_tuner_hal2_descrambler::{
     DescrambleFailure, DescramblerKeyTokenError, DescramblerPid, DescramblerPidClaim,
     DescramblerPidClaimError,
 };
+use maleicacid_tuner_hal2_device::dvb::dvr_path_for_frontend_path;
 #[cfg(test)]
 use maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome;
 use maleicacid_tuner_hal2_device::{
@@ -166,11 +167,6 @@ pub enum ServiceBootOutcome {
     Degraded,
 }
 
-fn dvb_dvr_path_for_frontend_path(path: &std::path::Path) -> Option<PathBuf> {
-    let parent = path.parent()?;
-    Some(parent.join("dvr0"))
-}
-
 fn live_reader_descriptor_for_frontend_entry(
     entry: &FrontendRegistryEntry,
 ) -> Result<FrontendLiveReaderDescriptor, HalError> {
@@ -182,7 +178,7 @@ fn live_reader_descriptor_for_frontend_entry(
             ))
         }
         FrontendBackendKind::LinuxDvb => {
-            let dvr_path = dvb_dvr_path_for_frontend_path(&entry.device_path).ok_or_else(|| {
+            let dvr_path = dvr_path_for_frontend_path(&entry.device_path).ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
                     format!(

@@ -2156,11 +2156,15 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     fn distinct_nodes_on_shared_rail(profile: LnbRegistryProfile) -> TunerServiceRuntime {
-        let mut service = runtime_with_lnb(profile);
-        for (id, path, key) in [
-            (2, "/dev/zero", "test-lnb"),
-            (3, "/dev/full", "another-rail"),
-        ] {
+        distinct_nodes_on_shared_rail_at(profile, ["/dev/null", "/dev/zero", "/dev/full"])
+    }
+
+    fn distinct_nodes_on_shared_rail_at(
+        profile: LnbRegistryProfile,
+        paths: [&str; 3],
+    ) -> TunerServiceRuntime {
+        let mut service = runtime_with_lnb_on_device(profile, paths[0]);
+        for (id, path, key) in [(2, paths[1], "test-lnb"), (3, paths[2], "another-rail")] {
             let frontend = fixture_frontend_on_node(&service, id, Some(path));
             service
                 .registry_mut_for_test()
@@ -2180,6 +2184,26 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .unwrap();
         }
         service
+    }
+
+    #[cfg(feature = "test-px4-session")]
+    fn distinct_nodes_on_shared_rail_with_readers(
+        profile: LnbRegistryProfile,
+    ) -> (
+        TunerServiceRuntime,
+        Option<[maleicacid_tuner_hal2_device::dvb::DvbTestAdapter; 3]>,
+    ) {
+        if profile != LnbRegistryProfile::EarthPt1FixedLnb {
+            return (distinct_nodes_on_shared_rail(profile), None);
+        }
+        let adapters = ["/dev/null", "/dev/zero", "/dev/full"]
+            .map(maleicacid_tuner_hal2_device::dvb::DvbTestAdapter::new);
+        let paths = adapters.each_ref().map(|adapter| adapter.frontend_path());
+        let service = distinct_nodes_on_shared_rail_at(
+            profile,
+            paths.each_ref().map(|path| path.to_str().unwrap()),
+        );
+        (service, Some(adapters))
     }
 
     #[test]
@@ -2206,6 +2230,9 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         ] {
             // 未受付、回収失敗、回収成功の正規終端受付を比較する。別レールでは未回収も無関係。
             for (peer, cleanup) in [(2, None), (2, Some(false)), (2, Some(true)), (3, None)] {
+                #[cfg(feature = "test-px4-session")]
+                let (mut service, _adapters) = distinct_nodes_on_shared_rail_with_readers(profile);
+                #[cfg(not(feature = "test-px4-session"))]
                 let mut service = distinct_nodes_on_shared_rail(profile);
                 let a = LnbRuntimeId(10001);
                 let b = LnbRuntimeId(10000 + peer);
@@ -2327,13 +2354,23 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     let session = FrontendBackendSession::open_session_for_test(
                         backend,
                         &fd,
-                        std::fs::File::open("/dev/zero").unwrap(),
+                        std::fs::File::open(if backend == FrontendBackendKind::LinuxDvb {
+                            control_path.as_path()
+                        } else {
+                            std::path::Path::new("/dev/zero")
+                        })
+                        .unwrap(),
                     )
                     .unwrap();
                     let descriptor = if backend == FrontendBackendKind::LinuxDvb {
                         FrontendLiveReaderDescriptor::dvb_dvr_device(
                             peer,
-                            FrontendDevicePath::new("/dev/zero"),
+                            FrontendDevicePath::new(
+                                maleicacid_tuner_hal2_device::dvb::dvr_path_for_frontend_path(
+                                    control_path.as_path(),
+                                )
+                                .unwrap(),
+                            ),
                         )
                     } else {
                         FrontendLiveReaderDescriptor::px4_from_control_fd(peer, control_path)
@@ -2646,7 +2683,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 for (direct, reader_only) in
                     [(false, false), (false, true), (true, false), (true, true)]
                 {
-                    let mut service = distinct_nodes_on_shared_rail(profile);
+                    let (mut service, _adapters) =
+                        distinct_nodes_on_shared_rail_with_readers(profile);
                     let frontend = FrontendRuntimeId(2);
                     let lnb = LnbRuntimeId(10002);
                     crate::tests::acquire_probe_fixed_15v(&mut service, frontend, lnb);
@@ -2767,9 +2805,9 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             backend,
             &active_fd,
             std::fs::File::open(if backend == FrontendBackendKind::LinuxDvb {
-                "/dev/null"
+                control_path.as_path()
             } else {
-                "/dev/zero"
+                std::path::Path::new("/dev/zero")
             })
             .unwrap(),
         )
@@ -2777,7 +2815,12 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let descriptor = match backend {
             FrontendBackendKind::LinuxDvb => FrontendLiveReaderDescriptor::dvb_dvr_device(
                 active_frontend,
-                FrontendDevicePath::new("/dev/zero"),
+                FrontendDevicePath::new(
+                    maleicacid_tuner_hal2_device::dvb::dvr_path_for_frontend_path(
+                        control_path.as_path(),
+                    )
+                    .unwrap(),
+                ),
             ),
             FrontendBackendKind::Px4CharDevice => {
                 FrontendLiveReaderDescriptor::px4_from_control_fd(active_frontend, control_path)
@@ -2797,12 +2840,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         crate::frontend_ops::SharedFrontendRuntime,
         maleicacid_tuner_hal2_device::FrontendControlFd,
         Box<dyn std::io::Read + Send>,
+        Option<[maleicacid_tuner_hal2_device::dvb::DvbTestAdapter; 3]>,
     ) {
         use crate::frontend_ops::FrontendTuneScanTxn;
         use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
         use std::sync::{Arc, Mutex};
 
-        let mut service = distinct_nodes_on_shared_rail(profile);
+        let (mut service, adapters) = distinct_nodes_on_shared_rail_with_readers(profile);
         let a = LnbRuntimeId(10001);
         let b = LnbRuntimeId(10002);
         let public = service
@@ -2826,7 +2870,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .registry()
             .frontend_fixed_power_lnb(frontend)
             .is_none());
-        (runtime, active_fd, reader)
+        (runtime, active_fd, reader, adapters)
     }
 
     #[test]
@@ -2843,7 +2887,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     LnbLifecycleReason::PublicClose,
                     LnbLifecycleReason::OwnerLoss,
                 ] {
-                    let (runtime, active_fd, reader) =
+                    let (runtime, active_fd, reader, _adapters) =
                         public_power_with_reader_after_logical_fixed_release(
                             profile,
                             active_frontend,
@@ -2913,7 +2957,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
             for active_frontend in [1, 2, 3] {
-                let (runtime, active_fd, reader) =
+                let (runtime, active_fd, reader, _adapters) =
                     public_power_with_reader_after_logical_fixed_release(profile, active_frontend);
                 let a = LnbRuntimeId(10001);
                 let mut retained = Some(reader);
