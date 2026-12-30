@@ -104,21 +104,49 @@ pub(crate) fn dispatch_filter_event_snapshots(
 }
 
 fn release_undelivered_media(
+    context: Option<&SharedAidlServiceContext>,
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
     batch: &[FilterEventDeliverySnapshot],
+    recorded_error: Option<HalError>,
 ) -> Result<(), HalError> {
-    if !batch
+    let Some(media) = batch
         .iter()
-        .any(|snapshot| matches!(snapshot.event(), FilterEventDelivery::Media(_)))
-    {
-        return Ok(());
-    }
-    let mut runtime = TunerServiceRuntime::lock_shared(runtime, "未配送AVの返却")?;
-    let mut failures = FirstErrorCollector::new();
-    for snapshot in batch {
-        failures.push_result(runtime.discard_undelivered_filter_media(snapshot));
-    }
-    failures.into_result()
+        .find(|snapshot| matches!(snapshot.event(), FilterEventDelivery::Media(_)))
+    else {
+        return recorded_error.map_or(Ok(()), Err);
+    };
+    let result = (|| {
+        let mut service = TunerServiceRuntime::lock_shared(runtime, "未配送AVの返却")?;
+        let mut failures = FirstErrorCollector::new();
+        for snapshot in batch {
+            failures.push_result(service.discard_undelivered_filter_media(snapshot));
+        }
+        failures.into_result()
+    })();
+    // 配送失敗とは別に、回収自体が失敗した場合だけ記録する。service lockは解放済み。
+    let release_result = match result {
+        Ok(()) => Ok(()),
+        Err(error)
+            if recorded_error
+                .as_ref()
+                .is_some_and(|prior| prior == &error || prior.primary_error() == &error) =>
+        {
+            Err(error)
+        }
+        Err(error) => finish_filter_callback_delivery_failure(
+            context,
+            runtime,
+            AidlObjectHandle::new(
+                AidlObjectKind::Filter,
+                media.object_id(),
+                media.generation(),
+            ),
+            CallbackDeliveryFailurePhase::RuntimePolicySkip,
+            error,
+        ),
+    };
+    // 配送側が既に失敗している場合は従来の先着エラーを維持する。
+    recorded_error.map_or(release_result, Err)
 }
 
 fn run_filter_delay_delivery(
@@ -589,12 +617,21 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 }
                 Ok(FilterCallbackDispatchPlan::Deferred) => continue,
                 Ok(FilterCallbackDispatchPlan::Stale) => {
-                    failures.push_result(release_undelivered_media(runtime, &batch));
+                    failures.push_result(release_undelivered_media(
+                        context.as_ref(),
+                        runtime,
+                        &batch,
+                        None,
+                    ));
                     continue;
                 }
                 Err(error) => {
-                    failures.push_error(error);
-                    failures.push_result(release_undelivered_media(runtime, &batch));
+                    failures.push_result(release_undelivered_media(
+                        context.as_ref(),
+                        runtime,
+                        &batch,
+                        Some(error),
+                    ));
                     continue;
                 }
             }
@@ -603,7 +640,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 match TunerServiceRuntime::begin_filter_callback_delivery(runtime, &batch[0]) {
                     Ok(Some(permit)) => permit,
                     Ok(None) => {
-                        match retry_current_callback_batch(
+                        let recorded_error = match retry_current_callback_batch(
                             context.as_ref(),
                             runtime,
                             handle,
@@ -611,21 +648,31 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                             &mut pending,
                         ) {
                             Ok(true) => continue,
-                            Ok(false) => {}
-                            Err(error) => failures.push_error(error),
-                        }
-                        failures.push_result(release_undelivered_media(runtime, &batch));
+                            Ok(false) => None,
+                            Err(error) => Some(error),
+                        };
+                        failures.push_result(release_undelivered_media(
+                            context.as_ref(),
+                            runtime,
+                            &batch,
+                            recorded_error,
+                        ));
                         continue;
                     }
                     Err(primary) => {
-                        failures.push_result(finish_filter_callback_delivery_failure(
+                        let recorded = finish_filter_callback_delivery_failure(
                             context.as_ref(),
                             runtime,
                             handle,
                             CallbackDeliveryFailurePhase::RuntimePolicySkip,
                             primary,
+                        );
+                        failures.push_result(release_undelivered_media(
+                            context.as_ref(),
+                            runtime,
+                            &batch,
+                            recorded.err(),
                         ));
-                        failures.push_result(release_undelivered_media(runtime, &batch));
                         continue;
                     }
                 };
@@ -634,7 +681,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     HalInternalKind::InvariantViolation,
                     "AIDL service context is not available for filter callback delivery",
                 ));
-                match fail_before_callback_call(
+                let recorded_error = match fail_before_callback_call(
                     None,
                     runtime,
                     handle,
@@ -643,10 +690,15 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     &mut pending,
                 ) {
                     Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(error) => failures.push_error(error),
-                }
-                failures.push_result(release_undelivered_media(runtime, &batch));
+                    Ok(false) => None,
+                    Err(error) => Some(error),
+                };
+                failures.push_result(release_undelivered_media(
+                    None,
+                    runtime,
+                    &batch,
+                    recorded_error,
+                ));
                 continue;
             };
             let callback = match context.filter_callback_for_owner(handle) {
@@ -667,7 +719,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::CallbackArtifactLookup,
                         primary,
                     ));
-                    match fail_before_callback_call(
+                    let recorded_error = match fail_before_callback_call(
                         Some(&context),
                         runtime,
                         handle,
@@ -676,10 +728,15 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         &mut pending,
                     ) {
                         Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(error) => failures.push_error(error),
-                    }
-                    failures.push_result(release_undelivered_media(runtime, &batch));
+                        Ok(false) => None,
+                        Err(error) => Some(error),
+                    };
+                    failures.push_result(release_undelivered_media(
+                        Some(&context),
+                        runtime,
+                        &batch,
+                        recorded_error,
+                    ));
                     continue;
                 }
             };
@@ -708,8 +765,10 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         // 独立したMedia/Recordの変換失敗は従来の項目別回収契約を維持する。
                         // まとめて扱う必要があるのはバイト長通知だけ。
                         failures.push_result(release_undelivered_media(
+                            Some(&context),
                             runtime,
                             std::slice::from_ref(snapshot),
+                            None,
                         ));
                         failures.push_result(finish_filter_callback_delivery_failure(
                             Some(&context),
@@ -731,7 +790,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     CallbackDeliveryFailurePhase::EventConversion,
                     primary,
                 ));
-                match fail_before_callback_call(
+                let recorded_error = match fail_before_callback_call(
                     Some(&context),
                     runtime,
                     handle,
@@ -740,10 +799,15 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     &mut pending,
                 ) {
                     Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(error) => failures.push_error(error),
-                }
-                failures.push_result(release_undelivered_media(runtime, &batch));
+                    Ok(false) => None,
+                    Err(error) => Some(error),
+                };
+                failures.push_result(release_undelivered_media(
+                    Some(&context),
+                    runtime,
+                    &batch,
+                    recorded_error,
+                ));
                 continue;
             }
             // artifact取得とevent変換の間にflush等が確定しても旧eventを開始しない。
@@ -760,7 +824,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 Ok(true) => {}
                 Ok(false) => {
                     drop(permit);
-                    match retry_current_callback_batch(
+                    let recorded_error = match retry_current_callback_batch(
                         Some(&context),
                         runtime,
                         handle,
@@ -768,21 +832,31 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         &mut pending,
                     ) {
                         Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(error) => failures.push_error(error),
-                    }
-                    failures.push_result(release_undelivered_media(runtime, &batch));
+                        Ok(false) => None,
+                        Err(error) => Some(error),
+                    };
+                    failures.push_result(release_undelivered_media(
+                        Some(&context),
+                        runtime,
+                        &batch,
+                        recorded_error,
+                    ));
                     continue;
                 }
                 Err(primary) => {
-                    failures.push_result(finish_filter_callback_delivery_failure(
+                    let recorded = finish_filter_callback_delivery_failure(
                         Some(&context),
                         runtime,
                         handle,
                         CallbackDeliveryFailurePhase::RuntimePolicySkip,
                         primary,
+                    );
+                    failures.push_result(release_undelivered_media(
+                        Some(&context),
+                        runtime,
+                        &batch,
+                        recorded.err(),
                     ));
-                    failures.push_result(release_undelivered_media(runtime, &batch));
                     continue;
                 }
             }
@@ -918,6 +992,72 @@ mod tests {
             FilterCallbackDeliveryDiagnosticPhase::CallbackRegistryAccounting
         );
         assert_eq!(record.error, error);
+
+        // 計画失敗に加えてMedia回収ロックも失敗した場合は、別の回収エラーだけ追加記録する。
+        let media = snapshot(FilterEventDelivery::Media(AvMediaEventDescriptor {
+            data_id: AvDataId(7),
+            offset: 0,
+            data_length: 188,
+            metadata: AvMediaEventMetadata::default(),
+            event_local_file: None,
+        }));
+        assert!(dispatch_filter_event_snapshots(&context, vec![media]).is_err());
+        let diagnostics = context
+            .filter_callback_delivery_diagnostic_snapshot()
+            .unwrap();
+        assert_eq!(diagnostics.records().len(), 3);
+        assert_eq!(diagnostics.records()[1].error, error);
+        assert_eq!(
+            diagnostics.records()[2].error.primary_error(),
+            &HalError::ServiceRuntimeLockPoisoned {
+                operation: "未配送AVの返却"
+            },
+        );
+    }
+
+    #[test]
+    fn previously_recorded_recovery_error_is_not_repeated() {
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let context = AidlServiceContext::from_shared_runtime_for_test(Arc::clone(&runtime));
+        let media = snapshot(FilterEventDelivery::Media(AvMediaEventDescriptor {
+            data_id: AvDataId(7),
+            offset: 0,
+            data_length: 188,
+            metadata: AvMediaEventMetadata::default(),
+            event_local_file: None,
+        }));
+        let handle = AidlObjectHandle::new(
+            AidlObjectKind::Filter,
+            media.object_id(),
+            media.generation(),
+        );
+        let expected = maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle;
+        let error = HalError::invalid_state(expected, "未配送AVのobjectがありません");
+        let recorded = finish_filter_callback_delivery_failure(
+            Some(&context),
+            &runtime,
+            handle,
+            CallbackDeliveryFailurePhase::RuntimePolicySkip,
+            error.clone(),
+        )
+        .unwrap_err();
+        let before = context
+            .filter_callback_delivery_diagnostic_snapshot()
+            .unwrap()
+            .records()
+            .len();
+        assert_eq!(
+            release_undelivered_media(Some(&context), &runtime, &[media], Some(recorded.clone())),
+            Err(recorded)
+        );
+        assert_eq!(
+            context
+                .filter_callback_delivery_diagnostic_snapshot()
+                .unwrap()
+                .records()
+                .len(),
+            before
+        );
     }
 
     fn snapshot(event: FilterEventDelivery) -> FilterEventDeliverySnapshot {

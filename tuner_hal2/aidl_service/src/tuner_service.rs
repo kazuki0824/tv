@@ -789,6 +789,38 @@ mod tests {
             .expect("同じFrontendへの再接続は冪等に成功する");
     }
 
+    fn runtime_with_frontend_7() -> TunerServiceRuntime {
+        use maleicacid_tuner_hal2_service_runtime::{
+            FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
+            FrontendScalarCapability, SatellitePowerTopology, ServiceBootOutcome,
+        };
+        let mut runtime = TunerServiceRuntime::new();
+        assert_eq!(
+            runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
+                id: FrontendRuntimeId(7),
+                backend: FrontendBackendKind::Px4CharDevice,
+                system: FrontendSystem::IsdbT,
+                path: "/dev/null".into(),
+                lnb_physical_key: None,
+                lnb_profile: None,
+                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
+                capability: FrontendCapabilitySnapshot {
+                    scalar: FrontendScalarCapability {
+                        min_frequency_hz: 473_142_857,
+                        max_frequency_hz: 473_142_857,
+                        min_symbol_rate: 0,
+                        max_symbol_rate: 0,
+                        acquire_range_hz: 0,
+                    },
+                    exclusive_group_id: 7,
+                    isdbt_segment: None,
+                },
+            }]),
+            ServiceBootOutcome::Ready
+        );
+        runtime
+    }
+
     #[test]
     fn binder_dump_exposes_nonzero_fmq_failure_totals_from_real_ts_delivery() {
         use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::{
@@ -890,6 +922,172 @@ mod tests {
         let rendered = String::from_utf8(output).unwrap();
         assert!(rendered.contains("capacity_exceeded: 2"));
         assert!(rendered.contains("queue_runtime_failed: 0"));
+    }
+
+    #[test]
+    fn stale_projected_media_recovery_failure_is_recorded_once_and_later_filter_is_delivered() {
+        use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::{
+            DemuxFilterEvent::DemuxFilterEvent, DemuxFilterMainType::DemuxFilterMainType,
+            DemuxFilterStatus::DemuxFilterStatus, DemuxFilterSubType::DemuxFilterSubType,
+            DemuxTsFilterSettings::DemuxTsFilterSettings,
+            DemuxTsFilterSettingsFilterSettings::DemuxTsFilterSettingsFilterSettings,
+            DemuxTsFilterType::DemuxTsFilterType, IFilterCallback::BnFilterCallback,
+        };
+        use maleicacid_tuner_hal2_common::HalInvalidStateKind;
+        use maleicacid_tuner_hal2_device::FrontendLivePacketSink;
+        use maleicacid_tuner_hal2_service_runtime::{
+            FilterCallbackDeliveryDiagnosticPhase, FilterCallbackDispatchPlan, FilterEventDelivery,
+            FilterEventDeliverySnapshot, FilterEventDispatcher, FrontendDemuxPacketSink,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Default)]
+        struct CaptureFilterEvents(Mutex<Vec<FilterEventDeliverySnapshot>>);
+        impl FilterEventDispatcher for CaptureFilterEvents {
+            fn wake(&self) -> Result<(), HalError> {
+                Ok(())
+            }
+            fn dispatch(
+                &self,
+                _runtime: &Arc<Mutex<TunerServiceRuntime>>,
+                events: Vec<FilterEventDeliverySnapshot>,
+            ) -> Result<(), HalError> {
+                self.0.lock().unwrap().extend(events);
+                Ok(())
+            }
+        }
+        struct CountMedia(Arc<AtomicUsize>);
+        impl Interface for CountMedia {}
+        impl IFilterCallback for CountMedia {
+            fn onFilterEvent(&self, events: &[DemuxFilterEvent]) -> BinderResult<()> {
+                self.0.fetch_add(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, DemuxFilterEvent::Media(_)))
+                        .count(),
+                    Ordering::Relaxed,
+                );
+                Ok(())
+            }
+            fn onFilterStatus(&self, _status: DemuxFilterStatus) -> BinderResult<()> {
+                Ok(())
+            }
+        }
+
+        let mut runtime = runtime_with_frontend_7();
+        let capture = Arc::new(CaptureFilterEvents::default());
+        runtime
+            .install_filter_event_dispatcher(capture.clone())
+            .unwrap();
+        let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(runtime);
+        let runtime = service.context.runtime();
+        let _frontend = service.openFrontendById(7).unwrap();
+        let demux = service.openDemux(&mut Vec::new()).unwrap();
+        demux.setFrontendDataSource(7).unwrap();
+        let make_filter = |received: Arc<AtomicUsize>| {
+            let callback =
+                BnFilterCallback::new_binder(CountMedia(received), BinderFeatures::default());
+            let filter = demux
+                .openFilter(
+                    &DemuxFilterType {
+                        mainType: DemuxFilterMainType::TS,
+                        subType: DemuxFilterSubType::TsFilterType(DemuxTsFilterType::AUDIO),
+                    },
+                    4096,
+                    &callback,
+                )
+                .unwrap();
+            filter
+                .configure(&DemuxFilterSettings::Ts(DemuxTsFilterSettings {
+                    tpid: 0x100,
+                    filterSettings: DemuxTsFilterSettingsFilterSettings::Av(Default::default()),
+                }))
+                .unwrap();
+            filter.start().unwrap();
+            filter
+        };
+        let stale_count = Arc::new(AtomicUsize::new(0));
+        let healthy_count = Arc::new(AtomicUsize::new(0));
+        let stale = make_filter(stale_count.clone());
+        let healthy = make_filter(healthy_count.clone());
+        let stale_id = stale.getId().unwrap();
+        let healthy_id = healthy.getId().unwrap();
+
+        // 4 ADTS framesを含む実TSを投影して、fixtureではなく発行gate付きのMedia票を取得する。
+        let mut pes = vec![0, 0, 1, 0xc0, 0, 60, 0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21];
+        for _ in 0..4 {
+            pes.extend_from_slice(&[0xff, 0xf8, 0x4c, 0x80, 1, 0xa0, 0, 0, 0, 1, 2, 3, 4]);
+        }
+        let mut packet = [0xff; 188];
+        packet[..4].copy_from_slice(&[0x47, 0x41, 0, 0x30]);
+        packet[4] = (188 - 5 - pes.len()) as u8;
+        packet[5] = 0;
+        packet[188 - pes.len()..].copy_from_slice(&pes);
+        FrontendDemuxPacketSink::new(runtime.clone(), 7, 0, capture.clone())
+            .deliver_ts_packet(&packet)
+            .unwrap();
+
+        let (mut invalid, valid): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut *capture.0.lock().unwrap())
+                .into_iter()
+                .partition(|snapshot| snapshot.filter_id() == stale_id);
+        invalid.retain(|s| matches!(s.event(), FilterEventDelivery::Media(_)));
+        assert_eq!(invalid.len(), 4);
+        assert!(invalid.iter().all(|s| s.has_callback_order()));
+        assert_eq!(
+            valid
+                .iter()
+                .filter(|s| s.filter_id() == healthy_id
+                    && matches!(s.event(), FilterEventDelivery::Media(_)))
+                .count(),
+            4
+        );
+        let object_id = invalid[0].object_id();
+        let generation = invalid[0].generation();
+
+        // 投影後に公開object登録だけを失わせる。発行gateは有効なので回収の結果を診断できる。
+        {
+            let mut service = runtime.lock().unwrap();
+            service
+                .unregister_aidl_object_after_registration_failure_for_test(object_id, generation)
+                .unwrap();
+            assert!(matches!(
+                service.plan_filter_callback_dispatch(&invalid[0]).unwrap(),
+                FilterCallbackDispatchPlan::Stale,
+            ));
+        }
+        invalid.extend(valid);
+        let expected = HalError::invalid_state(
+            HalInvalidStateKind::InvalidLifecycle,
+            "未配送AVのobjectがありません",
+        );
+        let result = crate::filter_callback_delivery::dispatch_filter_event_snapshots(
+            &service.context,
+            invalid,
+        )
+        .unwrap_err();
+        assert_eq!(result.primary_error(), &expected);
+        assert_eq!(stale_count.load(Ordering::Relaxed), 0);
+        assert_eq!(healthy_count.load(Ordering::Relaxed), 4);
+        let diagnostics = service
+            .context
+            .filter_callback_delivery_diagnostic_snapshot()
+            .unwrap();
+        assert_eq!(
+            diagnostics
+                .records()
+                .iter()
+                .filter(|record| {
+                    record.object_id == object_id
+                        && record.generation == generation
+                        && record.phase
+                            == FilterCallbackDeliveryDiagnosticPhase::CallbackRegistryAccounting
+                        && record.error == expected
+                })
+                .count(),
+            1
+        );
     }
 
     #[test]
