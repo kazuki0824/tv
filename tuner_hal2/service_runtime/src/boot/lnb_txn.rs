@@ -223,7 +223,7 @@ impl<'a> LnbMutationContext<'a> {
     pub(crate) fn finish_lnb_lifecycle_close(
         &mut self,
         executed: ExecutedLnbLifecycleClose,
-    ) -> Result<(), LnbTxnCompletionFailure<ExecutedLnbLifecycleClose>> {
+    ) -> Result<LnbRuntimeState, LnbTxnCompletionFailure<ExecutedLnbLifecycleClose>> {
         let ExecutedLnbLifecycleClose {
             lnb_key,
             runtime_close,
@@ -258,7 +258,19 @@ impl<'a> LnbMutationContext<'a> {
         if let Some(record) = failure_diagnostic {
             self.runtime.record_lnb_backend_failure_diagnostic(record);
         }
-        accepted
+        accepted.and_then(|()| {
+            // 完了を確定した同じruntime lock・物理gateの内側で実際の終端状態を返す。
+            self.runtime
+                .registry()
+                .lnb_runtime(lnb_key)
+                .map(|runtime| runtime.state())
+                .ok_or_else(|| {
+                    LnbTxnCompletionFailure::Failed(HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "accepted LNB close runtime is missing",
+                    ))
+                })
+        })
     }
 
     pub(crate) fn record_lnb_drop_leak(&mut self, lnb_id: i32) -> Result<(), HalError> {
@@ -347,6 +359,6 @@ fn close_preparation_and_completion_are_one_shot() {
     let _: fn(
         &mut LnbMutationContext<'static>,
         ExecutedLnbLifecycleClose,
-    ) -> Result<(), LnbTxnCompletionFailure<ExecutedLnbLifecycleClose>> =
+    ) -> Result<LnbRuntimeState, LnbTxnCompletionFailure<ExecutedLnbLifecycleClose>> =
         LnbMutationContext::<'static>::finish_lnb_lifecycle_close;
 }

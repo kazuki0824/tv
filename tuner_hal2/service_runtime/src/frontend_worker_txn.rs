@@ -7720,6 +7720,7 @@ fn append_owner_loss_lnb_report(
     lnb_report: crate::lnb_ops::OwnerLossLnbCloseReport,
 ) -> Vec<i32> {
     use crate::lnb_ops::OwnerLossLnbCloseReport;
+    use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
     match lnb_report {
         OwnerLossLnbCloseReport::EnumerationFailed(error) => {
             report.push(FrontendWorkerCleanupStepOutcome::EnumerateOwnedLnbs {
@@ -7734,11 +7735,13 @@ fn append_owner_loss_lnb_report(
         } => {
             let mut closed_lnb_ids = Vec::with_capacity(lnb_outcomes.len());
             for (lnb_id, result) in lnb_outcomes {
-                if result.is_ok() {
+                if matches!(result, Ok(LnbRuntimeState::Closed)) {
                     closed_lnb_ids.push(lnb_id.0);
                 }
                 report.push(FrontendWorkerCleanupStepOutcome::close_owned_lnb(
-                    target, lnb_id, result,
+                    target,
+                    lnb_id,
+                    result.map(|_| ()),
                 ));
             }
             if let Some(error) = assignment_release_error {
@@ -7757,6 +7760,7 @@ fn append_owner_loss_lnb_report(
 #[test]
 fn owner_loss_diagnostic_keeps_frontend_failure_separate_from_lnb_results() {
     use crate::lnb_ops::OwnerLossLnbCloseReport;
+    use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
     let target = FrontendWorkerCleanupTarget::object(1, AidlObjectId(2), AidlObjectGeneration(3));
     let lock_error = HalError::ServiceRuntimeLockPoisoned {
         operation: "test lock",
@@ -7777,7 +7781,10 @@ fn owner_loss_diagnostic_keeps_frontend_failure_separate_from_lnb_results() {
             );
             let lnb_report = if final_failure {
                 OwnerLossLnbCloseReport::Enumerated {
-                    lnb_outcomes: vec![(LnbRuntimeId(10001), Ok(()))],
+                    lnb_outcomes: vec![
+                        (LnbRuntimeId(10001), Ok(LnbRuntimeState::Closed)),
+                        (LnbRuntimeId(10002), Ok(LnbRuntimeState::Quarantined)),
+                    ],
                     assignment_release_error: Some(lock_error.clone()),
                 }
             } else {
@@ -7795,10 +7802,12 @@ fn owner_loss_diagnostic_keeps_frontend_failure_separate_from_lnb_results() {
                     &steps[1..],
                     [
                         FrontendWorkerCleanupStep::CloseOwnedLnb(10001),
+                        FrontendWorkerCleanupStep::CloseOwnedLnb(10002),
                         FrontendWorkerCleanupStep::ReleaseFrontendLnbAssignment
                     ]
                 );
                 assert_eq!(report.outcomes()[1].result(), Ok(()));
+                assert_eq!(report.outcomes()[2].result(), Ok(()));
             } else {
                 assert!(closed.is_empty());
                 assert_eq!(&steps[1..], [FrontendWorkerCleanupStep::EnumerateOwnedLnbs]);
@@ -7829,7 +7838,8 @@ fn owner_loss_diagnostic_keeps_frontend_failure_separate_from_lnb_results() {
         OwnerLossLnbCloseReport::Enumerated {
             lnb_outcomes: vec![
                 (LnbRuntimeId(10001), Err(prior_error.clone())),
-                (LnbRuntimeId(10002), Ok(())),
+                (LnbRuntimeId(10002), Ok(LnbRuntimeState::Closed)),
+                (LnbRuntimeId(10003), Ok(LnbRuntimeState::Quarantined)),
             ],
             assignment_release_error: None,
         },
@@ -7845,6 +7855,11 @@ fn owner_loss_diagnostic_keeps_frontend_failure_separate_from_lnb_results() {
         FrontendWorkerCleanupStep::CloseOwnedLnb(10002)
     );
     assert_eq!(report.outcomes()[1].result(), Ok(()));
+    assert_eq!(
+        report.outcomes()[2].step(),
+        FrontendWorkerCleanupStep::CloseOwnedLnb(10003)
+    );
+    assert_eq!(report.outcomes()[2].result(), Ok(()));
     assert_eq!(report.into_result(), Err(prior_error));
 }
 

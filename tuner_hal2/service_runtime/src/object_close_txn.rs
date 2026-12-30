@@ -4634,10 +4634,12 @@ mod frontend_root_reopen_tests {
                         };
                         let command = attempt.domain_cleanup_command.take().unwrap();
                         assert_eq!(command.object_kind(), AidlObjectKind::Frontend);
-                        crate::FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                        let report = crate::FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
                             Arc::clone(&runtime), command,
                             maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::FrontendClosing,
-                        ).unwrap().cleanup_result.unwrap();
+                        ).unwrap();
+                        assert_eq!(report.closed_lnb_ids, [lnb_id.0]);
+                        report.cleanup_result.unwrap();
                         let mut guard = runtime.lock().unwrap();
                         assert_eq!(
                             guard.registry().lnb_runtime(lnb_id).unwrap().state(),
@@ -6311,14 +6313,14 @@ mod frontend_root_reopen_tests {
                             .unwrap()
                         };
                         let command = attempt.domain_cleanup_command.take().unwrap();
-                        FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                        let report = FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
                             Arc::clone(&runtime),
                             command,
                             FrontendWorkerCancelReason::FrontendClosing,
                         )
-                        .unwrap()
-                        .cleanup_result
                         .unwrap();
+                        assert!(report.closed_lnb_ids.is_empty());
+                        report.cleanup_result.unwrap();
                         let mut guard = runtime.lock().unwrap();
                         finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
                         let state = guard.registry().lnb_runtime(a).unwrap();
@@ -6517,7 +6519,10 @@ mod frontend_root_reopen_tests {
             assert_eq!(
                 outcomes,
                 crate::lnb_ops::OwnerLossLnbCloseReport::Enumerated {
-                    lnb_outcomes: vec![(a, Ok(()))],
+                    lnb_outcomes: vec![(
+                        a,
+                        Ok(maleicacid_tuner_hal2_lnb::LnbRuntimeState::Quarantined)
+                    )],
                     assignment_release_error: None,
                 }
             );

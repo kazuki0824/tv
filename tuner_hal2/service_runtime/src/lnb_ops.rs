@@ -14,6 +14,7 @@ use maleicacid_tuner_hal2_domain_request::{
 };
 
 use crate::boot::TunerServiceRuntime;
+use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
 
 impl TunerServiceRuntime {
     #[cfg(test)]
@@ -270,7 +271,7 @@ fn close_lnb_runtime_with_authority(
     lnb_id: LnbRuntimeId,
     authority: LnbPhysicalIoAuthority,
     reason: maleicacid_tuner_hal2_lnb::LnbLifecycleReason,
-) -> Result<(), HalError> {
+) -> Result<LnbRuntimeState, HalError> {
     authority.execute(|permit| {
         let prepared = lock_shared_lnb_runtime(runtime)?
             .lnb_mutation_context()
@@ -341,7 +342,7 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
 pub(crate) enum OwnerLossLnbCloseReport {
     EnumerationFailed(HalError),
     Enumerated {
-        lnb_outcomes: Vec<(LnbRuntimeId, Result<(), HalError>)>,
+        lnb_outcomes: Vec<(LnbRuntimeId, Result<LnbRuntimeState, HalError>)>,
         assignment_release_error: Option<HalError>,
     },
 }
@@ -349,7 +350,7 @@ pub(crate) enum OwnerLossLnbCloseReport {
 fn close_owned_lnbs_for_owner_loss(
     runtime: &SharedLnbRuntime,
     frontend_id: FrontendRuntimeId,
-) -> Result<Vec<(LnbRuntimeId, Result<(), HalError>)>, HalError> {
+) -> Result<Vec<(LnbRuntimeId, Result<LnbRuntimeState, HalError>)>, HalError> {
     let owned_lnb_ids = lock_shared_lnb_runtime(runtime)?
         .registry()
         .owned_lnb_ids_for_frontend(frontend_id);
@@ -371,7 +372,7 @@ fn close_owned_lnbs_for_owner_loss(
 fn finish_owner_loss_lnb_report(
     runtime: &SharedLnbRuntime,
     frontend_id: FrontendRuntimeId,
-    lnb_outcomes: Vec<(LnbRuntimeId, Result<(), HalError>)>,
+    lnb_outcomes: Vec<(LnbRuntimeId, Result<LnbRuntimeState, HalError>)>,
 ) -> OwnerLossLnbCloseReport {
     // 割当解除の失敗はFrontendの失敗であり、既に確定した各LNBの結果は保持する。
     let assignment_release_error = if lnb_outcomes.iter().all(|(_, result)| result.is_ok()) {
@@ -2108,7 +2109,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             } else {
                 // 実際のLNB closeを確定した後、次のFrontend割当解除だけを失敗させる。
                 let outcomes = close_owned_lnbs_for_owner_loss(&runtime, frontend).unwrap();
-                assert_eq!(outcomes, vec![(lnb, Ok(()))]);
+                assert_eq!(outcomes, vec![(lnb, Ok(LnbRuntimeState::Closed))]);
                 let guard = runtime.lock().unwrap();
                 assert_eq!(
                     guard.registry().lnb_runtime(lnb).unwrap().state(),
@@ -2141,8 +2142,84 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 OwnerLossLnbCloseReport::Enumerated {
                     lnb_outcomes,
                     assignment_release_error: Some(HalError::ServiceRuntimeLockPoisoned { .. }),
-                } if !fail_before_enumeration => assert_eq!(lnb_outcomes, vec![(lnb, Ok(()))]),
+                } if !fail_before_enumeration => {
+                    assert_eq!(lnb_outcomes, vec![(lnb, Ok(LnbRuntimeState::Closed))])
+                }
                 other => panic!("unexpected owner loss result: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn owner_loss_physical_completion_reports_actual_closed_or_quarantined_state() {
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
+        use std::sync::{Arc, Mutex};
+
+        let frontend = FrontendRuntimeId(1);
+        let lnb = LnbRuntimeId(10001);
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for dropped in [false, true] {
+                let mut service = runtime_with_lnb(profile);
+                service.set_frontend_lnb(frontend.0, lnb.0).unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    lnb.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
+                if dropped {
+                    service.record_lnb_drop_leak(lnb.0).unwrap();
+                    assert!(service
+                        .registry()
+                        .lnb_close_requires_quarantine_recovery(lnb, LnbLifecycleReason::OwnerLoss)
+                        .unwrap());
+                } else {
+                    assert!(service
+                        .registry()
+                        .lnb_close_requires_backend_io(lnb, LnbLifecycleReason::OwnerLoss)
+                        .unwrap());
+                }
+                let runtime = Arc::new(Mutex::new(service));
+                let authority = super::lnb_io_authority_for_runtime_id(&runtime, lnb).unwrap();
+                let state = authority
+                    .execute(|_| {
+                        let mut guard = runtime.lock().unwrap();
+                        let prepared = guard
+                            .lnb_mutation_context()
+                            .prepare_lnb_lifecycle_close(lnb, LnbLifecycleReason::OwnerLoss)?;
+                        // 実機IOだけを成功で置換し、正規の一回限り完了を確定する。
+                        guard
+                            .lnb_mutation_context()
+                            .finish_lnb_lifecycle_close(
+                                prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
+                            )
+                            .map_err(
+                                crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure,
+                            )
+                    })
+                    .unwrap();
+                let expected = if dropped {
+                    LnbRuntimeState::Quarantined
+                } else {
+                    LnbRuntimeState::Closed
+                };
+                assert_eq!(state, expected);
+                assert_eq!(
+                    super::finish_owner_loss_lnb_report(&runtime, frontend, vec![(lnb, Ok(state))]),
+                    super::OwnerLossLnbCloseReport::Enumerated {
+                        lnb_outcomes: vec![(lnb, Ok(expected))],
+                        assignment_release_error: None,
+                    },
+                );
+                let guard = runtime.lock().unwrap();
+                assert_eq!(guard.registry().lnb_runtime(lnb).unwrap().state(), expected);
+                assert_eq!(
+                    guard.registry().lnb_committed_rail_voltage(lnb),
+                    Some(LnbVoltage::None)
+                );
+                assert_eq!(guard.registry().selected_lnb_for_frontend(frontend), None);
             }
         }
     }
@@ -2208,7 +2285,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             FrontendRuntimeId(first)
                         ),
                         super::OwnerLossLnbCloseReport::Enumerated {
-                            lnb_outcomes: vec![(a, Ok(()))],
+                            lnb_outcomes: vec![(a, Ok(LnbRuntimeState::Closed))],
                             assignment_release_error: None,
                         }
                     );
@@ -2326,7 +2403,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         frontend
                     ),
                     super::OwnerLossLnbCloseReport::Enumerated {
-                        lnb_outcomes: vec![(a, Ok(()))],
+                        lnb_outcomes: vec![(a, Ok(LnbRuntimeState::Quarantined))],
                         assignment_release_error: None,
                     },
                     "{profile:?}, {first}"
