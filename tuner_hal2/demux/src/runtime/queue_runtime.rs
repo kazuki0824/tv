@@ -1430,7 +1430,9 @@ impl FilterCallbackPermit {
             let mut previous = None;
             for order in orders {
                 let key = &order.key;
-                if !Arc::ptr_eq(&self.inner, &key.gate)
+                // Statusは単独配送であり、後続の長さ通知の順序・失敗契約を共有しない。
+                if orders.len() > 1 && matches!(order.event(), FilterCallbackEvent::Status(_))
+                    || !Arc::ptr_eq(&self.inner, &key.gate)
                     || key.generation != self.delivery_generation
                     || previous.map_or(
                         key.sequence != self.order || key.revision != self.revision,
@@ -2223,6 +2225,47 @@ mod dvr_queue_cleanup_tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn callback_batch_keeps_valid_length_grouping_and_rejects_status_mix() {
+        let gate = FilterProducerDrainGate::new(4).unwrap();
+        let first = projected_notice(&gate);
+        let second = projected_notice(&gate);
+        let status = gate
+            .project_callback_order(
+                1,
+                FilterCallbackEvent::Status(crate::FilterStatusEvent::DataReady),
+            )
+            .unwrap()
+            .unwrap();
+        let mut permit = gate
+            .callback_admission(&first)
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .unwrap();
+        assert!(!permit
+            .mark_started_with_orders(&[&first, &second, &status])
+            .unwrap());
+        // 拒否した同じpermitは未開始であり、後続statusも先行lengthも未消費。
+        assert!(gate.is_callback_order_current(&first).unwrap());
+        assert!(gate.is_callback_order_current(&second).unwrap());
+        assert!(gate.is_callback_order_current(&status).unwrap());
+        assert!(permit.mark_started_with_orders(&[&first, &second]).unwrap());
+        permit.mark_committed();
+        drop(permit);
+        assert!(!gate.is_callback_order_current(&first).unwrap());
+        assert!(!gate.is_callback_order_current(&second).unwrap());
+        let mut permit = gate
+            .callback_admission(&status)
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .unwrap();
+        assert!(permit.mark_started_with_orders(&[&status]).unwrap());
+        permit.mark_committed();
+        assert!(!gate.is_callback_order_current(&status).unwrap());
     }
 
     fn wait_for_ordered_callback_wait(gate: &FilterProducerDrainGate, previous_calls: usize) {

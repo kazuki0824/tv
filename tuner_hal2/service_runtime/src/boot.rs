@@ -91,9 +91,9 @@ use crate::object_table::{
     RuntimeOwnerRelation,
 };
 use crate::registry::{
-    DemuxRuntimeId, DescramblerRuntimeId, DvrRuntimeId, FilterRuntimeId, FrontendRegistryEntry,
-    FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId, RegistryCommitError, RuntimeRegistry,
-    RuntimeRegistryKind, SatellitePowerTopology,
+    CallbackSnapshotOrigin, DemuxRuntimeId, DescramblerRuntimeId, DvrRuntimeId, FilterRuntimeId,
+    FrontendRegistryEntry, FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId,
+    RegistryCommitError, RuntimeRegistry, RuntimeRegistryKind, SatellitePowerTopology,
 };
 use crate::ServiceState;
 use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
@@ -218,6 +218,7 @@ enum FilterCallbackSnapshotDelivery {
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct FilterEventDeliverySnapshot {
+    origin: Option<CallbackSnapshotOrigin>,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     filter_id: i32,
@@ -298,11 +299,30 @@ impl FilterEventDeliverySnapshot {
         event: FilterEventDelivery,
     ) -> Self {
         Self {
+            origin: None,
             object_id,
             generation,
             filter_id,
             delivery_generation: 0,
             delivery: FilterCallbackSnapshotDelivery::Fixture(event),
+        }
+    }
+}
+
+/// 保留移管の発行元違いでは、呼出し元が正しいownerで回収できるよう未消費の票を返す。
+#[derive(Debug)]
+pub enum FilterCallbackDeferError {
+    ForeignOwner {
+        error: HalError,
+        snapshot: Box<FilterEventDeliverySnapshot>,
+    },
+    Failed(HalError),
+}
+
+impl FilterCallbackDeferError {
+    pub fn into_hal_error(self) -> HalError {
+        match self {
+            Self::ForeignOwner { error, .. } | Self::Failed(error) => error,
         }
     }
 }
@@ -1187,6 +1207,7 @@ impl TunerServiceRuntime {
                     start_id,
                 )) {
                     snapshots.push(FilterEventDeliverySnapshot {
+                        origin: Some(self.registry.callback_snapshot_origin()),
                         object_id,
                         generation,
                         filter_id,
@@ -1199,6 +1220,7 @@ impl TunerServiceRuntime {
                 }
             }
             snapshots.push(FilterEventDeliverySnapshot {
+                origin: Some(self.registry.callback_snapshot_origin()),
                 object_id,
                 generation,
                 filter_id,
@@ -1235,12 +1257,38 @@ impl TunerServiceRuntime {
             })
     }
 
+    fn validate_callback_snapshot_origin(
+        &self,
+        snapshot: &FilterEventDeliverySnapshot,
+    ) -> Result<(), HalError> {
+        #[cfg(feature = "aidl-service-test-support")]
+        if matches!(
+            snapshot.delivery,
+            FilterCallbackSnapshotDelivery::Fixture(_)
+        ) {
+            return Ok(());
+        }
+        if snapshot
+            .origin
+            .as_ref()
+            .is_some_and(|origin| self.registry.owns_callback_snapshot_origin(origin))
+        {
+            Ok(())
+        } else {
+            Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "callback配送票の発行元が一致しません",
+            ))
+        }
+    }
+
     /// 現行ownerのgateで通常通知の可否、保留、必要なstartIdを一度に判断する。
     /// 明示的なデータ境界を越えたsnapshotは復活させない。
     pub fn plan_filter_callback_dispatch(
         &self,
         snapshot: &FilterEventDeliverySnapshot,
     ) -> Result<FilterCallbackDispatchPlan, HalError> {
+        self.validate_callback_snapshot_origin(snapshot)?;
         if matches!(snapshot.event(), FilterEventDelivery::StartId(_)) {
             return Ok(FilterCallbackDispatchPlan::Ready);
         }
@@ -1271,6 +1319,7 @@ impl TunerServiceRuntime {
                 FilterCallbackOrderPlan::Stale => FilterCallbackDispatchPlan::Stale,
                 FilterCallbackOrderPlan::StartId(start) => {
                     FilterCallbackDispatchPlan::StartId(FilterEventDeliverySnapshot {
+                        origin: Some(self.registry.callback_snapshot_origin()),
                         object_id: snapshot.object_id,
                         generation: snapshot.generation,
                         filter_id: snapshot.filter_id,
@@ -1287,7 +1336,13 @@ impl TunerServiceRuntime {
     pub fn defer_filter_callback_snapshot(
         &mut self,
         snapshot: FilterEventDeliverySnapshot,
-    ) -> Result<(), HalError> {
+    ) -> Result<(), FilterCallbackDeferError> {
+        if let Err(error) = self.validate_callback_snapshot_origin(&snapshot) {
+            return Err(FilterCallbackDeferError::ForeignOwner {
+                error,
+                snapshot: Box::new(snapshot),
+            });
+        }
         let mut failures = FirstErrorCollector::new();
         let demux_id = match self.filter_callback_owner_demux(
             snapshot.object_id,
@@ -1300,7 +1355,9 @@ impl TunerServiceRuntime {
                     failures.push_error(error);
                 }
                 failures.push_result(self.discard_undelivered_filter_media(&snapshot));
-                return failures.into_result();
+                return failures
+                    .into_result()
+                    .map_err(FilterCallbackDeferError::Failed);
             }
         };
         let Some(demux) = self.registry.demux_runtime_mut(demux_id) else {
@@ -1309,9 +1366,12 @@ impl TunerServiceRuntime {
                 "live filter demux is missing",
             ));
             failures.push_result(self.discard_undelivered_filter_media(&snapshot));
-            return failures.into_result();
+            return failures
+                .into_result()
+                .map_err(FilterCallbackDeferError::Failed);
         };
         let FilterEventDeliverySnapshot {
+            origin,
             object_id,
             generation,
             filter_id,
@@ -1332,6 +1392,7 @@ impl TunerServiceRuntime {
         };
         failures.push_result(
             self.discard_undelivered_filter_media(&FilterEventDeliverySnapshot {
+                origin,
                 object_id,
                 generation,
                 filter_id,
@@ -1339,13 +1400,16 @@ impl TunerServiceRuntime {
                 delivery: FilterCallbackSnapshotDelivery::Ordinary(order),
             }),
         );
-        failures.into_result()
+        failures
+            .into_result()
+            .map_err(FilterCallbackDeferError::Failed)
     }
 
     fn callback_delivery_admission(
         &self,
         snapshot: &FilterEventDeliverySnapshot,
     ) -> Result<Option<maleicacid_tuner_hal2_demux::FilterCallbackAdmission>, HalError> {
+        self.validate_callback_snapshot_origin(snapshot)?;
         let Some(demux_id) = self.filter_callback_owner_demux(
             snapshot.object_id,
             snapshot.generation,
@@ -2326,6 +2390,401 @@ mod raw_filter_event_projection_tests {
     }
 
     #[cfg(feature = "test-playback-fmq")]
+    fn callback_test_audio_pes() -> Vec<u8> {
+        // 48kHz AAC-LCの13byte ADTSを4個、PTS=90000の同じPESへ格納する。
+        let mut pes = vec![0, 0, 1, 0xc0, 0, 60, 0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21];
+        for _ in 0..4 {
+            pes.extend_from_slice(&[0xff, 0xf8, 0x4c, 0x80, 1, 0xa0, 0, 0, 0, 1, 2, 3, 4]);
+        }
+        pes
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn foreign_callback_origin_does_not_consume_or_reclaim_media() {
+        use crate::object_close_txn::{close_object_use_case, finish_simulated_public_close};
+        use crate::queue_cleanup_use_case::QueueCleanupUseCase;
+        use maleicacid_tuner_hal2_demux::{AvHandleReleaseDescriptor, AvSettings};
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Boundary {
+            None,
+            Flush,
+            Close,
+        }
+        let make = |playback, depth| {
+            let (mut service, demux_id, filter_id) = configured_raw_filter(
+                FilterOpenType::TsAudio,
+                0x100,
+                FilterConfigKind::TsAv(AvSettings {
+                    is_passthrough: false,
+                    is_secure_memory: false,
+                }),
+            );
+            attach_test_raw_chain(&mut service, demux_id, filter_id, 0x100, depth);
+            let dvr = if playback {
+                Some(open_callback_test_playback(&mut service, demux_id))
+            } else {
+                None
+            };
+            let runtime = Arc::new(Mutex::new(service));
+            let events: Vec<_> =
+                callback_test_payload(&runtime, demux_id, dvr, 0, &callback_test_audio_pes())
+                    .into_iter()
+                    .filter(|s| {
+                        s.filter_id == filter_id
+                            && matches!(s.event(), FilterEventDelivery::Media(_))
+                    })
+                    .collect();
+            assert!(events.len() >= 3);
+            (runtime, filter_id, events)
+        };
+        let boundary = |runtime: &Arc<Mutex<TunerServiceRuntime>>, filter_id, action| {
+            let mut service = runtime.lock().unwrap();
+            match action {
+                Boundary::None => {}
+                Boundary::Flush => QueueCleanupUseCase::filter(&mut service, filter_id)
+                    .execute()
+                    .unwrap(),
+                Boundary::Close => {
+                    let plan = close_object_use_case(
+                        &mut service,
+                        AidlObjectId(20_000 + i64::from(filter_id)),
+                        AidlObjectGeneration(1),
+                        AidlObjectKind::Filter,
+                        AidlMethodCall::FilterClose,
+                    )
+                    .unwrap();
+                    finish_simulated_public_close(&mut service, plan).unwrap();
+                    assert!(service
+                        .release_only_filter_av_backings
+                        .contains_key(&filter_id));
+                }
+            }
+        };
+        let av_id = |snapshot: &FilterEventDeliverySnapshot| match snapshot.event() {
+            FilterEventDelivery::Media(event) => event.data_id.0,
+            other => panic!("Mediaが期待されます: {other:?}"),
+        };
+        let release = |runtime: &Arc<Mutex<TunerServiceRuntime>>,
+                       snapshot: &FilterEventDeliverySnapshot| {
+            runtime
+                .lock()
+                .unwrap()
+                .release_filter_av_handle_for_any_lifecycle(
+                    snapshot.object_id(),
+                    snapshot.generation(),
+                    AvHandleReleaseDescriptor::Empty,
+                    av_id(snapshot),
+                )
+        };
+        for playback in [false, true] {
+            for depth in 0..=3 {
+                for boundary_a in [Boundary::None, Boundary::Flush, Boundary::Close] {
+                    for boundary_b in [Boundary::None, Boundary::Flush, Boundary::Close] {
+                        let (a, id_a, events_a) = make(playback, depth);
+                        let (b, id_b, events_b) = make(playback, depth);
+                        assert_eq!(id_a, id_b);
+                        assert_eq!(events_a.len(), events_b.len());
+                        let mut permit =
+                            TunerServiceRuntime::begin_filter_callback_delivery(&b, &events_b[0])
+                                .unwrap()
+                                .unwrap();
+                        assert!(b
+                            .lock()
+                            .unwrap()
+                            .begin_filter_callback_batch_call(&mut permit, &events_b)
+                            .unwrap());
+                        b.lock()
+                            .unwrap()
+                            .commit_filter_callback_delivery(permit)
+                            .unwrap();
+                        boundary(&a, id_a, boundary_a);
+                        boundary(&b, id_b, boundary_b);
+                        for (event_a, event_b) in events_a.into_iter().zip(events_b.iter()) {
+                            assert_eq!(event_a.object_id(), event_b.object_id());
+                            assert_eq!(event_a.generation(), event_b.generation());
+                            assert_eq!(event_a.filter_id(), event_b.filter_id());
+                            assert_eq!(av_id(&event_a), av_id(event_b));
+                            // 別serviceでの計画・受理・回収・移管を全て拒否し、発行元の票は一切消費しない。
+                            assert!(b
+                                .lock()
+                                .unwrap()
+                                .plan_filter_callback_dispatch(&event_a)
+                                .is_err());
+                            assert!(TunerServiceRuntime::begin_filter_callback_delivery(
+                                &b, &event_a
+                            )
+                            .is_err());
+                            assert!(b
+                                .lock()
+                                .unwrap()
+                                .discard_undelivered_filter_media(&event_a)
+                                .is_err());
+                            let error = b
+                                .lock()
+                                .unwrap()
+                                .defer_filter_callback_snapshot(event_a)
+                                .unwrap_err();
+                            let FilterCallbackDeferError::ForeignOwner { error, snapshot } = error
+                            else {
+                                panic!("別発行元の移管で元の票が返されませんでした");
+                            };
+                            assert!(matches!(
+                                error,
+                                HalError::InvalidState {
+                                    kind: HalInvalidStateKind::InvalidLifecycle,
+                                    ..
+                                }
+                            ));
+                            assert_eq!(av_id(&snapshot), av_id(event_b));
+                            a.lock()
+                                .unwrap()
+                                .discard_undelivered_filter_media(&snapshot)
+                                .unwrap();
+                            assert!(release(&a,&snapshot).is_err(),"playback={playback} depth={depth} A={boundary_a:?} B={boundary_b:?}");
+                            // Bの正規クライアントだけが配送済みの同一数値IDを解放できる。
+                            assert!(release(&b,event_b).is_ok(),"playback={playback} depth={depth} A={boundary_a:?} B={boundary_b:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn foreign_callback_defer_returns_start_status_and_length_to_their_origin() {
+        for playback in [false, true] {
+            for section in [false, true] {
+                for depth in [0, 3] {
+                    let config = callback_test_config(section, false);
+                    let make = || {
+                        let (mut service, demux_id, filter_id) = configured_raw_filter(
+                            config.open_type,
+                            config.tpid,
+                            config.kind.clone(),
+                        );
+                        attach_test_raw_chain(
+                            &mut service,
+                            demux_id,
+                            filter_id,
+                            config.tpid,
+                            depth,
+                        );
+                        restart_callback_test_filter(&mut service, filter_id, &config);
+                        let dvr =
+                            playback.then(|| open_callback_test_playback(&mut service, demux_id));
+                        let runtime = Arc::new(Mutex::new(service));
+                        let (data, _) = callback_test_data(section, false);
+                        let snapshots = callback_test_payload(&runtime, demux_id, dvr, 0, &data);
+                        (runtime, snapshots)
+                    };
+                    let (a, events_a) = make();
+                    let (b, events_b) = make();
+                    assert_eq!(events_a.len(), events_b.len());
+                    for (a_event, b_event) in events_a.into_iter().zip(events_b.iter()) {
+                        assert_eq!(a_event.object_id(), b_event.object_id());
+                        assert_eq!(a_event.event(), b_event.event());
+                        let result = b.lock().unwrap().defer_filter_callback_snapshot(a_event);
+                        let Err(FilterCallbackDeferError::ForeignOwner { snapshot, .. }) = result
+                        else {
+                            panic!("別発行元の通常票やstartIdも未消費で返す必要があります");
+                        };
+                        complete_callback_for_test(&a, &snapshot);
+                        complete_callback_for_test(&b, b_event);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn mixed_status_length_callback_batch_does_not_retire_any_notice() {
+        use crate::queue_cleanup_use_case::QueueCleanupUseCase;
+        #[derive(Clone, Copy, Debug)]
+        enum Attempt {
+            EarlyStatusThenLength,
+            LateStatusThenLength,
+            LengthThenStatus,
+            StatusThenStatus,
+            StatusSuccess,
+            StatusFailure,
+            LengthFailure,
+        }
+        let is_status = |snapshot: &FilterEventDeliverySnapshot| {
+            matches!(snapshot.event(), FilterEventDelivery::Status(_))
+        };
+        let is_length = |snapshot: &FilterEventDeliverySnapshot| {
+            matches!(
+                snapshot.event(),
+                FilterEventDelivery::Pes { .. } | FilterEventDelivery::Section { .. }
+            )
+        };
+        for playback in [false, true] {
+            for section in [false, true] {
+                for depth in 0..=3 {
+                    for attempt in [
+                        Attempt::EarlyStatusThenLength,
+                        Attempt::LateStatusThenLength,
+                        Attempt::LengthThenStatus,
+                        Attempt::StatusThenStatus,
+                        Attempt::StatusSuccess,
+                        Attempt::StatusFailure,
+                        Attempt::LengthFailure,
+                    ] {
+                        let config = callback_test_config(section, false);
+                        let (mut service, demux_id, filter_id) = configured_raw_filter(
+                            config.open_type,
+                            config.tpid,
+                            config.kind.clone(),
+                        );
+                        attach_test_raw_chain(
+                            &mut service,
+                            demux_id,
+                            filter_id,
+                            config.tpid,
+                            depth,
+                        );
+                        let dvr =
+                            playback.then(|| open_callback_test_playback(&mut service, demux_id));
+                        let runtime = Arc::new(Mutex::new(service));
+                        let mut receipts = Vec::new();
+                        for cc in 0..3 {
+                            let (payload, _) = callback_test_data(section, cc == 1);
+                            receipts.extend(
+                                callback_test_payload(&runtime, demux_id, dvr, cc, &payload)
+                                    .into_iter()
+                                    .filter(|s| s.filter_id == filter_id),
+                            );
+                        }
+                        let context = || {
+                            format!("playback={playback} section={section} depth={depth} attempt={attempt:?} events={:?}",receipts.iter().map(|s|s.event()).collect::<Vec<_>>())
+                        };
+                        let first_length = receipts.iter().position(is_length).unwrap();
+                        let status_then_length = |pair: &[FilterEventDeliverySnapshot]| {
+                            is_status(&pair[0])
+                                && is_length(&pair[1])
+                                && pair[0].immediately_precedes(&pair[1])
+                        };
+                        let index = match attempt {
+                            Attempt::EarlyStatusThenLength => {
+                                receipts.windows(2).position(status_then_length)
+                            }
+                            Attempt::LateStatusThenLength => {
+                                receipts.windows(2).rposition(status_then_length)
+                            }
+                            Attempt::LengthThenStatus => Some(first_length)
+                                .filter(|i| receipts.get(i + 1).is_some_and(is_status)),
+                            Attempt::StatusThenStatus => receipts
+                                .windows(2)
+                                .position(|p| is_status(&p[0]) && is_status(&p[1])),
+                            Attempt::StatusSuccess | Attempt::StatusFailure => {
+                                receipts.iter().rposition(is_status)
+                            }
+                            Attempt::LengthFailure => Some(first_length),
+                        }
+                        .unwrap_or_else(|| panic!("{}", context()));
+                        let mut permit = TunerServiceRuntime::begin_filter_callback_delivery(
+                            &runtime,
+                            &receipts[index],
+                        )
+                        .unwrap()
+                        .unwrap();
+                        let mixed = matches!(
+                            attempt,
+                            Attempt::EarlyStatusThenLength
+                                | Attempt::LateStatusThenLength
+                                | Attempt::LengthThenStatus
+                                | Attempt::StatusThenStatus
+                        );
+                        let failure =
+                            matches!(attempt, Attempt::StatusFailure | Attempt::LengthFailure);
+                        if mixed {
+                            assert!(
+                                !runtime
+                                    .lock()
+                                    .unwrap()
+                                    .begin_filter_callback_batch_call(
+                                        &mut permit,
+                                        &receipts[index..=index + 1]
+                                    )
+                                    .unwrap(),
+                                "{}",
+                                context()
+                            );
+                            drop(permit);
+                        } else {
+                            assert!(runtime
+                                .lock()
+                                .unwrap()
+                                .begin_filter_callback_delivery_call(&mut permit)
+                                .unwrap());
+                            if failure {
+                                drop(permit);
+                            } else {
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .commit_filter_callback_delivery(permit)
+                                    .unwrap();
+                            }
+                        }
+                        for (i, snapshot) in receipts.iter().enumerate() {
+                            if !mixed && i == index {
+                                continue;
+                            }
+                            if matches!(attempt, Attempt::LengthFailure) && is_length(snapshot) {
+                                assert!(
+                                    TunerServiceRuntime::begin_filter_callback_delivery(
+                                        &runtime, snapshot
+                                    )
+                                    .unwrap()
+                                    .is_none(),
+                                    "{}",
+                                    context()
+                                );
+                            } else {
+                                complete_callback_for_test(&runtime, snapshot);
+                            }
+                        }
+                        let (payload, _) = callback_test_data(section, true);
+                        let fresh = callback_test_payload(&runtime, demux_id, dvr, 3, &payload);
+                        let lengths = |events: &[FilterEventDeliverySnapshot]| {
+                            events
+                                .iter()
+                                .filter(|s| s.filter_id == filter_id && is_length(s))
+                                .count()
+                        };
+                        assert_eq!(
+                            lengths(&fresh),
+                            usize::from(!matches!(attempt, Attempt::LengthFailure)),
+                            "{}",
+                            context()
+                        );
+                        if matches!(attempt, Attempt::LengthFailure) {
+                            QueueCleanupUseCase::filter(&mut runtime.lock().unwrap(), filter_id)
+                                .execute()
+                                .unwrap();
+                            let (payload, _) = callback_test_data(section, false);
+                            assert_eq!(
+                                lengths(&callback_test_payload(
+                                    &runtime, demux_id, dvr, 4, &payload
+                                )),
+                                1,
+                                "{}",
+                                context()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn media_callback_transfer_and_discard_are_mutually_exclusive() {
         use crate::queue_cleanup_use_case::QueueCleanupUseCase;
@@ -2371,20 +2830,19 @@ mod raw_filter_event_projection_tests {
                     attach_test_raw_chain(&mut service, demux_id, filter_id, config.tpid, depth);
                     let dvr = playback.then(|| open_callback_test_playback(&mut service, demux_id));
                     let runtime = Arc::new(Mutex::new(service));
-                    // 48kHz AAC-LCの13byte ADTSを4個、PTS=90000の同じPESへ格納する。
-                    let mut pes = vec![0, 0, 1, 0xc0, 0, 60, 0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21];
-                    for _ in 0..4 {
-                        pes.extend_from_slice(&[
-                            0xff, 0xf8, 0x4c, 0x80, 1, 0xa0, 0, 0, 0, 1, 2, 3, 4,
-                        ]);
-                    }
-                    let mut media: Vec<_> = callback_test_payload(&runtime, demux_id, dvr, 0, &pes)
-                        .into_iter()
-                        .filter(|s| {
-                            s.filter_id == filter_id
-                                && matches!(s.event(), FilterEventDelivery::Media(_))
-                        })
-                        .collect();
+                    let mut media: Vec<_> = callback_test_payload(
+                        &runtime,
+                        demux_id,
+                        dvr,
+                        0,
+                        &callback_test_audio_pes(),
+                    )
+                    .into_iter()
+                    .filter(|s| {
+                        s.filter_id == filter_id
+                            && matches!(s.event(), FilterEventDelivery::Media(_))
+                    })
+                    .collect();
                     assert!(
                         media.len() >= 2,
                         "playback={playback} depth={depth} mode={mode:?}"

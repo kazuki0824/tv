@@ -663,6 +663,8 @@ impl TunerServiceRuntime {
         let crate::FilterEventDelivery::Media(event) = snapshot.event() else {
             return Ok(());
         };
+        // 数値IDが一致しても別登録簿の票は回収権限にならない。
+        self.validate_callback_snapshot_origin(snapshot)?;
         let entry = self
             .object_table
             .entry(snapshot.object_id())

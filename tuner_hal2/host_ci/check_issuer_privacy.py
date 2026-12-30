@@ -69,6 +69,7 @@ mod issuer_privacy_probe {
 
     fn forbidden_snapshot() {
         let _ = FilterEventDeliverySnapshot {
+            origin: None,
             object_id: AidlObjectId(1), generation: AidlObjectGeneration(1), filter_id: 1,
             delivery_generation: 1,
             // cargo check --tests による型検査専用で、関数は実行されない。
@@ -248,7 +249,7 @@ def main():
                 "PreparedLnbControlTxn": {"lnb_key", "runtime_apply", "backend", "reuse_confirmed_voltage"},
                 "CompletedLnbControlTxn": {"lnb_key", "runtime_apply", "backend_result", "failure_diagnostic"},
                 "FilterCallbackDeliveryPermit": {"gate", "object_id", "object_generation", "filter_id"},
-                "FilterEventDeliverySnapshot": {"object_id", "generation", "filter_id", "delivery_generation", "delivery"},
+                "FilterEventDeliverySnapshot": {"origin", "object_id", "generation", "filter_id", "delivery_generation", "delivery"},
             },
         ),
         "demux": (

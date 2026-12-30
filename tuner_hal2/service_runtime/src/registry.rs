@@ -647,6 +647,18 @@ pub enum RuntimeRegistryKind {
     Descrambler,
 }
 
+/// 所属する登録簿のID名前空間を照合するための読取り専用参照。
+/// 既存のAV ID発行元の同一性を使い、別の通番・台帳は設けない。
+#[derive(Debug)]
+pub(crate) struct CallbackSnapshotOrigin(Arc<AvDataIdAllocator>);
+
+impl PartialEq for CallbackSnapshotOrigin {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for CallbackSnapshotOrigin {}
+
 #[derive(Debug)]
 pub struct RuntimeRegistry {
     frontends: BTreeMap<FrontendRuntimeId, FrontendRegistryEntry>,
@@ -695,6 +707,14 @@ impl Default for RuntimeRegistry {
 }
 
 impl RuntimeRegistry {
+    pub(crate) fn callback_snapshot_origin(&self) -> CallbackSnapshotOrigin {
+        CallbackSnapshotOrigin(Arc::clone(&self.av_data_id_allocator))
+    }
+
+    pub(crate) fn owns_callback_snapshot_origin(&self, origin: &CallbackSnapshotOrigin) -> bool {
+        Arc::ptr_eq(&self.av_data_id_allocator, &origin.0)
+    }
+
     #[cfg(test)]
     pub(crate) fn register_frontend(
         &mut self,
