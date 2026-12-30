@@ -400,6 +400,7 @@ mod tests {
                                 Operation::FixedOff => {
                                     txn.prepare_internal_fixed_off(id, frontend)?
                                 }
+                                // closeは直前のif letで処理済みのため到達しない。
                                 Operation::Close(_) => unreachable!(),
                             };
                             let completed = prepared.execute(&permit);

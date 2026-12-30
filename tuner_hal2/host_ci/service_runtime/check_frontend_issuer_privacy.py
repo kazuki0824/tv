@@ -15,6 +15,10 @@ mod issuer_privacy_probe {
         ReservedFixedPowerBegin,
     };
     use crate::registry::FrontendRuntimeId;
+    use crate::boot::lnb_txn::{
+        PreparedLnbLifecycleClose, ExecutedLnbLifecycleClose,
+        PreparedLnbDiseqc, ExecutedLnbDiseqc,
+    };
     use crate::boot::lnb_txn::lnb_control_txn::{
         CompletedLnbControlTxn, PreparedLnbControlTxn,
     };
@@ -29,6 +33,22 @@ mod issuer_privacy_probe {
 
     fn forbidden_lnb_completion(completed: CompletedLnbControlTxn) {
         let _ = CompletedLnbControlTxn { ..completed };
+    }
+
+    fn forbidden_close_preparation(prepared: PreparedLnbLifecycleClose) {
+        let _ = PreparedLnbLifecycleClose { ..prepared };
+    }
+
+    fn forbidden_close_completion(completed: ExecutedLnbLifecycleClose) {
+        let _ = ExecutedLnbLifecycleClose { ..completed };
+    }
+
+    fn forbidden_diseqc_preparation(prepared: PreparedLnbDiseqc) {
+        let _ = PreparedLnbDiseqc { ..prepared };
+    }
+
+    fn forbidden_diseqc_completion(completed: ExecutedLnbDiseqc) {
+        let _ = ExecutedLnbDiseqc { ..completed };
     }
 
     fn forbidden_update(id: FrontendRuntimeId, lease: FixedPowerLeaseIdentity) {
@@ -67,6 +87,13 @@ mod issuer_privacy_probe {
     use crate::object_table::RuntimeObjectTable;
     use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
     use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
+
+    fn forbidden_fixed_power_reservation(
+        runtime: &crate::frontend_ops::SharedFrontendRuntime,
+        reservation: maleicacid_tuner_hal2_lnb::FixedPowerBeginReservation,
+    ) {
+        let _ = crate::frontend_ops::FrontendFixedPowerPreparation::reserved(runtime, reservation);
+    }
 
     fn forbidden_root(fence: ObjectCleanupExecutionFence) {
         let _ = ObjectDomainCleanupCommand::for_root(fence, AidlObjectKind::Lnb);
@@ -113,6 +140,7 @@ mod issuer_privacy_probe {
 LNB_PROBE = r"""
 #[cfg(test)]
 mod lnb_issuer_privacy_probe {
+    use crate::boot::lnb_txn::{ExecutedLnbLifecycleClose, ExecutedLnbDiseqc};
     use crate::boot::lnb_txn::lnb_control_txn::{
         CompletedLnbControlTxn, PreparedLnbControlTxn,
     };
@@ -122,6 +150,12 @@ mod lnb_issuer_privacy_probe {
     }
     fn forbidden_lnb_result_write(mut completed: CompletedLnbControlTxn) {
         completed.backend_result = LnbBackendApplyOutcome::Applied;
+    }
+    fn forbidden_close_result_write(mut completed: ExecutedLnbLifecycleClose) {
+        completed.backend_result = LnbBackendApplyOutcome::Applied;
+    }
+    fn forbidden_diseqc_result_write(mut completed: ExecutedLnbDiseqc) {
+        completed.outcome = LnbBackendApplyOutcome::Applied;
     }
     fn forbidden_lnb_raw_adapter(
         registry: &crate::registry::RuntimeRegistry,
@@ -182,6 +216,10 @@ def main():
         "ObjectDomainCleanupCommand": {"fence", "object_kind", "cleanup_kind"},
         "PreparedLnbControlTxn": {"lnb_key", "runtime_apply", "backend", "reuse_confirmed_voltage"},
         "CompletedLnbControlTxn": {"lnb_key", "runtime_apply", "backend_result", "failure_diagnostic"},
+        "PreparedLnbLifecycleClose": {"lnb_key", "runtime_close", "backend"},
+        "ExecutedLnbLifecycleClose": {"lnb_key", "runtime_close", "backend_result", "failure_diagnostic"},
+        "PreparedLnbDiseqc": {"lnb_key", "completion", "lnb_id", "message", "backend"},
+        "ExecutedLnbDiseqc": {"lnb_key", "completion", "outcome"},
     }
     actual = {}
     for error in errors:
@@ -197,7 +235,7 @@ def main():
             + result.stderr
         )
     result, errors = compile_probe(METHOD_PROBE)
-    expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "register_frontend_with_lnb", "register_verified_lnb"]
+    expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "register_frontend_with_lnb", "register_verified_lnb", "reserved"]
     actual_methods = sorted(
         match.group(1) for error in errors
         if (error.get("code") or {}).get("code") == "E0624"
@@ -213,6 +251,8 @@ def main():
     expected_lnb = [
         ("E0603", "module `lnb_backend_adapter` is private"),
         ("E0616", "field `backend_result` of struct `CompletedLnbControlTxn` is private"),
+        ("E0616", "field `backend_result` of struct `ExecutedLnbLifecycleClose` is private"),
+        ("E0616", "field `outcome` of struct `ExecutedLnbDiseqc` is private"),
         ("E0616", "field `reuse_confirmed_voltage` of struct `PreparedLnbControlTxn` is private"),
     ]
     actual_lnb = sorted(
