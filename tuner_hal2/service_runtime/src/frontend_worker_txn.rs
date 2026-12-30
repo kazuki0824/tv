@@ -11,7 +11,7 @@ use crate::registry::FrontendRegistryEntry;
 use crate::worker_failure_classifier::WorkerFailureClassifier;
 use crate::worker_runtime::{
     WorkerRuntime, WorkerRuntimeReaperGroupUpdate, WorkerRuntimeReaperQueue,
-    WorkerRuntimeReaperReservation, WorkerTerminalResult,
+    WorkerRuntimeReaperReservation,
 };
 use crate::{
     frontend_ops::{
@@ -8248,6 +8248,7 @@ mod scan_contract_tests {
         FrontendCapabilitySnapshot, FrontendRuntimeId, FrontendScalarCapability,
         SatellitePowerTopology,
     };
+    use crate::worker_runtime::WorkerTerminalResult;
     use std::collections::VecDeque;
 
     fn begin_auto_scan_for_test(
