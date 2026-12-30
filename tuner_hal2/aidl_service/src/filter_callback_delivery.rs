@@ -1045,7 +1045,25 @@ mod tests {
 
     #[test]
     fn deferred_callback_wake_failure_preserves_first_error_and_distinct_diagnostic() {
+        use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::IFilterCallback::{
+            BnFilterCallback, IFilterCallback,
+        };
+        use binder::{BinderFeatures, Interface};
+        use maleicacid_tuner_hal2_demux::{FilterOpenType, OpenFilterRequest};
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
         use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct SilentFilterCallback;
+        impl Interface for SilentFilterCallback {}
+        impl IFilterCallback for SilentFilterCallback {
+            fn onFilterEvent(&self, _events: &[DemuxFilterEvent]) -> binder::Result<()> {
+                Ok(())
+            }
+
+            fn onFilterStatus(&self, _status: DemuxFilterStatus) -> binder::Result<()> {
+                Ok(())
+            }
+        }
 
         struct WakeProbe {
             error: Option<HalError>,
@@ -1066,11 +1084,6 @@ mod tests {
             }
         }
 
-        let handle = AidlObjectHandle::new(
-            AidlObjectKind::Filter,
-            AidlObjectId(31),
-            AidlObjectGeneration(4),
-        );
         let defer_error =
             HalError::internal(HalInternalKind::InvariantViolation, "Filter保留移管失敗");
         let wake_error = HalError::internal(HalInternalKind::InvariantViolation, "Filter起床失敗");
@@ -1092,6 +1105,61 @@ mod tests {
                             .unwrap();
                         let context =
                             AidlServiceContext::from_shared_runtime_for_test(Arc::clone(&runtime));
+
+                        // 実際の公開child openとcallback登録を通し、診断時に
+                        // callbackの不健康化を受理できる生存ownerを用意する。
+                        let demux = runtime
+                            .lock()
+                            .unwrap()
+                            .root_open_txn()
+                            .open_demux_root_object(AidlMethodCall::PublicApi {
+                                object: AidlObjectKind::Tuner,
+                                api: AidlApi::TunerOpenDemux,
+                            })
+                            .unwrap();
+                        let callback = BnFilterCallback::new_binder(
+                            SilentFilterCallback,
+                            BinderFeatures::default(),
+                        );
+                        let _filter = crate::child_object_open::open_filter_child_for_owner_object_with_request_builder(
+                            &context,
+                            AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation()),
+                            || Ok(OpenFilterRequest {
+                                open_type: FilterOpenType::TsSection,
+                                buffer_size: 4096,
+                                callback_present: true,
+                            }),
+                            &callback,
+                        ).unwrap();
+                        let filter = runtime
+                            .lock()
+                            .unwrap()
+                            .runtime_object_diagnostic_snapshots()
+                            .into_iter()
+                            .find(|entry| entry.object_kind() == AidlObjectKind::Filter)
+                            .unwrap();
+                        let handle = AidlObjectHandle::new(
+                            AidlObjectKind::Filter,
+                            filter.object_id(),
+                            filter.generation(),
+                        );
+                        assert!(context.filter_callback_for_owner(handle).unwrap().is_some());
+                        {
+                            let mut guard = runtime.lock().unwrap();
+                            let outcome = guard
+                                .record_callback_artifact_after_owner_ready_use_case(
+                                    AidlObjectKind::Filter,
+                                    handle.object_id(),
+                                    handle.generation(),
+                                    AidlApi::DemuxOpenFilter,
+                                    Ok(()),
+                                );
+                            guard
+                                .finish_callback_registration_after_artifact_result_use_case(
+                                    outcome, None,
+                                )
+                                .unwrap();
+                        }
 
                         if let Some(error) = prior.clone() {
                             assert_eq!(
