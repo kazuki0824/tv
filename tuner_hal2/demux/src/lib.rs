@@ -12550,6 +12550,7 @@ mod tests {
                                     demux.stop_filter_runtime(74).unwrap();
                                 }
                                 let before = demux.filter_snapshot(74).unwrap();
+                                let old_video = demux.filter_snapshot(75).unwrap();
                                 let prior = demux.pipeline().clone();
                                 let token = demux
                                     .rollback_token_from_typed_request(
@@ -12576,6 +12577,8 @@ mod tests {
                                 );
                                 let invalidated = switch && pid == 0 && !completed;
                                 let live = demux.filter_snapshot(74).unwrap();
+                                let current_video = demux.filter_snapshot(75).unwrap();
+                                assert_ne!(old_video, current_video);
                                 assert_eq!(live != before,invalidated,"depth={depth} old={old:?} switch={switch} pid={pid} completed={completed} stopped={stopped}");
                                 if depth == 0 {
                                     assert!(demux
@@ -12595,6 +12598,14 @@ mod tests {
                                     result.unwrap();
                                 }
                                 assert_eq!(demux.filter_snapshot(74).unwrap(), live);
+                                assert_eq!(
+                                    demux.filter_snapshot(75).unwrap(),
+                                    if depth != 0 && pid == 0 {
+                                        current_video
+                                    } else {
+                                        old_video
+                                    }
+                                );
                                 if stopped {
                                     demux.start_filter_runtime(74).unwrap();
                                 }
