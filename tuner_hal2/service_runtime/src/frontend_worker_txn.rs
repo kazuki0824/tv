@@ -8931,19 +8931,12 @@ mod scan_contract_tests {
             };
             let (generation, demux_before) = {
                 let mut guard = runtime.lock().unwrap();
-                let mut txn = guard.frontend_txn();
-                let generation = txn
-                    .prepare_frontend_worker_replacement_generation(frontend_id)
-                    .unwrap();
-                txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
-                    .unwrap();
-                txn.commit_frontend_scan_after_fence(
+                let generation = crate::tests::commit_single_candidate_auto_scan_for_test(
+                    &mut guard,
                     frontend_id,
-                    generation,
-                    (FrontendScanMode::Auto, request.clone()),
-                    vec![request.clone()],
-                )
-                .unwrap();
+                    &request,
+                );
+                let mut txn = guard.frontend_txn();
                 txn.mark_frontend_scan_session_locked_reported(frontend_id, generation)
                     .unwrap();
                 let demux = guard
@@ -11388,20 +11381,11 @@ mod scan_contract_tests {
                 let request = fixed_power_isdbs_request(None);
                 // Scan workerに加え、実際の世代に属するRunning sessionも準備する。
                 let old_generation = if old_kind == FrontendWorkerKind::Scan {
-                    let mut txn = service.frontend_txn();
-                    let generation = txn
-                        .prepare_frontend_worker_replacement_generation(frontend_id.0)
-                        .unwrap();
-                    txn.fence_frontend_worker_replacement_generation(frontend_id.0, generation)
-                        .unwrap();
-                    txn.commit_frontend_scan_after_fence(
+                    crate::tests::commit_single_candidate_auto_scan_for_test(
+                        &mut service,
                         frontend_id.0,
-                        generation,
-                        (FrontendScanMode::Auto, request.clone()),
-                        vec![request.clone()],
+                        &request,
                     )
-                    .unwrap();
-                    generation
                 } else {
                     0
                 };
@@ -11989,27 +11973,16 @@ mod scan_contract_tests {
                     );
                     let request = fixed_power_isdbs_request(Some(0x4010));
                     let runtime = Arc::new(Mutex::new(service));
-                    let commit_scan = |guard: &mut TunerServiceRuntime| {
-                        let mut txn = guard.frontend_txn();
-                        let generation = txn
-                            .prepare_frontend_worker_replacement_generation(frontend_id.0)
-                            .unwrap();
-                        txn.fence_frontend_worker_replacement_generation(frontend_id.0, generation)
-                            .unwrap();
-                        txn.commit_frontend_scan_after_fence(
-                            frontend_id.0,
-                            generation,
-                            (FrontendScanMode::Auto, request.clone()),
-                            vec![request.clone()],
-                        )
-                        .unwrap();
-                        generation
-                    };
                     if prior_off_rejected {
                         // 以前の物理scanの正常終端でOFFを一度試行し、明示拒否を記録する。
                         let prior_generation = {
                             let mut guard = runtime.lock().unwrap();
-                            let generation = commit_scan(&mut guard);
+                            let generation =
+                                crate::tests::commit_single_candidate_auto_scan_for_test(
+                                    &mut guard,
+                                    frontend_id.0,
+                                    &request,
+                                );
                             guard
                                 .frontend_txn()
                                 .mark_frontend_scan_session_locked_reported(
@@ -12057,7 +12030,11 @@ mod scan_contract_tests {
                             )
                             .unwrap();
                     }
-                    let generation = commit_scan(&mut runtime.lock().unwrap());
+                    let generation = crate::tests::commit_single_candidate_auto_scan_for_test(
+                        &mut runtime.lock().unwrap(),
+                        frontend_id.0,
+                        &request,
+                    );
                     let off_failures = |guard: &TunerServiceRuntime| {
                         guard.startup_diagnostic_snapshot().records().iter().filter(|entry| {
                             matches!(entry, crate::StartupDiagnosticRecord::LnbBackendFailure { record } if record.lnb_id == lnb_id.0)
@@ -12290,22 +12267,11 @@ mod scan_contract_tests {
                         public_voltage.then_some(lnb_id),
                     );
                     let request = fixed_power_isdbs_request(Some(0x4010));
-                    let old_generation = {
-                        let mut txn = service.frontend_txn();
-                        let generation = txn
-                            .prepare_frontend_worker_replacement_generation(frontend_id.0)
-                            .unwrap();
-                        txn.fence_frontend_worker_replacement_generation(frontend_id.0, generation)
-                            .unwrap();
-                        txn.commit_frontend_scan_after_fence(
-                            frontend_id.0,
-                            generation,
-                            (FrontendScanMode::Auto, request.clone()),
-                            vec![request.clone()],
-                        )
-                        .unwrap();
-                        generation
-                    };
+                    let old_generation = crate::tests::commit_single_candidate_auto_scan_for_test(
+                        &mut service,
+                        frontend_id.0,
+                        &request,
+                    );
                     let runtime = Arc::new(Mutex::new(service));
                     let worker_runtime = runtime.clone();
                     let (lock_tx, lock_rx) = mpsc::channel();
@@ -13427,19 +13393,12 @@ mod scan_contract_tests {
                 .unwrap();
             let request = fixed_power_isdbs_request(voltage.map(|_| 0x4010));
             let generation = {
-                let mut txn = service.frontend_txn();
-                let generation = txn
-                    .prepare_frontend_worker_replacement_generation(1)
-                    .unwrap();
-                txn.fence_frontend_worker_replacement_generation(1, generation)
-                    .unwrap();
-                txn.commit_frontend_scan_after_fence(
+                let generation = crate::tests::commit_single_candidate_auto_scan_for_test(
+                    &mut service,
                     1,
-                    generation,
-                    (FrontendScanMode::Auto, request.clone()),
-                    vec![request.clone()],
-                )
-                .unwrap();
+                    &request,
+                );
+                let mut txn = service.frontend_txn();
                 txn.mark_frontend_scan_session_locked_reported(1, generation)
                     .unwrap();
                 generation

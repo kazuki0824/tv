@@ -227,6 +227,30 @@ mod tests {
             })
     }
 
+    pub(crate) fn commit_single_candidate_auto_scan_for_test(
+        service: &mut TunerServiceRuntime,
+        frontend_id: i32,
+        request: &maleicacid_tuner_hal2_common::FrontendTuneRequest,
+    ) -> u64 {
+        let mut txn = service.frontend_txn();
+        let generation = txn
+            .prepare_frontend_worker_replacement_generation(frontend_id)
+            .unwrap();
+        txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
+            .unwrap();
+        txn.commit_frontend_scan_after_fence(
+            frontend_id,
+            generation,
+            (
+                maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                request.clone(),
+            ),
+            vec![request.clone()],
+        )
+        .unwrap();
+        generation
+    }
+
     fn test_descrambler_pid(pid: u16) -> DescramblerPid {
         DescramblerPidClaim::from_demux_input(pid)
             .expect("test PID must be valid")

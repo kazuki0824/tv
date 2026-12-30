@@ -2319,8 +2319,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         use crate::tests::start_frontend_worker_fixture;
         use crate::worker_runtime::WorkerTerminalResult;
         use maleicacid_tuner_hal2_common::{
-            FrontendIsdbtPartialReceptionRequirement, FrontendScanMode, FrontendStreamIdKind,
-            FrontendTuneRequest,
+            FrontendIsdbtPartialReceptionRequirement, FrontendStreamIdKind, FrontendTuneRequest,
         };
         use maleicacid_tuner_hal2_device::{
             FrontendWorkerCancelReason, FrontendWorkerKind, FrontendWorkerStopOutcome,
@@ -2365,20 +2364,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
                 };
                 let generation = {
-                    let mut txn = service.frontend_txn();
-                    let generation = txn
-                        .prepare_frontend_worker_replacement_generation(peer)
-                        .unwrap();
-                    txn.fence_frontend_worker_replacement_generation(peer, generation)
-                        .unwrap();
-                    txn.commit_frontend_scan_after_fence(
+                    let generation = crate::tests::commit_single_candidate_auto_scan_for_test(
+                        &mut service,
                         peer,
-                        generation,
-                        (FrontendScanMode::Auto, request.clone()),
-                        vec![request],
-                    )
-                    .unwrap();
-                    txn.mark_frontend_scan_session_locked_reported(peer, generation)
+                        &request,
+                    );
+                    service
+                        .frontend_txn()
+                        .mark_frontend_scan_session_locked_reported(peer, generation)
                         .unwrap();
                     generation
                 };
