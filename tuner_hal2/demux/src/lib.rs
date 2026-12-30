@@ -4847,6 +4847,57 @@ mod tests {
     }
 
     #[test]
+    fn rollback_retains_same_owner_pcr_observation_and_invalidation() {
+        let id = 74;
+        let pid = 0x100;
+        for discontinuity in [false, true] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            demux
+                .register_filter(open_filter_runtime_with_queue(
+                    id,
+                    1,
+                    FilterOpenType::TsPcr,
+                    None,
+                ))
+                .unwrap();
+            demux
+                .configure_filter_runtime(
+                    id,
+                    FilterPipelineConfig {
+                        tpid: Some(pid),
+                        raw: false,
+                        record_index: None,
+                    },
+                )
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+            let _report = demux.push_ts_packet_from_origin(
+                &pcr_packet(pid as u16, 0, 90_000),
+                TsInputOrigin::frontend(1),
+            );
+            assert_eq!(demux.pcr_anchor_observation_for_test(id).unwrap().0, 90_000);
+            let token = demux
+                .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
+                .unwrap();
+            let packet = if discontinuity {
+                discontinuity_packet_without_pcr(pid as u16, 1)
+            } else {
+                pcr_packet(pid as u16, 1, 180_000)
+            };
+            let _report = demux.push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
+            let current = demux.pcr_anchor_observation_for_test(id);
+            assert_eq!(
+                current.map(|anchor| anchor.0),
+                (!discontinuity).then_some(180_000)
+            );
+            demux
+                .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+                .unwrap();
+            assert_eq!(demux.pcr_anchor_observation_for_test(id), current);
+        }
+    }
+
+    #[test]
     fn rollback_retains_raw_immediate_delivery_without_a_delayed_hint_conflict() {
         let id = 74;
         for old_hint in [0, 1000] {

@@ -1902,6 +1902,7 @@ impl DemuxRuntime {
             .restore(snapshot.stream_boundary_generation);
         if !same_packet_owners {
             self.pipeline = snapshot.pipeline;
+            self.pcr_clock_anchor_store = snapshot.pcr_clock_anchor_store;
         }
         self.filters = snapshot.filters;
         self.dvrs = snapshot.dvrs;
@@ -1914,7 +1915,6 @@ impl DemuxRuntime {
         self.filter_queue_runtimes = snapshot.filter_queue_runtimes;
         self.dvr_queue_runtimes = snapshot.dvr_queue_runtimes;
         self.filter_av_backings = filter_av_backings;
-        self.pcr_clock_anchor_store = snapshot.pcr_clock_anchor_store;
         self.av_sync_registry = snapshot.av_sync_registry;
         Ok(())
     }
