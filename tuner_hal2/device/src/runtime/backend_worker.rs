@@ -2183,8 +2183,7 @@ mod tests {
             ),
             FrontendBackendLnbApplyOutcome::Applied
         );
-        let plan = fresh_tune_executor(FrontendBackendKind::LinuxDvb)
-            .plan
+        let plan = fresh_tune_plan(FrontendBackendKind::LinuxDvb)
             .with_frontend_control_fd(control.clone());
         // 最後の書込みFDが閉じればLinux DVBがOFFへ戻すため、workerがなくても
         // 同じopen file descriptionが生存することが電圧確定値の根拠になる。
@@ -2225,8 +2224,8 @@ mod tests {
             FrontendBackendKind::Px4CharDevice,
             FrontendDevicePath::new("/dev/null"),
         );
-        let mut plan = fresh_tune_executor(FrontendBackendKind::Px4CharDevice).plan;
-        plan = plan.with_frontend_control_fd(control.clone());
+        let plan = fresh_tune_plan(FrontendBackendKind::Px4CharDevice)
+            .with_frontend_control_fd(control.clone());
         let executor = FrontendBackendTuneExecutor::open(plan.clone(), None).unwrap();
         let fd = executor.file_fd().unwrap();
         let lnb_plan = FrontendBackendLnbApplyPlan::new(
@@ -2364,8 +2363,7 @@ mod tests {
             ),
             FrontendBackendLnbApplyOutcome::Applied
         );
-        let plan = fresh_tune_executor(FrontendBackendKind::Px4CharDevice)
-            .plan
+        let plan = fresh_tune_plan(FrontendBackendKind::Px4CharDevice)
             .with_frontend_control_fd(control.clone());
         let worker = FrontendBackendTuneExecutor::open(plan.clone(), None)
             .unwrap()

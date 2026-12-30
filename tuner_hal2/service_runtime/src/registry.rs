@@ -1092,12 +1092,14 @@ impl RuntimeRegistry {
         self.lnb_registry.rails.runtime(id)
     }
 
-    pub(crate) fn lnb_rail_frontend_ids(&self, id: LnbRuntimeId) -> Vec<FrontendRuntimeId> {
+    pub(crate) fn lnb_rail_frontend_ids(
+        &self,
+        id: LnbRuntimeId,
+    ) -> impl Iterator<Item = FrontendRuntimeId> + '_ {
         self.lnb_registry
             .rails
             .rail_endpoint_ids(id)
             .filter_map(|candidate| self.lnb(candidate).map(|entry| entry.owner_frontend_id))
-            .collect()
     }
 
     pub(crate) fn lnb_committed_rail_voltage(

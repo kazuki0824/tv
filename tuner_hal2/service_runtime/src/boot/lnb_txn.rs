@@ -286,7 +286,12 @@ impl<'a> LnbMutationContext<'a> {
             ));
         }
         if quarantined {
-            for frontend_id in self.runtime.registry().lnb_rail_frontend_ids(lnb_key) {
+            let frontend_ids: Vec<_> = self
+                .runtime
+                .registry()
+                .lnb_rail_frontend_ids(lnb_key)
+                .collect();
+            for frontend_id in frontend_ids {
                 // 論理解放でpeerの物理給電・workerには触れない。物理回収する場合だけレール全体を照合する。
                 if !physical_recovery && frontend_id != owner_frontend_id {
                     continue;

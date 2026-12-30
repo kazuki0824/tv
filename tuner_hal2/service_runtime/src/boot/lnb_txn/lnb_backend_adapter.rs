@@ -92,10 +92,10 @@ impl<'permit, 'gate> ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
     /// 同じFDの保持だけを照会する。電圧の確定値・省略可否は準備済み変更の所有者が扱う。
     pub(super) fn has_retained_dvb_power(
         &self,
-        lnb_id: i32,
+        lnb_id: LnbRuntimeId,
         state: LnbElectricalState,
     ) -> Result<bool, HalError> {
-        if lnb_id != self.snapshot.target_lnb_id.0
+        if lnb_id != self.snapshot.target_lnb_id
             || self.snapshot.frontend.backend != FrontendBackendKind::LinuxDvb
             || state.voltage == LnbVoltage::None
             || !profile_accepts_state(self.snapshot.profile, state)
@@ -230,7 +230,7 @@ fn profile_accepts_state(profile: LnbRegistryProfile, state: LnbElectricalState)
     }
 }
 
-#[cfg(all(test, feature = "test-px4-session"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
@@ -276,6 +276,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-px4-session")]
     fn confirm_public_voltage_for_test(
         service: &mut crate::TunerServiceRuntime,
         id: LnbRuntimeId,
@@ -360,13 +361,11 @@ mod tests {
                             .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
                             .unwrap();
                     } else if !matches!(operation, Operation::Public15) {
-                        confirm_public_voltage_for_test(
+                        crate::tests::apply_public_voltage_for_test(
                             &mut issuer,
-                            id,
+                            id.0,
                             LnbVoltageRequest::Voltage15V,
-                            false,
-                        )
-                        .unwrap();
+                        );
                     }
 
                     let initial_voltage = issuer.registry().lnb_committed_rail_voltage(id);
@@ -589,6 +588,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "test-px4-session")]
     fn adapter_never_reuses_confirmed_voltage_even_across_off_failure() {
         use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
 
@@ -666,6 +666,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "test-px4-session")]
     fn prepared_confirmed_voltage_cannot_be_overtaken_by_an_off_change() {
         let id = LnbRuntimeId(10001);
         let mut service = runtime_with_lnb(LnbRegistryProfile::EarthPt1FixedLnb);
@@ -708,6 +709,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "test-px4-session")]
     fn retained_fd_reuses_only_the_exact_confirmed_voltage() {
         use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
 
@@ -730,6 +732,21 @@ mod tests {
                                 retain_fd,
                             )?;
                             assert_eq!(control.has_retained_power()?, retain_fd);
+                            let snapshot =
+                                ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id)
+                                    .unwrap();
+                            let adapter =
+                                ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit).unwrap();
+                            let confirmed_state = LnbElectricalState {
+                                voltage: initial_voltage,
+                                ..LnbElectricalState::safe()
+                            };
+                            assert_eq!(
+                                adapter.has_retained_dvb_power(id, confirmed_state)?,
+                                retain_fd
+                            );
+                            assert!(!adapter
+                                .has_retained_dvb_power(LnbRuntimeId(10002), confirmed_state)?);
                             // 毎回新しいsnapshotで、適用済みの値と今回の要求を比較する。
                             let completed = service
                                 .lnb_control_txn()
@@ -769,6 +786,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "test-px4-session")]
     fn wrong_rail_or_service_permit_never_applies_prepared_voltage_or_close() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
         use maleicacid_tuner_hal2_lnb::{LnbLifecycleReason, LnbRuntimeState};
@@ -962,6 +980,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "test-px4-session")]
     fn same_rail_peer_permit_is_valid_for_voltage_and_logical_close() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
         use maleicacid_tuner_hal2_lnb::LnbLifecycleReason;
