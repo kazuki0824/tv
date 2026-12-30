@@ -74,6 +74,8 @@ pub enum FrontendWorkerStartError {
 pub struct FrontendWorkerCompletion {
     pub result: Result<(), HalError>,
     pub cleanup_result: Result<(), HalError>,
+    // 現行終端受理の結果。slotの更新はworker本体の完了を受ける所有者だけが行う。
+    pub terminal_accepted: bool,
     // 操作終端の診断受付証跡は物理回収票の再取得・複製でも共有する。
     pub terminal_diagnostic_receipt: Arc<OnceLock<()>>,
 }
@@ -83,6 +85,7 @@ impl From<Result<(), HalError>> for FrontendWorkerCompletion {
         // 明示的な後片付け成功の証跡がない失敗は回収未確定とする。
         Self {
             cleanup_result: result.clone(),
+            terminal_accepted: false,
             result,
             terminal_diagnostic_receipt: Arc::default(),
         }
@@ -682,13 +685,20 @@ enum FrontendStopPhase {
     TerminalHandoff,
 }
 
+/// 稼働中のworker contextは終了結果を作成・確定する権限を持たない。
+///
+/// ```compile_fail,E0599
+/// use maleicacid_tuner_hal2_device::FrontendWorkerContext;
+/// fn premature_terminal(context: FrontendWorkerContext) {
+///     context.accept_terminal(true, || Ok(((), true))).unwrap();
+/// }
+/// ```
 #[derive(Clone, Debug)]
 pub struct FrontendWorkerContext {
     frontend_id: i32,
     kind: FrontendWorkerKind,
     generation: u64,
     control: WorkerContext,
-    physical_cleanup_accepted: Arc<AtomicBool>,
     cancel_reason: Arc<PoisonTrackedMutex<Option<FrontendWorkerCancelReason>>>,
     // 診断専用。停止・再利用・回収完了の判定権限は持たない。
     stop_phase: Arc<AtomicU8>,
@@ -705,22 +715,6 @@ impl FrontendWorkerContext {
     ) {
         pump.request_stop();
         self.quarantined_live_pump.get_or_init(|| (session, pump));
-    }
-
-    /// 終端の正規受付と物理後片付けの結果を一つの操作として受理する。
-    /// 呼出し元は同じservice lock内で現行slotを照合し、実際の終端受付を実行する。
-    /// contextだけを受け取って回収成功に変更する独立した入口は設けない。
-    pub fn accept_terminal<T>(
-        &self,
-        cleanup_succeeded: bool,
-        accept: impl FnOnce() -> Result<(T, bool), HalError>,
-    ) -> Result<T, HalError> {
-        let (accepted, current_terminal) = accept()?;
-        if current_terminal && cleanup_succeeded && self.quarantined_live_pump.get().is_none() {
-            self.physical_cleanup_accepted
-                .store(true, Ordering::Release);
-        }
-        Ok(accepted)
     }
 
     pub fn frontend_id(&self) -> i32 {
@@ -1121,16 +1115,15 @@ impl FrontendWorkerRegistry {
                 kind,
                 generation,
                 control,
-                physical_cleanup_accepted: worker_cleanup_accepted,
                 cancel_reason: Arc::clone(&worker_cancel_reason),
                 stop_phase: Arc::clone(&worker_stop_phase),
-                quarantined_live_pump: worker_live_pump,
+                quarantined_live_pump: Arc::clone(&worker_live_pump),
             };
             let completion = job(context).into();
             let result = &completion.result;
             worker_stop_phase.store(FrontendStopPhase::TerminalHandoff as u8, Ordering::Release);
             eprintln!("frontend stop phase=terminal_handoff frontend_id={frontend_id} kind={kind:?} generation={generation} result={result:?}");
-            match result {
+            let terminal = match result {
                 Ok(()) => match worker_cancel_reason.lock() {
                     Ok(guard) => {
                         let exit = (*guard)
@@ -1149,7 +1142,17 @@ impl FrontendWorkerRegistry {
                     let exit = owner_failure_exit(error);
                     Ok((completion, exit))
                 }
+            };
+            // 発行済みcontextからは更新できない。worker本体が返した実終端結果だけを参照する。
+            if let Ok((completion, _)) = &terminal {
+                if completion.terminal_accepted
+                    && completion.cleanup_result.is_ok()
+                    && worker_live_pump.get().is_none()
+                {
+                    worker_cleanup_accepted.store(true, Ordering::Release);
+                }
             }
+            terminal
         })
         .map_err(|error| FrontendWorkerStartError::SpawnFailed { error })?;
 
@@ -1539,6 +1542,7 @@ mod tests {
                 .start(1, FrontendWorkerKind::Tune, 1, move |_| {
                     FrontendWorkerCompletion {
                         result: Err(error),
+                        terminal_accepted: false,
                         cleanup_result: Ok(()),
                         terminal_diagnostic_receipt: Arc::default(),
                     }
@@ -2207,110 +2211,117 @@ mod tests {
     }
 
     #[test]
-    fn accepted_physical_cleanup_does_not_transfer_to_another_slot_or_detached_owner() {
-        let mut registry = FrontendWorkerRegistry::default();
-        let id = FrontendRuntimeId(1);
-        let kind = FrontendWorkerKind::Tune;
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        registry
-            .start(id.0, kind, 1, move |context| {
-                done_tx.send(context).unwrap();
-                Ok(())
-            })
-            .unwrap();
-        let context = done_rx
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap();
-        let mut foreign = FrontendWorkerRegistry::default();
-        foreign.start(id.0, kind, 1, |_| Ok(())).unwrap();
-        // 別RegistryでID/kind/世代がすべて同じでも、同じcontext資源ではない。
-        assert!(!foreign.owns_frontend_worker_context(&context));
-        assert!(foreign.has_frontend_cleanup_obligations(id, None));
-        assert!(matches!(
-            foreign
-                .request_stop_for_join(id.0, kind, FrontendWorkerCancelReason::FrontendClosing)
-                .complete(),
-            FrontendWorkerStopOutcome::Completed {
-                cleanup_result: Ok(()),
-                ..
-            }
-        ));
-        assert!(registry.has_frontend_cleanup_obligations(id, None));
-        assert!(registry.owns_frontend_worker_context(&context));
-        // 未受理または物理回収失敗では、同じslotでも証跡を保持しない。
-        for (cleanup, accepted) in [(true, false), (false, true), (false, false)] {
-            context
-                .accept_terminal(cleanup, || Ok(((), accepted)))
-                .unwrap();
-            assert!(registry.has_frontend_cleanup_obligations(id, None));
-        }
-        context.accept_terminal(true, || Ok(((), true))).unwrap();
-        assert!(!registry.has_frontend_cleanup_obligations(id, None));
-
-        let ticket =
-            registry.request_stop_for_join(id.0, kind, FrontendWorkerCancelReason::FrontendClosing);
-        assert!(!registry.owns_frontend_worker_context(&context));
-        assert!(registry.has_frontend_cleanup_obligations(id, Some(1)));
-        assert!(matches!(
-            ticket.complete(),
-            FrontendWorkerStopOutcome::Completed {
-                cleanup_result: Ok(()),
-                ..
-            }
-        ));
-        assert!(!registry.has_frontend_cleanup_obligations(id, None));
-
-        registry.start(id.0, kind, 2, |_| Ok(())).unwrap();
-        assert!(!registry.owns_frontend_worker_context(&context));
-        assert!(registry.has_frontend_cleanup_obligations(id, Some(1)));
-        assert!(registry.has_frontend_cleanup_obligations(id, None));
-        assert!(matches!(
-            registry
-                .request_stop_for_join(id.0, kind, FrontendWorkerCancelReason::FrontendClosing)
-                .complete(),
-            FrontendWorkerStopOutcome::Completed {
-                cleanup_result: Ok(()),
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn pending_and_failed_terminal_do_not_accept_physical_cleanup() {
+    fn physical_cleanup_evidence_is_only_published_from_completed_worker() {
         use std::sync::mpsc;
         use std::time::Duration;
-        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
-            let mut registry = FrontendWorkerRegistry::default();
-            let id = FrontendRuntimeId(1);
-            let (context_tx, context_rx) = mpsc::channel();
-            let (finish_tx, finish_rx) = mpsc::channel();
-            let failure = HalError::Unsupported("injected physical cleanup failure");
-            let worker_failure = failure.clone();
-            registry
-                .start(id.0, kind, 1, move |context| {
-                    context_tx.send(context).unwrap();
-                    finish_rx.recv().unwrap();
-                    Err(worker_failure)
-                })
-                .unwrap();
-            let context = context_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            assert!(registry.owns_frontend_worker_context(&context));
-            assert!(registry.has_frontend_cleanup_obligations(id, None));
-            assert_eq!(
-                context.accept_terminal::<()>(true, || Err(failure.clone())),
-                Err(failure.clone())
-            );
-            for (cleanup, accepted) in [(true, false), (false, true), (false, false)] {
-                context
-                    .accept_terminal(cleanup, || Ok(((), accepted)))
-                    .unwrap();
-                assert!(registry.has_frontend_cleanup_obligations(id, None));
+        // 実worker本体の完了後、TLS破棄を保留してslotがまだ稼働中の状態を確保する。
+        struct Teardown(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl Drop for Teardown {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                self.1.recv().unwrap();
             }
-            finish_tx.send(()).unwrap();
-            assert!(matches!(
-                registry.request_stop_for_join(id.0, kind, FrontendWorkerCancelReason::FrontendClosing).complete(),
-                FrontendWorkerStopOutcome::Completed { cleanup_result: Err(error), .. } if error == failure
-            ));
+        }
+        thread_local! {
+            static TEARDOWN: std::cell::RefCell<Option<Teardown>> = const { std::cell::RefCell::new(None) };
+        }
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for accepted in [false, true] {
+                for cleanup_succeeded in [false, true] {
+                    let mut registry = FrontendWorkerRegistry::default();
+                    let id = FrontendRuntimeId(1);
+                    let (context_tx, context_rx) = mpsc::channel();
+                    let (finish_tx, finish_rx) = mpsc::channel();
+                    let (entered_tx, entered_rx) = mpsc::channel();
+                    let (release_tx, release_rx) = mpsc::channel();
+                    let failure = HalError::Unsupported("injected physical cleanup failure");
+                    let worker_failure = failure.clone();
+                    registry
+                        .start(id.0, kind, 1, move |context| {
+                            context_tx.send(context.clone()).unwrap();
+                            finish_rx.recv().unwrap();
+                            TEARDOWN.with(|slot| {
+                                *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx))
+                            });
+                            let mut completion =
+                                FrontendWorkerCompletion::from(if cleanup_succeeded {
+                                    Ok(())
+                                } else {
+                                    Err(worker_failure)
+                                });
+                            completion.terminal_accepted = accepted;
+                            completion
+                        })
+                        .unwrap();
+                    let context = context_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert!(registry.owns_frontend_worker_context(&context));
+                    assert!(registry.has_frontend_cleanup_obligations(id, None));
+                    let mut foreign = FrontendWorkerRegistry::default();
+                    foreign.start(id.0, kind, 1, |_| Ok(())).unwrap();
+                    assert!(!foreign.owns_frontend_worker_context(&context));
+                    assert!(foreign.has_frontend_cleanup_obligations(id, None));
+                    assert!(matches!(
+                        foreign
+                            .request_stop_for_join(
+                                id.0,
+                                kind,
+                                FrontendWorkerCancelReason::FrontendClosing
+                            )
+                            .complete(),
+                        FrontendWorkerStopOutcome::Completed {
+                            cleanup_result: Ok(()),
+                            ..
+                        }
+                    ));
+                    finish_tx.send(()).unwrap();
+                    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert_eq!(
+                        registry.has_frontend_cleanup_obligations(id, None),
+                        !(accepted && cleanup_succeeded)
+                    );
+                    assert!(registry.has_uncollected_frontend_cleanup(id, None));
+                    let ticket = registry.request_stop_for_join(
+                        id.0,
+                        kind,
+                        FrontendWorkerCancelReason::FrontendClosing,
+                    );
+                    assert!(!registry.owns_frontend_worker_context(&context));
+                    assert!(registry.has_frontend_cleanup_obligations(id, Some(1)));
+                    release_tx.send(()).unwrap();
+                    let expected = if cleanup_succeeded {
+                        Ok(())
+                    } else {
+                        Err(failure)
+                    };
+                    assert!(
+                        matches!(ticket.complete(), FrontendWorkerStopOutcome::Completed { cleanup_result, .. } if cleanup_result == expected)
+                    );
+                    // 失敗義務は旧世代の証跡で上書きしない。成功なら後続slotへも継承しない。
+                    assert_eq!(
+                        registry.has_frontend_cleanup_obligations(id, None),
+                        !cleanup_succeeded
+                    );
+                    if cleanup_succeeded {
+                        registry.start(id.0, kind, 2, |_| Ok(())).unwrap();
+                        assert!(!registry.owns_frontend_worker_context(&context));
+                        assert!(registry.has_frontend_cleanup_obligations(id, Some(1)));
+                        assert!(registry.has_frontend_cleanup_obligations(id, None));
+                        assert!(matches!(
+                            registry
+                                .request_stop_for_join(
+                                    id.0,
+                                    kind,
+                                    FrontendWorkerCancelReason::FrontendClosing
+                                )
+                                .complete(),
+                            FrontendWorkerStopOutcome::Completed {
+                                cleanup_result: Ok(()),
+                                ..
+                            }
+                        ));
+                    }
+                }
+            }
         }
     }
 

@@ -546,7 +546,6 @@ impl FrontendTuneScanTxn {
             ));
         }
         let frontend_id = FrontendRuntimeId(event.frontend_id());
-        let cleanup_succeeded = event.cleanup_succeeded;
         let (acceptance, pending_release) = {
             let mut guard = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
@@ -560,12 +559,7 @@ impl FrontendTuneScanTxn {
             {
                 return Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale);
             }
-            worker_context.accept_terminal(cleanup_succeeded, || {
-                let accepted = Self::accept_worker_terminal_locked(&mut guard, event)?;
-                let current_terminal =
-                    accepted.0 == FrontendWorkerTerminalEventAcceptance::Accepted;
-                Ok((accepted, current_terminal))
-            })?
+            Self::accept_worker_terminal_locked(&mut guard, event)?
         };
         Ok(Self::finish_worker_terminal_power_release(
             runtime,
@@ -3326,6 +3320,7 @@ mod fixed_power_begin_tests {
                 let old_error = error.clone();
                 start_frontend_worker_fixture(&mut runtime, frontend_id.0, kind, 0, move |_| {
                     FrontendWorkerCompletion {
+                        terminal_accepted: false,
                         result: Ok(()),
                         cleanup_result: if cleanup_failed {
                             Err(old_error)

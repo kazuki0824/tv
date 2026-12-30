@@ -166,6 +166,11 @@ fn finish_frontend_worker_execution(
     );
     let terminal_diagnostic_receipt = event.terminal_diagnostic_receipt();
     let acceptance = FrontendTuneScanTxn::accept_worker_terminal_with_context(runtime, event, ctx);
+    let terminal_accepted = matches!(
+        &acceptance,
+        Ok(FrontendWorkerTerminalEventAcceptance::Accepted
+            | FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(_))
+    );
     let cleanup_result = match (cleanup_proof, &acceptance) {
         (result, Ok(_)) => result,
         (Ok(()), Err(error)) => Err(error.clone()),
@@ -191,6 +196,7 @@ fn finish_frontend_worker_execution(
     FrontendWorkerCompletion {
         result,
         cleanup_result,
+        terminal_accepted,
         terminal_diagnostic_receipt,
     }
 }
@@ -2406,6 +2412,7 @@ fn frontend_worker_body_completion(
     FrontendWorkerCompletion {
         result,
         cleanup_result,
+        terminal_accepted: false,
         terminal_diagnostic_receipt: Arc::default(),
     }
 }
@@ -9669,6 +9676,7 @@ mod scan_contract_tests {
                         started_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
                         FrontendWorkerCompletion {
+                            terminal_accepted: false,
                             result: Ok(()),
                             cleanup_result: if cleanup_failed {
                                 Err(HalError::Unsupported("injected worker cleanup failure"))
@@ -13899,6 +13907,7 @@ mod scan_contract_tests {
                         started_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
                         FrontendWorkerCompletion {
+                            terminal_accepted: false,
                             result: Ok(()),
                             cleanup_result: if cleanup_failed {
                                 Err(HalError::Unsupported("old worker cleanup failed"))

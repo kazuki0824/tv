@@ -1002,8 +1002,10 @@ mod tests {
                             let acceptance =
                                 FrontendTuneScanTxn::accept_worker_terminal(&worker_runtime, event)
                                     .unwrap();
+                            let terminal_accepted = matches!(&acceptance, FrontendWorkerTerminalEventAcceptance::Accepted | FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(_));
                             accepted_tx.send(acceptance).unwrap();
                             FrontendWorkerCompletion {
+                                terminal_accepted,
                                 result: Err(error),
                                 terminal_diagnostic_receipt,
                                 cleanup_result: if cleanup_fail {
@@ -1522,6 +1524,7 @@ mod tests {
                     cancel_seen_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     maleicacid_tuner_hal2_device::FrontendWorkerCompletion {
+                        terminal_accepted: false,
                         terminal_diagnostic_receipt: Arc::default(),
                         result: if fail {
                             Err(HalError::Unsupported("worker operation failure"))

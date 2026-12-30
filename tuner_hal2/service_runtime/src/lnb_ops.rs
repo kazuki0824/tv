@@ -2418,6 +2418,21 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
 
+        struct Teardown(
+            mpsc::Sender<Option<FrontendWorkerTerminalEventAcceptance>>,
+            Option<FrontendWorkerTerminalEventAcceptance>,
+            mpsc::Receiver<()>,
+        );
+        impl Drop for Teardown {
+            fn drop(&mut self) {
+                self.0.send(self.1.take()).unwrap();
+                self.2.recv().unwrap();
+            }
+        }
+        thread_local! {
+            static TEARDOWN: std::cell::RefCell<Option<Teardown>> = const { std::cell::RefCell::new(None) };
+        }
+
         for profile in [
             LnbRegistryProfile::EarthPt1FixedLnb,
             LnbRegistryProfile::Px4Device15VOnly,
@@ -2486,14 +2501,28 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             )
                             .unwrap()
                         });
-                        accepted.send(acceptance).unwrap();
-                        // slotを回収せず、物理回収の受付だけが保持される状態にする。
-                        waiting.recv().unwrap();
-                        if cleanup == Some(false) {
-                            Err(HalError::Unsupported("injected scan cleanup failure"))
+                        let mut completion =
+                            maleicacid_tuner_hal2_device::FrontendWorkerCompletion::from(
+                                if cleanup == Some(false) {
+                                    Err(HalError::Unsupported("injected scan cleanup failure"))
+                                } else {
+                                    Ok(())
+                                },
+                            );
+                        completion.terminal_accepted = matches!(
+                            acceptance,
+                            Some(FrontendWorkerTerminalEventAcceptance::Accepted)
+                        );
+                        if cleanup.is_some() {
+                            // 本体の実終端結果を返した後、TLS破棄だけを保留する。
+                            TEARDOWN.with(|slot| {
+                                *slot.borrow_mut() = Some(Teardown(accepted, acceptance, waiting))
+                            });
                         } else {
-                            Ok(())
+                            accepted.send(acceptance).unwrap();
+                            waiting.recv().unwrap();
                         }
+                        completion
                     },
                 )
                 .unwrap();
