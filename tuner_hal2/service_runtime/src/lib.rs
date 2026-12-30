@@ -1014,34 +1014,34 @@ mod tests {
                             )
                             .unwrap();
                     }
-                    start_frontend_worker_fixture(
+                    start_frontend_worker_terminal_fixture(
                         &mut guard,
                         1_000_000,
                         kind,
                         generation,
-                        move |_ctx| {
-                            let error = HalError::Unsupported("worker operation failure");
-                            let event = FrontendWorkerTerminalEvent::new(
-                                1_000_000,
-                                generation,
-                                kind,
-                                WorkerTerminalResult::RuntimeFailure(error.clone()),
-                                !cleanup_fail,
+                        move |_| FrontendWorkerCompletion {
+                            result: Err(HalError::Unsupported("worker operation failure")),
+                            terminal_diagnostic_receipt: Arc::default(),
+                            cleanup_result: if cleanup_fail {
+                                Err(HalError::Unsupported("worker cleanup failure"))
+                            } else {
+                                Ok(())
+                            },
+                        },
+                        move |terminal, completion| {
+                            let event = FrontendWorkerTerminalEvent::from_worker_completion(
+                                &terminal,
+                                &completion,
                             );
-                            let terminal_diagnostic_receipt = event.terminal_diagnostic_receipt();
                             let acceptance =
-                                FrontendTuneScanTxn::accept_worker_terminal(&worker_runtime, event)
-                                    .unwrap();
+                                FrontendTuneScanTxn::accept_worker_terminal_from_worker(
+                                    &worker_runtime,
+                                    event,
+                                    &terminal,
+                                )
+                                .unwrap();
                             accepted_tx.send(acceptance).unwrap();
-                            FrontendWorkerCompletion {
-                                result: Err(error),
-                                terminal_diagnostic_receipt,
-                                cleanup_result: if cleanup_fail {
-                                    Err(HalError::Unsupported("worker cleanup failure"))
-                                } else {
-                                    Ok(())
-                                },
-                            }
+                            completion
                         },
                     )
                     .unwrap();

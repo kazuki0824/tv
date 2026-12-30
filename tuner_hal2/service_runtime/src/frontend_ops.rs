@@ -112,11 +112,6 @@ impl FrontendWorkerTerminalEvent {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn terminal_diagnostic_receipt(&self) -> std::sync::Arc<std::sync::OnceLock<()>> {
-        std::sync::Arc::clone(&self.terminal_diagnostic_receipt)
-    }
-
     pub(crate) fn claim_terminal_diagnostic(&self) -> bool {
         self.terminal_diagnostic_receipt.set(()).is_ok()
     }
@@ -2154,12 +2149,13 @@ mod fixed_power_begin_tests {
                             },
                         )
                         .unwrap();
-                        let (before, lease, diagnostic_count) = {
+                        let (before, lease, diagnostic_count, worker_diagnostics) = {
                             let guard = target.lock().unwrap();
                             (
                                 guard.query().frontend_runtime_snapshot(id.0).unwrap(),
                                 guard.registry().fixed_power_lease_identity(id).unwrap(),
                                 guard.startup_diagnostic_snapshot().records().len(),
+                                guard.frontend_worker_cleanup_diagnostics().unwrap(),
                             )
                         };
                         let assert_unchanged = || {
@@ -2176,6 +2172,13 @@ mod fixed_power_begin_tests {
                             assert_eq!(
                                 guard.startup_diagnostic_snapshot().records().len(),
                                 diagnostic_count
+                            );
+                            let after = guard.frontend_worker_cleanup_diagnostics().unwrap();
+                            assert_eq!(after.records().len(), worker_diagnostics.records().len());
+                            assert_eq!(after.dropped_count(), worker_diagnostics.dropped_count());
+                            assert_eq!(
+                                after.record_failure_count(),
+                                worker_diagnostics.record_failure_count()
                             );
                         };
                         for (operation_failed, cleanup_failed) in
