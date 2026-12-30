@@ -938,7 +938,13 @@ mod tests {
             primary.clone(),
         )
         .unwrap_err();
-        assert_eq!(error, primary);
+        assert_eq!(error.primary_error(), &primary);
+        assert_eq!(
+            error.cleanup_error(),
+            Some(&HalError::ServiceRuntimeLockPoisoned {
+                operation: "filter callback失敗",
+            })
+        );
         let snapshot = context
             .filter_callback_delivery_diagnostic_snapshot()
             .unwrap();
@@ -949,7 +955,7 @@ mod tests {
         );
         assert_eq!(snapshot.records()[0].object_id, handle.object_id());
         assert_eq!(snapshot.records()[0].generation, handle.generation());
-        assert_eq!(snapshot.records()[0].error, primary);
+        assert_eq!(snapshot.records()[0].error, error);
         assert!(runtime.is_poisoned());
     }
 

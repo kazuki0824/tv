@@ -9,7 +9,7 @@ use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::{
 use binder::Strong;
 use maleicacid_tuner_hal2_binder_adapter::{AidlObjectGeneration, AidlObjectId};
 use maleicacid_tuner_hal2_common::{
-    compose_primary_cleanup_failure, HalError, HalErrorDetail, HalInternalKind,
+    compose_primary_cleanup_failure, fail_after_cleanup, HalError, HalErrorDetail, HalInternalKind,
 };
 use maleicacid_tuner_hal2_demux::DvrStatusEvent;
 use maleicacid_tuner_hal2_service_runtime::{
@@ -351,7 +351,14 @@ fn wake_and_dispatch_playback_filter_events(
 ) -> Result<(), HalError> {
     let wake_result = wake();
     let _recorded_delivery_failure = dispatch();
-    consume_result.and(wake_result)
+    match consume_result {
+        Ok(()) => wake_result,
+        Err(primary) => fail_after_cleanup(
+            "Playback consume failed and Filter wake failed",
+            primary,
+            wake_result,
+        ),
+    }
 }
 
 fn consume_playback_dvr_once(
@@ -3471,67 +3478,60 @@ pub(crate) mod tests {
 #[cfg(test)]
 mod playback_filter_delivery_tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::RefCell;
 
     #[test]
-    fn wake_failure_does_not_skip_immediate_filter_delivery() {
-        let dispatched = Cell::new(false);
-        let wake_error =
-            HalError::internal(HalInternalKind::InvariantViolation, "Filter起床失敗を注入");
-        let result = wake_and_dispatch_playback_filter_events(
-            Ok(()),
-            || Err(wake_error.clone()),
-            || {
-                dispatched.set(true);
-                Ok(())
-            },
-        );
-        assert!(dispatched.get());
-        assert_eq!(result, Err(wake_error));
-    }
-
-    #[test]
-    fn playback_consume_failure_still_wakes_and_dispatches_committed_events() {
-        let woke = Cell::new(false);
-        let dispatched = Cell::new(false);
+    fn playback_filter_delivery_attempts_wake_and_dispatch_and_preserves_both_errors() {
         let consume_error = HalError::internal(
             HalInternalKind::InvariantViolation,
             "Playback consume failed after Filter commit",
         );
-        let result = wake_and_dispatch_playback_filter_events(
-            Err(consume_error.clone()),
-            || {
-                woke.set(true);
-                Err(HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "Filter wake failed",
-                ))
-            },
-            || {
-                assert!(woke.get());
-                dispatched.set(true);
-                Ok(())
-            },
+        let wake_error =
+            HalError::internal(HalInternalKind::InvariantViolation, "Filter wake failed");
+        let delivery_error = HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "Filter配送側で診断済みの失敗",
         );
-        assert!(dispatched.get());
-        assert_eq!(result, Err(consume_error));
-    }
-
-    #[test]
-    fn recorded_callback_failure_does_not_abort_playback_notification_loop() {
-        let dispatched = Cell::new(false);
-        let result = wake_and_dispatch_playback_filter_events(
-            Ok(()),
-            || Ok(()),
-            || {
-                dispatched.set(true);
-                Err(HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "Filter配送側で診断済みの失敗",
-                ))
-            },
-        );
-        assert!(dispatched.get());
-        assert!(result.is_ok());
+        for consume_failed in [false, true] {
+            for wake_failed in [false, true] {
+                for dispatch_failed in [false, true] {
+                    let calls = RefCell::new(Vec::new());
+                    let result = wake_and_dispatch_playback_filter_events(
+                        if consume_failed {
+                            Err(consume_error.clone())
+                        } else {
+                            Ok(())
+                        },
+                        || {
+                            calls.borrow_mut().push("wake");
+                            if wake_failed {
+                                Err(wake_error.clone())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        || {
+                            calls.borrow_mut().push("dispatch");
+                            if dispatch_failed {
+                                Err(delivery_error.clone())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    );
+                    assert_eq!(*calls.borrow(), ["wake", "dispatch"]);
+                    match (consume_failed, wake_failed) {
+                        (true, true) => {
+                            let error = result.unwrap_err();
+                            assert_eq!(error.primary_error(), &consume_error);
+                            assert_eq!(error.cleanup_error(), Some(&wake_error));
+                        }
+                        (true, false) => assert_eq!(result, Err(consume_error.clone())),
+                        (false, true) => assert_eq!(result, Err(wake_error.clone())),
+                        (false, false) => assert_eq!(result, Ok(())),
+                    }
+                }
+            }
+        }
     }
 }
