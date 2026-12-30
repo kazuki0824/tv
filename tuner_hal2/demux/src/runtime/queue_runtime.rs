@@ -655,6 +655,16 @@ impl QueueRuntime {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn poison_dvr_epoch_for_test(&self) {
+        let protocol = self.dvr_epoch.as_ref().unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = protocol.state.lock().unwrap();
+            panic!("DVR queue epochを汚染");
+        }))
+        .is_err());
+    }
+
     pub(super) fn rollback_dvr_position(
         &self,
     ) -> Result<DvrRollbackQueuePosition, QueueRuntimeError> {

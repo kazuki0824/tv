@@ -4011,25 +4011,32 @@ impl DemuxRuntime {
         let availability = queue
             .availability_snapshot()
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
+        // 対象DVRの復元票がある場合は、statusを消費する前にqueueの生存位置を確認する。
+        // lock障害で受付票へ反映できないstatusを先に消費してはならない。
+        let rollback_position = self
+            .rollback_snapshots
+            .values()
+            .any(|entry| entry.dvr_positions.contains_key(&dvr_id))
+            .then(|| queue.rollback_dvr_position())
+            .transpose()
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
         let Some(observation) = dvr
             .observe_status_for_snapshot(availability.readable_bytes, availability.writable_bytes)
         else {
             return Ok(None);
         };
-        // 復元票が存在する間だけ受付事実を反映する。configureで消去される現行値を
-        // 復元時に比較しても、受付済みか未観測かは識別できない。
-        if !self.rollback_snapshots.is_empty() {
-            if let Ok(position) = queue.rollback_dvr_position() {
-                for entry in self.rollback_snapshots.values() {
-                    if let (Some(saved), Some(saved_position)) = (
-                        entry.snapshot.dvrs.get(&dvr_id),
-                        entry.dvr_positions.get(&dvr_id),
-                    ) {
-                        if saved_position.same_queue_epoch(&position)
-                            && !saved.retain_status_observation_for_rollback(dvr, &observation)
-                        {
-                            entry.incompatible_dvr_status.set(Some(dvr_id));
-                        }
+        // configureで消去される現行値を復元時に比較しても、受付済みか未観測かは識別できない。
+        if let Some(position) = rollback_position {
+            for entry in self.rollback_snapshots.values() {
+                if let (Some(saved), Some(saved_position)) = (
+                    entry.snapshot.dvrs.get(&dvr_id),
+                    entry.dvr_positions.get(&dvr_id),
+                ) {
+                    if saved_position.same_queue_epoch(&position)
+                        && entry.incompatible_dvr_status.get().is_none()
+                        && !saved.retain_status_observation_for_rollback(dvr, &observation)
+                    {
+                        entry.incompatible_dvr_status.set(Some(dvr_id));
                     }
                 }
             }
@@ -7713,5 +7720,107 @@ mod undelivered_av_tests {
             demux.filter_av_active_allocation_count_for_test(19),
             Some(0)
         );
+    }
+}
+
+#[cfg(test)]
+mod dvr_rollback_status_tests {
+    use super::*;
+
+    fn open_dvr(demux: &mut DemuxRuntime, id: i32, kind: DvrKind) {
+        demux
+            .register_dvr(DemuxRuntime::open_dvr_runtime(id, 1, kind, 188, true))
+            .unwrap();
+        demux.configure_dvr_runtime(id).unwrap();
+        demux
+            .dvr_mut(id)
+            .unwrap()
+            .configure_settings(0b1111, 47, 141, DvrDataFormat::Ts, 188);
+    }
+
+    #[test]
+    fn dvr_rollback_status_checks_epoch_before_consuming_notification() {
+        for kind in [DvrKind::Record, DvrKind::Playback] {
+            for scenario in 0..3 {
+                let mut demux = DemuxRuntime::new(1, 1);
+                open_dvr(&mut demux, 36, kind);
+                if scenario != 2 {
+                    open_dvr(&mut demux, 37, kind);
+                }
+                let _token = (scenario != 0).then(|| {
+                    demux
+                        .rollback_token_from_typed_request(
+                            DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                        )
+                        .unwrap()
+                });
+                if scenario == 2 {
+                    open_dvr(&mut demux, 37, kind);
+                }
+                if kind == DvrKind::Record {
+                    demux.dvr_mut(37).unwrap().mark_pending_data_ready();
+                }
+                let before = demux.dvr_snapshot(37).unwrap();
+                demux
+                    .dvr_queue_runtimes
+                    .get(&37)
+                    .unwrap()
+                    .poison_dvr_epoch_for_test();
+                let status = demux.dvr_status_event(37);
+                if scenario == 1 {
+                    let err = status.unwrap_err();
+                    assert_eq!(err.id, Some(37));
+                    assert!(matches!(
+                        err.kind,
+                        DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(QueueRuntimeError {
+                            kind: QueueRuntimeErrorKind::EpochLockPoisoned(_),
+                            ..
+                        })
+                    ));
+                    assert_eq!(demux.dvr_snapshot(37).unwrap(), before);
+                } else {
+                    // 復元票なし、または別DVRの票だけなら従来のstatus受付と同じ。
+                    assert_eq!(
+                        status.unwrap(),
+                        Some(if kind == DvrKind::Record {
+                            DvrStatusEvent::RecordDataReady
+                        } else {
+                            DvrStatusEvent::PlaybackSpaceAlmostEmpty
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dvr_rollback_status_preserves_first_incompatible_dvr() {
+        let mut demux = DemuxRuntime::new(1, 1);
+        for id in [36, 37] {
+            open_dvr(&mut demux, id, DvrKind::Playback);
+        }
+        let token = demux
+            .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
+            .unwrap();
+        for id in [37, 36] {
+            demux
+                .dvr_mut(id)
+                .unwrap()
+                .configure_settings(0, 47, 141, DvrDataFormat::Ts, 188);
+            assert_eq!(demux.dvr_status_event(id).unwrap(), None);
+        }
+        let newer = demux
+            .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
+            .unwrap();
+        let err = demux
+            .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+            .unwrap_err()
+            .into_issuer_failure();
+        assert_eq!(err.kind, DemuxRuntimeErrorKind::InvalidState);
+        assert_eq!(err.id, Some(37));
+        // 別の復元票は古い票の不適合によって失われない。
+        demux
+            .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(newer))
+            .unwrap();
     }
 }
