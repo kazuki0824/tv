@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use maleicacid_tuner_hal2_common::{
-    FrontendRuntimeId, FrontendTuneRequest, HalError, HalInternalKind,
+    compose_primary_cleanup_failure, FrontendRuntimeId, FrontendTuneRequest, HalError,
+    HalInternalKind,
 };
 use maleicacid_tuner_hal2_common::{PoisonTrackedMutex, RuntimeLockKind};
 use maleicacid_tuner_hal2_control_core::{
@@ -727,8 +728,33 @@ impl FrontendWorkerTerminal<'_> {
         &self.completion
     }
 
-    pub fn into_completion(self) -> FrontendWorkerCompletion {
-        self.completion
+    // 終端受付は実worker結果を変更できず、失敗だけを追加できる。
+    // 回収結果と診断票のすり替えを防ぎ、同じ結果をjoin/reaperへ渡す。
+    pub fn record_terminal_acceptance_failure(&mut self, error: HalError) {
+        self.completion.cleanup_result = Err(
+            match std::mem::replace(&mut self.completion.cleanup_result, Ok(())) {
+                Ok(()) => error.clone(),
+                Err(primary) => compose_primary_cleanup_failure(
+                    "frontend worker cleanup and terminal acceptance both failed",
+                    primary,
+                    error.clone(),
+                ),
+            },
+        );
+        self.record_fixed_power_release_failure(error);
+    }
+
+    pub fn record_fixed_power_release_failure(&mut self, error: HalError) {
+        self.completion.result = Err(
+            match std::mem::replace(&mut self.completion.result, Ok(())) {
+                Ok(()) => error,
+                Err(primary) => compose_primary_cleanup_failure(
+                    "frontend worker failure and terminal acceptance both failed",
+                    primary,
+                    error,
+                ),
+            },
+        );
     }
 
     /// serviceが現行終端を受理した状態ロック内でのみ呼ぶ。
@@ -1125,7 +1151,7 @@ impl FrontendWorkerRegistry {
     where
         F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
         R: Into<FrontendWorkerCompletion>,
-        G: FnOnce(FrontendWorkerTerminal<'_>) -> FrontendWorkerCompletion + Send + 'static,
+        G: FnOnce(&mut FrontendWorkerTerminal<'_>) + Send + 'static,
     {
         let key = FrontendWorkerKey { frontend_id, kind };
         if let Some(slot) = self.slots.get(&key) {
@@ -1160,12 +1186,13 @@ impl FrontendWorkerRegistry {
             };
             let completion = job(context.clone()).into();
             // 本体が実際の後片付け結果を返した後だけ、正規終端受付専用の証跡を発行する。
-            let terminal = FrontendWorkerTerminal {
+            let mut terminal = FrontendWorkerTerminal {
                 context: &context,
                 physical_cleanup_accepted: &worker_cleanup_accepted,
                 completion,
             };
-            let completion = finish(terminal);
+            finish(&mut terminal);
+            let completion = terminal.completion;
             let result = &completion.result;
             worker_stop_phase.store(FrontendStopPhase::TerminalHandoff as u8, Ordering::Release);
             eprintln!("frontend stop phase=terminal_handoff frontend_id={frontend_id} kind={kind:?} generation={generation} result={result:?}");
@@ -1284,9 +1311,7 @@ impl FrontendWorkerRegistry {
             self.slots.remove(&key);
         }
 
-        self.start_after_cleanup_gate(frontend_id, kind, generation, job, |terminal| {
-            terminal.into_completion()
-        })
+        self.start_after_cleanup_gate(frontend_id, kind, generation, job, |_| {})
     }
 
     pub fn start_with_prepared_submit<F, R, G>(
@@ -1298,7 +1323,7 @@ impl FrontendWorkerRegistry {
     where
         F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> R + Send + 'static,
         R: Into<FrontendWorkerCompletion>,
-        G: FnOnce(FrontendWorkerTerminal<'_>) -> FrontendWorkerCompletion + Send + 'static,
+        G: FnOnce(&mut FrontendWorkerTerminal<'_>) + Send + 'static,
     {
         let FrontendWorkerStopTicketKind::Retained {
             frontend_id,
@@ -1785,7 +1810,7 @@ mod tests {
                     assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
                     Ok(())
                 },
-                |terminal| terminal.into_completion(),
+                |_| {},
             )
             .unwrap();
         assert_eq!(started_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
@@ -1822,11 +1847,7 @@ mod tests {
         assert_eq!(*generation, 1);
 
         assert!(matches!(
-            registry.start_with_prepared_submit(
-                ticket,
-                |_, _| Ok(()),
-                |terminal| terminal.into_completion()
-            ),
+            registry.start_with_prepared_submit(ticket, |_, _| Ok(()), |_| {}),
             Err(FrontendWorkerStartError::AlreadyRunning { generation: 1, .. })
         ));
 
@@ -1881,11 +1902,7 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan_generation(2), None)
             .unwrap();
         assert!(matches!(
-            registry.start_with_prepared_submit(
-                ticket,
-                |_, _| Ok(()),
-                |terminal| terminal.into_completion()
-            ),
+            registry.start_with_prepared_submit(ticket, |_, _| Ok(()), |_| {}),
             Err(FrontendWorkerStartError::AlreadyRunning { generation: 1, .. })
         ));
 
@@ -2314,7 +2331,6 @@ mod tests {
                                 if accepted {
                                     terminal.accept_physical_cleanup();
                                 }
-                                terminal.into_completion()
                             },
                         )
                         .unwrap();

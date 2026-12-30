@@ -200,14 +200,7 @@ mod tests {
         F: FnOnce(maleicacid_tuner_hal2_device::FrontendWorkerContext) -> R + Send + 'static,
         R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
     {
-        start_frontend_worker_terminal_fixture(
-            runtime,
-            frontend_id,
-            kind,
-            generation,
-            job,
-            |terminal| terminal.into_completion(),
-        )
+        start_frontend_worker_terminal_fixture(runtime, frontend_id, kind, generation, job, |_| {})
     }
 
     pub(crate) fn start_frontend_worker_terminal_fixture<F, R, G>(
@@ -221,11 +214,7 @@ mod tests {
     where
         F: FnOnce(maleicacid_tuner_hal2_device::FrontendWorkerContext) -> R + Send + 'static,
         R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
-        G: FnOnce(
-                maleicacid_tuner_hal2_device::FrontendWorkerTerminal<'_>,
-            ) -> maleicacid_tuner_hal2_device::FrontendWorkerCompletion
-            + Send
-            + 'static,
+        G: FnOnce(&mut maleicacid_tuner_hal2_device::FrontendWorkerTerminal<'_>) + Send + 'static,
     {
         let entry = runtime
             .registry()
@@ -1035,7 +1024,6 @@ mod tests {
                                 )
                                 .unwrap();
                             accepted_tx.send(acceptance).unwrap();
-                            terminal.into_completion()
                         },
                     )
                     .unwrap();

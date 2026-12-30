@@ -2121,7 +2121,6 @@ mod fixed_power_begin_tests {
                                     .unwrap();
                                 accepted_tx.send(accepted).unwrap();
                                 resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                                terminal.into_completion()
                             },
                         )
                         .unwrap();
@@ -2242,7 +2241,6 @@ mod fixed_power_begin_tests {
                                         .unwrap(),
                                     )
                                     .unwrap();
-                                terminal.into_completion()
                             },
                         )
                         .unwrap();
@@ -2296,8 +2294,7 @@ mod fixed_power_begin_tests {
                                 move |terminal| {
                                     foreign_tx.send(FrontendTuneScanTxn::accept_worker_terminal_from_worker(
                                         &terminal_target, &terminal).unwrap()).unwrap();
-                                    terminal.into_completion()
-                                },
+                                    },
                             ).unwrap();
                             assert_eq!(
                                 foreign_rx.recv_timeout(Duration::from_secs(2)).unwrap(),

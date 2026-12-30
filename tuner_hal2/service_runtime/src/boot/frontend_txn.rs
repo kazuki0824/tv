@@ -1033,11 +1033,7 @@ impl<'a> FrontendTxn<'a> {
     where
         F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> R + Send + 'static,
         R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
-        G: FnOnce(
-                FrontendWorkerTerminal<'_>,
-            ) -> maleicacid_tuner_hal2_device::FrontendWorkerCompletion
-            + Send
-            + 'static,
+        G: FnOnce(&mut FrontendWorkerTerminal<'_>) + Send + 'static,
     {
         self.runtime
             .frontend_workers

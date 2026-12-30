@@ -159,40 +159,14 @@ fn frontend_worker_execution_result(
 
 fn finish_frontend_worker_execution(
     runtime: &SharedRuntime,
-    terminal: FrontendWorkerTerminal<'_>,
-) -> FrontendWorkerCompletion {
-    let acceptance = FrontendTuneScanTxn::accept_worker_terminal_from_worker(runtime, &terminal);
-    let FrontendWorkerCompletion {
-        result,
-        cleanup_result: cleanup_proof,
-        terminal_diagnostic_receipt,
-    } = terminal.into_completion();
-    let cleanup_result = match (cleanup_proof, &acceptance) {
-        (result, Ok(_)) => result,
-        (Ok(()), Err(error)) => Err(error.clone()),
-        (Err(primary), Err(cleanup)) => Err(compose_primary_cleanup_failure(
-            "frontend worker cleanup and terminal acceptance both failed",
-            primary,
-            cleanup.clone(),
-        )),
-    };
-    let acceptance = acceptance.and_then(|accepted| match accepted {
-        FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(error) => Err(error),
-        _ => Ok(accepted),
-    });
-    let result = match (result, acceptance) {
-        (Ok(()), Ok(_)) => Ok(()),
-        (Err(error), Ok(_)) | (Ok(()), Err(error)) => Err(error),
-        (Err(primary), Err(cleanup)) => Err(compose_primary_cleanup_failure(
-            "frontend worker failure and terminal acceptance both failed",
-            primary,
-            cleanup,
-        )),
-    };
-    FrontendWorkerCompletion {
-        result,
-        cleanup_result,
-        terminal_diagnostic_receipt,
+    terminal: &mut FrontendWorkerTerminal<'_>,
+) {
+    match FrontendTuneScanTxn::accept_worker_terminal_from_worker(runtime, terminal) {
+        Err(error) => terminal.record_terminal_acceptance_failure(error),
+        Ok(FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(error)) => {
+            terminal.record_fixed_power_release_failure(error);
+        }
+        Ok(_) => {}
     }
 }
 
@@ -3481,14 +3455,7 @@ where
     F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
     R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
 {
-    start_registry_worker_terminal_fixture(
-        registry,
-        frontend_id,
-        kind,
-        generation,
-        job,
-        |terminal| terminal.into_completion(),
-    )
+    start_registry_worker_terminal_fixture(registry, frontend_id, kind, generation, job, |_| {})
 }
 
 #[cfg(test)]
@@ -3503,7 +3470,7 @@ fn start_registry_worker_terminal_fixture<F, R, G>(
 where
     F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
     R: Into<FrontendWorkerCompletion>,
-    G: FnOnce(FrontendWorkerTerminal<'_>) -> FrontendWorkerCompletion + Send + 'static,
+    G: FnOnce(&mut FrontendWorkerTerminal<'_>) + Send + 'static,
 {
     let plan = maleicacid_tuner_hal2_device::FrontendBackendTunePlan::new(
         frontend_id,
@@ -4361,11 +4328,11 @@ mod px4_stop_before_join_tests {
                 frontend_worker_execution_result(result, cleanup_proof)
             },
             move |terminal| {
-                let completion = finish_frontend_worker_execution(&terminal_runtime, terminal);
+                finish_frontend_worker_execution(&terminal_runtime, terminal);
+                let completion = terminal.completion();
                 done_tx
                     .send((completion.result.clone(), completion.cleanup_result.clone()))
                     .unwrap();
-                completion
             },
         )
         .unwrap();
@@ -8694,7 +8661,7 @@ mod scan_contract_tests {
                     }
                     Ok(())
                 },
-                |terminal| terminal.into_completion(),
+                |_| {},
             )
             .unwrap();
             (
@@ -9938,7 +9905,7 @@ mod scan_contract_tests {
                         release_rx.recv().unwrap();
                         Ok(())
                     },
-                    |terminal| terminal.into_completion(),
+                    |_| {},
                 )
                 .unwrap();
             (
@@ -10217,7 +10184,7 @@ mod scan_contract_tests {
                         release_rx.recv().unwrap();
                         observation
                     },
-                    |terminal| terminal.into_completion(),
+                    |_| {},
                 )
                 .unwrap();
             (demux.id.0, started_rx, cancel_seen_rx, release_tx)
@@ -10423,7 +10390,7 @@ mod scan_contract_tests {
                         let _ = release_rx.recv();
                         Ok(())
                     },
-                    |terminal| terminal.into_completion(),
+                    |_| {},
                 )
                 .unwrap();
             (demux.id.0, started_rx, cancel_seen_rx, release_tx)
@@ -10573,7 +10540,7 @@ mod scan_contract_tests {
                         std::thread::sleep(Duration::from_millis(20));
                         Ok(())
                     },
-                    |terminal| terminal.into_completion(),
+                    |_| {},
                 )
                 .unwrap();
             (demux.id.0, started_rx)
@@ -12233,15 +12200,14 @@ mod scan_contract_tests {
                             )
                         },
                         move |terminal| {
-                            let completion =
-                                finish_frontend_worker_execution(&terminal_runtime, terminal);
+                            finish_frontend_worker_execution(&terminal_runtime, terminal);
+                            let completion = terminal.completion();
                             done_tx
                                 .send((
                                     completion.result.clone(),
                                     completion.cleanup_result.clone(),
                                 ))
                                 .unwrap();
-                            completion
                         },
                     )
                     .unwrap();
@@ -12435,12 +12401,11 @@ mod scan_contract_tests {
                             frontend_worker_execution_result(Ok(()), Some(Ok(())))
                         },
                         move |terminal| {
-                            let completion =
-                                finish_frontend_worker_execution(&terminal_runtime, terminal);
+                            finish_frontend_worker_execution(&terminal_runtime, terminal);
+                            let completion = terminal.completion();
                             finished_tx.send(completion.cleanup_result.clone()).unwrap();
                             // 終端受理とlease解放は完了したがworkerのreturnはまだ。
                             return_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                            completion
                         },
                     )
                     .unwrap();
@@ -12738,15 +12703,14 @@ mod scan_contract_tests {
                             frontend_worker_execution_result(Ok(()), Some(Ok(())))
                         },
                         move |terminal| {
-                            let completion =
-                                finish_frontend_worker_execution(&terminal_runtime, terminal);
+                            finish_frontend_worker_execution(&terminal_runtime, terminal);
+                            let completion = terminal.completion();
                             done_tx
                                 .send((
                                     completion.result.clone(),
                                     completion.cleanup_result.clone(),
                                 ))
                                 .unwrap();
-                            completion
                         },
                     )
                     .unwrap();
@@ -13142,10 +13106,8 @@ mod scan_contract_tests {
                                     let receipt = Arc::clone(
                                         &terminal.completion().terminal_diagnostic_receipt,
                                     );
-                                    let completion = finish_frontend_worker_execution(
-                                        &terminal_runtime,
-                                        terminal,
-                                    );
+                                    finish_frontend_worker_execution(&terminal_runtime, terminal);
+                                    let completion = terminal.completion();
                                     assert!(Arc::ptr_eq(
                                         &receipt,
                                         &completion.terminal_diagnostic_receipt
@@ -13153,7 +13115,6 @@ mod scan_contract_tests {
                                     done_tx.send(completion.cleanup_result.clone()).unwrap();
                                     // 実終端受付後のworker復帰を保留し、解放判定が完了通知の競合に依存しないことを検査する。
                                     return_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                                    completion
                                 },
                             )
                             .unwrap();

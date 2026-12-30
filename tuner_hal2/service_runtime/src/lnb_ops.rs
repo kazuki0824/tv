@@ -2498,7 +2498,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             accepted.send(Some(acceptance)).unwrap();
                             waiting.recv().unwrap();
                         }
-                        terminal.into_completion()
                     },
                 )
                 .unwrap();
