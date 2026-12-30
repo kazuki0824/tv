@@ -143,9 +143,57 @@ jobs:
         run: |
           crate="${PACKAGE#maleicacid-tuner-hal2-}"
           python3 check_issuer_privacy.py "${crate%-host-ci}"
-          if [ "$crate" = "service-runtime-host-ci" ]; then
-            python3 service_runtime/check_lnb_io_boundary.py
-          fi
+      - name: LNB物理操作境界を検査
+        if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci'
+        run: |
+          python3 - <<'PYCODE'
+          import re
+          from pathlib import Path
+
+          root = Path("..").resolve()
+          design = (root / "DESIGN_JA.md").read_text(encoding="utf-8")
+          def owner(name):
+              anchors = re.findall(r"`(service_runtime/src/[^ `]+\.rs)::" + name + r"`", design)
+              assert len(anchors) == 1 and (root / anchors[0]).is_file(), name
+              return root / anchors[0]
+
+          adapter = owner("ServiceRuntimeLnbProfileAdapter")
+          relation = owner("FrontendLnbRelationTxn")
+          adapter_only = {"FrontendBackendLnbApplyPlan", "apply_frontend_backend_lnb_voltage_classified"}
+          device_only = {"apply_frontend_backend_lnb_voltage", "FE_SET_VOLTAGE", "PTXT_SET_LNB_VOLTAGE",
+                         "PTX_ENABLE_LNB_POWER", "PTX_DISABLE_LNB_POWER", "ptx_enable_lnb_power_scalar"}
+          io_symbols = adapter_only | device_only
+          assignment_symbols = {"assignment_leases", "commit_lnb_assignment", "release_lnb_assignment"}
+
+          # Rust側のcompile_failを補完し、公開device APIの規範owner以外の利用候補も検出する。
+          def violations(source, symbols, allowed):
+              pattern = re.compile(r"\b(?:" + "|".join(sorted(symbols)) + r")\b")
+              return [(number, symbol) for number, line in enumerate(source.splitlines(), 1)
+                      if not line.lstrip().startswith("//")
+                      for symbol in pattern.findall(line) if symbol not in allowed]
+
+          for symbols, allowed in [(io_symbols, adapter_only), (assignment_symbols, {"assignment_leases"})]:
+              assert violations("\n".join(sorted(allowed)), symbols, allowed) == []
+              assert {symbol for _, symbol in violations("\n".join(f"use owner::{s} as alias;" for s in symbols),
+                                                         symbols, set())} == symbols
+              assert violations("\n".join(f"// {s}" for s in symbols), symbols, set()) == []
+              assert {symbol for _, symbol in violations("\n".join(sorted(symbols)), symbols, allowed)} == symbols - allowed
+
+          errors = []
+          for path in sorted(root.rglob("*.rs")):
+              relative = path.relative_to(root)
+              if relative.parts[0] == "device" or "target" in relative.parts:
+                  continue
+              source = path.read_text(encoding="utf-8")
+              for line, symbol in violations(source, io_symbols, adapter_only if path == adapter else set()):
+                  errors.append(f"{relative}:{line}: LnbRegistryを迂回する物理電圧操作候補: {symbol}")
+              if relative.parts[:2] == ("service_runtime", "src"):
+                  for line, symbol in violations(source, assignment_symbols, {"assignment_leases"} if path == relation else set()):
+                      errors.append(f"{relative}:{line}: FrontendLnbRelationTxnを迂回する割当変更候補: {symbol}")
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print("LNB voltage plans, I/O and assignment mutation stay within their designated owners.")
+          PYCODE
 
   concurrency-loom:
     runs-on: ubuntu-latest

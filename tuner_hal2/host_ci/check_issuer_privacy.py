@@ -19,7 +19,6 @@ mod issuer_privacy_probe {
     use crate::registry::FrontendRuntimeId;
     use crate::boot::lnb_txn::{
         PreparedLnbLifecycleClose, ExecutedLnbLifecycleClose,
-        PreparedLnbDiseqc, ExecutedLnbDiseqc,
     };
     use crate::boot::lnb_txn::lnb_control_txn::{
         CompletedLnbControlTxn, PreparedLnbControlTxn,
@@ -53,13 +52,7 @@ mod issuer_privacy_probe {
         let _ = ExecutedLnbLifecycleClose { ..completed };
     }
 
-    fn forbidden_diseqc_preparation(prepared: PreparedLnbDiseqc) {
-        let _ = PreparedLnbDiseqc { ..prepared };
-    }
 
-    fn forbidden_diseqc_completion(completed: ExecutedLnbDiseqc) {
-        let _ = ExecutedLnbDiseqc { ..completed };
-    }
 
     fn forbidden_update(id: FrontendRuntimeId, lease: FixedPowerLeaseIdentity) {
         let update = FixedPowerReleaseUpdate {
@@ -282,11 +275,19 @@ mod issuer_privacy_probe {
         );
     }
 
+    fn forbidden_separate_terminal_result(
+        runtime: &crate::frontend_ops::SharedFrontendRuntime,
+        terminal: &maleicacid_tuner_hal2_device::FrontendWorkerTerminal<'_>,
+        event: crate::frontend_ops::FrontendWorkerTerminalEvent,
+    ) {
+        let _ = crate::frontend_ops::FrontendTuneScanTxn::accept_worker_terminal_from_worker(runtime, event, terminal);
+    }
+
     fn forbidden_verified_registration(
         registry: &mut crate::registry::RuntimeRegistry,
         frontend: crate::registry::FrontendRegistryEntry,
         lnb: crate::registry::LnbRegistryEntry,
-        key: String,
+        key: maleicacid_tuner_hal2_common::LnbPhysicalRailKey,
     ) {
         let _ = registry.register_verified_frontend(frontend, None);
         let _ = registry.register_verified_lnb(lnb, key);
@@ -329,7 +330,7 @@ mod issuer_privacy_probe {
 ACCESS_PROBE = r"""
 #[cfg(test)]
 mod issuer_access_privacy_probe {
-    use crate::boot::lnb_txn::{ExecutedLnbLifecycleClose, ExecutedLnbDiseqc};
+    use crate::boot::lnb_txn::ExecutedLnbLifecycleClose;
     use crate::boot::lnb_txn::lnb_control_txn::{
         CompletedLnbControlTxn, PreparedLnbControlTxn,
     };
@@ -349,9 +350,6 @@ mod issuer_access_privacy_probe {
     }
     fn forbidden_close_result_write(mut completed: ExecutedLnbLifecycleClose) {
         completed.backend_result = LnbBackendApplyOutcome::Applied;
-    }
-    fn forbidden_diseqc_result_write(mut completed: ExecutedLnbDiseqc) {
-        completed.outcome = LnbBackendApplyOutcome::Applied;
     }
     fn forbidden_lnb_raw_adapter(
         registry: &crate::registry::RuntimeRegistry,
@@ -486,8 +484,6 @@ def check_probes(copied, target, crate):
                 "CompletedLnbControlTxn": {"lnb_key", "runtime_apply", "backend_result", "failure_diagnostic"},
                 "PreparedLnbLifecycleClose": {"lnb_key", "runtime_close", "backend"},
                 "ExecutedLnbLifecycleClose": {"lnb_key", "runtime_close", "backend_result", "failure_diagnostic"},
-                "PreparedLnbDiseqc": {"lnb_key", "completion", "lnb_id", "message", "backend"},
-                "ExecutedLnbDiseqc": {"lnb_key", "completion", "outcome"},
                 "FilterCallbackDeliveryPermit": {"origin", "gate", "object_id", "object_generation", "filter_id"},
                 "FilterEventDeliverySnapshot": {"origin", "object_id", "generation", "filter_id", "delivery_generation", "delivery"},
             },
@@ -576,8 +572,15 @@ def check_probes(copied, target, crate):
             for line in span["text"]
             if (match := re.search(r"FrontendLnbRelationTxn::(commit|release)\(registry,", line["text"]))
         )
+        actual_terminal_mismatch = [
+            error["message"] for error in errors
+            if (error.get("code") or {}).get("code") == "E0061"
+            and any("accept_worker_terminal_from_worker(runtime, event, terminal)" in line["text"]
+                    for span in error["spans"] for line in span["text"])
+        ]
         if (result.returncode == 0
-                or len(errors) != len(expected_methods) + len(expected_raw_assignment)
+                or len(actual_terminal_mismatch) != 1
+                or len(errors) != len(expected_methods) + len(expected_raw_assignment) + 1
                 or actual_methods != expected_methods
                 or actual_raw_assignment != expected_raw_assignment):
             raise SystemExit(
@@ -598,7 +601,6 @@ def check_probes(copied, target, crate):
             ("E0603", "module `lnb_backend_adapter` is private"),
             ("E0616", "field `backend_result` of struct `CompletedLnbControlTxn` is private"),
             ("E0616", "field `backend_result` of struct `ExecutedLnbLifecycleClose` is private"),
-            ("E0616", "field `outcome` of struct `ExecutedLnbDiseqc` is private"),
             ("E0616", "field `reuse_confirmed_voltage` of struct `PreparedLnbControlTxn` is private"),
         ]
         actual_private_access = sorted(
