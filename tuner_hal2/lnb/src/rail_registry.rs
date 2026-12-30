@@ -509,7 +509,10 @@ impl LnbRailRegistry {
         target: LnbElectricalState,
         public_voltage: bool,
     ) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
-        if self.rail_has_pending_electrical_change(id)
+        // 現行profileは電圧だけを扱う。未対応のtone/positionを確定済みレール状態に混入させない。
+        if target.tone != crate::LnbTone::Off
+            || target.satellite_position.is_some()
+            || self.rail_has_pending_electrical_change(id)
             || (!public_voltage && target.voltage != self.rail_requested_voltage(id))
             || (target.voltage != crate::LnbVoltage::Voltage15V
                 && self.rail_has_fixed_power_demand(id))
@@ -871,10 +874,8 @@ impl LnbRailRegistry {
             .runtimes
             .get(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        if runtime.state() != crate::LnbRuntimeState::Open
-            || self.rail_has_pending_electrical_change(id)
-            || self.other_endpoint_has_unreleased_quarantine(id)
-        {
+        // 自endpointの生存確認だけを入力・profile検査より先に行う。
+        if runtime.state() != crate::LnbRuntimeState::Open {
             return Err(Self::missing_runtime_failure(id));
         }
         Ok(())
@@ -885,6 +886,12 @@ impl LnbRailRegistry {
         id: LnbRuntimeId,
     ) -> Result<PreparedLnbDiseqcCompletion, LnbFailureRecord> {
         self.validate_diseqc(id)?;
+        // 実際に送信する準備時は、他endpointの隔離・電気操作との排他を保つ。
+        if self.rail_has_pending_electrical_change(id)
+            || self.other_endpoint_has_unreleased_quarantine(id)
+        {
+            return Err(Self::missing_runtime_failure(id));
+        }
         let runtime = self
             .runtimes
             .get_mut(&id)
@@ -1329,6 +1336,65 @@ mod tests {
         registry
             .finish_state_apply(id, prepared, LnbBackendApplyOutcome::Applied)
             .unwrap();
+    }
+
+    #[test]
+    fn rail_state_apply_rejects_unsupported_tone_and_satellite_position_before_commit() {
+        for public in [false, true] {
+            for confirmed_off in [false, true] {
+                for (tone, satellite_position) in [
+                    (crate::LnbTone::On, None),
+                    (crate::LnbTone::Off, Some(3)),
+                    (crate::LnbTone::On, Some(3)),
+                ] {
+                    let mut rails = LnbRailRegistry::default();
+                    assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                    if confirmed_off {
+                        let off = rails
+                            .prepare_state_apply(LNB_1, LnbElectricalState::safe(), public)
+                            .unwrap();
+                        rails
+                            .finish_state_apply(LNB_1, off, LnbBackendApplyOutcome::Applied)
+                            .unwrap();
+                    }
+                    let generation = rails.runtime(LNB_1).unwrap().generation();
+                    let target = LnbElectricalState {
+                        voltage: LnbVoltage::None,
+                        tone,
+                        satellite_position,
+                    };
+                    let failure = rails
+                        .prepare_state_apply(LNB_1, target, public)
+                        .unwrap_err();
+                    assert_eq!(failure.kind, LnbFailureKind::InvalidState);
+                    assert_eq!(failure.step, LnbFailureStep::ValidateState);
+                    let runtime = rails.runtime(LNB_1).unwrap();
+                    assert_eq!(runtime.state(), LnbRuntimeState::Open);
+                    assert_eq!(runtime.generation(), generation);
+                    assert_eq!(runtime.registry_state(), LnbElectricalState::safe());
+                    assert_eq!(
+                        runtime.backend_committed_state(),
+                        LnbElectricalState::safe()
+                    );
+                    assert_eq!(
+                        rails
+                            .close_requires_backend_io(LNB_1, LnbLifecycleReason::OwnerLoss)
+                            .unwrap(),
+                        !confirmed_off
+                    );
+                    let close = rails
+                        .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
+                        .unwrap();
+                    rails
+                        .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                    assert_eq!(
+                        rails.runtime(LNB_1).unwrap().state(),
+                        LnbRuntimeState::Closed
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -3939,7 +4005,7 @@ mod tests {
                             assert!(rails.prepare_state_apply(id, power, !fixed).is_err());
                             assert!(rails.prepare_diseqc(id).is_err());
                             assert!(rails.prepare_state_apply(peer, power, true).is_err());
-                            assert!(rails.validate_diseqc(peer).is_err());
+                            assert!(rails.validate_diseqc(peer).is_ok());
                             assert!(rails.prepare_diseqc(peer).is_err());
                             assert_eq!(rails.runtime(peer).unwrap().state(), LnbRuntimeState::Open);
                             assert_eq!(

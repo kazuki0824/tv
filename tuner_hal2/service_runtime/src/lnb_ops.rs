@@ -545,6 +545,134 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn diseqc_input_and_profile_errors_precede_peer_rail_exclusion() {
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for same_rail in [false, true] {
+                for peer_condition in 0..3 {
+                    let mut service = distinct_nodes_on_shared_rail(profile);
+                    let peer = LnbRuntimeId(10001);
+                    let target = LnbRuntimeId(if same_rail { 10002 } else { 10003 });
+                    match peer_condition {
+                        0 => {
+                            let prepare = service
+                                .registry_mut_for_test()
+                                .prepare_public_lnb_voltage_apply(
+                                    peer,
+                                    LnbElectricalState {
+                                        voltage: LnbVoltage::Voltage15V,
+                                        ..LnbElectricalState::safe()
+                                    },
+                                )
+                                .unwrap();
+                            assert!(service
+                                .registry_mut_for_test()
+                                .finish_lnb_state_apply(
+                                    peer,
+                                    prepare,
+                                    LnbBackendApplyOutcome::Indeterminate
+                                )
+                                .is_err());
+                        }
+                        1 => {
+                            crate::tests::apply_public_voltage_for_test(
+                                &mut service,
+                                peer.0,
+                                LnbVoltageRequest::Voltage15V,
+                            );
+                            service.record_lnb_drop_leak(peer.0).unwrap();
+                        }
+                        _ => service.record_lnb_drop_leak(peer.0).unwrap(),
+                    }
+                    let peer_before = service.registry().lnb_runtime(peer).unwrap().generation();
+                    let target_before =
+                        service.registry().lnb_runtime(target).unwrap().generation();
+                    for size in [0, 2, 65] {
+                        let err = service
+                            .send_lnb_diseqc(target.0, &vec![0; size])
+                            .unwrap_err();
+                        if size == 0 {
+                            assert!(
+                                matches!(err, HalError::InvalidArgument { .. }),
+                                "profile={profile:?} same_rail={same_rail} peer={peer_condition}"
+                            );
+                        } else {
+                            assert_eq!(
+                                err,
+                                HalError::Unsupported("DiSEqC is unavailable for this LNB profile")
+                            );
+                        }
+                        assert_eq!(
+                            service.registry().lnb_runtime(peer).unwrap().generation(),
+                            peer_before
+                        );
+                        assert_eq!(
+                            service.registry().lnb_runtime(peer).unwrap().state(),
+                            LnbRuntimeState::Quarantined
+                        );
+                        assert_eq!(
+                            service.registry().lnb_runtime(target).unwrap().generation(),
+                            target_before
+                        );
+                        assert_eq!(
+                            service.registry().lnb_runtime(target).unwrap().state(),
+                            LnbRuntimeState::Open
+                        );
+                    }
+                    // 実送信準備は同じレールの未回収隔離の間だけ排他する。
+                    let command = service.registry_mut_for_test().prepare_lnb_diseqc(target);
+                    if same_rail && peer_condition != 2 {
+                        assert!(command.is_err());
+                    } else {
+                        service
+                            .registry_mut_for_test()
+                            .finish_lnb_diseqc(
+                                target,
+                                command.unwrap(),
+                                LnbBackendApplyOutcome::Applied,
+                            )
+                            .unwrap();
+                    }
+                    let close = service
+                        .registry_mut_for_test()
+                        .prepare_lnb_close(peer, LnbLifecycleReason::OwnerLoss)
+                        .unwrap();
+                    service
+                        .registry_mut_for_test()
+                        .finish_lnb_close(peer, close, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                    assert_eq!(
+                        service.registry().lnb_runtime(peer).unwrap().state(),
+                        if peer_condition == 0 {
+                            LnbRuntimeState::Closed
+                        } else {
+                            LnbRuntimeState::Quarantined
+                        }
+                    );
+                    let command = service
+                        .registry_mut_for_test()
+                        .prepare_lnb_diseqc(target)
+                        .unwrap();
+                    service
+                        .registry_mut_for_test()
+                        .finish_lnb_diseqc(target, command, LnbBackendApplyOutcome::Applied)
+                        .unwrap();
+                    for size in [0, 2, 65] {
+                        // 自endpointのClosedまたは漏れ隔離なら入力やprofileより生存状態が先。
+                        assert!(matches!(
+                            service.send_lnb_diseqc(peer.0, &vec![0; size]).unwrap_err(),
+                            HalError::InvalidState { .. }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn lnb_root_open_rollback_preserves_preexisting_state_and_reservation() {
         use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
