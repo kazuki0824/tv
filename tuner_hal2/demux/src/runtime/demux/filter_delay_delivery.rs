@@ -1,6 +1,5 @@
 use super::{DemuxRuntime, DemuxRuntimeError};
-use crate::config::FilterDelayReadiness;
-use crate::packet_pipeline::{PipelineGeneratedEvent, PipelineReport};
+use crate::packet_pipeline::{PipelineOpenKind, PipelineReport};
 use maleicacid_tuner_hal2_common::FirstErrorCollector;
 
 /// 取得済みの正常な通知を含む失敗結果。通知は通常の配送経路で処理する。
@@ -17,46 +16,6 @@ pub struct FilterDelayReportFailure {
 }
 
 impl DemuxRuntime {
-    /// 既存のFilterDelayHint状態で配送可能になったcallback eventだけを取り出す。
-    /// 遅延状態の正本はFilterRuntime、保留eventの正本はFilterProducerDrainGateに置く。
-    fn take_ready_filter_events(
-        &mut self,
-        events: &mut Vec<PipelineGeneratedEvent>,
-        failures: &mut FirstErrorCollector<DemuxRuntimeError>,
-    ) {
-        let ready_filter_ids: Vec<i32> = self
-            .filters
-            .iter()
-            .filter_map(|(filter_id, filter)| {
-                (filter.state().is_started()
-                    && filter.delivery_readiness() == FilterDelayReadiness::Ready)
-                    .then_some(*filter_id)
-            })
-            .collect();
-
-        for filter_id in ready_filter_ids {
-            let pending = self
-                .filter_producer_gates
-                .get(&filter_id)
-                .ok_or(DemuxRuntimeError::filter_missing(filter_id))
-                .and_then(|gate| {
-                    gate.take_pending_events()
-                        .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
-                });
-            match pending {
-                Ok(mut pending) => {
-                    let Some(filter) = self.filters.get_mut(&filter_id) else {
-                        failures.push_error(DemuxRuntimeError::filter_missing(filter_id));
-                        continue;
-                    };
-                    filter.commit_delivery_batch();
-                    events.append(&mut pending);
-                }
-                Err(error) => failures.push_error(error),
-            }
-        }
-    }
-
     pub fn take_ready_filter_callback_report(
         &mut self,
     ) -> Result<PipelineReport, FilterDelayReportFailure> {
@@ -69,7 +28,12 @@ impl DemuxRuntime {
                 Err(error) => failures.push_error(error),
             }
         }
-        self.take_ready_filter_events(&mut report.generated_events, &mut failures);
+        for id in self.ready_filter_event_ids() {
+            match self.take_ready_filter_events_for(id) {
+                Ok(mut events) => report.generated_events.append(&mut events),
+                Err(error) => failures.push_error(error),
+            }
+        }
         for event in &report.generated_events {
             if let Err((_, error)) =
                 self.project_committed_filter_callback(event, &mut report.callback_orders)
@@ -93,7 +57,9 @@ impl DemuxRuntime {
         self.filters
             .values()
             .filter_map(|filter| {
-                if !filter.state().is_started() {
+                // Raw TSのDataReady/statusはFMQ確定と同時に通知され、遅延保留に置かれない。
+                // 空の取得でqueued_bytesを消費しないため、Rawだけの期限から再起床しない。
+                if !filter.state().is_started() || filter.open_kind() == PipelineOpenKind::Raw {
                     return None;
                 }
                 let snapshot = filter.snapshot();
@@ -110,6 +76,7 @@ impl DemuxRuntime {
 mod tests {
     use super::*;
     use crate::config::{FilterDelayHint, FilterOpenType};
+    use crate::packet_pipeline::PipelineGeneratedEvent;
     use crate::runtime::filter::{FilterRuntime, FilterStatusEvent};
     use crate::runtime::filter_producer_drain_gate::FilterProducerDrainGate;
     use std::time::Duration;
@@ -317,6 +284,127 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn raw_data_ready_has_no_delayed_callback_deadline_to_poll() {
+        use crate::config::FilterDelayReadiness;
+        use crate::{
+            FilterConfig, FilterConfigKind, FilterRuntimeConfigureRequest,
+            FilterRuntimeRegistrationRequest, OpenFilterRequest,
+        };
+        for size_hint in [false, true] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            let id = 7;
+            demux
+                .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
+                    id,
+                    &OpenFilterRequest {
+                        open_type: FilterOpenType::TsRaw,
+                        buffer_size: 4096,
+                        callback_present: true,
+                    },
+                    64,
+                ))
+                .unwrap();
+            demux
+                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                    id,
+                    FilterConfig {
+                        open_type: FilterOpenType::TsRaw,
+                        tpid: 0x100,
+                        kind: FilterConfigKind::TsRaw,
+                    },
+                ))
+                .1
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+            demux
+                .set_filter_delay_hint(id, FilterDelayHint::TimeDelayMs(1))
+                .unwrap();
+            if size_hint {
+                demux
+                    .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(188))
+                    .unwrap();
+            }
+            let mut packet = [0xff; 188];
+            packet[0] = 0x47;
+            packet[1] = 0x01;
+            packet[2] = 0;
+            packet[3] = 0x10;
+            let report =
+                demux.push_ts_packet_from_origin(&packet, crate::TsInputOrigin::frontend(1));
+            assert!(report
+                .generated_events
+                .contains(&PipelineGeneratedEvent::DataReady { filter_id: id }));
+            let before = demux.filter_snapshot(id).unwrap();
+            if size_hint {
+                assert_eq!(
+                    demux.filter_delivery_readiness_for_test(id).unwrap(),
+                    FilterDelayReadiness::Ready
+                );
+            }
+            assert_eq!(before.queued_bytes, 188);
+            let deadline = before.delivery_not_before.unwrap();
+            std::thread::sleep(
+                deadline.saturating_duration_since(std::time::Instant::now())
+                    + Duration::from_millis(1),
+            );
+            assert_eq!(
+                demux.filter_delivery_readiness_for_test(id).unwrap(),
+                FilterDelayReadiness::Ready
+            );
+            assert_eq!(demux.next_filter_delivery_deadline(), None);
+            for _ in 0..2 {
+                let report = demux.take_ready_filter_callback_report().unwrap();
+                assert!(report.generated_events.is_empty());
+                assert!(report.callback_orders.is_empty());
+                assert_eq!(demux.filter_snapshot(id).unwrap(), before);
+                assert_eq!(demux.next_filter_delivery_deadline(), None);
+            }
+            assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), packet);
+        }
+    }
+
+    #[test]
+    fn empty_ready_extraction_during_drain_retains_pending_batch_until_abort() {
+        use crate::runtime::queue_runtime::FilterDrainBoundary;
+        let mut demux = DemuxRuntime::new(1, 1);
+        let mut filter = FilterRuntime::new_typed(7, 1, FilterOpenType::TsSection);
+        filter.mark_started();
+        filter.set_delay_hint(FilterDelayHint::DataSizeDelayBytes(3));
+        filter.note_payload_queued(3);
+        let gate = FilterProducerDrainGate::new(4).unwrap();
+        let mut permit = gate.begin_producer().unwrap();
+        permit
+            .enqueue_event(PipelineGeneratedEvent::FilterStatus {
+                filter_id: 7,
+                status: FilterStatusEvent::DataReady,
+            })
+            .unwrap();
+        permit.commit().unwrap();
+        demux.filters.insert(7, filter);
+        demux.filter_producer_gates.insert(7, gate.clone());
+        let before = demux.filter_snapshot(7).unwrap();
+        let drain = gate.begin_drain(FilterDrainBoundary::Flush).unwrap();
+        for delayed in [false, true] {
+            if delayed {
+                assert!(demux
+                    .take_ready_filter_callback_report()
+                    .unwrap()
+                    .generated_events
+                    .is_empty());
+            } else {
+                assert!(demux.take_ready_filter_events_for(7).unwrap().is_empty());
+            }
+            assert_eq!(demux.filter_snapshot(7).unwrap(), before);
+        }
+        // 未確定drainは取消可能。保留中だったイベントとサイズ条件を保持する。
+        drop(drain);
+        let report = demux.take_ready_filter_callback_report().unwrap();
+        assert_eq!(report.generated_events.len(), 1);
+        assert_eq!(report.callback_orders.len(), 1);
+        assert_eq!(demux.filter_snapshot(7).unwrap().queued_bytes, 0);
     }
 
     #[test]

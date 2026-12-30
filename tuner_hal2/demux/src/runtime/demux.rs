@@ -6460,46 +6460,53 @@ impl DemuxRuntime {
         Ok(())
     }
 
-    fn collect_ready_filter_events(
-        &mut self,
-        packet_pid: crate::packet_pipeline::PacketPid,
-        generated_events: &mut Vec<PipelineGeneratedEvent>,
-    ) -> Vec<PipelineDiagnostic> {
-        let mut diagnostics = Vec::new();
-        let ready_filter_ids: Vec<_> = self
-            .filters
+    fn ready_filter_event_ids(&self) -> Vec<i32> {
+        self.filters
             .iter()
             .filter_map(|(filter_id, filter)| {
                 (filter.state().is_started()
                     && filter.delivery_readiness() == FilterDelayReadiness::Ready)
                     .then_some(*filter_id)
             })
-            .collect();
-        for filter_id in ready_filter_ids {
-            // 前のgate異常が下流のlifecycleを変更した場合も現在の状態を確認する。
-            if !self.filters.get(&filter_id).is_some_and(|filter| {
-                filter.state().is_started()
-                    && filter.delivery_readiness() == FilterDelayReadiness::Ready
-            }) {
-                continue;
-            }
-            let pending = self
-                .filter_producer_gates
-                .get(&filter_id)
-                .ok_or(DemuxRuntimeError::filter_missing(filter_id))
-                .and_then(|gate| {
-                    gate.take_pending_events()
-                        .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
-                });
-            match pending {
-                Ok(mut pending) => {
-                    if !pending.is_empty() {
-                        if let Some(filter) = self.filters.get_mut(&filter_id) {
-                            filter.commit_delivery_batch();
-                        }
-                        generated_events.append(&mut pending);
-                    }
-                }
+            .collect()
+    }
+
+    fn take_ready_filter_events_for(
+        &mut self,
+        filter_id: i32,
+    ) -> Result<Vec<PipelineGeneratedEvent>, DemuxRuntimeError> {
+        // 前のgate異常が下流のlifecycleを変更した場合も現在の状態を確認する。
+        let filter = self
+            .filters
+            .get_mut(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
+        if !filter.state().is_started()
+            || filter.delivery_readiness() != FilterDelayReadiness::Ready
+        {
+            return Ok(Vec::new());
+        }
+        let pending = self
+            .filter_producer_gates
+            .get(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
+            .take_pending_events()
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?;
+        // 空の取得は通知の確定ではない。排出中のgateも状態を変更しない。
+        if !pending.is_empty() {
+            filter.commit_delivery_batch();
+        }
+        Ok(pending)
+    }
+
+    fn collect_ready_filter_events(
+        &mut self,
+        packet_pid: crate::packet_pipeline::PacketPid,
+        generated_events: &mut Vec<PipelineGeneratedEvent>,
+    ) -> Vec<PipelineDiagnostic> {
+        let mut diagnostics = Vec::new();
+        for filter_id in self.ready_filter_event_ids() {
+            match self.take_ready_filter_events_for(filter_id) {
+                Ok(mut pending) => generated_events.append(&mut pending),
                 Err(error) => {
                     self.quarantine_filter_runtime(filter_id);
                     diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
