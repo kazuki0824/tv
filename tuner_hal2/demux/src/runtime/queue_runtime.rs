@@ -411,6 +411,11 @@ impl fmt::Debug for QueueRuntime {
 }
 
 impl QueueRuntime {
+    #[cfg(test)]
+    pub(super) fn same_fmq_for_test(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.queue, &other.queue)
+    }
+
     pub(crate) fn new_filter(
         buffer_size: i32,
         configure_event_flag: bool,

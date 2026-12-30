@@ -2001,8 +2001,7 @@ impl DemuxRuntime {
             snapshot
                 .filters
                 .get(filter_id)
-                .map(|filter| filter.av_backing_present())
-                .unwrap_or(false)
+                .is_some_and(|filter| matches!(filter.open_kind(), PipelineOpenKind::Av))
         });
 
         self.state = snapshot.state;
@@ -2018,6 +2017,20 @@ impl DemuxRuntime {
         self.deferred_callback_filters = deferred_callback_filters;
         #[cfg(test)]
         {
+            // 保存時と同じ実FMQは現行の読書き履歴を維持するため、試験用コピーも戻さない。
+            for (id, saved_queue) in &snapshot.filter_queue_runtimes {
+                if self
+                    .filter_queue_runtimes
+                    .get(id)
+                    .is_some_and(|current| current.same_fmq_for_test(saved_queue))
+                {
+                    if let Some(current) = self.filter_queue_mirror.remove(id) {
+                        snapshot.filter_queue_mirror.insert(*id, current);
+                    } else {
+                        snapshot.filter_queue_mirror.remove(id);
+                    }
+                }
+            }
             self.filter_queue_mirror = snapshot.filter_queue_mirror;
         }
         self.filter_queue_runtimes = snapshot.filter_queue_runtimes;
