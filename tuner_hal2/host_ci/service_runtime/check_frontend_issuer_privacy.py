@@ -166,7 +166,7 @@ mod issuer_privacy_probe {
         lnb: crate::registry::LnbRegistryEntry,
         key: String,
     ) {
-        let _ = registry.register_frontend_with_lnb(frontend, None, None);
+        let _ = registry.register_verified_frontend(frontend, None);
         let _ = registry.register_verified_lnb(lnb, key);
     }
 
@@ -361,7 +361,7 @@ def main():
             + result.stderr
         )
     result, errors = compile_probe(METHOD_PROBE)
-    expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "from_close", "new", "new", "new", "new", "register_frontend_with_lnb", "register_verified_lnb", "reserved"]
+    expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "from_close", "new", "new", "new", "new", "register_verified_frontend", "register_verified_lnb", "reserved"]
     actual_methods = sorted(
         match.group(1) for error in errors
         if (error.get("code") or {}).get("code") == "E0624"

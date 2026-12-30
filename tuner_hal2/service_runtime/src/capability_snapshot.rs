@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::playback_consume_txn::required_playback_processing_bytes;
-use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, HalInvalidArgumentKind};
+use maleicacid_tuner_hal2_common::{
+    FrontendRuntimeId, HalError, HalInternalKind, HalInvalidArgumentKind,
+};
 use maleicacid_tuner_hal2_demux::{DvrKind, FilterOpenType, MAX_PES_BUFFER_BYTES};
 
 const MIB: usize = 1024 * 1024;
@@ -85,8 +87,8 @@ impl CapabilitySnapshot {
     }
 
     pub(crate) fn compose_for_frontends(
-        frontend_ids: &[i32],
-    ) -> Result<(Self, Vec<i32>), HalError> {
+        frontend_ids: &[FrontendRuntimeId],
+    ) -> Result<(Self, Vec<FrontendRuntimeId>), HalError> {
         let mut snapshot = Self::product_default();
         let mut ids = frontend_ids.to_vec();
         ids.sort_unstable();
@@ -574,9 +576,11 @@ mod tests {
 
     #[test]
     fn shared_cleanup_shortage_preserves_unrelated_capabilities() {
-        let (snapshot, ids) =
-            CapabilitySnapshot::compose_for_frontends(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
-        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        let (snapshot, ids) = CapabilitySnapshot::compose_for_frontends(
+            &[1, 2, 3, 4, 5, 6, 7, 8].map(FrontendRuntimeId),
+        )
+        .unwrap();
+        assert_eq!(ids, [1, 2, 3, 4, 5, 6, 7, 8].map(FrontendRuntimeId));
         assert_eq!(
             (snapshot.num_ts_filter, snapshot.num_section_filter),
             (32, 16)
@@ -607,10 +611,18 @@ mod tests {
             (7, 7, 284, 176),
             (8, 6, 280, 176),
         ] {
-            let frontend_ids = (1..=frontend_count).rev().collect::<Vec<_>>();
+            let frontend_ids = (1..=frontend_count)
+                .rev()
+                .map(FrontendRuntimeId)
+                .collect::<Vec<_>>();
             let (snapshot, selected) =
                 CapabilitySnapshot::compose_for_frontends(&frontend_ids).unwrap();
-            assert_eq!(selected, (1..=frontend_count).collect::<Vec<_>>());
+            assert_eq!(
+                selected,
+                (1..=frontend_count)
+                    .map(FrontendRuntimeId)
+                    .collect::<Vec<_>>()
+            );
             assert_eq!(
                 snapshot.public_demux_ids().unwrap(),
                 (1..=8).collect::<Vec<_>>()
@@ -645,7 +657,7 @@ mod tests {
 
     #[test]
     fn exhausted_object_budget_keeps_only_the_highest_priority_capabilities() {
-        let ids = (1..=87).collect::<Vec<_>>();
+        let ids = (1..=87).map(FrontendRuntimeId).collect::<Vec<_>>();
         let (snapshot, selected) = CapabilitySnapshot::compose_for_frontends(&ids).unwrap();
         assert_eq!(selected, ids);
         assert_eq!(snapshot.public_demux_ids().unwrap(), vec![1]);
@@ -653,7 +665,7 @@ mod tests {
         assert_eq!((snapshot.num_playback, snapshot.num_record), (0, 0));
         assert_eq!(snapshot.fmq_runtime_budget_bytes, 0);
         assert_eq!(snapshot.cleanup_reaper_capacity, 176);
-        assert!(CapabilitySnapshot::compose_for_frontends(&[1, 1]).is_err());
+        assert!(CapabilitySnapshot::compose_for_frontends(&[FrontendRuntimeId(1); 2]).is_err());
     }
 
     #[test]

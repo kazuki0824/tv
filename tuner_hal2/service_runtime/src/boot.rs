@@ -3846,9 +3846,7 @@ impl TunerServiceRuntime {
         }
 
         let probed_ids = self.registry.frontend_ids();
-        let composition = CapabilitySnapshot::compose_for_frontends(
-            &probed_ids.iter().map(|id| id.0).collect::<Vec<_>>(),
-        );
+        let composition = CapabilitySnapshot::compose_for_frontends(&probed_ids);
         let (snapshot, retained_ids) = match composition {
             Ok(composition) => composition,
             Err(error) => {
@@ -3862,7 +3860,7 @@ impl TunerServiceRuntime {
             }
         };
         for id in probed_ids {
-            if !retained_ids.contains(&id.0) {
+            if !retained_ids.contains(&id) {
                 if let Some(entry) = self.registry.frontend(id) {
                     self.diagnostics
                         .push(StartupDiagnosticRecord::capability_suppressed(

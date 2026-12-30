@@ -162,25 +162,12 @@ fn finish_frontend_worker_execution(
     terminal: &FrontendWorkerTerminal<'_>,
     completion: FrontendWorkerCompletion,
 ) -> FrontendWorkerCompletion {
-    let ctx = terminal.context();
+    let event = FrontendWorkerTerminalEvent::from_worker_completion(terminal, &completion);
     let FrontendWorkerCompletion {
         result,
         cleanup_result: cleanup_proof,
-        ..
+        terminal_diagnostic_receipt,
     } = completion;
-    let terminal_result = match &result {
-        Ok(()) if ctx.cancel_requested() => WorkerTerminalResult::StopRequested,
-        Ok(()) => WorkerTerminalResult::Normal(()),
-        Err(error) => WorkerTerminalResult::RuntimeFailure(error.clone()),
-    };
-    let event = FrontendWorkerTerminalEvent::new(
-        ctx.frontend_id(),
-        ctx.generation(),
-        ctx.kind(),
-        terminal_result,
-        cleanup_proof.is_ok(),
-    );
-    let terminal_diagnostic_receipt = event.terminal_diagnostic_receipt();
     let acceptance =
         FrontendTuneScanTxn::accept_worker_terminal_from_worker(runtime, event, terminal);
     let cleanup_result = match (cleanup_proof, &acceptance) {
@@ -2385,17 +2372,17 @@ fn finish_backend_session_after_worker_body(
             session.close()
         }
     });
-    let completion =
+    let (result, cleanup) =
         frontend_worker_body_completion(body_result, pump_cleanup_failure, stop_result);
-    *cleanup_proof = Some(completion.cleanup_result);
-    completion.result
+    *cleanup_proof = Some(cleanup);
+    result
 }
 
 fn frontend_worker_body_completion(
     body_result: Result<(), HalError>,
     pump_cleanup_failure: Option<HalError>,
     stop_result: Result<(), HalError>,
-) -> FrontendWorkerCompletion {
+) -> (Result<(), HalError>, Result<(), HalError>) {
     let cleanup_result = match (pump_cleanup_failure, &stop_result) {
         (None, result) => result.clone(),
         (Some(error), Ok(())) => Err(error),
@@ -2419,11 +2406,7 @@ fn frontend_worker_body_completion(
         (Err(error), Ok(())) => Err(error.clone()),
         (_, result) => result,
     };
-    FrontendWorkerCompletion {
-        result,
-        cleanup_result,
-        terminal_diagnostic_receipt: Arc::default(),
-    }
+    (result, cleanup_result)
 }
 
 #[cfg(test)]
@@ -2434,19 +2417,19 @@ mod frontend_worker_body_completion_tests {
     fn operation_failure_does_not_override_physical_cleanup_proof() {
         let primary = HalError::Unsupported("pump body failed");
         let completion = frontend_worker_body_completion(Err(primary.clone()), None, Ok(()));
-        assert_eq!(completion.result, Err(primary.clone()));
-        assert_eq!(completion.cleanup_result, Ok(()));
+        assert_eq!(completion.0, Err(primary.clone()));
+        assert_eq!(completion.1, Ok(()));
         let stop = HalError::Unsupported("backend stop failed");
         let completion = frontend_worker_body_completion(Ok(()), None, Err(stop.clone()));
-        assert_eq!(completion.result, Err(stop.clone()));
-        assert_eq!(completion.cleanup_result, Err(stop.clone()));
+        assert_eq!(completion.0, Err(stop.clone()));
+        assert_eq!(completion.1, Err(stop.clone()));
         let completion =
             frontend_worker_body_completion(Err(primary.clone()), None, Err(stop.clone()));
-        assert!(completion.result.is_err());
-        assert_eq!(completion.cleanup_result, Err(stop));
+        assert!(completion.0.is_err());
+        assert_eq!(completion.1, Err(stop));
         let join = HalError::Unsupported("pump join unconfirmed");
         let completion = frontend_worker_body_completion(Err(primary), Some(join.clone()), Ok(()));
-        assert_eq!(completion.cleanup_result, Err(join));
+        assert_eq!(completion.1, Err(join));
     }
 }
 
@@ -3616,7 +3599,9 @@ mod prepared_progress_registration_failure_tests {
                 let mut pump_cleanup_failure = None;
                 let error = record_live_pump_prepare_failure(failure, &mut pump_cleanup_failure);
                 tx.send(error.clone()).unwrap();
-                frontend_worker_body_completion(Err(error), pump_cleanup_failure, Ok(()))
+                let (result, cleanup) =
+                    frontend_worker_body_completion(Err(error), pump_cleanup_failure, Ok(()));
+                frontend_worker_execution_result(result, Some(cleanup))
             },
         )
         .unwrap();
@@ -3647,8 +3632,8 @@ mod prepared_progress_registration_failure_tests {
             &mut pump_cleanup_failure,
         );
         let completion = frontend_worker_body_completion(Err(error), pump_cleanup_failure, Ok(()));
-        assert_eq!(completion.result, Err(cleanup_error.clone()));
-        assert_eq!(completion.cleanup_result, Err(cleanup_error));
+        assert_eq!(completion.0, Err(cleanup_error.clone()));
+        assert_eq!(completion.1, Err(cleanup_error));
     }
 
     #[test]
@@ -4524,7 +4509,9 @@ mod px4_stop_before_join_tests {
                             }
                         };
                         assert!(pump.is_none());
-                        frontend_worker_body_completion(result, cleanup, Ok(()))
+                        let (result, cleanup) =
+                            frontend_worker_body_completion(result, cleanup, Ok(()));
+                        frontend_worker_execution_result(result, Some(cleanup))
                     },
                 )
                 .unwrap();
@@ -13133,11 +13120,17 @@ mod scan_contract_tests {
                                     frontend_worker_execution_result(Ok(()), Some(cleanup))
                                 },
                                 move |terminal, completion| {
+                                    let receipt =
+                                        Arc::clone(&completion.terminal_diagnostic_receipt);
                                     let completion = finish_frontend_worker_execution(
                                         &terminal_runtime,
                                         &terminal,
                                         completion,
                                     );
+                                    assert!(Arc::ptr_eq(
+                                        &receipt,
+                                        &completion.terminal_diagnostic_receipt
+                                    ));
                                     done_tx.send(completion.cleanup_result.clone()).unwrap();
                                     // 実終端受付後のworker復帰を保留し、解放判定が完了通知の競合に依存しないことを検査する。
                                     return_rx.recv_timeout(Duration::from_secs(2)).unwrap();

@@ -125,29 +125,46 @@ impl FrontendRegistryEntry {
         }
     }
 
-    fn probe_lnb_power_is_consistent(&self, has_rail_key: bool) -> bool {
-        match (self.system, self.satellite_power_topology, self.lnb_profile) {
+    fn validated_probe_lnb(
+        &self,
+        rail_key: Option<String>,
+    ) -> Result<Option<(LnbRegistryProfile, String)>, RegistryCommitError> {
+        match (
+            self.system,
+            self.satellite_power_topology,
+            self.lnb_profile,
+            self.backend,
+            rail_key,
+        ) {
             (
                 FrontendSystem::IsdbS,
                 SatellitePowerTopology::InternalFixed15V,
-                Some(LnbRegistryProfile::EarthPt1FixedLnb),
-            ) => self.backend == FrontendBackendKind::LinuxDvb && has_rail_key,
-            (
+                Some(profile @ LnbRegistryProfile::EarthPt1FixedLnb),
+                FrontendBackendKind::LinuxDvb,
+                Some(key),
+            )
+            | (
                 FrontendSystem::IsdbS,
                 SatellitePowerTopology::InternalFixed15V,
-                Some(LnbRegistryProfile::Px4Device15VOnly),
-            ) => self.backend == FrontendBackendKind::Px4CharDevice && has_rail_key,
+                Some(profile @ LnbRegistryProfile::Px4Device15VOnly),
+                FrontendBackendKind::Px4CharDevice,
+                Some(key),
+            ) => Ok(Some((profile, key))),
             (
                 FrontendSystem::IsdbS,
                 SatellitePowerTopology::ExternalOrShared,
                 None | Some(LnbRegistryProfile::NoPower),
+                _,
+                None,
             )
             | (
                 FrontendSystem::IsdbT,
                 SatellitePowerTopology::UnknownOrDisabled,
                 None | Some(LnbRegistryProfile::NoPower),
-            ) => !has_rail_key,
-            _ => false,
+                _,
+                None,
+            ) => Ok(None),
+            _ => Err(RegistryCommitError::InvalidFrontendLnbProfile { id: self.id }),
         }
     }
 }
@@ -215,16 +232,11 @@ pub struct LnbRegistryEntry {
     pub profile: LnbRegistryProfile,
 }
 
-fn default_lnb_entry_for_frontend(
+fn lnb_entry_for_frontend(
     entry: &FrontendRegistryEntry,
     id: LnbRuntimeId,
-) -> Option<LnbRegistryEntry> {
-    let profile = match entry.lnb_profile? {
-        // ExternalOrSharedは衛星frontendへの給電を維持する製品配線上の根拠である。
-        // 呼出し元が制御できるILnb操作の根拠にはならないため、公開LNB endpointを生成しない。
-        LnbRegistryProfile::NoPower => return None,
-        profile => profile,
-    };
+    profile: LnbRegistryProfile,
+) -> LnbRegistryEntry {
     let name = match entry.backend {
         FrontendBackendKind::Px4CharDevice => {
             let dev = entry
@@ -239,12 +251,12 @@ fn default_lnb_entry_for_frontend(
             Some(format!("maleicacid-lnb-{path}"))
         }
     };
-    Some(LnbRegistryEntry {
+    LnbRegistryEntry {
         id,
         name,
         owner_frontend_id: entry.id,
         profile,
-    })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -706,7 +718,8 @@ impl RuntimeRegistry {
             return Err(RegistryCommitError::DuplicateFrontendId { id: entry.id });
         }
         let shared_control_fd = self.matching_control_fd(&entry);
-        self.register_frontend_with_lnb(entry, None, shared_control_fd)
+        self.register_verified_frontend(entry, shared_control_fd);
+        Ok(())
     }
 
     fn matching_control_fd(&self, entry: &FrontendRegistryEntry) -> Option<FrontendControlFd> {
@@ -758,14 +771,9 @@ impl RuntimeRegistry {
         lnb_physical_key: Option<String>,
     ) -> Result<(), RegistryCommitError> {
         let shared_control_fd = self.validated_probe_control_fd(&entry)?;
-        if !entry.probe_lnb_power_is_consistent(lnb_physical_key.is_some()) {
-            return Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id });
-        }
-        if let Some(key) = lnb_physical_key.as_deref() {
-            let profile = entry
-                .lnb_profile
-                .ok_or(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id })?;
-            if !self.lnb_probe_is_compatible(entry.backend, &entry.device_path, key, profile) {
+        let lnb = entry.validated_probe_lnb(lnb_physical_key)?;
+        if let Some((profile, key)) = &lnb {
+            if !self.lnb_probe_is_compatible(entry.backend, &entry.device_path, key, *profile) {
                 return Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id });
             }
         }
@@ -773,34 +781,30 @@ impl RuntimeRegistry {
         if self.frontends.contains_key(&entry.id) {
             return Err(RegistryCommitError::DuplicateFrontendId { id: entry.id });
         }
-        let lnb = match lnb_physical_key {
-            Some(key) => {
-                let id = self
-                    .lnb_registry
-                    .entries
-                    .last_key_value()
-                    .map_or(Some(0), |(id, _)| id.0.checked_add(1))
-                    .filter(|id| *id <= ANDROID15_TRM_RESOURCE_ID_MAX)
-                    .map(LnbRuntimeId)
-                    .ok_or(RegistryCommitError::RuntimeIdExhausted {
-                        kind: RuntimeRegistryKind::Lnb,
-                    })?;
-                let lnb_entry = default_lnb_entry_for_frontend(&entry, id)
-                    .ok_or(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id })?;
-                Some((lnb_entry, key))
-            }
-            None => None,
-        };
-        self.register_frontend_with_lnb(entry, lnb, shared_control_fd)
+        if let Some((profile, key)) = lnb {
+            let id = self
+                .lnb_registry
+                .entries
+                .last_key_value()
+                .map_or(Some(0), |(id, _)| id.0.checked_add(1))
+                .filter(|id| *id <= ANDROID15_TRM_RESOURCE_ID_MAX)
+                .map(LnbRuntimeId)
+                .ok_or(RegistryCommitError::RuntimeIdExhausted {
+                    kind: RuntimeRegistryKind::Lnb,
+                })?;
+            let lnb_entry = lnb_entry_for_frontend(&entry, id, profile);
+            self.register_verified_lnb(lnb_entry, key)?;
+        }
+        self.register_verified_frontend(entry, shared_control_fd);
+        Ok(())
     }
 
     // 検証済み候補・選抜済みsource・test専用入口からだけ、新規IDを確定する。
-    fn register_frontend_with_lnb(
+    fn register_verified_frontend(
         &mut self,
         entry: FrontendRegistryEntry,
-        lnb: Option<(LnbRegistryEntry, String)>,
         shared_control_fd: Option<FrontendControlFd>,
-    ) -> Result<(), RegistryCommitError> {
+    ) {
         let control_fd = shared_control_fd.unwrap_or_else(|| {
             FrontendControlFd::new(
                 entry.backend,
@@ -808,36 +812,28 @@ impl RuntimeRegistry {
             )
         });
         let runtime = FrontendRuntime::new_with_frontend_control_fd(entry.id.0, control_fd);
-        if let Some((lnb_entry, physical_key)) = lnb {
-            self.register_verified_lnb(lnb_entry, physical_key)?;
-        }
         // ここからのFrontend登録は失敗し得る操作を含まない。
         self.frontend_runtimes.insert(entry.id, runtime);
         self.frontend_demux_start_in_flight
             .insert(entry.id, Arc::new(AtomicBool::new(false)));
         self.frontends.insert(entry.id, entry);
-        Ok(())
     }
 
     /// 検証済みprobe登録簿の選抜分から公開用registryを構成する。
     /// ID・物理レールを呼出し元から受け取らず、同一の登録簿から移す。
-    pub(crate) fn selected_probe_registry(&self, retained_ids: &[i32]) -> Result<Self, HalError> {
+    pub(crate) fn selected_probe_registry(
+        &self,
+        retained_ids: &[FrontendRuntimeId],
+    ) -> Result<Self, HalError> {
         let mut selected = Self::default();
         for entry in self.frontends.values() {
-            if retained_ids.contains(&entry.id.0) {
+            if retained_ids.contains(&entry.id) {
                 let shared_control_fd = selected.matching_control_fd(entry);
-                selected
-                    .register_frontend_with_lnb(entry.clone(), None, shared_control_fd)
-                    .map_err(|_| {
-                        HalError::internal(
-                            HalInternalKind::InvariantViolation,
-                            "選択済みfrontendを確定できません",
-                        )
-                    })?;
+                selected.register_verified_frontend(entry.clone(), shared_control_fd);
             }
         }
         for entry in self.lnb_registry.entries.values() {
-            if !retained_ids.contains(&entry.owner_frontend_id.0) {
+            if !retained_ids.contains(&entry.owner_frontend_id) {
                 continue;
             }
             let physical_key = self.lnb_physical_key(entry.id).ok_or_else(|| {

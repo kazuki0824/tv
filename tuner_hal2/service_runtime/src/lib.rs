@@ -2344,7 +2344,15 @@ mod tests {
                 lnbs.iter().copied().map(LnbRuntimeId).collect::<Vec<_>>()
             );
         }
-        let selected = registry.selected_probe_registry(&retained).unwrap();
+        let selected = registry
+            .selected_probe_registry(
+                &retained
+                    .iter()
+                    .copied()
+                    .map(FrontendRuntimeId)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
         assert_eq!(selected.frontend_ids(), registry.frontend_ids());
         assert_eq!(selected.lnb_ids(), registry.lnb_ids());
         let mut service = TunerServiceRuntime::new();
@@ -2600,7 +2608,9 @@ mod tests {
 
             // 選抜後の再構成でも元のID・キーを保ち、同一nodeだけが制御FDを共有する。
             for retained in [[first_id, first_id + 1], [first_id + 1, first_id + 2]] {
-                let selected = registry.selected_probe_registry(&retained).unwrap();
+                let selected = registry
+                    .selected_probe_registry(&retained.map(FrontendRuntimeId))
+                    .unwrap();
                 let lnbs =
                     retained.map(|id| selected.lnb_for_frontend(FrontendRuntimeId(id)).unwrap().id);
                 assert_eq!(lnbs.map(|id| id.0), retained.map(|id| id - first_id));
@@ -2638,7 +2648,7 @@ mod tests {
                 [LnbRuntimeId(0), LnbRuntimeId(1), LnbRuntimeId(2)]
             );
             let mut selected = registry
-                .selected_probe_registry(&[first_id, first_id + 2])
+                .selected_probe_registry(&[first_id, first_id + 2].map(FrontendRuntimeId))
                 .unwrap();
             let mut next = first.clone();
             next.id = FrontendRuntimeId(first_id + 3);
@@ -2662,7 +2672,9 @@ mod tests {
             let mut max_lnb = registry.lnb_for_frontend(first.id).unwrap().clone();
             max_lnb.id = LnbRuntimeId(max_id);
             max_registry.register_lnb(max_lnb, "rail".into()).unwrap();
-            let mut selected_max = max_registry.selected_probe_registry(&[first_id]).unwrap();
+            let mut selected_max = max_registry
+                .selected_probe_registry(&[FrontendRuntimeId(first_id)])
+                .unwrap();
             let mut next = first.clone();
             next.id = FrontendRuntimeId(first_id + 1);
             assert_eq!(
