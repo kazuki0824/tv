@@ -12709,20 +12709,79 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum StoppedInputExpected {
+        Empty,
+        A,
+        B,
+    }
+
+    impl StoppedInputExpected {
+        fn bytes<'a>(self, a: &'a [u8], b: &'a [u8]) -> &'a [u8] {
+            match self {
+                Self::Empty => &[],
+                Self::A => a,
+                Self::B => b,
+            }
+        }
+    }
+
+    struct StoppedInputCase {
+        missed: u8,
+        stopped: StoppedInputExpected,
+        continuous_at_resume: StoppedInputExpected,
+        continuous_b_count: usize,
+    }
+
+    // 送信パケットをつくる分岐とは独立した、停止側/連続側の期待値。
+    const STOPPED_INPUT_CASES: [StoppedInputCase; 4] = [
+        StoppedInputCase {
+            missed: 0,
+            stopped: StoppedInputExpected::A,
+            continuous_at_resume: StoppedInputExpected::A,
+            continuous_b_count: 0,
+        },
+        StoppedInputCase {
+            missed: 2,
+            stopped: StoppedInputExpected::Empty,
+            continuous_at_resume: StoppedInputExpected::B,
+            continuous_b_count: 1,
+        },
+        StoppedInputCase {
+            missed: 15,
+            stopped: StoppedInputExpected::B,
+            continuous_at_resume: StoppedInputExpected::B,
+            continuous_b_count: 15,
+        },
+        StoppedInputCase {
+            missed: 16,
+            stopped: StoppedInputExpected::Empty,
+            continuous_at_resume: StoppedInputExpected::B,
+            continuous_b_count: 15,
+        },
+    ];
+
+    fn stopped_input_cases(raw: bool) -> impl Iterator<Item = &'static StoppedInputCase> {
+        STOPPED_INPUT_CASES.iter().filter(move |case| {
+            if raw {
+                // Raw経由ではCCが一周する停止と新規PUSIへの復帰を確認する。
+                case.missed != 2
+            } else {
+                case.missed <= 2
+            }
+        })
+    }
+
     #[test]
     fn stopped_section_filter_discards_only_missed_input() {
         let origin = TsInputOrigin::frontend(1);
         let a = [0x70, 0x70, 5, 0xe8, 0x01, 0x10, 0x20, 0x30];
         let b = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
-        for (raw_stop, missed) in [None, Some(73), Some(72)].into_iter().flat_map(|stop| {
-            // 直結の既存対照に加え、Raw経由ではCCが一周する停止と新規PUSIへの復帰を確認する。
-            let counts: &[u8] = if stop.is_some() {
-                &[0, 15, 16]
-            } else {
-                &[0, 2]
-            };
-            counts.iter().map(move |&count| (stop, count))
-        }) {
+        for (raw_stop, case) in [None, Some(73), Some(72)]
+            .into_iter()
+            .flat_map(|stop| stopped_input_cases(stop.is_some()).map(move |case| (stop, case)))
+        {
+            let missed = case.missed;
             let mut demux = started_filter_pair_for_input_test(FilterOpenType::TsSection, 0x14);
             if raw_stop.is_some() {
                 connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x14);
@@ -12779,21 +12838,8 @@ mod tests {
                         _ => None,
                     })
             };
-            assert_eq!(
-                delivered(74),
-                Some(if missed == 0 {
-                    a.as_slice()
-                } else {
-                    b.as_slice()
-                })
-            );
-            let expected_stopped = if missed == 0 {
-                a.as_slice()
-            } else if resume_at_start {
-                b.as_slice()
-            } else {
-                &[]
-            };
+            assert_eq!(delivered(74), Some(case.continuous_at_resume.bytes(&a, &b)));
+            let expected_stopped = case.stopped.bytes(&a, &b);
             assert_eq!(
                 delivered(73),
                 (!expected_stopped.is_empty()).then_some(expected_stopped)
@@ -12802,12 +12848,7 @@ mod tests {
                 demux.read_filter_fmq_bytes_for_test(73).unwrap(),
                 expected_stopped
             );
-            let complete_b_count = usize::from(if resume_at_start {
-                missed
-            } else {
-                missed.saturating_sub(1)
-            });
-            let expected_continuous = [a.to_vec(), b.repeat(complete_b_count)].concat();
+            let expected_continuous = [a.to_vec(), b.repeat(case.continuous_b_count)].concat();
             assert_eq!(
                 demux.read_filter_fmq_bytes_for_test(74).unwrap(),
                 expected_continuous
@@ -13053,7 +13094,7 @@ mod tests {
         let origin = TsInputOrigin::frontend(1);
         let a = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
         let b = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xb1, 0xb2, 0xb3];
-        for (raw_stop, sibling, missed) in [
+        for (raw_stop, sibling, case) in [
             (None, false),
             (Some(73), false),
             (Some(72), false),
@@ -13062,13 +13103,9 @@ mod tests {
         ]
         .into_iter()
         .flat_map(|(stop, sibling)| {
-            let counts: &[u8] = if stop.is_some() {
-                &[0, 15, 16]
-            } else {
-                &[0, 2]
-            };
-            counts.iter().map(move |&count| (stop, sibling, count))
+            stopped_input_cases(stop.is_some()).map(move |case| (stop, sibling, case))
         }) {
+            let missed = case.missed;
             let mut demux = started_filter_pair_for_input_test(FilterOpenType::TsPes, 0x100);
             if raw_stop.is_some() {
                 connect_raw_source_for_stop_test(&mut demux, 72, 73, 0x100);
@@ -13132,21 +13169,8 @@ mod tests {
                         _ => None,
                     })
             };
-            assert_eq!(
-                delivered(74),
-                Some(if missed == 0 {
-                    a.as_slice()
-                } else {
-                    b.as_slice()
-                })
-            );
-            let expected_stopped = if missed == 0 {
-                a.as_slice()
-            } else if resume_at_start {
-                b.as_slice()
-            } else {
-                &[]
-            };
+            assert_eq!(delivered(74), Some(case.continuous_at_resume.bytes(&a, &b)));
+            let expected_stopped = case.stopped.bytes(&a, &b);
             assert_eq!(
                 delivered(73),
                 (!expected_stopped.is_empty()).then_some(expected_stopped)
@@ -13155,12 +13179,7 @@ mod tests {
                 demux.read_filter_fmq_bytes_for_test(73).unwrap(),
                 expected_stopped
             );
-            let complete_b_count = usize::from(if resume_at_start {
-                missed
-            } else {
-                missed.saturating_sub(1)
-            });
-            let expected_continuous = [a.to_vec(), b.repeat(complete_b_count)].concat();
+            let expected_continuous = [a.to_vec(), b.repeat(case.continuous_b_count)].concat();
             assert_eq!(
                 demux.read_filter_fmq_bytes_for_test(74).unwrap(),
                 expected_continuous
