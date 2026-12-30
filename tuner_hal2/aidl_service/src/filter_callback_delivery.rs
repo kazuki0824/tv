@@ -150,6 +150,77 @@ fn release_undelivered_media(
     recorded_error.map_or(release_result, Err)
 }
 
+// 未開始の長さ票はFMQのbyte列と不可分。計画・開始前の失敗でも正本の保留経路へ戻す。
+// Binder開始済みと境界失効済みの票は同じservice入口で失効と判定される。
+fn settle_undelivered_callbacks(
+    context: Option<&SharedAidlServiceContext>,
+    runtime: &Arc<Mutex<TunerServiceRuntime>>,
+    batch: Vec<FilterEventDeliverySnapshot>,
+    recorded_error: Option<HalError>,
+) -> Result<(), HalError> {
+    let is_length_order = |snapshot: &FilterEventDeliverySnapshot| {
+        snapshot.has_callback_order()
+            && matches!(
+                snapshot.event(),
+                FilterEventDelivery::Section { .. } | FilterEventDelivery::Pes { .. }
+            )
+    };
+    let mut failures = FirstErrorCollector::new();
+    let prior = release_undelivered_media(context, runtime, &batch, recorded_error).err();
+    if let Some(first) = batch.iter().find(|snapshot| is_length_order(snapshot)) {
+        let handle = AidlObjectHandle::new(
+            AidlObjectKind::Filter,
+            first.object_id(),
+            first.generation(),
+        );
+        let mut deferred = false;
+        let result = (|| {
+            let mut service = TunerServiceRuntime::lock_shared(runtime, "未配送長さ通知の保留")?;
+            for snapshot in batch.into_iter().filter(is_length_order) {
+                match service.defer_filter_callback_snapshot(snapshot) {
+                    Ok(transferred) => deferred |= transferred,
+                    Err(FilterCallbackDeferError::Failed(error)) => {
+                        // 登録不整合を報告しても正本の保留移管は成立し得る。
+                        deferred = true;
+                        failures.push_error(error);
+                    }
+                    Err(FilterCallbackDeferError::ForeignOwner { snapshot, .. }) => {
+                        // 同一runtimeが発行した票のみを処理する。別発行元へは移管しない。
+                        let _foreign_snapshot = snapshot;
+                        failures.push_error(HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "同一service内のcallback保留移管で発行元が一致しません",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        failures.push_result(result);
+        if deferred {
+            failures.push_result(
+                maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime),
+            );
+        }
+        if let Err(error) = failures.into_result() {
+            if !prior
+                .as_ref()
+                .is_some_and(|previous| previous == &error || previous.primary_error() == &error)
+            {
+                let result = finish_filter_callback_delivery_failure(
+                    context,
+                    runtime,
+                    handle,
+                    CallbackDeliveryFailurePhase::RuntimePolicySkip,
+                    error,
+                );
+                return prior.map_or(result, Err);
+            }
+        }
+    }
+    prior.map_or(Ok(()), Err)
+}
+
 fn run_filter_delay_delivery(
     weak_context: Weak<AidlServiceContext>,
     control: WorkerContext,
@@ -484,26 +555,39 @@ fn plan_current_callback_batch(
         if matches!(plan, FilterCallbackDispatchPlan::Deferred) {
             // 途中で失敗しても未処理の票を呼出し元の未配送回収に残す。
             let mut remaining = std::mem::take(batch).into_iter();
+            let mut deferred = false;
+            let mut failures = FirstErrorCollector::new();
             while let Some(event) = remaining.next() {
-                if let Err(error) = service.defer_filter_callback_snapshot(event) {
-                    let primary = match error {
-                        FilterCallbackDeferError::Failed(error) => error,
-                        FilterCallbackDeferError::ForeignOwner { snapshot, .. } => {
-                            // この配送元と同じservice以外の票は移管しない。
-                            // 未処理の回収経路へ元の票を残して不変条件違反を報告する。
-                            batch.push(*snapshot);
-                            HalError::internal(
-                                HalInternalKind::InvariantViolation,
-                                "同一service内のcallback保留移管で発行元が一致しません",
-                            )
-                        }
-                    };
-                    batch.extend(remaining);
-                    return Err(primary);
+                match service.defer_filter_callback_snapshot(event) {
+                    Ok(transferred) => deferred |= transferred,
+                    Err(error) => {
+                        let primary = match error {
+                            FilterCallbackDeferError::Failed(error) => {
+                                deferred = true;
+                                error
+                            }
+                            FilterCallbackDeferError::ForeignOwner { snapshot, .. } => {
+                                // 別発行元の票は未処理の回収経路へ残す。
+                                batch.push(*snapshot);
+                                HalError::internal(
+                                    HalInternalKind::InvariantViolation,
+                                    "同一service内のcallback保留移管で発行元が一致しません",
+                                )
+                            }
+                        };
+                        batch.extend(remaining);
+                        failures.push_error(primary);
+                        break;
+                    }
                 }
             }
             drop(service);
-            maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime)?;
+            if deferred {
+                failures.push_result(
+                    maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime),
+                );
+            }
+            failures.into_result()?;
         }
         Ok(plan)
     })();
@@ -638,19 +722,19 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 }
                 Ok(FilterCallbackDispatchPlan::Deferred) => continue,
                 Ok(FilterCallbackDispatchPlan::Stale) => {
-                    failures.push_result(release_undelivered_media(
+                    failures.push_result(settle_undelivered_callbacks(
                         context.as_ref(),
                         runtime,
-                        &batch,
+                        batch,
                         None,
                     ));
                     continue;
                 }
                 Err(error) => {
-                    failures.push_result(release_undelivered_media(
+                    failures.push_result(settle_undelivered_callbacks(
                         context.as_ref(),
                         runtime,
-                        &batch,
+                        batch,
                         Some(error),
                     ));
                     continue;
@@ -672,10 +756,10 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                             Ok(false) => None,
                             Err(error) => Some(error),
                         };
-                        failures.push_result(release_undelivered_media(
+                        failures.push_result(settle_undelivered_callbacks(
                             context.as_ref(),
                             runtime,
-                            &batch,
+                            batch,
                             recorded_error,
                         ));
                         continue;
@@ -688,10 +772,10 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                             CallbackDeliveryFailurePhase::RuntimePolicySkip,
                             primary,
                         );
-                        failures.push_result(release_undelivered_media(
+                        failures.push_result(settle_undelivered_callbacks(
                             context.as_ref(),
                             runtime,
-                            &batch,
+                            batch,
                             recorded.err(),
                         ));
                         continue;
@@ -714,10 +798,10 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     Ok(false) => None,
                     Err(error) => Some(error),
                 };
-                failures.push_result(release_undelivered_media(
+                failures.push_result(settle_undelivered_callbacks(
                     None,
                     runtime,
-                    &batch,
+                    batch,
                     recorded_error,
                 ));
                 continue;
@@ -752,10 +836,10 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         Ok(false) => None,
                         Err(error) => Some(error),
                     };
-                    failures.push_result(release_undelivered_media(
+                    failures.push_result(settle_undelivered_callbacks(
                         Some(&context),
                         runtime,
-                        &batch,
+                        batch,
                         recorded_error,
                     ));
                     continue;
@@ -823,10 +907,10 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     Ok(false) => None,
                     Err(error) => Some(error),
                 };
-                failures.push_result(release_undelivered_media(
+                failures.push_result(settle_undelivered_callbacks(
                     Some(&context),
                     runtime,
-                    &batch,
+                    batch,
                     recorded_error,
                 ));
                 continue;
@@ -856,10 +940,10 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         Ok(false) => None,
                         Err(error) => Some(error),
                     };
-                    failures.push_result(release_undelivered_media(
+                    failures.push_result(settle_undelivered_callbacks(
                         Some(&context),
                         runtime,
-                        &batch,
+                        batch,
                         recorded_error,
                     ));
                     continue;
@@ -872,10 +956,10 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::RuntimePolicySkip,
                         primary,
                     );
-                    failures.push_result(release_undelivered_media(
+                    failures.push_result(settle_undelivered_callbacks(
                         Some(&context),
                         runtime,
-                        &batch,
+                        batch,
                         recorded.err(),
                     ));
                     continue;

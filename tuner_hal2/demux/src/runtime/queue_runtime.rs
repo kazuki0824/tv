@@ -1786,21 +1786,29 @@ impl FilterProducerDrainGate {
             Ok(data) => data,
             Err(error) => return Err(Box::new((error, order))),
         };
+        let length = CallbackKind::of(order.event()) == CallbackKind::Length;
+        // 長さ通知は確定済みFMQのbyte列に対応する。未確定drain中も現行票を保持し、
+        // 境界commitでのみ破棄する。他の通知の移管契約は変えない。
         if !Arc::ptr_eq(&self.inner, &order.key.gate)
-            || data.state != GateState::Open
+            || (!length && data.state != GateState::Open)
             || data
                 .current_callback(order.key.generation, order.key.sequence, order.key.revision)
                 .is_none()
         {
             return Ok(FilterCallbackDeferOutcome::Unconsumed(order));
         }
-        if data.callback_in_flight == Some((order.key.generation, order.key.sequence)) {
+        if !length && data.callback_in_flight == Some((order.key.generation, order.key.sequence)) {
             return Err(Box::new((
                 gate_error("cannot defer a notification with an admitted callback"),
                 order,
             )));
         }
         let Some(revision) = order.key.revision.checked_add(1) else {
+            if length {
+                // 移管不能な長さ通知の後続を送ってFMQ位置をずらしてはならない。
+                data.callback_length_blocked = true;
+                self.inner.drained.notify_all();
+            }
             return Err(Box::new((
                 gate_error("callback transfer revision exhausted"),
                 order,
@@ -1810,6 +1818,9 @@ impl FilterProducerDrainGate {
             return Ok(FilterCallbackDeferOutcome::Unconsumed(order));
         };
         // 同じmap要素が保留通知を所有する。producer枠も通知の複製も使わない。
+        // 開始前の長さ通知permitは旧revisionで失効する。旧permit自身のDropまで
+        // callback_in_flightは保持するため、再取得票のBinder開始は先行しない。
+        // 既にBinder開始済みの通常通知はmapから消えており、この入口には到達しない。
         entry.revision = revision;
         let FilterCallbackOrder {
             key,
@@ -2371,6 +2382,136 @@ mod dvr_queue_cleanup_tests {
         )
         .unwrap()
         .unwrap()
+    }
+
+    #[test]
+    fn length_deferral_revokes_admitted_unstarted_permit_without_releasing_inflight_slot() {
+        let gate = FilterProducerDrainGate::new(4).unwrap();
+        let a = projected_notice(&gate);
+        let b = projected_notice(&gate);
+        let first_sequence = a.sequence();
+        let mut old = gate
+            .callback_admission(&a)
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            gate.defer_callback_order(a).unwrap(),
+            FilterCallbackDeferOutcome::Deferred
+        ));
+        assert!(matches!(
+            gate.plan_callback_order(&b, false, None).unwrap(),
+            FilterCallbackOrderPlan::Deferred
+        ));
+        assert!(!old.is_current().unwrap());
+        assert!(!old.mark_started().unwrap());
+        let mut returned = gate.take_deferred_callback_orders().unwrap();
+        let a = returned.pop().unwrap();
+        assert_eq!(a.sequence(), first_sequence);
+        assert_eq!(
+            gate.inner.data.lock().unwrap().callback_in_flight,
+            Some((a.generation(), a.sequence()))
+        );
+        let admission = gate.callback_admission(&a).unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            entered_tx.send(()).unwrap();
+            acquired_tx
+                .send(admission.acquire().unwrap().unwrap())
+                .unwrap();
+        });
+        entered_rx.recv().unwrap();
+        // old permit owns the in-flight slot until its destructor; the transferred revision cannot acquire first.
+        assert!(acquired_rx.try_recv().is_err());
+        drop(old);
+        let mut new_permit = acquired_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(new_permit.mark_started_with_orders(&[&a]).unwrap());
+        new_permit.mark_committed();
+        drop(new_permit);
+        waiter.join().unwrap();
+        let mut next = gate
+            .callback_admission(&b)
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .unwrap();
+        assert!(next.mark_started_with_orders(&[&b]).unwrap());
+        next.mark_committed();
+    }
+
+    #[test]
+    fn length_deferral_during_uncommitted_drain_is_kept_only_if_boundary_aborts() {
+        for commit in [false, true] {
+            let gate = FilterProducerDrainGate::new(4).unwrap();
+            let a = projected_notice(&gate);
+            let b = projected_notice(&gate);
+            let sequence = a.sequence();
+            let drain = gate.begin_drain(FilterDrainBoundary::Flush).unwrap();
+            assert!(matches!(
+                gate.defer_callback_order(a).unwrap(),
+                FilterCallbackDeferOutcome::Deferred
+            ));
+            if commit {
+                drain.commit().unwrap();
+            } else {
+                drop(drain);
+            }
+            let orders = gate.take_deferred_callback_orders().unwrap();
+            assert_eq!(orders.len(), usize::from(!commit));
+            if let Some(order) = orders.first() {
+                assert_eq!(order.sequence(), sequence);
+                let mut permit = gate
+                    .callback_admission(order)
+                    .unwrap()
+                    .acquire()
+                    .unwrap()
+                    .unwrap();
+                assert!(permit.mark_started_with_orders(&[order]).unwrap());
+                permit.mark_committed();
+            }
+            assert_eq!(gate.is_callback_order_current(&b).unwrap(), !commit);
+        }
+    }
+
+    #[test]
+    fn exhausted_length_deferral_revision_blocks_following_notices() {
+        let gate = FilterProducerDrainGate::new(4).unwrap();
+        let mut a = projected_notice(&gate);
+        let b = projected_notice(&gate);
+        a.key.revision = u64::MAX;
+        gate.inner
+            .data
+            .lock()
+            .unwrap()
+            .projected_callback_orders
+            .get_mut(&a.sequence())
+            .unwrap()
+            .revision = u64::MAX;
+        let (_error, returned) = *gate.defer_callback_order(a).unwrap_err();
+        assert!(matches!(
+            gate.plan_callback_order(&b, false, None).unwrap(),
+            FilterCallbackOrderPlan::Stale
+        ));
+        drop(returned);
+        assert!(gate
+            .callback_admission(&b)
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .is_none());
+        let drain = gate.begin_drain(FilterDrainBoundary::Flush).unwrap();
+        drain.commit().unwrap();
+        let next = projected_notice(&gate);
+        assert!(gate
+            .callback_admission(&next)
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .is_some());
     }
 
     #[test]
