@@ -3671,19 +3671,6 @@ mod frontend_root_reopen_tests {
         }
     }
 
-    fn open_lnb(runtime: &mut TunerServiceRuntime, id: i32) -> RuntimeObjectEntry {
-        runtime
-            .root_open_txn()
-            .open_lnb_root_object_for_id(
-                id,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenLnbById,
-                },
-            )
-            .unwrap()
-    }
-
     fn runtime_with_frontend(frontend_id: i32) -> TunerServiceRuntime {
         let mut runtime = TunerServiceRuntime::new();
         assert_eq!(
@@ -3868,9 +3855,7 @@ mod frontend_root_reopen_tests {
     fn public_close_releases_assignment_before_physical_gate_returns() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
         use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
-        use maleicacid_tuner_hal2_domain_request::{
-            AidlApi, AidlMethodCall, AidlObjectKind, LnbVoltageRequest,
-        };
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
         use std::sync::{Arc, Mutex};
         for profile in [
@@ -3882,16 +3867,7 @@ mod frontend_root_reopen_tests {
             let lnb = LnbRuntimeId(10001);
             let peer = LnbRuntimeId(10002);
             service.set_frontend_lnb(frontend.0, lnb.0).unwrap();
-            let entry = service
-                .root_open_txn()
-                .open_lnb_root_object_for_id(
-                    lnb.0,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenLnbById,
-                    },
-                )
-                .unwrap();
+            let entry = crate::tests::open_lnb(&mut service, lnb.0);
             let prepared = service
                 .lnb_control_txn()
                 .prepare_voltage(peer.0, LnbVoltageRequest::Voltage15V)
@@ -3949,16 +3925,7 @@ mod frontend_root_reopen_tests {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
         use crate::registry::LnbRegistryProfile;
         let mut service = runtime_with_lnb(LnbRegistryProfile::NoPower);
-        let object = service
-            .root_open_txn()
-            .open_lnb_root_object_for_id(
-                10001,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenLnbById,
-                },
-            )
-            .unwrap();
+        let object = crate::tests::open_lnb(&mut service, 10001);
         (Arc::new(std::sync::Mutex::new(service)), object)
     }
 
@@ -4357,8 +4324,8 @@ mod frontend_root_reopen_tests {
                         .root_open_txn()
                         .open_frontend_root_object_for_id(2, open_method())
                         .unwrap();
-                    let lnb = open_lnb(&mut runtime, 10001);
-                    let peer = open_lnb(&mut runtime, 10002);
+                    let lnb = crate::tests::open_lnb(&mut runtime, 10001);
+                    let peer = crate::tests::open_lnb(&mut runtime, 10002);
                     let root = if frontend_root { &frontend } else { &lnb };
                     let command = if drop_leak {
                         let plan = quarantine_object_drop_leak_use_case(
@@ -4498,8 +4465,8 @@ mod frontend_root_reopen_tests {
                 .root_open_txn()
                 .open_frontend_root_object_for_id(1, open_method())
                 .unwrap();
-            let lnb = open_lnb(&mut runtime, 10001);
-            let peer = open_lnb(&mut runtime, 10002);
+            let lnb = crate::tests::open_lnb(&mut runtime, 10001);
+            let peer = crate::tests::open_lnb(&mut runtime, 10002);
             assert_eq!(
                 runtime
                     .registry()
@@ -4548,9 +4515,9 @@ mod frontend_root_reopen_tests {
             .root_open_txn()
             .open_frontend_root_object_for_id(1, open_method())
             .unwrap();
-        let first = open_lnb(&mut service, 10001);
-        let peer = open_lnb(&mut service, 10002);
-        let extra = open_lnb(&mut service, 10003);
+        let first = crate::tests::open_lnb(&mut service, 10001);
+        let peer = crate::tests::open_lnb(&mut service, 10002);
+        let extra = crate::tests::open_lnb(&mut service, 10003);
         assert_eq!(
             service
                 .registry()
@@ -4628,22 +4595,15 @@ mod frontend_root_reopen_tests {
                     let mut service = shared_power_profile_runtime(profile);
                     let lnb_id = LnbRuntimeId(10001);
                     let peer = LnbRuntimeId(10002);
-                    let mut first = lnb_first.then(|| {
-                        service
-                            .root_open_txn()
-                            .open_lnb_root_object_for_id(lnb_id.0, open_method_lnb.clone())
-                            .unwrap()
-                    });
+                    let mut first =
+                        lnb_first.then(|| crate::tests::open_lnb(&mut service, lnb_id.0));
                     let frontend = service
                         .root_open_txn()
                         .open_frontend_root_object_for_id(1, open_method())
                         .unwrap();
-                    let lnb = first.take().unwrap_or_else(|| {
-                        service
-                            .root_open_txn()
-                            .open_lnb_root_object_for_id(lnb_id.0, open_method_lnb.clone())
-                            .unwrap()
-                    });
+                    let lnb = first
+                        .take()
+                        .unwrap_or_else(|| crate::tests::open_lnb(&mut service, lnb_id.0));
                     service.set_frontend_lnb(1, lnb_id.0).unwrap();
                     register_lnb_callback_and_apply_peer_voltage(&mut service, &lnb, peer);
                     service
@@ -4766,10 +4726,7 @@ mod frontend_root_reopen_tests {
                         ));
                     }
                     let mut guard = runtime.lock().unwrap();
-                    let reopened = guard
-                        .root_open_txn()
-                        .open_lnb_root_object_for_id(lnb_id.0, open_method_lnb.clone())
-                        .unwrap();
+                    let reopened = crate::tests::open_lnb(&mut guard, lnb_id.0);
                     assert_ne!(reopened.object_id(), lnb.object_id());
                     assert!(crate::object_lifecycle::aidl_object_live(
                         &guard,
@@ -4830,14 +4787,8 @@ mod frontend_root_reopen_tests {
                     .root_open_txn()
                     .open_frontend_root_object_for_id(owner.0, open_method())
                     .unwrap();
-                let open_lnb_method = AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenLnbById,
-                };
-                let lnb = service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(id.0, open_lnb_method.clone())
-                    .unwrap();
+
+                let lnb = crate::tests::open_lnb(&mut service, id.0);
                 service.set_frontend_lnb(owner.0, id.0).unwrap();
                 register_lnb_callback_and_apply_peer_voltage(&mut service, &lnb, peer);
                 for (owner_id, lnb_id) in [(owner, id), (peer_owner, peer)] {
@@ -5004,10 +4955,7 @@ mod frontend_root_reopen_tests {
                     service.registry().lnb_runtime(id).unwrap().state(),
                     LnbRuntimeState::Closed
                 );
-                let reopened = service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(id.0, open_lnb_method)
-                    .unwrap();
+                let reopened = crate::tests::open_lnb(&mut service, id.0);
                 assert_ne!(reopened.object_id(), lnb.object_id());
             }
         }
@@ -5031,16 +4979,7 @@ mod frontend_root_reopen_tests {
                 .root_open_txn()
                 .open_frontend_root_object_for_id(1, open_method())
                 .unwrap();
-            let lnb = service
-                .root_open_txn()
-                .open_lnb_root_object_for_id(
-                    id.0,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenLnbById,
-                    },
-                )
-                .unwrap();
+            let lnb = crate::tests::open_lnb(&mut service, id.0);
             register_lnb_callback_and_apply_peer_voltage(&mut service, &lnb, peer);
             service
                 .registry_mut_for_test()
@@ -5134,16 +5073,7 @@ mod frontend_root_reopen_tests {
                     .open_frontend_root_object_for_id(1, open_method())
                     .unwrap()
             } else {
-                service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(
-                        first.0,
-                        AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenLnbById,
-                        },
-                    )
-                    .unwrap()
+                crate::tests::open_lnb(&mut service, first.0)
             };
             for id in [first, last] {
                 if id == first && !first_public_demand {
@@ -5269,16 +5199,7 @@ mod frontend_root_reopen_tests {
                     .open_frontend_root_object_for_id(1, open_method())
                     .unwrap()
             } else {
-                service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(
-                        lnb_id.0,
-                        AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenLnbById,
-                        },
-                    )
-                    .unwrap()
+                crate::tests::open_lnb(&mut service, lnb_id.0)
             };
             if prior_public_with_fixed {
                 let prepared = service
@@ -5679,16 +5600,7 @@ mod frontend_root_reopen_tests {
         )));
         let (object, authority) = {
             let mut guard = runtime.lock().unwrap();
-            let object = guard
-                .root_open_txn()
-                .open_lnb_root_object_for_id(
-                    lnb_id.0,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenLnbById,
-                    },
-                )
-                .unwrap();
+            let object = crate::tests::open_lnb(&mut guard, lnb_id.0);
             let authority = guard.registry().lnb_physical_io_authority(lnb_id).unwrap();
             (object, authority)
         };
@@ -5848,16 +5760,7 @@ mod frontend_root_reopen_tests {
                 .root_open_txn()
                 .open_frontend_root_object_for_id(1, open_method())
                 .unwrap();
-            let lnb_object = service
-                .root_open_txn()
-                .open_lnb_root_object_for_id(
-                    lnb_id.0,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenLnbById,
-                    },
-                )
-                .unwrap();
+            let lnb_object = crate::tests::open_lnb(&mut service, lnb_id.0);
             let prepared = service
                 .lnb_control_txn()
                 .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
@@ -6108,18 +6011,7 @@ mod frontend_root_reopen_tests {
                         .open_frontend_root_object_for_id(id, open_method())
                         .unwrap()
                 });
-                let lnb_objects = lnbs.map(|id| {
-                    service
-                        .root_open_txn()
-                        .open_lnb_root_object_for_id(
-                            id.0,
-                            AidlMethodCall::PublicApi {
-                                object: AidlObjectKind::Tuner,
-                                api: AidlApi::TunerOpenLnbById,
-                            },
-                        )
-                        .unwrap()
-                });
+                let lnb_objects = lnbs.map(|id| crate::tests::open_lnb(&mut service, id.0));
                 for id in lnbs {
                     let prepared = service
                         .lnb_control_txn()
@@ -6326,18 +6218,9 @@ mod frontend_root_reopen_tests {
                         .root_open_txn()
                         .open_frontend_root_object_for_id(1, open_method())
                         .unwrap();
-                    let open_method = || AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenLnbById,
-                    };
-                    let old = service
-                        .root_open_txn()
-                        .open_lnb_root_object_for_id(a.0, open_method())
-                        .unwrap();
-                    let _peer = service
-                        .root_open_txn()
-                        .open_lnb_root_object_for_id(b.0, open_method())
-                        .unwrap();
+
+                    let old = crate::tests::open_lnb(&mut service, a.0);
+                    let _peer = crate::tests::open_lnb(&mut service, b.0);
                     let apply = |service: &mut TunerServiceRuntime, id: LnbRuntimeId, voltage| {
                         let prepared = service
                                 .lnb_control_txn()
@@ -6386,10 +6269,7 @@ mod frontend_root_reopen_tests {
                         assert_eq!(lnb.backend_committed_state(), history);
                         assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
                         assert!(!lnb.has_public_voltage_demand());
-                        let new_object = guard
-                            .root_open_txn()
-                            .open_lnb_root_object_for_id(a.0, open_method())
-                            .unwrap();
+                        let new_object = crate::tests::open_lnb(&mut guard, a.0);
                         assert_ne!(new_object.object_id(), old.object_id());
                         assert_eq!(
                             guard.registry().lnb_runtime(a).unwrap().state(),
@@ -6724,16 +6604,7 @@ mod frontend_root_reopen_tests {
                     let a = LnbRuntimeId(10001);
                     let b = LnbRuntimeId(10002);
                     let frontend = FrontendRuntimeId(1);
-                    let object = service
-                        .root_open_txn()
-                        .open_lnb_root_object_for_id(
-                            a.0,
-                            AidlMethodCall::PublicApi {
-                                object: AidlObjectKind::Tuner,
-                                api: AidlApi::TunerOpenLnbById,
-                            },
-                        )
-                        .unwrap();
+                    let object = crate::tests::open_lnb(&mut service, a.0);
                     let apply = |service: &mut TunerServiceRuntime, voltage| {
                         let p = service.lnb_control_txn().prepare_voltage(b.0, voltage)
                                 .unwrap_or_else(|e| panic!("{profile:?} fixed={fixed_history} dropped={dropped} drop_stage={drop_stage:?} voltage={voltage:?}: {e:?}"));
@@ -6857,16 +6728,7 @@ mod frontend_root_reopen_tests {
                 .open_frontend_root_object_for_id(1, open_method())
                 .unwrap();
             for id in [10001, 10002] {
-                service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(
-                        id,
-                        AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenLnbById,
-                        },
-                    )
-                    .unwrap();
+                crate::tests::open_lnb(&mut service, id);
                 let prepared = service
                     .lnb_control_txn()
                     .prepare_voltage(id, LnbVoltageRequest::Voltage15V)
@@ -6963,18 +6825,8 @@ mod frontend_root_reopen_tests {
                             .root_open_txn()
                             .open_frontend_root_object_for_id(1, open_method())
                             .unwrap();
-                        let lnb_objects = [10001, 10002].map(|id| {
-                            service
-                                .root_open_txn()
-                                .open_lnb_root_object_for_id(
-                                    id,
-                                    AidlMethodCall::PublicApi {
-                                        object: AidlObjectKind::Tuner,
-                                        api: AidlApi::TunerOpenLnbById,
-                                    },
-                                )
-                                .unwrap()
-                        });
+                        let lnb_objects =
+                            [10001, 10002].map(|id| crate::tests::open_lnb(&mut service, id));
                         let apply = |service: &mut TunerServiceRuntime, id, voltage| {
                             let prepared = service
                                 .lnb_control_txn()
@@ -7065,16 +6917,7 @@ mod frontend_root_reopen_tests {
                             let mut guard = shared.lock().unwrap();
                             if last_close {
                                 close(&mut guard, 1);
-                                guard
-                                    .root_open_txn()
-                                    .open_lnb_root_object_for_id(
-                                        10002,
-                                        AidlMethodCall::PublicApi {
-                                            object: AidlObjectKind::Tuner,
-                                            api: AidlApi::TunerOpenLnbById,
-                                        },
-                                    )
-                                    .unwrap();
+                                crate::tests::open_lnb(&mut guard, 10002);
                             } else {
                                 apply(&mut guard, 10002, LnbVoltageRequest::None);
                             }
@@ -7253,18 +7096,9 @@ mod frontend_root_reopen_tests {
                         let a = LnbRuntimeId(10001);
                         let b = LnbRuntimeId(10002);
                         let mut service = shared_power_profile_runtime(profile);
-                        let open_method = || AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenLnbById,
-                        };
-                        let object = service
-                            .root_open_txn()
-                            .open_lnb_root_object_for_id(a.0, open_method())
-                            .unwrap();
-                        let peer = service
-                            .root_open_txn()
-                            .open_lnb_root_object_for_id(b.0, open_method())
-                            .unwrap();
+
+                        let object = crate::tests::open_lnb(&mut service, a.0);
+                        let peer = crate::tests::open_lnb(&mut service, b.0);
                         let apply = |service: &mut TunerServiceRuntime, id, voltage| {
                             let prepared = service
                                 .lnb_control_txn()
@@ -7330,10 +7164,7 @@ mod frontend_root_reopen_tests {
                                     .unwrap();
                                 finish_simulated_close(&mut guard, attempt.completion, Ok(()))
                                     .unwrap();
-                                let new_peer = guard
-                                    .root_open_txn()
-                                    .open_lnb_root_object_for_id(b.0, open_method())
-                                    .unwrap();
+                                let new_peer = crate::tests::open_lnb(&mut guard, b.0);
                                 assert_ne!(new_peer.object_id(), peer.object_id());
                             } else {
                                 apply(&mut guard, b.0, LnbVoltageRequest::None);
@@ -7411,16 +7242,7 @@ mod frontend_root_reopen_tests {
                 let a = LnbRuntimeId(10001);
                 let b = LnbRuntimeId(10002);
                 let frontend = FrontendRuntimeId(1);
-                let object = service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(
-                        a.0,
-                        AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenLnbById,
-                        },
-                    )
-                    .unwrap();
+                let object = crate::tests::open_lnb(&mut service, a.0);
                 crate::tests::acquire_probe_fixed_15v(&mut service, frontend, a);
                 let runtime = Arc::new(Mutex::new(service));
                 complete_drop_leak(&runtime, &object);
@@ -7533,16 +7355,7 @@ mod frontend_root_reopen_tests {
                 let lnb_id = LnbRuntimeId(10001);
                 let frontend_id = FrontendRuntimeId(1);
                 let mut service = runtime_with_lnb(profile);
-                let object = service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(
-                        lnb_id.0,
-                        AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenLnbById,
-                        },
-                    )
-                    .unwrap();
+                let object = crate::tests::open_lnb(&mut service, lnb_id.0);
                 crate::tests::acquire_probe_fixed_15v(&mut service, frontend_id, lnb_id);
                 let target = LnbElectricalState {
                     voltage: LnbVoltage::Voltage15V,
@@ -7668,16 +7481,7 @@ mod frontend_root_reopen_tests {
                         .open_frontend_root_object_for_id(1, open_method())
                         .unwrap()
                 } else {
-                    runtime
-                        .root_open_txn()
-                        .open_lnb_root_object_for_id(
-                            10001,
-                            AidlMethodCall::PublicApi {
-                                object: AidlObjectKind::Tuner,
-                                api: AidlApi::TunerOpenLnbById,
-                            },
-                        )
-                        .unwrap()
+                    crate::tests::open_lnb(&mut runtime, 10001)
                 };
                 let command = if matches!(
                     kind,
@@ -7749,16 +7553,7 @@ mod frontend_root_reopen_tests {
         let lnb = LnbRuntimeId(10001);
         let make = || {
             let mut service = runtime_with_lnb(LnbRegistryProfile::NoPower);
-            let entry = service
-                .root_open_txn()
-                .open_lnb_root_object_for_id(
-                    lnb.0,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenLnbById,
-                    },
-                )
-                .unwrap();
+            let entry = crate::tests::open_lnb(&mut service, lnb.0);
             let plan = quarantine_object_drop_leak_use_case(
                 &mut service,
                 entry.object_id(),

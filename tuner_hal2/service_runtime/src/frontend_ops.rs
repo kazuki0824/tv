@@ -1804,16 +1804,7 @@ mod fixed_power_begin_tests {
                             .is_err());
                     }
                     let object = public_open.map(|id| {
-                        let object = service
-                            .root_open_txn()
-                            .open_lnb_root_object_for_id(
-                                id.0,
-                                AidlMethodCall::PublicApi {
-                                    object: AidlObjectKind::Tuner,
-                                    api: AidlApi::TunerOpenLnbById,
-                                },
-                            )
-                            .unwrap();
+                        let object = crate::tests::open_lnb(&mut service, id.0);
                         service.commit_lnb_callback_registration(id.0).unwrap();
                         (id, object)
                     });
@@ -2835,16 +2826,7 @@ mod fixed_power_begin_tests {
                 .is_stable_locked_tune_reentry(frontend_id.0, &request)
                 .unwrap());
             if peer != Peer::Unopened {
-                service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(
-                        10002,
-                        AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenLnbById,
-                        },
-                    )
-                    .unwrap();
+                crate::tests::open_lnb(&mut service, 10002);
                 if peer != Peer::DropWithoutDemand {
                     let prepared = service
                         .lnb_control_txn()

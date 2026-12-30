@@ -227,6 +227,19 @@ mod tests {
             })
     }
 
+    pub(crate) fn open_lnb(runtime: &mut TunerServiceRuntime, id: i32) -> RuntimeObjectEntry {
+        runtime
+            .root_open_txn()
+            .open_lnb_root_object_for_id(
+                id,
+                AidlMethodCall::PublicApi {
+                    object: AidlObjectKind::Tuner,
+                    api: AidlApi::TunerOpenLnbById,
+                },
+            )
+            .unwrap()
+    }
+
     pub(crate) fn commit_single_candidate_auto_scan_for_test(
         service: &mut TunerServiceRuntime,
         frontend_id: i32,

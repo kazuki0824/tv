@@ -605,10 +605,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     service.registry().selected_lnb_for_frontend(frontend_id),
                     before_assignment
                 );
-                let new = service
-                    .root_open_txn()
-                    .open_lnb_root_object_for_id(lnb_id.0, open_method())
-                    .unwrap();
+                let new = crate::tests::open_lnb(&mut service, lnb_id.0);
                 assert_ne!(new.generation(), old.generation());
                 assert_eq!(
                     service.registry().lnb_runtime(lnb_id).unwrap().state(),
@@ -656,16 +653,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 )
                 .unwrap();
             let mut lnb_service = shared_power_profile_runtime(profile);
-            let lnb = lnb_service
-                .root_open_txn()
-                .open_lnb_root_object_for_id(
-                    10001,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenLnbById,
-                    },
-                )
-                .unwrap();
+            let lnb = crate::tests::open_lnb(&mut lnb_service, 10001);
             assert_eq!(frontend.object_id(), lnb.object_id());
             assert_eq!(frontend.generation(), lnb.generation());
             assert!(lnb_service
