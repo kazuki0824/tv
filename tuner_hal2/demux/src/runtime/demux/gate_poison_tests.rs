@@ -123,6 +123,114 @@ fn producer_poison_reaches_packet_delivery_diagnostic() {
 }
 
 #[test]
+fn raw_source_close_commits_connection_only_after_tail_boundary() {
+    for depth in [2, 3, 4, 6] {
+        for remove in [false, true] {
+            for failure in [None, Some(false), Some(true)] {
+                // 2段では両経路でreset対象は同じsink。3段以上で末端の再帰処理も検査する。
+                let mut demux = DemuxRuntime::new(1, 1);
+                let request = OpenFilterRequest {
+                    open_type: FilterOpenType::TsRaw,
+                    buffer_size: 4096,
+                    callback_present: true,
+                };
+                for id in 1..=depth {
+                    demux
+                        .register_filter(DemuxRuntime::open_filter_runtime_from_request(
+                            id, 1, &request, None,
+                        ))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            id,
+                            FilterPipelineConfig {
+                                tpid: Some(0x123),
+                                raw: false,
+                                record_index: None,
+                            },
+                        )
+                        .unwrap();
+                    if id > 1 {
+                        demux.set_filter_source_non_null(id, id - 1).1.unwrap();
+                    }
+                }
+                for id in 1..=depth {
+                    demux.start_filter_runtime(id).unwrap();
+                    // FMQに実際の188byteを積み、途中失敗時に末端の未排出を観測する。
+                    demux
+                        .enqueue_filter_queue_payload(id, vec![id as u8; TS_PACKET_SIZE])
+                        .unwrap();
+                }
+                if !remove {
+                    demux.stop_filter_runtime(2).unwrap();
+                }
+                let before = demux.filter_snapshot(2).unwrap();
+                let leaf_gate = demux.filter_producer_gates.get(&depth).unwrap().clone();
+                match failure {
+                    Some(false) => {
+                        leaf_gate.close().unwrap();
+                    }
+                    Some(true) => leaf_gate.poison_data_lock_for_test(),
+                    None => {}
+                }
+                let result = if remove {
+                    demux.remove_filter(1).map(|_| ())
+                } else {
+                    demux.disconnect_filter_source(2).1
+                };
+                if failure.is_some() {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.id, Some(depth));
+                    assert!(demux.filter(1).is_some());
+                    let after = demux.filter_snapshot(2).unwrap();
+                    assert_eq!(after.source, before.source);
+                    assert_eq!(
+                        after.source_relation_generation,
+                        before.source_relation_generation
+                    );
+                    if remove {
+                        // 隔離後も残った接続を辿って後片付けしなければならない。
+                        let retry = demux.remove_filter(1);
+                        if failure == Some(true) {
+                            assert!(retry.is_err());
+                            assert_eq!(demux.filter_snapshot(2).unwrap().source, before.source);
+                            assert_eq!(
+                                demux.read_filter_fmq_bytes_for_test(depth).unwrap().len(),
+                                TS_PACKET_SIZE
+                            );
+                        } else {
+                            retry.unwrap();
+                            assert_eq!(
+                                demux.filter_snapshot(2).unwrap().source,
+                                FilterSource::DemuxInput
+                            );
+                            assert!(demux
+                                .read_filter_fmq_bytes_for_test(depth)
+                                .unwrap()
+                                .is_empty());
+                        }
+                    }
+                } else {
+                    result.unwrap();
+                    assert_eq!(
+                        demux.filter_snapshot(2).unwrap().source,
+                        FilterSource::DemuxInput
+                    );
+                    assert_eq!(
+                        demux.filter_snapshot(2).unwrap().source_relation_generation,
+                        before.source_relation_generation + 1
+                    );
+                    assert!(demux
+                        .read_filter_fmq_bytes_for_test(depth)
+                        .unwrap()
+                        .is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn old_output_fence_distinguishes_empty_data_active_work_and_failed_verification() {
     for pending in [false, true] {
         for bytes in [false, true] {

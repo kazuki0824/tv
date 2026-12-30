@@ -42,7 +42,7 @@ use super::queue_runtime::{
 };
 use super::source_boundary::{
     apply_filter_source_boundary_change, connect_filter_source_boundary_change,
-    SourceBoundaryReport,
+    SourceBoundaryReport, SourceBoundaryTxn,
 };
 mod filter_delay_delivery;
 pub use filter_delay_delivery::FilterDelayReportFailure;
@@ -974,6 +974,91 @@ struct PreparedDvrFilterRelation {
 pub(crate) enum RecordDvrFilterRelationCommitFault {
     RejectBeforeCommit,
     UnknownAfterApply,
+}
+
+// 関係集合・世代・隔離状態の正本。DemuxRuntimeの排他的借用で準備、境界、確定する。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RecordDvrFilterRelationTxn {
+    filters: BTreeSet<i32>,
+    generation: u64,
+    state: RecordDvrFilterRelationState,
+}
+
+impl RecordDvrFilterRelationTxn {
+    pub(super) fn new() -> Self {
+        Self {
+            filters: BTreeSet::new(),
+            generation: 0,
+            state: RecordDvrFilterRelationState::Healthy,
+        }
+    }
+
+    pub(super) fn filters(&self) -> &BTreeSet<i32> {
+        &self.filters
+    }
+    pub(super) const fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub(super) const fn state(&self) -> RecordDvrFilterRelationState {
+        self.state
+    }
+
+    fn prepare(
+        &mut self,
+        dvr_id: i32,
+        filter_id: i32,
+        operation: RecordDvrFilterRelationOperation,
+    ) -> Result<PreparedDvrFilterRelation, DemuxRuntimeError> {
+        let mut next_filters = self.filters.clone();
+        let changed = if operation == RecordDvrFilterRelationOperation::Attach {
+            next_filters.insert(filter_id)
+        } else {
+            next_filters.remove(&filter_id)
+        };
+        let next_generation = if changed {
+            match self.generation.checked_add(1) {
+                Some(next) => next,
+                None => {
+                    self.state = RecordDvrFilterRelationState::Quarantined;
+                    return Err(DemuxRuntimeError::generation_exhausted(Some(dvr_id)));
+                }
+            }
+        } else {
+            self.generation
+        };
+        Ok(PreparedDvrFilterRelation {
+            dvr_id,
+            filter_id,
+            operation,
+            next_generation,
+            next_filters,
+            changed,
+            #[cfg(test)]
+            commit_fault: None,
+        })
+    }
+
+    fn commit(&mut self, prepared: PreparedDvrFilterRelation) -> Result<(), DemuxRuntimeError> {
+        self.filters = prepared.next_filters;
+        self.generation = prepared.next_generation;
+        #[cfg(test)]
+        if prepared.commit_fault == Some(RecordDvrFilterRelationCommitFault::UnknownAfterApply) {
+            self.state = RecordDvrFilterRelationState::Quarantined;
+            return Err(DemuxRuntimeError::relation_commit_unknown(prepared.dvr_id));
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore(
+        &mut self,
+        filters: BTreeSet<i32>,
+        generation: u64,
+        state: RecordDvrFilterRelationState,
+    ) {
+        self.filters = filters;
+        self.generation = generation;
+        self.state = state;
+    }
 }
 
 impl DvrFilterLinkRequest {
@@ -3527,40 +3612,21 @@ impl DemuxRuntime {
                 }
             }
         }
-        let current_generation = dvr.record_filter_relation_generation();
-        let mut next_filters = dvr.attached_record_filters().clone();
-        let changed = if operation == RecordDvrFilterRelationOperation::Attach {
-            next_filters.insert(filter_id)
-        } else {
-            next_filters.remove(&filter_id)
-        };
-        let next_generation = if changed {
-            match current_generation.checked_add(1) {
-                Some(next) => next,
-                None => {
-                    if let Some(dvr) = self.dvrs.get_mut(&dvr_id) {
-                        dvr.quarantine_record_filter_relation();
-                    }
-                    return Err(DemuxRuntimeError::generation_exhausted(Some(dvr_id)));
-                }
+        let prepared = self
+            .dvrs
+            .get_mut(&dvr_id)
+            .ok_or(DemuxRuntimeError::dvr_missing(dvr_id))?
+            .record_filter_relation_mut()
+            .prepare(dvr_id, filter_id, operation)?;
+        #[cfg(test)]
+        let prepared = {
+            let mut prepared = prepared;
+            if prepared.changed {
+                prepared.commit_fault = self.next_record_relation_commit_fault.take();
             }
-        } else {
-            current_generation
+            prepared
         };
-        Ok(PreparedDvrFilterRelation {
-            dvr_id,
-            filter_id,
-            operation,
-            next_generation,
-            next_filters,
-            changed,
-            #[cfg(test)]
-            commit_fault: if changed {
-                self.next_record_relation_commit_fault.take()
-            } else {
-                None
-            },
-        })
+        Ok(prepared)
     }
 
     #[cfg(test)]
@@ -3585,8 +3651,6 @@ impl DemuxRuntime {
     ) -> Result<(), DemuxRuntimeError> {
         let dvr_id = prepared.dvr_id;
         let filter_id = prepared.filter_id;
-        let next_generation = prepared.next_generation;
-        let next_filters = prepared.next_filters;
         let changed = prepared.changed;
         #[cfg(test)]
         let commit_fault = prepared.commit_fault;
@@ -3604,13 +3668,7 @@ impl DemuxRuntime {
             .dvrs
             .get_mut(&dvr_id)
             .ok_or(DemuxRuntimeError::dvr_missing(dvr_id))?;
-        dvr.commit_record_filter_relation(next_generation, next_filters);
-        #[cfg(test)]
-        if commit_fault == Some(RecordDvrFilterRelationCommitFault::UnknownAfterApply) {
-            dvr.quarantine_record_filter_relation();
-            return Err(DemuxRuntimeError::relation_commit_unknown(dvr_id));
-        }
-        Ok(())
+        dvr.record_filter_relation_mut().commit(prepared)
     }
 
     #[cfg(test)]
@@ -4556,27 +4614,13 @@ impl DemuxRuntime {
         }
     }
 
-    fn reset_connected_downstream_source_boundary(
+    // 物理・解析境界だけを確定する。接続と関係世代の確定はSourceBoundaryTxnに限定する。
+    pub(super) fn reset_connected_source_output_boundary(
         &mut self,
         sink_filter_id: i32,
-        source_filter_id: i32,
-        next_source_generation: Option<u64>,
+        disconnect: bool,
     ) -> Result<(), DemuxRuntimeError> {
         let snapshot = self.filter_snapshot(sink_filter_id)?;
-        if !matches!(
-            snapshot.source,
-            FilterSource::SourceFilter {
-                source_filter_id: stored_source_filter_id,
-                ..
-            } if stored_source_filter_id == source_filter_id
-        ) {
-            return Ok(());
-        }
-        let next_relation_generation = snapshot
-            .source_relation_generation
-            .checked_add(1)
-            .filter(|generation| *generation != 0)
-            .ok_or_else(|| DemuxRuntimeError::generation_exhausted(Some(sink_filter_id)))?;
         let mut drain = self.begin_filter_output_boundary_drain(sink_filter_id)?;
         if snapshot.queue_present {
             self.clear_filter_queue_runtime(sink_filter_id)?;
@@ -4597,29 +4641,8 @@ impl DemuxRuntime {
         filter.clear_queued_payload_state();
         filter.reset_section_delivery_state();
         filter.reset_av_timestamp_association();
-        match next_source_generation {
-            Some(source_filter_generation) => {
-                if !filter.set_source_filter(
-                    snapshot.source_relation_generation,
-                    next_relation_generation,
-                    source_filter_id,
-                    source_filter_generation,
-                ) {
-                    return Err(DemuxRuntimeError::invalid_state(sink_filter_id));
-                }
-            }
-            None => {
-                if !filter.disconnect_source(
-                    snapshot.source_relation_generation,
-                    next_relation_generation,
-                ) {
-                    return Err(DemuxRuntimeError::invalid_state(sink_filter_id));
-                }
-            }
-        }
-        let detached_raw =
-            next_source_generation.is_none() && filter.open_kind() == PipelineOpenKind::Raw;
         let generation = filter.generation();
+        let detached_raw = disconnect && filter.open_kind() == PipelineOpenKind::Raw;
         self.invalidate_pcr_clock_anchor(sink_filter_id);
         if let Some(drain) = drain {
             drain
@@ -4638,7 +4661,8 @@ impl DemuxRuntime {
         source_filter_generation: u64,
     ) -> Result<(), DemuxRuntimeError> {
         for sink_filter_id in self.source_filter_downstream_ids(source_filter_id) {
-            if let Err(error) = self.reset_connected_downstream_source_boundary(
+            if let Err(error) = SourceBoundaryTxn::reset_existing_connection(
+                self,
                 sink_filter_id,
                 source_filter_id,
                 Some(source_filter_generation),
@@ -4655,7 +4679,8 @@ impl DemuxRuntime {
         source_filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
         for sink_filter_id in self.source_filter_downstream_ids(source_filter_id) {
-            if let Err(error) = self.reset_connected_downstream_source_boundary(
+            if let Err(error) = SourceBoundaryTxn::reset_existing_connection(
+                self,
                 sink_filter_id,
                 source_filter_id,
                 None,
@@ -4927,13 +4952,13 @@ impl DemuxRuntime {
         self.invalidate_pcr_clock_anchor(filter_id);
         if let Some(source_generation) = source_generation {
             for sink_filter_id in downstream_ids {
-                if self
-                    .reset_connected_downstream_source_boundary(
-                        sink_filter_id,
-                        filter_id,
-                        Some(source_generation),
-                    )
-                    .is_err()
+                if SourceBoundaryTxn::reset_existing_connection(
+                    self,
+                    sink_filter_id,
+                    filter_id,
+                    Some(source_generation),
+                )
+                .is_err()
                 {
                     self.quarantine_filter_runtime(sink_filter_id);
                 }

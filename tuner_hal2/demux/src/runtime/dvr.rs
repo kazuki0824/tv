@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
+use super::demux::RecordDvrFilterRelationTxn;
 use super::watermark_classifier::{
     WatermarkClassifier, WatermarkDecision, WatermarkPolicy, WatermarkQueueSnapshot,
 };
@@ -210,9 +211,7 @@ pub struct DvrRuntime {
     playback_processing_buffer: Vec<u8>,
     playback_stats: PlaybackStats,
     playback_flush_diagnostic: PlaybackFlushDiagnostic,
-    attached_record_filters: BTreeSet<i32>,
-    record_filter_relation_generation: u64,
-    record_filter_relation_state: RecordDvrFilterRelationState,
+    record_filter_relation: RecordDvrFilterRelationTxn,
     pending_overflow: Cell<bool>,
     pending_data_ready: Cell<bool>,
     last_watermark_status: Cell<Option<DvrStatusEvent>>,
@@ -253,9 +252,7 @@ impl DvrRuntime {
             playback_processing_buffer: Vec::new(),
             playback_stats: PlaybackStats::default(),
             playback_flush_diagnostic: PlaybackFlushDiagnostic::default(),
-            attached_record_filters: BTreeSet::new(),
-            record_filter_relation_generation: 0,
-            record_filter_relation_state: RecordDvrFilterRelationState::Healthy,
+            record_filter_relation: RecordDvrFilterRelationTxn::new(),
             pending_overflow: Cell::new(false),
             pending_data_ready: Cell::new(false),
             last_watermark_status: Cell::new(None),
@@ -295,13 +292,13 @@ impl DvrRuntime {
         ) && self.queue_present
     }
     pub fn attached_record_filters(&self) -> &BTreeSet<i32> {
-        &self.attached_record_filters
+        self.record_filter_relation.filters()
     }
     pub const fn record_filter_relation_generation(&self) -> u64 {
-        self.record_filter_relation_generation
+        self.record_filter_relation.generation()
     }
     pub const fn record_filter_relation_state(&self) -> RecordDvrFilterRelationState {
-        self.record_filter_relation_state
+        self.record_filter_relation.state()
     }
     pub fn snapshot(&self) -> DvrRuntimeSnapshot {
         DvrRuntimeSnapshot {
@@ -320,9 +317,9 @@ impl DvrRuntime {
             playback_processing_buffer: self.playback_processing_buffer.clone(),
             playback_stats: self.playback_stats,
             playback_flush_diagnostic: self.playback_flush_diagnostic,
-            attached_record_filters: self.attached_record_filters.clone(),
-            record_filter_relation_generation: self.record_filter_relation_generation,
-            record_filter_relation_state: self.record_filter_relation_state,
+            attached_record_filters: self.attached_record_filters().clone(),
+            record_filter_relation_generation: self.record_filter_relation_generation(),
+            record_filter_relation_state: self.record_filter_relation_state(),
             pending_overflow: self.pending_overflow.get(),
             pending_data_ready: self.pending_data_ready.get(),
             last_watermark_status: self.last_watermark_status.get(),
@@ -351,9 +348,11 @@ impl DvrRuntime {
         }
         self.playback_stats = snapshot.playback_stats;
         self.playback_flush_diagnostic = snapshot.playback_flush_diagnostic;
-        self.attached_record_filters = snapshot.attached_record_filters;
-        self.record_filter_relation_generation = snapshot.record_filter_relation_generation;
-        self.record_filter_relation_state = snapshot.record_filter_relation_state;
+        self.record_filter_relation.restore(
+            snapshot.attached_record_filters,
+            snapshot.record_filter_relation_generation,
+            snapshot.record_filter_relation_state,
+        );
         self.pending_overflow.set(snapshot.pending_overflow);
         self.pending_data_ready.set(snapshot.pending_data_ready);
         self.last_watermark_status
@@ -435,16 +434,8 @@ impl DvrRuntime {
             self.playback_flush_diagnostic.total_dropped_bytes,
         );
     }
-    pub(crate) fn commit_record_filter_relation(
-        &mut self,
-        generation: u64,
-        attached_record_filters: BTreeSet<i32>,
-    ) {
-        self.attached_record_filters = attached_record_filters;
-        self.record_filter_relation_generation = generation;
-    }
-    pub(crate) fn quarantine_record_filter_relation(&mut self) {
-        self.record_filter_relation_state = RecordDvrFilterRelationState::Quarantined;
+    pub(super) fn record_filter_relation_mut(&mut self) -> &mut RecordDvrFilterRelationTxn {
+        &mut self.record_filter_relation
     }
     pub fn clear_pending_overflow(&mut self) {
         self.pending_overflow.set(false);

@@ -1628,8 +1628,10 @@ impl TunerServiceRuntime {
                 "owner demux runtimeが見つかりません",
             ));
         };
-        super::demux_filter_dvr_ops::RecordDvrFilterRelationTxn::attach(dvr_id, filter_id)
-            .execute(demux_runtime)
+        demux_runtime
+            .attach_dvr_filter_from_typed_request(
+                maleicacid_tuner_hal2_demux::DvrFilterLinkRequest::new(dvr_id.0, filter_id.0),
+            )
             .map_err(Self::map_dvr_runtime_error)
     }
 
@@ -1648,8 +1650,10 @@ impl TunerServiceRuntime {
                 "owner demux runtimeが見つかりません",
             ));
         };
-        super::demux_filter_dvr_ops::RecordDvrFilterRelationTxn::detach(dvr_id, filter_id)
-            .execute(demux_runtime)
+        demux_runtime
+            .detach_dvr_filter_from_typed_request(
+                maleicacid_tuner_hal2_demux::DvrFilterLinkRequest::new(dvr_id.0, filter_id.0),
+            )
             .map_err(Self::map_dvr_runtime_error)
     }
 

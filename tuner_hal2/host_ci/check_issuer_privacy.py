@@ -148,6 +148,19 @@ mod issuer_privacy_probe {
 """
 
 
+# runtime配下のpeer moduleでも関係の状態を直接構築できない。
+RELATION_PROBE = r"""
+#[cfg(test)]
+mod record_relation_privacy_probe {
+    use super::demux::RecordDvrFilterRelationTxn;
+
+    fn forbidden_owner(owner: RecordDvrFilterRelationTxn) {
+        let _ = RecordDvrFilterRelationTxn { ..owner };
+    }
+}
+"""
+
+
 # E0624を含むコンパイルでは後段のE0451が出ないため、構築入口の検査を分ける。
 METHOD_PROBE = r"""
 #[cfg(test)]
@@ -245,7 +258,7 @@ mod lnb_issuer_privacy_probe {
 """
 
 
-def compile_probe(crate, directory, probe):
+def compile_probe(crate, directory, probe, source_path="src/lib.rs"):
     # 検査中の編集や並行実行を妨げないよう、元の作業ツリーには書き込まない。
     with tempfile.TemporaryDirectory(prefix="tuner-hal2-issuer-privacy-") as temporary:
         copied = Path(temporary) / HOST_CI.parent.name
@@ -253,7 +266,7 @@ def compile_probe(crate, directory, probe):
             HOST_CI.parent, copied,
             ignore=shutil.ignore_patterns("target", "__pycache__"),
         )
-        source = copied / directory / "src/lib.rs"
+        source = copied / directory / source_path
         source.write_bytes(source.read_bytes() + probe.encode())
         result = subprocess.run(
             [
@@ -275,6 +288,17 @@ def compile_probe(crate, directory, probe):
             if diagnostic["level"] == "error" and diagnostic["spans"]:
                 errors.append(diagnostic)
     return result, errors
+
+
+def private_field_errors(errors):
+    actual = {}
+    for error in errors:
+        code = error.get("code") or {}
+        match = re.fullmatch(r"field `(\w+)` of struct `(?:[\w:]+::)?(\w+)` is private", error["message"])
+        if code.get("code") == "E0451" and match:
+            field, name = match.groups()
+            actual.setdefault(name, set()).add(field)
+    return actual
 
 
 def main():
@@ -310,13 +334,7 @@ def main():
     directory, probe, expected = probes[crate]
     result, errors = compile_probe(crate, directory, probe)
 
-    actual = {}
-    for error in errors:
-        code = error.get("code") or {}
-        match = re.fullmatch(r"field `(\w+)` of struct `(?:[\w:]+::)?(\w+)` is private", error["message"])
-        if code.get("code") == "E0451" and match:
-            field, name = match.groups()
-            actual.setdefault(name, set()).add(field)
+    actual = private_field_errors(errors)
     # 非公開型の診断は個別フィールドのE0451を代替しない。無関係な診断も許容しない。
     private_type_errors = Counter(
         match.group(1)
@@ -338,6 +356,19 @@ def main():
             + "\n".join(error.get("rendered") or error["message"] for error in errors)
             + result.stderr
         )
+    if crate == "demux":
+        result, errors = compile_probe(crate, directory, RELATION_PROBE, "src/runtime/mod.rs")
+        expected_relation = {
+            "RecordDvrFilterRelationTxn": {"filters", "generation", "state"},
+        }
+        actual_relation = private_field_errors(errors)
+        if (result.returncode == 0 or actual_relation != expected_relation
+                or len(errors) != sum(map(len, expected_relation.values()))):
+            raise SystemExit(
+                f"Expected only the relation owner privacy errors for {expected_relation}; got {actual_relation}\n"
+                + "\n".join(error.get("rendered") or error["message"] for error in errors)
+                + result.stderr
+            )
     if crate == "service-runtime":
         result, errors = compile_probe(crate, directory, METHOD_PROBE)
         expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "register_frontend_with_lnb", "register_verified_lnb", "reserved"]

@@ -77,7 +77,7 @@ impl SourceBoundaryReport {
 }
 
 #[derive(Debug)]
-struct SourceBoundaryTxn {
+pub(super) struct SourceBoundaryTxn {
     sink_filter_id: i32,
     next_source: Option<i32>,
     steps: Vec<SourceBoundaryStep>,
@@ -114,6 +114,66 @@ impl SourceBoundaryTxn {
             }),
             reset_report: self.reset_report.clone(),
         }
+    }
+
+    fn commit_relation(
+        demux: &mut DemuxRuntime,
+        sink_filter_id: i32,
+        expected_generation: u64,
+        next_generation: u64,
+        next_source: Option<(i32, u64)>,
+    ) -> Result<(), DemuxRuntimeError> {
+        match next_source {
+            Some((source_filter_id, source_generation)) => demux
+                .connect_filter_source_after_boundary(
+                    sink_filter_id,
+                    expected_generation,
+                    next_generation,
+                    source_filter_id,
+                    source_generation,
+                ),
+            None => demux.disconnect_filter_source_after_boundary(
+                sink_filter_id,
+                expected_generation,
+                next_generation,
+            ),
+        }
+    }
+
+    // 上流close/再構成は稼働中・隔離済みsinkも後片付けの対象にする。
+    // 通常操作と同じく境界処理の成功後だけ接続を確定し、失敗時の旧relationを再試行に残す。
+    pub(super) fn reset_existing_connection(
+        demux: &mut DemuxRuntime,
+        sink_filter_id: i32,
+        source_filter_id: i32,
+        next_source_generation: Option<u64>,
+    ) -> Result<(), DemuxRuntimeError> {
+        let snapshot = demux.filter_snapshot(sink_filter_id)?;
+        if !matches!(
+            snapshot.source,
+            super::filter::FilterSource::SourceFilter {
+                source_filter_id: stored_source_filter_id,
+                ..
+            } if stored_source_filter_id == source_filter_id
+        ) {
+            return Ok(());
+        }
+        let next_relation_generation = snapshot
+            .source_relation_generation
+            .checked_add(1)
+            .filter(|generation| *generation != 0)
+            .ok_or_else(|| DemuxRuntimeError::generation_exhausted(Some(sink_filter_id)))?;
+        demux.reset_connected_source_output_boundary(
+            sink_filter_id,
+            next_source_generation.is_none(),
+        )?;
+        Self::commit_relation(
+            demux,
+            sink_filter_id,
+            snapshot.source_relation_generation,
+            next_relation_generation,
+            next_source_generation.map(|generation| (source_filter_id, generation)),
+        )
     }
 
     fn apply(
@@ -275,21 +335,13 @@ impl SourceBoundaryTxn {
 
         self.record_step(SourceBoundaryStep::DisconnectDownstream);
         self.record_step(SourceBoundaryStep::Commit);
-        let commit_result = match validated_next_source {
-            Some((source_filter_id, source_filter_generation)) => demux
-                .connect_filter_source_after_boundary(
-                    self.sink_filter_id,
-                    expected_relation_generation,
-                    next_relation_generation,
-                    source_filter_id,
-                    source_filter_generation,
-                ),
-            None => demux.disconnect_filter_source_after_boundary(
-                self.sink_filter_id,
-                expected_relation_generation,
-                next_relation_generation,
-            ),
-        };
+        let commit_result = Self::commit_relation(
+            demux,
+            self.sink_filter_id,
+            expected_relation_generation,
+            next_relation_generation,
+            validated_next_source,
+        );
         if let Err(err) = commit_result {
             self.record_step(SourceBoundaryStep::Quarantine);
             demux.quarantine_filter_runtime(self.sink_filter_id);

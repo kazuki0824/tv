@@ -22,8 +22,7 @@ use crate::queue_cleanup_use_case::QueueCleanupUseCase;
 use maleicacid_tuner_hal2_demux::OpenFilterRequest;
 use maleicacid_tuner_hal2_demux::{
     DemuxRuntime, DemuxRuntimeError, DemuxStreamBoundaryRequest, DemuxStreamGeneration,
-    DvrFilterLinkRequest, PipelineBoundaryReason, PipelineResetReport, StreamBoundaryError,
-    StreamBoundaryReport,
+    PipelineBoundaryReason, PipelineResetReport, StreamBoundaryError, StreamBoundaryReport,
 };
 use maleicacid_tuner_hal2_demux::{FilterConfig, FilterOpenType, FilterRuntimeState};
 #[cfg(test)]
@@ -310,48 +309,6 @@ impl DemuxFrontendSourceTxn {
             report.next_generation,
         );
         Ok(report)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecordDvrFilterRelationMutation {
-    Attach,
-    Detach,
-}
-
-pub(crate) struct RecordDvrFilterRelationTxn {
-    dvr_id: DvrRuntimeId,
-    filter_id: FilterRuntimeId,
-    mutation: RecordDvrFilterRelationMutation,
-}
-
-impl RecordDvrFilterRelationTxn {
-    pub(crate) const fn attach(dvr_id: DvrRuntimeId, filter_id: FilterRuntimeId) -> Self {
-        Self {
-            dvr_id,
-            filter_id,
-            mutation: RecordDvrFilterRelationMutation::Attach,
-        }
-    }
-
-    pub(crate) const fn detach(dvr_id: DvrRuntimeId, filter_id: FilterRuntimeId) -> Self {
-        Self {
-            dvr_id,
-            filter_id,
-            mutation: RecordDvrFilterRelationMutation::Detach,
-        }
-    }
-
-    pub(crate) fn execute(self, demux: &mut DemuxRuntime) -> Result<(), DemuxRuntimeError> {
-        let request = DvrFilterLinkRequest::new(self.dvr_id.0, self.filter_id.0);
-        match self.mutation {
-            RecordDvrFilterRelationMutation::Attach => {
-                demux.attach_dvr_filter_from_typed_request(request)
-            }
-            RecordDvrFilterRelationMutation::Detach => {
-                demux.detach_dvr_filter_from_typed_request(request)
-            }
-        }
     }
 }
 
