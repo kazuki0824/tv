@@ -4178,6 +4178,189 @@ mod tests {
     }
 
     #[test]
+    fn rollback_keeps_live_delay_batch_accounting_for_section_and_pes() {
+        let id = 74;
+        let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for (kind, pid, payload, data_length) in [
+            (
+                FilterOpenType::TsSection,
+                0x14,
+                [&[0], tdt.as_slice()].concat(),
+                8,
+            ),
+            (FilterOpenType::TsPes, 0x100, pes.to_vec(), 12),
+        ] {
+            for raw_source in [false, true] {
+                for time_hint in [false, true] {
+                    // unchanged, flush, delivery, empty-to-pending, appended event, and changed hint.
+                    for scenario in 0..6 {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        demux
+                            .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                            .unwrap();
+                        demux.configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                            id, FilterConfig {
+                                open_type: kind, tpid: pid,
+                                kind: if kind == FilterOpenType::TsSection {
+                                    FilterConfigKind::TsSection {
+                                        check_crc: false, repeat: true, raw: false, length_field_bits: 12,
+                                        condition: crate::config::SectionRuntimeConfig::match_all_repeat().condition,
+                                    }
+                                } else {
+                                    FilterConfigKind::TsPes(PesSettings { stream_id: PES_STREAM_ID_WILDCARD, raw: false })
+                                },
+                            },
+                        )).1.unwrap();
+                        demux.start_filter_runtime(id).unwrap();
+                        if raw_source {
+                            connect_raw_source_for_stop_test(&mut demux, id - 1, id, pid);
+                        }
+                        let size_threshold = if scenario == 4 { 3 } else { 2 } * data_length;
+                        let hint = if time_hint {
+                            FilterDelayHint::TimeDelayMs(100)
+                        } else {
+                            FilterDelayHint::DataSizeDelayBytes(size_threshold)
+                        };
+                        demux.set_filter_delay_hint(id, hint).unwrap();
+                        let lengths = |orders: &[FilterCallbackOrder]| -> Vec<usize> {
+                            orders
+                                .iter()
+                                .filter(|order| order.filter_id() == id)
+                                .filter_map(|order| match order.event() {
+                                    FilterCallbackEvent::Section { data_length, .. }
+                                    | FilterCallbackEvent::Pes { data_length, .. } => {
+                                        Some(*data_length)
+                                    }
+                                    _ => None,
+                                })
+                                .collect()
+                        };
+                        let push = |demux: &mut DemuxRuntime, cc: u8| {
+                            let mut packet = payload.clone();
+                            if let Some(last) = packet.last_mut() {
+                                *last ^= cc;
+                            }
+                            let packet = exact_pes_ts(pid as u16, cc, true, false, &packet);
+                            lengths(
+                                &demux
+                                    .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1))
+                                    .take_callback_orders(),
+                            )
+                        };
+                        if scenario != 3 {
+                            assert!(push(&mut demux, 0).is_empty());
+                        }
+                        let token = demux
+                            .rollback_token_from_typed_request(
+                                DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                            )
+                            .unwrap();
+                        match scenario {
+                            1 => demux.flush_filter_runtime(id).unwrap(),
+                            2 if time_hint => {
+                                let deadline = demux.next_filter_delivery_deadline().unwrap();
+                                std::thread::sleep(
+                                    deadline.saturating_duration_since(std::time::Instant::now())
+                                        + std::time::Duration::from_millis(1),
+                                );
+                                assert_eq!(
+                                    lengths(
+                                        &demux
+                                            .take_ready_filter_callback_report()
+                                            .unwrap()
+                                            .take_callback_orders()
+                                    ),
+                                    [data_length]
+                                );
+                            }
+                            2 => assert_eq!(push(&mut demux, 1), [data_length, data_length]),
+                            3 | 4 => assert!(push(&mut demux, 1).is_empty()),
+                            5 => {
+                                demux
+                                    .set_filter_delay_hint(
+                                        id,
+                                        if time_hint {
+                                            FilterDelayHint::TimeDelayMs(60_000)
+                                        } else {
+                                            FilterDelayHint::DataSizeDelayBytes(3 * data_length)
+                                        },
+                                    )
+                                    .unwrap();
+                                let live = demux.filter_snapshot(id).unwrap();
+                                assert_eq!(
+                                    demux
+                                        .restore_from_rollback_request(
+                                            DemuxRuntimeRollbackRestoreRequest::new(token)
+                                        )
+                                        .unwrap_err()
+                                        .into_issuer_failure()
+                                        .kind,
+                                    DemuxRuntimeErrorKind::InvalidState
+                                );
+                                assert_eq!(demux.filter_snapshot(id).unwrap(), live);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        let expected_count = [1, 0, 0, 1, 2][scenario];
+                        let live = demux.filter_snapshot(id).unwrap();
+                        assert_eq!(live.queued_bytes, expected_count * data_length);
+                        demux
+                            .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(
+                                token,
+                            ))
+                            .unwrap();
+                        let restored = demux.filter_snapshot(id).unwrap();
+                        assert_eq!(
+                            restored.queued_bytes,
+                            expected_count * data_length,
+                            "kind={kind:?} raw={raw_source} time={time_hint} scenario={scenario}"
+                        );
+                        assert_eq!(restored.delivery_not_before, live.delivery_not_before);
+                        if expected_count == 0 {
+                            for _ in 0..3 {
+                                assert!(lengths(
+                                    &demux
+                                        .take_ready_filter_callback_report()
+                                        .unwrap()
+                                        .take_callback_orders()
+                                )
+                                .is_empty());
+                                assert_eq!(demux.next_filter_delivery_deadline(), None);
+                            }
+                        }
+                        let next = push(&mut demux, 2);
+                        if time_hint {
+                            assert!(next.is_empty(), "new event delivered before new deadline");
+                            let deadline = demux.next_filter_delivery_deadline().unwrap();
+                            std::thread::sleep(
+                                deadline.saturating_duration_since(std::time::Instant::now())
+                                    + std::time::Duration::from_millis(1),
+                            );
+                            assert_eq!(
+                                lengths(
+                                    &demux
+                                        .take_ready_filter_callback_report()
+                                        .unwrap()
+                                        .take_callback_orders()
+                                ),
+                                vec![data_length; expected_count + 1]
+                            );
+                        } else if expected_count + 1 == size_threshold / data_length {
+                            assert_eq!(next, vec![data_length; expected_count + 1]);
+                        } else {
+                            assert!(next.is_empty());
+                            assert_eq!(push(&mut demux, 3), [data_length, data_length]);
+                        }
+                        assert_eq!(demux.filter_snapshot(id).unwrap().queued_bytes, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn foreign_rollback_token_cannot_consume_matching_recipient_token() {
         // 同じAV allocatorを共有しても、Demuxの復元票は各取得で異なる。
         for foreign_commit in [false, true] {

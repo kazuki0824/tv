@@ -116,6 +116,10 @@ pub enum DemuxRuntimeErrorKind {
         rollback: QueueRuntimeError,
     },
     AvBackingFailure,
+    /// 配送順序投影と未配送AV割当回収の双方が失敗した。Noneはgate未登録。
+    CallbackProjectionAvCleanupFailed {
+        projection: Option<QueueRuntimeError>,
+    },
     SourceBoundaryRollbackFailed,
     RelationCommitUnknown,
 }
@@ -1778,6 +1782,7 @@ impl DemuxRuntime {
             };
             if !current_gate.same_owner(saved_gate)
                 || !saved.reconcile_callback_start_for_rollback(current)
+                || !saved.reconcile_pending_delivery_for_rollback(current)
             {
                 return Err(DemuxRuntimeError::invalid_state(*filter_id));
             }
@@ -6435,31 +6440,45 @@ impl DemuxRuntime {
         let result = self
             .filter_producer_gates
             .get(&id)
-            .ok_or(DemuxRuntimeError::filter_missing(id))
-            .and_then(|gate| {
-                gate.project_callback_order(id, event.clone())
-                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(id, error))
-            });
-        match result {
-            Ok(Some(order)) => orders.push(order),
-            Ok(None) => {
-                if let FilterCallbackEvent::Media(descriptor) = event {
-                    if let Err(error) = self.discard_undelivered_filter_events(
-                        id,
-                        vec![PipelineGeneratedEvent::AvMedia {
-                            filter_id: id,
-                            descriptor,
-                        }],
-                    ) {
-                        return Err((id, error));
-                    }
+            .ok_or(None)
+            .and_then(|gate| gate.project_callback_order(id, event.clone()).map_err(Some));
+        // 発行済みの票だけが後段に所有権を渡せる。未発行のMediaはここで回収する。
+        let projection_failure = match result {
+            Ok(Some(order)) => {
+                orders.push(order);
+                return Ok(());
+            }
+            Ok(None) => None,
+            Err(error) => Some(error),
+        };
+        let cleanup = if let FilterCallbackEvent::Media(descriptor) = event {
+            self.discard_undelivered_filter_events(
+                id,
+                vec![PipelineGeneratedEvent::AvMedia {
+                    filter_id: id,
+                    descriptor,
+                }],
+            )
+        } else {
+            Ok(())
+        };
+        if let Some(projection) = projection_failure {
+            self.quarantine_filter_runtime(id);
+            let primary = projection.map_or_else(
+                || DemuxRuntimeError::filter_missing(id),
+                |error| DemuxRuntimeError::queue_runtime_error(id, error),
+            );
+            let error = if cleanup.is_err() {
+                DemuxRuntimeError {
+                    kind: DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { projection },
+                    id: Some(id),
                 }
-            }
-            Err(error) => {
-                self.quarantine_filter_runtime(id);
-                return Err((id, error));
-            }
+            } else {
+                primary
+            };
+            return Err((id, error));
         }
+        cleanup.map_err(|error| (id, error))?;
         Ok(())
     }
 
@@ -6589,6 +6608,127 @@ mod record_output_boundary_tests {
             )
             .unwrap();
         demux.start_filter_runtime(id).unwrap();
+    }
+
+    #[test]
+    fn callback_projection_failure_discards_only_unissued_av_allocations() {
+        // Media自体へのdelay hintは非対応。滞留イベントの抽出と投影だけを両入口で検査する。
+        for delayed in [false, true] {
+            for failing_filter in [1, 2] {
+                for remaining in [0, 1, 3] {
+                    for cleanup_failure in [false, true] {
+                        if cleanup_failure && remaining == 3 {
+                            continue;
+                        }
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        for id in [1, 2] {
+                            register_started_ts_filter(
+                                &mut demux,
+                                id,
+                                FilterOpenType::TsAudio,
+                                0x100,
+                            );
+                            demux.export_filter_av_shared_handle_for_test(id).unwrap();
+                            let gate = demux.filter_producer_gates.get(&id).unwrap().clone();
+                            let mut permit = gate.begin_producer().unwrap();
+                            for index in 0..3 {
+                                let AvPayloadDeliveryOutcome::Delivered(descriptor) =
+                                    demux.allocate_filter_av_payload_for_test(id, 188).unwrap()
+                                else {
+                                    panic!("AV allocation failed")
+                                };
+                                if cleanup_failure && id == failing_filter && index == remaining {
+                                    // 未配送割当の回収失敗を注入する。発行済み分は変更しない。
+                                    assert!(demux
+                                        .filter_av_backings
+                                        .get_mut(&id)
+                                        .unwrap()
+                                        .discard_undelivered_data_id(descriptor.data_id));
+                                }
+                                permit
+                                    .enqueue_event(PipelineGeneratedEvent::AvMedia {
+                                        filter_id: id,
+                                        descriptor,
+                                    })
+                                    .unwrap();
+                            }
+                            permit.commit().unwrap();
+                            if id == failing_filter {
+                                gate.exhaust_callback_orders_after_for_test(remaining);
+                            }
+                        }
+                        let (orders, error) = if delayed {
+                            match demux.take_ready_filter_callback_report() {
+                                Ok(mut report) => (report.take_callback_orders(), None),
+                                Err(mut failure) => {
+                                    (failure.report.take_callback_orders(), Some(failure.error))
+                                }
+                            }
+                        } else {
+                            // 対象外PIDの正常packet受付から通常のready抽出・配送順序投影を通る。
+                            let mut packet = [0xff; TS_PACKET_SIZE];
+                            packet[0] = 0x47;
+                            packet[1] = 0x01;
+                            packet[2] = 0x01;
+                            packet[3] = 0x10;
+                            let mut report = demux
+                                .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
+                            assert_eq!(report.accepted_packets, 1);
+                            let error =
+                                report
+                                    .diagnostics
+                                    .iter()
+                                    .find_map(|diagnostic| match diagnostic {
+                                        PipelineDiagnostic::FilterQueuePayloadDeliveryFailure {
+                                            filter_id,
+                                            error,
+                                            ..
+                                        } if *filter_id == failing_filter => Some(*error),
+                                        _ => None,
+                                    });
+                            (report.take_callback_orders(), error)
+                        };
+                        let healthy = 3 - failing_filter;
+                        for (id, expected) in [(failing_filter, remaining as usize), (healthy, 3)] {
+                            assert_eq!(
+                                orders
+                                    .iter()
+                                    .filter(|order| order.filter_id() == id)
+                                    .count(),
+                                expected
+                            );
+                            assert_eq!(
+                                demux.filter_av_active_allocation_count_for_test(id),
+                                Some(expected)
+                            );
+                        }
+                        if remaining < 3 {
+                            assert_eq!(
+                                demux.filter_snapshot(failing_filter).unwrap().state,
+                                FilterRuntimeState::Failed
+                            );
+                            let error = error.unwrap();
+                            if cleanup_failure {
+                                assert!(matches!(
+                                    error.kind,
+                                    DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed {
+                                        projection: Some(_)
+                                    }
+                                ));
+                            } else {
+                                assert_eq!(error.kind, DemuxRuntimeErrorKind::QueueRuntimeFailure);
+                            }
+                        } else {
+                            assert!(error.is_none());
+                        }
+                        assert_eq!(
+                            demux.filter_snapshot(healthy).unwrap().state,
+                            FilterRuntimeState::Started
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -270,7 +270,7 @@ mod tests {
                             Fault::DeferredPoisoned | Fault::TimedPoisoned => {
                                 gate.poison_data_lock_for_test()
                             }
-                            Fault::Projection => gate.exhaust_callback_orders_for_test(),
+                            Fault::Projection => gate.exhaust_callback_orders_after_for_test(0),
                         }
                         let FilterDelayReportFailure { error, mut report } =
                             demux.take_ready_filter_callback_report().unwrap_err();
@@ -443,6 +443,11 @@ mod tests {
         demux.filters.insert(7, filter);
         demux.filter_producer_gates.insert(7, gate.clone());
         let before = demux.filter_snapshot(7).unwrap();
+        let token = demux
+            .rollback_token_from_typed_request(crate::DemuxRuntimeRollbackTokenPrepareRequest::new(
+                1,
+            ))
+            .unwrap();
         let drain = gate.begin_drain(FilterDrainBoundary::Flush).unwrap();
         for delayed in [false, true] {
             if delayed {
@@ -456,6 +461,11 @@ mod tests {
             }
             assert_eq!(demux.filter_snapshot(7).unwrap(), before);
         }
+        // 復元も進行中の排出を無効化しない。
+        demux
+            .restore_from_rollback_request(crate::DemuxRuntimeRollbackRestoreRequest::new(token))
+            .unwrap();
+        assert_eq!(demux.filter_snapshot(7).unwrap(), before);
         // 未確定drainは取消可能。保留中だったイベントとサイズ条件を保持する。
         drop(drain);
         let report = demux.take_ready_filter_callback_report().unwrap();

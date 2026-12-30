@@ -1591,8 +1591,8 @@ impl FilterProducerDrainGate {
     }
 
     #[cfg(test)]
-    pub(super) fn exhaust_callback_orders_for_test(&self) {
-        self.inner.data.lock().unwrap().next_callback_order = u64::MAX;
+    pub(super) fn exhaust_callback_orders_after_for_test(&self, remaining: u64) {
+        self.inner.data.lock().unwrap().next_callback_order = u64::MAX - remaining;
     }
 
     #[cfg(test)]

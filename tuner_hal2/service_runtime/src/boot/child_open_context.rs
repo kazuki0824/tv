@@ -366,6 +366,7 @@ impl TunerServiceRuntime {
             ),
             DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
             | DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback { .. }
+            | DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { .. }
             | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
             | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
                 super::demux_runtime_error_to_hal(error)
@@ -1281,6 +1282,7 @@ impl TunerServiceRuntime {
             ),
             DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
             | DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback { .. }
+            | DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { .. }
             | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
             | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
                 super::demux_runtime_error_to_hal(error)

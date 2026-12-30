@@ -904,6 +904,23 @@ impl FilterRuntime {
         true
     }
 
+    // gateはsnapshotと共有されるため、既に配送・破棄されたbatchを復元してはならない。
+    // 現行の未配送batch accountingを引き継ぎ、異なるhintでの混在は拒否する。
+    pub(super) fn reconcile_pending_delivery_for_rollback(&mut self, current: &Self) -> bool {
+        if current.queued_bytes != 0 && self.delay_hints != current.delay_hints {
+            return false;
+        }
+        self.queued_bytes = current.queued_bytes;
+        self.delivery_not_before = current.delivery_not_before;
+        if !self.state.is_started() || self.queued_bytes == 0 {
+            self.delivery_not_before = None;
+        } else if !current.state.is_started() {
+            // 停止中のbatchを開始状態に戻す場合は既存start時と同じ再armを行う。
+            self.rearm_delivery_deadline_if_needed();
+        }
+        true
+    }
+
     // 呼出元で配送開始を確認済み。rollbackがPreparedへ戻しても同じIDを確定できる。
     pub(super) fn commit_delivered_start_id(&mut self, expected_start_id: i32) -> bool {
         if self.pending_start_id() != Some(expected_start_id) {

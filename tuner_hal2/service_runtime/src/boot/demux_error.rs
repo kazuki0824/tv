@@ -100,6 +100,24 @@ pub(crate) fn demux_runtime_error_to_hal(
             },
             queue_error_to_hal(error.id, rollback),
         ),
+        maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed {
+            projection,
+        } => compose_primary_cleanup_failure(
+            "Filter配送順序の投影と未配送AV回収がともに失敗しました",
+            projection.map_or_else(
+                || {
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "demux runtimeオブジェクトがありません",
+                    )
+                },
+                |context| queue_error_to_hal(error.id, context),
+            ),
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "未配送AV割当を回収できません",
+            ),
+        ),
         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(
             context,
         ) => queue_error_to_hal(error.id, context),
