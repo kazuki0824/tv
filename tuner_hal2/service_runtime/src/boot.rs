@@ -2474,16 +2474,15 @@ mod raw_filter_event_projection_tests {
             FilterEventDelivery::Media(event) => event.data_id.0,
             other => panic!("Mediaが期待されます: {other:?}"),
         };
-        let release = |runtime: &Arc<Mutex<TunerServiceRuntime>>,
-                       snapshot: &FilterEventDeliverySnapshot| {
+        let release = |runtime: &Arc<Mutex<TunerServiceRuntime>>, object, generation, data_id| {
             runtime
                 .lock()
                 .unwrap()
                 .release_filter_av_handle_for_any_lifecycle(
-                    snapshot.object_id(),
-                    snapshot.generation(),
+                    object,
+                    generation,
                     AvHandleReleaseDescriptor::Empty,
-                    av_id(snapshot),
+                    data_id,
                 )
         };
         for playback in [false, true] {
@@ -2546,13 +2545,38 @@ mod raw_filter_event_projection_tests {
                                 }
                             ));
                             assert_eq!(av_id(&snapshot), av_id(event_b));
-                            a.lock()
-                                .unwrap()
-                                .discard_undelivered_filter_media(&snapshot)
-                                .unwrap();
-                            assert!(release(&a,&snapshot).is_err(),"playback={playback} depth={depth} A={boundary_a:?} B={boundary_b:?}");
+                            let (object, generation, data_id) = (
+                                snapshot.object_id(),
+                                snapshot.generation(),
+                                av_id(&snapshot),
+                            );
+                            // 真に失効した票は正規の保留入口からも回収できる。
+                            // 同じ条件の残る票は直接回収し、両入口を検査する。
+                            if !matches!(boundary_a, Boundary::None) && data_id % 2 == 0 {
+                                a.lock()
+                                    .unwrap()
+                                    .defer_filter_callback_snapshot(*snapshot)
+                                    .unwrap();
+                            } else {
+                                a.lock()
+                                    .unwrap()
+                                    .discard_undelivered_filter_media(&snapshot)
+                                    .unwrap();
+                            }
+                            assert!(
+                                release(&a,object,generation,data_id).is_err(),
+                                "playback={playback} depth={depth} A={boundary_a:?} B={boundary_b:?}"
+                            );
                             // Bの正規クライアントだけが配送済みの同一数値IDを解放できる。
-                            assert!(release(&b,event_b).is_ok(),"playback={playback} depth={depth} A={boundary_a:?} B={boundary_b:?}");
+                            // B自身の旧票でも配送済みMediaは回収されない。
+                            b.lock()
+                                .unwrap()
+                                .discard_undelivered_filter_media(event_b)
+                                .unwrap();
+                            assert!(
+                                release(&b,object,generation,data_id).is_ok(),
+                                "playback={playback} depth={depth} A={boundary_a:?} B={boundary_b:?}"
+                            );
                         }
                     }
                 }
