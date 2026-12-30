@@ -668,7 +668,7 @@ impl DemuxRuntimeRollbackToken {
 pub enum DemuxRuntimeRollbackFailure {
     Rejected {
         error: DemuxRuntimeError,
-        token: DemuxRuntimeRollbackToken,
+        token: Box<DemuxRuntimeRollbackToken>,
     },
     Failed(DemuxRuntimeError),
 }
@@ -1580,7 +1580,7 @@ impl DemuxRuntime {
         if token.demux_id != self.demux_id {
             return Err(DemuxRuntimeRollbackFailure::Rejected {
                 error: DemuxRuntimeError::invalid_state(token.demux_id),
-                token,
+                token: Box::new(token),
             });
         }
         // 数値IDが一致しても別Demuxの票は消費しない。発行元で再試行できる。
@@ -1593,7 +1593,7 @@ impl DemuxRuntime {
         if !valid {
             return Err(DemuxRuntimeRollbackFailure::Rejected {
                 error: DemuxRuntimeError::invalid_state(self.demux_id),
-                token,
+                token: Box::new(token),
             });
         }
         self.rollback_snapshots

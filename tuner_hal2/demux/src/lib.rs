@@ -4204,6 +4204,7 @@ mod tests {
                     panic!("別発行元の票を返さず消費した");
                 };
                 assert_eq!(error.kind, DemuxRuntimeErrorKind::InvalidState);
+                let foreign = *foreign;
                 if foreign_commit {
                     issuer
                         .commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(foreign))
