@@ -4782,6 +4782,7 @@ impl DemuxRuntime {
         self.pcr_clock_anchor_store
             .commit_invalidation(prepared.pcr_invalidation);
 
+        let mut failures = FirstErrorCollector::new();
         let mut pending_events = Vec::new();
         for (filter_id, drain) in prepared.filter_drains {
             match drain.commit_and_take_pending_events() {
@@ -4790,30 +4791,31 @@ impl DemuxRuntime {
                     pending_events.push((filter_id, events));
                 }
                 Err(error) => {
-                    self.quarantine();
-                    return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+                    failures.push_error(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+                    break;
                 }
             }
         }
-        for filter_id in &prepared.filter_queue_ids {
-            if self
-                .filter_queue_runtimes
-                .get(filter_id)
-                .and_then(|queue| queue.clear_contents().err())
-                .is_some()
-            {
-                self.quarantine();
-                return Err(DemuxRuntimeError::queue_runtime_failure(*filter_id));
+        if !failures.has_error() {
+            for filter_id in &prepared.filter_queue_ids {
+                if self
+                    .filter_queue_runtimes
+                    .get(filter_id)
+                    .and_then(|queue| queue.clear_contents().err())
+                    .is_some()
+                {
+                    failures.push_error(DemuxRuntimeError::queue_runtime_failure(*filter_id));
+                    break;
+                }
             }
         }
+        // 排出済みの通知はgateに戻らない。後段の確定/clearが失敗しても回収する。
         for (filter_id, events) in pending_events {
-            if self
-                .discard_undelivered_filter_events(filter_id, events)
-                .is_err()
-            {
-                self.quarantine();
-                return Err(DemuxRuntimeError::av_backing_failure(filter_id));
-            }
+            failures.push_result(self.discard_undelivered_filter_events(filter_id, events));
+        }
+        if let Err(error) = failures.into_result() {
+            self.quarantine();
+            return Err(error);
         }
         #[cfg(test)]
         for queue in self.filter_queue_mirror.values_mut() {
@@ -5017,18 +5019,19 @@ impl DemuxRuntime {
         filter_id: i32,
         events: Vec<PipelineGeneratedEvent>,
     ) -> Result<(), DemuxRuntimeError> {
+        let mut failures = FirstErrorCollector::new();
         for event in events {
             if let PipelineGeneratedEvent::AvMedia { descriptor, .. } = event {
-                let backing = self
+                if !self
                     .filter_av_backings
                     .get_mut(&filter_id)
-                    .ok_or(DemuxRuntimeError::av_backing_failure(filter_id))?;
-                if !backing.discard_undelivered_data_id(descriptor.data_id) {
-                    return Err(DemuxRuntimeError::av_backing_failure(filter_id));
+                    .is_some_and(|backing| backing.discard_undelivered_data_id(descriptor.data_id))
+                {
+                    failures.push_error(DemuxRuntimeError::av_backing_failure(filter_id));
                 }
             }
         }
-        Ok(())
+        failures.into_result()
     }
 
     pub const fn pipeline_diagnostic_counters(&self) -> PipelineDiagnosticCounters {
@@ -6878,6 +6881,242 @@ mod record_output_boundary_tests {
 #[cfg(test)]
 mod undelivered_av_tests {
     use super::*;
+
+    // 実際のAV backingから確保し、producer保留または配送票の延期に移管する。
+    // 先に配送された割当はgateに残さず利用者のreleaseまで保持する。
+    fn queue_av_cleanup_batch(
+        demux: &mut DemuxRuntime,
+        filter_id: i32,
+        deferred: bool,
+        missing_index: Option<usize>,
+    ) -> AvDataId {
+        demux
+            .register_filter(DemuxRuntime::open_filter_runtime(
+                filter_id,
+                1,
+                PipelineOpenKind::Av,
+                None,
+            ))
+            .unwrap();
+        demux
+            .configure_filter_runtime(
+                filter_id,
+                FilterPipelineConfig {
+                    tpid: Some(401),
+                    raw: false,
+                    record_index: None,
+                },
+            )
+            .unwrap();
+        demux.start_filter_runtime(filter_id).unwrap();
+        let AvPayloadDeliveryOutcome::Delivered(delivered) = demux
+            .allocate_filter_av_payload_for_test(filter_id, 13)
+            .unwrap()
+        else {
+            panic!("試験用AV割当てに失敗しました");
+        };
+        let gate = demux.filter_producer_gates.get(&filter_id).unwrap().clone();
+        for index in 0..4 {
+            let AvPayloadDeliveryOutcome::Delivered(descriptor) = demux
+                .allocate_filter_av_payload_for_test(filter_id, 13)
+                .unwrap()
+            else {
+                panic!("試験用AV割当てに失敗しました");
+            };
+            let data_id = descriptor.data_id;
+            if deferred {
+                let order = gate
+                    .project_callback_order(filter_id, FilterCallbackEvent::Media(descriptor))
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    demux.defer_filter_callback_order(order).unwrap(),
+                    FilterCallbackDeferOutcome::Deferred
+                ));
+            } else {
+                let mut producer = gate.begin_producer().unwrap();
+                producer
+                    .enqueue_event(PipelineGeneratedEvent::AvMedia {
+                        filter_id,
+                        descriptor,
+                    })
+                    .unwrap();
+                producer.commit().unwrap();
+            }
+            if missing_index == Some(index) {
+                assert_eq!(
+                    demux
+                        .release_filter_av_handle_from_typed_request(
+                            FilterAvHandleReleaseRequest::new(
+                                filter_id,
+                                AvHandleReleaseDescriptor::Empty,
+                                data_id.0,
+                            )
+                        )
+                        .unwrap(),
+                    AvHandleReleaseOutcome::AllocationReleased { data_id }
+                );
+            }
+        }
+        delivered.data_id
+    }
+
+    #[test]
+    fn extracted_av_batch_recovers_all_remaining_ids_after_one_discard_failure() {
+        #[derive(Clone, Copy, Debug)]
+        enum Cleanup {
+            Flush,
+            PidChange,
+            Quarantine,
+            Close,
+            StreamBoundary,
+        }
+        for cleanup in [
+            Cleanup::Flush,
+            Cleanup::PidChange,
+            Cleanup::Quarantine,
+            Cleanup::Close,
+            Cleanup::StreamBoundary,
+        ] {
+            for deferred in [false, true] {
+                for missing in [None, Some(0), Some(1), Some(2), Some(3)] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    let delivered = queue_av_cleanup_batch(&mut demux, 19, deferred, missing);
+                    let peer = queue_av_cleanup_batch(&mut demux, 20, deferred, None);
+                    let error = DemuxRuntimeError::av_backing_failure(19);
+                    let expected = if missing.is_some() {
+                        Err(error)
+                    } else {
+                        Ok(())
+                    };
+                    match cleanup {
+                        Cleanup::Flush => assert_eq!(
+                            demux
+                                .execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(
+                                    19
+                                ))
+                                .1,
+                            expected
+                        ),
+                        Cleanup::PidChange => {
+                            demux.stop_filter_runtime(19).unwrap();
+                            assert_eq!(
+                                demux.configure_filter_runtime(
+                                    19,
+                                    FilterPipelineConfig {
+                                        tpid: Some(402),
+                                        raw: false,
+                                        record_index: None
+                                    },
+                                ),
+                                expected
+                            );
+                        }
+                        Cleanup::Quarantine => {
+                            demux.quarantine_runtime_from_typed_request(
+                                DemuxRuntimeQuarantineRequest::new(),
+                            );
+                            assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                        }
+                        Cleanup::Close => {
+                            let result = demux.take_filter_av_backing_for_release_only(19);
+                            if missing.is_some() {
+                                assert_eq!(result.unwrap_err(), error);
+                            } else {
+                                let backing = result.unwrap().unwrap();
+                                assert_eq!(backing.active_allocation_count(), 1);
+                                assert_eq!(backing.diagnostic_snapshot().active_bytes, 13);
+                                demux.restore_filter_av_backing_after_failed_remove(19, backing);
+                            }
+                        }
+                        Cleanup::StreamBoundary => {
+                            assert_eq!(
+                                demux
+                                    .apply_stream_boundary_from_typed_request(
+                                        DemuxStreamBoundaryRequest::new(
+                                            PipelineBoundaryReason::TuneStart
+                                        )
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|failure| failure.error()),
+                                expected
+                            );
+                            if missing.is_some() {
+                                assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        demux.filter_av_active_allocation_count_for_test(19),
+                        Some(1),
+                        "{cleanup:?}, deferred={deferred}, missing={missing:?}"
+                    );
+                    assert_eq!(
+                        demux.av_flow_diagnostic_snapshot(19).unwrap().active_bytes,
+                        13
+                    );
+                    assert_eq!(
+                        demux.filter_av_active_allocation_count_for_test(20),
+                        Some(
+                            if matches!(cleanup, Cleanup::StreamBoundary | Cleanup::Quarantine) {
+                                1
+                            } else {
+                                5
+                            }
+                        )
+                    );
+                    for (id, data_id) in [(19, delivered), (20, peer)] {
+                        assert_eq!(
+                            demux
+                                .release_filter_av_handle_from_typed_request(
+                                    FilterAvHandleReleaseRequest::new(
+                                        id,
+                                        AvHandleReleaseDescriptor::Empty,
+                                        data_id.0
+                                    )
+                                )
+                                .unwrap(),
+                            AvHandleReleaseOutcome::AllocationReleased { data_id }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stream_boundary_recovers_earlier_batch_when_later_drain_commit_fails() {
+        for deferred in [false, true] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            queue_av_cleanup_batch(&mut demux, 19, deferred, None);
+            demux
+                .register_filter(DemuxRuntime::open_filter_runtime(
+                    20,
+                    1,
+                    PipelineOpenKind::Section,
+                    None,
+                ))
+                .unwrap();
+            let prepared = demux
+                .prepare_stream_boundary(PipelineBoundaryReason::TuneStart)
+                .unwrap();
+            // 先行gateの排出後に2番目のgate確定が失敗する条件。後者はデータを持たない。
+            assert!(demux
+                .filter_producer_gates
+                .get(&20)
+                .unwrap()
+                .close()
+                .unwrap()
+                .is_empty());
+            let error = demux.commit_stream_boundary(prepared).unwrap_err();
+            assert_eq!(error.id, Some(20));
+            assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+            assert_eq!(
+                demux.filter_av_active_allocation_count_for_test(19),
+                Some(1)
+            );
+        }
+    }
 
     #[test]
     fn overflow_discards_rejected_pending_and_subsequent_av_allocations() {
