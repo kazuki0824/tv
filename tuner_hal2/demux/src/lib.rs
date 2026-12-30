@@ -4650,7 +4650,7 @@ mod tests {
     }
 
     #[test]
-    fn incompatible_rollback_rejects_callback_progress_even_after_cc_wrap() {
+    fn rollback_of_added_empty_filter_retains_callback_progress_even_after_cc_wrap() {
         let id = 74;
         let pid = 0x100;
         let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
@@ -4728,18 +4728,17 @@ mod tests {
                     .has_new_input_history_since(&initial_pipeline));
                 assert_eq!(demux.filter_snapshot(id).unwrap().queued_bytes, 0);
                 let saved = demux.filter_snapshot(id).unwrap();
-                assert_eq!(
-                    demux
-                        .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(
-                            token
-                        ))
-                        .unwrap_err()
-                        .into_issuer_failure()
-                        .kind,
-                    DemuxRuntimeErrorKind::InvalidState
-                );
+                demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+                    .unwrap();
                 assert_eq!(demux.filter_snapshot(id).unwrap(), saved);
-                assert!(demux.filter_snapshot(id + 1).is_ok());
+                assert!(demux.filter_snapshot(id + 1).is_err());
+                let duplicate = exact_pes_ts(pid as u16, 0, true, false, &pes);
+                assert!(!demux
+                    .push_ts_packet_from_origin(&duplicate, TsInputOrigin::frontend(1))
+                    .take_callback_orders()
+                    .iter()
+                    .any(|order| matches!(order.event(), FilterCallbackEvent::Pes { .. })));
             } else {
                 demux
                     .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
@@ -4846,54 +4845,230 @@ mod tests {
         }
     }
 
+    fn add_empty_rollback_owner(demux: &mut DemuxRuntime, added: Option<DvrKind>) {
+        match added {
+            None => demux
+                .register_filter(open_filter_runtime_with_queue(
+                    99,
+                    1,
+                    FilterOpenType::TsPes,
+                    None,
+                ))
+                .unwrap(),
+            Some(kind) => demux
+                .register_dvr_from_open_request(99, kind, 4096, false)
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn rollback_of_added_empty_owner_retains_existing_payload_and_discontinuity() {
+        let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for added in [None, Some(DvrKind::Record), Some(DvrKind::Playback)] {
+            for (kind, raw, pid, payload) in [
+                (
+                    FilterOpenType::TsSection,
+                    false,
+                    0x14,
+                    [&[0], tdt.as_slice()].concat(),
+                ),
+                (FilterOpenType::TsPes, false, 0x100, pes.to_vec()),
+                (FilterOpenType::TsPes, true, 0x100, pes.to_vec()),
+            ] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_filter(open_filter_runtime_with_queue(74, 1, kind, None))
+                    .unwrap();
+                demux
+                    .configure_filter_runtime(
+                        74,
+                        FilterPipelineConfig {
+                            tpid: Some(pid),
+                            raw,
+                            record_index: None,
+                        },
+                    )
+                    .unwrap();
+                demux.start_filter_runtime(74).unwrap();
+                demux
+                    .set_filter_delay_hint(74, FilterDelayHint::DataSizeDelayBytes(1000))
+                    .unwrap();
+                let first = exact_pes_ts(pid as u16, 0, true, false, &payload);
+                feed_test_input(&mut demux, None, &first);
+                let before = demux.filter_snapshot(74).unwrap().queued_bytes;
+                assert!(before > 0);
+                let bytes = demux.snapshot_filter_queue_bytes_for_test(74).unwrap();
+                assert!(!bytes.is_empty());
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                add_empty_rollback_owner(&mut demux, added);
+                demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+                    .unwrap();
+                assert_eq!(demux.filter_snapshot(74).unwrap().queued_bytes, before);
+                feed_test_input(&mut demux, None, &first);
+                assert_eq!(demux.filter_snapshot(74).unwrap().queued_bytes, before);
+                assert_eq!(
+                    demux.snapshot_filter_queue_bytes_for_test(74).unwrap(),
+                    bytes
+                );
+                assert!(demux.filter_snapshot(99).is_err());
+                assert!(demux.dvr_snapshot(99).is_err());
+            }
+            for (kind, pid, payload) in [
+                (
+                    FilterOpenType::TsSection,
+                    0x14,
+                    [&[0], tdt.as_slice()].concat(),
+                ),
+                (FilterOpenType::TsPes, 0x100, pes.to_vec()),
+            ] {
+                let mut demux = started_filter_pair_for_input_test(kind, pid);
+                let first = exact_pes_ts(pid as u16, 0, true, false, &payload[..6]);
+                feed_test_input(&mut demux, None, &first);
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                add_empty_rollback_owner(&mut demux, added);
+                feed_test_input(
+                    &mut demux,
+                    None,
+                    &discontinuity_packet_without_pcr(pid as u16, 1),
+                );
+                demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+                    .unwrap();
+                feed_test_input(
+                    &mut demux,
+                    None,
+                    &exact_pes_ts(pid as u16, 1, false, false, &payload[6..]),
+                );
+                for id in [73, 74] {
+                    assert!(demux.read_filter_fmq_bytes_for_test(id).unwrap().is_empty());
+                }
+                feed_test_input(
+                    &mut demux,
+                    None,
+                    &exact_pes_ts(pid as u16, 2, true, false, &payload),
+                );
+                for id in [73, 74] {
+                    assert_eq!(
+                        demux.read_filter_fmq_bytes_for_test(id).unwrap(),
+                        if kind == FilterOpenType::TsSection {
+                            &payload[1..]
+                        } else {
+                            &payload[..]
+                        }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_does_not_remove_added_owner_that_has_started_delivery() {
+        let mut demux = started_filter_pair_for_input_test(FilterOpenType::TsPes, 0x100);
+        let token = demux
+            .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
+            .unwrap();
+        add_empty_rollback_owner(&mut demux, None);
+        demux
+            .configure_filter_runtime(
+                99,
+                FilterPipelineConfig {
+                    tpid: Some(0x101),
+                    raw: false,
+                    record_index: None,
+                },
+            )
+            .unwrap();
+        demux.start_filter_runtime(99).unwrap();
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        feed_test_input(&mut demux, None, &exact_pes_ts(0x101, 0, true, false, &pes));
+        let before = demux.filter_snapshot(99).unwrap();
+        let bytes = demux.snapshot_filter_queue_bytes_for_test(99).unwrap();
+        assert_eq!(bytes, pes);
+        assert_eq!(
+            demux
+                .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+                .unwrap_err()
+                .into_issuer_failure()
+                .kind,
+            DemuxRuntimeErrorKind::InvalidState
+        );
+        assert_eq!(demux.filter_snapshot(99).unwrap(), before);
+        assert_eq!(
+            demux.snapshot_filter_queue_bytes_for_test(99).unwrap(),
+            bytes
+        );
+    }
+
     #[test]
     fn rollback_retains_same_owner_pcr_observation_and_invalidation() {
         let id = 74;
         let pid = 0x100;
-        for discontinuity in [false, true] {
-            let mut demux = DemuxRuntime::new(1, 1);
-            demux
-                .register_filter(open_filter_runtime_with_queue(
-                    id,
-                    1,
-                    FilterOpenType::TsPcr,
-                    None,
-                ))
-                .unwrap();
-            demux
-                .configure_filter_runtime(
-                    id,
-                    FilterPipelineConfig {
-                        tpid: Some(pid),
-                        raw: false,
-                        record_index: None,
-                    },
-                )
-                .unwrap();
-            demux.start_filter_runtime(id).unwrap();
-            let _report = demux.push_ts_packet_from_origin(
-                &pcr_packet(pid as u16, 0, 90_000),
-                TsInputOrigin::frontend(1),
-            );
-            assert_eq!(demux.pcr_anchor_observation_for_test(id).unwrap().0, 90_000);
-            let token = demux
-                .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
-                .unwrap();
-            let packet = if discontinuity {
-                discontinuity_packet_without_pcr(pid as u16, 1)
-            } else {
-                pcr_packet(pid as u16, 1, 180_000)
-            };
-            let _report = demux.push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
-            let current = demux.pcr_anchor_observation_for_test(id);
-            assert_eq!(
-                current.map(|anchor| anchor.0),
-                (!discontinuity).then_some(180_000)
-            );
-            demux
-                .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
-                .unwrap();
-            assert_eq!(demux.pcr_anchor_observation_for_test(id), current);
+        for added in [
+            None,
+            Some(None),
+            Some(Some(DvrKind::Record)),
+            Some(Some(DvrKind::Playback)),
+        ] {
+            for discontinuity in [false, true] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        id,
+                        1,
+                        FilterOpenType::TsPcr,
+                        None,
+                    ))
+                    .unwrap();
+                demux
+                    .configure_filter_runtime(
+                        id,
+                        FilterPipelineConfig {
+                            tpid: Some(pid),
+                            raw: false,
+                            record_index: None,
+                        },
+                    )
+                    .unwrap();
+                demux.start_filter_runtime(id).unwrap();
+                let _report = demux.push_ts_packet_from_origin(
+                    &pcr_packet(pid as u16, 0, 90_000),
+                    TsInputOrigin::frontend(1),
+                );
+                assert_eq!(demux.pcr_anchor_observation_for_test(id).unwrap().0, 90_000);
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                if let Some(added) = added {
+                    add_empty_rollback_owner(&mut demux, added);
+                }
+                let packet = if discontinuity {
+                    discontinuity_packet_without_pcr(pid as u16, 1)
+                } else {
+                    pcr_packet(pid as u16, 1, 180_000)
+                };
+                let _report = demux.push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
+                let current = demux.pcr_anchor_observation_for_test(id);
+                assert_eq!(
+                    current.map(|anchor| anchor.0),
+                    (!discontinuity).then_some(180_000)
+                );
+                demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+                    .unwrap();
+                assert_eq!(demux.pcr_anchor_observation_for_test(id), current);
+            }
         }
     }
 

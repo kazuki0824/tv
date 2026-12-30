@@ -24,7 +24,7 @@ use crate::TsInputOrigin;
 
 use super::av_sync_registry::AvSyncRegistry;
 use super::dvr::{
-    DvrDataFormat, DvrKind, DvrRuntime, DvrRuntimeSnapshot, DvrStatusEvent,
+    DvrDataFormat, DvrKind, DvrRuntime, DvrRuntimeSnapshot, DvrRuntimeState, DvrStatusEvent,
     RecordDvrFilterRelationState,
 };
 use super::filter::{
@@ -1832,33 +1832,63 @@ impl DemuxRuntime {
         }
         // 同じ入力世代・Filter設定では、共有gate/FMQと現在の再送・組立履歴を一緒に保持する。
         // 異なる世代・関係・設定の履歴に復元する場合は、受理済みの新しいデータと混在させない。
-        let same_packet_owners = snapshot.filters.len() == self.filters.len()
-            && snapshot.filters.iter().all(|(id, saved)| {
-                self.filters
+        // 新規Open ownerには入力履歴がない。既存ownerの履歴とは独立して除去できる。
+        // Open以外へ遷移したownerや実データのあるqueueは新規割当として巻き戻さない。
+        for (id, current) in self
+            .filters
+            .iter()
+            .filter(|(id, _)| !snapshot.filters.contains_key(id))
+        {
+            let position = self
+                .filter_producer_gates
+                .get(id)
+                .ok_or_else(|| DemuxRuntimeError::invalid_state(*id))?
+                .rollback_delivery_position()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
+            if current.state() != FilterRuntimeState::Open
+                || current.has_queued_payload_for_rollback()
+                || position.changed_since(None)
+            {
+                return Err(DemuxRuntimeError::invalid_state(*id));
+            }
+        }
+        for (id, current) in self
+            .dvrs
+            .iter()
+            .filter(|(id, _)| !snapshot.dvrs.contains_key(id))
+        {
+            if current.state() != DvrRuntimeState::Open
+                || !current.attached_record_filters().is_empty()
+                || self
+                    .dvr_queue_runtimes
                     .get(id)
-                    .is_some_and(|current| saved.same_packet_history_owner(current))
+                    .is_some_and(|queue| queue.available_to_read() != Ok(0))
+            {
+                return Err(DemuxRuntimeError::invalid_state(*id));
+            }
+        }
+        let same_packet_owners = snapshot.filters.iter().all(|(id, saved)| {
+            self.filters
+                .get(id)
+                .is_some_and(|current| saved.same_packet_history_owner(current))
+        }) && snapshot.dvrs.iter().all(|(id, saved)| {
+            self.dvrs.get(id).is_some_and(|current| {
+                saved.kind() == current.kind()
+                    && saved.record_filter_relation_generation()
+                        == current.record_filter_relation_generation()
+                    && (saved.kind() != DvrKind::Playback
+                        || match (
+                            snapshot.dvr_queue_runtimes.get(id),
+                            self.dvr_queue_runtimes.get(id),
+                        ) {
+                            (None, None) => true,
+                            (Some(saved), Some(current)) => saved
+                                .playback_coordinates()
+                                .is_ok_and(|coords| current.playback_coordinates() == Ok(coords)),
+                            _ => false,
+                        })
             })
-            && snapshot.dvrs.len() == self.dvrs.len()
-            && snapshot.dvrs.iter().all(|(id, saved)| {
-                self.dvrs.get(id).is_some_and(|current| {
-                    saved.kind() == current.kind()
-                        && saved.record_filter_relation_generation()
-                            == current.record_filter_relation_generation()
-                        && (saved.kind() != DvrKind::Playback
-                            || match (
-                                snapshot.dvr_queue_runtimes.get(id),
-                                self.dvr_queue_runtimes.get(id),
-                            ) {
-                                (None, None) => true,
-                                (Some(saved), Some(current)) => {
-                                    saved.playback_coordinates().is_ok_and(|coords| {
-                                        current.playback_coordinates() == Ok(coords)
-                                    })
-                                }
-                                _ => false,
-                            })
-                })
-            });
+        });
         if same_packet_owners {
             for (id, saved) in &mut snapshot.filters {
                 let current = self
