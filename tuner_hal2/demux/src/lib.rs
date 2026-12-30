@@ -8916,6 +8916,90 @@ mod tests {
     }
 
     #[test]
+    fn stopped_raw_downstreams_only_visit_connected_children() {
+        let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+        let pid = 0x100;
+        for count in [1, 4, 8, 16] {
+            for direct in [false, true] {
+                for playback in [None, Some(87)] {
+                    // Playbackは開始済み出力のない間は入力を消費しない。
+                    if playback.is_some() && !direct {
+                        continue;
+                    }
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    for index in 0..count {
+                        let source = 2 * index + 1;
+                        let sink = source + 1;
+                        start_wildcard_pes_filter_for_test(&mut demux, sink, pid);
+                        connect_raw_source_for_stop_test(&mut demux, source, sink, pid);
+                        demux.stop_filter_runtime(sink).unwrap();
+                        demux.stop_filter_runtime(source).unwrap();
+                    }
+                    let direct_id = 2 * count + 1;
+                    if direct {
+                        start_wildcard_pes_filter_for_test(&mut demux, direct_id, pid);
+                    }
+                    if let Some(id) = playback {
+                        start_record_test_playback(&mut demux, id);
+                    }
+                    let _ = FilterRuntime::take_pipeline_view_calls_for_test();
+                    for cc in 0..16 {
+                        let ts = exact_pes_ts(pid as u16, cc, true, false, &pes);
+                        let events = feed_test_input(&mut demux, playback, &ts);
+                        assert_eq!(
+                            events
+                                .iter()
+                                .filter(|event| matches!(
+                                    event,
+                                    PipelineGeneratedEvent::PesPacketReady { filter_id, .. }
+                                        if *filter_id == direct_id
+                                ))
+                                .count(),
+                            usize::from(direct)
+                        );
+                        assert!(!events.iter().any(|event| matches!(
+                            event,
+                            PipelineGeneratedEvent::PesPacketReady { filter_id, .. }
+                                if *filter_id != direct_id
+                        )));
+                    }
+                    // 初回の全Filter走査、各Rawの再確認、子の状態確認と観測だけに限る。
+                    assert_eq!(
+                        FilterRuntime::take_pipeline_view_calls_for_test(),
+                        (5 * count as usize
+                            + usize::from(direct)
+                            + if playback.is_some() {
+                                2 * count as usize + 1
+                            } else {
+                                0
+                            })
+                            * 16,
+                        "count={count} direct={direct} playback={playback:?}"
+                    );
+                    for index in 0..count {
+                        let source = 2 * index + 1;
+                        let sink = source + 1;
+                        assert!(demux
+                            .read_filter_fmq_bytes_for_test(source)
+                            .unwrap()
+                            .is_empty());
+                        assert!(demux
+                            .read_filter_fmq_bytes_for_test(sink)
+                            .unwrap()
+                            .is_empty());
+                    }
+                    if direct {
+                        assert_eq!(
+                            demux.read_filter_fmq_bytes_for_test(direct_id).unwrap(),
+                            pes.repeat(16)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn record_filter_only_flush_preserves_retransmission_commit_receipt() {
         let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
         let mask = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;

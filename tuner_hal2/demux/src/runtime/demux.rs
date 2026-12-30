@@ -1178,7 +1178,7 @@ impl DemuxRuntimeQuarantineRequest {
 #[derive(Default)]
 struct RawInputPropagation {
     visited: BTreeSet<i32>,
-    downstream_candidates: BTreeSet<(i32, u64)>,
+    downstream_candidates: BTreeMap<(i32, u64), Vec<i32>>,
 }
 
 #[cfg(test)]
@@ -5656,19 +5656,12 @@ impl DemuxRuntime {
         // 再帰は訪問先登録後だけ到達する。入力の初回走査で全下流候補を記録する。
         let collect_raw_downstreams = raw_propagation.visited.is_empty();
         let mut delivery_filters = Vec::new();
-        for (filter_id, filter) in &mut self.filters {
-            let view = filter.pipeline_view();
-            if collect_raw_downstreams {
-                if let Some(source) = view.source_filter {
-                    if view.started || filter.state() == FilterRuntimeState::Stopped {
-                        raw_propagation.downstream_candidates.insert(source);
-                        #[cfg(test)]
-                        RAW_DOWNSTREAM_CANDIDATE_INSERTS.with(|count| count.set(count.get() + 1));
-                    }
-                }
-            }
+        let pipeline = &mut self.pipeline;
+        let mut observe_filter = |filter_id: i32,
+                                  filter: &mut FilterRuntime,
+                                  view: PipelineFilterView| {
             if !view.matches_packet_pid_from_origin(validated.pid(), origin) {
-                continue;
+                return;
             }
             if forwarded && view.started {
                 delivery_filters.push(view);
@@ -5682,10 +5675,10 @@ impl DemuxRuntime {
                 PipelineOpenKind::Section | PipelineOpenKind::Pes | PipelineOpenKind::Av => {
                     // 再送候補を失効させる次の同PID入力で初めて旧欠落を確定する。
                     if !repeated
-                        && self.pipeline.expire_missed_assembly_for_filter(
+                        && pipeline.expire_missed_assembly_for_filter(
                             origin,
                             validated.pid(),
-                            *filter_id,
+                            filter_id,
                         )
                     {
                         filter.reset_av_timestamp_association_for_origin(origin);
@@ -5693,17 +5686,13 @@ impl DemuxRuntime {
                     if misses_current
                         && !(recoverable_missed_payload
                             && validated.view().scrambling_control() == 0
-                            && self.pipeline.defer_missed_assembly_for_filter(
+                            && pipeline.defer_missed_assembly_for_filter(
                                 origin,
                                 validated.pid(),
-                                *filter_id,
+                                filter_id,
                             ))
                     {
-                        self.pipeline.discard_assembly_for_filter(
-                            origin,
-                            validated.pid(),
-                            *filter_id,
-                        );
+                        pipeline.discard_assembly_for_filter(origin, validated.pid(), filter_id);
                         filter.reset_av_timestamp_association_for_origin(origin);
                     }
                 }
@@ -5711,21 +5700,53 @@ impl DemuxRuntime {
                     if filter.state().is_started()
                         || filter.state() == FilterRuntimeState::Stopped =>
                 {
-                    raw_sources.push((*filter_id, filter.generation()));
+                    raw_sources.push((filter_id, filter.generation()));
                 }
                 PipelineOpenKind::Record if forwarded => {
                     // 録画索引の連続性判断は入力元のpreflightで確定する。
-                    record_index_plan.insert(*filter_id, (origin, record_mode));
+                    record_index_plan.insert(filter_id, (origin, record_mode));
                 }
                 PipelineOpenKind::Record if misses_current && !forwarded => {
-                    self.pipeline.note_uncommitted_record_input(
-                        *filter_id,
+                    pipeline.note_uncommitted_record_input(
+                        filter_id,
                         origin,
                         record_mode == RecordIndexCommitMode::ParseAtConfirmedPusi,
                         recoverable_missed_payload,
                     );
                 }
                 _ => {}
+            }
+        };
+        if collect_raw_downstreams {
+            for (&filter_id, filter) in &mut self.filters {
+                let view = filter.pipeline_view();
+                if let Some(source) = view.source_filter {
+                    raw_propagation
+                        .downstream_candidates
+                        .entry(source)
+                        .or_default()
+                        .push(filter_id);
+                    #[cfg(test)]
+                    RAW_DOWNSTREAM_CANDIDATE_INSERTS.with(|count| count.set(count.get() + 1));
+                }
+                observe_filter(filter_id, filter, view);
+            }
+        } else if let TsInputOrigin::SourceFilter {
+            source_filter_id,
+            source_filter_generation,
+        } = origin
+        {
+            // 同じ入力の再帰は接続先だけを現在の状態・世代で再確認する。
+            if let Some(children) = raw_propagation
+                .downstream_candidates
+                .get(&(source_filter_id, source_filter_generation))
+            {
+                for &filter_id in children {
+                    if let Some(filter) = self.filters.get_mut(&filter_id) {
+                        let view = filter.pipeline_view();
+                        observe_filter(filter_id, filter, view);
+                    }
+                }
             }
         }
         if !forwarded {
@@ -5951,14 +5972,20 @@ impl DemuxRuntime {
             let mut has_stopped_downstream = false;
             let has_started_downstream = raw_propagation
                 .downstream_candidates
-                .contains(&(source_filter_id, source_filter_generation))
-                && self.filters.values().any(|filter| {
-                    let view = filter.pipeline_view();
-                    if view.source_filter != Some((source_filter_id, source_filter_generation)) {
-                        return false;
-                    }
-                    has_stopped_downstream |= filter.state() == FilterRuntimeState::Stopped;
-                    view.started
+                .get(&(source_filter_id, source_filter_generation))
+                .is_some_and(|children| {
+                    children.iter().any(|id| {
+                        let Some(filter) = self.filters.get(id) else {
+                            return false;
+                        };
+                        let view = filter.pipeline_view();
+                        if view.source_filter != Some((source_filter_id, source_filter_generation))
+                        {
+                            return false;
+                        }
+                        has_stopped_downstream |= filter.state() == FilterRuntimeState::Stopped;
+                        view.started
+                    })
                 });
             let output = TsInputOrigin::SourceFilter {
                 source_filter_id,
