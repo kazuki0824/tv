@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use super::{
     demux_runtime_error_to_hal, DescrambleFailure, DescramblePacketDecision, DescramblePacketFlow,
-    FilterEventDeliverySnapshot, FirstErrorCollector, FrontendRuntimeId, HalError,
-    HalInvalidStateKind, PipelineBoundaryReason, PipelineReport, StreamBoundaryReport,
-    TsInputOrigin, TsPacketValidationError, TunerServiceRuntime, ValidatedTsPacket, TS_PACKET_SIZE,
+    FilterCallbackBatchFailure, FilterEventDeliverySnapshot, FirstErrorCollector,
+    FrontendRuntimeId, HalError, HalInvalidStateKind, PipelineBoundaryReason, PipelineReport,
+    StreamBoundaryReport, TsInputOrigin, TsPacketValidationError, TunerServiceRuntime,
+    ValidatedTsPacket, TS_PACKET_SIZE,
 };
 use crate::registry::ResolvedDescramblerPacketFlow;
 
@@ -182,10 +183,8 @@ impl TunerServiceRuntime {
     /// 独立した遅延状態を持たず、確定済みイベントを既存のcallback配送経路へ投影する。
     pub fn poll_filter_delay_delivery(
         &mut self,
-    ) -> Result<
-        (Vec<FilterEventDeliverySnapshot>, Option<Instant>),
-        (HalError, Vec<FilterEventDeliverySnapshot>),
-    > {
+    ) -> Result<(Vec<FilterEventDeliverySnapshot>, Option<Instant>), FilterCallbackBatchFailure>
+    {
         let demux_ids = self.registry.demux_ids();
         let mut reports = Vec::new();
         let mut failures = FirstErrorCollector::new();
@@ -199,7 +198,7 @@ impl TunerServiceRuntime {
             };
             match demux_runtime.take_ready_filter_callback_report() {
                 Ok(report) => reports.push(report),
-                Err((error, report)) => {
+                Err(maleicacid_tuner_hal2_demux::FilterDelayReportFailure { error, report }) => {
                     failures.push_error(demux_runtime_error_to_hal(error));
                     reports.push(*report);
                 }
@@ -208,7 +207,7 @@ impl TunerServiceRuntime {
         let mut snapshots =
             match self.filter_event_delivery_snapshots(&mut reports, &mut BTreeSet::new()) {
                 Ok(snapshots) => snapshots,
-                Err((error, snapshots)) => {
+                Err(FilterCallbackBatchFailure { error, snapshots }) => {
                     failures.push_error(error);
                     snapshots
                 }
@@ -224,7 +223,7 @@ impl TunerServiceRuntime {
             .min();
         match failures.into_result() {
             Ok(()) => Ok((snapshots, next_deadline)),
-            Err(error) => Err((error, snapshots)),
+            Err(error) => Err(FilterCallbackBatchFailure { error, snapshots }),
         }
     }
 

@@ -310,6 +310,19 @@ impl FilterEventDeliverySnapshot {
     }
 }
 
+/// 部分失敗時も既に取得済みの正常な通知を呼出し元へ返す。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// fn discard(runtime: &mut TunerServiceRuntime) { runtime.poll_filter_delay_delivery().unwrap_err(); }
+/// ```
+#[derive(Debug)]
+#[must_use = "失敗結果に含まれる取得済み通知を配送または回収する必要があります"]
+pub struct FilterCallbackBatchFailure {
+    pub error: HalError,
+    pub snapshots: Vec<FilterEventDeliverySnapshot>,
+}
+
 /// 保留移管の発行元違いでは、呼出し元が正しいownerで回収できるよう未消費の票を返す。
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -573,7 +586,7 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
         };
         let (mut events, projection_result) = match projection {
             Ok(events) => (events, Ok(())),
-            Err((error, events)) => (events, Err(error)),
+            Err(FilterCallbackBatchFailure { error, snapshots }) => (snapshots, Err(error)),
         };
         FilterEventDeliverySnapshot::order_delivery_batch(&mut events);
         let wake_result = self.dispatcher.wake();
@@ -1261,8 +1274,7 @@ impl TunerServiceRuntime {
         &mut self,
         reports: &mut [PipelineReport],
         start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, u64, i32)>,
-    ) -> Result<Vec<FilterEventDeliverySnapshot>, (HalError, Vec<FilterEventDeliverySnapshot>)>
-    {
+    ) -> Result<Vec<FilterEventDeliverySnapshot>, FilterCallbackBatchFailure> {
         let mut snapshots = Vec::new();
         let mut failures = FirstErrorCollector::new();
         for order in reports
@@ -1277,7 +1289,7 @@ impl TunerServiceRuntime {
         }
         match failures.into_result() {
             Ok(()) => Ok(snapshots),
-            Err(error) => Err((error, snapshots)),
+            Err(error) => Err(FilterCallbackBatchFailure { error, snapshots }),
         }
     }
 
@@ -4622,7 +4634,7 @@ mod raw_filter_event_projection_tests {
                                     .unwrap()
                                     .close_filter_producer_gate_for_test(failed);
                             }
-                            let (error, snapshots) =
+                            let FilterCallbackBatchFailure { error, snapshots } =
                                 service.poll_filter_delay_delivery().unwrap_err();
                             if projection_fault {
                                 assert_eq!(
@@ -4725,12 +4737,13 @@ mod raw_filter_event_projection_tests {
                                     TsInputOrigin::frontend(1),
                                 ),
                             );
-                        guard
+                        let FilterCallbackBatchFailure { error, snapshots } = guard
                             .filter_event_delivery_snapshots(
                                 std::slice::from_mut(&mut report),
                                 &mut BTreeSet::new(),
                             )
-                            .unwrap_err()
+                            .unwrap_err();
+                        (error, snapshots)
                     };
                     assert_eq!(
                         error,

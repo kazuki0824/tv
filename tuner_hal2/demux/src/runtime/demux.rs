@@ -45,6 +45,7 @@ use super::source_boundary::{
     SourceBoundaryReport,
 };
 mod filter_delay_delivery;
+pub use filter_delay_delivery::FilterDelayReportFailure;
 #[cfg(test)]
 mod gate_poison_tests;
 const TUNER_EVENT_DATA_READY: u32 = 1 << 0;

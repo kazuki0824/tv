@@ -3,6 +3,19 @@ use crate::config::FilterDelayReadiness;
 use crate::packet_pipeline::{PipelineGeneratedEvent, PipelineReport};
 use maleicacid_tuner_hal2_common::FirstErrorCollector;
 
+/// 取得済みの正常な通知を含む失敗結果。通知は通常の配送経路で処理する。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::DemuxRuntime;
+/// fn discard(demux: &mut DemuxRuntime) { demux.take_ready_filter_callback_report().unwrap_err(); }
+/// ```
+#[derive(Debug)]
+#[must_use = "失敗結果に含まれる取得済み通知を配送または回収する必要があります"]
+pub struct FilterDelayReportFailure {
+    pub error: DemuxRuntimeError,
+    pub report: Box<PipelineReport>,
+}
+
 impl DemuxRuntime {
     /// 既存のFilterDelayHint状態で配送可能になったcallback eventだけを取り出す。
     /// 遅延状態の正本はFilterRuntime、保留eventの正本はFilterProducerDrainGateに置く。
@@ -46,7 +59,7 @@ impl DemuxRuntime {
 
     pub fn take_ready_filter_callback_report(
         &mut self,
-    ) -> Result<PipelineReport, (DemuxRuntimeError, Box<PipelineReport>)> {
+    ) -> Result<PipelineReport, FilterDelayReportFailure> {
         let mut report = PipelineReport::default();
         let mut failures = FirstErrorCollector::new();
         // 各gateは独立する。後続の失敗で既に取得済みの正常な票を捨てない。
@@ -66,7 +79,10 @@ impl DemuxRuntime {
         }
         match failures.into_result() {
             Ok(()) => Ok(report),
-            Err(error) => Err((error, Box::new(report))),
+            Err(error) => Err(FilterDelayReportFailure {
+                error,
+                report: Box::new(report),
+            }),
         }
     }
 
@@ -232,7 +248,7 @@ mod tests {
                             }
                             Fault::Projection => gate.exhaust_callback_orders_for_test(),
                         }
-                        let (error, mut report) =
+                        let FilterDelayReportFailure { error, mut report } =
                             demux.take_ready_filter_callback_report().unwrap_err();
                         assert_eq!(error.id, Some(fail_id));
                         let mut orders = report.take_callback_orders();

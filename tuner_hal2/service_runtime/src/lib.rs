@@ -38,11 +38,12 @@ pub use boot::{
     start_frontend_demux_live_pump_from_reader, CallbackArtifactCleanupResult,
     CallbackArtifactResetCommand, CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport,
     CallbackRegistrationArtifactOutcome, ChildOpenTxn, DvrChildRuntimeOpen, DvrStatusPollSnapshot,
-    FilterCallbackCompletionRejection, FilterCallbackDeferError, FilterCallbackDeliveryPermit,
-    FilterCallbackDispatchPlan, FilterChildRuntimeOpen, FilterEventDelivery,
-    FilterEventDeliverySnapshot, FilterEventDispatcher, FrontendDemuxPacketSink,
-    FrontendProbeOutcome, OwnerCallbackCleanupArtifactCommand, OwnerCallbackCleanupUseCaseOutcome,
-    ServiceBootOutcome, ServiceFailureSnapshot, ServiceFailureState, TunerServiceRuntime,
+    FilterCallbackBatchFailure, FilterCallbackCompletionRejection, FilterCallbackDeferError,
+    FilterCallbackDeliveryPermit, FilterCallbackDispatchPlan, FilterChildRuntimeOpen,
+    FilterEventDelivery, FilterEventDeliverySnapshot, FilterEventDispatcher,
+    FrontendDemuxPacketSink, FrontendProbeOutcome, OwnerCallbackCleanupArtifactCommand,
+    OwnerCallbackCleanupUseCaseOutcome, ServiceBootOutcome, ServiceFailureSnapshot,
+    ServiceFailureState, TunerServiceRuntime,
 };
 pub use capability_profile::{
     configure_ip_cid_result, configure_monitor_event_result, failure_domain,

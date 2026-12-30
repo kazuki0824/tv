@@ -862,8 +862,11 @@ impl TunerServiceRuntime {
                 &mut start_id_snapshot_emitted,
             ) {
                 Ok(mut projected) => events.append(&mut projected),
-                Err((error, mut projected)) => {
-                    events.append(&mut projected);
+                Err(super::FilterCallbackBatchFailure {
+                    error,
+                    mut snapshots,
+                }) => {
+                    events.append(&mut snapshots);
                     return Err(error);
                 }
             }

@@ -143,7 +143,10 @@ fn run_filter_delay_delivery(
         };
         let (snapshots, deadline) = match polled {
             Ok(batch) => batch,
-            Err((error, snapshots)) => {
+            Err(maleicacid_tuner_hal2_service_runtime::FilterCallbackBatchFailure {
+                error,
+                snapshots,
+            }) => {
                 // 抽出失敗でも既に取得済みの正常な票を既存配送経路へ渡す。
                 return match dispatch_filter_event_snapshots(&context, snapshots) {
                     Ok(()) => Err(error),
