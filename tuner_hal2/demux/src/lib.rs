@@ -12183,6 +12183,165 @@ mod tests {
     }
 
     #[test]
+    fn rollback_retains_section_table_target_invalidation_independent_of_sibling_config() {
+        let v3_0 = section_table_test_pat(3, 0);
+        let v3_1 = section_table_test_pat(3, 1);
+        let v4_0 = section_table_test_pat(4, 0);
+        let v4_1 = section_table_test_pat(4, 1);
+        let packet =
+            |cc, section: &[u8]| exact_pes_ts(0, cc, true, false, &[&[0], section].concat());
+        for depth in 0..=2 {
+            for old in [None, Some(87)] {
+                let other = if old.is_none() { Some(87) } else { None };
+                for (switch, pid) in [(false, 0), (true, 0), (true, 1)] {
+                    for completed in [false, true] {
+                        for stopped in [false, true] {
+                            for changed_pcr in [false, true] {
+                                let mut demux = DemuxRuntime::new(1, 1);
+                                demux
+                                    .register_filter(open_filter_runtime_with_queue(
+                                        74,
+                                        1,
+                                        FilterOpenType::TsSection,
+                                        None,
+                                    ))
+                                    .unwrap();
+                                demux
+                                    .configure_filter_runtime_with_full_config(
+                                        74,
+                                        FilterPipelineConfig {
+                                            tpid: Some(0),
+                                            raw: false,
+                                            record_index: None,
+                                        },
+                                        None,
+                                        Some(section_table_test_config()),
+                                    )
+                                    .unwrap();
+                                demux.start_filter_runtime(74).unwrap();
+                                for layer in 0..depth {
+                                    connect_raw_source_for_stop_test(
+                                        &mut demux,
+                                        83 + layer,
+                                        if layer == 0 { 74 } else { 82 + layer },
+                                        0,
+                                    );
+                                }
+                                demux
+                                    .register_filter(open_filter_runtime_with_queue(
+                                        75,
+                                        1,
+                                        FilterOpenType::TsVideo,
+                                        None,
+                                    ))
+                                    .unwrap();
+                                // 停止Sectionの試験でもPlayback入力を消費する別の視聴Filter。
+                                demux
+                                    .configure_filter_runtime(
+                                        75,
+                                        FilterPipelineConfig {
+                                            tpid: Some(0x100),
+                                            raw: false,
+                                            record_index: None,
+                                        },
+                                    )
+                                    .unwrap();
+                                demux.start_filter_runtime(75).unwrap();
+                                start_record_test_playback(&mut demux, 87);
+                                // 両originの対象PID・無関係PIDの空のCC状態を先に作る。
+                                for origin in [old, other] {
+                                    for p in [0, 1] {
+                                        feed_test_input(
+                                            &mut demux,
+                                            origin,
+                                            &pcr_packet(p, 0, 90_000),
+                                        );
+                                    }
+                                }
+                                feed_test_input(&mut demux, old, &packet(0, &v3_0));
+                                assert_eq!(demux.read_filter_fmq_bytes_for_test(74).unwrap(), v3_0);
+                                if completed {
+                                    feed_test_input(&mut demux, old, &packet(1, &v3_1));
+                                    assert_eq!(
+                                        demux.read_filter_fmq_bytes_for_test(74).unwrap(),
+                                        v3_1
+                                    );
+                                }
+                                let last_cc = u8::from(completed);
+                                // 再送候補の失効を保存前に済ませ、保存後には組立/CC差が生じない条件を作る。
+                                feed_test_input(&mut demux, old, &pcr_packet(0, last_cc, 90_000));
+                                if stopped {
+                                    demux.stop_filter_runtime(74).unwrap();
+                                }
+                                let before = demux.filter_snapshot(74).unwrap();
+                                let prior = demux.pipeline().clone();
+                                let token = demux
+                                    .rollback_token_from_typed_request(
+                                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                                    )
+                                    .unwrap();
+                                demux
+                                    .configure_filter_av_stream_type(
+                                        75,
+                                        AvStreamTypeConfig {
+                                            kind: AvStreamKind::Video,
+                                            stream_type: 5,
+                                        },
+                                    )
+                                    .unwrap();
+                                feed_test_input(
+                                    &mut demux,
+                                    if switch { other } else { old },
+                                    &pcr_packet(
+                                        pid,
+                                        last_cc,
+                                        if changed_pcr { 180_000 } else { 90_000 },
+                                    ),
+                                );
+                                let invalidated = switch && pid == 0 && !completed;
+                                let live = demux.filter_snapshot(74).unwrap();
+                                assert_eq!(live != before,invalidated,"depth={depth} old={old:?} switch={switch} pid={pid} completed={completed} stopped={stopped}");
+                                if depth == 0 {
+                                    assert!(demux
+                                        .pipeline()
+                                        .same_input_history_for_rollback(&prior));
+                                }
+                                let result = demux.restore_from_rollback_request(
+                                    DemuxRuntimeRollbackRestoreRequest::new(token),
+                                );
+                                if depth != 0 && pid == 0 {
+                                    // Rawの実配送が新たに確定しているため異なる設定への復元は不可。
+                                    assert_eq!(
+                                        result.unwrap_err().into_issuer_failure().kind,
+                                        DemuxRuntimeErrorKind::InvalidState
+                                    );
+                                } else {
+                                    result.unwrap();
+                                }
+                                assert_eq!(demux.filter_snapshot(74).unwrap(), live);
+                                if stopped {
+                                    demux.start_filter_runtime(74).unwrap();
+                                }
+                                let mut cc = last_cc;
+                                for (data, expect) in [
+                                    (&v4_0, invalidated),
+                                    (&v4_1, invalidated),
+                                    (&v3_1, !completed && !invalidated),
+                                ] {
+                                    cc = (cc + 1) & 0xf;
+                                    // 元のoriginで再開する。古いtargetならv4だけ拒否されるため検出できる。
+                                    feed_test_input(&mut demux, old, &packet(cc, data));
+                                    assert_eq!(demux.read_filter_fmq_bytes_for_test(74).unwrap(),if expect {data.as_slice()}else{&[][..]},"depth={depth} old={old:?} switch={switch} pid={pid} completed={completed} stopped={stopped} pcr={changed_pcr} cc={cc}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn raw_ancestor_boundary_resets_section_table_target_only_in_affected_branch() {
         let v3_0 = section_table_test_pat(3, 0);
         let v3_1 = section_table_test_pat(3, 1);

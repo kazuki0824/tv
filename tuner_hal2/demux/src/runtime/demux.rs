@@ -1910,6 +1910,10 @@ impl DemuxRuntime {
             {
                 return Err(DemuxRuntimeError::invalid_state(*filter_id));
             }
+            // 別Filterの設定変更とは独立して、同じ入力ownerの配送・観測履歴を保持する。
+            if saved.same_packet_history_owner(current) {
+                saved.preserve_input_history_for_rollback(current);
+            }
         }
         // 同じ入力世代・Filter設定では、共有gate/FMQと現在の再送・組立履歴を一緒に保持する。
         // 異なる世代・関係・設定の履歴に復元する場合は、受理済みの新しいデータと混在させない。
@@ -1961,15 +1965,7 @@ impl DemuxRuntime {
                         == current.record_filter_relation_generation()
             })
         });
-        if same_packet_owners {
-            for (id, saved) in &mut snapshot.filters {
-                let current = self
-                    .filters
-                    .get(id)
-                    .ok_or_else(|| DemuxRuntimeError::invalid_state(*id))?;
-                saved.preserve_input_history_for_rollback(current);
-            }
-        } else {
+        if !same_packet_owners {
             // 最終CC/TSが同じでも周回後や不連続後の組立内容は変わり得る。
             // 旧設定を戻す場合は組立・再送・録画解析・resync等の実際の状態が一致する必要がある。
             if !self
