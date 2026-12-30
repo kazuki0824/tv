@@ -217,6 +217,7 @@ enum FilterCallbackSnapshotDelivery {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+#[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub struct FilterEventDeliverySnapshot {
     origin: Option<CallbackSnapshotOrigin>,
     object_id: AidlObjectId,
@@ -311,6 +312,7 @@ impl FilterEventDeliverySnapshot {
 
 /// 保留移管の発行元違いでは、呼出し元が正しいownerで回収できるよう未消費の票を返す。
 #[derive(Debug)]
+#[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub enum FilterCallbackDeferError {
     ForeignOwner {
         error: HalError,
@@ -335,6 +337,7 @@ impl FilterCallbackDeferError {
 }
 
 #[derive(Debug)]
+#[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub enum FilterCallbackDispatchPlan {
     Ready,
     StartId(FilterEventDeliverySnapshot),
@@ -368,11 +371,69 @@ pub enum FilterCallbackDispatchPlan {
 /// }
 /// ```
 #[derive(Debug)]
+#[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub struct FilterCallbackDeliveryPermit {
+    origin: CallbackSnapshotOrigin,
     gate: maleicacid_tuner_hal2_demux::FilterCallbackPermit,
     object_id: AidlObjectId,
     object_generation: AidlObjectGeneration,
     filter_id: i32,
+}
+
+impl FilterCallbackDeliveryPermit {
+    fn complete<T>(
+        self,
+        operation: impl FnOnce(
+            i32,
+            maleicacid_tuner_hal2_demux::FilterCallbackPermit,
+        ) -> Result<
+            T,
+            maleicacid_tuner_hal2_demux::FilterCallbackCompletionRejection,
+        >,
+    ) -> Result<T, FilterCallbackCompletionRejection> {
+        let Self {
+            origin,
+            gate,
+            object_id,
+            object_generation,
+            filter_id,
+        } = self;
+        operation(filter_id, gate).map_err(|rejected| {
+            FilterCallbackCompletionRejection::new(
+                demux_runtime_error_to_hal(rejected.error),
+                Self {
+                    origin,
+                    gate: rejected.permit,
+                    object_id,
+                    object_generation,
+                    filter_id,
+                },
+            )
+        })
+    }
+}
+
+/// 発行元違い・未開始等で拒否した完了操作は元の配送権限を返す。
+#[must_use = "拒否されたcallback配送権限は発行元で処理してください"]
+#[derive(Debug)]
+pub struct FilterCallbackCompletionRejection {
+    pub error: HalError,
+    pub permit: Box<FilterCallbackDeliveryPermit>,
+}
+
+impl FilterCallbackCompletionRejection {
+    /// 同一service内で配送を終えたAIDL経路専用。復旧不能な失敗を報告し、
+    /// 未確定の権限は通常のBinder失敗と同様に破棄する。
+    pub fn into_issuer_failure(self) -> HalError {
+        self.error
+    }
+
+    fn new(error: HalError, permit: FilterCallbackDeliveryPermit) -> Self {
+        Self {
+            error,
+            permit: Box::new(permit),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1448,10 +1509,12 @@ impl TunerServiceRuntime {
         runtime: &Arc<Mutex<Self>>,
         snapshot: &FilterEventDeliverySnapshot,
     ) -> Result<Option<FilterCallbackDeliveryPermit>, HalError> {
-        let admission = Self::lock_shared(runtime.as_ref(), "filter callback admission")?
-            .callback_delivery_admission(snapshot)?;
-        let Some(admission) = admission else {
-            return Ok(None);
+        let (admission, origin) = {
+            let runtime = Self::lock_shared(runtime.as_ref(), "filter callback admission")?;
+            let Some(admission) = runtime.callback_delivery_admission(snapshot)? else {
+                return Ok(None);
+            };
+            (admission, runtime.registry.callback_snapshot_origin())
         };
         // 他のcallbackの終了待ちにservice lockを保持しない。flushも配送完了を待たない。
         let Some(gate) = admission.acquire().map_err(|error| {
@@ -1464,6 +1527,7 @@ impl TunerServiceRuntime {
             return Ok(None);
         };
         let permit = FilterCallbackDeliveryPermit {
+            origin,
             gate,
             object_id: snapshot.object_id,
             object_generation: snapshot.generation,
@@ -1482,6 +1546,7 @@ impl TunerServiceRuntime {
         &self,
         permit: &FilterCallbackDeliveryPermit,
     ) -> Result<Option<&maleicacid_tuner_hal2_demux::DemuxRuntime>, HalError> {
+        self.validate_callback_permit_origin(permit)?;
         let Some(demux_id) = self.filter_callback_owner_demux(
             permit.object_id,
             permit.object_generation,
@@ -1566,42 +1631,60 @@ impl TunerServiceRuntime {
         }
     }
 
+    fn validate_callback_permit_origin(
+        &self,
+        permit: &FilterCallbackDeliveryPermit,
+    ) -> Result<(), HalError> {
+        if self.registry.owns_callback_snapshot_origin(&permit.origin) {
+            Ok(())
+        } else {
+            Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "callback配送権限の発行元が一致しません",
+            ))
+        }
+    }
+
     /// 実Binder呼出し前の失敗は未配送Mediaの回収を妨げない。
     pub fn fail_filter_callback_before_call(
         &self,
         permit: FilterCallbackDeliveryPermit,
-    ) -> Result<bool, HalError> {
-        let Some(demux) = self.filter_callback_delivery_demux(&permit)? else {
-            return Ok(false);
+    ) -> Result<bool, FilterCallbackCompletionRejection> {
+        let demux = match self.filter_callback_delivery_demux(&permit) {
+            Ok(Some(demux)) => demux,
+            Ok(None) => return Ok(false),
+            Err(error) => return Err(FilterCallbackCompletionRejection::new(error, permit)),
         };
-        demux
-            .fail_callback_before_call(permit.filter_id, permit.gate)
-            .map_err(demux_runtime_error_to_hal)
+        permit.complete(|filter_id, gate| demux.fail_callback_before_call(filter_id, gate))
     }
 
-    /// 成功したcallbackだけを確定する。失敗時はpermitを破棄して次の配送に譲る。
+    /// 成功したcallbackだけを確定する。Binder失敗時はpermitを破棄して次の配送に譲る。
     pub fn commit_filter_callback_delivery(
         &mut self,
         permit: FilterCallbackDeliveryPermit,
-    ) -> Result<(), HalError> {
-        let Some(demux_id) = self.filter_callback_owner_demux(
+    ) -> Result<(), FilterCallbackCompletionRejection> {
+        if let Err(error) = self.validate_callback_permit_origin(&permit) {
+            return Err(FilterCallbackCompletionRejection::new(error, permit));
+        }
+        let demux_id = match self.filter_callback_owner_demux(
             permit.object_id,
             permit.object_generation,
             permit.filter_id,
-        )?
-        else {
-            return Ok(());
+        ) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(()),
+            Err(error) => return Err(FilterCallbackCompletionRejection::new(error, permit)),
         };
-        self.registry
-            .demux_runtime_mut(demux_id)
-            .ok_or_else(|| {
+        let Some(demux) = self.registry.demux_runtime_mut(demux_id) else {
+            return Err(FilterCallbackCompletionRejection::new(
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "live filter demux is missing",
-                )
-            })?
-            .commit_callback_delivery(permit.filter_id, permit.gate)
-            .map_err(demux_runtime_error_to_hal)
+                ),
+                permit,
+            ));
+        };
+        permit.complete(|filter_id, gate| demux.commit_callback_delivery(filter_id, gate))
     }
 
     #[cfg(test)]
@@ -1616,6 +1699,7 @@ impl TunerServiceRuntime {
             .unwrap()
             .unwrap();
         let mut permit = FilterCallbackDeliveryPermit {
+            origin: self.registry.callback_snapshot_origin(),
             gate,
             object_id: snapshot.object_id,
             object_generation: snapshot.generation,
@@ -1623,6 +1707,7 @@ impl TunerServiceRuntime {
         };
         assert!(self.begin_filter_callback_delivery_call(&mut permit)?);
         self.commit_filter_callback_delivery(permit)
+            .map_err(FilterCallbackCompletionRejection::into_issuer_failure)
     }
 }
 
@@ -2502,12 +2587,42 @@ mod raw_filter_event_projection_tests {
                             .unwrap()
                             .begin_filter_callback_batch_call(&mut permit, &events_b)
                             .unwrap());
+                        let permit_a =
+                            TunerServiceRuntime::begin_filter_callback_delivery(&a, &events_a[0])
+                                .unwrap()
+                                .unwrap();
+                        boundary(&a, id_a, boundary_a);
+                        boundary(&b, id_b, boundary_b);
+                        // 数値IDが一致しても相手が閉済みかどうかで受理結果を変えない。
+                        let permit = *a
+                            .lock()
+                            .unwrap()
+                            .commit_filter_callback_delivery(permit)
+                            .unwrap_err()
+                            .permit;
                         b.lock()
                             .unwrap()
                             .commit_filter_callback_delivery(permit)
                             .unwrap();
-                        boundary(&a, id_a, boundary_a);
-                        boundary(&b, id_b, boundary_b);
+                        let permit_a = *b
+                            .lock()
+                            .unwrap()
+                            .fail_filter_callback_before_call(permit_a)
+                            .unwrap_err()
+                            .permit;
+                        let permit_a = *b
+                            .lock()
+                            .unwrap()
+                            .commit_filter_callback_delivery(permit_a)
+                            .unwrap_err()
+                            .permit;
+                        assert_eq!(
+                            a.lock()
+                                .unwrap()
+                                .fail_filter_callback_before_call(permit_a)
+                                .unwrap(),
+                            matches!(boundary_a, Boundary::None)
+                        );
                         for (event_a, event_b) in events_a.into_iter().zip(events_b.iter()) {
                             assert_eq!(event_a.object_id(), event_b.object_id());
                             assert_eq!(event_a.generation(), event_b.generation());
@@ -2626,6 +2741,199 @@ mod raw_filter_event_projection_tests {
                         complete_callback_for_test(&a, &snapshot);
                         complete_callback_for_test(&b, b_event);
                     }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn foreign_callback_completion_returns_live_authority_to_issuer() {
+        use maleicacid_tuner_hal2_demux::{AvHandleReleaseDescriptor, AvSettings};
+        for playback in [false, true] {
+            for depth in 0..=3 {
+                for kind in 0..3 {
+                    let config = if kind == 2 {
+                        FilterConfig {
+                            open_type: FilterOpenType::TsAudio,
+                            tpid: 0x100,
+                            kind: FilterConfigKind::TsAv(AvSettings {
+                                is_passthrough: false,
+                                is_secure_memory: false,
+                            }),
+                        }
+                    } else {
+                        callback_test_config(kind == 1, false)
+                    };
+                    let make = || {
+                        let (mut service, demux_id, filter_id) = configured_raw_filter(
+                            config.open_type,
+                            config.tpid,
+                            config.kind.clone(),
+                        );
+                        attach_test_raw_chain(
+                            &mut service,
+                            demux_id,
+                            filter_id,
+                            config.tpid,
+                            depth,
+                        );
+                        restart_callback_test_filter(&mut service, filter_id, &config);
+                        let dvr =
+                            playback.then(|| open_callback_test_playback(&mut service, demux_id));
+                        let runtime = Arc::new(Mutex::new(service));
+                        let payload = if kind == 2 {
+                            callback_test_audio_pes()
+                        } else {
+                            callback_test_data(kind == 1, false).0
+                        };
+                        let events = callback_test_payload(&runtime, demux_id, dvr, 0, &payload);
+                        (runtime, demux_id, events)
+                    };
+                    let (a, demux_id, events_a) = make();
+                    let (b, _, events_b) = make();
+                    assert_eq!(events_a.len(), events_b.len());
+                    for (a_event, b_event) in events_a.iter().zip(events_b.iter()) {
+                        assert_eq!(a_event.object_id(), b_event.object_id());
+                        assert_eq!(a_event.event(), b_event.event());
+                        let permit =
+                            TunerServiceRuntime::begin_filter_callback_delivery(&a, a_event)
+                                .unwrap()
+                                .unwrap();
+                        // 開始前のcommit拒否も、同じ受付権を失わせない。
+                        let permit = *a
+                            .lock()
+                            .unwrap()
+                            .commit_filter_callback_delivery(permit)
+                            .unwrap_err()
+                            .permit;
+                        let permit = *b
+                            .lock()
+                            .unwrap()
+                            .fail_filter_callback_before_call(permit)
+                            .unwrap_err()
+                            .permit;
+                        let permit = *b
+                            .lock()
+                            .unwrap()
+                            .commit_filter_callback_delivery(permit)
+                            .unwrap_err()
+                            .permit;
+                        let FilterCallbackDeliveryPermit {
+                            origin,
+                            gate,
+                            object_id,
+                            object_generation,
+                            filter_id,
+                        } = permit;
+                        let gate = b
+                            .lock()
+                            .unwrap()
+                            .registry
+                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .fail_callback_before_call(filter_id, gate)
+                            .unwrap_err()
+                            .permit;
+                        let gate = a
+                            .lock()
+                            .unwrap()
+                            .registry
+                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .commit_callback_delivery(i32::MAX, gate)
+                            .unwrap_err()
+                            .permit;
+                        let mut permit = FilterCallbackDeliveryPermit {
+                            origin,
+                            gate,
+                            object_id,
+                            object_generation,
+                            filter_id,
+                        };
+                        assert!(a
+                            .lock()
+                            .unwrap()
+                            .begin_filter_callback_delivery_call(&mut permit)
+                            .unwrap());
+                        // 実際に開始した権限の誤った完了先は、発行元の後続を遮断しない。
+                        let permit = *b
+                            .lock()
+                            .unwrap()
+                            .commit_filter_callback_delivery(permit)
+                            .unwrap_err()
+                            .permit;
+                        let permit = *b
+                            .lock()
+                            .unwrap()
+                            .fail_filter_callback_before_call(permit)
+                            .unwrap_err()
+                            .permit;
+                        let FilterCallbackDeliveryPermit {
+                            origin,
+                            gate,
+                            object_id,
+                            object_generation,
+                            filter_id,
+                        } = permit;
+                        let gate = b
+                            .lock()
+                            .unwrap()
+                            .registry
+                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .commit_callback_delivery(filter_id, gate)
+                            .unwrap_err()
+                            .permit;
+                        let permit = FilterCallbackDeliveryPermit {
+                            origin,
+                            gate,
+                            object_id,
+                            object_generation,
+                            filter_id,
+                        };
+                        // 開始済みの試行を開始前失敗として受理することも禁止する。
+                        let permit = *a
+                            .lock()
+                            .unwrap()
+                            .fail_filter_callback_before_call(permit)
+                            .unwrap_err()
+                            .permit;
+                        a.lock()
+                            .unwrap()
+                            .commit_filter_callback_delivery(permit)
+                            .unwrap();
+                        complete_callback_for_test(&b, b_event);
+                        if let FilterEventDelivery::Media(media) = a_event.event() {
+                            for (runtime, snapshot) in [(&a, a_event), (&b, b_event)] {
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .discard_undelivered_filter_media(snapshot)
+                                    .unwrap();
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .release_filter_av_handle_for_any_lifecycle(
+                                        object_id,
+                                        object_generation,
+                                        AvHandleReleaseDescriptor::Empty,
+                                        media.data_id.0,
+                                    )
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        a.lock()
+                            .unwrap()
+                            .registry
+                            .demux_runtime(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .pending_filter_start_id(events_a.last().unwrap().filter_id())
+                            .unwrap(),
+                        None
+                    );
                 }
             }
         }

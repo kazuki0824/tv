@@ -19,10 +19,10 @@ use maleicacid_tuner_hal2_demux::{
 };
 use maleicacid_tuner_hal2_service_runtime::{
     CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport, ClassifiedWorkerTerminalResult,
-    FilterCallbackDeliveryDiagnosticPhase, FilterCallbackDeliveryDiagnosticRecord,
-    FilterCallbackDispatchPlan, FilterEventDelivery, FilterEventDeliverySnapshot,
-    FilterEventDispatcher, TunerServiceRuntime, WorkerContext, WorkerFailureClassifier,
-    WorkerRuntime, WorkerTerminalResult,
+    FilterCallbackCompletionRejection, FilterCallbackDeliveryDiagnosticPhase,
+    FilterCallbackDeliveryDiagnosticRecord, FilterCallbackDispatchPlan, FilterEventDelivery,
+    FilterEventDeliverySnapshot, FilterEventDispatcher, TunerServiceRuntime, WorkerContext,
+    WorkerFailureClassifier, WorkerRuntime, WorkerTerminalResult,
 };
 
 use crate::object_handle::AidlObjectHandle;
@@ -484,7 +484,8 @@ fn fail_before_callback_call(
 ) -> Result<bool, HalError> {
     let begun =
         TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback failure authority")?
-            .fail_filter_callback_before_call(permit)?;
+            .fail_filter_callback_before_call(permit)
+            .map_err(FilterCallbackCompletionRejection::into_issuer_failure)?;
     if begun {
         Ok(false)
     } else {
@@ -724,7 +725,11 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     runtime.as_ref(),
                     "filter callback配送の確定中にservice runtimeのロックが汚染されました",
                 )
-                .and_then(|mut runtime| runtime.commit_filter_callback_delivery(permit));
+                .and_then(|mut runtime| {
+                    runtime
+                        .commit_filter_callback_delivery(permit)
+                        .map_err(FilterCallbackCompletionRejection::into_issuer_failure)
+                });
                 if let Err(error) = commit_result {
                     failures.push_result(finish_filter_callback_delivery_failure(
                         &context,

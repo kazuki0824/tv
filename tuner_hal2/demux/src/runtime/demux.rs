@@ -664,6 +664,14 @@ impl DemuxRuntimeRollbackToken {
     }
 }
 
+/// 受理されなかった完了操作では元の配送権限を呼出し元へ返す。
+#[must_use = "拒否されたcallback配送権限は発行元で処理してください"]
+#[derive(Debug)]
+pub struct FilterCallbackCompletionRejection {
+    pub error: DemuxRuntimeError,
+    pub permit: FilterCallbackPermit,
+}
+
 #[derive(Debug)]
 pub enum DemuxRuntimeRollbackFailure {
     Rejected {
@@ -2841,26 +2849,38 @@ impl DemuxRuntime {
         &self,
         filter_id: i32,
         mut permit: FilterCallbackPermit,
-    ) -> Result<bool, DemuxRuntimeError> {
-        if permit.is_media() {
-            return self.filter_callback_delivery_ready(filter_id, &permit);
+    ) -> Result<bool, FilterCallbackCompletionRejection> {
+        // gate不在でも発行元を証明できないため、配送票を消費しない。
+        if !self.owns_callback_completion(filter_id, &permit) || permit.started() {
+            return Err(FilterCallbackCompletionRejection {
+                error: DemuxRuntimeError::invalid_state(filter_id),
+                permit,
+            });
         }
-        self.begin_callback_delivery_call(filter_id, &mut permit, &[])
+        let result = if permit.is_media() {
+            self.filter_callback_delivery_ready(filter_id, &permit)
+        } else {
+            self.begin_callback_delivery_call(filter_id, &mut permit, &[])
+        };
+        result.map_err(|error| FilterCallbackCompletionRejection { error, permit })
+    }
+
+    fn owns_callback_completion(&self, filter_id: i32, permit: &FilterCallbackPermit) -> bool {
+        self.filter_producer_gates
+            .get(&filter_id)
+            .is_some_and(|gate| gate.owns_callback_permit(permit))
     }
 
     pub fn commit_callback_delivery(
         &mut self,
         filter_id: i32,
         mut permit: FilterCallbackPermit,
-    ) -> Result<(), DemuxRuntimeError> {
-        if !permit.started() {
-            return Err(DemuxRuntimeError::invalid_state(filter_id));
-        }
-        let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
-            return Ok(());
-        };
-        if !gate.owns_callback_permit(&permit) {
-            return Err(DemuxRuntimeError::invalid_state(filter_id));
+    ) -> Result<(), FilterCallbackCompletionRejection> {
+        if !self.owns_callback_completion(filter_id, &permit) || !permit.started() {
+            return Err(FilterCallbackCompletionRejection {
+                error: DemuxRuntimeError::invalid_state(filter_id),
+                permit,
+            });
         }
         let Some(start_id) = permit.start_id() else {
             permit.mark_committed();

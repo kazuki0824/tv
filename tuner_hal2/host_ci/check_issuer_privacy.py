@@ -83,9 +83,9 @@ mod issuer_privacy_probe {
         };
     }
 
-    fn forbidden_callback(gate: FilterCallbackPermit) {
+    fn forbidden_callback(gate: FilterCallbackPermit, origin: crate::registry::CallbackSnapshotOrigin) {
         let _ = FilterCallbackDeliveryPermit {
-            gate, object_id: AidlObjectId(1), object_generation: AidlObjectGeneration(1), filter_id: 1,
+            origin, gate, object_id: AidlObjectId(1), object_generation: AidlObjectGeneration(1), filter_id: 1,
         };
     }
 
@@ -293,7 +293,7 @@ def main():
                 "ExecutedLnbLifecycleClose": {"lnb_key", "runtime_close", "backend_result", "failure_diagnostic"},
                 "PreparedLnbDiseqc": {"lnb_key", "completion", "lnb_id", "message", "backend"},
                 "ExecutedLnbDiseqc": {"lnb_key", "completion", "outcome"},
-                "FilterCallbackDeliveryPermit": {"gate", "object_id", "object_generation", "filter_id"},
+                "FilterCallbackDeliveryPermit": {"origin", "gate", "object_id", "object_generation", "filter_id"},
                 "FilterEventDeliverySnapshot": {"origin", "object_id", "generation", "filter_id", "delivery_generation", "delivery"},
             },
         ),

@@ -1184,6 +1184,7 @@ pub enum FilterCallbackEvent {
 /// }
 /// ```
 #[derive(Debug)]
+#[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub struct FilterCallbackOrder {
     key: CallbackOrderKey,
     filter_id: i32,
@@ -1279,6 +1280,7 @@ impl FilterCallbackOrder {
 }
 
 #[derive(Debug)]
+#[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub struct FilterCallbackStart {
     filter_id: i32,
     generation: u64,
@@ -1315,6 +1317,7 @@ impl FilterCallbackStart {
 
 /// 一回の現行票照合に基づく配送計画。実際の受理権は後で再照合する。
 #[derive(Debug)]
+#[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub enum FilterCallbackOrderPlan {
     Ready,
     StartId(FilterCallbackStart),
@@ -1324,6 +1327,7 @@ pub enum FilterCallbackOrderPlan {
 
 /// 同じ配送ownerへの待機権。service lockを解放してから配送を受理する。
 #[derive(Debug)]
+#[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub struct FilterCallbackAdmission {
     inner: Arc<GateInner>,
     delivery_generation: u64,
@@ -1335,6 +1339,7 @@ pub struct FilterCallbackAdmission {
 
 /// Binder配送中の一回性権限。producer permitではなく、drainは完了を待たない。
 #[derive(Debug)]
+#[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub struct FilterCallbackPermit {
     inner: Arc<GateInner>,
     delivery_generation: u64,
