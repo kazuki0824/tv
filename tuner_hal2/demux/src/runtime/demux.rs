@@ -2841,6 +2841,13 @@ impl DemuxRuntime {
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
     }
 
+    /// 順序票の発行元を照合する。旧世代の未配送Media回収も同じownerに限る。
+    pub fn owns_filter_callback_order(&self, order: &FilterCallbackOrder) -> bool {
+        self.filter_producer_gates
+            .get(&order.filter_id())
+            .is_some_and(|gate| gate.owns_callback_order(order))
+    }
+
     pub fn project_filter_callback_start(
         &self,
         order: &FilterCallbackOrder,

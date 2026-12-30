@@ -561,6 +561,11 @@ pub struct PipelineReport {
 }
 
 impl PipelineReport {
+    /// 再取得した保留票も含め、配送または回収すべき順序票の有無を返す。
+    pub fn has_callback_orders(&self) -> bool {
+        !self.callback_orders.is_empty()
+    }
+
     /// ```compile_fail
     /// #![deny(unused_must_use)]
     /// use maleicacid_tuner_hal2_demux::PipelineReport;

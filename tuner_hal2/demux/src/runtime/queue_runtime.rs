@@ -1800,6 +1800,10 @@ impl FilterProducerDrainGate {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    pub(crate) fn owns_callback_order(&self, order: &FilterCallbackOrder) -> bool {
+        Arc::ptr_eq(&self.inner, &order.key.gate)
+    }
+
     pub(crate) fn owns_callback_permit(&self, permit: &FilterCallbackPermit) -> bool {
         Arc::ptr_eq(&self.inner, &permit.inner)
     }

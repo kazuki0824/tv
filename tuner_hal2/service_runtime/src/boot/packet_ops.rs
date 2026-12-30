@@ -195,10 +195,16 @@ impl TunerServiceRuntime {
                 continue;
             };
             match demux_runtime.take_ready_filter_callback_report() {
-                Ok(report) => reports.push(report),
+                Ok(report) => {
+                    if report.has_callback_orders() {
+                        reports.push(report);
+                    }
+                }
                 Err(maleicacid_tuner_hal2_demux::FilterDelayReportFailure { error, report }) => {
                     failures.push_error(demux_runtime_error_to_hal(error));
-                    reports.push(*report);
+                    if report.has_callback_orders() {
+                        reports.push(*report);
+                    }
                 }
             }
         }

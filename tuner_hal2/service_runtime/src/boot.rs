@@ -1337,10 +1337,15 @@ impl TunerServiceRuntime {
         let filter_id = order.filter_id();
         let Some(entry) = self
             .object_table
-            .live_entry_for_runtime(AidlObjectKind::Filter, LedgerId(i64::from(filter_id)))
+            .active_entry_for_runtime(AidlObjectKind::Filter, LedgerId(i64::from(filter_id)))
         else {
             return Ok(());
         };
+        // close開始後もruntimeが残る間は、gateから取り出した未配送Mediaを
+        // 既存の回収経路へ渡す。数値IDだけでは別gateの票を回収しない。
+        if !entry.lifecycle.is_live() && !matches!(order.event(), FilterEventDelivery::Media(_)) {
+            return Ok(());
+        }
         let object_id = entry.object_id;
         let generation = entry.generation;
         let owner_demux_id = self
@@ -1363,6 +1368,19 @@ impl TunerServiceRuntime {
                 )
             })?;
         let delivery_generation = order.generation();
+        if !entry.lifecycle.is_live() {
+            if !demux.owns_filter_callback_order(&order) {
+                return Ok(());
+            }
+            return self.discard_undelivered_filter_media(&FilterEventDeliverySnapshot {
+                origin: Some(self.registry.callback_snapshot_origin()),
+                object_id,
+                generation,
+                filter_id,
+                delivery_generation,
+                delivery: FilterCallbackSnapshotDelivery::Ordinary(order),
+            });
+        }
         if let Some(start) = demux
             .project_filter_callback_start(&order)
             .map_err(demux_runtime_error_to_hal)?
@@ -2556,6 +2574,148 @@ mod raw_filter_event_projection_tests {
             pes.extend_from_slice(&[0xff, 0xf8, 0x4c, 0x80, 1, 0xa0, 0, 0, 0, 1, 2, 3, 4]);
         }
         pes
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn closing_filter_recovers_extracted_media_without_reclaiming_client_owned_ids() {
+        use crate::object_close_txn::{close_object_use_case, finish_simulated_public_close};
+        use maleicacid_tuner_hal2_demux::{AvHandleReleaseDescriptor, AvSettings};
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
+
+        for playback in [false, true] {
+            for depth in 0..=2 {
+                for delivered in [0, 1] {
+                    // close開始後のpoll/次のTS、close前取得、close後poll、取得なし。
+                    for extraction in 0..5 {
+                        let kind = FilterConfigKind::TsAv(AvSettings {
+                            is_passthrough: false,
+                            is_secure_memory: false,
+                        });
+                        let (mut service, demux_id, filter_id) =
+                            configured_raw_filter(FilterOpenType::TsAudio, 0x100, kind.clone());
+                        attach_test_raw_chain(&mut service, demux_id, filter_id, 0x100, depth);
+                        let dvr =
+                            playback.then(|| open_callback_test_playback(&mut service, demux_id));
+                        let runtime = Arc::new(Mutex::new(service));
+                        let mut media: Vec<_> = callback_test_payload(
+                            &runtime,
+                            demux_id,
+                            dvr,
+                            0,
+                            &callback_test_audio_pes(),
+                        )
+                        .into_iter()
+                        .filter(|s| {
+                            s.filter_id() == filter_id
+                                && matches!(s.event(), FilterEventDelivery::Media(_))
+                        })
+                        .collect();
+                        let ids: Vec<_> = media
+                            .iter()
+                            .map(|s| match s.event() {
+                                FilterEventDelivery::Media(e) => e.data_id.0,
+                                _ => unreachable!(),
+                            })
+                            .collect();
+                        assert_eq!(ids.len(), 4);
+                        for snapshot in media.drain(..delivered) {
+                            complete_callback_for_test(&runtime, &snapshot);
+                        }
+                        let config = FilterConfig {
+                            open_type: FilterOpenType::TsAudio,
+                            tpid: 0x100,
+                            kind,
+                        };
+                        let object = AidlObjectId(20_000 + i64::from(filter_id));
+                        let generation = AidlObjectGeneration(1);
+                        let mut service = runtime.lock().unwrap();
+                        service.transact_stop_filter_runtime(filter_id).unwrap();
+                        service
+                            .configure_filter_runtime_request(filter_id, config)
+                            .unwrap();
+                        for snapshot in media.drain(..) {
+                            service.defer_filter_callback_snapshot(snapshot).unwrap();
+                        }
+                        service.start_filter_runtime(filter_id).unwrap();
+                        let before_close = if extraction == 2 {
+                            service.poll_filter_delay_delivery().unwrap().snapshots
+                        } else {
+                            Vec::new()
+                        };
+                        assert_eq!(
+                            before_close
+                                .iter()
+                                .filter(|s| matches!(s.event(), FilterEventDelivery::Media(_)))
+                                .count(),
+                            if extraction == 2 { 4 - delivered } else { 0 }
+                        );
+                        let plan = close_object_use_case(
+                            &mut service,
+                            object,
+                            generation,
+                            AidlObjectKind::Filter,
+                            AidlMethodCall::FilterClose,
+                        )
+                        .unwrap();
+                        if extraction == 0 {
+                            let ready = service.poll_filter_delay_delivery().unwrap().snapshots;
+                            assert!(ready.iter().all(|s| s.filter_id() != filter_id));
+                        } else if extraction == 1 {
+                            drop(service);
+                            let ready = callback_test_payload(
+                                &runtime,
+                                demux_id,
+                                dvr,
+                                1,
+                                &callback_test_audio_pes(),
+                            );
+                            assert!(ready.iter().all(|s| s.filter_id() != filter_id));
+                            service = runtime.lock().unwrap();
+                        }
+                        if extraction <= 1 {
+                            let flow = service
+                                .registry
+                                .demux_runtime(DemuxRuntimeId(demux_id))
+                                .unwrap()
+                                .av_flow_diagnostic_snapshot(filter_id)
+                                .unwrap();
+                            assert_eq!(flow.active_event_local, delivered,
+                                "playback={playback} depth={depth} delivered={delivered} extraction={extraction}");
+                        }
+                        finish_simulated_public_close(&mut service, plan).unwrap();
+                        for snapshot in before_close {
+                            service.discard_undelivered_filter_media(&snapshot).unwrap();
+                        }
+                        if extraction == 3 {
+                            let ready = service.poll_filter_delay_delivery().unwrap().snapshots;
+                            assert!(ready.iter().all(|s| s.filter_id() != filter_id));
+                        }
+                        assert_eq!(
+                            service
+                                .release_only_filter_av_backings
+                                .get(&filter_id)
+                                .map(|backing| backing.diagnostic_snapshot().active_event_local)
+                                .unwrap_or(0),
+                            delivered
+                        );
+                        for (index, data_id) in ids.into_iter().enumerate() {
+                            assert_eq!(
+                                service
+                                    .release_filter_av_handle_for_any_lifecycle(
+                                        object,
+                                        generation,
+                                        AvHandleReleaseDescriptor::Empty,
+                                        data_id,
+                                    )
+                                    .is_ok(),
+                                index < delivered
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "test-playback-fmq")]
