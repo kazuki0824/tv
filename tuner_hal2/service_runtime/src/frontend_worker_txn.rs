@@ -3798,15 +3798,9 @@ mod px4_stop_before_join_tests {
             for _ in 0..if stop_fails { 1 } else { 2 } {
                 let generation = {
                     let mut service = runtime.lock().unwrap();
-                    let mut txn = service.frontend_txn();
-                    let generation = txn
-                        .prepare_frontend_worker_replacement_generation(frontend_id)
-                        .unwrap();
-                    txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
-                        .unwrap();
-                    txn.commit_frontend_tune_after_fence(
+                    crate::tests::commit_tune_for_test(
+                        &mut service,
                         frontend_id,
-                        generation,
                         FrontendTuneRequest {
                             system: FrontendSystem::IsdbT,
                             frequency: 473_142_857,
@@ -3820,8 +3814,6 @@ mod px4_stop_before_join_tests {
                                 FrontendIsdbtPartialReceptionRequirement::Unspecified,
                         },
                     )
-                    .unwrap();
-                    generation
                 };
                 let stopped = Arc::new(AtomicBool::new(false));
                 let stop_count = Arc::new(AtomicUsize::new(0));
@@ -4013,14 +4005,8 @@ mod px4_stop_before_join_tests {
                 isdbt_layer_settings: Vec::new(),
                 partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             };
-            let mut txn = service.frontend_txn();
-            let generation = txn
-                .prepare_frontend_worker_replacement_generation(frontend_id)
-                .unwrap();
-            txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
-                .unwrap();
-            txn.commit_frontend_tune_after_fence(frontend_id, generation, request.clone())
-                .unwrap();
+            let generation =
+                crate::tests::commit_tune_for_test(&mut service, frontend_id, request.clone());
             let runtime = Arc::new(Mutex::new(service));
             let eof = Arc::new(AtomicBool::new(false));
             let read_eof = eof.clone();
@@ -4277,15 +4263,9 @@ mod px4_stop_before_join_tests {
         service
             .set_demux_frontend_data_source(demux.id.0, frontend_id.0)
             .unwrap();
-        let mut txn = service.frontend_txn();
-        let generation = txn
-            .prepare_frontend_worker_replacement_generation(frontend_id.0)
-            .unwrap();
-        txn.fence_frontend_worker_replacement_generation(frontend_id.0, generation)
-            .unwrap();
-        txn.commit_frontend_tune_after_fence(
+        let generation = crate::tests::commit_tune_for_test(
+            &mut service,
             frontend_id.0,
-            generation,
             FrontendTuneRequest {
                 system: FrontendSystem::IsdbS,
                 frequency: 1_049_480_000,
@@ -4297,8 +4277,8 @@ mod px4_stop_before_join_tests {
                 isdbt_layer_settings: Vec::new(),
                 partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             },
-        )
-        .unwrap();
+        );
+        let mut txn = service.frontend_txn();
         // TMCC読出しの物理ioctlはこのホストfixtureの対象外。既受理の事実を設定する。
         txn.record_frontend_signal_state(frontend_id.0, generation, FrontendSignalState::Locked)
             .unwrap();
@@ -11410,18 +11390,11 @@ mod scan_contract_tests {
                 } else {
                     let mut old_request = request.clone();
                     old_request.frequency = 1_087_840_000;
-                    let mut txn = service.frontend_txn();
-                    let generation = txn
-                        .prepare_frontend_worker_replacement_generation(frontend_id.0)
-                        .unwrap();
-                    txn.fence_frontend_worker_replacement_generation(frontend_id.0, generation)
-                        .unwrap();
-                    txn.commit_frontend_tune_after_fence(
+                    let generation = crate::tests::commit_tune_for_test(
+                        &mut service,
                         frontend_id.0,
-                        generation,
                         old_request.clone(),
-                    )
-                    .unwrap();
+                    );
                     let before = service
                         .query()
                         .frontend_runtime_snapshot(frontend_id.0)
@@ -14981,15 +14954,7 @@ mod scan_contract_tests {
                 FrontendScanPhase::Completed,
             );
 
-            let mut txn = guard.frontend_txn();
-            let newer = txn
-                .prepare_frontend_worker_replacement_generation(frontend_id)
-                .unwrap();
-            txn.fence_frontend_worker_replacement_generation(frontend_id, newer)
-                .unwrap();
-            txn.commit_frontend_tune_after_fence(frontend_id, newer, request)
-                .unwrap();
-            newer
+            crate::tests::commit_tune_for_test(&mut guard, frontend_id, request)
         };
         let stale_tune_notifier: FrontendTuneNotifier = Arc::new(|_, _, _| panic!("旧世代の通知"));
         record_frontend_tune_no_signal(&runtime, frontend_id, generation, &stale_tune_notifier)

@@ -240,6 +240,22 @@ mod tests {
             .unwrap()
     }
 
+    pub(crate) fn commit_tune_for_test(
+        service: &mut TunerServiceRuntime,
+        frontend_id: i32,
+        request: maleicacid_tuner_hal2_common::FrontendTuneRequest,
+    ) -> u64 {
+        let mut txn = service.frontend_txn();
+        let generation = txn
+            .prepare_frontend_worker_replacement_generation(frontend_id)
+            .unwrap();
+        txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
+            .unwrap();
+        txn.commit_frontend_tune_after_fence(frontend_id, generation, request)
+            .unwrap();
+        generation
+    }
+
     pub(crate) fn commit_single_candidate_auto_scan_for_test(
         service: &mut TunerServiceRuntime,
         frontend_id: i32,
