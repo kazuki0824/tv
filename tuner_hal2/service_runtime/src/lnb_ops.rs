@@ -2403,10 +2403,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     fn owner_loss_final_off_uses_accepted_peer_cleanup_without_collecting_slot() {
-        use crate::frontend_ops::{
-            FrontendTuneScanTxn, FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
-        };
-        use crate::worker_runtime::WorkerTerminalResult;
+        use crate::frontend_ops::{FrontendTuneScanTxn, FrontendWorkerTerminalEventAcceptance};
         use maleicacid_tuner_hal2_common::{
             FrontendIsdbtPartialReceptionRequirement, FrontendStreamIdKind, FrontendTuneRequest,
         };
@@ -2489,18 +2486,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             },
                         )
                     },
-                    move |terminal, completion| {
-                        if let Some(success) = cleanup {
+                    move |terminal| {
+                        if cleanup.is_some() {
                             let acceptance =
                                 FrontendTuneScanTxn::accept_worker_terminal_from_worker(
                                     &worker_runtime,
-                                    FrontendWorkerTerminalEvent::new(
-                                        peer,
-                                        generation,
-                                        FrontendWorkerKind::Scan,
-                                        WorkerTerminalResult::Normal(()),
-                                        success,
-                                    ),
                                     &terminal,
                                 )
                                 .unwrap();
@@ -2508,7 +2498,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             accepted.send(Some(acceptance)).unwrap();
                             waiting.recv().unwrap();
                         }
-                        completion
+                        terminal.into_completion()
                     },
                 )
                 .unwrap();

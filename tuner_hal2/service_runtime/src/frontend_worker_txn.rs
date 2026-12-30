@@ -159,17 +159,14 @@ fn frontend_worker_execution_result(
 
 fn finish_frontend_worker_execution(
     runtime: &SharedRuntime,
-    terminal: &FrontendWorkerTerminal<'_>,
-    completion: FrontendWorkerCompletion,
+    terminal: FrontendWorkerTerminal<'_>,
 ) -> FrontendWorkerCompletion {
-    let event = FrontendWorkerTerminalEvent::from_worker_completion(terminal, &completion);
+    let acceptance = FrontendTuneScanTxn::accept_worker_terminal_from_worker(runtime, &terminal);
     let FrontendWorkerCompletion {
         result,
         cleanup_result: cleanup_proof,
         terminal_diagnostic_receipt,
-    } = completion;
-    let acceptance =
-        FrontendTuneScanTxn::accept_worker_terminal_from_worker(runtime, event, terminal);
+    } = terminal.into_completion();
     let cleanup_result = match (cleanup_proof, &acceptance) {
         (result, Ok(_)) => result,
         (Ok(()), Err(error)) => Err(error.clone()),
@@ -3490,7 +3487,7 @@ where
         kind,
         generation,
         job,
-        |_, completion| completion,
+        |terminal| terminal.into_completion(),
     )
 }
 
@@ -3506,9 +3503,7 @@ fn start_registry_worker_terminal_fixture<F, R, G>(
 where
     F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
     R: Into<FrontendWorkerCompletion>,
-    G: FnOnce(FrontendWorkerTerminal<'_>, FrontendWorkerCompletion) -> FrontendWorkerCompletion
-        + Send
-        + 'static,
+    G: FnOnce(FrontendWorkerTerminal<'_>) -> FrontendWorkerCompletion + Send + 'static,
 {
     let plan = maleicacid_tuner_hal2_device::FrontendBackendTunePlan::new(
         frontend_id,
@@ -3921,9 +3916,7 @@ mod px4_stop_before_join_tests {
                         );
                         frontend_worker_execution_result(result, cleanup_proof)
                     },
-                    move |terminal, completion| {
-                        finish_frontend_worker_execution(&terminal_runtime, &terminal, completion)
-                    },
+                    move |terminal| finish_frontend_worker_execution(&terminal_runtime, terminal),
                 )
                 .unwrap();
 
@@ -4106,9 +4099,7 @@ mod px4_stop_before_join_tests {
                     );
                     frontend_worker_execution_result(result, cleanup_proof)
                 },
-                move |terminal, completion| {
-                    finish_frontend_worker_execution(&terminal_runtime, &terminal, completion)
-                },
+                move |terminal| finish_frontend_worker_execution(&terminal_runtime, terminal),
             )
             .unwrap();
             assert_eq!(
@@ -4369,9 +4360,8 @@ mod px4_stop_before_join_tests {
                 assert_eq!(cleanup_proof, Some(Ok(())));
                 frontend_worker_execution_result(result, cleanup_proof)
             },
-            move |terminal, completion| {
-                let completion =
-                    finish_frontend_worker_execution(&terminal_runtime, &terminal, completion);
+            move |terminal| {
+                let completion = finish_frontend_worker_execution(&terminal_runtime, terminal);
                 done_tx
                     .send((completion.result.clone(), completion.cleanup_result.clone()))
                     .unwrap();
@@ -5832,9 +5822,7 @@ fn finish_committed_tune_replacement(
         if let Err(start_error) = guard.frontend_txn().start_worker_with_prepared_submit(
             ticket,
             worker_job,
-            move |terminal, completion| {
-                finish_frontend_worker_execution(&terminal_runtime, &terminal, completion)
-            },
+            move |terminal| finish_frontend_worker_execution(&terminal_runtime, terminal),
         ) {
             let error = map_frontend_worker_start_error(start_error);
             let cleanup = guard.frontend_txn().request_worker_stop_for_join(
@@ -6702,7 +6690,14 @@ fn finish_committed_scan_replacement(
         let cleanup_diagnostic_sink = transition.cleanup_diagnostic_sink.clone();
         let candidates_for_worker = transition.candidates.clone();
         let (activation_sender, activation_receiver) = mpsc::sync_channel(1);
-        let worker_job = move |ctx, ticket| {
+        #[cfg(test)]
+        let worker_barrier = START_WORKER_TEST_BARRIER.with(|barrier| barrier.borrow_mut().take());
+        let worker_job = move |ctx: FrontendWorkerContext, ticket| {
+            #[cfg(test)]
+            if let Some((resume, cancelled)) = worker_barrier {
+                resume.recv_timeout(Duration::from_secs(2)).unwrap();
+                cancelled.send(ctx.cancel_pending()).unwrap();
+            }
             let mut cleanup_proof = None;
             let result = match activation_receiver.recv() {
                 Ok(FrontendScanWorkerActivation::Run) => run_frontend_backend_scan_session_worker(
@@ -6738,9 +6733,7 @@ fn finish_committed_scan_replacement(
         if let Err(start_error) = guard.frontend_txn().start_worker_with_prepared_submit(
             ticket,
             worker_job,
-            move |terminal, completion| {
-                finish_frontend_worker_execution(&terminal_runtime, &terminal, completion)
-            },
+            move |terminal| finish_frontend_worker_execution(&terminal_runtime, terminal),
         ) {
             let error = map_frontend_worker_start_error(start_error);
             let cleanup = guard.frontend_txn().request_worker_stop_for_join(
@@ -8701,7 +8694,7 @@ mod scan_contract_tests {
                     }
                     Ok(())
                 },
-                |_, completion| completion,
+                |terminal| terminal.into_completion(),
             )
             .unwrap();
             (
@@ -9945,7 +9938,7 @@ mod scan_contract_tests {
                         release_rx.recv().unwrap();
                         Ok(())
                     },
-                    |_, completion| completion,
+                    |terminal| terminal.into_completion(),
                 )
                 .unwrap();
             (
@@ -10224,7 +10217,7 @@ mod scan_contract_tests {
                         release_rx.recv().unwrap();
                         observation
                     },
-                    |_, completion| completion,
+                    |terminal| terminal.into_completion(),
                 )
                 .unwrap();
             (demux.id.0, started_rx, cancel_seen_rx, release_tx)
@@ -10430,7 +10423,7 @@ mod scan_contract_tests {
                         let _ = release_rx.recv();
                         Ok(())
                     },
-                    |_, completion| completion,
+                    |terminal| terminal.into_completion(),
                 )
                 .unwrap();
             (demux.id.0, started_rx, cancel_seen_rx, release_tx)
@@ -10580,7 +10573,7 @@ mod scan_contract_tests {
                         std::thread::sleep(Duration::from_millis(20));
                         Ok(())
                     },
-                    |_, completion| completion,
+                    |terminal| terminal.into_completion(),
                 )
                 .unwrap();
             (demux.id.0, started_rx)
@@ -11560,8 +11553,15 @@ mod scan_contract_tests {
                 let (begin_done_tx, begin_done_rx) = mpsc::channel();
                 let (finish_ready_tx, finish_ready_rx) = mpsc::channel();
                 let (finish_resume_tx, finish_resume_rx) = mpsc::channel();
+                let (worker_resume_tx, worker_resume_rx) = mpsc::channel();
+                let (cancelled_tx, cancelled_rx) = mpsc::channel();
                 let begin = std::thread::spawn(move || {
                     if complete_before_stop {
+                        if !cleanup_failed {
+                            START_WORKER_TEST_BARRIER.with(|barrier| {
+                                *barrier.borrow_mut() = Some((worker_resume_rx, cancelled_tx))
+                            });
+                        }
                         REPLACEMENT_BEFORE_FALLBACK_RELEASE.with(|barrier| {
                             *barrier.borrow_mut() = Some((finish_ready_tx, finish_resume_rx))
                         });
@@ -11654,6 +11654,20 @@ mod scan_contract_tests {
                             FrontendWorkerReaperPendingState::NotPending
                         }
                     );
+                    if !cleanup_failed {
+                        let mut guard = runtime.lock().unwrap();
+                        assert!(guard
+                            .frontend_txn()
+                            .is_frontend_worker_running_for_generation(
+                                frontend_id.0,
+                                replacement,
+                                replacement_generation
+                            ));
+                        assert_eq!(
+                            guard.registry().frontend_fixed_power_lnb(frontend_id),
+                            Some(lnb_id)
+                        );
+                    }
                     let stop_runtime = runtime.clone();
                     let (stop_ready_tx, stop_ready_rx) = mpsc::channel();
                     let (stop_resume_tx, stop_resume_rx) = mpsc::channel();
@@ -11686,6 +11700,10 @@ mod scan_contract_tests {
                     }
                     stop_resume_tx.send(()).unwrap();
                     stop.join().unwrap().unwrap();
+                    if !cleanup_failed {
+                        worker_resume_tx.send(()).unwrap();
+                        assert!(cancelled_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+                    }
                     let result = begin_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                     if cleanup_failed {
                         assert_eq!(
@@ -11716,12 +11734,21 @@ mod scan_contract_tests {
                             replacement,
                             replacement_generation
                         ));
-                    if cleanup_failed {
-                        assert_eq!(
-                            guard.registry().frontend_fixed_power_lnb(frontend_id),
-                            Some(lnb_id)
-                        );
-                    }
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend_id),
+                        cleanup_failed.then_some(lnb_id)
+                    );
+                    let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+                    assert_eq!(lnb.state(), LnbRuntimeState::Open);
+                    assert!(lnb.has_public_voltage_demand());
+                    assert_eq!(
+                        lnb.registry_state().voltage,
+                        maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
+                    );
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(lnb_id),
+                        Some(maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V)
+                    );
                     continue;
                 }
                 let other = if replacement == FrontendWorkerKind::Tune {
@@ -12205,12 +12232,9 @@ mod scan_contract_tests {
                                 }),
                             )
                         },
-                        move |terminal, completion| {
-                            let completion = finish_frontend_worker_execution(
-                                &terminal_runtime,
-                                &terminal,
-                                completion,
-                            );
+                        move |terminal| {
+                            let completion =
+                                finish_frontend_worker_execution(&terminal_runtime, terminal);
                             done_tx
                                 .send((
                                     completion.result.clone(),
@@ -12410,12 +12434,9 @@ mod scan_contract_tests {
                             .unwrap();
                             frontend_worker_execution_result(Ok(()), Some(Ok(())))
                         },
-                        move |terminal, completion| {
-                            let completion = finish_frontend_worker_execution(
-                                &terminal_runtime,
-                                &terminal,
-                                completion,
-                            );
+                        move |terminal| {
+                            let completion =
+                                finish_frontend_worker_execution(&terminal_runtime, terminal);
                             finished_tx.send(completion.cleanup_result.clone()).unwrap();
                             // 終端受理とlease解放は完了したがworkerのreturnはまだ。
                             return_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -12716,12 +12737,9 @@ mod scan_contract_tests {
                             .unwrap();
                             frontend_worker_execution_result(Ok(()), Some(Ok(())))
                         },
-                        move |terminal, completion| {
-                            let completion = finish_frontend_worker_execution(
-                                &terminal_runtime,
-                                &terminal,
-                                completion,
-                            );
+                        move |terminal| {
+                            let completion =
+                                finish_frontend_worker_execution(&terminal_runtime, terminal);
                             done_tx
                                 .send((
                                     completion.result.clone(),
@@ -13120,13 +13138,13 @@ mod scan_contract_tests {
                                     };
                                     frontend_worker_execution_result(Ok(()), Some(cleanup))
                                 },
-                                move |terminal, completion| {
-                                    let receipt =
-                                        Arc::clone(&completion.terminal_diagnostic_receipt);
+                                move |terminal| {
+                                    let receipt = Arc::clone(
+                                        &terminal.completion().terminal_diagnostic_receipt,
+                                    );
                                     let completion = finish_frontend_worker_execution(
                                         &terminal_runtime,
-                                        &terminal,
-                                        completion,
+                                        terminal,
                                     );
                                     assert!(Arc::ptr_eq(
                                         &receipt,

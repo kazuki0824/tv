@@ -131,6 +131,14 @@ mod issuer_privacy_probe {
     use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
     use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
 
+    fn forbidden_separate_terminal_result(
+        runtime: &crate::frontend_ops::SharedFrontendRuntime,
+        terminal: &maleicacid_tuner_hal2_device::FrontendWorkerTerminal<'_>,
+        event: crate::frontend_ops::FrontendWorkerTerminalEvent,
+    ) {
+        let _ = crate::frontend_ops::FrontendTuneScanTxn::accept_worker_terminal_from_worker(runtime, event, terminal);
+    }
+
     fn forbidden_fixed_power_reservation(
         runtime: &crate::frontend_ops::SharedFrontendRuntime,
         reservation: maleicacid_tuner_hal2_lnb::FixedPowerBeginReservation,
@@ -376,8 +384,15 @@ def main():
         for line in span["text"]
         if (match := re.search(r"FrontendLnbRelationTxn::(commit|release)\(registry,", line["text"]))
     )
+    actual_terminal_mismatch = [
+        error["message"] for error in errors
+        if (error.get("code") or {}).get("code") == "E0061"
+        and any("accept_worker_terminal_from_worker(runtime, event, terminal)" in line["text"]
+                for span in error["spans"] for line in span["text"])
+    ]
     if (result.returncode == 0
-            or len(errors) != len(expected_methods) + len(expected_raw_assignment)
+            or len(actual_terminal_mismatch) != 1
+            or len(errors) != len(expected_methods) + len(expected_raw_assignment) + 1
             or actual_methods != expected_methods
             or actual_raw_assignment != expected_raw_assignment):
         raise SystemExit(

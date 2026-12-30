@@ -206,7 +206,7 @@ mod tests {
             kind,
             generation,
             job,
-            |_, completion| completion,
+            |terminal| terminal.into_completion(),
         )
     }
 
@@ -223,7 +223,6 @@ mod tests {
         R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
         G: FnOnce(
                 maleicacid_tuner_hal2_device::FrontendWorkerTerminal<'_>,
-                maleicacid_tuner_hal2_device::FrontendWorkerCompletion,
             ) -> maleicacid_tuner_hal2_device::FrontendWorkerCompletion
             + Send
             + 'static,
@@ -961,9 +960,7 @@ mod tests {
 
     #[test]
     fn frontend_worker_prepare_reaps_accepted_or_stale_operation_failure() {
-        use crate::frontend_ops::{
-            FrontendTuneScanTxn, FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
-        };
+        use crate::frontend_ops::{FrontendTuneScanTxn, FrontendWorkerTerminalEventAcceptance};
         use maleicacid_tuner_hal2_device::{
             FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerCompletion,
             FrontendWorkerKind, FrontendWorkerStopOutcome,
@@ -1028,20 +1025,15 @@ mod tests {
                                 Ok(())
                             },
                         },
-                        move |terminal, completion| {
-                            let event = FrontendWorkerTerminalEvent::from_worker_completion(
-                                &terminal,
-                                &completion,
-                            );
+                        move |terminal| {
                             let acceptance =
                                 FrontendTuneScanTxn::accept_worker_terminal_from_worker(
                                     &worker_runtime,
-                                    event,
                                     &terminal,
                                 )
                                 .unwrap();
                             accepted_tx.send(acceptance).unwrap();
-                            completion
+                            terminal.into_completion()
                         },
                     )
                     .unwrap();

@@ -1035,7 +1035,6 @@ impl<'a> FrontendTxn<'a> {
         R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
         G: FnOnce(
                 FrontendWorkerTerminal<'_>,
-                maleicacid_tuner_hal2_device::FrontendWorkerCompletion,
             ) -> maleicacid_tuner_hal2_device::FrontendWorkerCompletion
             + Send
             + 'static,

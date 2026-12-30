@@ -394,7 +394,7 @@ flowchart LR
 | `stop_tune` | `IFrontend.stopTune()`のオブジェクトメソッド境界 | 現在のフロントエンド世代 | 対象選局世代を遮断し、ワーカー・下位機器処理の停止と必要な境界処理結果を集約する | `FrontendRuntime`の現行操作状態、`WorkerRuntime`、各`StreamBoundaryTxn` |
 | `stop_scan` | `IFrontend.stopScan()`のオブジェクトメソッド境界 | 現在のフロントエンド世代 | 対象走査世代を遮断し、ワーカー・下位機器処理の停止と必要な境界処理結果を集約する | `FrontendRuntime`の現行操作状態、`WorkerRuntime`、各`StreamBoundaryTxn` |
 | `accept_operation_event` | ワーカー・下位機器処理の完了通知橋渡し | 操作世代 + 型付きフロントエンド事象・結果 | 世代を再検証し、失効事象を拒否し、現世代に対するコールバック配送予約とドメイン完了処理を調停する | `FrontendRuntime`の現行操作・コールバック配送状態 |
-| `accept_worker_terminal_from_worker` | `WorkerRuntime`の完了通知橋渡し | 実worker本体終了後の `FrontendWorkerTerminal` + 型付き終了結果 | 現行slotの発行元と操作世代との対応を再検証し、フロントエンド固有の終了結果を`FrontendWorkerTerminationUseCase`と失敗分類へ接続する | `FrontendRuntime`の現行操作状態、`WorkerRuntime`、公開`close()`の未完義務がある場合の`ObjectCloseTxn` |
+| `accept_worker_terminal_from_worker` | `WorkerRuntime`の完了通知橋渡し | 実worker本体終了後に型付き終了結果を内包する `FrontendWorkerTerminal` | 現行slotの発行元と操作世代との対応を再検証し、フロントエンド固有の終了結果を`FrontendWorkerTerminationUseCase`と失敗分類へ接続する | `FrontendRuntime`の現行操作状態、`WorkerRuntime`、公開`close()`の未完義務がある場合の`ObjectCloseTxn` |
 
 - `begin_*` / `stop_*`はAIDL境界だけから、`accept_*`はワーカー・下位機器処理の完了通知橋渡しだけから呼ぶ。AIDL境界はAIDL union/tag、reserved enum、負値、型変換その他の外形検証だけを完了し、known-but-unsupportedなproduct-profile、backend availability、ISDB-S selectorのbackend別表現可否、blind scan可否を判定しない。コールバック配送境界自身は`FrontendTuneScanTxn`へ再入場せず、予約済みの型付きコールバックを配送し、配送失敗は`PostCommitCallbackFailureTxn`へ接続する。
 - `begin_*`の公開status precedence、失敗時の状態・副作用、LNB・backend・worker・generationへの反映条件は`../TUNER_HAL_DESIGN_JA.md`の各frontend設定表、公開APIの名前付き契約、失敗影響範囲だけを正本とする。本節はcanonical preflightの実装ownerと接続先だけを定義する。device mapperの防御的な内部検証を公開status写像のownerにしない。

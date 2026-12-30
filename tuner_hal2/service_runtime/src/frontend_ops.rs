@@ -15,7 +15,7 @@ use maleicacid_tuner_hal2_common::{
 };
 use maleicacid_tuner_hal2_control_core::WorkerExit;
 use maleicacid_tuner_hal2_device::{
-    FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerKind,
+    FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerKind,
     FrontendWorkerStopOutcome, FrontendWorkerTerminal,
 };
 use maleicacid_tuner_hal2_domain_request::{
@@ -91,11 +91,9 @@ impl FrontendWorkerTerminalEvent {
         }
     }
 
-    pub(crate) fn from_worker_completion(
-        terminal: &FrontendWorkerTerminal<'_>,
-        completion: &FrontendWorkerCompletion,
-    ) -> Self {
+    fn from_worker_completion(terminal: &FrontendWorkerTerminal<'_>) -> Self {
         let ctx = terminal.context();
+        let completion = terminal.completion();
         Self {
             frontend_id: ctx.frontend_id(),
             owner_generation: ctx.generation(),
@@ -550,19 +548,10 @@ impl FrontendTuneScanTxn {
 
     pub(crate) fn accept_worker_terminal_from_worker(
         runtime: &SharedFrontendRuntime,
-        event: FrontendWorkerTerminalEvent,
         terminal: &FrontendWorkerTerminal<'_>,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
         let worker_context = terminal.context();
-        if worker_context.frontend_id() != event.frontend_id()
-            || worker_context.kind() != event.worker_kind()
-            || worker_context.generation() != event.owner_generation()
-        {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend terminal event does not match its worker context",
-            ));
-        }
+        let event = FrontendWorkerTerminalEvent::from_worker_completion(terminal);
         let frontend_id = FrontendRuntimeId(event.frontend_id());
         let cleanup_succeeded = event.cleanup_succeeded;
         let (acceptance, pending_release) = {
@@ -2068,7 +2057,120 @@ mod fixed_power_begin_tests {
     }
 
     #[test]
+    fn issued_worker_completion_controls_fixed_power_release() {
+        use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                for public_voltage in [false, true] {
+                    for cleanup_succeeded in [false, true] {
+                        let (mut service, _) = fixed_power_reentry_fixture(profile, false);
+                        if public_voltage {
+                            crate::tests::apply_public_voltage_for_test(
+                                &mut service,
+                                lnb_id.0,
+                                LnbVoltageRequest::Voltage15V,
+                            );
+                        }
+                        let request = isdbs_tune_request();
+                        let generation = match kind {
+                            FrontendWorkerKind::Tune => {
+                                crate::tests::commit_tune_for_test(&mut service, id.0, request)
+                            }
+                            FrontendWorkerKind::Scan => {
+                                crate::tests::commit_single_candidate_auto_scan_for_test(
+                                    &mut service,
+                                    id.0,
+                                    &request,
+                                )
+                            }
+                        };
+                        let runtime = Arc::new(Mutex::new(service));
+                        let worker_runtime = runtime.clone();
+                        let (accepted_tx, accepted_rx) = mpsc::channel();
+                        let (resume_tx, resume_rx) = mpsc::channel();
+                        crate::tests::start_frontend_worker_terminal_fixture(
+                            &mut runtime.lock().unwrap(),
+                            id.0,
+                            kind,
+                            generation,
+                            move |_| FrontendWorkerCompletion {
+                                result: Err(HalError::Unsupported("worker operation failure")),
+                                cleanup_result: if cleanup_succeeded {
+                                    Ok(())
+                                } else {
+                                    Err(HalError::Unsupported("worker cleanup failure"))
+                                },
+                                terminal_diagnostic_receipt: Arc::default(),
+                            },
+                            move |terminal| {
+                                let accepted =
+                                    FrontendTuneScanTxn::accept_worker_terminal_from_worker(
+                                        &worker_runtime,
+                                        &terminal,
+                                    )
+                                    .unwrap();
+                                accepted_tx.send(accepted).unwrap();
+                                resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                terminal.into_completion()
+                            },
+                        )
+                        .unwrap();
+                        let accepted = accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        if cleanup_succeeded && !public_voltage {
+                            assert!(matches!(
+                                accepted,
+                                FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(_)
+                            ));
+                        } else {
+                            assert_eq!(accepted, FrontendWorkerTerminalEventAcceptance::Accepted);
+                        }
+                        let ticket = {
+                            let mut guard = runtime.lock().unwrap();
+                            assert_eq!(
+                                guard
+                                    .frontend_txn()
+                                    .has_frontend_cleanup_obligations(id, None),
+                                !cleanup_succeeded
+                            );
+                            assert_eq!(
+                                guard.registry().frontend_fixed_power_lnb(id),
+                                (!cleanup_succeeded || !public_voltage).then_some(lnb_id)
+                            );
+                            assert_eq!(
+                                guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                                if cleanup_succeeded && !public_voltage {
+                                    LnbRuntimeState::Quarantined
+                                } else {
+                                    LnbRuntimeState::Open
+                                }
+                            );
+                            guard.frontend_txn().request_worker_stop_for_join(
+                                id.0,
+                                kind,
+                                FrontendWorkerCancelReason::FrontendClosing,
+                            )
+                        };
+                        resume_tx.send(()).unwrap();
+                        let _ = ticket.complete();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn foreign_worker_terminal_context_cannot_change_fixed_power_or_frontend_state() {
+        use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
@@ -2130,22 +2232,17 @@ mod fixed_power_begin_tests {
                                 finish_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                                 Ok(())
                             },
-                            move |terminal, completion| {
-                                let event = FrontendWorkerTerminalEvent::from_worker_completion(
-                                    &terminal,
-                                    &completion,
-                                );
+                            move |terminal| {
                                 accepted_tx
                                     .send(
                                         FrontendTuneScanTxn::accept_worker_terminal_from_worker(
                                             &terminal_target,
-                                            event,
                                             &terminal,
                                         )
                                         .unwrap(),
                                     )
                                     .unwrap();
-                                completion
+                                terminal.into_completion()
                             },
                         )
                         .unwrap();
@@ -2196,11 +2293,10 @@ mod fixed_power_begin_tests {
                                     cleanup_result: if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else { Ok(()) },
                                     terminal_diagnostic_receipt: Arc::default(),
                                 },
-                                move |terminal, completion| {
-                                    let event = FrontendWorkerTerminalEvent::from_worker_completion(&terminal, &completion);
+                                move |terminal| {
                                     foreign_tx.send(FrontendTuneScanTxn::accept_worker_terminal_from_worker(
-                                        &terminal_target, event, &terminal).unwrap()).unwrap();
-                                    completion
+                                        &terminal_target, &terminal).unwrap()).unwrap();
+                                    terminal.into_completion()
                                 },
                             ).unwrap();
                             assert_eq!(

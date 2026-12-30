@@ -709,13 +709,13 @@ pub struct FrontendWorkerContext {
 /// use maleicacid_tuner_hal2_device::{FrontendWorkerContext, FrontendWorkerTerminal};
 /// use std::sync::atomic::AtomicBool;
 /// fn fabricated<'a>(ctx: &'a FrontendWorkerContext, flag: &'a AtomicBool) -> FrontendWorkerTerminal<'a> {
-///     FrontendWorkerTerminal { context: ctx, physical_cleanup_accepted: flag, cleanup_succeeded: true }
+///     FrontendWorkerTerminal { context: ctx, physical_cleanup_accepted: flag, completion: Ok(()).into() }
 /// }
 /// ```
 pub struct FrontendWorkerTerminal<'a> {
     context: &'a FrontendWorkerContext,
     physical_cleanup_accepted: &'a AtomicBool,
-    cleanup_succeeded: bool,
+    completion: FrontendWorkerCompletion,
 }
 
 impl FrontendWorkerTerminal<'_> {
@@ -723,9 +723,19 @@ impl FrontendWorkerTerminal<'_> {
         self.context
     }
 
+    pub fn completion(&self) -> &FrontendWorkerCompletion {
+        &self.completion
+    }
+
+    pub fn into_completion(self) -> FrontendWorkerCompletion {
+        self.completion
+    }
+
     /// serviceが現行終端を受理した状態ロック内でのみ呼ぶ。
     pub fn accept_physical_cleanup(&self) {
-        if self.cleanup_succeeded && self.context.quarantined_live_pump.get().is_none() {
+        if self.completion.cleanup_result.is_ok()
+            && self.context.quarantined_live_pump.get().is_none()
+        {
             self.physical_cleanup_accepted
                 .store(true, Ordering::Release);
         }
@@ -1115,9 +1125,7 @@ impl FrontendWorkerRegistry {
     where
         F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
         R: Into<FrontendWorkerCompletion>,
-        G: FnOnce(FrontendWorkerTerminal<'_>, FrontendWorkerCompletion) -> FrontendWorkerCompletion
-            + Send
-            + 'static,
+        G: FnOnce(FrontendWorkerTerminal<'_>) -> FrontendWorkerCompletion + Send + 'static,
     {
         let key = FrontendWorkerKey { frontend_id, kind };
         if let Some(slot) = self.slots.get(&key) {
@@ -1155,9 +1163,9 @@ impl FrontendWorkerRegistry {
             let terminal = FrontendWorkerTerminal {
                 context: &context,
                 physical_cleanup_accepted: &worker_cleanup_accepted,
-                cleanup_succeeded: completion.cleanup_result.is_ok(),
+                completion,
             };
-            let completion = finish(terminal, completion);
+            let completion = finish(terminal);
             let result = &completion.result;
             worker_stop_phase.store(FrontendStopPhase::TerminalHandoff as u8, Ordering::Release);
             eprintln!("frontend stop phase=terminal_handoff frontend_id={frontend_id} kind={kind:?} generation={generation} result={result:?}");
@@ -1276,8 +1284,8 @@ impl FrontendWorkerRegistry {
             self.slots.remove(&key);
         }
 
-        self.start_after_cleanup_gate(frontend_id, kind, generation, job, |_, completion| {
-            completion
+        self.start_after_cleanup_gate(frontend_id, kind, generation, job, |terminal| {
+            terminal.into_completion()
         })
     }
 
@@ -1290,9 +1298,7 @@ impl FrontendWorkerRegistry {
     where
         F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> R + Send + 'static,
         R: Into<FrontendWorkerCompletion>,
-        G: FnOnce(FrontendWorkerTerminal<'_>, FrontendWorkerCompletion) -> FrontendWorkerCompletion
-            + Send
-            + 'static,
+        G: FnOnce(FrontendWorkerTerminal<'_>) -> FrontendWorkerCompletion + Send + 'static,
     {
         let FrontendWorkerStopTicketKind::Retained {
             frontend_id,
@@ -1779,7 +1785,7 @@ mod tests {
                     assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
                     Ok(())
                 },
-                |_, completion| completion,
+                |terminal| terminal.into_completion(),
             )
             .unwrap();
         assert_eq!(started_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
@@ -1816,7 +1822,11 @@ mod tests {
         assert_eq!(*generation, 1);
 
         assert!(matches!(
-            registry.start_with_prepared_submit(ticket, |_, _| Ok(()), |_, completion| completion),
+            registry.start_with_prepared_submit(
+                ticket,
+                |_, _| Ok(()),
+                |terminal| terminal.into_completion()
+            ),
             Err(FrontendWorkerStartError::AlreadyRunning { generation: 1, .. })
         ));
 
@@ -1871,7 +1881,11 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan_generation(2), None)
             .unwrap();
         assert!(matches!(
-            registry.start_with_prepared_submit(ticket, |_, _| Ok(()), |_, completion| completion),
+            registry.start_with_prepared_submit(
+                ticket,
+                |_, _| Ok(()),
+                |terminal| terminal.into_completion()
+            ),
             Err(FrontendWorkerStartError::AlreadyRunning { generation: 1, .. })
         ));
 
@@ -2296,11 +2310,11 @@ mod tests {
                                     Err(worker_failure)
                                 })
                             },
-                            move |terminal, completion| {
+                            move |terminal| {
                                 if accepted {
                                     terminal.accept_physical_cleanup();
                                 }
-                                completion
+                                terminal.into_completion()
                             },
                         )
                         .unwrap();
