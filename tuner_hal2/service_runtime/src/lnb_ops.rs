@@ -2406,7 +2406,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         use crate::frontend_ops::{
             FrontendTuneScanTxn, FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
         };
-        use crate::tests::start_frontend_worker_fixture;
         use crate::worker_runtime::WorkerTerminalResult;
         use maleicacid_tuner_hal2_common::{
             FrontendIsdbtPartialReceptionRequirement, FrontendStreamIdKind, FrontendTuneRequest,
@@ -2417,21 +2416,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
-
-        struct Teardown(
-            mpsc::Sender<Option<FrontendWorkerTerminalEventAcceptance>>,
-            Option<FrontendWorkerTerminalEventAcceptance>,
-            mpsc::Receiver<()>,
-        );
-        impl Drop for Teardown {
-            fn drop(&mut self) {
-                self.0.send(self.1.take()).unwrap();
-                self.2.recv().unwrap();
-            }
-        }
-        thread_local! {
-            static TEARDOWN: std::cell::RefCell<Option<Teardown>> = const { std::cell::RefCell::new(None) };
-        }
 
         for profile in [
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -2481,45 +2465,47 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let worker_runtime = runtime.clone();
                 let (accepted, terminal) = mpsc::channel();
                 let (release, waiting) = mpsc::channel();
-                start_frontend_worker_fixture(
+                let (pending, completed) = if cleanup.is_none() {
+                    (Some((accepted, waiting)), None)
+                } else {
+                    (None, Some((accepted, waiting)))
+                };
+                crate::tests::start_frontend_worker_terminal_fixture(
                     &mut runtime.lock().unwrap(),
                     peer,
                     FrontendWorkerKind::Scan,
                     generation,
-                    move |context| {
-                        let acceptance = cleanup.map(|success| {
-                            FrontendTuneScanTxn::accept_worker_terminal_with_context(
-                                &worker_runtime,
-                                FrontendWorkerTerminalEvent::new(
-                                    peer,
-                                    generation,
-                                    FrontendWorkerKind::Scan,
-                                    WorkerTerminalResult::Normal(()),
-                                    success,
-                                ),
-                                &context,
-                            )
-                            .unwrap()
-                        });
-                        let mut completion =
-                            maleicacid_tuner_hal2_device::FrontendWorkerCompletion::from(
-                                if cleanup == Some(false) {
-                                    Err(HalError::Unsupported("injected scan cleanup failure"))
-                                } else {
-                                    Ok(())
-                                },
-                            );
-                        completion.terminal_accepted = matches!(
-                            acceptance,
-                            Some(FrontendWorkerTerminalEventAcceptance::Accepted)
-                        );
-                        if cleanup.is_some() {
-                            // 本体の実終端結果を返した後、TLS破棄だけを保留する。
-                            TEARDOWN.with(|slot| {
-                                *slot.borrow_mut() = Some(Teardown(accepted, acceptance, waiting))
-                            });
-                        } else {
-                            accepted.send(acceptance).unwrap();
+                    move |_| {
+                        if cleanup.is_none() {
+                            let (accepted, waiting) = pending.unwrap();
+                            accepted.send(None).unwrap();
+                            waiting.recv().unwrap();
+                        }
+                        maleicacid_tuner_hal2_device::FrontendWorkerCompletion::from(
+                            if cleanup == Some(false) {
+                                Err(HalError::Unsupported("injected scan cleanup failure"))
+                            } else {
+                                Ok(())
+                            },
+                        )
+                    },
+                    move |terminal, completion| {
+                        if let Some(success) = cleanup {
+                            let acceptance =
+                                FrontendTuneScanTxn::accept_worker_terminal_from_worker(
+                                    &worker_runtime,
+                                    FrontendWorkerTerminalEvent::new(
+                                        peer,
+                                        generation,
+                                        FrontendWorkerKind::Scan,
+                                        WorkerTerminalResult::Normal(()),
+                                        success,
+                                    ),
+                                    &terminal,
+                                )
+                                .unwrap();
+                            let (accepted, waiting) = completed.unwrap();
+                            accepted.send(Some(acceptance)).unwrap();
                             waiting.recv().unwrap();
                         }
                         completion

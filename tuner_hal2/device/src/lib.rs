@@ -23,5 +23,6 @@ pub use runtime::{
     FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerContext,
     FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStartError,
     FrontendWorkerStopOutcome, FrontendWorkerStopPoll, FrontendWorkerStopTicket,
-    FrontendWorkerSubmitWait, PreparedFrontendLivePump, Px4ChannelApplyResult,
+    FrontendWorkerSubmitWait, FrontendWorkerTerminal, PreparedFrontendLivePump,
+    Px4ChannelApplyResult,
 };

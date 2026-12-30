@@ -200,6 +200,34 @@ mod tests {
         F: FnOnce(maleicacid_tuner_hal2_device::FrontendWorkerContext) -> R + Send + 'static,
         R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
     {
+        start_frontend_worker_terminal_fixture(
+            runtime,
+            frontend_id,
+            kind,
+            generation,
+            job,
+            |_, completion| completion,
+        )
+    }
+
+    pub(crate) fn start_frontend_worker_terminal_fixture<F, R, G>(
+        runtime: &mut TunerServiceRuntime,
+        frontend_id: i32,
+        kind: maleicacid_tuner_hal2_device::FrontendWorkerKind,
+        generation: u64,
+        job: F,
+        finish: G,
+    ) -> Result<(), maleicacid_tuner_hal2_device::FrontendWorkerStartError>
+    where
+        F: FnOnce(maleicacid_tuner_hal2_device::FrontendWorkerContext) -> R + Send + 'static,
+        R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
+        G: FnOnce(
+                maleicacid_tuner_hal2_device::FrontendWorkerTerminal<'_>,
+                maleicacid_tuner_hal2_device::FrontendWorkerCompletion,
+            ) -> maleicacid_tuner_hal2_device::FrontendWorkerCompletion
+            + Send
+            + 'static,
+    {
         let entry = runtime
             .registry()
             .frontend(FrontendRuntimeId(frontend_id))
@@ -215,16 +243,18 @@ mod tests {
             .frontend_txn()
             .prepare_backend_submit(kind, plan, None)
             .unwrap();
-        runtime
-            .frontend_txn()
-            .start_worker_with_prepared_submit(ticket, move |ctx, ticket| {
+        runtime.frontend_txn().start_worker_with_prepared_submit(
+            ticket,
+            move |ctx, ticket| {
                 // 機器要求は送らず準備済み権限を回収し、汎用ワーカーの寿命だけを検査する。
                 assert_eq!(
                     ticket.complete(),
                     maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome::NotRunning
                 );
                 job(ctx)
-            })
+            },
+            finish,
+        )
     }
 
     pub(crate) fn open_lnb(runtime: &mut TunerServiceRuntime, id: i32) -> RuntimeObjectEntry {
@@ -1002,10 +1032,8 @@ mod tests {
                             let acceptance =
                                 FrontendTuneScanTxn::accept_worker_terminal(&worker_runtime, event)
                                     .unwrap();
-                            let terminal_accepted = matches!(&acceptance, FrontendWorkerTerminalEventAcceptance::Accepted | FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(_));
                             accepted_tx.send(acceptance).unwrap();
                             FrontendWorkerCompletion {
-                                terminal_accepted,
                                 result: Err(error),
                                 terminal_diagnostic_receipt,
                                 cleanup_result: if cleanup_fail {
@@ -1524,7 +1552,6 @@ mod tests {
                     cancel_seen_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
                     maleicacid_tuner_hal2_device::FrontendWorkerCompletion {
-                        terminal_accepted: false,
                         terminal_diagnostic_receipt: Arc::default(),
                         result: if fail {
                             Err(HalError::Unsupported("worker operation failure"))

@@ -74,8 +74,6 @@ pub enum FrontendWorkerStartError {
 pub struct FrontendWorkerCompletion {
     pub result: Result<(), HalError>,
     pub cleanup_result: Result<(), HalError>,
-    // 現行終端受理の結果。slotの更新はworker本体の完了を受ける所有者だけが行う。
-    pub terminal_accepted: bool,
     // 操作終端の診断受付証跡は物理回収票の再取得・複製でも共有する。
     pub terminal_diagnostic_receipt: Arc<OnceLock<()>>,
 }
@@ -85,7 +83,6 @@ impl From<Result<(), HalError>> for FrontendWorkerCompletion {
         // 明示的な後片付け成功の証跡がない失敗は回収未確定とする。
         Self {
             cleanup_result: result.clone(),
-            terminal_accepted: false,
             result,
             terminal_diagnostic_receipt: Arc::default(),
         }
@@ -705,6 +702,36 @@ pub struct FrontendWorkerContext {
     quarantined_live_pump: Arc<OnceLock<(FrontendBackendSession, FrontendLivePumpOwner)>>,
 }
 
+/// worker本体の実結果から既存slotの終端受付にだけ発行する、一回の借用。
+/// 稼働中contextから生成する入口はない。
+///
+/// ```compile_fail,E0451
+/// use maleicacid_tuner_hal2_device::{FrontendWorkerContext, FrontendWorkerTerminal};
+/// use std::sync::atomic::AtomicBool;
+/// fn fabricated<'a>(ctx: &'a FrontendWorkerContext, flag: &'a AtomicBool) -> FrontendWorkerTerminal<'a> {
+///     FrontendWorkerTerminal { context: ctx, physical_cleanup_accepted: flag, cleanup_succeeded: true }
+/// }
+/// ```
+pub struct FrontendWorkerTerminal<'a> {
+    context: &'a FrontendWorkerContext,
+    physical_cleanup_accepted: &'a AtomicBool,
+    cleanup_succeeded: bool,
+}
+
+impl FrontendWorkerTerminal<'_> {
+    pub fn context(&self) -> &FrontendWorkerContext {
+        self.context
+    }
+
+    /// serviceが現行終端を受理した状態ロック内でのみ呼ぶ。
+    pub fn accept_physical_cleanup(&self) {
+        if self.cleanup_succeeded && self.context.quarantined_live_pump.get().is_none() {
+            self.physical_cleanup_accepted
+                .store(true, Ordering::Release);
+        }
+    }
+}
+
 impl FrontendWorkerContext {
     /// workerの唯一の異常終了分岐から一度だけ呼び、直後に失敗結果を返す。
     /// cellはslotに従属し、終了結果の回収やcleanup ticketの隔離でも失われない。
@@ -1077,16 +1104,20 @@ impl FrontendWorkerRegistry {
         ticket
     }
 
-    fn start_after_cleanup_gate<F, R>(
+    fn start_after_cleanup_gate<F, R, G>(
         &mut self,
         frontend_id: i32,
         kind: FrontendWorkerKind,
         generation: u64,
         job: F,
+        finish: G,
     ) -> Result<(), FrontendWorkerStartError>
     where
         F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
         R: Into<FrontendWorkerCompletion>,
+        G: FnOnce(FrontendWorkerTerminal<'_>, FrontendWorkerCompletion) -> FrontendWorkerCompletion
+            + Send
+            + 'static,
     {
         let key = FrontendWorkerKey { frontend_id, kind };
         if let Some(slot) = self.slots.get(&key) {
@@ -1119,11 +1150,18 @@ impl FrontendWorkerRegistry {
                 stop_phase: Arc::clone(&worker_stop_phase),
                 quarantined_live_pump: Arc::clone(&worker_live_pump),
             };
-            let completion = job(context).into();
+            let completion = job(context.clone()).into();
+            // 本体が実際の後片付け結果を返した後だけ、正規終端受付専用の証跡を発行する。
+            let terminal = FrontendWorkerTerminal {
+                context: &context,
+                physical_cleanup_accepted: &worker_cleanup_accepted,
+                cleanup_succeeded: completion.cleanup_result.is_ok(),
+            };
+            let completion = finish(terminal, completion);
             let result = &completion.result;
             worker_stop_phase.store(FrontendStopPhase::TerminalHandoff as u8, Ordering::Release);
             eprintln!("frontend stop phase=terminal_handoff frontend_id={frontend_id} kind={kind:?} generation={generation} result={result:?}");
-            let terminal = match result {
+            match result {
                 Ok(()) => match worker_cancel_reason.lock() {
                     Ok(guard) => {
                         let exit = (*guard)
@@ -1142,17 +1180,7 @@ impl FrontendWorkerRegistry {
                     let exit = owner_failure_exit(error);
                     Ok((completion, exit))
                 }
-            };
-            // 発行済みcontextからは更新できない。worker本体が返した実終端結果だけを参照する。
-            if let Ok((completion, _)) = &terminal {
-                if completion.terminal_accepted
-                    && completion.cleanup_result.is_ok()
-                    && worker_live_pump.get().is_none()
-                {
-                    worker_cleanup_accepted.store(true, Ordering::Release);
-                }
             }
-            terminal
         })
         .map_err(|error| FrontendWorkerStartError::SpawnFailed { error })?;
 
@@ -1248,17 +1276,23 @@ impl FrontendWorkerRegistry {
             self.slots.remove(&key);
         }
 
-        self.start_after_cleanup_gate(frontend_id, kind, generation, job)
+        self.start_after_cleanup_gate(frontend_id, kind, generation, job, |_, completion| {
+            completion
+        })
     }
 
-    pub fn start_with_prepared_submit<F, R>(
+    pub fn start_with_prepared_submit<F, R, G>(
         &mut self,
         ticket: FrontendWorkerStopTicket,
         job: F,
+        finish: G,
     ) -> Result<(), FrontendWorkerStartError>
     where
         F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> R + Send + 'static,
         R: Into<FrontendWorkerCompletion>,
+        G: FnOnce(FrontendWorkerTerminal<'_>, FrontendWorkerCompletion) -> FrontendWorkerCompletion
+            + Send
+            + 'static,
     {
         let FrontendWorkerStopTicketKind::Retained {
             frontend_id,
@@ -1342,7 +1376,13 @@ impl FrontendWorkerRegistry {
             });
         }
 
-        self.start_after_cleanup_gate(frontend_id, kind, generation, move |ctx| job(ctx, ticket))
+        self.start_after_cleanup_gate(
+            frontend_id,
+            kind,
+            generation,
+            move |ctx| job(ctx, ticket),
+            finish,
+        )
     }
 
     pub fn request_stop_for_join(
@@ -1542,7 +1582,6 @@ mod tests {
                 .start(1, FrontendWorkerKind::Tune, 1, move |_| {
                     FrontendWorkerCompletion {
                         result: Err(error),
-                        terminal_accepted: false,
                         cleanup_result: Ok(()),
                         terminal_diagnostic_receipt: Arc::default(),
                     }
@@ -1733,11 +1772,15 @@ mod tests {
             .unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         registry
-            .start_with_prepared_submit(ticket, move |ctx, ticket| {
-                started_tx.send(ctx.generation()).unwrap();
-                assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
-                Ok(())
-            })
+            .start_with_prepared_submit(
+                ticket,
+                move |ctx, ticket| {
+                    started_tx.send(ctx.generation()).unwrap();
+                    assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+                    Ok(())
+                },
+                |_, completion| completion,
+            )
             .unwrap();
         assert_eq!(started_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
         for _ in 0..100 {
@@ -1773,7 +1816,7 @@ mod tests {
         assert_eq!(*generation, 1);
 
         assert!(matches!(
-            registry.start_with_prepared_submit(ticket, |_, _| Ok(())),
+            registry.start_with_prepared_submit(ticket, |_, _| Ok(()), |_, completion| completion),
             Err(FrontendWorkerStartError::AlreadyRunning { generation: 1, .. })
         ));
 
@@ -1828,7 +1871,7 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan_generation(2), None)
             .unwrap();
         assert!(matches!(
-            registry.start_with_prepared_submit(ticket, |_, _| Ok(())),
+            registry.start_with_prepared_submit(ticket, |_, _| Ok(()), |_, completion| completion),
             Err(FrontendWorkerStartError::AlreadyRunning { generation: 1, .. })
         ));
 
@@ -2237,21 +2280,29 @@ mod tests {
                     let failure = HalError::Unsupported("injected physical cleanup failure");
                     let worker_failure = failure.clone();
                     registry
-                        .start(id.0, kind, 1, move |context| {
-                            context_tx.send(context.clone()).unwrap();
-                            finish_rx.recv().unwrap();
-                            TEARDOWN.with(|slot| {
-                                *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx))
-                            });
-                            let mut completion =
+                        .start_after_cleanup_gate(
+                            id.0,
+                            kind,
+                            1,
+                            move |context| {
+                                context_tx.send(context.clone()).unwrap();
+                                finish_rx.recv().unwrap();
+                                TEARDOWN.with(|slot| {
+                                    *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx))
+                                });
                                 FrontendWorkerCompletion::from(if cleanup_succeeded {
                                     Ok(())
                                 } else {
                                     Err(worker_failure)
-                                });
-                            completion.terminal_accepted = accepted;
-                            completion
-                        })
+                                })
+                            },
+                            move |terminal, completion| {
+                                if accepted {
+                                    terminal.accept_physical_cleanup();
+                                }
+                                completion
+                            },
+                        )
                         .unwrap();
                     let context = context_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                     assert!(registry.owns_frontend_worker_context(&context));

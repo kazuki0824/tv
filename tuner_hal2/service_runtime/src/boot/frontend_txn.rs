@@ -19,6 +19,7 @@ use maleicacid_tuner_hal2_common::{FrontendRuntimeId, FrontendScanRequest};
 use maleicacid_tuner_hal2_demux::{
     DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest,
 };
+use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
 use maleicacid_tuner_hal2_device::{
     BackendTuneRollbackFailure, BackendTuneStep, FrontendBackendSubmitFailure,
     FrontendWorkerStopTicket,
@@ -699,14 +700,14 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn mark_frontend_worker_stop_pending_failure(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         error: HalError,
     ) -> Result<(), HalError> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -1023,18 +1024,25 @@ impl<'a> FrontendTxn<'a> {
         runtime.mark_scan_session_callback_failed(generation)
     }
 
-    pub(crate) fn start_worker_with_prepared_submit<F, R>(
+    pub(crate) fn start_worker_with_prepared_submit<F, R, G>(
         &mut self,
         ticket: FrontendWorkerStopTicket,
         job: F,
+        finish: G,
     ) -> Result<(), FrontendWorkerStartError>
     where
         F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> R + Send + 'static,
         R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
+        G: FnOnce(
+                FrontendWorkerTerminal<'_>,
+                maleicacid_tuner_hal2_device::FrontendWorkerCompletion,
+            ) -> maleicacid_tuner_hal2_device::FrontendWorkerCompletion
+            + Send
+            + 'static,
     {
         self.runtime
             .frontend_workers
-            .start_with_prepared_submit(ticket, job)
+            .start_with_prepared_submit(ticket, job, finish)
     }
 
     pub(crate) fn has_uncollected_frontend_cleanup(

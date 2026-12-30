@@ -16,7 +16,7 @@ use maleicacid_tuner_hal2_common::{
 use maleicacid_tuner_hal2_control_core::WorkerExit;
 use maleicacid_tuner_hal2_device::{
     FrontendRuntimeState, FrontendWorkerCancelReason, FrontendWorkerContext, FrontendWorkerKind,
-    FrontendWorkerStopOutcome,
+    FrontendWorkerStopOutcome, FrontendWorkerTerminal,
 };
 use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, FrontendSettingsRequest,
@@ -531,10 +531,24 @@ impl FrontendTuneScanTxn {
         ))
     }
 
-    pub(crate) fn accept_worker_terminal_with_context(
+    pub(crate) fn accept_worker_terminal_from_worker(
+        runtime: &SharedFrontendRuntime,
+        event: FrontendWorkerTerminalEvent,
+        terminal: &FrontendWorkerTerminal<'_>,
+    ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
+        Self::accept_worker_terminal_with_context(
+            runtime,
+            event,
+            terminal.context(),
+            Some(terminal),
+        )
+    }
+
+    fn accept_worker_terminal_with_context(
         runtime: &SharedFrontendRuntime,
         event: FrontendWorkerTerminalEvent,
         worker_context: &FrontendWorkerContext,
+        terminal: Option<&FrontendWorkerTerminal<'_>>,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
         if worker_context.frontend_id() != event.frontend_id()
             || worker_context.kind() != event.worker_kind()
@@ -546,6 +560,7 @@ impl FrontendTuneScanTxn {
             ));
         }
         let frontend_id = FrontendRuntimeId(event.frontend_id());
+        let cleanup_succeeded = event.cleanup_succeeded;
         let (acceptance, pending_release) = {
             let mut guard = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
@@ -559,7 +574,13 @@ impl FrontendTuneScanTxn {
             {
                 return Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale);
             }
-            Self::accept_worker_terminal_locked(&mut guard, event)?
+            let accepted = Self::accept_worker_terminal_locked(&mut guard, event)?;
+            if cleanup_succeeded && accepted.0 == FrontendWorkerTerminalEventAcceptance::Accepted {
+                if let Some(terminal) = terminal {
+                    terminal.accept_physical_cleanup();
+                }
+            }
+            accepted
         };
         Ok(Self::finish_worker_terminal_power_release(
             runtime,
@@ -2175,7 +2196,8 @@ mod fixed_power_begin_tests {
                                 FrontendTuneScanTxn::accept_worker_terminal_with_context(
                                     &target,
                                     terminal,
-                                    &foreign_context
+                                    &foreign_context,
+                                    None,
                                 )
                                 .unwrap(),
                                 FrontendWorkerTerminalEventAcceptance::DiscardedStale,
@@ -2219,6 +2241,7 @@ mod fixed_power_begin_tests {
                                     true
                                 ),
                                 &target_context,
+                                None,
                             )
                             .unwrap(),
                             FrontendWorkerTerminalEventAcceptance::DiscardedStale,
@@ -3320,7 +3343,6 @@ mod fixed_power_begin_tests {
                 let old_error = error.clone();
                 start_frontend_worker_fixture(&mut runtime, frontend_id.0, kind, 0, move |_| {
                     FrontendWorkerCompletion {
-                        terminal_accepted: false,
                         result: Ok(()),
                         cleanup_result: if cleanup_failed {
                             Err(old_error)

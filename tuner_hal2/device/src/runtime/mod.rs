@@ -28,7 +28,7 @@ pub use frontend_worker::{
     FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerContext,
     FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStartError,
     FrontendWorkerStopOutcome, FrontendWorkerStopPoll, FrontendWorkerStopTicket,
-    FrontendWorkerSubmitWait,
+    FrontendWorkerSubmitWait, FrontendWorkerTerminal,
 };
 pub use live_pump::{
     FrontendLivePacketSink, FrontendLivePumpJoinOutcome, FrontendLivePumpOwner,

@@ -38,7 +38,8 @@ use maleicacid_tuner_hal2_device::{
     FrontendTmccPartialReceptionObservation, FrontendTmccTsidListObservation,
     FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerContext,
     FrontendWorkerKind, FrontendWorkerStartError, FrontendWorkerStopOutcome,
-    FrontendWorkerStopPoll, FrontendWorkerStopTicket, PreparedFrontendLivePump,
+    FrontendWorkerStopPoll, FrontendWorkerStopTicket, FrontendWorkerTerminal,
+    PreparedFrontendLivePump,
 };
 #[cfg(test)]
 use maleicacid_tuner_hal2_device::{FrontendRuntimeSnapshot, FrontendWorkerRegistry};
@@ -145,18 +146,33 @@ fn commit_and_deliver_frontend_scan_lock(
     )
 }
 
-fn finish_frontend_worker_execution(
-    runtime: &SharedRuntime,
-    ctx: &FrontendWorkerContext,
+fn frontend_worker_execution_result(
     result: Result<(), HalError>,
     cleanup_proof: Option<Result<(), HalError>>,
 ) -> FrontendWorkerCompletion {
+    FrontendWorkerCompletion {
+        cleanup_result: cleanup_proof.unwrap_or_else(|| result.clone()),
+        result,
+        terminal_diagnostic_receipt: Arc::default(),
+    }
+}
+
+fn finish_frontend_worker_execution(
+    runtime: &SharedRuntime,
+    terminal: &FrontendWorkerTerminal<'_>,
+    completion: FrontendWorkerCompletion,
+) -> FrontendWorkerCompletion {
+    let ctx = terminal.context();
+    let FrontendWorkerCompletion {
+        result,
+        cleanup_result: cleanup_proof,
+        ..
+    } = completion;
     let terminal_result = match &result {
         Ok(()) if ctx.cancel_requested() => WorkerTerminalResult::StopRequested,
         Ok(()) => WorkerTerminalResult::Normal(()),
         Err(error) => WorkerTerminalResult::RuntimeFailure(error.clone()),
     };
-    let cleanup_proof = cleanup_proof.unwrap_or_else(|| result.clone());
     let event = FrontendWorkerTerminalEvent::new(
         ctx.frontend_id(),
         ctx.generation(),
@@ -165,12 +181,8 @@ fn finish_frontend_worker_execution(
         cleanup_proof.is_ok(),
     );
     let terminal_diagnostic_receipt = event.terminal_diagnostic_receipt();
-    let acceptance = FrontendTuneScanTxn::accept_worker_terminal_with_context(runtime, event, ctx);
-    let terminal_accepted = matches!(
-        &acceptance,
-        Ok(FrontendWorkerTerminalEventAcceptance::Accepted
-            | FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(_))
-    );
+    let acceptance =
+        FrontendTuneScanTxn::accept_worker_terminal_from_worker(runtime, event, terminal);
     let cleanup_result = match (cleanup_proof, &acceptance) {
         (result, Ok(_)) => result,
         (Ok(()), Err(error)) => Err(error.clone()),
@@ -196,7 +208,6 @@ fn finish_frontend_worker_execution(
     FrontendWorkerCompletion {
         result,
         cleanup_result,
-        terminal_accepted,
         terminal_diagnostic_receipt,
     }
 }
@@ -527,7 +538,7 @@ impl FrontendWorkerReaperJob {
                 let mut local_error = error.clone();
                 if let Some(runtime) = &runtime {
                     if let Err(quarantine_error) =
-                        quarantine_frontend_reaper_failure(runtime, frontend_id.0, &error)
+                        quarantine_frontend_reaper_failure(runtime, *frontend_id, &error)
                     {
                         local_error = compose_primary_cleanup_failure(
                             "frontend reaper failure and local quarantine",
@@ -624,7 +635,7 @@ impl FrontendWorkerReaperJob {
 
 fn quarantine_frontend_reaper_failure(
     runtime: &SharedRuntime,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     error: &HalError,
 ) -> Result<(), HalError> {
     use maleicacid_tuner_hal2_common::WorkerCleanupFailureKind;
@@ -642,9 +653,7 @@ fn quarantine_frontend_reaper_failure(
         "service runtime lock poisoned during local reaper quarantine",
     )?;
     let mut failures = FirstErrorCollector::new();
-    let generation = guard
-        .query()
-        .frontend_runtime_generation(FrontendRuntimeId(frontend_id))?;
+    let generation = guard.query().frontend_runtime_generation(frontend_id)?;
     failures.push_result(
         guard
             .frontend_txn()
@@ -652,7 +661,7 @@ fn quarantine_frontend_reaper_failure(
     );
     if let Some(entry) = guard.object_table().live_entry_for_runtime(
         AidlObjectKind::Frontend,
-        maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(frontend_id)),
+        maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(frontend_id.0)),
     ) {
         failures.push_result(
             crate::object_close_txn::quarantine_object_cascade(
@@ -913,9 +922,10 @@ fn mark_frontend_replacement_wait_failure(
             }
             // 予約所有者が保持する開始世代と正規stopで確定したFrontend世代を照合する。
             // 予約は開始・closeを遮断しているため、次のfenceだけが一致する取消世代。
+            let frontend_id = FrontendRuntimeId(target.frontend_id());
             let mark = guard
                 .query()
-                .frontend_runtime(FrontendRuntimeId(target.frontend_id()))
+                .frontend_runtime(frontend_id)
                 .map(|frontend| {
                     (
                         frontend.generation(),
@@ -927,7 +937,7 @@ fn mark_frontend_replacement_wait_failure(
                         guard
                             .frontend_txn()
                             .mark_frontend_worker_stop_pending_failure(
-                                target.frontend_id(),
+                                frontend_id,
                                 generation,
                                 public_error.clone(),
                             )
@@ -2412,7 +2422,6 @@ fn frontend_worker_body_completion(
     FrontendWorkerCompletion {
         result,
         cleanup_result,
-        terminal_accepted: false,
         terminal_diagnostic_receipt: Arc::default(),
     }
 }
@@ -3492,6 +3501,32 @@ where
     F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
     R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
 {
+    start_registry_worker_terminal_fixture(
+        registry,
+        frontend_id,
+        kind,
+        generation,
+        job,
+        |_, completion| completion,
+    )
+}
+
+#[cfg(test)]
+fn start_registry_worker_terminal_fixture<F, R, G>(
+    registry: &mut maleicacid_tuner_hal2_device::FrontendWorkerRegistry,
+    frontend_id: i32,
+    kind: FrontendWorkerKind,
+    generation: u64,
+    job: F,
+    finish: G,
+) -> Result<(), FrontendWorkerStartError>
+where
+    F: FnOnce(FrontendWorkerContext) -> R + Send + 'static,
+    R: Into<FrontendWorkerCompletion>,
+    G: FnOnce(FrontendWorkerTerminal<'_>, FrontendWorkerCompletion) -> FrontendWorkerCompletion
+        + Send
+        + 'static,
+{
     let plan = maleicacid_tuner_hal2_device::FrontendBackendTunePlan::new(
         frontend_id,
         generation,
@@ -3512,10 +3547,14 @@ where
     let ticket = registry
         .prepare_backend_submit(kind, plan, None)
         .map_err(|error| FrontendWorkerStartError::SpawnFailed { error })?;
-    registry.start_with_prepared_submit(ticket, move |ctx, ticket| {
-        assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
-        job(ctx)
-    })
+    registry.start_with_prepared_submit(
+        ticket,
+        move |ctx, ticket| {
+            assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+            job(ctx)
+        },
+        finish,
+    )
 }
 
 #[cfg(test)]
@@ -3869,7 +3908,8 @@ mod px4_stop_before_join_tests {
                     },
                 );
                 let worker_runtime = Arc::clone(&runtime);
-                start_registry_worker_fixture(
+                let terminal_runtime = runtime.clone();
+                start_registry_worker_terminal_fixture(
                     &mut workers,
                     frontend_id,
                     FrontendWorkerKind::Tune,
@@ -3894,12 +3934,10 @@ mod px4_stop_before_join_tests {
                             notifier,
                             &mut cleanup_proof,
                         );
-                        finish_frontend_worker_execution(
-                            &worker_runtime,
-                            &ctx,
-                            result,
-                            cleanup_proof,
-                        )
+                        frontend_worker_execution_result(result, cleanup_proof)
+                    },
+                    move |terminal, completion| {
+                        finish_frontend_worker_execution(&terminal_runtime, &terminal, completion)
                     },
                 )
                 .unwrap();
@@ -4058,7 +4096,8 @@ mod px4_stop_before_join_tests {
                 },
             );
             let worker_runtime = runtime.clone();
-            crate::tests::start_frontend_worker_fixture(
+            let terminal_runtime = runtime.clone();
+            crate::tests::start_frontend_worker_terminal_fixture(
                 &mut runtime.lock().unwrap(),
                 frontend_id,
                 FrontendWorkerKind::Tune,
@@ -4080,7 +4119,10 @@ mod px4_stop_before_join_tests {
                         notifier,
                         &mut cleanup_proof,
                     );
-                    finish_frontend_worker_execution(&worker_runtime, &ctx, result, cleanup_proof)
+                    frontend_worker_execution_result(result, cleanup_proof)
+                },
+                move |terminal, completion| {
+                    finish_frontend_worker_execution(&terminal_runtime, &terminal, completion)
                 },
             )
             .unwrap();
@@ -4318,7 +4360,8 @@ mod px4_stop_before_join_tests {
             || Box::new(std::io::empty()),
             || Ok(()),
         );
-        crate::tests::start_frontend_worker_fixture(
+        let terminal_runtime = runtime.clone();
+        crate::tests::start_frontend_worker_terminal_fixture(
             &mut runtime.lock().unwrap(),
             frontend_id.0,
             FrontendWorkerKind::Tune,
@@ -4339,8 +4382,11 @@ mod px4_stop_before_join_tests {
                 );
                 assert_eq!(result, Ok(()));
                 assert_eq!(cleanup_proof, Some(Ok(())));
+                frontend_worker_execution_result(result, cleanup_proof)
+            },
+            move |terminal, completion| {
                 let completion =
-                    finish_frontend_worker_execution(&worker_runtime, &ctx, result, cleanup_proof);
+                    finish_frontend_worker_execution(&terminal_runtime, &terminal, completion);
                 done_tx
                     .send((completion.result.clone(), completion.cleanup_result.clone()))
                     .unwrap();
@@ -5793,12 +5839,16 @@ fn finish_committed_tune_replacement(
                     )
                 }
             };
-            finish_frontend_worker_execution(&runtime_for_worker, &ctx, result, cleanup_proof)
+            frontend_worker_execution_result(result, cleanup_proof)
         };
-        if let Err(start_error) = guard
-            .frontend_txn()
-            .start_worker_with_prepared_submit(ticket, worker_job)
-        {
+        let terminal_runtime = Arc::clone(runtime);
+        if let Err(start_error) = guard.frontend_txn().start_worker_with_prepared_submit(
+            ticket,
+            worker_job,
+            move |terminal, completion| {
+                finish_frontend_worker_execution(&terminal_runtime, &terminal, completion)
+            },
+        ) {
             let error = map_frontend_worker_start_error(start_error);
             let cleanup = guard.frontend_txn().request_worker_stop_for_join(
                 frontend_id,
@@ -6695,12 +6745,16 @@ fn finish_committed_scan_replacement(
                     )
                 }
             };
-            finish_frontend_worker_execution(&runtime_for_worker, &ctx, result, cleanup_proof)
+            frontend_worker_execution_result(result, cleanup_proof)
         };
-        if let Err(start_error) = guard
-            .frontend_txn()
-            .start_worker_with_prepared_submit(ticket, worker_job)
-        {
+        let terminal_runtime = Arc::clone(runtime);
+        if let Err(start_error) = guard.frontend_txn().start_worker_with_prepared_submit(
+            ticket,
+            worker_job,
+            move |terminal, completion| {
+                finish_frontend_worker_execution(&terminal_runtime, &terminal, completion)
+            },
+        ) {
             let error = map_frontend_worker_start_error(start_error);
             let cleanup = guard.frontend_txn().request_worker_stop_for_join(
                 frontend_id,
@@ -8517,141 +8571,150 @@ mod scan_contract_tests {
             );
             let ticket = txn.prepare_backend_submit(active, plan, None).unwrap();
             let worker_runtime = Arc::clone(&runtime);
-            txn.start_worker_with_prepared_submit(ticket, move |ctx, ticket| {
-                assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
-                // 実際の状態確定入口でIdleへ遷移させ、通知配送・終端回収の直前に止める。
-                let pending_scan = match terminal_stage {
-                    Some(StopKindTerminalStage::ScanLocked) => {
-                        worker_runtime
-                            .lock()
-                            .unwrap()
-                            .frontend_txn()
-                            .mark_frontend_scan_session_locked_reported(frontend_id, generation)?;
-                        Some(FrontendScanNotification::Locked)
-                    }
-                    Some(StopKindTerminalStage::ScanEnd) => {
-                        assert!(!worker_runtime
-                            .lock()
-                            .unwrap()
-                            .frontend_txn()
-                            .advance_frontend_scan_session_after_candidate(
-                                frontend_id,
-                                generation
-                            )?);
-                        Some(FrontendScanNotification::End)
-                    }
-                    Some(StopKindTerminalStage::TuneNoSignal) => {
-                        let delivered = notification_tx.clone();
-                        let notifier: FrontendTuneNotifier = Arc::new(move |_, _, notification| {
-                            assert_eq!(notification, FrontendTuneNotification::NoSignal);
-                            delivered.send(()).unwrap();
-                            Ok(())
-                        });
-                        record_frontend_tune_no_signal(
-                            &worker_runtime,
-                            frontend_id,
-                            generation,
-                            &notifier,
-                        )?;
-                        None
-                    }
-                    None => None,
-                };
-                if terminal_stage.is_some() {
-                    terminal_ready_tx.send(()).unwrap();
-                }
-                observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                let cancelled = ctx.cancel_pending();
-                let result = (|| {
-                    if cancelled {
-                        return Ok(());
-                    }
-                    if let Some(notification) = pending_scan {
-                        let expected = notification.clone();
-                        let notifier: FrontendScanNotifier = Arc::new(move |_, _, notification| {
-                            assert_eq!(notification, expected);
-                            notification_tx.send(()).unwrap();
-                            Ok(())
-                        });
-                        return deliver_committed_scan_notification(
-                            &worker_runtime,
-                            &notifier,
-                            frontend_id,
-                            generation,
-                            notification,
-                        );
-                    }
-                    if terminal_stage == Some(StopKindTerminalStage::TuneNoSignal) {
-                        return Ok(());
-                    }
-                    record_frontend_signal_observation(
-                        &worker_runtime,
-                        &ctx,
-                        frontend_id,
-                        generation,
-                        FrontendSignalState::Locked,
-                    )?;
-                    assert_eq!(
-                        worker_runtime
-                            .lock()
-                            .unwrap()
-                            .query()
-                            .frontend_runtime_snapshot(frontend_id)
-                            .unwrap()
-                            .signal_state,
-                        FrontendSignalState::Locked,
-                    );
-                    match active {
-                        FrontendWorkerKind::Tune => {
-                            assert!(record_frontend_tune_lock_qualification(
-                                &worker_runtime,
-                                &ctx,
-                                frontend_id,
-                                generation
-                            )?);
+            txn.start_worker_with_prepared_submit(
+                ticket,
+                move |ctx, ticket| {
+                    assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+                    // 実際の状態確定入口でIdleへ遷移させ、通知配送・終端回収の直前に止める。
+                    let pending_scan = match terminal_stage {
+                        Some(StopKindTerminalStage::ScanLocked) => {
+                            worker_runtime
+                                .lock()
+                                .unwrap()
+                                .frontend_txn()
+                                .mark_frontend_scan_session_locked_reported(
+                                    frontend_id,
+                                    generation,
+                                )?;
+                            Some(FrontendScanNotification::Locked)
+                        }
+                        Some(StopKindTerminalStage::ScanEnd) => {
+                            assert!(!worker_runtime
+                                .lock()
+                                .unwrap()
+                                .frontend_txn()
+                                .advance_frontend_scan_session_after_candidate(
+                                    frontend_id,
+                                    generation
+                                )?);
+                            Some(FrontendScanNotification::End)
+                        }
+                        Some(StopKindTerminalStage::TuneNoSignal) => {
+                            let delivered = notification_tx.clone();
                             let notifier: FrontendTuneNotifier =
                                 Arc::new(move |_, _, notification| {
-                                    assert_eq!(notification, FrontendTuneNotification::Locked);
-                                    notification_tx.send(()).unwrap();
+                                    assert_eq!(notification, FrontendTuneNotification::NoSignal);
+                                    delivered.send(()).unwrap();
                                     Ok(())
                                 });
-                            deliver_committed_tune_notification(
+                            record_frontend_tune_no_signal(
                                 &worker_runtime,
-                                &notifier,
                                 frontend_id,
                                 generation,
-                                FrontendTuneNotification::Locked,
-                            )
+                                &notifier,
+                            )?;
+                            None
                         }
-                        FrontendWorkerKind::Scan => {
+                        None => None,
+                    };
+                    if terminal_stage.is_some() {
+                        terminal_ready_tx.send(()).unwrap();
+                    }
+                    observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let cancelled = ctx.cancel_pending();
+                    let result = (|| {
+                        if cancelled {
+                            return Ok(());
+                        }
+                        if let Some(notification) = pending_scan {
+                            let expected = notification.clone();
                             let notifier: FrontendScanNotifier =
                                 Arc::new(move |_, _, notification| {
-                                    assert_eq!(notification, FrontendScanNotification::Locked);
+                                    assert_eq!(notification, expected);
                                     notification_tx.send(()).unwrap();
                                     Ok(())
                                 });
-                            commit_and_deliver_frontend_scan_lock(
+                            return deliver_committed_scan_notification(
                                 &worker_runtime,
                                 &notifier,
                                 frontend_id,
                                 generation,
-                                None,
-                            )
+                                notification,
+                            );
                         }
+                        if terminal_stage == Some(StopKindTerminalStage::TuneNoSignal) {
+                            return Ok(());
+                        }
+                        record_frontend_signal_observation(
+                            &worker_runtime,
+                            &ctx,
+                            frontend_id,
+                            generation,
+                            FrontendSignalState::Locked,
+                        )?;
+                        assert_eq!(
+                            worker_runtime
+                                .lock()
+                                .unwrap()
+                                .query()
+                                .frontend_runtime_snapshot(frontend_id)
+                                .unwrap()
+                                .signal_state,
+                            FrontendSignalState::Locked,
+                        );
+                        match active {
+                            FrontendWorkerKind::Tune => {
+                                assert!(record_frontend_tune_lock_qualification(
+                                    &worker_runtime,
+                                    &ctx,
+                                    frontend_id,
+                                    generation
+                                )?);
+                                let notifier: FrontendTuneNotifier =
+                                    Arc::new(move |_, _, notification| {
+                                        assert_eq!(notification, FrontendTuneNotification::Locked);
+                                        notification_tx.send(()).unwrap();
+                                        Ok(())
+                                    });
+                                deliver_committed_tune_notification(
+                                    &worker_runtime,
+                                    &notifier,
+                                    frontend_id,
+                                    generation,
+                                    FrontendTuneNotification::Locked,
+                                )
+                            }
+                            FrontendWorkerKind::Scan => {
+                                let notifier: FrontendScanNotifier =
+                                    Arc::new(move |_, _, notification| {
+                                        assert_eq!(notification, FrontendScanNotification::Locked);
+                                        notification_tx.send(()).unwrap();
+                                        Ok(())
+                                    });
+                                commit_and_deliver_frontend_scan_lock(
+                                    &worker_runtime,
+                                    &notifier,
+                                    frontend_id,
+                                    generation,
+                                    None,
+                                )
+                            }
+                        }
+                    })();
+                    result_tx.send((cancelled, result.clone())).unwrap();
+                    result?;
+                    if terminal_stage == Some(StopKindTerminalStage::ScanLocked) {
+                        return Ok(());
                     }
-                })();
-                result_tx.send((cancelled, result.clone())).unwrap();
-                result?;
-                if terminal_stage == Some(StopKindTerminalStage::ScanLocked) {
-                    return Ok(());
-                }
-                let deadline = Instant::now() + Duration::from_secs(2);
-                while !ctx.cancel_requested() {
-                    assert!(Instant::now() < deadline, "試験の停止要求が届いていません");
-                    ctx.wait_until(Some(deadline));
-                }
-                Ok(())
-            })
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !ctx.cancel_requested() {
+                        assert!(Instant::now() < deadline, "試験の停止要求が届いていません");
+                        ctx.wait_until(Some(deadline));
+                    }
+                    Ok(())
+                },
+                |_, completion| completion,
+            )
             .unwrap();
             (
                 guard
@@ -9676,7 +9739,6 @@ mod scan_contract_tests {
                         started_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
                         FrontendWorkerCompletion {
-                            terminal_accepted: false,
                             result: Ok(()),
                             cleanup_result: if cleanup_failed {
                                 Err(HalError::Unsupported("injected worker cleanup failure"))
@@ -9883,16 +9945,20 @@ mod scan_contract_tests {
             let (release_tx, release_rx) = mpsc::channel();
             service
                 .frontend_txn()
-                .start_worker_with_prepared_submit(ticket, move |ctx, ticket| {
-                    assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
-                    started_tx.send(()).unwrap();
-                    while !ctx.cancel_requested() {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    cancelled_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    Ok(())
-                })
+                .start_worker_with_prepared_submit(
+                    ticket,
+                    move |ctx, ticket| {
+                        assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+                        started_tx.send(()).unwrap();
+                        while !ctx.cancel_requested() {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        cancelled_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(())
+                    },
+                    |_, completion| completion,
+                )
                 .unwrap();
             (
                 object.object_id(),
@@ -10129,45 +10195,49 @@ mod scan_contract_tests {
             let (release_tx, release_rx) = mpsc::channel();
             service
                 .frontend_txn()
-                .start_worker_with_prepared_submit(ticket, move |ctx, ticket| {
-                    assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
-                    record_frontend_signal_observation(
-                        &runtime_for_worker,
-                        &ctx,
-                        frontend_id,
-                        generation,
-                        FrontendSignalState::Locked,
-                    )?;
-                    assert_eq!(
-                        runtime_for_worker
+                .start_worker_with_prepared_submit(
+                    ticket,
+                    move |ctx, ticket| {
+                        assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+                        record_frontend_signal_observation(
+                            &runtime_for_worker,
+                            &ctx,
+                            frontend_id,
+                            generation,
+                            FrontendSignalState::Locked,
+                        )?;
+                        assert_eq!(
+                            runtime_for_worker
+                                .lock()
+                                .unwrap()
+                                .query()
+                                .frontend_runtime_snapshot(frontend_id)
+                                .unwrap()
+                                .signal_state,
+                            FrontendSignalState::Locked,
+                        );
+
+                        // 観測後からロック取得前までにcloseが世代を更新し、停止を要求する。
+                        SIGNAL_BEFORE_LOCK.set(Some(started_tx));
+                        let observation = record_frontend_signal_observation(
+                            &runtime_for_worker,
+                            &ctx,
+                            frontend_id,
+                            generation,
+                            FrontendSignalState::Locked,
+                        );
+                        let relation_is_still_bound = runtime_for_worker
                             .lock()
                             .unwrap()
-                            .query()
-                            .frontend_runtime_snapshot(frontend_id)
-                            .unwrap()
-                            .signal_state,
-                        FrontendSignalState::Locked,
-                    );
-
-                    // 観測後からロック取得前までにcloseが世代を更新し、停止を要求する。
-                    SIGNAL_BEFORE_LOCK.set(Some(started_tx));
-                    let observation = record_frontend_signal_observation(
-                        &runtime_for_worker,
-                        &ctx,
-                        frontend_id,
-                        generation,
-                        FrontendSignalState::Locked,
-                    );
-                    let relation_is_still_bound = runtime_for_worker
-                        .lock()
-                        .unwrap()
-                        .registry()
-                        .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
-                        .contains(&crate::registry::DemuxRuntimeId(demux_id_for_worker));
-                    cancel_seen_tx.send(relation_is_still_bound).unwrap();
-                    release_rx.recv().unwrap();
-                    observation
-                })
+                            .registry()
+                            .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
+                            .contains(&crate::registry::DemuxRuntimeId(demux_id_for_worker));
+                        cancel_seen_tx.send(relation_is_still_bound).unwrap();
+                        release_rx.recv().unwrap();
+                        observation
+                    },
+                    |_, completion| completion,
+                )
                 .unwrap();
             (demux.id.0, started_rx, cancel_seen_rx, release_tx)
         };
@@ -10354,22 +10424,26 @@ mod scan_contract_tests {
             let (release_tx, release_rx) = mpsc::channel();
             service
                 .frontend_txn()
-                .start_worker_with_prepared_submit(ticket, move |ctx, ticket| {
-                    assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
-                    started_tx.send(()).unwrap();
-                    while !ctx.cancel_requested() {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    let relation_is_still_bound = runtime_for_worker
-                        .lock()
-                        .unwrap()
-                        .registry()
-                        .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
-                        .contains(&crate::registry::DemuxRuntimeId(demux_id_for_worker));
-                    cancel_seen_tx.send(relation_is_still_bound).unwrap();
-                    let _ = release_rx.recv();
-                    Ok(())
-                })
+                .start_worker_with_prepared_submit(
+                    ticket,
+                    move |ctx, ticket| {
+                        assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+                        started_tx.send(()).unwrap();
+                        while !ctx.cancel_requested() {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        let relation_is_still_bound = runtime_for_worker
+                            .lock()
+                            .unwrap()
+                            .registry()
+                            .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
+                            .contains(&crate::registry::DemuxRuntimeId(demux_id_for_worker));
+                        cancel_seen_tx.send(relation_is_still_bound).unwrap();
+                        let _ = release_rx.recv();
+                        Ok(())
+                    },
+                    |_, completion| completion,
+                )
                 .unwrap();
             (demux.id.0, started_rx, cancel_seen_rx, release_tx)
         };
@@ -10507,15 +10581,19 @@ mod scan_contract_tests {
             let (started_tx, started_rx) = mpsc::channel();
             service
                 .frontend_txn()
-                .start_worker_with_prepared_submit(ticket, move |ctx, ticket| {
-                    assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
-                    started_tx.send(()).unwrap();
-                    while !ctx.cancel_requested() {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                    Ok(())
-                })
+                .start_worker_with_prepared_submit(
+                    ticket,
+                    move |ctx, ticket| {
+                        assert_eq!(ticket.complete(), FrontendWorkerStopOutcome::NotRunning);
+                        started_tx.send(()).unwrap();
+                        while !ctx.cancel_requested() {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                        Ok(())
+                    },
+                    |_, completion| completion,
+                )
                 .unwrap();
             (demux.id.0, started_rx)
         };
@@ -12103,7 +12181,8 @@ mod scan_contract_tests {
                     let worker_runtime = runtime.clone();
                     let (done_tx, done_rx) = mpsc::channel();
                     let (locked_tx, locked_rx) = mpsc::channel();
-                    crate::tests::start_frontend_worker_fixture(
+                    let terminal_runtime = runtime.clone();
+                    crate::tests::start_frontend_worker_terminal_fixture(
                         &mut runtime.lock().unwrap(),
                         frontend_id.0,
                         FrontendWorkerKind::Scan,
@@ -12129,15 +12208,20 @@ mod scan_contract_tests {
                                     std::thread::yield_now();
                                 }
                             }
-                            let completion = finish_frontend_worker_execution(
-                                &worker_runtime,
-                                &ctx,
+                            frontend_worker_execution_result(
                                 Ok(()),
                                 Some(if cleanup_failed {
                                     Err(HalError::Unsupported("injected scan cleanup failure"))
                                 } else {
                                     Ok(())
                                 }),
+                            )
+                        },
+                        move |terminal, completion| {
+                            let completion = finish_frontend_worker_execution(
+                                &terminal_runtime,
+                                &terminal,
+                                completion,
                             );
                             done_tx
                                 .send((
@@ -12319,7 +12403,8 @@ mod scan_contract_tests {
                     let (finish_tx, finish_rx) = mpsc::channel();
                     let (finished_tx, finished_rx) = mpsc::channel();
                     let (return_tx, return_rx) = mpsc::channel();
-                    crate::tests::start_frontend_worker_fixture(
+                    let terminal_runtime = runtime.clone();
+                    crate::tests::start_frontend_worker_terminal_fixture(
                         &mut runtime.lock().unwrap(),
                         frontend_id.0,
                         FrontendWorkerKind::Scan,
@@ -12335,11 +12420,13 @@ mod scan_contract_tests {
                                 None,
                             )
                             .unwrap();
+                            frontend_worker_execution_result(Ok(()), Some(Ok(())))
+                        },
+                        move |terminal, completion| {
                             let completion = finish_frontend_worker_execution(
-                                &worker_runtime,
-                                &ctx,
-                                Ok(()),
-                                Some(Ok(())),
+                                &terminal_runtime,
+                                &terminal,
+                                completion,
                             );
                             finished_tx.send(completion.cleanup_result.clone()).unwrap();
                             // 終端受理とlease解放は完了したがworkerのreturnはまだ。
@@ -12619,7 +12706,8 @@ mod scan_contract_tests {
                     let worker_runtime = runtime.clone();
                     let (lock_tx, lock_rx) = mpsc::channel();
                     let (done_tx, done_rx) = mpsc::channel();
-                    crate::tests::start_frontend_worker_fixture(
+                    let terminal_runtime = runtime.clone();
+                    crate::tests::start_frontend_worker_terminal_fixture(
                         &mut runtime.lock().unwrap(),
                         frontend_id.0,
                         FrontendWorkerKind::Scan,
@@ -12638,11 +12726,13 @@ mod scan_contract_tests {
                                 None,
                             )
                             .unwrap();
+                            frontend_worker_execution_result(Ok(()), Some(Ok(())))
+                        },
+                        move |terminal, completion| {
                             let completion = finish_frontend_worker_execution(
-                                &worker_runtime,
-                                &ctx,
-                                Ok(()),
-                                Some(Ok(())),
+                                &terminal_runtime,
+                                &terminal,
+                                completion,
                             );
                             done_tx
                                 .send((
@@ -13026,26 +13116,31 @@ mod scan_contract_tests {
                             let runtime = Arc::new(Mutex::new(service));
                             let (complete_tx, complete_rx) = mpsc::channel();
                             let (done_tx, done_rx) = mpsc::channel();
-                            let worker_runtime = runtime.clone();
-                            crate::tests::start_frontend_worker_fixture(
+                            let (return_tx, return_rx) = mpsc::channel();
+                            let terminal_runtime = runtime.clone();
+                            crate::tests::start_frontend_worker_terminal_fixture(
                                 &mut runtime.lock().unwrap(),
                                 frontend_id.0,
                                 old_kind,
                                 generation,
-                                move |ctx| {
+                                move |_| {
                                     complete_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                                     let cleanup = if old_cleanup == Some(false) {
                                         Err(HalError::Unsupported("injected cleanup failure"))
                                     } else {
                                         Ok(())
                                     };
+                                    frontend_worker_execution_result(Ok(()), Some(cleanup))
+                                },
+                                move |terminal, completion| {
                                     let completion = finish_frontend_worker_execution(
-                                        &worker_runtime,
-                                        &ctx,
-                                        Ok(()),
-                                        Some(cleanup),
+                                        &terminal_runtime,
+                                        &terminal,
+                                        completion,
                                     );
                                     done_tx.send(completion.cleanup_result.clone()).unwrap();
+                                    // 実終端受付後のworker復帰を保留し、解放判定が完了通知の競合に依存しないことを検査する。
+                                    return_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                                     completion
                                 },
                             )
@@ -13142,6 +13237,7 @@ mod scan_contract_tests {
                                     .unwrap()
                                     .is_ok());
                             }
+                            return_tx.send(()).unwrap();
                         }
                     }
                 }
@@ -13907,7 +14003,6 @@ mod scan_contract_tests {
                         started_tx.send(()).unwrap();
                         release_rx.recv().unwrap();
                         FrontendWorkerCompletion {
-                            terminal_accepted: false,
                             result: Ok(()),
                             cleanup_result: if cleanup_failed {
                                 Err(HalError::Unsupported("old worker cleanup failed"))
