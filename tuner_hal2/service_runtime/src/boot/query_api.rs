@@ -259,20 +259,35 @@ impl TunerServiceRuntime {
         let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
         let mut tokens = Vec::with_capacity(demux_ids.len());
         for demux_id in demux_ids {
-            let demux = self.registry.demux_runtime_mut(demux_id).ok_or_else(|| {
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "bound demux runtime is missing while preparing tune rollback token",
-                )
-            })?;
-            tokens.push((
-                demux_id,
-                demux
-                    .rollback_token_from_typed_request(
-                        DemuxRuntimeRollbackTokenPrepareRequest::new(demux_id.0),
+            let prepared = self
+                .registry
+                .demux_runtime_mut(demux_id)
+                .ok_or_else(|| {
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "bound demux runtime is missing while preparing tune rollback token",
                     )
-                    .map_err(super::demux_runtime_error_to_hal)?,
-            ));
+                })
+                .and_then(|demux| {
+                    demux
+                        .rollback_token_from_typed_request(
+                            DemuxRuntimeRollbackTokenPrepareRequest::new(demux_id.0),
+                        )
+                        .map_err(super::demux_runtime_error_to_hal)
+                });
+            match prepared {
+                Ok(token) => tokens.push((demux_id, token)),
+                Err(primary) => {
+                    // 準備段階ではまだ状態変更がない。発行済みの票を各発行元で
+                    // 確定し、保存分だけを解放する。
+                    return maleicacid_tuner_hal2_common::fail_after_cleanup(
+                        "bound demux rollback token preparation cleanup",
+                        primary,
+                        self.frontend_txn()
+                            .commit_bound_demux_runtime_rollback_tokens(tokens),
+                    );
+                }
+            }
         }
         Ok(tokens)
     }

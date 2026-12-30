@@ -665,6 +665,10 @@ pub struct DemuxRuntimeRollbackToken {
 }
 
 impl DemuxRuntimeRollbackToken {
+    pub const fn demux_id(&self) -> i32 {
+        self.demux_id
+    }
+
     pub const fn generation(&self) -> u64 {
         self.generation
     }
@@ -2425,6 +2429,19 @@ impl DemuxRuntime {
             .ok_or(DemuxRuntimeError::invalid_state(self.demux_id))?;
         self.clear_existing_filter_queue(filter_id)?;
         self.reset_filter_source_boundary(filter_id)
+    }
+
+    #[cfg(any(test, feature = "test-playback-fmq"))]
+    pub fn rollback_snapshot_count_for_test(&self) -> usize {
+        self.rollback_snapshots.len()
+    }
+
+    #[cfg(any(test, feature = "test-playback-fmq"))]
+    pub fn poison_filter_producer_gate_for_test(&self, filter_id: i32) {
+        self.filter_producer_gates
+            .get(&filter_id)
+            .expect("試験用FilterのGateが存在すること")
+            .poison_data_lock_for_test();
     }
 
     #[cfg(any(test, feature = "test-playback-fmq"))]

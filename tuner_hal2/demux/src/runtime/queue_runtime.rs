@@ -1639,7 +1639,7 @@ impl FilterProducerDrainGate {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-playback-fmq"))]
     pub(super) fn poison_data_lock_for_test(&self) {
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = self.inner.data.lock().unwrap();
