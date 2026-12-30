@@ -11640,6 +11640,144 @@ mod scan_contract_tests {
     }
 
     #[test]
+    fn scan_continuation_reaper_reservation_failure_still_settles_its_power() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
+
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            for public_voltage in [false, true] {
+                for with_preparation in [false, true] {
+                    let mut service = runtime_with_lnb(profile);
+                    let object = open_frontend_with_fixed_15v_for_test(
+                        &mut service,
+                        frontend_id,
+                        lnb_id,
+                        public_voltage.then_some(lnb_id),
+                    );
+                    let runtime = Arc::new(Mutex::new(service));
+                    let mut fixed_power = if with_preparation {
+                        Some(
+                            FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+                                &runtime,
+                                object.object_id(),
+                                object.generation(),
+                                None,
+                            )
+                            .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+                    let request = fixed_power_isdbs_request(Some(0x4010));
+                    let (generation, entry, sink) = {
+                        let mut guard = runtime.lock().unwrap();
+                        let mut txn = guard.frontend_txn();
+                        let generation = txn
+                            .prepare_frontend_worker_replacement_generation(frontend_id.0)
+                            .unwrap();
+                        txn.fence_frontend_worker_replacement_generation(frontend_id.0, generation)
+                            .unwrap();
+                        txn.begin_frontend_scan_session(
+                            frontend_id.0,
+                            generation,
+                            (FrontendScanMode::Auto, request.clone()),
+                            vec![request.clone()],
+                        )
+                        .unwrap();
+                        txn.mark_frontend_scan_session_locked_reported(frontend_id.0, generation)
+                            .unwrap();
+                        let next = txn
+                            .prepare_frontend_worker_replacement_generation(frontend_id.0)
+                            .unwrap();
+                        txn.fence_frontend_worker_replacement_generation(frontend_id.0, next)
+                            .unwrap();
+                        (
+                            next,
+                            guard.registry().frontend(frontend_id).unwrap().clone(),
+                            guard.frontend_worker_cleanup_diagnostic_sink(),
+                        )
+                    };
+                    let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
+                    // 正規reaperに存在しない予約票を渡し、確定後の精算失敗を注入する。
+                    let foreign = FrontendWorkerReaperHandle::start(
+                        Arc::downgrade(&runtime),
+                        2,
+                        Duration::from_millis(20),
+                        sink.clone(),
+                    )
+                    .unwrap();
+                    let mut reservation = Some(
+                        foreign
+                            .reserve_replacement(
+                                frontend_id.0,
+                                FrontendWorkerKind::Scan,
+                                generation,
+                            )
+                            .unwrap(),
+                    );
+                    let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let notified = Arc::clone(&called);
+                    let result = finish_committed_scan_replacement(
+                        &runtime,
+                        CommittedScanReplacement {
+                            object_id: object.object_id(),
+                            object_generation: object.generation(),
+                            frontend_id: frontend_id.0,
+                            generation,
+                            entry,
+                            scan_request: (FrontendScanMode::Auto, request.clone()),
+                            candidates: vec![request],
+                            locked_continuation: true,
+                            scan_notifier: Arc::new(move |_, _, _| {
+                                notified.store(true, std::sync::atomic::Ordering::SeqCst);
+                                Ok(())
+                            }),
+                            cleanup_diagnostic_sink: sink.clone(),
+                        },
+                        Vec::new(),
+                        false,
+                        &reaper,
+                        &mut reservation,
+                        &mut fixed_power,
+                    );
+                    assert!(result.is_err());
+                    assert!(reservation.is_none());
+                    assert!(fixed_power.is_none());
+                    assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+                    let guard = runtime.lock().unwrap();
+                    assert!(guard.failure_state().snapshot().service_critical);
+                    assert!(!guard.registry().fixed_power_begin_pending(frontend_id));
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend_id),
+                        (!public_voltage).then_some(lnb_id)
+                    );
+                    if public_voltage {
+                        assert_eq!(
+                            guard.registry().lnb_committed_rail_voltage(lnb_id),
+                            Some(LnbVoltage::Voltage15V)
+                        );
+                    } else {
+                        assert!(
+                            guard
+                                .registry()
+                                .fixed_power_release_evidence(frontend_id)
+                                .unwrap()
+                                .attempted
+                        );
+                        assert_eq!(guard.registry().lnb_committed_rail_voltage(lnb_id), None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn locked_scan_continuation_releases_fixed_power_after_normal_reap_without_retry() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::{
             runtime_with_lnb, runtime_with_lnb_on_device, shared_power_profile_runtime,
