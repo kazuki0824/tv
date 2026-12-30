@@ -28,7 +28,7 @@ impl TunerServiceRuntime {
             .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
         authority.execute(|_permit| {
             crate::registry::FrontendLnbRelationTxn::commit(
-                self.registry_mut(),
+                self,
                 FrontendRuntimeId(frontend_id),
                 LnbRuntimeId(lnb_id),
             )
@@ -349,7 +349,7 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
             ));
         }
         for frontend_id in guard.registry().selected_frontends_for_lnb(lnb_id) {
-            crate::registry::FrontendLnbRelationTxn::release(guard.registry_mut(), frontend_id);
+            crate::registry::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
         }
         Ok(())
     })
@@ -377,7 +377,7 @@ pub(crate) fn close_lnbs_from_frontend_owner_loss_report(
     }
     if outcomes.iter().all(|(_, result)| result.is_ok()) {
         if let Err(error) = lock_shared_lnb_runtime(&runtime).map(|mut guard| {
-            crate::registry::FrontendLnbRelationTxn::release(guard.registry_mut(), frontend_id)
+            crate::registry::FrontendLnbRelationTxn::release(&mut guard, frontend_id)
         }) {
             return vec![(frontend_id.0, Err(error))];
         }
@@ -813,7 +813,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             Some(1)
         );
         crate::registry::FrontendLnbRelationTxn::release(
-            runtime.registry_mut(),
+            &mut runtime,
             crate::registry::FrontendRuntimeId(1),
         );
         assert_eq!(
@@ -850,11 +850,15 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Applied,
             )
             .unwrap();
-        assert!(crate::registry::FrontendLnbRelationTxn::commit(registry, frontend, lnb).is_err());
+        assert!(
+            crate::registry::FrontendLnbRelationTxn::commit(&mut runtime, frontend, lnb).is_err()
+        );
+        let registry = runtime.registry_mut_for_test();
         assert_eq!(registry.selected_lnb_for_frontend(frontend), None);
         assert_eq!(registry.lnb_registry().rail_reference_count(lnb), Some(0));
         registry.reopen_lnb(lnb).unwrap();
-        crate::registry::FrontendLnbRelationTxn::commit(registry, frontend, lnb).unwrap();
+        crate::registry::FrontendLnbRelationTxn::commit(&mut runtime, frontend, lnb).unwrap();
+        let registry = runtime.registry();
         assert_eq!(registry.selected_lnb_for_frontend(frontend), Some(lnb));
         assert_eq!(registry.lnb_registry().rail_reference_count(lnb), Some(1));
     }
@@ -901,7 +905,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             Some(1)
         );
         // 正規の解放後は別IDを指定できる。
-        crate::registry::FrontendLnbRelationTxn::release(runtime.registry_mut(), frontend);
+        crate::registry::FrontendLnbRelationTxn::release(&mut runtime, frontend);
         runtime.set_frontend_lnb(frontend.0, replacement.0).unwrap();
         let registry = runtime.registry();
         assert_eq!(
@@ -919,7 +923,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             registry.lnb_registry().rail_reference_count(replacement),
             Some(1)
         );
-        crate::registry::FrontendLnbRelationTxn::release(runtime.registry_mut(), frontend);
+        crate::registry::FrontendLnbRelationTxn::release(&mut runtime, frontend);
         assert!(runtime
             .registry()
             .selected_frontends_for_lnb(replacement)
@@ -2109,7 +2113,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         service.set_frontend_lnb(1, a.0).unwrap();
         // 未割当のpeerからの解放はAの割当を消費しない。
         crate::registry::FrontendLnbRelationTxn::release(
-            service.registry_mut(),
+            &mut service,
             crate::registry::FrontendRuntimeId(2),
         );
         assert_eq!(
@@ -2121,7 +2125,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         service.set_frontend_lnb(2, b.0).unwrap();
         for _ in 0..2 {
             crate::registry::FrontendLnbRelationTxn::release(
-                service.registry_mut(),
+                &mut service,
                 crate::registry::FrontendRuntimeId(1),
             );
             assert_eq!(
@@ -2142,7 +2146,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             );
         }
         crate::registry::FrontendLnbRelationTxn::release(
-            service.registry_mut(),
+            &mut service,
             crate::registry::FrontendRuntimeId(2),
         );
         assert_eq!(
@@ -3002,7 +3006,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .unwrap();
                 if assignment_first {
                     FrontendLnbRelationTxn::release(
-                        runtime.lock().unwrap().registry_mut(),
+                        &mut runtime.lock().unwrap(),
                         crate::registry::FrontendRuntimeId(1),
                     );
                 }
@@ -3017,7 +3021,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 );
                 if !assignment_first {
                     FrontendLnbRelationTxn::release(
-                        runtime.lock().unwrap().registry_mut(),
+                        &mut runtime.lock().unwrap(),
                         crate::registry::FrontendRuntimeId(1),
                     );
                 }

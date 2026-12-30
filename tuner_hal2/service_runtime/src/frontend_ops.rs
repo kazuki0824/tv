@@ -1294,7 +1294,7 @@ pub fn set_frontend_lnb_object_use_case(
                 "frontend object changed runtime id before LNB assignment",
             ));
         }
-        crate::registry::FrontendLnbRelationTxn::commit(guard.registry_mut(), frontend_id, lnb_id)
+        crate::registry::FrontendLnbRelationTxn::commit(&mut guard, frontend_id, lnb_id)
     })
 }
 
@@ -2710,8 +2710,8 @@ mod fixed_power_begin_tests {
             voltage: LnbVoltage::Voltage15V,
             ..LnbElectricalState::safe()
         };
+        crate::registry::FrontendLnbRelationTxn::commit(&mut service, frontend, own).unwrap();
         let registry = service.registry_mut_for_test();
-        crate::registry::FrontendLnbRelationTxn::commit(registry, frontend, own).unwrap();
         let peer_demand = registry
             .prepare_public_lnb_voltage_apply(peer, target)
             .unwrap();
@@ -2740,7 +2740,7 @@ mod fixed_power_begin_tests {
             .registry_mut_for_test()
             .prepare_public_lnb_voltage_apply(peer, target)
             .unwrap();
-        crate::registry::FrontendLnbRelationTxn::release(service.registry_mut(), frontend);
+        crate::registry::FrontendLnbRelationTxn::release(&mut service, frontend);
         let registry = service.registry_mut_for_test();
         assert_eq!(registry.selected_lnb_for_frontend(frontend), None);
         assert_eq!(registry.lnb_registry().rail_reference_count(own), Some(0));

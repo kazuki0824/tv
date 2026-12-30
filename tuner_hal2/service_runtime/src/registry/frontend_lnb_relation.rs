@@ -1,4 +1,5 @@
-use super::{FrontendRuntimeId, LnbRuntimeId, RuntimeRegistry};
+use super::{FrontendRuntimeId, LnbRuntimeId};
+use crate::boot::TunerServiceRuntime;
 use maleicacid_tuner_hal2_common::{
     HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind,
 };
@@ -32,10 +33,11 @@ impl FrontendLnbRelationTxn {
     }
 
     pub(crate) fn commit(
-        registry: &mut RuntimeRegistry,
+        service: &mut TunerServiceRuntime,
         frontend_id: FrontendRuntimeId,
         lnb_id: LnbRuntimeId,
     ) -> Result<(), HalError> {
+        let registry = service.registry();
         if !registry.frontends.contains_key(&frontend_id) {
             return Err(HalError::invalid_argument(
                 HalInvalidArgumentKind::NumericRange,
@@ -75,7 +77,8 @@ impl FrontendLnbRelationTxn {
                 "LNB transaction failed",
             )
         })?;
-        registry
+        service
+            .registry_mut()
             .lnb_registry
             .frontend_lnb_relation
             .assignment_leases
@@ -83,8 +86,9 @@ impl FrontendLnbRelationTxn {
         Ok(())
     }
 
-    pub(crate) fn release(registry: &mut RuntimeRegistry, frontend_id: FrontendRuntimeId) {
-        registry
+    pub(crate) fn release(service: &mut TunerServiceRuntime, frontend_id: FrontendRuntimeId) {
+        service
+            .registry_mut()
             .lnb_registry
             .frontend_lnb_relation
             .assignment_leases

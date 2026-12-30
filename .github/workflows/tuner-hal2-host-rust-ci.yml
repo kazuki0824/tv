@@ -7,6 +7,8 @@ on:
       - "tuner_hal2/**/Cargo.toml"
       - "tuner_hal2/host_ci/Cargo.lock"
       - "tuner_hal2/host_ci/rust-toolchain.toml"
+      - "tuner_hal2/host_ci/service_runtime/check_*.py"
+      - "tuner_hal2/DESIGN_JA.md"
       - ".github/workflows/tuner-hal2-host-rust-ci.yml"
   push:
     branches: [main]
@@ -15,6 +17,8 @@ on:
       - "tuner_hal2/**/Cargo.toml"
       - "tuner_hal2/host_ci/Cargo.lock"
       - "tuner_hal2/host_ci/rust-toolchain.toml"
+      - "tuner_hal2/host_ci/service_runtime/check_*.py"
+      - "tuner_hal2/DESIGN_JA.md"
       - ".github/workflows/tuner-hal2-host-rust-ci.yml"
 
 permissions:

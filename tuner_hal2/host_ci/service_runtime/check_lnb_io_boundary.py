@@ -113,7 +113,7 @@ class LnbIoBoundaryTest(unittest.TestCase):
                 {symbol for _, _, symbol in find_assignment_violations(root)},
                 {"assignment_leases", "commit_lnb_assignment", "release_lnb_assignment"},
             )
-            caller.write_text("FrontendLnbRelationTxn::release(registry, id);", encoding="utf-8")
+            caller.write_text("FrontendLnbRelationTxn::release(&mut service, id);", encoding="utf-8")
             self.assertEqual(find_assignment_violations(root), [])
 
 
