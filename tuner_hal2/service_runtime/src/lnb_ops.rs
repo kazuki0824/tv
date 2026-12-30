@@ -2344,40 +2344,12 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         .unwrap()
                         .frontend_control_fd();
                     use maleicacid_tuner_hal2_common::FrontendDevicePath;
-                    use maleicacid_tuner_hal2_device::{
-                        FrontendBackendSession, FrontendLiveReaderDescriptor,
-                    };
                     let binding = guard.registry().frontend(frontend).unwrap();
                     let backend = binding.backend;
                     let control_path = FrontendDevicePath::new(binding.device_path.clone());
                     drop(guard);
-                    let session = FrontendBackendSession::open_session_for_test(
-                        backend,
-                        &fd,
-                        std::fs::File::open(if backend == FrontendBackendKind::LinuxDvb {
-                            control_path.as_path()
-                        } else {
-                            std::path::Path::new("/dev/zero")
-                        })
-                        .unwrap(),
-                    )
-                    .unwrap();
-                    let descriptor = if backend == FrontendBackendKind::LinuxDvb {
-                        FrontendLiveReaderDescriptor::dvb_dvr_device(
-                            peer,
-                            FrontendDevicePath::new(
-                                maleicacid_tuner_hal2_device::dvb::dvr_path_for_frontend_path(
-                                    control_path.as_path(),
-                                )
-                                .unwrap(),
-                            ),
-                        )
-                    } else {
-                        FrontendLiveReaderDescriptor::px4_from_control_fd(peer, control_path)
-                    };
-                    let mut reader = session.open_live_reader(&descriptor).unwrap();
-                    session.close().unwrap();
-                    assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 1);
+                    let reader =
+                        open_reader_and_close_session_for_test(&fd, backend, control_path, peer);
                     guard = runtime.lock().unwrap();
                     assert!(guard
                         .lnb_mutation_context()
@@ -2790,7 +2762,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         Box<dyn std::io::Read + Send>,
     ) {
         use maleicacid_tuner_hal2_common::FrontendDevicePath;
-        use maleicacid_tuner_hal2_device::{FrontendBackendSession, FrontendLiveReaderDescriptor};
 
         let active_id = FrontendRuntimeId(active_frontend);
         let active_fd = service
@@ -2801,9 +2772,28 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let binding = service.registry().frontend(active_id).unwrap();
         let backend = binding.backend;
         let control_path = FrontendDevicePath::new(binding.device_path.clone());
+        let reader = open_reader_and_close_session_for_test(
+            &active_fd,
+            backend,
+            control_path,
+            active_frontend,
+        );
+        (active_fd, reader)
+    }
+
+    #[cfg(feature = "test-px4-session")]
+    fn open_reader_and_close_session_for_test(
+        active_fd: &maleicacid_tuner_hal2_device::FrontendControlFd,
+        backend: FrontendBackendKind,
+        control_path: maleicacid_tuner_hal2_common::FrontendDevicePath,
+        active_frontend: i32,
+    ) -> Box<dyn std::io::Read + Send> {
+        use maleicacid_tuner_hal2_common::FrontendDevicePath;
+        use maleicacid_tuner_hal2_device::{FrontendBackendSession, FrontendLiveReaderDescriptor};
+
         let session = FrontendBackendSession::open_session_for_test(
             backend,
-            &active_fd,
+            active_fd,
             std::fs::File::open(if backend == FrontendBackendKind::LinuxDvb {
                 control_path.as_path()
             } else {
@@ -2829,7 +2819,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let mut reader = session.open_live_reader(&descriptor).unwrap();
         session.close().unwrap();
         assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 1);
-        (active_fd, reader)
+        reader
     }
 
     #[cfg(feature = "test-px4-session")]
