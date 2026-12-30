@@ -320,9 +320,16 @@ pub enum FilterCallbackDeferError {
 }
 
 impl FilterCallbackDeferError {
-    pub fn into_hal_error(self) -> HalError {
+    /// 同一serviceの生成票しか受け取らないAIDL配送経路専用。
+    /// 発行元不一致は通常の保留失敗でなく内部不変条件違反として報告する。
+    /// 複数serviceを扱う呼出し元はForeignOwnerの票を発行元へ返すこと。
+    pub fn into_issuer_failure(self) -> HalError {
         match self {
-            Self::ForeignOwner { error, .. } | Self::Failed(error) => error,
+            Self::ForeignOwner { .. } => HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "同一service内のcallback保留移管で発行元が一致しません",
+            ),
+            Self::Failed(error) => error,
         }
     }
 }

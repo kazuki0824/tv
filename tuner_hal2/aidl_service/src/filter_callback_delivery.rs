@@ -435,7 +435,7 @@ fn plan_current_callback_batch(
     if matches!(plan, FilterCallbackDispatchPlan::Deferred) {
         for event in batch.drain(..) {
             service.defer_filter_callback_snapshot(event).map_err(
-                maleicacid_tuner_hal2_service_runtime::FilterCallbackDeferError::into_hal_error,
+                maleicacid_tuner_hal2_service_runtime::FilterCallbackDeferError::into_issuer_failure,
             )?;
         }
         drop(service);
