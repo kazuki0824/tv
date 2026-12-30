@@ -3868,14 +3868,11 @@ mod frontend_root_reopen_tests {
             let peer = LnbRuntimeId(10002);
             service.set_frontend_lnb(frontend.0, lnb.0).unwrap();
             let entry = crate::tests::open_lnb(&mut service, lnb.0);
-            let prepared = service
-                .lnb_control_txn()
-                .prepare_voltage(peer.0, LnbVoltageRequest::Voltage15V)
-                .unwrap();
-            service
-                .lnb_control_txn()
-                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            crate::tests::apply_public_voltage_for_test(
+                &mut service,
+                peer.0,
+                LnbVoltageRequest::Voltage15V,
+            );
             let runtime = Arc::new(Mutex::new(service));
             let successor = Arc::clone(&runtime);
             crate::registry::AFTER_LNB_PHYSICAL_IO.with(|slot| {
@@ -4552,7 +4549,6 @@ mod frontend_root_reopen_tests {
         peer: crate::registry::LnbRuntimeId,
     ) {
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
 
         let callback = service.record_callback_artifact_after_owner_ready_use_case(
             AidlObjectKind::Lnb,
@@ -4564,14 +4560,7 @@ mod frontend_root_reopen_tests {
         service
             .finish_callback_registration_after_artifact_result_use_case(callback, None)
             .unwrap();
-        let prepared = service
-            .lnb_control_txn()
-            .prepare_voltage(peer.0, LnbVoltageRequest::Voltage15V)
-            .unwrap();
-        service
-            .lnb_control_txn()
-            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-            .unwrap();
+        crate::tests::apply_public_voltage_for_test(service, peer.0, LnbVoltageRequest::Voltage15V);
     }
 
     #[test]
@@ -5079,14 +5068,11 @@ mod frontend_root_reopen_tests {
                 if id == first && !first_public_demand {
                     continue;
                 }
-                let prepared = service
-                    .lnb_control_txn()
-                    .prepare_voltage(id.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    id.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
             }
             service
                 .registry_mut_for_test()
@@ -5202,14 +5188,11 @@ mod frontend_root_reopen_tests {
                 crate::tests::open_lnb(&mut service, lnb_id.0)
             };
             if prior_public_with_fixed {
-                let prepared = service
-                    .lnb_control_txn()
-                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    lnb_id.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
                 service
                     .registry_mut_for_test()
                     .retain_frontend_fixed_power_lease(
@@ -5761,14 +5744,11 @@ mod frontend_root_reopen_tests {
                 .open_frontend_root_object_for_id(1, open_method())
                 .unwrap();
             let lnb_object = crate::tests::open_lnb(&mut service, lnb_id.0);
-            let prepared = service
-                .lnb_control_txn()
-                .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
-                .unwrap();
-            service
-                .lnb_control_txn()
-                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            crate::tests::apply_public_voltage_for_test(
+                &mut service,
+                lnb_id.0,
+                LnbVoltageRequest::Voltage15V,
+            );
             let authority = service
                 .registry()
                 .lnb_physical_io_authority(lnb_id)
@@ -6013,14 +5993,11 @@ mod frontend_root_reopen_tests {
                 });
                 let lnb_objects = lnbs.map(|id| crate::tests::open_lnb(&mut service, id.0));
                 for id in lnbs {
-                    let prepared = service
-                        .lnb_control_txn()
-                        .prepare_voltage(id.0, LnbVoltageRequest::Voltage15V)
-                        .unwrap();
-                    service
-                        .lnb_control_txn()
-                        .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
+                    crate::tests::apply_public_voltage_for_test(
+                        &mut service,
+                        id.0,
+                        LnbVoltageRequest::Voltage15V,
+                    );
                 }
                 let runtime = Arc::new(Mutex::new(service));
                 for object in &lnb_objects {
@@ -6164,14 +6141,11 @@ mod frontend_root_reopen_tests {
                         .backend_committed_state(),
                     LnbElectricalState::safe()
                 );
-                let prepared = guard
-                    .lnb_control_txn()
-                    .prepare_voltage(third.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                guard
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut guard,
+                    third.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
                 assert_eq!(
                     guard
                         .registry()
@@ -6464,7 +6438,7 @@ mod frontend_root_reopen_tests {
         use crate::tests::start_frontend_worker_fixture;
         use maleicacid_tuner_hal2_device::{FrontendWorkerCancelReason, FrontendWorkerKind};
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbElectricalState, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::{LnbElectricalState, LnbVoltage};
         use std::sync::{mpsc, Mutex};
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
@@ -6475,14 +6449,11 @@ mod frontend_root_reopen_tests {
             let peer = FrontendRuntimeId(2);
             let mut service = runtime_with_lnb(profile);
             register_independent_frontend_with_lnb(&mut service, peer.0, profile, "test-lnb", None);
-            let prepared = service
-                .lnb_control_txn()
-                .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
-                .unwrap();
-            service
-                .lnb_control_txn()
-                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            crate::tests::apply_public_voltage_for_test(
+                &mut service,
+                a.0,
+                LnbVoltageRequest::Voltage15V,
+            );
             crate::tests::acquire_probe_fixed_15v(&mut service, peer, b);
             let target = LnbElectricalState {
                 voltage: LnbVoltage::Voltage15V,
@@ -6729,14 +6700,11 @@ mod frontend_root_reopen_tests {
                 .unwrap();
             for id in [10001, 10002] {
                 crate::tests::open_lnb(&mut service, id);
-                let prepared = service
-                    .lnb_control_txn()
-                    .prepare_voltage(id, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    id,
+                    LnbVoltageRequest::Voltage15V,
+                );
             }
             let runtime = Arc::new(Mutex::new(service));
             let check = || {
@@ -6827,16 +6795,6 @@ mod frontend_root_reopen_tests {
                             .unwrap();
                         let lnb_objects =
                             [10001, 10002].map(|id| crate::tests::open_lnb(&mut service, id));
-                        let apply = |service: &mut TunerServiceRuntime, id, voltage| {
-                            let prepared = service
-                                .lnb_control_txn()
-                                .prepare_voltage(id, voltage)
-                                .unwrap();
-                            service
-                                .lnb_control_txn()
-                                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                                .unwrap();
-                        };
                         let close = |service: &mut TunerServiceRuntime, index: usize| {
                             let object = &lnb_objects[index];
                             let mut attempt = close_object_use_case(
@@ -6870,7 +6828,7 @@ mod frontend_root_reopen_tests {
                                 .unwrap();
                             finish_simulated_close(service, attempt.completion, Ok(())).unwrap();
                         };
-                        apply(&mut service, 10002, initial);
+                        crate::tests::apply_public_voltage_for_test(&mut service, 10002, initial);
                         match operation {
                             1 | 2 => {
                                 let result = if operation == 1 {
@@ -6886,7 +6844,11 @@ mod frontend_root_reopen_tests {
                                 assert!(matches!(result, Err(HalError::Unsupported(_))));
                             }
                             3 => {
-                                apply(&mut service, 10001, initial);
+                                crate::tests::apply_public_voltage_for_test(
+                                    &mut service,
+                                    10001,
+                                    initial,
+                                );
                                 close(&mut service, 0);
                             }
                             _ => {}
@@ -6919,11 +6881,19 @@ mod frontend_root_reopen_tests {
                                 close(&mut guard, 1);
                                 crate::tests::open_lnb(&mut guard, 10002);
                             } else {
-                                apply(&mut guard, 10002, LnbVoltageRequest::None);
+                                crate::tests::apply_public_voltage_for_test(
+                                    &mut guard,
+                                    10002,
+                                    LnbVoltageRequest::None,
+                                );
                             }
                         }
                         assert_voltage(ObjectFrontendStatusValue::LnbVoltageNone);
-                        apply(&mut shared.lock().unwrap(), 10002, next);
+                        crate::tests::apply_public_voltage_for_test(
+                            &mut shared.lock().unwrap(),
+                            10002,
+                            next,
+                        );
                         assert_voltage(if same_rail {
                             next_status.clone()
                         } else {
@@ -7099,17 +7069,7 @@ mod frontend_root_reopen_tests {
 
                         let object = crate::tests::open_lnb(&mut service, a.0);
                         let peer = crate::tests::open_lnb(&mut service, b.0);
-                        let apply = |service: &mut TunerServiceRuntime, id, voltage| {
-                            let prepared = service
-                                .lnb_control_txn()
-                                .prepare_voltage(id, voltage)
-                                .unwrap();
-                            service
-                                .lnb_control_txn()
-                                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                                .unwrap();
-                        };
-                        apply(&mut service, b.0, initial);
+                        crate::tests::apply_public_voltage_for_test(&mut service, b.0, initial);
                         if let Some(position) = operation {
                             let result = if position {
                                 service.lnb_control_txn().prepare_satellite_position(
@@ -7167,7 +7127,11 @@ mod frontend_root_reopen_tests {
                                 let new_peer = crate::tests::open_lnb(&mut guard, b.0);
                                 assert_ne!(new_peer.object_id(), peer.object_id());
                             } else {
-                                apply(&mut guard, b.0, LnbVoltageRequest::None);
+                                crate::tests::apply_public_voltage_for_test(
+                                    &mut guard,
+                                    b.0,
+                                    LnbVoltageRequest::None,
+                                );
                             }
                         }
                         drop_at(true);
@@ -7296,14 +7260,11 @@ mod frontend_root_reopen_tests {
                     .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
                     .is_err());
                 assert!(guard.registry_mut_for_test().reopen_lnb(a).is_err());
-                let prepared = guard
-                    .lnb_control_txn()
-                    .prepare_voltage(b.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                guard
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut guard,
+                    b.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
                 assert_eq!(
                     guard
                         .registry()

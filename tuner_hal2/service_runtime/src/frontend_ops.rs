@@ -1605,14 +1605,7 @@ mod fixed_power_begin_tests {
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let object = open_frontend(&mut service, frontend_id);
-            let prepared = service
-                .lnb_control_txn()
-                .prepare_voltage(lnb_id.0, request)
-                .unwrap();
-            service
-                .lnb_control_txn()
-                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            crate::tests::apply_public_voltage_for_test(&mut service, lnb_id.0, request);
             let runtime = Arc::new(Mutex::new(service));
             let preparation = FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
                 &runtime,
@@ -1726,14 +1719,11 @@ mod fixed_power_begin_tests {
                 assert_eq!(snapshot(&guard, a), before_a);
                 assert_eq!(snapshot(&guard, b), before_b);
                 if prior_drop {
-                    let apply = guard
-                        .lnb_control_txn()
-                        .prepare_voltage(b.0, LnbVoltageRequest::Voltage15V)
-                        .unwrap();
-                    guard
-                        .lnb_control_txn()
-                        .finish(apply.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
+                    crate::tests::apply_public_voltage_for_test(
+                        &mut guard,
+                        b.0,
+                        LnbVoltageRequest::Voltage15V,
+                    );
                     assert_eq!(
                         guard.registry().lnb_committed_rail_voltage(b),
                         Some(LnbVoltage::Voltage15V)
@@ -2013,14 +2003,11 @@ mod fixed_power_begin_tests {
                     for foreign_same_generation in [false, true] {
                         let (mut target, _) = fixed_power_reentry_fixture(profile, false);
                         if public_voltage {
-                            let voltage = target
-                                .lnb_control_txn()
-                                .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
-                                .unwrap();
-                            target
-                                .lnb_control_txn()
-                                .finish(voltage.complete_for_test(LnbBackendApplyOutcome::Applied))
-                                .unwrap();
+                            crate::tests::apply_public_voltage_for_test(
+                                &mut target,
+                                lnb_id.0,
+                                LnbVoltageRequest::Voltage15V,
+                            );
                         }
                         let generation = {
                             let mut txn = target.frontend_txn();
@@ -2960,14 +2947,11 @@ mod fixed_power_begin_tests {
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let other_id = LnbRuntimeId(10002);
-            let prepared = service
-                .lnb_control_txn()
-                .prepare_voltage(other_id.0, LnbVoltageRequest::Voltage15V)
-                .unwrap();
-            service
-                .lnb_control_txn()
-                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            crate::tests::apply_public_voltage_for_test(
+                &mut service,
+                other_id.0,
+                LnbVoltageRequest::Voltage15V,
+            );
             // 他方のOFFとcloseは現役固定給電を解除できない。
             assert!(service
                 .lnb_control_txn()
@@ -2996,14 +2980,11 @@ mod fixed_power_begin_tests {
                         .finish_lnb_close(other_id, prepared, LnbBackendApplyOutcome::Applied)
                         .unwrap();
                 } else {
-                    let prepared = guard
-                        .lnb_control_txn()
-                        .prepare_voltage(other_id.0, LnbVoltageRequest::None)
-                        .unwrap();
-                    guard
-                        .lnb_control_txn()
-                        .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
+                    crate::tests::apply_public_voltage_for_test(
+                        &mut guard,
+                        other_id.0,
+                        LnbVoltageRequest::None,
+                    );
                 }
                 let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
                 // 論理解放で制御候補だけ失効。物理証跡の15Vは保持するので再入の対照は残る。

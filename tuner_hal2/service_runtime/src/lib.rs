@@ -264,6 +264,25 @@ mod tests {
         generation
     }
 
+    // 実I/Oを行わず公開電圧の確定需要を用意する試験専用手順。
+    pub(crate) fn apply_public_voltage_for_test(
+        service: &mut TunerServiceRuntime,
+        lnb_id: i32,
+        voltage: maleicacid_tuner_hal2_domain_request::LnbVoltageRequest,
+    ) {
+        let prepared = service
+            .lnb_control_txn()
+            .prepare_voltage(lnb_id, voltage)
+            .unwrap();
+        service
+            .lnb_control_txn()
+            .finish(
+                prepared
+                    .complete_for_test(maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Applied),
+            )
+            .unwrap();
+    }
+
     fn test_descrambler_pid(pid: u16) -> DescramblerPid {
         DescramblerPidClaim::from_demux_input(pid)
             .expect("test PID must be valid")
@@ -1758,14 +1777,11 @@ mod tests {
 
                     if profile == LnbRegistryProfile::EarthPt1FixedLnb {
                         // 異なる電圧要求を受理してから固定給電、および逆順を比較する。
-                        let voltage = service
-                            .lnb_control_txn()
-                            .prepare_voltage(lnb[a].0, LnbVoltageRequest::Voltage11V)
-                            .unwrap();
-                        service
-                            .lnb_control_txn()
-                            .finish(voltage.complete_for_test(LnbBackendApplyOutcome::Applied))
-                            .unwrap();
+                        crate::tests::apply_public_voltage_for_test(
+                            &mut service,
+                            lnb[a].0,
+                            LnbVoltageRequest::Voltage11V,
+                        );
                         let fixed = service
                             .registry_mut_for_test()
                             .retain_frontend_fixed_power_lease(frontends[b], lnb[b]);
@@ -1801,14 +1817,11 @@ mod tests {
 
                     // 同じ電圧を両端子が要求しても、物理制御先は常に同じになる。
                     for i in [a, b] {
-                        let prepared = service
-                            .lnb_control_txn()
-                            .prepare_voltage(lnb[i].0, LnbVoltageRequest::Voltage15V)
-                            .unwrap();
-                        service
-                            .lnb_control_txn()
-                            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                            .unwrap();
+                        crate::tests::apply_public_voltage_for_test(
+                            &mut service,
+                            lnb[i].0,
+                            LnbVoltageRequest::Voltage15V,
+                        );
                     }
                     let off = service
                         .lnb_control_txn()
@@ -1823,14 +1836,11 @@ mod tests {
                             service.registry().lnb_committed_rail_voltage(lnb[b]),
                             Some(LnbVoltage::Voltage15V)
                         );
-                        let restore = service
-                            .lnb_control_txn()
-                            .prepare_voltage(lnb[a].0, LnbVoltageRequest::Voltage15V)
-                            .unwrap();
-                        service
-                            .lnb_control_txn()
-                            .finish(restore.complete_for_test(LnbBackendApplyOutcome::Applied))
-                            .unwrap();
+                        crate::tests::apply_public_voltage_for_test(
+                            &mut service,
+                            lnb[a].0,
+                            LnbVoltageRequest::Voltage15V,
+                        );
                     } else {
                         for i in [a, b] {
                             assert_eq!(
@@ -1891,7 +1901,6 @@ mod tests {
     fn probe_shared_control_node_requires_matching_rail_keys() {
         use crate::diagnostics::StartupDiagnosticRecord;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
         for (backend, profile, ids, device_path) in [
             (
                 FrontendBackendKind::LinuxDvb,
@@ -1971,14 +1980,11 @@ mod tests {
                             ids[a]
                         );
                         if profile == LnbRegistryProfile::EarthPt1FixedLnb {
-                            let voltage = service
-                                .lnb_control_txn()
-                                .prepare_voltage(lnb.0, LnbVoltageRequest::Voltage11V)
-                                .unwrap();
-                            service
-                                .lnb_control_txn()
-                                .finish(voltage.complete_for_test(LnbBackendApplyOutcome::Applied))
-                                .unwrap();
+                            crate::tests::apply_public_voltage_for_test(
+                                &mut service,
+                                lnb.0,
+                                LnbVoltageRequest::Voltage11V,
+                            );
                             assert!(service
                                 .registry_mut_for_test()
                                 .retain_frontend_fixed_power_lease(FrontendRuntimeId(ids[b]), peer)
@@ -2070,7 +2076,6 @@ mod tests {
     fn probe_powered_endpoint_must_match_backend_system_and_topology() {
         use crate::diagnostics::StartupDiagnosticRecord;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
         for (backend, profile, id, path_name) in [
             (
                 FrontendBackendKind::LinuxDvb,
@@ -2203,22 +2208,16 @@ mod tests {
                             FrontendRuntimeId(id)
                         );
                         if profile == LnbRegistryProfile::EarthPt1FixedLnb {
-                            let voltage = service
-                                .lnb_control_txn()
-                                .prepare_voltage(lnb.0, LnbVoltageRequest::Voltage11V)
-                                .unwrap();
-                            service
-                                .lnb_control_txn()
-                                .finish(voltage.complete_for_test(LnbBackendApplyOutcome::Applied))
-                                .unwrap();
-                            let voltage = service
-                                .lnb_control_txn()
-                                .prepare_voltage(lnb.0, LnbVoltageRequest::Voltage15V)
-                                .unwrap();
-                            service
-                                .lnb_control_txn()
-                                .finish(voltage.complete_for_test(LnbBackendApplyOutcome::Applied))
-                                .unwrap();
+                            crate::tests::apply_public_voltage_for_test(
+                                &mut service,
+                                lnb.0,
+                                LnbVoltageRequest::Voltage11V,
+                            );
+                            crate::tests::apply_public_voltage_for_test(
+                                &mut service,
+                                lnb.0,
+                                LnbVoltageRequest::Voltage15V,
+                            );
                         }
                         acquire_probe_fixed_15v(&mut service, FrontendRuntimeId(id), lnb);
                     }

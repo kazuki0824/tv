@@ -557,14 +557,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let mut service = shared_power_profile_runtime(profile);
                 let lnb_id = LnbRuntimeId(10001);
                 let frontend_id = FrontendRuntimeId(1);
-                let peer_power = service
-                    .lnb_control_txn()
-                    .prepare_voltage(10002, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(peer_power.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    10002,
+                    LnbVoltageRequest::Voltage15V,
+                );
                 if initially_closed {
                     let prepared = service
                         .lnb_mutation_context()
@@ -724,7 +721,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         use maleicacid_tuner_hal2_domain_request::{
             LnbSetSatellitePositionRequest, LnbToneRequest,
         };
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
         for (profile, requested, voltage) in [
             (
                 LnbRegistryProfile::Px4Device15VOnly,
@@ -738,14 +735,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             ),
         ] {
             let mut service = shared_power_profile_runtime(profile);
-            let ticket = service
-                .lnb_control_txn()
-                .prepare_voltage(10002, requested)
-                .unwrap();
-            service
-                .lnb_control_txn()
-                .finish(ticket.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            crate::tests::apply_public_voltage_for_test(&mut service, 10002, requested);
             assert!(matches!(
                 service.apply_lnb_tone(10001, LnbToneRequest::None),
                 Err(HalError::Unsupported(_))
@@ -1373,14 +1363,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .open_lnb_for_public_id(lnb_id.0)
                     .unwrap();
                 if prior_public_with_fixed {
-                    let prepared = service
-                        .lnb_control_txn()
-                        .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
-                        .unwrap();
-                    service
-                        .lnb_control_txn()
-                        .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
+                    crate::tests::apply_public_voltage_for_test(
+                        &mut service,
+                        lnb_id.0,
+                        LnbVoltageRequest::Voltage15V,
+                    );
                     service
                         .registry_mut_for_test()
                         .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
@@ -1474,14 +1461,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let lnb_id = LnbRuntimeId(10001);
         let other_lnb = LnbRuntimeId(10002);
         let mut service = shared_power_profile_runtime(LnbRegistryProfile::Px4Device15VOnly);
-        let prepared = service
-            .lnb_control_txn()
-            .prepare_voltage(other_lnb.0, LnbVoltageRequest::Voltage15V)
-            .unwrap();
-        service
-            .lnb_control_txn()
-            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-            .unwrap();
+        crate::tests::apply_public_voltage_for_test(
+            &mut service,
+            other_lnb.0,
+            LnbVoltageRequest::Voltage15V,
+        );
         assert!(service
             .apply_lnb_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
             .is_err());
@@ -1497,14 +1481,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .lnb_mutation_context()
             .prepare_lnb_lifecycle_close(lnb_id, reason)
             .is_err());
-        let prepared = service
-            .lnb_control_txn()
-            .prepare_voltage(other_lnb.0, LnbVoltageRequest::None)
-            .unwrap();
-        service
-            .lnb_control_txn()
-            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-            .unwrap();
+        crate::tests::apply_public_voltage_for_test(
+            &mut service,
+            other_lnb.0,
+            LnbVoltageRequest::None,
+        );
         service
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), other_lnb)
@@ -1583,14 +1564,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             if public_before_fixed {
-                let prepared = runtime
-                    .lnb_control_txn()
-                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                runtime
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut runtime,
+                    lnb_id.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
             }
             runtime
                 .registry_mut_for_test()
@@ -1607,14 +1585,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             if !public_before_fixed {
                 // 同じ15Vが適用済みでも、明示的な公開要求は固定給電と独立に確定する。
                 assert!(!runtime.registry().rail_has_public_voltage_demand(lnb_id));
-                let prepared = runtime
-                    .lnb_control_txn()
-                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                runtime
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut runtime,
+                    lnb_id.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
             }
             // 固定給電中は公開0Vを拒否し、明示済みの15V要求を失わない。
             assert!(runtime
@@ -1655,14 +1630,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 LnbVoltage::Voltage15V
             );
 
-            let prepared = guard
-                .lnb_control_txn()
-                .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
-                .unwrap();
-            guard
-                .lnb_control_txn()
-                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            crate::tests::apply_public_voltage_for_test(
+                &mut guard,
+                lnb_id.0,
+                LnbVoltageRequest::None,
+            );
             assert!(!guard.registry().rail_has_public_voltage_demand(lnb_id));
             assert_eq!(
                 guard
@@ -1673,14 +1645,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 LnbElectricalState::safe()
             );
 
-            let prepared = guard
-                .lnb_control_txn()
-                .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
-                .unwrap();
-            guard
-                .lnb_control_txn()
-                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            crate::tests::apply_public_voltage_for_test(
+                &mut guard,
+                lnb_id.0,
+                LnbVoltageRequest::Voltage15V,
+            );
             let rejected_close = guard
                 .registry_mut_for_test()
                 .prepare_lnb_close(
@@ -1799,14 +1768,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             );
             let original = LnbRuntimeId(10001);
             let other_lnb = LnbRuntimeId(10002);
-            let prepared = service
-                .lnb_control_txn()
-                .prepare_voltage(other_lnb.0, LnbVoltageRequest::Voltage11V)
-                .unwrap();
-            service
-                .lnb_control_txn()
-                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            crate::tests::apply_public_voltage_for_test(
+                &mut service,
+                other_lnb.0,
+                LnbVoltageRequest::Voltage11V,
+            );
             let retain = service
                 .registry_mut_for_test()
                 .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), original);
@@ -1828,14 +1794,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .public_voltage_demand(),
                 Some(LnbVoltage::Voltage11V)
             );
-            let prepared = service
-                .lnb_control_txn()
-                .prepare_voltage(other_lnb.0, LnbVoltageRequest::None)
-                .unwrap();
-            service
-                .lnb_control_txn()
-                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                .unwrap();
+            crate::tests::apply_public_voltage_for_test(
+                &mut service,
+                other_lnb.0,
+                LnbVoltageRequest::None,
+            );
             service
                 .registry_mut_for_test()
                 .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), original)
@@ -2329,14 +2292,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let a = LnbRuntimeId(10001);
                 let b = LnbRuntimeId(10000 + peer);
                 let frontend = FrontendRuntimeId(peer);
-                let on = service
-                    .lnb_control_txn()
-                    .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    a.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
                 if cleanup == Some(true) {
                     crate::tests::acquire_probe_fixed_15v(&mut service, frontend, b);
                 }
@@ -2919,20 +2879,16 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         Option<[maleicacid_tuner_hal2_device::dvb::DvbTestAdapter; 3]>,
     ) {
         use crate::frontend_ops::FrontendTuneScanTxn;
-        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
         use std::sync::{Arc, Mutex};
 
         let (mut service, adapters) = distinct_nodes_on_shared_rail_with_readers(profile);
         let a = LnbRuntimeId(10001);
         let b = LnbRuntimeId(10002);
-        let public = service
-            .lnb_control_txn()
-            .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
-            .unwrap();
-        service
-            .lnb_control_txn()
-            .finish(public.complete_for_test(LnbBackendApplyOutcome::Applied))
-            .unwrap();
+        crate::tests::apply_public_voltage_for_test(
+            &mut service,
+            a.0,
+            LnbVoltageRequest::Voltage15V,
+        );
         let frontend = FrontendRuntimeId(2);
         crate::tests::acquire_probe_fixed_15v(&mut service, frontend, b);
         let (active_fd, reader) = retain_reader_after_session_close(&service, active_frontend);
@@ -3106,14 +3062,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let b = LnbRuntimeId(10002);
                 let fixed_frontend = FrontendRuntimeId(2);
                 service.set_frontend_lnb(1, a.0).unwrap();
-                let prepared = service
-                    .lnb_control_txn()
-                    .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    a.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
                 crate::tests::acquire_probe_fixed_15v(&mut service, fixed_frontend, b);
                 let runtime = Arc::new(Mutex::new(service));
                 let authority = super::lnb_io_authority_for_runtime_id(&runtime, a).unwrap();
@@ -3280,14 +3233,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         for (first_id, last_id) in [(10001, 10002), (10002, 10001)] {
             let mut service = shared_power_profile_runtime(LnbRegistryProfile::EarthPt1FixedLnb);
             for id in [10001, 10002] {
-                let prepared = service
-                    .lnb_control_txn()
-                    .prepare_voltage(id, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    id,
+                    LnbVoltageRequest::Voltage15V,
+                );
             }
             assert!(service
                 .lnb_control_txn()
@@ -3399,7 +3349,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     fn public_power_demand_is_scoped_to_the_existing_physical_rail() {
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
         let profile = LnbRegistryProfile::Px4Device15VOnly;
         let mut runtime = shared_power_profile_runtime(profile);
         let frontend = fixture_frontend_on_node(&runtime, 3, Some("/dev/px4video3"));
@@ -3420,14 +3370,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 "another-lnb".into(),
             )
             .unwrap();
-        let prepared = runtime
-            .lnb_control_txn()
-            .prepare_voltage(10002, LnbVoltageRequest::Voltage15V)
-            .unwrap();
-        runtime
-            .lnb_control_txn()
-            .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-            .unwrap();
+        crate::tests::apply_public_voltage_for_test(
+            &mut runtime,
+            10002,
+            LnbVoltageRequest::Voltage15V,
+        );
         assert!(runtime
             .registry()
             .rail_has_public_voltage_demand(LnbRuntimeId(10001)));

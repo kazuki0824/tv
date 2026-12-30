@@ -12178,14 +12178,11 @@ mod scan_contract_tests {
                                 guard.registry().lnb_committed_rail_voltage(public_id),
                                 Some(LnbVoltage::Voltage15V)
                             );
-                            let off = guard
-                                .lnb_control_txn()
-                                .prepare_voltage(public_id.0, LnbVoltageRequest::None)
-                                .unwrap();
-                            guard
-                                .lnb_control_txn()
-                                .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
-                                .unwrap();
+                            crate::tests::apply_public_voltage_for_test(
+                                &mut guard,
+                                public_id.0,
+                                LnbVoltageRequest::None,
+                            );
                             continue;
                         }
                         let deferred_failures =
@@ -12232,7 +12229,7 @@ mod scan_contract_tests {
         };
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState};
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
 
         for profile in [
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -12502,14 +12499,11 @@ mod scan_contract_tests {
                     }
                     if public_voltage && !newer_active {
                         // 公開電圧だけが残るので、後続の0Vの準備と確定も成功する。
-                        let off = guard
-                            .lnb_control_txn()
-                            .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
-                            .unwrap();
-                        guard
-                            .lnb_control_txn()
-                            .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
-                            .unwrap();
+                        crate::tests::apply_public_voltage_for_test(
+                            &mut guard,
+                            lnb_id.0,
+                            LnbVoltageRequest::None,
+                        );
                     }
                 }
             }
@@ -12598,16 +12592,8 @@ mod scan_contract_tests {
         lnb_id: crate::registry::LnbRuntimeId,
     ) {
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
 
-        let off = service
-            .lnb_control_txn()
-            .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
-            .unwrap();
-        service
-            .lnb_control_txn()
-            .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
-            .unwrap();
+        crate::tests::apply_public_voltage_for_test(service, lnb_id.0, LnbVoltageRequest::None);
         crate::tests::acquire_probe_fixed_15v(service, frontend_id, lnb_id);
     }
 
@@ -12619,7 +12605,7 @@ mod scan_contract_tests {
         use maleicacid_tuner_hal2_domain_request::{
             AidlMethodCall, FrontendSettingsRequest, LnbVoltageRequest,
         };
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState};
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
         let request = fixed_power_isdbs_request(Some(0x4010));
@@ -12820,16 +12806,11 @@ mod scan_contract_tests {
                                 );
                                 if old_cleanup == Some(true) && public_voltage {
                                     // 公開要求そのものの解除を妨げる新leaseがない。
-                                    let off = guard
-                                        .lnb_control_txn()
-                                        .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
-                                        .unwrap();
-                                    guard
-                                        .lnb_control_txn()
-                                        .finish(
-                                            off.complete_for_test(LnbBackendApplyOutcome::Applied),
-                                        )
-                                        .unwrap();
+                                    crate::tests::apply_public_voltage_for_test(
+                                        &mut guard,
+                                        lnb_id.0,
+                                        LnbVoltageRequest::None,
+                                    );
                                 }
                             }
                             if old_cleanup.is_none() {
@@ -12861,7 +12842,7 @@ mod scan_contract_tests {
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use crate::{LnbBackendFailureClass, StartupDiagnosticRecord};
         use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, LnbVoltageRequest};
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::{LnbRuntimeState, LnbVoltage};
 
         for profile in [
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -13321,14 +13302,11 @@ mod scan_contract_tests {
                             guard.registry().lnb_committed_rail_voltage(lnb_id),
                             Some(LnbVoltage::Voltage15V)
                         );
-                        let off = guard
-                            .lnb_control_txn()
-                            .prepare_voltage(lnb_id.0, LnbVoltageRequest::None)
-                            .unwrap();
-                        guard
-                            .lnb_control_txn()
-                            .finish(off.complete_for_test(LnbBackendApplyOutcome::Applied))
-                            .unwrap();
+                        crate::tests::apply_public_voltage_for_test(
+                            &mut guard,
+                            lnb_id.0,
+                            LnbVoltageRequest::None,
+                        );
                     } else {
                         drop(guard);
                         // 暗黙再試行は行わないが、明示stopによる既存の回復義務は残す。
@@ -13367,7 +13345,7 @@ mod scan_contract_tests {
         use maleicacid_tuner_hal2_domain_request::{
             AidlApi, AidlMethodCall, FrontendSettingsRequest,
         };
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
 
         for (stopped, voltage) in [
             (false, None),
@@ -13409,14 +13387,11 @@ mod scan_contract_tests {
                     .registry_mut_for_test()
                     .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), lnb_id)
                     .unwrap();
-                let initial = service
-                    .lnb_control_txn()
-                    .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(initial.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    lnb_id.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
             }
             let runtime = Arc::new(Mutex::new(service));
             if let Some(voltage) = voltage {
@@ -13433,14 +13408,7 @@ mod scan_contract_tests {
                         .frontend_fixed_power_lnb(FrontendRuntimeId(1)),
                     None
                 );
-                let apply = guard
-                    .lnb_control_txn()
-                    .prepare_voltage(lnb_id.0, voltage)
-                    .unwrap();
-                guard
-                    .lnb_control_txn()
-                    .finish(apply.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::apply_public_voltage_for_test(&mut guard, lnb_id.0, voltage);
             }
             if stopped {
                 stop_operation_for_test(
