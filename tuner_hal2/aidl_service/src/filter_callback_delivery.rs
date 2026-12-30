@@ -525,9 +525,26 @@ fn fail_before_callback_call(
     pending: &mut VecDeque<FilterEventDeliverySnapshot>,
 ) -> Result<bool, HalError> {
     let begun =
-        TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback failure authority")?
-            .fail_filter_callback_before_call(permit)
-            .map_err(FilterCallbackCompletionRejection::into_issuer_failure)?;
+        TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback failure authority")
+            .and_then(|service| {
+                service
+                    .fail_filter_callback_before_call(permit)
+                    .map_err(FilterCallbackCompletionRejection::into_issuer_failure)
+            });
+    let begun = match begun {
+        Ok(begun) => begun,
+        Err(primary) => {
+            // 開始前失敗の精算自体に失敗した場合も、未記録のruntime障害として扱う。
+            finish_filter_callback_delivery_failure(
+                context,
+                runtime,
+                handle,
+                CallbackDeliveryFailurePhase::RuntimePolicySkip,
+                primary.clone(),
+            )?;
+            return Err(primary);
+        }
+    };
     if begun {
         Ok(false)
     } else {
