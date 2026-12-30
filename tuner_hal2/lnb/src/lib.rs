@@ -14,7 +14,8 @@ pub use lifecycle_txn::{
 };
 pub use rail_registry::{
     FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseIdentity,
-    FixedPowerLeaseRelease, LnbCompletionFailure, LnbRailRegistry, PreparedLnbDiseqcCompletion,
+    FixedPowerLeaseRelease, FixedPowerLeaseRetention, LnbCompletionFailure, LnbRailRegistry,
+    PreparedLnbDiseqcCompletion,
 };
 pub use runtime::{
     LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbRuntime,

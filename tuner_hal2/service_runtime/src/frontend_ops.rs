@@ -22,8 +22,8 @@ use maleicacid_tuner_hal2_domain_request::{
 };
 
 use maleicacid_tuner_hal2_lnb::{
-    FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseIdentity,
-    FixedPowerLeaseRelease,
+    FixedPowerBeginReservation, FixedPowerLeaseIdentity, FixedPowerLeaseRelease,
+    FixedPowerLeaseRetention,
 };
 
 mod fixed_power_release_update;
@@ -627,10 +627,10 @@ impl FrontendTuneScanTxn {
 
     fn rollback_new_fixed_power_lease(
         runtime: &mut TunerServiceRuntime,
-        acquisition: Option<FixedPowerLeaseAcquisition>,
+        acquisition: FixedPowerLeaseRetention,
         primary: HalError,
     ) -> HalError {
-        let Some(acquisition) = acquisition else {
+        let FixedPowerLeaseRetention::New(acquisition) = acquisition else {
             return primary;
         };
         match runtime
@@ -712,7 +712,7 @@ impl FrontendTuneScanTxn {
                 // 継続中の自frontend leaseは他IDからの電圧変更を排除している。
                 // 新規leaseだけは共有レール上の過去の個別状態を再利用しない。
                 // 物理状態が既知のdrop隔離は、未確定の電圧適用とは区別する。
-                let already_applied = (newly_retained.is_none()
+                let already_applied = (!newly_retained.is_new()
                     || !guard.registry().lnb_rail_is_shared(lnb_id))
                     && guard.registry().lnb_committed_rail_voltage(lnb_id)
                         == Some(maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V)
@@ -733,11 +733,11 @@ impl FrontendTuneScanTxn {
                 if guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
                     lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Closed
                 }) {
-                    let reopened = match newly_retained.as_ref() {
-                        Some(acquisition) => guard
+                    let reopened = match &newly_retained {
+                        FixedPowerLeaseRetention::New(acquisition) => guard
                             .registry_mut()
                             .reopen_for_fixed_power_acquisition(acquisition),
-                        None => guard
+                        FixedPowerLeaseRetention::Existing => guard
                             .registry_mut()
                             .reopen_lnb(lnb_id)
                             .map_err(crate::boot::lnb_txn::map_lnb_failure),
@@ -1772,11 +1772,13 @@ mod fixed_power_begin_tests {
                             close.complete_for_test(LnbBackendApplyOutcome::Applied),
                         )
                         .unwrap();
-                    let ticket = service
+                    let maleicacid_tuner_hal2_lnb::FixedPowerLeaseRetention::New(ticket) = service
                         .registry_mut()
                         .retain_frontend_fixed_power_lease(frontend, a)
                         .unwrap()
-                        .unwrap();
+                    else {
+                        panic!("expected new fixed-power lease")
+                    };
                     service
                         .registry_mut()
                         .reopen_for_fixed_power_acquisition(&ticket)
@@ -1919,16 +1921,20 @@ mod fixed_power_begin_tests {
                             .unwrap();
                     }
                 }
-                let first = issuer
+                let maleicacid_tuner_hal2_lnb::FixedPowerLeaseRetention::New(first) = issuer
                     .registry_mut()
                     .retain_frontend_fixed_power_lease(frontend, lnb)
                     .unwrap()
-                    .unwrap();
-                let second = receiver
+                else {
+                    panic!("expected new fixed-power lease")
+                };
+                let maleicacid_tuner_hal2_lnb::FixedPowerLeaseRetention::New(second) = receiver
                     .registry_mut()
                     .retain_frontend_fixed_power_lease(frontend, lnb)
                     .unwrap()
-                    .unwrap();
+                else {
+                    panic!("expected new fixed-power lease")
+                };
                 for (service, ticket) in [(&mut issuer, &first), (&mut receiver, &second)] {
                     service
                         .registry_mut()
@@ -2354,9 +2360,10 @@ mod fixed_power_begin_tests {
                 .unwrap()
                 .generation();
             let registry = service.registry_mut_for_test();
-            registry
+            assert!(registry
                 .retain_frontend_fixed_power_lease(frontend, lnb)
-                .unwrap();
+                .unwrap()
+                .is_new());
             assert_ne!(
                 registry.fixed_power_lease_identity(frontend).unwrap(),
                 current.lease
@@ -3055,9 +3062,10 @@ mod fixed_power_begin_tests {
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let registry = service.registry_mut_for_test();
-            registry
+            assert!(registry
                 .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                .unwrap();
+                .unwrap()
+                .is_new());
             let reservation = registry.reserve_fixed_power_begin(frontend_id).unwrap();
 
             let runtime = Arc::new(Mutex::new(service));
@@ -3137,9 +3145,10 @@ mod fixed_power_begin_tests {
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
                 let registry = service.registry_mut_for_test();
-                registry
+                assert!(registry
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                    .unwrap();
+                    .unwrap()
+                    .is_new());
                 let reservation = registry.reserve_fixed_power_begin(frontend_id).unwrap();
                 let runtime = Arc::new(Mutex::new(service));
                 let worker_runtime = runtime.clone();
@@ -3238,9 +3247,10 @@ mod fixed_power_begin_tests {
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
                 let registry = runtime.registry_mut_for_test();
-                registry
+                assert!(registry
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                    .unwrap();
+                    .unwrap()
+                    .is_new());
                 let prepared = registry
                     .prepare_lnb_state_apply(
                         lnb_id,

@@ -59,6 +59,28 @@ pub struct FixedPowerLeaseAcquisition {
     frontend_id: FrontendRuntimeId,
 }
 
+/// 既存leaseには取消票を発行しない。新規取得の取消票は呼出し側で保持する。
+#[must_use = "新規固定給電取得票は対応する取得または取消に使用する必要があります"]
+#[derive(Debug)]
+pub enum FixedPowerLeaseRetention {
+    Existing,
+    New(FixedPowerLeaseAcquisition),
+}
+
+impl FixedPowerLeaseRetention {
+    pub fn is_new(&self) -> bool {
+        matches!(self, Self::New(_))
+    }
+    #[cfg(test)]
+    #[track_caller]
+    fn expect_new(self) -> FixedPowerLeaseAcquisition {
+        match self {
+            Self::New(acquisition) => acquisition,
+            Self::Existing => panic!("fixed-power lease was already retained"),
+        }
+    }
+}
+
 /// 固定給電leaseの寿命を比較する読み取り専用識別子。解放権限ではない。
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
@@ -902,11 +924,19 @@ impl LnbRailRegistry {
     /// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
     /// let _ = LnbRailRegistry::default().retain_fixed_power_lease(1, 2);
     /// ```
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbRuntimeId};
+    /// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
+    /// fn discard(registry: &mut LnbRailRegistry) {
+    ///     registry.retain_fixed_power_lease(FrontendRuntimeId(1), LnbRuntimeId(2)).unwrap();
+    /// }
+    /// ```
     pub fn retain_fixed_power_lease(
         &mut self,
         frontend_id: FrontendRuntimeId,
         lnb_id: LnbRuntimeId,
-    ) -> Result<Option<FixedPowerLeaseAcquisition>, HalError> {
+    ) -> Result<FixedPowerLeaseRetention, HalError> {
         if self.rail_has_incompatible_public_voltage(lnb_id, None, crate::LnbVoltage::Voltage15V) {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -915,7 +945,7 @@ impl LnbRailRegistry {
         }
         if let Some(current) = self.fixed_power_leases.get(&frontend_id) {
             if current.lnb_id == lnb_id {
-                return Ok(None);
+                return Ok(FixedPowerLeaseRetention::Existing);
             }
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -960,7 +990,7 @@ impl LnbRailRegistry {
                 reopened_closed: false,
             },
         );
-        Ok(Some(FixedPowerLeaseAcquisition {
+        Ok(FixedPowerLeaseRetention::New(FixedPowerLeaseAcquisition {
             owner_identity,
             frontend_id,
         }))
@@ -1280,7 +1310,7 @@ mod tests {
                 assert!(rails
                     .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
                     .unwrap()
-                    .is_some());
+                    .is_new());
             } else {
                 request_15v(&mut rails, 2);
             }
@@ -1334,7 +1364,10 @@ mod tests {
                     let b_lnb = LnbRuntimeId(b);
 
                     if fixed {
-                        rails.retain_fixed_power_lease(a_frontend, a_lnb).unwrap();
+                        assert!(rails
+                            .retain_fixed_power_lease(a_frontend, a_lnb)
+                            .unwrap()
+                            .is_new());
                         apply_internal_15v(&mut rails, a);
                     } else {
                         request_15v(&mut rails, a);
@@ -1348,7 +1381,7 @@ mod tests {
                         assert_eq!(rails.fixed_power_lnb(b_frontend), None);
                         None
                     } else {
-                        Some(acquisition.unwrap().unwrap())
+                        Some(acquisition.unwrap().expect_new())
                     };
                     assert_eq!(rails.runtime(LnbRuntimeId(b)).unwrap().state(), b_state);
                     assert_eq!(
@@ -1459,7 +1492,7 @@ mod tests {
         let acquisition = rails
             .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
             .unwrap()
-            .unwrap();
+            .expect_new();
         rails.rollback_fixed_power_acquisition(acquisition).unwrap();
         let apply = rails
             .prepare_state_apply(LNB_2, LnbElectricalState::safe(), true)
@@ -1470,7 +1503,7 @@ mod tests {
         let acquisition = rails
             .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
             .unwrap()
-            .unwrap();
+            .expect_new();
         rails.rollback_fixed_power_acquisition(acquisition).unwrap();
         let diseqc = rails.prepare_diseqc(LNB_3).unwrap();
         assert!(rails
@@ -1507,13 +1540,16 @@ mod tests {
                             if public {
                                 request_15v(&mut rails, a);
                             } else {
-                                rails.retain_fixed_power_lease(a_frontend, a_lnb).unwrap();
+                                assert!(rails
+                                    .retain_fixed_power_lease(a_frontend, a_lnb)
+                                    .unwrap()
+                                    .is_new());
                                 apply_internal_15v(&mut rails, a);
                             }
                             let acquisition = rails
                                 .retain_fixed_power_lease(b_frontend, b_lnb)
                                 .unwrap()
-                                .unwrap();
+                                .expect_new();
                             if rejected {
                                 let apply = rails
                                     .prepare_state_apply(LnbRuntimeId(b), POWER_15V, false)
@@ -1624,16 +1660,17 @@ mod tests {
             if public {
                 request_15v(&mut rails, 3);
             } else {
-                rails
+                assert!(rails
                     .retain_fixed_power_lease(FrontendRuntimeId(3), LNB_3)
-                    .unwrap();
+                    .unwrap()
+                    .is_new());
 
                 apply_internal_15v(&mut rails, 3);
             }
             let acquisition = rails
                 .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
                 .unwrap()
-                .unwrap();
+                .expect_new();
             let close = rails
                 .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
                 .unwrap();
@@ -1671,7 +1708,7 @@ mod tests {
             let acquisition = rails
                 .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
                 .unwrap()
-                .unwrap();
+                .expect_new();
             let close = rails
                 .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
                 .unwrap();
@@ -1729,7 +1766,7 @@ mod tests {
                         let acquisition = rails
                             .retain_fixed_power_lease(frontend, LNB_2)
                             .unwrap()
-                            .unwrap();
+                            .expect_new();
                         let settle = |rails: &mut LnbRailRegistry| {
                             if rollback {
                                 rails.rollback_fixed_power_acquisition(acquisition).unwrap();
@@ -1859,7 +1896,7 @@ mod tests {
                         let acquisition = rails
                             .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
                             .unwrap()
-                            .unwrap();
+                            .expect_new();
                         if drop_peer == DropPosition::AfterPeerRetention {
                             rails.record_drop_leak(LNB_3).unwrap();
                         }
@@ -1912,7 +1949,7 @@ mod tests {
             let acquisition = rails
                 .retain_fixed_power_lease(frontend, LNB_2)
                 .unwrap()
-                .unwrap();
+                .expect_new();
             for id in [LNB_1, LNB_4] {
                 assert!(rails
                     .prepare_close(id, LnbLifecycleReason::OwnerLoss)
@@ -1969,7 +2006,7 @@ mod tests {
         let acquisition = rails
             .retain_fixed_power_lease(owner, LNB_1)
             .unwrap()
-            .unwrap();
+            .expect_new();
         if settle_begin {
             let reservation = rails.reserve_fixed_power_begin(owner).unwrap();
             assert!(rails.finish_fixed_power_begin(reservation).unwrap());
@@ -2022,7 +2059,7 @@ mod tests {
                     let peer_acquisition = rails
                         .retain_fixed_power_lease(peer, peer_lnb)
                         .unwrap()
-                        .unwrap();
+                        .expect_new();
                     if !settle_first {
                         assert!(rails.release_fixed_power_lease(owner).is_err());
                         assert_eq!(rails.fixed_power_lnb(owner), Some(LNB_1));
@@ -2107,7 +2144,7 @@ mod tests {
                     let peer_acquisition = rails
                         .retain_fixed_power_lease(peer, LNB_2)
                         .unwrap()
-                        .unwrap();
+                        .expect_new();
                     let peer_must_off =
                         same_rail && matches!(outcome, LnbBackendApplyOutcome::Indeterminate);
                     match outcome {
@@ -2189,7 +2226,10 @@ mod tests {
                         .finish_state_apply(LNB_1, off, LnbBackendApplyOutcome::Applied)
                         .unwrap();
                 }
-                rails.retain_fixed_power_lease(owner, LNB_1).unwrap();
+                assert!(rails
+                    .retain_fixed_power_lease(owner, LNB_1)
+                    .unwrap()
+                    .is_new());
                 if powered {
                     apply_internal_15v(&mut rails, LNB_1.0);
                 }
@@ -2206,7 +2246,7 @@ mod tests {
                 let acquisition = rails
                     .retain_fixed_power_lease(peer, LNB_2)
                     .unwrap()
-                    .unwrap();
+                    .expect_new();
                 assert_eq!(
                     rails.release_fixed_power_lease(owner).unwrap(),
                     FixedPowerLeaseRelease::Released
@@ -2266,13 +2306,13 @@ mod tests {
                     let acquisition = rails
                         .retain_fixed_power_lease(first, LNB_1)
                         .unwrap()
-                        .unwrap();
+                        .expect_new();
                     // 一時再openをまだ実行していない取得でも重複を作らない。
                     assert!(rails.retain_fixed_power_lease(next, LNB_1).is_err());
-                    assert!(rails
+                    assert!(!rails
                         .retain_fixed_power_lease(first, LNB_1)
                         .unwrap()
-                        .is_none());
+                        .is_new());
                     rails
                         .reopen_for_fixed_power_acquisition(&acquisition)
                         .unwrap();
@@ -2292,14 +2332,14 @@ mod tests {
                     let peer = rails
                         .retain_fixed_power_lease(next, LNB_2)
                         .unwrap()
-                        .unwrap();
+                        .expect_new();
                     rails.rollback_fixed_power_acquisition(peer).unwrap();
                     if public_open {
                         rails.reopen(LNB_1).unwrap();
                         let next_acquisition = rails
                             .retain_fixed_power_lease(next, LNB_1)
                             .unwrap()
-                            .unwrap();
+                            .expect_new();
                         rails.rollback_fixed_power_acquisition(acquisition).unwrap();
                         assert_eq!(rails.runtime(LNB_1).unwrap().state(), LnbRuntimeState::Open);
                         rails
@@ -2315,7 +2355,7 @@ mod tests {
                         let next_acquisition = rails
                             .retain_fixed_power_lease(next, LNB_1)
                             .unwrap()
-                            .unwrap();
+                            .expect_new();
                         rails
                             .reopen_for_fixed_power_acquisition(&next_acquisition)
                             .unwrap();
@@ -2350,11 +2390,11 @@ mod tests {
                 let acquisition = rails
                     .retain_fixed_power_lease(frontend, lnb)
                     .unwrap()
-                    .unwrap();
-                assert!(rails
+                    .expect_new();
+                assert!(!rails
                     .retain_fixed_power_lease(frontend, lnb)
                     .unwrap()
-                    .is_none());
+                    .is_new());
                 if let Some(outcome) = outcome {
                     let p = rails
                         .prepare_state_apply(LnbRuntimeId(endpoint), POWER_15V, endpoint == 3)
@@ -2393,7 +2433,7 @@ mod tests {
             let acquisition = rails
                 .retain_fixed_power_lease(frontend, LNB_1)
                 .unwrap()
-                .unwrap();
+                .expect_new();
             rails
                 .reopen_for_fixed_power_acquisition(&acquisition)
                 .unwrap();
@@ -2466,7 +2506,7 @@ mod tests {
                 let acquisition = rails
                     .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
                     .unwrap()
-                    .unwrap();
+                    .expect_new();
                 rails
                     .reopen_for_fixed_power_acquisition(&acquisition)
                     .unwrap();
@@ -2532,11 +2572,11 @@ mod tests {
         let foreign = other
             .retain_fixed_power_lease(frontend, lnb)
             .unwrap()
-            .unwrap();
+            .expect_new();
         let stale = rails
             .retain_fixed_power_lease(frontend, lnb)
             .unwrap()
-            .unwrap();
+            .expect_new();
         assert_eq!(
             rails.release_fixed_power_lease(frontend).unwrap(),
             FixedPowerLeaseRelease::Released
@@ -2544,7 +2584,7 @@ mod tests {
         let current = rails
             .retain_fixed_power_lease(frontend, lnb)
             .unwrap()
-            .unwrap();
+            .expect_new();
         for invalid in [foreign, stale] {
             assert!(rails.rollback_fixed_power_acquisition(invalid).is_err());
             assert_eq!(rails.fixed_power_lnb(frontend), Some(lnb));
@@ -2561,7 +2601,10 @@ mod tests {
             let mut rails = shared_rail_registry_for_test();
             let frontend = FrontendRuntimeId(1);
             let lnb = LNB_1;
-            rails.retain_fixed_power_lease(frontend, lnb).unwrap();
+            assert!(rails
+                .retain_fixed_power_lease(frontend, lnb)
+                .unwrap()
+                .is_new());
 
             apply_internal_15v(&mut rails, 1);
             assert_eq!(
@@ -2624,7 +2667,10 @@ mod tests {
             let mut second = LnbRailRegistry::default();
             for rails in [&mut first, &mut second] {
                 assert!(rails.register_endpoint(LNB_1, "rail".into()));
-                rails.retain_fixed_power_lease(frontend, lnb).unwrap();
+                assert!(rails
+                    .retain_fixed_power_lease(frontend, lnb)
+                    .unwrap()
+                    .is_new());
                 apply_internal_15v(rails, 1);
             }
             let foreign = first.prepare_fixed_power_off(lnb, frontend).unwrap();
@@ -2693,7 +2739,7 @@ mod tests {
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
             .unwrap()
-            .is_some());
+            .is_new());
         assert_voltage(&rails, Some(LnbVoltage::None));
 
         let prepared = rails.prepare_state_apply(LNB_2, POWER_15V, false).unwrap();
@@ -2800,18 +2846,18 @@ mod tests {
                                 assert!(rails
                                     .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
                                     .unwrap()
-                                    .is_some());
+                                    .is_new());
                                 apply_internal_15v(&mut rails, 2);
                             }
                             assert!(rails
                                 .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
                                 .unwrap()
-                                .is_some());
+                                .is_new());
                             if own_fixed_remains {
                                 assert!(rails
                                     .retain_fixed_power_lease(FrontendRuntimeId(3), LNB_1)
                                     .unwrap()
-                                    .is_some());
+                                    .is_new());
                             }
                             if own_public {
                                 request_15v(&mut rails, 1);
@@ -2884,11 +2930,11 @@ mod tests {
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_1)
             .unwrap()
-            .is_some());
+            .is_new());
         assert!(other
             .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_2)
             .unwrap()
-            .is_some());
+            .is_new());
         let first = rails
             .reserve_fixed_power_begin(FrontendRuntimeId(9))
             .unwrap();
@@ -2907,7 +2953,7 @@ mod tests {
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_2)
             .unwrap()
-            .is_some());
+            .is_new());
         let stale = rails
             .reserve_fixed_power_begin(FrontendRuntimeId(9))
             .unwrap();
@@ -2917,7 +2963,7 @@ mod tests {
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_2)
             .unwrap()
-            .is_some());
+            .is_new());
         let current = rails
             .reserve_fixed_power_begin(FrontendRuntimeId(9))
             .unwrap();
@@ -2960,7 +3006,7 @@ mod tests {
                 assert!(rails
                     .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
                     .unwrap()
-                    .is_some());
+                    .is_new());
             }
             let prepared = rails
                 .prepare_state_apply(LNB_1, POWER_15V, closing)
@@ -3292,7 +3338,7 @@ mod tests {
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
             .unwrap()
-            .is_some());
+            .is_new());
 
         apply_internal_15v(&mut rails, 1);
         rails.record_drop_leak(LNB_1).unwrap();
@@ -3676,7 +3722,7 @@ mod tests {
                 assert_eq!(registry.fixed_power_lease_count(LNB_1), Some(0));
                 assert_eq!(registry.fixed_power_lnb(FrontendRuntimeId(1)), None);
             } else {
-                assert!(matches!(result, Ok(Some(_))));
+                assert!(matches!(result, Ok(FixedPowerLeaseRetention::New(_))));
                 assert_eq!(registry.fixed_power_lease_count(LNB_1), Some(1));
                 assert_eq!(registry.fixed_power_lnb(FrontendRuntimeId(1)), Some(LNB_1));
             }
@@ -3803,7 +3849,10 @@ mod tests {
                             assert!(rails.register_endpoint(LNB_3, "other".into()));
                             let frontend = FrontendRuntimeId(id.0);
                             if fixed {
-                                rails.retain_fixed_power_lease(frontend, id).unwrap();
+                                assert!(rails
+                                    .retain_fixed_power_lease(frontend, id)
+                                    .unwrap()
+                                    .is_new());
                                 apply_internal_15v(&mut rails, id.0);
                             } else {
                                 request_voltage(&mut rails, id, voltage);
@@ -4034,7 +4083,10 @@ mod tests {
                         assert!(rails.register_endpoint(LNB_3, "other".into()));
                         let frontend = FrontendRuntimeId(1);
                         if fixed {
-                            rails.retain_fixed_power_lease(frontend, LNB_1).unwrap();
+                            assert!(rails
+                                .retain_fixed_power_lease(frontend, LNB_1)
+                                .unwrap()
+                                .is_new());
                             apply_internal_15v(&mut rails, 1);
                         } else {
                             request_15v(&mut rails, 1);
@@ -4314,15 +4366,15 @@ mod tests {
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
             .unwrap()
-            .is_some());
+            .is_new());
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
             .unwrap()
-            .is_some());
+            .is_new());
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(3), LNB_3)
             .unwrap()
-            .is_some());
+            .is_new());
 
         apply_internal_15v(&mut rails, 2);
         assert_eq!(rails.fixed_power_lease_count(LNB_1), Some(2));
@@ -4370,7 +4422,7 @@ mod tests {
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
             .unwrap()
-            .is_some());
+            .is_new());
         let close = rails
             .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .unwrap();
@@ -4440,7 +4492,10 @@ mod tests {
                 );
                 if verify_off {
                     let frontend = FrontendRuntimeId(2);
-                    rails.retain_fixed_power_lease(frontend, LNB_2).unwrap();
+                    assert!(rails
+                        .retain_fixed_power_lease(frontend, LNB_2)
+                        .unwrap()
+                        .is_new());
                     apply_internal_15v(&mut rails, LNB_2.0);
                     let off = rails.prepare_fixed_power_off(LNB_2, frontend).unwrap();
                     rails
@@ -4552,7 +4607,10 @@ mod tests {
         ] {
             let mut rails = shared_rail_registry_for_test();
             let frontend = FrontendRuntimeId(1);
-            rails.retain_fixed_power_lease(frontend, LNB_1).unwrap();
+            assert!(rails
+                .retain_fixed_power_lease(frontend, LNB_1)
+                .unwrap()
+                .is_new());
             apply_internal_15v(&mut rails, LNB_1.0);
             rails.record_drop_leak(LNB_1).unwrap();
             let off = rails.prepare_fixed_power_off(LNB_1, frontend).unwrap();
@@ -4599,7 +4657,10 @@ mod tests {
             assert!(rails.register_endpoint(LNB_1, "rail".into()));
             if confirmed_off {
                 let frontend = FrontendRuntimeId(1);
-                rails.retain_fixed_power_lease(frontend, LNB_1).unwrap();
+                assert!(rails
+                    .retain_fixed_power_lease(frontend, LNB_1)
+                    .unwrap()
+                    .is_new());
                 apply_internal_15v(&mut rails, 1);
                 let off = rails.prepare_fixed_power_off(LNB_1, frontend).unwrap();
                 rails
@@ -4642,9 +4703,10 @@ mod tests {
                 .into_iter()
                 .filter(|id| *id == last || first_powered)
             {
-                rails
+                assert!(rails
                     .retain_fixed_power_lease(FrontendRuntimeId(id.0), id)
-                    .unwrap();
+                    .unwrap()
+                    .is_new());
                 apply_internal_15v(&mut rails, id.0);
             }
             assert_eq!(
@@ -4878,9 +4940,10 @@ mod tests {
             let mut registry = shared_rail_registry_for_test();
             request_15v(&mut registry, 1);
             if fixed_power {
-                registry
+                assert!(registry
                     .retain_fixed_power_lease(FrontendRuntimeId(2), LNB_2)
-                    .unwrap();
+                    .unwrap()
+                    .is_new());
             } else {
                 request_15v(&mut registry, 2);
             }

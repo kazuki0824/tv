@@ -3880,11 +3880,14 @@ mod frontend_root_reopen_tests {
                     let mut guard = successor.lock().unwrap();
                     // 物理gate解放直後に旧割当はすでに解除済みでなければならない。
                     assert_eq!(guard.registry().selected_lnb_for_frontend(frontend), None);
-                    let acquisition = guard
-                        .registry_mut_for_test()
-                        .retain_frontend_fixed_power_lease(frontend, lnb)
-                        .unwrap()
-                        .unwrap();
+                    let maleicacid_tuner_hal2_lnb::FixedPowerLeaseRetention::New(acquisition) =
+                        guard
+                            .registry_mut_for_test()
+                            .retain_frontend_fixed_power_lease(frontend, lnb)
+                            .unwrap()
+                    else {
+                        panic!("expected new fixed-power lease")
+                    };
                     guard
                         .registry_mut_for_test()
                         .reopen_for_fixed_power_acquisition(&acquisition)
@@ -4595,14 +4598,16 @@ mod frontend_root_reopen_tests {
                         .unwrap_or_else(|| crate::tests::open_lnb(&mut service, lnb_id.0));
                     service.set_frontend_lnb(1, lnb_id.0).unwrap();
                     register_lnb_callback_and_apply_peer_voltage(&mut service, &lnb, peer);
-                    service
+                    assert!(service
                         .registry_mut_for_test()
                         .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), peer)
-                        .unwrap();
-                    service
+                        .unwrap()
+                        .is_new());
+                    assert!(service
                         .registry_mut_for_test()
                         .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), lnb_id)
-                        .unwrap();
+                        .unwrap()
+                        .is_new());
                     let runtime = Arc::new(Mutex::new(service));
                     for attempt_no in 0..=usize::from(fail_artifact_first) {
                         let mut attempt = {
@@ -4781,10 +4786,11 @@ mod frontend_root_reopen_tests {
                 service.set_frontend_lnb(owner.0, id.0).unwrap();
                 register_lnb_callback_and_apply_peer_voltage(&mut service, &lnb, peer);
                 for (owner_id, lnb_id) in [(owner, id), (peer_owner, peer)] {
-                    service
+                    assert!(service
                         .registry_mut_for_test()
                         .retain_frontend_fixed_power_lease(owner_id, lnb_id)
-                        .unwrap();
+                        .unwrap()
+                        .is_new());
                 }
                 let parent_plan = |svc: &mut TunerServiceRuntime| {
                     close_object_use_case(
@@ -4970,10 +4976,11 @@ mod frontend_root_reopen_tests {
                 .unwrap();
             let lnb = crate::tests::open_lnb(&mut service, id.0);
             register_lnb_callback_and_apply_peer_voltage(&mut service, &lnb, peer);
-            service
+            assert!(service
                 .registry_mut_for_test()
                 .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), peer)
-                .unwrap();
+                .unwrap()
+                .is_new());
             let mut plan = quarantine_object_drop_leak_use_case(
                 &mut service,
                 frontend.object_id(),
@@ -5074,10 +5081,11 @@ mod frontend_root_reopen_tests {
                     LnbVoltageRequest::Voltage15V,
                 );
             }
-            service
+            assert!(service
                 .registry_mut_for_test()
                 .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), last)
-                .unwrap();
+                .unwrap()
+                .is_new());
             assert!(service
                 .registry_mut_for_test()
                 .prepare_lnb_close(
@@ -5193,13 +5201,14 @@ mod frontend_root_reopen_tests {
                     lnb_id.0,
                     LnbVoltageRequest::Voltage15V,
                 );
-                service
+                assert!(service
                     .registry_mut_for_test()
                     .retain_frontend_fixed_power_lease(
                         crate::registry::FrontendRuntimeId(1),
                         lnb_id,
                     )
-                    .unwrap();
+                    .unwrap()
+                    .is_new());
             }
             let prepared = service
                 .lnb_control_txn()
@@ -7140,7 +7149,7 @@ mod frontend_root_reopen_tests {
                         assert_eq!(peer_lnb.backend_committed_state().voltage, LnbVoltage::None);
                         assert!(!peer_lnb.has_public_voltage_demand());
                         let prepared = if fixed {
-                            guard.registry_mut_for_test().retain_frontend_fixed_power_lease(FrontendRuntimeId(2), b).unwrap();
+                            assert!(guard.registry_mut_for_test().retain_frontend_fixed_power_lease(FrontendRuntimeId(2), b).unwrap().is_new());
                             guard.lnb_control_txn().prepare_internal_fixed_15v(b)
                         } else {
                             guard.lnb_control_txn().prepare_voltage(b.0, next)

@@ -38,8 +38,8 @@ use maleicacid_tuner_hal2_descrambler::{
 use maleicacid_tuner_hal2_device::{FrontendControlFd, FrontendRuntime};
 use maleicacid_tuner_hal2_lnb::{
     FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseIdentity,
-    FixedPowerLeaseRelease, LnbBackendApplyOutcome, LnbElectricalState, LnbFailureRecord,
-    LnbRailRegistry, LnbRuntime, PreparedLnbClose, PreparedLnbDiseqcCompletion,
+    FixedPowerLeaseRelease, FixedPowerLeaseRetention, LnbBackendApplyOutcome, LnbElectricalState,
+    LnbFailureRecord, LnbRailRegistry, LnbRuntime, PreparedLnbClose, PreparedLnbDiseqcCompletion,
     PreparedLnbStateApply,
 };
 
@@ -1300,7 +1300,7 @@ impl RuntimeRegistry {
         &mut self,
         frontend_id: FrontendRuntimeId,
         lnb_id: LnbRuntimeId,
-    ) -> Result<Option<FixedPowerLeaseAcquisition>, HalError> {
+    ) -> Result<FixedPowerLeaseRetention, HalError> {
         let frontend = self.frontends.get(&frontend_id).ok_or_else(|| {
             HalError::invalid_argument(
                 HalInvalidArgumentKind::NumericRange,
@@ -1329,7 +1329,7 @@ impl RuntimeRegistry {
             .lnb_registry
             .rails
             .retain_fixed_power_lease(frontend_id, lnb_id)?;
-        if acquisition.is_some() {
+        if acquisition.is_new() {
             let lease = self
                 .lnb_registry
                 .rails

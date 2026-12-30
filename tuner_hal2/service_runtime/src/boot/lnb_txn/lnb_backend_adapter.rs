@@ -346,10 +346,11 @@ mod tests {
                     let mut issuer = runtime_with_lnb_on_device(profile, path);
                     let mut other = runtime_with_lnb_on_device(profile, "/dev/zero");
                     if matches!(operation, Operation::FixedOff) {
-                        issuer
+                        assert!(issuer
                             .registry_mut_for_test()
                             .retain_frontend_fixed_power_lease(frontend, id)
-                            .unwrap();
+                            .unwrap()
+                            .is_new());
                         let on = issuer
                             .lnb_control_txn()
                             .prepare_internal_fixed_15v(id)
@@ -848,10 +849,11 @@ mod tests {
                         service.registry().lnb_physical_io_authority(peer).unwrap()
                     };
                     if matches!(operation, Operation::Fixed15 | Operation::FixedOff) {
-                        service
+                        assert!(service
                             .registry_mut_for_test()
                             .retain_frontend_fixed_power_lease(frontend, id)
-                            .unwrap();
+                            .unwrap()
+                            .is_new());
                         let initial = service
                             .lnb_control_txn()
                             .prepare_internal_fixed_15v(id)

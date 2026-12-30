@@ -1786,7 +1786,10 @@ mod tests {
                             .registry_mut_for_test()
                             .retain_frontend_fixed_power_lease(frontends[b], lnb[b]);
                         assert_eq!(fixed.is_err(), same_board);
-                        if let Ok(Some(acquisition)) = fixed {
+                        if let Ok(maleicacid_tuner_hal2_lnb::FixedPowerLeaseRetention::New(
+                            acquisition,
+                        )) = fixed
+                        {
                             service
                                 .registry_mut_for_test()
                                 .rollback_frontend_fixed_power_acquisition(acquisition)

@@ -1011,10 +1011,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        runtime
+        assert!(runtime
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap();
+            .unwrap()
+            .is_new());
         let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
         for cleanup_succeeded in [false, true] {
             FrontendTuneScanTxn::accept_worker_terminal(
@@ -1049,10 +1050,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        runtime
+        assert!(runtime
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap();
+            .unwrap()
+            .is_new());
         let reservation = runtime
             .registry_mut_for_test()
             .reserve_fixed_power_begin(frontend_id)
@@ -1106,10 +1108,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        runtime
+        assert!(runtime
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap();
+            .unwrap()
+            .is_new());
         let first_reservation = runtime
             .registry_mut_for_test()
             .reserve_fixed_power_begin(frontend_id)
@@ -1160,10 +1163,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        runtime
+        assert!(runtime
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap();
+            .unwrap()
+            .is_new());
         let reservation = runtime
             .registry_mut_for_test()
             .reserve_fixed_power_begin(frontend_id)
@@ -1209,10 +1213,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        runtime
+        assert!(runtime
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap();
+            .unwrap()
+            .is_new());
         let target = LnbElectricalState {
             voltage: LnbVoltage::Voltage15V,
             ..LnbElectricalState::safe()
@@ -1265,9 +1270,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let lnb_id = LnbRuntimeId(10001);
         let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let registry = service.registry_mut_for_test();
-        registry
+        assert!(registry
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap();
+            .unwrap()
+            .is_new());
         let original = LnbElectricalState {
             voltage: LnbVoltage::Voltage15V,
             ..LnbElectricalState::safe()
@@ -1368,10 +1374,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         lnb_id.0,
                         LnbVoltageRequest::Voltage15V,
                     );
-                    service
+                    assert!(service
                         .registry_mut_for_test()
                         .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                        .unwrap();
+                        .unwrap()
+                        .is_new());
                 }
                 // 本物のbackend呼出しで /dev/null の ioctl を失敗させる。
                 assert!(service
@@ -1486,10 +1493,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             other_lnb.0,
             LnbVoltageRequest::None,
         );
-        service
+        assert!(service
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), other_lnb)
-            .unwrap();
+            .unwrap()
+            .is_new());
         assert!(service
             .lnb_mutation_context()
             .prepare_lnb_lifecycle_close(lnb_id, reason)
@@ -1570,10 +1578,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     LnbVoltageRequest::Voltage15V,
                 );
             }
-            runtime
+            assert!(runtime
                 .registry_mut_for_test()
                 .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                .unwrap();
+                .unwrap()
+                .is_new());
             let prepared = runtime
                 .lnb_control_txn()
                 .prepare_internal_fixed_15v(lnb_id)
@@ -1714,10 +1723,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
-            runtime
+            assert!(runtime
                 .registry_mut_for_test()
                 .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                .unwrap();
+                .unwrap()
+                .is_new());
             let prepared = runtime
                 .lnb_control_txn()
                 .prepare_internal_fixed_15v(lnb_id)
@@ -1799,10 +1809,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 other_lnb.0,
                 LnbVoltageRequest::None,
             );
-            service
+            assert!(service
                 .registry_mut_for_test()
                 .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), original)
-                .unwrap();
+                .unwrap()
+                .is_new());
             let result = service
                 .lnb_control_txn()
                 .prepare_voltage(other_lnb.0, LnbVoltageRequest::Voltage11V);
@@ -2491,9 +2502,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
                 let worker = control
                     .retain_worker_for_test(|| Ok(std::fs::File::open("/dev/null").unwrap()))?;
-                service
+                assert!(service
                     .registry_mut_for_test()
-                    .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), b)?;
+                    .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), b)?
+                    .is_new());
                 // 物理FDは/dev/nullなので、誤って電圧ioctlすると失敗し、需要の確定も失敗する。
                 let fixed = service.lnb_control_txn().prepare_internal_fixed_15v(b)?;
                 service
@@ -2562,10 +2574,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let frontend = FrontendRuntimeId(2);
                 // Bの固定給電もAのcontrol FDで行われ、B自身はまだopenしていない。
                 let prepared = if fixed {
-                    service
+                    assert!(service
                         .registry_mut_for_test()
                         .retain_frontend_fixed_power_lease(frontend, b)
-                        .unwrap();
+                        .unwrap()
+                        .is_new());
                     service.lnb_control_txn().prepare_internal_fixed_15v(b)
                 } else {
                     service
@@ -3179,17 +3192,19 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         .prepare_public_lnb_voltage_apply(a, target)
                         .unwrap()
                 } else {
-                    registry
+                    assert!(registry
                         .retain_frontend_fixed_power_lease(first_frontend, a)
-                        .unwrap();
+                        .unwrap()
+                        .is_new());
                     registry.prepare_lnb_state_apply(a, target).unwrap()
                 };
                 registry
                     .finish_lnb_state_apply(a, first, LnbBackendApplyOutcome::Applied)
                     .unwrap();
-                registry
+                assert!(registry
                     .retain_frontend_fixed_power_lease(last_frontend, b)
-                    .unwrap();
+                    .unwrap()
+                    .is_new());
                 let second = registry.prepare_lnb_state_apply(b, target).unwrap();
                 registry
                     .finish_lnb_state_apply(b, second, LnbBackendApplyOutcome::Applied)
@@ -3394,6 +3409,88 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
+    fn fixed_power_retention_retains_rollback_right_and_unblocks_peer_voltage() {
+        use maleicacid_tuner_hal2_lnb::FixedPowerLeaseRetention;
+
+        for same_rail in [false, true] {
+            let mut service = power_profile_pair_runtime_on_device(
+                LnbRegistryProfile::EarthPt1FixedLnb,
+                "/dev/null",
+                if same_rail { "/dev/null" } else { "/dev/zero" },
+                if same_rail { "test-lnb" } else { "another-lnb" },
+            );
+            let owner = FrontendRuntimeId(1);
+            let original = LnbRuntimeId(10001);
+            let peer = LnbRuntimeId(10002);
+            crate::tests::apply_public_voltage_for_test(
+                &mut service,
+                peer.0,
+                LnbVoltageRequest::Voltage11V,
+            );
+            let first = service
+                .registry_mut_for_test()
+                .retain_frontend_fixed_power_lease(owner, original);
+            if same_rail {
+                assert!(first.is_err());
+                assert_eq!(service.registry().frontend_fixed_power_lnb(owner), None);
+            } else {
+                let FixedPowerLeaseRetention::New(ticket) = first.unwrap() else {
+                    panic!("expected new fixed-power lease")
+                };
+                service
+                    .registry_mut_for_test()
+                    .rollback_frontend_fixed_power_acquisition(ticket)
+                    .unwrap();
+            }
+            crate::tests::apply_public_voltage_for_test(
+                &mut service,
+                peer.0,
+                LnbVoltageRequest::None,
+            );
+            let FixedPowerLeaseRetention::New(ticket) = service
+                .registry_mut_for_test()
+                .retain_frontend_fixed_power_lease(owner, original)
+                .unwrap()
+            else {
+                panic!("expected new fixed-power lease")
+            };
+            assert!(matches!(
+                service
+                    .registry_mut_for_test()
+                    .retain_frontend_fixed_power_lease(owner, original)
+                    .unwrap(),
+                FixedPowerLeaseRetention::Existing,
+            ));
+            assert_eq!(
+                service.registry().frontend_fixed_power_lnb(owner),
+                Some(original)
+            );
+            let attempt = service
+                .lnb_control_txn()
+                .prepare_voltage(peer.0, LnbVoltageRequest::Voltage11V);
+            assert_eq!(attempt.is_err(), same_rail);
+            if let Ok(prepared) = attempt {
+                service
+                    .lnb_control_txn()
+                    .finish(prepared.complete_for_test(
+                        maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Applied,
+                    ))
+                    .unwrap();
+            }
+            service
+                .registry_mut_for_test()
+                .rollback_frontend_fixed_power_acquisition(ticket)
+                .unwrap();
+            assert_eq!(service.registry().frontend_fixed_power_lnb(owner), None);
+            crate::tests::apply_public_voltage_for_test(
+                &mut service,
+                peer.0,
+                LnbVoltageRequest::Voltage11V,
+            );
+        }
+    }
+
+    #[test]
     fn fixed_power_lease_is_idempotent_and_blocks_incompatible_voltage() {
         let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let frontend_id = FrontendRuntimeId(1);
@@ -3403,12 +3500,12 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
             .unwrap()
-            .is_some());
-        assert!(runtime
+            .is_new());
+        assert!(!runtime
             .registry_mut_for_test()
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
             .unwrap()
-            .is_none());
+            .is_new());
         assert_eq!(
             runtime
                 .registry()

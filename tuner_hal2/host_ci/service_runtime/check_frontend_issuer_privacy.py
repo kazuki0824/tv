@@ -281,6 +281,17 @@ mod issuer_access_privacy_probe {
 """
 
 
+FIXED_POWER_RETENTION_PROBE = r"""
+#[cfg(test)]
+mod fixed_power_retention_probe {
+    #[deny(unused_must_use)]
+    fn forbidden_fixed_power_retention_discard(registry: &mut crate::registry::RuntimeRegistry) {
+        registry.retain_frontend_fixed_power_lease(crate::registry::FrontendRuntimeId(1), crate::registry::LnbRuntimeId(2)).unwrap();
+    }
+}
+"""
+
+
 def compile_probe(probe):
     # 検査中の編集や並行実行を妨げないよう、元の作業ツリーには書き込まない。
     with tempfile.TemporaryDirectory(prefix="tuner-hal2-issuer-privacy-") as temporary:
@@ -397,6 +408,18 @@ def main():
     if result.returncode == 0 or actual_private_access != sorted(expected_private_access):
         raise SystemExit(
             f"Expected only private issuer access errors {expected_private_access}; got {actual_private_access}\n"
+            + "\n".join(error.get("rendered") or error["message"] for error in errors)
+            + result.stderr
+        )
+    result, errors = compile_probe(FIXED_POWER_RETENTION_PROBE)
+    expected_retention = [("unused_must_use", "unused `FixedPowerLeaseRetention` that must be used")]
+    actual_retention = [
+        ((error.get("code") or {}).get("code"), error["message"])
+        for error in errors
+    ]
+    if result.returncode == 0 or actual_retention != expected_retention:
+        raise SystemExit(
+            f"Expected service fixed-power retention discard error {expected_retention}; got {actual_retention}\n"
             + "\n".join(error.get("rendered") or error["message"] for error in errors)
             + result.stderr
         )

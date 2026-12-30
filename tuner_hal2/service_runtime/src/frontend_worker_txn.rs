@@ -4254,9 +4254,10 @@ mod px4_stop_before_join_tests {
         let lnb_id = LnbRuntimeId(10001);
         let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let registry = service.registry_mut_for_test();
-        registry
+        assert!(registry
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap();
+            .unwrap()
+            .is_new());
         let original = LnbElectricalState {
             voltage: LnbVoltage::Voltage15V,
             ..LnbElectricalState::safe()
@@ -9195,12 +9196,13 @@ mod scan_contract_tests {
                                 )
                                 .unwrap();
                             let registry = service.registry_mut_for_test();
-                            registry
+                            assert!(registry
                                 .retain_frontend_fixed_power_lease(
                                     FrontendRuntimeId(frontend_id),
                                     lnb_id,
                                 )
-                                .unwrap();
+                                .unwrap()
+                                .is_new());
                             let prepared = registry
                                 .prepare_public_lnb_voltage_apply(
                                     lnb_id,
@@ -9568,9 +9570,10 @@ mod scan_contract_tests {
                     )
                     .unwrap();
                 let registry = service.registry_mut_for_test();
-                registry
+                assert!(registry
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                    .unwrap();
+                    .unwrap()
+                    .is_new());
                 if powered {
                     let prepared = registry
                         .prepare_lnb_state_apply(
@@ -11261,9 +11264,10 @@ mod scan_contract_tests {
             )
             .unwrap();
         let registry = service.registry_mut_for_test();
-        registry
+        assert!(registry
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap();
+            .unwrap()
+            .is_new());
         let electrical = fixed_15v_state_for_test();
         let prepared = match public_id {
             Some(public_id) => registry.prepare_public_lnb_voltage_apply(public_id, electrical),
@@ -13359,10 +13363,11 @@ mod scan_contract_tests {
             };
             let lnb_id = LnbRuntimeId(10001);
             if voltage.is_some() {
-                service
+                assert!(service
                     .registry_mut_for_test()
                     .retain_frontend_fixed_power_lease(FrontendRuntimeId(1), lnb_id)
-                    .unwrap();
+                    .unwrap()
+                    .is_new());
                 crate::tests::apply_public_voltage_for_test(
                     &mut service,
                     lnb_id.0,
@@ -13560,9 +13565,10 @@ mod scan_contract_tests {
                     },
                 ).unwrap();
                 let registry = service.registry_mut_for_test();
-                registry
+                assert!(registry
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                    .unwrap();
+                    .unwrap()
+                    .is_new());
                 if public_voltage {
                     let prepared = registry
                         .prepare_public_lnb_voltage_apply(
