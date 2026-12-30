@@ -1085,13 +1085,6 @@ impl FrontendTuneScanTxn {
                         ))
                     }
                 }
-                // 物理OFFは同じレールの全nodeに影響する。論理解放ではこの照合を行わない。
-                if guard.registry().lnb_has_active_control_worker(lnb_id)? {
-                    return Err(HalError::cleanup_failed(
-                        "fixed LNB power release",
-                        "frontend control FD worker or reader remains owned",
-                    ));
-                }
                 guard
                     .lnb_control_txn()
                     .prepare_internal_fixed_off(lnb_id, frontend_id)?

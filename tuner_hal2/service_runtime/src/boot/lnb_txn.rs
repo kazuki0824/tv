@@ -440,3 +440,26 @@ pub(crate) fn validate_voltage_for_profile(
         ),
     }
 }
+
+#[cfg(test)]
+#[test]
+fn close_and_diseqc_preparation_and_completion_are_one_shot() {
+    static_assertions::assert_not_impl_any!(PreparedLnbLifecycleClose: Clone, Copy);
+    static_assertions::assert_not_impl_any!(ExecutedLnbLifecycleClose: Clone, Copy);
+    static_assertions::assert_not_impl_any!(PreparedLnbDiseqc: Clone, Copy);
+    static_assertions::assert_not_impl_any!(ExecutedLnbDiseqc: Clone, Copy);
+    let _: fn(PreparedLnbLifecycleClose, &LnbPhysicalIoPermit<'_>) -> ExecutedLnbLifecycleClose =
+        PreparedLnbLifecycleClose::execute;
+    let _: fn(
+        &mut LnbMutationContext<'static>,
+        ExecutedLnbLifecycleClose,
+    ) -> Result<(), LnbTxnCompletionFailure<ExecutedLnbLifecycleClose>> =
+        LnbMutationContext::<'static>::finish_lnb_lifecycle_close;
+    let _: fn(PreparedLnbDiseqc, &LnbPhysicalIoPermit<'_>) -> ExecutedLnbDiseqc =
+        PreparedLnbDiseqc::execute;
+    let _: fn(
+        &mut LnbMutationContext<'static>,
+        ExecutedLnbDiseqc,
+    ) -> Result<(), LnbTxnCompletionFailure<ExecutedLnbDiseqc>> =
+        LnbMutationContext::<'static>::finish_lnb_diseqc;
+}

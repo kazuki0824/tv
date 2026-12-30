@@ -173,6 +173,17 @@ impl LnbControlTxn<'_> {
         lnb_key: LnbRuntimeId,
         frontend_id: FrontendRuntimeId,
     ) -> Result<PreparedLnbControlTxn, HalError> {
+        // 物理OFFは同じレールの全nodeに影響する。論理解放はこの準備を通らない。
+        if self
+            .runtime
+            .registry()
+            .lnb_has_active_control_worker(lnb_key)?
+        {
+            return Err(HalError::cleanup_failed(
+                "fixed LNB power release",
+                "frontend control FD worker or reader remains owned",
+            ));
+        }
         self.prepare_candidate(
             lnb_key,
             maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(),
