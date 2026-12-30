@@ -560,14 +560,12 @@ impl FrontendTuneScanTxn {
             {
                 return Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale);
             }
-            let (acceptance, pending_release) =
-                Self::accept_worker_terminal_locked(&mut guard, event)?;
-            if cleanup_succeeded && acceptance == FrontendWorkerTerminalEventAcceptance::Accepted {
-                guard
-                    .frontend_txn()
-                    .accept_frontend_physical_cleanup(worker_context);
-            }
-            (acceptance, pending_release)
+            worker_context.accept_terminal(cleanup_succeeded, || {
+                let accepted = Self::accept_worker_terminal_locked(&mut guard, event)?;
+                let current_terminal =
+                    accepted.0 == FrontendWorkerTerminalEventAcceptance::Accepted;
+                Ok((accepted, current_terminal))
+            })?
         };
         Ok(Self::finish_worker_terminal_power_release(
             runtime,
@@ -711,7 +709,7 @@ impl FrontendTuneScanTxn {
                     .is_none()
                 {
                     if let Some(reaper) = guard.frontend_worker_reaper_handle() {
-                        if reaper.has_pending_frontend(frontend_id.0)? {
+                        if reaper.has_pending_frontend(frontend_id)? {
                             return Ok(None);
                         }
                     }
@@ -845,7 +843,7 @@ impl FrontendTuneScanTxn {
             guard,
             object_id,
             object_generation,
-            frontend_id.0,
+            frontend_id,
         )?);
         authority.execute(attempt)?.ok_or_else(|| {
             HalError::cleanup_failed(

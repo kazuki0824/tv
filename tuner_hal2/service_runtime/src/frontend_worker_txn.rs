@@ -351,7 +351,7 @@ struct FrontendWorkerReaperCaller {
 
 struct FrontendWorkerReaperJob {
     caller: Option<FrontendWorkerReaperCaller>,
-    keys: Vec<(i32, FrontendWorkerKind)>,
+    keys: Vec<(FrontendRuntimeId, FrontendWorkerKind)>,
     tickets: FrontendWorkerReaperTicketGroup,
     accepted_completed: usize,
     acceptance_failure: Option<HalError>,
@@ -367,7 +367,7 @@ enum FrontendWorkerReaperFailure {
 
 impl FrontendWorkerReaperJob {
     fn caller_wait(
-        keys: Vec<(i32, FrontendWorkerKind)>,
+        keys: Vec<(FrontendRuntimeId, FrontendWorkerKind)>,
         tickets: FrontendWorkerReaperTicketGroup,
         started_at: Instant,
         caller: FrontendWorkerReaperCaller,
@@ -500,7 +500,7 @@ impl FrontendWorkerReaperJob {
                 );
             }
             for (frontend_id, kind) in &job.keys {
-                let target = FrontendWorkerCleanupTarget::frontend(*frontend_id);
+                let target = FrontendWorkerCleanupTarget::frontend(frontend_id.0);
                 let mut report = FrontendWorkerCleanupExecutionReport::new();
                 for (completed_kind, outcome) in &job.tickets.completed {
                     if completed_kind == kind {
@@ -521,7 +521,7 @@ impl FrontendWorkerReaperJob {
                 let mut local_error = error.clone();
                 if let Some(runtime) = &runtime {
                     if let Err(quarantine_error) =
-                        quarantine_frontend_reaper_failure(runtime, *frontend_id, &error)
+                        quarantine_frontend_reaper_failure(runtime, frontend_id.0, &error)
                     {
                         local_error = compose_primary_cleanup_failure(
                             "frontend reaper failure and local quarantine",
@@ -661,15 +661,19 @@ fn quarantine_frontend_reaper_failure(
     failures.into_result()
 }
 
-type FrontendWorkerReplacementReservation =
-    WorkerRuntimeReaperReservation<(i32, FrontendWorkerKind), FrontendWorkerReaperPendingState>;
-type FrontendWorkerReplacementUpdate =
-    WorkerRuntimeReaperGroupUpdate<(i32, FrontendWorkerKind), FrontendWorkerReaperPendingState>;
+type FrontendWorkerReplacementReservation = WorkerRuntimeReaperReservation<
+    (FrontendRuntimeId, FrontendWorkerKind),
+    FrontendWorkerReaperPendingState,
+>;
+type FrontendWorkerReplacementUpdate = WorkerRuntimeReaperGroupUpdate<
+    (FrontendRuntimeId, FrontendWorkerKind),
+    FrontendWorkerReaperPendingState,
+>;
 
 #[derive(Clone)]
 pub(crate) struct FrontendWorkerReaperHandle {
     runtime: WorkerRuntimeReaperQueue<
-        (i32, FrontendWorkerKind),
+        (FrontendRuntimeId, FrontendWorkerKind),
         FrontendWorkerReaperPendingState,
         FrontendWorkerReaperJob,
     >,
@@ -724,7 +728,7 @@ impl FrontendWorkerReaperHandle {
 
     fn reserve_replacement(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         replacement_kind: FrontendWorkerKind,
         generation: u64,
     ) -> Result<FrontendWorkerReplacementReservation, HalError> {
@@ -755,7 +759,10 @@ impl FrontendWorkerReaperHandle {
         self.runtime.enqueue_with_reservation(job, reservation)
     }
 
-    pub(crate) fn has_pending_frontend(&self, frontend_id: i32) -> Result<bool, HalError> {
+    pub(crate) fn has_pending_frontend(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<bool, HalError> {
         let tune = (frontend_id, FrontendWorkerKind::Tune);
         let scan = (frontend_id, FrontendWorkerKind::Scan);
         self.runtime.any_pending([&tune, &scan])
@@ -763,7 +770,7 @@ impl FrontendWorkerReaperHandle {
 
     fn wait_until_frontend_released(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         budget: Duration,
     ) -> Result<(), HalError> {
         let tune = (frontend_id, FrontendWorkerKind::Tune);
@@ -773,7 +780,7 @@ impl FrontendWorkerReaperHandle {
 
     fn pending_state(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
     ) -> Result<FrontendWorkerReaperPendingState, HalError> {
         self.runtime
@@ -966,8 +973,14 @@ fn frontend_replacement_failure_job(
     FrontendWorkerReaperJob {
         caller: None,
         keys: vec![
-            (target.frontend_id(), FrontendWorkerKind::Tune),
-            (target.frontend_id(), FrontendWorkerKind::Scan),
+            (
+                FrontendRuntimeId(target.frontend_id()),
+                FrontendWorkerKind::Tune,
+            ),
+            (
+                FrontendRuntimeId(target.frontend_id()),
+                FrontendWorkerKind::Scan,
+            ),
         ],
 
         tickets,
@@ -1081,8 +1094,14 @@ fn wait_for_replacement_on_reaper(
     let (late_sender, late_receiver) = mpsc::sync_channel(1);
     let job = FrontendWorkerReaperJob::caller_wait(
         vec![
-            (target.frontend_id(), FrontendWorkerKind::Tune),
-            (target.frontend_id(), FrontendWorkerKind::Scan),
+            (
+                FrontendRuntimeId(target.frontend_id()),
+                FrontendWorkerKind::Tune,
+            ),
+            (
+                FrontendRuntimeId(target.frontend_id()),
+                FrontendWorkerKind::Scan,
+            ),
         ],
         tickets,
         started_at,
@@ -5652,7 +5671,6 @@ fn finish_committed_tune_replacement(
     runtime: &SharedRuntime,
     transition: CommittedTuneReplacement,
     outcomes: Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
-    deadline_elapsed: bool,
     reaper: &FrontendWorkerReaperHandle,
     reservation: &mut Option<FrontendWorkerReplacementReservation>,
 ) -> Result<(), HalError> {
@@ -5673,12 +5691,6 @@ fn finish_committed_tune_replacement(
         transition.object_generation,
     );
     let mut result = (|| {
-        if deadline_elapsed {
-            return Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "frontend worker replacement was quarantined after reaper deadline",
-            ));
-        }
         for (_, outcome) in &outcomes {
             if let Some(error) = frontend_worker_stop_failure(outcome) {
                 return Err(error);
@@ -5892,7 +5904,7 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
     mut guard: MutexGuard<'a, TunerServiceRuntime>,
     object_id: AidlObjectId,
     object_generation: AidlObjectGeneration,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
 ) -> Result<MutexGuard<'a, TunerServiceRuntime>, HalError> {
     if reaper.has_pending_frontend(frontend_id)? {
         let budget = Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
@@ -5905,7 +5917,7 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
         ensure_frontend_object_still_live(&guard, object_id, object_generation)?;
         let (revalidated_frontend_id, _) =
             resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
-        if revalidated_frontend_id != frontend_id {
+        if FrontendRuntimeId(revalidated_frontend_id) != frontend_id {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "worker reaper完了待機中にfrontend endpointが変更されました",
@@ -5946,7 +5958,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
         guard,
         object_id,
         object_generation,
-        frontend_id,
+        FrontendRuntimeId(frontend_id),
     )?;
     let entry = guard.validate_frontend_request_for_id(frontend_id, &request)?;
     if guard
@@ -5979,8 +5991,11 @@ pub(crate) fn start_frontend_backend_tune_worker(
     let generation = guard
         .frontend_txn()
         .prepare_frontend_worker_replacement_generation(frontend_id)?;
-    let reservation =
-        reaper.reserve_replacement(frontend_id, FrontendWorkerKind::Tune, generation)?;
+    let reservation = reaper.reserve_replacement(
+        FrontendRuntimeId(frontend_id),
+        FrontendWorkerKind::Tune,
+        generation,
+    )?;
     let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
     if let Some(running_scan_generation) = running_scan_generation {
         if let Err(error) = guard.frontend_txn().cancel_frontend_scan_session(
@@ -6158,7 +6173,6 @@ pub(crate) fn start_frontend_backend_tune_worker(
                 &runtime,
                 transition(cleanup_diagnostic_sink),
                 outcomes,
-                false,
                 &reaper,
                 &mut reservation,
             );
@@ -6204,7 +6218,6 @@ pub(crate) fn start_frontend_backend_tune_worker(
                         &runtime,
                         transition(cleanup_diagnostic_sink),
                         outcomes,
-                        false,
                         &reaper,
                         &mut reservation,
                     );
@@ -6507,7 +6520,6 @@ fn finish_committed_scan_replacement(
     runtime: &SharedRuntime,
     transition: CommittedScanReplacement,
     outcomes: Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
-    deadline_elapsed: bool,
     reaper: &FrontendWorkerReaperHandle,
     reservation: &mut Option<FrontendWorkerReplacementReservation>,
     fixed_power: &mut Option<FrontendFixedPowerPreparation>,
@@ -6528,12 +6540,6 @@ fn finish_committed_scan_replacement(
         new_worker_generation: generation,
     });
     let mut result = (|| {
-        if deadline_elapsed {
-            return Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "frontend scan replacement was quarantined after reaper deadline",
-            ));
-        }
         for (_, outcome) in &outcomes {
             if let Some(error) = frontend_worker_stop_failure(outcome) {
                 return Err(error);
@@ -6844,7 +6850,7 @@ fn start_frontend_backend_scan_session_worker_impl(
             guard,
             object_id,
             object_generation,
-            frontend_id,
+            FrontendRuntimeId(frontend_id),
         )?;
         let entry = guard.validate_frontend_request_for_id(frontend_id, &scan_request.1)?;
         let query = guard.query();
@@ -6911,8 +6917,11 @@ fn start_frontend_backend_scan_session_worker_impl(
     let generation = guard
         .frontend_txn()
         .prepare_frontend_worker_replacement_generation(frontend_id)?;
-    let reservation =
-        reaper.reserve_replacement(frontend_id, FrontendWorkerKind::Scan, generation)?;
+    let reservation = reaper.reserve_replacement(
+        FrontendRuntimeId(frontend_id),
+        FrontendWorkerKind::Scan,
+        generation,
+    )?;
     let demux_rollback_tokens = if is_locked_continuation {
         Vec::new()
     } else {
@@ -7102,7 +7111,6 @@ fn start_frontend_backend_scan_session_worker_impl(
                 &runtime,
                 transition(cleanup_diagnostic_sink),
                 outcomes,
-                false,
                 &reaper,
                 &mut reservation,
                 fixed_power,
@@ -7156,7 +7164,6 @@ fn start_frontend_backend_scan_session_worker_impl(
                         &runtime,
                         transition(cleanup_diagnostic_sink),
                         outcomes,
-                        false,
                         &reaper,
                         &mut reservation,
                         fixed_power,
@@ -7349,7 +7356,7 @@ fn stop_frontend_object_without_join(
     )?;
     let (frontend_id, _) =
         resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
-    let replacement_generation = match reaper.pending_state(frontend_id, kind)? {
+    let replacement_generation = match reaper.pending_state(FrontendRuntimeId(frontend_id), kind)? {
         FrontendWorkerReaperPendingState::NotPending => None,
         FrontendWorkerReaperPendingState::CleanupOnly => return Ok(()),
         FrontendWorkerReaperPendingState::Replacement(replacement_kind, generation)
@@ -7390,7 +7397,7 @@ fn stop_frontend_object_without_join(
             FrontendWorkerKind::Scan => FrontendWorkerKind::Tune,
         };
         // 別種の回収義務が残る間は旧世代を維持し、その完了に給電解放を任せる。
-        if reaper.pending_state(frontend_id, other_kind)?
+        if reaper.pending_state(FrontendRuntimeId(frontend_id), other_kind)?
             == FrontendWorkerReaperPendingState::CleanupOnly
         {
             return Ok(());
@@ -7586,7 +7593,7 @@ fn stop_frontend_object_without_join(
     // worker移管から予約までの間に世代を更新しないようにする。
     let reservation = if tickets.is_err() {
         match reaper.runtime.reserve_pending([(
-            (frontend_id, kind),
+            (FrontendRuntimeId(frontend_id), kind),
             FrontendWorkerReaperPendingState::CleanupOnly,
         )]) {
             Ok(reservation) => Some(reservation),
@@ -7620,7 +7627,7 @@ fn stop_frontend_object_without_join(
             let deadline_diagnostic_sink = cleanup_diagnostic_sink.clone();
             let job = FrontendWorkerReaperJob {
                 caller: None,
-                keys: vec![(frontend_id, kind)],
+                keys: vec![(FrontendRuntimeId(frontend_id), kind)],
 
                 tickets,
                 accepted_completed: 0,
@@ -7941,7 +7948,7 @@ fn close_frontend_workers_and_live_data_with_sink(
         HalError::cleanup_failed("frontend close cleanup", "worker close deadline overflow")
     })?;
     reaper.wait_until_frontend_released(
-        frontend_id,
+        FrontendRuntimeId(frontend_id),
         deadline.saturating_duration_since(Instant::now()),
     )?;
     let sink = cleanup_diagnostic_sink?;
@@ -7997,11 +8004,11 @@ fn close_frontend_workers_and_live_data_with_sink(
             Err(tickets) => {
                 let reservation = reaper.runtime.reserve_pending([
                     (
-                        (frontend_id, FrontendWorkerKind::Tune),
+                        (FrontendRuntimeId(frontend_id), FrontendWorkerKind::Tune),
                         FrontendWorkerReaperPendingState::CleanupOnly,
                     ),
                     (
-                        (frontend_id, FrontendWorkerKind::Scan),
+                        (FrontendRuntimeId(frontend_id), FrontendWorkerKind::Scan),
                         FrontendWorkerReaperPendingState::CleanupOnly,
                     ),
                 ])?;
@@ -8017,8 +8024,8 @@ fn close_frontend_workers_and_live_data_with_sink(
             let (sender, receiver) = mpsc::sync_channel(0);
             let job = FrontendWorkerReaperJob::caller_wait(
                 vec![
-                    (frontend_id, FrontendWorkerKind::Tune),
-                    (frontend_id, FrontendWorkerKind::Scan),
+                    (FrontendRuntimeId(frontend_id), FrontendWorkerKind::Tune),
+                    (FrontendRuntimeId(frontend_id), FrontendWorkerKind::Scan),
                 ],
                 tickets,
                 Instant::now(),
@@ -8359,7 +8366,9 @@ mod scan_contract_tests {
                     HalError::Busy { .. }
                 ))
             ));
-            assert!(!reaper.has_pending_frontend(frontend_id).unwrap());
+            assert!(!reaper
+                .has_pending_frontend(FrontendRuntimeId(frontend_id))
+                .unwrap());
         }
         // 同じ初期状態のDemuxが初めて発行する票と照合し、失敗時の余分な退避を検出する。
         let mut guard = runtime.lock().unwrap();
@@ -8711,7 +8720,10 @@ mod scan_contract_tests {
         if matching {
             ensure_frontend_worker_reaper(&runtime)
                 .unwrap()
-                .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                .wait_until_frontend_released(
+                    FrontendRuntimeId(frontend_id),
+                    Duration::from_secs(2),
+                )
                 .unwrap();
             assert!(notification_rx.try_recv().is_err());
         } else {
@@ -8793,7 +8805,10 @@ mod scan_contract_tests {
             );
             ensure_frontend_worker_reaper(&runtime)
                 .unwrap()
-                .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                .wait_until_frontend_released(
+                    FrontendRuntimeId(frontend_id),
+                    Duration::from_secs(2),
+                )
                 .unwrap();
         }
         close_frontend_workers_and_live_data(
@@ -9085,7 +9100,7 @@ mod scan_contract_tests {
             let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
             assert_eq!(
                 reaper
-                    .pending_state(frontend_id, FrontendWorkerKind::Tune)
+                    .pending_state(FrontendRuntimeId(frontend_id), FrontendWorkerKind::Tune)
                     .unwrap(),
                 FrontendWorkerReaperPendingState::Replacement(
                     FrontendWorkerKind::Tune,
@@ -9094,7 +9109,7 @@ mod scan_contract_tests {
             );
             assert_eq!(
                 reaper
-                    .pending_state(frontend_id, FrontendWorkerKind::Scan)
+                    .pending_state(FrontendRuntimeId(frontend_id), FrontendWorkerKind::Scan)
                     .unwrap(),
                 FrontendWorkerReaperPendingState::Replacement(
                     FrontendWorkerKind::Tune,
@@ -9159,7 +9174,10 @@ mod scan_contract_tests {
                     Err(mpsc::RecvTimeoutError::Disconnected)
                 ));
                 reaper
-                    .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                    .wait_until_frontend_released(
+                        FrontendRuntimeId(frontend_id),
+                        Duration::from_secs(2),
+                    )
                     .unwrap();
                 continue;
             }
@@ -9167,7 +9185,7 @@ mod scan_contract_tests {
             published_rx.recv_timeout(Duration::from_secs(2)).unwrap();
             assert!(!ensure_frontend_worker_reaper(&runtime)
                 .unwrap()
-                .has_pending_frontend(frontend_id)
+                .has_pending_frontend(FrontendRuntimeId(frontend_id))
                 .unwrap());
             let after_publication = runtime
                 .lock()
@@ -9204,7 +9222,10 @@ mod scan_contract_tests {
             tune.join().unwrap().unwrap();
             ensure_frontend_worker_reaper(&runtime)
                 .unwrap()
-                .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                .wait_until_frontend_released(
+                    FrontendRuntimeId(frontend_id),
+                    Duration::from_secs(2),
+                )
                 .unwrap();
         }
     }
@@ -9318,6 +9339,7 @@ mod scan_contract_tests {
                         let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
                         let begin_runtime = runtime.clone();
                         let (begin_tx, begin_rx) = mpsc::channel();
+                        let (begin_started_tx, begin_started_rx) = mpsc::channel();
                         let begin = std::thread::spawn(move || {
                             let request = FrontendTuneRequest {
                                 system: if deadline_expires {
@@ -9343,6 +9365,7 @@ mod scan_contract_tests {
                                 partial_reception:
                                     FrontendIsdbtPartialReceptionRequirement::Unspecified,
                             };
+                            begin_started_tx.send(()).unwrap();
                             begin_tx
                                 .send(match replacement {
                                     FrontendWorkerKind::Tune => begin_frontend_tune(
@@ -9362,12 +9385,15 @@ mod scan_contract_tests {
                                 })
                                 .unwrap();
                         });
+                        begin_started_rx
+                            .recv_timeout(Duration::from_secs(2))
+                            .unwrap();
                         if !before_ticket {
                             entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                         }
                         if deadline_expires {
                             // 旧TLSを解放せずに期限失敗・給電保持・保留予約を観測する。
-                            let result = begin_rx.recv_timeout(Duration::from_millis(250));
+                            let result = begin_rx.recv_timeout(Duration::from_secs(2));
                             let before = runtime.try_lock().ok().map(|guard| {
                                 (
                                     guard
@@ -9377,7 +9403,9 @@ mod scan_contract_tests {
                                     guard
                                         .registry()
                                         .frontend_fixed_power_lnb(FrontendRuntimeId(frontend_id)),
-                                    reaper.pending_state(frontend_id, replacement).unwrap(),
+                                    reaper
+                                        .pending_state(FrontendRuntimeId(frontend_id), replacement)
+                                        .unwrap(),
                                 )
                             });
                             release_tx.send(()).unwrap();
@@ -9402,7 +9430,10 @@ mod scan_contract_tests {
                             assert_eq!(lease, Some(lnb_id));
                             assert_eq!(pending, FrontendWorkerReaperPendingState::CleanupOnly);
                             reaper
-                                .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                                .wait_until_frontend_released(
+                                    FrontendRuntimeId(frontend_id),
+                                    Duration::from_secs(2),
+                                )
                                 .unwrap();
                             let mut guard = runtime.lock().unwrap();
                             let after = guard
@@ -9434,7 +9465,9 @@ mod scan_contract_tests {
                         let deadline = Instant::now() + Duration::from_millis(500);
                         let observed = loop {
                             if let Ok(guard) = runtime.try_lock() {
-                                if reaper.pending_state(frontend_id, replacement).unwrap()
+                                if reaper
+                                    .pending_state(FrontendRuntimeId(frontend_id), replacement)
+                                    .unwrap()
                                     == FrontendWorkerReaperPendingState::Replacement(replacement, 1)
                                 {
                                     break Some(
@@ -9473,7 +9506,9 @@ mod scan_contract_tests {
                                 ))
                             ));
                         }
-                        assert!(!reaper.has_pending_frontend(frontend_id).unwrap());
+                        assert!(!reaper
+                            .has_pending_frontend(FrontendRuntimeId(frontend_id))
+                            .unwrap());
                     }
                 }
             }
@@ -9515,7 +9550,11 @@ mod scan_contract_tests {
                         .frontend_runtime_snapshot(frontend_id)
                         .unwrap(),
                     reaper
-                        .reserve_replacement(frontend_id, replacement, generation)
+                        .reserve_replacement(
+                            FrontendRuntimeId(frontend_id),
+                            replacement,
+                            generation,
+                        )
                         .unwrap(),
                 )
             };
@@ -9538,9 +9577,13 @@ mod scan_contract_tests {
                 .unwrap();
             assert!(after.generation > before.generation);
             assert!(after.live_reader_descriptor.is_none());
-            assert!(reaper.has_pending_frontend(frontend_id).unwrap());
+            assert!(reaper
+                .has_pending_frontend(FrontendRuntimeId(frontend_id))
+                .unwrap());
             assert_eq!(
-                reaper.pending_state(frontend_id, replacement).unwrap(),
+                reaper
+                    .pending_state(FrontendRuntimeId(frontend_id), replacement)
+                    .unwrap(),
                 FrontendWorkerReaperPendingState::Replacement(replacement, before.generation)
             );
             stop_operation_for_test(&runtime, object_id, object_generation, replacement).unwrap();
@@ -9649,7 +9692,7 @@ mod scan_contract_tests {
                     .frontend_runtime_snapshot(frontend_id.0)
                     .unwrap();
                 assert_eq!(
-                    reaper.pending_state(frontend_id.0, active).unwrap(),
+                    reaper.pending_state(frontend_id, active).unwrap(),
                     FrontendWorkerReaperPendingState::CleanupOnly
                 );
                 for requested in [active, other] {
@@ -9679,7 +9722,7 @@ mod scan_contract_tests {
                 }
                 release_tx.send(()).unwrap();
                 reaper
-                    .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
+                    .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
                     .unwrap();
                 let guard = runtime.lock().unwrap();
                 assert_eq!(
@@ -9899,7 +9942,9 @@ mod scan_contract_tests {
             observed_deadline,
             "worker解放前に期限処理が実行されていません"
         );
-        assert!(reaper.has_pending_frontend(frontend_id).unwrap());
+        assert!(reaper
+            .has_pending_frontend(FrontendRuntimeId(frontend_id))
+            .unwrap());
         assert_eq!(
             runtime
                 .lock()
@@ -9914,7 +9959,7 @@ mod scan_contract_tests {
 
         release_tx.send(()).unwrap();
         reaper
-            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+            .wait_until_frontend_released(FrontendRuntimeId(frontend_id), Duration::from_secs(2))
             .unwrap();
         assert_eq!(
             runtime
@@ -9939,7 +9984,9 @@ mod scan_contract_tests {
         ));
         let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
         for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
-            let reservation = reaper.reserve_replacement(7, kind, 0).unwrap();
+            let reservation = reaper
+                .reserve_replacement(FrontendRuntimeId(7), kind, 0)
+                .unwrap();
             let budget = Duration::from_millis(
                 runtime
                     .lock()
@@ -9949,15 +9996,17 @@ mod scan_contract_tests {
             );
             let started = Instant::now();
             assert!(matches!(
-                reaper.wait_until_frontend_released(7, budget),
+                reaper.wait_until_frontend_released(FrontendRuntimeId(7), budget),
                 Err(HalError::CleanupFailed { .. })
             ));
             assert!(started.elapsed() < Duration::from_secs(1));
-            assert!(reaper.has_pending_frontend(7).unwrap());
-            assert!(reaper.reserve_replacement(7, kind, 0).is_err());
+            assert!(reaper.has_pending_frontend(FrontendRuntimeId(7)).unwrap());
+            assert!(reaper
+                .reserve_replacement(FrontendRuntimeId(7), kind, 0)
+                .is_err());
             reaper.release_replacement_reservation(reservation).unwrap();
             assert!(reaper
-                .wait_until_frontend_released(7, Duration::ZERO)
+                .wait_until_frontend_released(FrontendRuntimeId(7), Duration::ZERO)
                 .is_ok());
         }
     }
@@ -10194,7 +10243,9 @@ mod scan_contract_tests {
                     .registry()
                     .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
                     .is_empty()
-                    && reaper.pending_state(frontend_id, kind).unwrap()
+                    && reaper
+                        .pending_state(FrontendRuntimeId(frontend_id), kind)
+                        .unwrap()
                         == FrontendWorkerReaperPendingState::CleanupOnly
             });
             release_tx.send(()).unwrap();
@@ -10208,7 +10259,10 @@ mod scan_contract_tests {
             );
             assert_eq!(before, Some(true));
             reaper
-                .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                .wait_until_frontend_released(
+                    FrontendRuntimeId(frontend_id),
+                    Duration::from_secs(2),
+                )
                 .unwrap();
             close_frontend_workers_and_live_data(
                 runtime.clone(),
@@ -10317,7 +10371,7 @@ mod scan_contract_tests {
         let previous = reaper
             .runtime
             .reserve_pending([(
-                (frontend_id, FrontendWorkerKind::Tune),
+                (FrontendRuntimeId(frontend_id), FrontendWorkerKind::Tune),
                 FrontendWorkerReaperPendingState::CleanupOnly,
             )])
             .unwrap();
@@ -11472,7 +11526,7 @@ mod scan_contract_tests {
                         Some(expected_timeout.clone())
                     );
                     assert_eq!(
-                        reaper.pending_state(frontend_id.0, replacement).unwrap(),
+                        reaper.pending_state(frontend_id, replacement).unwrap(),
                         FrontendWorkerReaperPendingState::CleanupOnly
                     );
                 } else {
@@ -11482,7 +11536,7 @@ mod scan_contract_tests {
                         // 旧worker停止票の取得・待機開始が完了したことにならない。
                         let pending = {
                             let _guard = runtime.lock().unwrap();
-                            reaper.pending_state(frontend_id.0, replacement).unwrap()
+                            reaper.pending_state(frontend_id, replacement).unwrap()
                         };
                         if pending
                             == FrontendWorkerReaperPendingState::Replacement(
@@ -11516,7 +11570,7 @@ mod scan_contract_tests {
                         .recv_timeout(Duration::from_secs(2))
                         .unwrap();
                     assert_eq!(
-                        reaper.pending_state(frontend_id.0, replacement).unwrap(),
+                        reaper.pending_state(frontend_id, replacement).unwrap(),
                         if cleanup_failed {
                             FrontendWorkerReaperPendingState::Replacement(
                                 replacement,
@@ -11549,7 +11603,7 @@ mod scan_contract_tests {
                             Err(mpsc::RecvTimeoutError::Timeout)
                         ));
                         assert_eq!(
-                            reaper.pending_state(frontend_id.0, replacement).unwrap(),
+                            reaper.pending_state(frontend_id, replacement).unwrap(),
                             FrontendWorkerReaperPendingState::Replacement(
                                 replacement,
                                 replacement_generation
@@ -11569,7 +11623,7 @@ mod scan_contract_tests {
                     }
                     begin.join().unwrap();
                     reaper
-                        .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
+                        .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
                         .unwrap();
                     let mut guard = runtime.lock().unwrap();
                     assert!(!guard.failure_state().snapshot().service_critical);
@@ -11657,7 +11711,7 @@ mod scan_contract_tests {
                 }
                 begin.join().unwrap();
                 reaper
-                    .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
+                    .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
                     .unwrap();
                 // 予約が消滅しても別種の旧workerの回収義務が残る場合は、
                 // 同じ停止要求を再度受理しても世代・固定給電を変更しない。
@@ -11668,7 +11722,7 @@ mod scan_contract_tests {
                         .frontend_txn()
                         .has_uncollected_frontend_cleanup(frontend_id, Some(old_kind)));
                     assert_eq!(
-                        reaper.pending_state(frontend_id.0, replacement).unwrap(),
+                        reaper.pending_state(frontend_id, replacement).unwrap(),
                         FrontendWorkerReaperPendingState::NotPending
                     );
                     stop_operation_for_test(&runtime, object_id, object_generation, replacement)
@@ -11803,7 +11857,7 @@ mod scan_contract_tests {
                         } else {
                             &reaper
                         })
-                        .reserve_replacement(frontend_id.0, FrontendWorkerKind::Scan, generation)
+                        .reserve_replacement(frontend_id, FrontendWorkerKind::Scan, generation)
                         .unwrap(),
                     );
                     let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -11826,7 +11880,6 @@ mod scan_contract_tests {
                             cleanup_diagnostic_sink: sink.clone(),
                         },
                         Vec::new(),
-                        false,
                         &reaper,
                         &mut reservation,
                         &mut fixed_power,
@@ -11861,7 +11914,7 @@ mod scan_contract_tests {
                                 .fixed_power_release_evidence(frontend_id)
                                 .is_none());
                         }
-                        assert!(reaper.has_pending_frontend(frontend_id.0).unwrap());
+                        assert!(reaper.has_pending_frontend(frontend_id).unwrap());
                         assert!(finish_replacement_with_reservation(
                             &runtime,
                             &reaper,
@@ -11869,7 +11922,7 @@ mod scan_contract_tests {
                             result
                         )
                         .is_err());
-                        assert!(!reaper.has_pending_frontend(frontend_id.0).unwrap());
+                        assert!(!reaper.has_pending_frontend(frontend_id).unwrap());
                         if let Some(preparation) = fixed_power.take() {
                             FrontendTuneScanTxn::finish_fixed_power_after_begin(
                                 preparation,
@@ -11899,8 +11952,8 @@ mod scan_contract_tests {
                         called.load(std::sync::atomic::Ordering::SeqCst),
                         !foreign_reservation
                     );
-                    assert!(!foreign.has_pending_frontend(frontend_id.0).unwrap());
-                    assert!(!reaper.has_pending_frontend(frontend_id.0).unwrap());
+                    assert!(!foreign.has_pending_frontend(frontend_id).unwrap());
+                    assert!(!reaper.has_pending_frontend(frontend_id).unwrap());
                     let guard = runtime.lock().unwrap();
                     assert_eq!(
                         guard.failure_state().snapshot().service_critical,
@@ -12400,7 +12453,7 @@ mod scan_contract_tests {
                         let deadline = Instant::now() + Duration::from_secs(2);
                         loop {
                             let guard = runtime.lock().unwrap();
-                            if reaper.has_pending_frontend(frontend_id.0).unwrap() {
+                            if reaper.has_pending_frontend(frontend_id).unwrap() {
                                 assert_eq!(
                                     guard
                                         .query()
@@ -12436,7 +12489,7 @@ mod scan_contract_tests {
                         wait_go_tx.send(()).unwrap();
                         continuation.unwrap().join().unwrap().unwrap();
                         reaper
-                            .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
+                            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
                             .unwrap();
                         assert_eq!(
                             continuation_notification_rx.try_iter().collect::<Vec<_>>(),
@@ -12866,7 +12919,11 @@ mod scan_contract_tests {
             .unwrap()
             .install_frontend_worker_reaper_handle(reaper.clone());
         let full = reaper
-            .reserve_replacement(frontend_id.0 + 10, FrontendWorkerKind::Tune, 1)
+            .reserve_replacement(
+                FrontendRuntimeId(frontend_id.0 + 10),
+                FrontendWorkerKind::Tune,
+                1,
+            )
             .unwrap();
         (reaper, full)
     }
@@ -13888,7 +13945,7 @@ mod scan_contract_tests {
                     .frontend_worker_cleanup_diagnostic_sink();
                 let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
                 let reservation = reaper
-                    .reserve_replacement(frontend_id.0, replacement_kind, 1)
+                    .reserve_replacement(frontend_id, replacement_kind, 1)
                     .unwrap();
                 transfer_frontend_replacement_wait_failure(
                     &runtime,
@@ -13923,7 +13980,7 @@ mod scan_contract_tests {
                 if !newer_generation {
                     for requested in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
                         assert_eq!(
-                            reaper.pending_state(frontend_id.0, requested).unwrap(),
+                            reaper.pending_state(frontend_id, requested).unwrap(),
                             FrontendWorkerReaperPendingState::CleanupOnly
                         );
                         stop_operation_for_test(
@@ -13947,7 +14004,7 @@ mod scan_contract_tests {
                 }
                 release_tx.send(()).unwrap();
                 reaper
-                    .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
+                    .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
                     .unwrap();
                 let guard = runtime.lock().unwrap();
                 assert_eq!(
@@ -14065,7 +14122,11 @@ mod scan_contract_tests {
         )
         .unwrap();
         let reservation = reaper
-            .reserve_replacement(frontend_id, FrontendWorkerKind::Tune, generation)
+            .reserve_replacement(
+                FrontendRuntimeId(frontend_id),
+                FrontendWorkerKind::Tune,
+                generation,
+            )
             .unwrap();
         let replacement_error = HalError::Unsupported("replacement was already rejected");
         let result = transfer_frontend_replacement_wait_failure(
@@ -14106,11 +14167,13 @@ mod scan_contract_tests {
             backend_observed,
             "Scan未完了中のbackend失敗受理が欠落しています"
         );
-        assert!(reaper.has_pending_frontend(frontend_id).unwrap());
+        assert!(reaper
+            .has_pending_frontend(FrontendRuntimeId(frontend_id))
+            .unwrap());
 
         release_tx.send(()).unwrap();
         reaper
-            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+            .wait_until_frontend_released(FrontendRuntimeId(frontend_id), Duration::from_secs(2))
             .unwrap();
         let diagnostics = sink.snapshot().unwrap();
         let completed = diagnostics
@@ -14244,8 +14307,8 @@ mod scan_contract_tests {
             .enqueue(FrontendWorkerReaperJob {
                 caller: None,
                 keys: vec![
-                    (frontend_id, FrontendWorkerKind::Tune),
-                    (frontend_id, FrontendWorkerKind::Scan),
+                    (FrontendRuntimeId(frontend_id), FrontendWorkerKind::Tune),
+                    (FrontendRuntimeId(frontend_id), FrontendWorkerKind::Scan),
                 ],
 
                 tickets: FrontendWorkerReaperTicketGroup::new(vec![
@@ -14277,14 +14340,16 @@ mod scan_contract_tests {
                 .count()
         };
         assert_eq!(terminal_count(), 1, "残りのscan終了前にTune終端を受理する");
-        assert!(reaper.has_pending_frontend(frontend_id).unwrap());
+        assert!(reaper
+            .has_pending_frontend(FrontendRuntimeId(frontend_id))
+            .unwrap());
         scan_release_tx.send(()).unwrap();
         assert!(completion_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .is_ok());
         reaper
-            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+            .wait_until_frontend_released(FrontendRuntimeId(frontend_id), Duration::from_secs(2))
             .unwrap();
         assert_eq!(
             terminal_count(),
@@ -14562,8 +14627,8 @@ mod scan_contract_tests {
             .enqueue(FrontendWorkerReaperJob {
                 caller: None,
                 keys: vec![
-                    (frontend_id, FrontendWorkerKind::Scan),
-                    (frontend_id, FrontendWorkerKind::Tune),
+                    (FrontendRuntimeId(frontend_id), FrontendWorkerKind::Scan),
+                    (FrontendRuntimeId(frontend_id), FrontendWorkerKind::Tune),
                 ],
 
                 tickets,
@@ -14619,14 +14684,16 @@ mod scan_contract_tests {
             1,
             "後続Tuneの終端が初回期限時に受理されていません"
         );
-        assert!(reaper.has_pending_frontend(frontend_id).unwrap());
+        assert!(reaper
+            .has_pending_frontend(FrontendRuntimeId(frontend_id))
+            .unwrap());
         scan_release_tx.send(()).unwrap();
         assert!(completion_rx
             .recv_timeout(Duration::from_secs(2))
             .unwrap()
             .is_ok());
         reaper
-            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+            .wait_until_frontend_released(FrontendRuntimeId(frontend_id), Duration::from_secs(2))
             .unwrap();
         assert_eq!(
             terminal_count(),
@@ -14677,7 +14744,7 @@ mod scan_contract_tests {
         let (completed_tx, completed_rx) = mpsc::channel();
         let job = FrontendWorkerReaperJob {
             caller: None,
-            keys: vec![(43, FrontendWorkerKind::Tune)],
+            keys: vec![(FrontendRuntimeId(43), FrontendWorkerKind::Tune)],
 
             tickets: FrontendWorkerReaperTicketGroup::new(vec![(FrontendWorkerKind::Tune, ticket)]),
             accepted_completed: 0,
@@ -14698,7 +14765,7 @@ mod scan_contract_tests {
         assert_eq!(
             reaper
                 .runtime
-                .pending_value(&(43, FrontendWorkerKind::Tune))
+                .pending_value(&(FrontendRuntimeId(43), FrontendWorkerKind::Tune))
                 .unwrap(),
             Some(FrontendWorkerReaperPendingState::CleanupOnly),
             "期限超過後も元の回収予約を保持する"
@@ -14720,7 +14787,10 @@ mod scan_contract_tests {
         );
         reaper
             .runtime
-            .wait_until_released([&(43, FrontendWorkerKind::Tune)], Duration::from_secs(2))
+            .wait_until_released(
+                [&(FrontendRuntimeId(43), FrontendWorkerKind::Tune)],
+                Duration::from_secs(2),
+            )
             .unwrap();
     }
 

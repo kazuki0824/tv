@@ -1053,12 +1053,6 @@ impl<'a> FrontendTxn<'a> {
             .owns_frontend_worker_context(context)
     }
 
-    pub(crate) fn accept_frontend_physical_cleanup(&mut self, context: &FrontendWorkerContext) {
-        self.runtime
-            .frontend_workers
-            .accept_frontend_physical_cleanup(context);
-    }
-
     pub(crate) fn has_frontend_cleanup_obligations(
         &self,
         frontend_id: FrontendRuntimeId,
