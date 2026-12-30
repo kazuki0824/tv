@@ -325,11 +325,40 @@ impl FilterEventDeliverySnapshot {
 ///     TunerServiceRuntime::consume_playback_dvr_for_object(runtime, AidlObjectId(1), AidlObjectGeneration(1)).unwrap();
 /// }
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// fn discard(runtime: &mut TunerServiceRuntime) {
+///     let _result = runtime.poll_filter_delay_delivery().map(|batch| batch.next_deadline);
+/// }
+/// ```
+/// ```compile_fail,E0616
+/// use std::sync::{Arc, Mutex};
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// use maleicacid_tuner_hal2_domain_request::{AidlObjectId, AidlObjectGeneration};
+/// fn discard(runtime: &Arc<Mutex<TunerServiceRuntime>>) {
+///     let _result = TunerServiceRuntime::consume_playback_dvr_for_object(runtime, AidlObjectId(1), AidlObjectGeneration(1))
+///         .map(|batch| batch.next_deadline);
+/// }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// fn discard(runtime: &mut TunerServiceRuntime) {
+///     runtime.poll_filter_delay_delivery().unwrap().into_parts();
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "取得済み通知を配送または回収する必要があります"]
 pub struct FilterCallbackBatch {
     pub snapshots: Vec<FilterEventDeliverySnapshot>,
-    pub next_deadline: Option<std::time::Instant>,
+    next_deadline: Option<std::time::Instant>,
+}
+
+impl FilterCallbackBatch {
+    #[must_use = "取得済み通知を配送または回収してください"]
+    pub fn into_parts(self) -> (Vec<FilterEventDeliverySnapshot>, Option<std::time::Instant>) {
+        (self.snapshots, self.next_deadline)
+    }
 }
 
 /// 部分失敗時も既に取得済みの正常な通知を呼出し元へ返す。
@@ -345,6 +374,23 @@ pub struct FilterCallbackBatch {
 /// use maleicacid_tuner_hal2_domain_request::{AidlObjectId, AidlObjectGeneration};
 /// fn discard(runtime: &Arc<Mutex<TunerServiceRuntime>>) {
 ///     TunerServiceRuntime::consume_playback_dvr_for_object(runtime, AidlObjectId(1), AidlObjectGeneration(1)).unwrap_err();
+/// }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// fn discard(runtime: &mut TunerServiceRuntime) {
+///     runtime.poll_filter_delay_delivery().unwrap_err().into_parts();
+/// }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use std::sync::{Arc, Mutex};
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// use maleicacid_tuner_hal2_domain_request::{AidlObjectId, AidlObjectGeneration};
+/// fn discard(runtime: &Arc<Mutex<TunerServiceRuntime>>) {
+///     TunerServiceRuntime::consume_playback_dvr_for_object(runtime, AidlObjectId(1), AidlObjectGeneration(1))
+///         .unwrap_err().into_parts();
 /// }
 /// ```
 /// ```compile_fail,E0616
@@ -374,6 +420,7 @@ impl FilterCallbackBatchFailure {
         &self.error
     }
 
+    #[must_use = "取得済み通知とエラーを回収してください"]
     pub fn into_parts(self) -> (HalError, Vec<FilterEventDeliverySnapshot>) {
         (self.error, self.snapshots)
     }

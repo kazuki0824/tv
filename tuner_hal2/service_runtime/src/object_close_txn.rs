@@ -3194,14 +3194,14 @@ mod tests {
         );
     }
 
-    fn open_record_dvr_for_close_test(
+    fn prepare_record_dvr_for_close_test(
         runtime: &crate::object_method_use_case::SharedObjectMethodRuntime,
         parent: &RuntimeObjectEntry,
         buffer_size: i32,
     ) -> RuntimeObjectEntry {
         use crate::ObjectMethodUseCase;
         use maleicacid_tuner_hal2_domain_request::{DvrOpenKind, OpenDvrRequest};
-        let entry = ObjectMethodUseCase::execute_after_live(
+        ObjectMethodUseCase::execute_after_live(
             runtime,
             parent.object_id(),
             parent.generation(),
@@ -3225,33 +3225,24 @@ mod tests {
             },
         )
         .unwrap()
-        .runtime_entry;
-        let mut guard = runtime.lock().unwrap();
-        assert!(!guard.has_callback_registration(
-            AidlObjectKind::Dvr,
-            entry.object_id(),
-            entry.generation(),
-            AidlApi::DemuxOpenDvr
-        ));
-        assert!(guard
-            .commit_prepared_child_object(
-                entry.object_id(),
-                AidlObjectGeneration(entry.generation().0 + 1)
-            )
-            .is_err());
-        assert!(!guard.has_callback_registration(
-            AidlObjectKind::Dvr,
-            entry.object_id(),
-            entry.generation(),
-            AidlApi::DemuxOpenDvr
-        ));
-        guard
+        .runtime_entry
+    }
+
+    fn open_record_dvr_for_close_test(
+        runtime: &crate::object_method_use_case::SharedObjectMethodRuntime,
+        parent: &RuntimeObjectEntry,
+        buffer_size: i32,
+    ) -> RuntimeObjectEntry {
+        let entry = prepare_record_dvr_for_close_test(runtime, parent, buffer_size);
+        runtime
+            .lock()
+            .unwrap()
             .commit_prepared_child_object(entry.object_id(), entry.generation())
             .unwrap();
         entry
     }
 
-    fn open_filter_for_close_test(
+    fn prepare_filter_for_close_test(
         runtime: &crate::object_method_use_case::SharedObjectMethodRuntime,
         parent: &RuntimeObjectEntry,
         open_type: maleicacid_tuner_hal2_demux::FilterOpenType,
@@ -3260,7 +3251,7 @@ mod tests {
         use crate::ObjectMethodUseCase;
         use maleicacid_tuner_hal2_demux::OpenFilterRequest;
         use maleicacid_tuner_hal2_domain_request::RuntimeExecutableRequest;
-        let entry = ObjectMethodUseCase::execute_after_live(
+        ObjectMethodUseCase::execute_after_live(
             runtime,
             parent.object_id(),
             parent.generation(),
@@ -3269,7 +3260,7 @@ mod tests {
                 let request = OpenFilterRequest {
                     open_type,
                     buffer_size,
-                    callback_present: false,
+                    callback_present: true,
                 };
                 Ok((
                     AidlMethodCall::DemuxOpenFilter(RuntimeExecutableRequest::OpenFilter(
@@ -3290,27 +3281,19 @@ mod tests {
             },
         )
         .unwrap()
-        .runtime_entry;
-        let mut guard = runtime.lock().unwrap();
-        assert!(!guard.has_callback_registration(
-            AidlObjectKind::Filter,
-            entry.object_id(),
-            entry.generation(),
-            AidlApi::DemuxOpenFilter
-        ));
-        assert!(guard
-            .commit_prepared_child_object(
-                entry.object_id(),
-                AidlObjectGeneration(entry.generation().0 + 1)
-            )
-            .is_err());
-        assert!(!guard.has_callback_registration(
-            AidlObjectKind::Filter,
-            entry.object_id(),
-            entry.generation(),
-            AidlApi::DemuxOpenFilter
-        ));
-        guard
+        .runtime_entry
+    }
+
+    fn open_filter_for_close_test(
+        runtime: &crate::object_method_use_case::SharedObjectMethodRuntime,
+        parent: &RuntimeObjectEntry,
+        open_type: maleicacid_tuner_hal2_demux::FilterOpenType,
+        buffer_size: i32,
+    ) -> RuntimeObjectEntry {
+        let entry = prepare_filter_for_close_test(runtime, parent, open_type, buffer_size);
+        runtime
+            .lock()
+            .unwrap()
             .commit_prepared_child_object(entry.object_id(), entry.generation())
             .unwrap();
         entry
@@ -3402,9 +3385,28 @@ mod tests {
 
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let parent = open_demux_for_close_test(&runtime);
-        let filter = open_filter_for_close_test(&runtime, &parent, FilterOpenType::TsSection, 4096);
-        let dvr = open_record_dvr_for_close_test(&runtime, &parent, 188);
+        let filter =
+            prepare_filter_for_close_test(&runtime, &parent, FilterOpenType::TsSection, 4096);
+        let dvr = prepare_record_dvr_for_close_test(&runtime, &parent, 188);
         let mut guard = runtime.lock().unwrap();
+        let demux = guard
+            .registry()
+            .demux_runtime(crate::registry::DemuxRuntimeId(
+                i32::try_from(parent.public_runtime_id().0).unwrap(),
+            ))
+            .unwrap();
+        assert!(
+            demux
+                .filter_snapshot(i32::try_from(filter.public_runtime_id().0).unwrap())
+                .unwrap()
+                .callback_present
+        );
+        assert!(
+            demux
+                .dvr_snapshot(i32::try_from(dvr.public_runtime_id().0).unwrap())
+                .unwrap()
+                .callback_present
+        );
         let registered = |runtime: &TunerServiceRuntime, entry: &RuntimeObjectEntry, api| {
             runtime.has_callback_registration(
                 entry.object_kind(),
@@ -3413,6 +3415,31 @@ mod tests {
                 api,
             )
         };
+        for (entry, api) in [
+            (&filter, AidlApi::DemuxOpenFilter),
+            (&dvr, AidlApi::DemuxOpenDvr),
+        ] {
+            let rejected_generation = AidlObjectGeneration(entry.generation().0 + 1);
+            let rejected_registered = |runtime: &TunerServiceRuntime| {
+                runtime.has_callback_registration(
+                    entry.object_kind(),
+                    entry.object_id(),
+                    rejected_generation,
+                    api,
+                )
+            };
+            assert!(!registered(&guard, entry, api));
+            assert!(!rejected_registered(&guard));
+            assert!(guard
+                .commit_prepared_child_object(entry.object_id(), rejected_generation)
+                .is_err());
+            assert!(!registered(&guard, entry, api));
+            assert!(!rejected_registered(&guard));
+            guard
+                .commit_prepared_child_object(entry.object_id(), entry.generation())
+                .unwrap();
+            assert!(!rejected_registered(&guard));
+        }
         assert!(registered(&guard, &filter, AidlApi::DemuxOpenFilter));
         assert!(registered(&guard, &dvr, AidlApi::DemuxOpenDvr));
         assert!(!registered(&guard, &filter, AidlApi::DemuxOpenDvr));

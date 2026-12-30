@@ -271,7 +271,7 @@ fn run_filter_delay_delivery(
             guard.poll_filter_delay_delivery()
         };
         let (snapshots, deadline) = match polled {
-            Ok(batch) => (batch.snapshots, batch.next_deadline),
+            Ok(batch) => batch.into_parts(),
             Err(failure) => {
                 let (error, snapshots) = failure.into_parts();
                 // 抽出失敗でも既に取得済みの正常な票を既存配送経路へ渡す。

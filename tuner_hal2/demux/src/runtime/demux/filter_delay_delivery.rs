@@ -8,6 +8,13 @@ use maleicacid_tuner_hal2_common::FirstErrorCollector;
 /// use maleicacid_tuner_hal2_demux::DemuxRuntime;
 /// fn discard(demux: &mut DemuxRuntime) { demux.take_ready_filter_callback_report().unwrap_err(); }
 /// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::DemuxRuntime;
+/// fn discard(demux: &mut DemuxRuntime) {
+///     demux.take_ready_filter_callback_report().unwrap_err().into_parts();
+/// }
+/// ```
 /// ```compile_fail,E0616
 /// use maleicacid_tuner_hal2_demux::DemuxRuntime;
 /// fn discard(demux: &mut DemuxRuntime) {

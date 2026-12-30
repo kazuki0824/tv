@@ -827,13 +827,13 @@ impl<'a> ObjectCloseRuntimeExecutor for AidlObjectCloseRuntimeExecutor<'a> {
     }
 }
 
-struct AidlObjectArtifactCleanupExecutor<'a> {
+pub(crate) struct AidlObjectArtifactCleanupExecutor<'a> {
     context: &'a SharedAidlServiceContext,
     dvr_wait_deadline: Option<Instant>,
 }
 
 impl<'a> AidlObjectArtifactCleanupExecutor<'a> {
-    fn new(context: &'a SharedAidlServiceContext, dvr_wait_deadline: Option<Instant>) -> Self {
+    pub(crate) fn new(context: &'a SharedAidlServiceContext, dvr_wait_deadline: Option<Instant>) -> Self {
         Self {
             context,
             dvr_wait_deadline,

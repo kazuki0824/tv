@@ -1060,7 +1060,7 @@ mod tests {
     }
 
     fn open_demux_and_dvr() -> (
-        crate::service_context::SharedTunerRuntime,
+        crate::service_context::SharedAidlServiceContext,
         AidlObjectHandle,
         AidlObjectHandle,
     ) {
@@ -1102,6 +1102,11 @@ mod tests {
         .expect("子DVRを正規open");
         let child_id = child.runtime_entry.object_id();
         let generation = child.runtime_entry.generation();
+        let child_handle = AidlObjectHandle::new(AidlObjectKind::Dvr, child_id, generation);
+        let context = AidlServiceContext::from_shared_runtime_for_test(runtime.clone());
+        context
+            .retain_test_callback_marker(child_handle, AidlApi::DemuxOpenDvr)
+            .unwrap();
         runtime
             .lock()
             .unwrap()
@@ -1113,13 +1118,13 @@ mod tests {
             parent.object_id(),
             parent.generation(),
         );
-        let child_handle = AidlObjectHandle::new(AidlObjectKind::Dvr, child_id, generation);
-        (runtime, parent_handle, child_handle)
+        (context, parent_handle, child_handle)
     }
 
     fn parent_cleanup_delegation_case(expired: bool) {
         use maleicacid_tuner_hal2_service_runtime::close_object_use_case;
-        let (runtime, parent_handle, child_handle) = open_demux_and_dvr();
+        let (context, parent_handle, child_handle) = open_demux_and_dvr();
+        let runtime = context.runtime();
         let _unstarted = close_object_use_case(
             &mut runtime.lock().unwrap(),
             parent_handle.object_id(),
@@ -1129,7 +1134,6 @@ mod tests {
         )
         .expect("親close権限だけを発行し、物理cleanupは開始しない");
         let failure = runtime.lock().unwrap().failure_state();
-        let context = AidlServiceContext::from_shared_runtime_for_test(Arc::clone(&runtime));
         assert_eq!(
             crate::object_runtime::quarantine_drop_leak_object(&context, child_handle)
                 .expect("親ownerとの競合拒否"),
@@ -1180,8 +1184,8 @@ mod tests {
     #[test]
     fn stale_parent_plan_cannot_repeat_child_cleanup() {
         use maleicacid_tuner_hal2_service_runtime::close_object_use_case;
-        let (runtime, parent, child) = open_demux_and_dvr();
-        let context = AidlServiceContext::from_shared_runtime_for_test(runtime.clone());
+        let (context, parent, child) = open_demux_and_dvr();
+        let runtime = context.runtime();
         let stale = close_object_use_case(
             &mut runtime.lock().unwrap(),
             parent.object_id(),
@@ -1282,8 +1286,8 @@ mod tests {
             })
         }
 
-        let (runtime, parent, child) = open_demux_and_dvr();
-        let context = AidlServiceContext::from_shared_runtime_for_test(runtime.clone());
+        let (context, parent, child) = open_demux_and_dvr();
+        let runtime = context.runtime();
         let state = runtime.lock().unwrap().failure_state();
         assert!(fail_close(&context, parent, AidlMethodCall::DemuxClose).is_err());
         assert!(fail_close(&context, child, AidlMethodCall::DvrClose).is_err());
