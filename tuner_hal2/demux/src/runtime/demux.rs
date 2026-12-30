@@ -710,11 +710,24 @@ impl DemuxRuntimeRollbackToken {
 ///     runtime.fail_callback_before_call(1, permit).unwrap_err();
 /// }
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_demux::FilterCallbackCompletionRejection;
+/// fn discard(rejection: FilterCallbackCompletionRejection) {
+///     let _error = rejection.error;
+/// }
+/// ```
 #[must_use = "拒否されたcallback配送権限は発行元で処理してください"]
 #[derive(Debug)]
 pub struct FilterCallbackCompletionRejection {
-    pub error: DemuxRuntimeError,
+    error: DemuxRuntimeError,
     pub permit: FilterCallbackPermit,
+}
+
+impl FilterCallbackCompletionRejection {
+    /// 配送権限を保持したまま失敗理由を参照する。
+    pub fn error(&self) -> &DemuxRuntimeError {
+        &self.error
+    }
 }
 
 /// 拒否結果に含まれる復元票は発行元へ返す必要がある。
@@ -732,6 +745,20 @@ pub struct FilterCallbackCompletionRejection {
 ///     receiver.commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(token)).unwrap_err();
 /// }
 /// ```
+/// ```compile_fail,E0599
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, DemuxRuntimeRollbackToken, DemuxRuntimeRollbackRestoreRequest};
+/// fn reject(receiver: &mut DemuxRuntime, token: DemuxRuntimeRollbackToken) {
+///     receiver.restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token)).unwrap_err().into_issuer_failure();
+/// }
+/// ```
+/// ```compile_fail,E0599
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, DemuxRuntimeRollbackToken, DemuxRuntimeRollbackCommitRequest};
+/// fn reject(receiver: &mut DemuxRuntime, token: DemuxRuntimeRollbackToken) {
+///     receiver.commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(token)).unwrap_err().into_issuer_failure();
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "拒否された復元票は発行元へ返す必要があります"]
 pub enum DemuxRuntimeRollbackFailure {
@@ -743,8 +770,8 @@ pub enum DemuxRuntimeRollbackFailure {
 }
 
 impl DemuxRuntimeRollbackFailure {
-    // 発行元の同一runtime上で実行する上位transaction用。
-    pub fn into_issuer_failure(self) -> DemuxRuntimeError {
+    /// 未消費の復元票を保持したまま診断を参照する。
+    pub fn error(&self) -> &DemuxRuntimeError {
         match self {
             Self::Rejected { error, .. } | Self::Failed(error) => error,
         }
@@ -8045,8 +8072,8 @@ mod dvr_rollback_status_tests {
             .unwrap();
         let err = demux
             .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
-            .unwrap_err()
-            .into_issuer_failure();
+            .unwrap_err();
+        let err = err.error();
         assert_eq!(err.kind, DemuxRuntimeErrorKind::InvalidState);
         assert_eq!(err.id, Some(37));
         // 別の復元票は古い票の不適合によって失われない。

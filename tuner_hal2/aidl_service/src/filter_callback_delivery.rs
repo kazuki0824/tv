@@ -19,10 +19,11 @@ use maleicacid_tuner_hal2_demux::{
 };
 use maleicacid_tuner_hal2_service_runtime::{
     CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport, ClassifiedWorkerTerminalResult,
-    FilterCallbackCompletionRejection, FilterCallbackDeliveryDiagnosticPhase,
-    FilterCallbackDeliveryDiagnosticRecord, FilterCallbackDispatchPlan, FilterEventDelivery,
-    FilterEventDeliverySnapshot, FilterEventDispatcher, TunerServiceRuntime, WorkerContext,
-    WorkerFailureClassifier, WorkerRuntime, WorkerTerminalResult,
+    FilterCallbackCompletionRejection, FilterCallbackDeferError,
+    FilterCallbackDeliveryDiagnosticPhase, FilterCallbackDeliveryDiagnosticRecord,
+    FilterCallbackDispatchPlan, FilterEventDelivery, FilterEventDeliverySnapshot,
+    FilterEventDispatcher, TunerServiceRuntime, WorkerContext, WorkerFailureClassifier,
+    WorkerRuntime, WorkerTerminalResult,
 };
 
 use crate::object_handle::AidlObjectHandle;
@@ -485,8 +486,20 @@ fn plan_current_callback_batch(
             let mut remaining = std::mem::take(batch).into_iter();
             while let Some(event) = remaining.next() {
                 if let Err(error) = service.defer_filter_callback_snapshot(event) {
+                    let primary = match error {
+                        FilterCallbackDeferError::Failed(error) => error,
+                        FilterCallbackDeferError::ForeignOwner { snapshot, .. } => {
+                            // この配送元と同じservice以外の票は移管しない。
+                            // 未処理の回収経路へ元の票を残して不変条件違反を報告する。
+                            batch.push(*snapshot);
+                            HalError::internal(
+                                HalInternalKind::InvariantViolation,
+                                "同一service内のcallback保留移管で発行元が一致しません",
+                            )
+                        }
+                    };
                     batch.extend(remaining);
-                    return Err(error.into_issuer_failure());
+                    return Err(primary);
                 }
             }
             drop(service);
@@ -542,6 +555,14 @@ fn retry_current_callback_batch(
     }
 }
 
+// この配送経路はruntimeから取得したpermitを同じruntimeへ返す。
+// 完了不能なら通常のBinder失敗と同じくpermitのDropで試行を終了する。
+fn finish_rejected_issuer_callback(rejection: FilterCallbackCompletionRejection) -> HalError {
+    let error = rejection.error().clone();
+    drop(rejection.permit);
+    error
+}
+
 // Binder呼出し前の失敗が終端となるのは、受付済みの試行がまだ有効な場合だけ。
 // 並行configureで置換された通常通知は配送計画を再評価する。
 fn fail_before_callback_call(
@@ -557,7 +578,7 @@ fn fail_before_callback_call(
             .and_then(|service| {
                 service
                     .fail_filter_callback_before_call(permit)
-                    .map_err(FilterCallbackCompletionRejection::into_issuer_failure)
+                    .map_err(finish_rejected_issuer_callback)
             });
     let begun = match begun {
         Ok(begun) => begun,
@@ -890,7 +911,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 .and_then(|mut runtime| {
                     runtime
                         .commit_filter_callback_delivery(permit)
-                        .map_err(FilterCallbackCompletionRejection::into_issuer_failure)
+                        .map_err(finish_rejected_issuer_callback)
                 });
                 if let Err(error) = commit_result {
                     failures.push_result(finish_filter_callback_delivery_failure(

@@ -1580,7 +1580,9 @@ impl TunerServiceRuntime {
                         let composed = compose_primary_cleanup_failure(
                             "DVR configure status reporting 巻き戻しに失敗しました",
                             primary,
-                            Self::map_dvr_runtime_error(rollback_error.into_issuer_failure()),
+                            Self::map_dvr_runtime_error(super::demux_rollback_issuer_failure(
+                                rollback_error,
+                            )),
                         );
                         self.record_demux_transaction_diagnostic(
                             DemuxTransactionDiagnosticRecord::dvr_configure(
@@ -1610,7 +1612,9 @@ impl TunerServiceRuntime {
                             rollback_token,
                         ),
                     )
-                    .map_err(|failure| Self::map_dvr_runtime_error(failure.into_issuer_failure()))
+                    .map_err(|failure| {
+                        Self::map_dvr_runtime_error(super::demux_rollback_issuer_failure(failure))
+                    })
             }
             Err(error) => {
                 if let Err(commit_error) = demux_runtime.commit_rollback_request(
@@ -1624,7 +1628,9 @@ impl TunerServiceRuntime {
                     return Err(compose_primary_cleanup_failure(
                         "DVR設定巻き戻しtokenの後片付けに失敗しました",
                         Self::map_dvr_runtime_error(error),
-                        Self::map_dvr_runtime_error(commit_error.into_issuer_failure()),
+                        Self::map_dvr_runtime_error(super::demux_rollback_issuer_failure(
+                            commit_error,
+                        )),
                     ));
                 }
                 let primary = Self::map_dvr_runtime_error(error);

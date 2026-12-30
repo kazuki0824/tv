@@ -362,6 +362,13 @@ pub struct FilterCallbackBatchFailure {
 ///     runtime.defer_filter_callback_snapshot(snapshot).unwrap_err();
 /// }
 /// ```
+/// ```compile_fail,E0599
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::{FilterEventDeliverySnapshot, TunerServiceRuntime};
+/// fn discard(runtime: &mut TunerServiceRuntime, snapshot: FilterEventDeliverySnapshot) {
+///     runtime.defer_filter_callback_snapshot(snapshot).unwrap_err().into_issuer_failure();
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub enum FilterCallbackDeferError {
@@ -373,16 +380,10 @@ pub enum FilterCallbackDeferError {
 }
 
 impl FilterCallbackDeferError {
-    /// 同一serviceの生成票しか受け取らないAIDL配送経路専用。
-    /// 発行元不一致は通常の保留失敗でなく内部不変条件違反として報告する。
-    /// 複数serviceを扱う呼出し元はForeignOwnerの票を発行元へ返すこと。
-    pub fn into_issuer_failure(self) -> HalError {
+    /// 返却されたsnapshotを消費せず失敗理由を参照する。
+    pub fn error(&self) -> &HalError {
         match self {
-            Self::ForeignOwner { .. } => HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "同一service内のcallback保留移管で発行元が一致しません",
-            ),
-            Self::Failed(error) => error,
+            Self::ForeignOwner { error, .. } | Self::Failed(error) => error,
         }
     }
 }
@@ -451,7 +452,7 @@ impl FilterCallbackDeliveryPermit {
         } = self;
         operation(filter_id, gate).map_err(|rejected| {
             FilterCallbackCompletionRejection::new(
-                demux_runtime_error_to_hal(rejected.error),
+                demux_runtime_error_to_hal(*rejected.error()),
                 Self {
                     origin,
                     gate: rejected.permit,
@@ -479,18 +480,37 @@ impl FilterCallbackDeliveryPermit {
 ///     runtime.fail_filter_callback_before_call(permit).unwrap_err();
 /// }
 /// ```
+/// ```compile_fail,E0599
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::{FilterCallbackDeliveryPermit, TunerServiceRuntime};
+/// fn discard(runtime: &mut TunerServiceRuntime, permit: FilterCallbackDeliveryPermit) {
+///     runtime.commit_filter_callback_delivery(permit).unwrap_err().into_issuer_failure();
+/// }
+/// ```
+/// ```compile_fail,E0599
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::{FilterCallbackDeliveryPermit, TunerServiceRuntime};
+/// fn discard(runtime: &TunerServiceRuntime, permit: FilterCallbackDeliveryPermit) {
+///     runtime.fail_filter_callback_before_call(permit).unwrap_err().into_issuer_failure();
+/// }
+/// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_service_runtime::FilterCallbackCompletionRejection;
+/// fn discard(rejection: FilterCallbackCompletionRejection) {
+///     let _error = rejection.error;
+/// }
+/// ```
 #[must_use = "拒否されたcallback配送権限は発行元で処理してください"]
 #[derive(Debug)]
 pub struct FilterCallbackCompletionRejection {
-    pub error: HalError,
+    error: HalError,
     pub permit: Box<FilterCallbackDeliveryPermit>,
 }
 
 impl FilterCallbackCompletionRejection {
-    /// 同一service内で配送を終えたAIDL経路専用。復旧不能な失敗を報告し、
-    /// 未確定の権限は通常のBinder失敗と同様に破棄する。
-    pub fn into_issuer_failure(self) -> HalError {
-        self.error
+    /// 配送権限を保持したまま失敗理由を参照する。
+    pub fn error(&self) -> &HalError {
+        &self.error
     }
 
     fn new(error: HalError, permit: FilterCallbackDeliveryPermit) -> Self {
@@ -668,6 +688,21 @@ struct DescramblePacketDecision<'a> {
 
 mod demux_error;
 pub(super) use demux_error::demux_runtime_error_to_hal;
+
+// 呼出し元は同じserviceから発行した票を同じregistryのruntimeへ返している。
+// 発行元が解放済み・置換済みの場合は旧snapshotも存在しない。
+// 別serviceの復元票を扱う公開境界ではこの変換を使用しない。
+fn demux_rollback_issuer_failure(
+    failure: maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackFailure,
+) -> maleicacid_tuner_hal2_demux::DemuxRuntimeError {
+    match failure {
+        maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackFailure::Failed(error) => error,
+        maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackFailure::Rejected { error, token } => {
+            drop(token);
+            error
+        }
+    }
+}
 
 fn descrambler_session_failure_to_hal(kind: DescramblerSessionFailureKind) -> HalError {
     match kind {
@@ -3698,22 +3733,36 @@ mod raw_filter_event_projection_tests {
                         boundary(&a, id_a, boundary_a);
                         boundary(&b, id_b, boundary_b);
                         // 数値IDが一致しても相手が閉済みかどうかで受理結果を変えない。
-                        let permit = *a
+                        let rejection = a
                             .lock()
                             .unwrap()
                             .commit_filter_callback_delivery(permit)
-                            .unwrap_err()
-                            .permit;
+                            .unwrap_err();
+                        assert!(matches!(
+                            rejection.error(),
+                            HalError::InvalidState {
+                                kind: HalInvalidStateKind::InvalidLifecycle,
+                                ..
+                            }
+                        ));
+                        let permit = *rejection.permit;
                         b.lock()
                             .unwrap()
                             .commit_filter_callback_delivery(permit)
                             .unwrap();
-                        let permit_a = *b
+                        let rejection = b
                             .lock()
                             .unwrap()
                             .fail_filter_callback_before_call(permit_a)
-                            .unwrap_err()
-                            .permit;
+                            .unwrap_err();
+                        assert!(matches!(
+                            rejection.error(),
+                            HalError::InvalidState {
+                                kind: HalInvalidStateKind::InvalidLifecycle,
+                                ..
+                            }
+                        ));
+                        let permit_a = *rejection.permit;
                         let permit_a = *b
                             .lock()
                             .unwrap()
@@ -3752,6 +3801,13 @@ mod raw_filter_event_projection_tests {
                                 .unwrap()
                                 .defer_filter_callback_snapshot(event_a)
                                 .unwrap_err();
+                            assert!(matches!(
+                                error.error(),
+                                HalError::InvalidState {
+                                    kind: HalInvalidStateKind::InvalidLifecycle,
+                                    ..
+                                }
+                            ));
                             let FilterCallbackDeferError::ForeignOwner { error, snapshot } = error
                             else {
                                 panic!("別発行元の移管で元の票が返されませんでした");

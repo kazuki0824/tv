@@ -2822,7 +2822,7 @@ mod tests {
                         }
                     );
                     if newly_quarantined {
-                        let error = result.unwrap_err().into_issuer_failure();
+                        let error = *result.unwrap_err().error();
                         assert_eq!(
                             error.kind,
                             DemuxRuntimeErrorKind::InvalidState,
@@ -2837,7 +2837,7 @@ mod tests {
                         );
                     } else if expected_error.is_none() {
                         // 成功した関係変更の確定済みFilter境界は従来どおり戻せない。
-                        let error = result.unwrap_err().into_issuer_failure();
+                        let error = *result.unwrap_err().error();
                         assert_eq!(error.kind, DemuxRuntimeErrorKind::InvalidState);
                         assert_eq!(error.id, Some(FILTER_ID));
                         assert_eq!(demux.dvr_snapshot(DVR_ID).unwrap(), live_dvr);
@@ -2956,7 +2956,7 @@ mod tests {
                     remains_attached
                 );
                 if quarantined || remains_attached {
-                    let error = result.unwrap_err().into_issuer_failure();
+                    let error = *result.unwrap_err().error();
                     assert_eq!(error.kind, DemuxRuntimeErrorKind::InvalidState);
                     assert_eq!(error.id, Some(DVR_ID));
                     assert_eq!(demux.dvr_snapshot(DVR_ID).unwrap(), live);
@@ -4573,7 +4573,7 @@ mod tests {
                                             DemuxRuntimeRollbackRestoreRequest::new(token)
                                         )
                                         .unwrap_err()
-                                        .into_issuer_failure()
+                                        .error()
                                         .kind,
                                     DemuxRuntimeErrorKind::InvalidState
                                 );
@@ -4670,7 +4670,7 @@ mod tests {
                     result.unwrap();
                 } else {
                     assert_eq!(
-                        result.unwrap_err().into_issuer_failure().kind,
+                        result.unwrap_err().error().kind,
                         DemuxRuntimeErrorKind::InvalidState
                     );
                 }
@@ -4733,7 +4733,7 @@ mod tests {
                         assert_eq!(demux.dvr_snapshot(DVR_ID).unwrap(), saved_dvr);
                     } else {
                         assert_eq!(
-                            result.unwrap_err().into_issuer_failure().kind,
+                            result.unwrap_err().error().kind,
                             DemuxRuntimeErrorKind::InvalidState
                         );
                         assert_eq!(demux.filter_snapshot(FILTER_ID).unwrap(), live_filter);
@@ -4790,7 +4790,7 @@ mod tests {
                     assert!(demux.dvr_snapshot(75).is_err());
                 } else {
                     assert_eq!(
-                        result.unwrap_err().into_issuer_failure().kind,
+                        result.unwrap_err().error().kind,
                         DemuxRuntimeErrorKind::InvalidState
                     );
                     assert_eq!(
@@ -4889,7 +4889,7 @@ mod tests {
                                 DemuxRuntimeRollbackRestoreRequest::new(token),
                             );
                             assert_eq!(
-                                result.unwrap_err().into_issuer_failure().kind,
+                                result.unwrap_err().error().kind,
                                 DemuxRuntimeErrorKind::InvalidState
                             );
                             assert_eq!(demux.state(), state);
@@ -5211,7 +5211,7 @@ mod tests {
                             token
                         ))
                         .unwrap_err()
-                        .into_issuer_failure()
+                        .error()
                         .kind,
                     DemuxRuntimeErrorKind::InvalidState
                 );
@@ -5235,7 +5235,7 @@ mod tests {
                             token
                         ))
                         .unwrap_err()
-                        .into_issuer_failure()
+                        .error()
                         .kind,
                     DemuxRuntimeErrorKind::InvalidState
                 );
@@ -5602,7 +5602,7 @@ mod tests {
             demux
                 .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
                 .unwrap_err()
-                .into_issuer_failure()
+                .error()
                 .kind,
             DemuxRuntimeErrorKind::InvalidState
         );
@@ -5674,7 +5674,7 @@ mod tests {
                     );
                     if changed {
                         assert_eq!(
-                            result.unwrap_err().into_issuer_failure().kind,
+                            result.unwrap_err().error().kind,
                             DemuxRuntimeErrorKind::InvalidState
                         );
                     } else {
@@ -5831,7 +5831,7 @@ mod tests {
                     .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
                 if committed {
                     assert_eq!(
-                        result.unwrap_err().into_issuer_failure().kind,
+                        result.unwrap_err().error().kind,
                         DemuxRuntimeErrorKind::InvalidState
                     );
                     assert_eq!(demux.filter_snapshot(74).unwrap(), current);
@@ -5922,7 +5922,7 @@ mod tests {
                     );
                     if changed {
                         assert_eq!(
-                            result.unwrap_err().into_issuer_failure().kind,
+                            result.unwrap_err().error().kind,
                             DemuxRuntimeErrorKind::InvalidState,
                             "kind={kind:?} count={count} discontinuity={discontinuity}"
                         );
@@ -6009,7 +6009,7 @@ mod tests {
                     .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
                 if changed {
                     assert_eq!(
-                        result.unwrap_err().into_issuer_failure().kind,
+                        result.unwrap_err().error().kind,
                         DemuxRuntimeErrorKind::InvalidState
                     );
                 } else {
@@ -6196,10 +6196,12 @@ mod tests {
                         foreign,
                     ))
                 };
+                let rejection = rejection.unwrap_err();
+                assert_eq!(rejection.error().kind, DemuxRuntimeErrorKind::InvalidState);
                 let DemuxRuntimeRollbackFailure::Rejected {
                     error,
                     token: foreign,
-                } = rejection.unwrap_err()
+                } = rejection
                 else {
                     panic!("別発行元の票を返さず消費した");
                 };
@@ -6293,7 +6295,7 @@ mod tests {
                                     DemuxRuntimeRollbackRestoreRequest::new(old)
                                 )
                                 .unwrap_err()
-                                .into_issuer_failure()
+                                .error()
                                 .kind,
                             DemuxRuntimeErrorKind::InvalidState
                         ),
@@ -6333,7 +6335,7 @@ mod tests {
                                 removed_owner
                             ))
                             .unwrap_err()
-                            .into_issuer_failure()
+                            .error()
                             .kind,
                         DemuxRuntimeErrorKind::InvalidState
                     );
@@ -6350,7 +6352,7 @@ mod tests {
                                 old_owner
                             ))
                             .unwrap_err()
-                            .into_issuer_failure()
+                            .error()
                             .kind,
                         DemuxRuntimeErrorKind::InvalidState
                     );
@@ -12595,7 +12597,7 @@ mod tests {
                                 if depth != 0 && pid == 0 {
                                     // Rawの実配送が新たに確定しているため異なる設定への復元は不可。
                                     assert_eq!(
-                                        result.unwrap_err().into_issuer_failure().kind,
+                                        result.unwrap_err().error().kind,
                                         DemuxRuntimeErrorKind::InvalidState
                                     );
                                 } else {
@@ -15972,7 +15974,7 @@ mod tests {
                     .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
                 if observed {
                     assert_eq!(
-                        restore.unwrap_err().into_issuer_failure().kind,
+                        restore.unwrap_err().error().kind,
                         DemuxRuntimeErrorKind::InvalidState
                     );
                     assert_eq!(demux.dvr_snapshot(37).unwrap(), live);
@@ -16116,7 +16118,7 @@ mod tests {
                     .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
                 if [4, 5].contains(&scenario) {
                     assert_eq!(
-                        restore.unwrap_err().into_issuer_failure().kind,
+                        restore.unwrap_err().error().kind,
                         DemuxRuntimeErrorKind::InvalidState,
                         "kind={kind:?}, expected={expected:?}, scenario={scenario}"
                     );
@@ -16247,7 +16249,7 @@ mod tests {
                             DemuxRuntimeRollbackRestoreRequest::new(token),
                         );
                         if scenario == 1 && saved_enabled != current_enabled {
-                            assert_eq!(restore.unwrap_err().into_issuer_failure().kind, DemuxRuntimeErrorKind::InvalidState,
+                            assert_eq!(restore.unwrap_err().error().kind, DemuxRuntimeErrorKind::InvalidState,
                                 "overflow={overflow}, saved={saved_enabled}, current={current_enabled}");
                             assert_eq!(demux.dvr_snapshot(37).unwrap(), live);
                         } else {
@@ -16349,7 +16351,7 @@ mod tests {
                     restore.unwrap();
                 } else {
                     assert_eq!(
-                        restore.unwrap_err().into_issuer_failure().kind,
+                        restore.unwrap_err().error().kind,
                         DemuxRuntimeErrorKind::InvalidState,
                         "kind={kind:?} scenario={scenario}",
                     );

@@ -243,7 +243,9 @@ impl<'a> FrontendTxn<'a> {
                 demux.commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(token))
             }
         }
-        .map_err(|failure| super::demux_runtime_error_to_hal(failure.into_issuer_failure()))
+        .map_err(|failure| {
+            super::demux_runtime_error_to_hal(super::demux_rollback_issuer_failure(failure))
+        })
     }
 
     pub(crate) fn record_frontend_signal_state(

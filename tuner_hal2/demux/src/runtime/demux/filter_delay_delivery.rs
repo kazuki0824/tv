@@ -509,7 +509,7 @@ mod tests {
                         token
                     ))
                     .unwrap_err()
-                    .into_issuer_failure()
+                    .error()
                     .kind,
                 crate::DemuxRuntimeErrorKind::InvalidState
             );
