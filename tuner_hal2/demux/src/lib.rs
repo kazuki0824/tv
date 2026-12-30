@@ -2693,6 +2693,282 @@ mod tests {
     }
 
     #[test]
+    fn rollback_preserves_record_relation_quarantine() {
+        use crate::runtime::demux::RecordDvrFilterRelationCommitFault;
+        const FILTER_ID: i32 = 140;
+        const DVR_ID: i32 = 141;
+        for state in [
+            DvrRuntimeState::Open,
+            DvrRuntimeState::Configured,
+            DvrRuntimeState::Started,
+            DvrRuntimeState::Stopped,
+        ] {
+            for detach in [false, true] {
+                for (generation, fault, already_quarantined, expected_error) in [
+                    (
+                        u64::MAX,
+                        None,
+                        false,
+                        Some(DemuxRuntimeErrorKind::GenerationExhausted),
+                    ),
+                    (
+                        u64::MAX,
+                        None,
+                        true,
+                        Some(DemuxRuntimeErrorKind::InvalidState),
+                    ),
+                    (
+                        0,
+                        Some(RecordDvrFilterRelationCommitFault::RejectBeforeCommit),
+                        false,
+                        Some(DemuxRuntimeErrorKind::PipelineFailed),
+                    ),
+                    (
+                        0,
+                        Some(RecordDvrFilterRelationCommitFault::UnknownAfterApply),
+                        false,
+                        Some(DemuxRuntimeErrorKind::RelationCommitUnknown),
+                    ),
+                    (u64::MAX - 1, None, false, None),
+                ] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    demux
+                        .register_filter(DemuxRuntime::open_filter_runtime(
+                            FILTER_ID,
+                            1,
+                            PipelineOpenKind::Record,
+                            None,
+                        ))
+                        .unwrap();
+                    demux
+                        .register_dvr(DemuxRuntime::open_dvr_runtime(
+                            DVR_ID,
+                            1,
+                            DvrKind::Record,
+                            8192,
+                            true,
+                        ))
+                        .unwrap();
+                    if detach {
+                        demux.attach_dvr_filter(DVR_ID, FILTER_ID).unwrap();
+                    }
+                    if state != DvrRuntimeState::Open {
+                        demux.configure_dvr_runtime(DVR_ID).unwrap();
+                    }
+                    if matches!(state, DvrRuntimeState::Started | DvrRuntimeState::Stopped) {
+                        demux.start_dvr_runtime(DVR_ID).unwrap();
+                    }
+                    if state == DvrRuntimeState::Stopped {
+                        demux.stop_dvr_runtime(DVR_ID).unwrap();
+                    }
+                    let mut snapshot = demux.dvr_snapshot(DVR_ID).unwrap();
+                    snapshot.record_filter_relation_generation =
+                        generation.max(snapshot.record_filter_relation_generation);
+                    demux.dvr_mut(DVR_ID).unwrap().restore(snapshot);
+                    let modify = |demux: &mut DemuxRuntime| {
+                        if detach {
+                            demux.detach_dvr_filter(DVR_ID, FILTER_ID)
+                        } else {
+                            demux.attach_dvr_filter(DVR_ID, FILTER_ID)
+                        }
+                    };
+                    if already_quarantined {
+                        assert_eq!(
+                            modify(&mut demux).unwrap_err().kind,
+                            DemuxRuntimeErrorKind::GenerationExhausted
+                        );
+                    }
+                    let before = demux.dvr_snapshot(DVR_ID).unwrap();
+                    let token = demux
+                        .rollback_token_from_typed_request(
+                            DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                        )
+                        .unwrap();
+                    demux.set_dvr_status_check_interval(DVR_ID, 250).unwrap();
+                    if let Some(fault) = fault {
+                        demux.inject_next_record_filter_relation_commit_fault(fault);
+                    }
+                    let result = modify(&mut demux);
+                    if let Some(error) = expected_error {
+                        assert_eq!(result.unwrap_err().kind, error);
+                    } else {
+                        result.unwrap();
+                        assert_eq!(
+                            demux
+                                .dvr(DVR_ID)
+                                .unwrap()
+                                .record_filter_relation_generation(),
+                            u64::MAX
+                        );
+                    }
+                    let live_dvr = demux.dvr_snapshot(DVR_ID).unwrap();
+                    let live_filter = demux.filter_snapshot(FILTER_ID).unwrap();
+                    let result = demux.restore_from_rollback_request(
+                        DemuxRuntimeRollbackRestoreRequest::new(token),
+                    );
+                    let newly_quarantined = matches!(
+                        expected_error,
+                        Some(
+                            DemuxRuntimeErrorKind::GenerationExhausted
+                                | DemuxRuntimeErrorKind::RelationCommitUnknown
+                        )
+                    );
+                    assert_eq!(
+                        live_dvr.record_filter_relation_state,
+                        if newly_quarantined || already_quarantined {
+                            RecordDvrFilterRelationState::Quarantined
+                        } else {
+                            RecordDvrFilterRelationState::Healthy
+                        }
+                    );
+                    if newly_quarantined {
+                        let error = result.unwrap_err().into_issuer_failure();
+                        assert_eq!(
+                            error.kind,
+                            DemuxRuntimeErrorKind::InvalidState,
+                            "{state:?} detach={detach} fault={fault:?}"
+                        );
+                        assert_eq!(error.id, Some(DVR_ID));
+                        assert_eq!(demux.dvr_snapshot(DVR_ID).unwrap(), live_dvr);
+                        assert_eq!(demux.filter_snapshot(FILTER_ID).unwrap(), live_filter);
+                        assert_eq!(
+                            modify(&mut demux).unwrap_err().kind,
+                            DemuxRuntimeErrorKind::InvalidState
+                        );
+                    } else if expected_error.is_none() {
+                        // 成功した関係変更の確定済みFilter境界は従来どおり戻せない。
+                        let error = result.unwrap_err().into_issuer_failure();
+                        assert_eq!(error.kind, DemuxRuntimeErrorKind::InvalidState);
+                        assert_eq!(error.id, Some(FILTER_ID));
+                        assert_eq!(demux.dvr_snapshot(DVR_ID).unwrap(), live_dvr);
+                        assert_eq!(demux.filter_snapshot(FILTER_ID).unwrap(), live_filter);
+                    } else {
+                        result.unwrap();
+                        assert_eq!(
+                            demux.dvr_snapshot(DVR_ID).unwrap(),
+                            before,
+                            "{state:?} detach={detach} fault={fault:?}"
+                        );
+                    }
+                    assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_does_not_remove_added_record_dvr_with_quarantined_relation() {
+        use crate::runtime::demux::RecordDvrFilterRelationCommitFault;
+        const FILTER_ID: i32 = 140;
+        const DVR_ID: i32 = 141;
+        for detach in [false, true] {
+            for (generation, fault, expected_error) in [
+                (
+                    u64::MAX,
+                    None,
+                    Some(DemuxRuntimeErrorKind::GenerationExhausted),
+                ),
+                (
+                    0,
+                    Some(RecordDvrFilterRelationCommitFault::RejectBeforeCommit),
+                    Some(DemuxRuntimeErrorKind::PipelineFailed),
+                ),
+                (
+                    0,
+                    Some(RecordDvrFilterRelationCommitFault::UnknownAfterApply),
+                    Some(DemuxRuntimeErrorKind::RelationCommitUnknown),
+                ),
+                (u64::MAX - 1, None, None),
+            ] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_filter(DemuxRuntime::open_filter_runtime(
+                        FILTER_ID,
+                        1,
+                        PipelineOpenKind::Record,
+                        None,
+                    ))
+                    .unwrap();
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                demux
+                    .register_dvr(DemuxRuntime::open_dvr_runtime(
+                        DVR_ID,
+                        1,
+                        DvrKind::Record,
+                        8192,
+                        true,
+                    ))
+                    .unwrap();
+                if detach {
+                    demux.attach_dvr_filter(DVR_ID, FILTER_ID).unwrap();
+                }
+                let mut snapshot = demux.dvr_snapshot(DVR_ID).unwrap();
+                snapshot.record_filter_relation_generation =
+                    generation.max(snapshot.record_filter_relation_generation);
+                demux.dvr_mut(DVR_ID).unwrap().restore(snapshot);
+                if let Some(fault) = fault {
+                    demux.inject_next_record_filter_relation_commit_fault(fault);
+                }
+                let result = if detach {
+                    demux.detach_dvr_filter(DVR_ID, FILTER_ID)
+                } else {
+                    demux.attach_dvr_filter(DVR_ID, FILTER_ID)
+                };
+                if let Some(error) = expected_error {
+                    assert_eq!(result.unwrap_err().kind, error);
+                } else {
+                    result.unwrap();
+                    assert_eq!(
+                        demux
+                            .dvr(DVR_ID)
+                            .unwrap()
+                            .record_filter_relation_generation(),
+                        u64::MAX
+                    );
+                }
+                let live = demux.dvr_snapshot(DVR_ID).unwrap();
+                let result = demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
+                let quarantined = matches!(
+                    expected_error,
+                    Some(
+                        DemuxRuntimeErrorKind::GenerationExhausted
+                            | DemuxRuntimeErrorKind::RelationCommitUnknown
+                    )
+                );
+                let applied = expected_error.is_none()
+                    || expected_error == Some(DemuxRuntimeErrorKind::RelationCommitUnknown);
+                let remains_attached = detach != applied;
+                assert_eq!(
+                    live.record_filter_relation_state,
+                    if quarantined {
+                        RecordDvrFilterRelationState::Quarantined
+                    } else {
+                        RecordDvrFilterRelationState::Healthy
+                    }
+                );
+                assert_eq!(
+                    live.attached_record_filters.contains(&FILTER_ID),
+                    remains_attached
+                );
+                if quarantined || remains_attached {
+                    let error = result.unwrap_err().into_issuer_failure();
+                    assert_eq!(error.kind, DemuxRuntimeErrorKind::InvalidState);
+                    assert_eq!(error.id, Some(DVR_ID));
+                    assert_eq!(demux.dvr_snapshot(DVR_ID).unwrap(), live);
+                } else {
+                    result.unwrap();
+                    assert!(demux.dvr(DVR_ID).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn record_dvr_writes_union_match_once_and_keeps_per_filter_indexes() {
         let mut demux = DemuxRuntime::new(1, 1);
         for filter_id in [38, 39] {

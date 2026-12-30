@@ -1826,6 +1826,9 @@ impl DemuxRuntime {
             };
             if current.kind() != saved.kind()
                 || (current.is_callback_unhealthy() && !saved.is_callback_unhealthy())
+                // 関係の隔離は世代枯渇やcommit不明による確定障害であり、復元で解除しない。
+                || (current.record_filter_relation_state() == RecordDvrFilterRelationState::Quarantined
+                    && saved.record_filter_relation_state() != RecordDvrFilterRelationState::Quarantined)
                 || (current.state().is_closed_or_failed() && !saved.state().is_closed_or_failed())
             {
                 return Err(DemuxRuntimeError::invalid_state(*id));
@@ -1945,6 +1948,7 @@ impl DemuxRuntime {
         {
             if current.state() != DvrRuntimeState::Open
                 || current.is_callback_unhealthy()
+                || current.record_filter_relation_state() != RecordDvrFilterRelationState::Healthy
                 || !current.attached_record_filters().is_empty()
                 || self
                     .dvr_queue_runtimes
