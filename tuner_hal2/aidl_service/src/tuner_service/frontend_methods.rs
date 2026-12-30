@@ -11,7 +11,7 @@ use super::{
     ObjectFrontendStatusValue, ObjectQueryRequest, ObjectQueryResponse, Strong,
 };
 use maleicacid_tuner_hal2_common::{HalError, HalInvalidArgumentKind};
-use maleicacid_tuner_hal2_device::{FrontendWorkerCancelReason, FrontendWorkerKind};
+use maleicacid_tuner_hal2_device::FrontendWorkerCancelReason;
 
 fn object_frontend_status_type_from_aidl(
     status_type: FrontendStatusType,
@@ -77,7 +77,6 @@ impl IFrontend for FrontendAidlObject {
                     handle.object_id(),
                     handle.generation(),
                     converted,
-                    FrontendWorkerKind::Tune,
                     tune_notifier(self.context(), handle),
                     dispatch_proof,
                 )

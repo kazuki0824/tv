@@ -329,7 +329,6 @@ impl FrontendTuneScanTxn {
         object_id: AidlObjectId,
         object_generation: AidlObjectGeneration,
         converted: FrontendSettingsRequest,
-        kind: FrontendWorkerKind,
         notifier: FrontendTuneNotifier,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
@@ -345,7 +344,6 @@ impl FrontendTuneScanTxn {
             object_id,
             object_generation,
             converted.request,
-            kind,
             notifier,
             dispatch,
         );
@@ -1512,10 +1510,47 @@ mod terminal_tests {
 }
 
 #[cfg(test)]
+pub(crate) fn begin_frontend_tune(
+    runtime: &SharedFrontendRuntime,
+    object_id: AidlObjectId,
+    object_generation: AidlObjectGeneration,
+    request: FrontendTuneRequest,
+    notifier: FrontendTuneNotifier,
+) -> Result<(), crate::object_method_use_case::ObjectMethodUseCaseBuildError<HalError>> {
+    use crate::object_method_use_case::ObjectMethodUseCase;
+    use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
+    ObjectMethodUseCase::execute_shared_after_live(
+        runtime,
+        object_id,
+        object_generation,
+        AidlObjectKind::Frontend,
+        || {
+            Ok::<_, HalError>((
+                AidlMethodCall::FrontendTune(request.clone()),
+                FrontendSettingsRequest {
+                    request,
+                    requested_settings: Vec::new(),
+                },
+            ))
+        },
+        |shared, token, converted| {
+            FrontendTuneScanTxn::begin_tune(
+                shared,
+                object_id,
+                object_generation,
+                converted,
+                notifier,
+                token,
+            )
+        },
+    )
+}
+
+#[cfg(test)]
 mod fixed_power_begin_tests {
     use super::*;
     use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
-    use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+    use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
     use crate::object_table::RuntimeObjectEntry;
     use crate::registry::LnbRegistryProfile;
     use crate::tests::start_frontend_worker_fixture;
@@ -1556,40 +1591,6 @@ mod fixed_power_begin_tests {
             isdbt_layer_settings: Vec::new(),
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
         }
-    }
-
-    fn begin_frontend_tune(
-        runtime: &SharedFrontendRuntime,
-        object: &RuntimeObjectEntry,
-        request: FrontendTuneRequest,
-        notifier: FrontendTuneNotifier,
-    ) -> Result<(), ObjectMethodUseCaseBuildError<HalError>> {
-        ObjectMethodUseCase::execute_shared_after_live(
-            runtime,
-            object.object_id(),
-            object.generation(),
-            AidlObjectKind::Frontend,
-            || {
-                Ok::<_, HalError>((
-                    AidlMethodCall::FrontendTune(request.clone()),
-                    FrontendSettingsRequest {
-                        request,
-                        requested_settings: Vec::new(),
-                    },
-                ))
-            },
-            |shared, token, converted| {
-                FrontendTuneScanTxn::begin_tune(
-                    shared,
-                    object.object_id(),
-                    object.generation(),
-                    converted,
-                    FrontendWorkerKind::Tune,
-                    notifier,
-                    token,
-                )
-            },
-        )
     }
 
     #[test]
@@ -1699,7 +1700,8 @@ mod fixed_power_begin_tests {
                 let runtime = Arc::new(Mutex::new(service));
                 let result = begin_frontend_tune(
                     &runtime,
-                    &object,
+                    object.object_id(),
+                    object.generation(),
                     request,
                     Arc::new(|_, _, _| panic!("適用前拒否でworker通知してはいけません")),
                 );
@@ -2874,7 +2876,8 @@ mod fixed_power_begin_tests {
             let (locked_tx, locked_rx) = mpsc::channel();
             let result = begin_frontend_tune(
                 &runtime,
-                &object,
+                object.object_id(),
+                object.generation(),
                 request,
                 Arc::new(move |_, generation, notification| {
                     assert_eq!(notification, FrontendTuneNotification::Locked);
