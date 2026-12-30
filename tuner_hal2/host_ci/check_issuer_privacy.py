@@ -189,10 +189,51 @@ mod issuer_privacy_probe {
 RELATION_PROBE = r"""
 #[cfg(test)]
 mod record_relation_privacy_probe {
-    use super::demux::RecordDvrFilterRelationTxn;
+    use super::demux::{PreparedStreamBoundary, RecordDvrFilterRelationTxn};
+    use super::source_boundary::PreparedSourceRelationMutation;
 
     fn forbidden_owner(owner: RecordDvrFilterRelationTxn) {
         let _ = RecordDvrFilterRelationTxn { ..owner };
+    }
+
+    fn forbidden_stream(prepared: PreparedStreamBoundary) {
+        let _ = PreparedStreamBoundary { ..prepared };
+    }
+
+    fn forbidden_source(prepared: PreparedSourceRelationMutation) {
+        let _ = PreparedSourceRelationMutation { ..prepared };
+    }
+}
+"""
+
+
+# Demuxのprivate型はpeer moduleへ公開しない。E0603の検査をE0451から分離する。
+DEMUX_CLEANUP_PROBE = r"""
+#[cfg(test)]
+mod cleanup_authority_privacy_probe {
+    use super::demux::{
+        CommittedDvrQueueCleanup, CommittedFilterQueueCleanup, DvrQueueCleanupPlan,
+        FilterQueueCleanupPlan, PreparedDvrFilterRelation,
+    };
+
+    fn forbidden_prepared_relation(prepared: PreparedDvrFilterRelation) {
+        let _ = PreparedDvrFilterRelation { ..prepared };
+    }
+
+    fn forbidden_filter_plan(plan: FilterQueueCleanupPlan) {
+        let _ = FilterQueueCleanupPlan { ..plan };
+    }
+
+    fn forbidden_filter_completion(committed: CommittedFilterQueueCleanup) {
+        let _ = CommittedFilterQueueCleanup { ..committed };
+    }
+
+    fn forbidden_dvr_plan(plan: DvrQueueCleanupPlan) {
+        let _ = DvrQueueCleanupPlan { ..plan };
+    }
+
+    fn forbidden_dvr_completion(committed: CommittedDvrQueueCleanup) {
+        let _ = CommittedDvrQueueCleanup { ..committed };
     }
 }
 """
@@ -472,12 +513,31 @@ def main():
         result, errors = compile_probe(crate, directory, RELATION_PROBE, "src/runtime/mod.rs")
         expected_relation = {
             "RecordDvrFilterRelationTxn": {"filters", "generation", "state"},
+            "PreparedStreamBoundary": {"reason", "expected_generation", "next_generation", "reset",
+                                       "prepared_pipeline", "filter_queue_ids", "filter_drains", "pcr_invalidation"},
+            "PreparedSourceRelationMutation": {"expected_generation", "next_generation"},
         }
         actual_relation = private_field_errors(errors)
         if (result.returncode == 0 or actual_relation != expected_relation
                 or len(errors) != sum(map(len, expected_relation.values()))):
             raise SystemExit(
                 f"Expected only the relation owner privacy errors for {expected_relation}; got {actual_relation}\n"
+                + "\n".join(error.get("rendered") or error["message"] for error in errors)
+                + result.stderr
+            )
+        result, errors = compile_probe(crate, directory, DEMUX_CLEANUP_PROBE, "src/runtime/mod.rs")
+        expected_cleanup = sorted([
+            ("E0603", f"struct `{name}` is private")
+            for name in ("CommittedDvrQueueCleanup", "CommittedFilterQueueCleanup",
+                         "DvrQueueCleanupPlan", "FilterQueueCleanupPlan", "PreparedDvrFilterRelation")
+        ])
+        actual_cleanup = sorted(
+            ((error.get("code") or {}).get("code"), error["message"])
+            for error in errors
+        )
+        if result.returncode == 0 or actual_cleanup != expected_cleanup:
+            raise SystemExit(
+                f"Expected only cleanup authority privacy errors for {expected_cleanup}; got {actual_cleanup}\n"
                 + "\n".join(error.get("rendered") or error["message"] for error in errors)
                 + result.stderr
             )

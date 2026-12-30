@@ -85,6 +85,7 @@ pub(super) struct SourceBoundaryTxn {
 }
 
 // 境界処理が成功した場合にだけ消費する、呼出し内の関係世代更新。
+#[must_use = "この準備済み関係世代の更新票は正規の確定入口で消費してください"]
 pub(super) struct PreparedSourceRelationMutation {
     expected_generation: u64,
     next_generation: u64,

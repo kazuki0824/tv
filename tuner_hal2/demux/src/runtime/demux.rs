@@ -31,14 +31,17 @@ use super::filter::{
     FilterRuntime, FilterRuntimeSnapshot, FilterRuntimeState, FilterSource, FilterStatusEvent,
 };
 use super::filter_producer_drain_gate::{
-    FilterDrainBoundary, FilterProducerDrainGate, FilterProducerPermit,
+    FilterDrainBoundary, FilterDrainTxn, FilterProducerDrainGate, FilterProducerPermit,
 };
-use super::pcr_clock_anchor::{PcrClockAnchorStore, PcrObservationOutcome};
+use super::generation_boundary::DemuxStreamGeneration;
+use super::pcr_clock_anchor::{
+    PcrClockAnchorStore, PcrObservationOutcome, PreparedPcrInvalidation,
+};
 use super::queue_runtime::{
     DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackDeferOutcome, FilterCallbackEvent,
     FilterCallbackOrder, FilterCallbackOrderPlan, FilterCallbackPermit, FilterCallbackStart,
-    FilterDrainTxn, QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn,
-    QueueRuntime, QueueRuntimeError, QueueRuntimeErrorKind,
+    QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn, QueueRuntime,
+    QueueRuntimeError, QueueRuntimeErrorKind,
 };
 use super::source_boundary::{
     apply_filter_source_boundary_change, connect_filter_source_boundary_change,
@@ -248,6 +251,20 @@ impl FilterRuntimeOperationReport {
     pub const fn outcome(&self) -> Option<FilterRuntimeOperationOutcome> {
         self.outcome
     }
+}
+
+// stream境界の準備・確定を行うDemuxだけが構築・更新できる。
+#[must_use = "a prepared stream boundary must be committed or explicitly abandoned"]
+#[derive(Debug)]
+pub(super) struct PreparedStreamBoundary {
+    reason: PipelineBoundaryReason,
+    expected_generation: u64,
+    next_generation: DemuxStreamGeneration,
+    reset: PipelineResetReport,
+    prepared_pipeline: PacketPipeline,
+    filter_queue_ids: Vec<i32>,
+    filter_drains: Vec<(i32, FilterDrainTxn)>,
+    pcr_invalidation: PreparedPcrInvalidation,
 }
 
 /// Filter queue cleanup の Demux 内部の call-local plan。
@@ -4720,7 +4737,7 @@ impl DemuxRuntime {
     pub(super) fn prepare_stream_boundary(
         &mut self,
         reason: PipelineBoundaryReason,
-    ) -> Result<super::generation_boundary::PreparedStreamBoundary, DemuxRuntimeError> {
+    ) -> Result<PreparedStreamBoundary, DemuxRuntimeError> {
         if self.state != DemuxRuntimeState::Open {
             return Err(DemuxRuntimeError::invalid_state(self.demux_id));
         }
@@ -4755,7 +4772,7 @@ impl DemuxRuntime {
                 }
             }
         }
-        Ok(super::generation_boundary::PreparedStreamBoundary {
+        Ok(PreparedStreamBoundary {
             reason,
             expected_generation: self.stream_boundary.generation(),
             next_generation: next,
@@ -4769,7 +4786,7 @@ impl DemuxRuntime {
 
     fn commit_stream_boundary(
         &mut self,
-        prepared: super::generation_boundary::PreparedStreamBoundary,
+        prepared: PreparedStreamBoundary,
     ) -> Result<super::generation_boundary::StreamBoundaryReport, DemuxRuntimeError> {
         if self.state != DemuxRuntimeState::Open {
             return Err(DemuxRuntimeError::invalid_state(self.demux_id));
@@ -6593,6 +6610,62 @@ impl DemuxRuntime {
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
         out.truncate(read);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod prepared_authority_contract_tests {
+    use super::super::generation_boundary::StreamBoundaryReport;
+    use super::*;
+
+    static_assertions::assert_not_impl_any!(PreparedStreamBoundary: Clone, Copy);
+    static_assertions::assert_not_impl_any!(PreparedSourceRelationMutation: Clone, Copy);
+    static_assertions::assert_not_impl_any!(PreparedDvrFilterRelation: Clone, Copy);
+    static_assertions::assert_not_impl_any!(FilterQueueCleanupPlan: Clone, Copy);
+    static_assertions::assert_not_impl_any!(CommittedFilterQueueCleanup: Clone, Copy);
+    static_assertions::assert_not_impl_any!(DvrQueueCleanupPlan: Clone, Copy);
+    static_assertions::assert_not_impl_any!(CommittedDvrQueueCleanup: Clone, Copy);
+
+    // 正規の完了入口は準備票・確定票を値で消費する。
+    #[test]
+    fn prepared_authorities_are_consumed_by_value() {
+        let _: fn(
+            &mut DemuxRuntime,
+            PreparedStreamBoundary,
+        ) -> Result<StreamBoundaryReport, DemuxRuntimeError> = DemuxRuntime::commit_stream_boundary;
+        let _: fn(
+            &mut DemuxRuntime,
+            i32,
+            PreparedSourceRelationMutation,
+            FilterSource,
+        ) -> Result<(), DemuxRuntimeError> = DemuxRuntime::commit_source_relation;
+        let _: fn(&mut FilterRuntime, PreparedSourceRelationMutation, FilterSource) -> bool =
+            FilterRuntime::commit_source_boundary;
+        let _: fn(&mut SourceBoundaryTxn, PreparedSourceRelationMutation, FilterSource) -> bool =
+            SourceBoundaryTxn::commit;
+        let _: fn(&mut DemuxRuntime, PreparedDvrFilterRelation) -> Result<(), DemuxRuntimeError> =
+            DemuxRuntime::commit_prepared_dvr_filter_relation;
+        let _: fn(
+            &mut RecordDvrFilterRelationTxn,
+            PreparedDvrFilterRelation,
+        ) -> Result<(), DemuxRuntimeError> = RecordDvrFilterRelationTxn::commit;
+        let _: fn(
+            &mut DemuxRuntime,
+            FilterQueueCleanupPlan,
+        ) -> Result<CommittedFilterQueueCleanup, DemuxRuntimeError> =
+            DemuxRuntime::commit_filter_producer_drain_for_queue_cleanup;
+        let _: fn(
+            &mut DemuxRuntime,
+            CommittedFilterQueueCleanup,
+        ) -> Result<bool, DemuxRuntimeError> =
+            DemuxRuntime::refresh_filter_source_generation_for_queue_cleanup;
+        let _: fn(
+            &mut DemuxRuntime,
+            DvrQueueCleanupPlan,
+        ) -> Result<CommittedDvrQueueCleanup, DvrQueueCleanupCommitError> =
+            DemuxRuntime::commit_dvr_queue_boundary_for_queue_cleanup;
+        let _: fn(&mut DemuxRuntime, CommittedDvrQueueCleanup) -> DvrQueueCleanupDemuxOutcome =
+            DemuxRuntime::finish_committed_dvr_queue_cleanup;
     }
 }
 

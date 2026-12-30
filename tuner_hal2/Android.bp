@@ -623,6 +623,7 @@ rust_test {
         "libmaleicacid_tuner_hal2_fmq",
         "libmaleicacid_tuner_hal2_control_core",
         "libmaleicacid_tuner_hal2_descrambler",
+        "libstatic_assertions",
     ],
     static_libs: ["libmaleicacid_tuner_hal2_fmq_shim_static"],
     shared_libs: [
