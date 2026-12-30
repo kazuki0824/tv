@@ -295,7 +295,7 @@ mod tests {
                             [a_bytes.len()],
                             "{section} {fault:?} {boundary:?} fail={fail_id}"
                         );
-                        // Returned receipts retain the original gate and generation, including a subsequent lifecycle boundary.
+                        // 取得済みの通知票は後続の世代境界を越えても、元のgateと世代を保持する。
                         match boundary {
                             Boundary::Flush => demux.flush_filter_runtime(healthy).unwrap(),
                             Boundary::Close => {
@@ -323,7 +323,7 @@ mod tests {
                             }
                         }
                         if matches!(boundary, Boundary::Continue) {
-                            // After isolating the injected failing Filter, the next payload must arrive without losing the earlier bytes.
+                            // 障害を注入したFilterを隔離した後も、先行byteを失わず後続入力を配送する。
                             demux.filters.get_mut(&fail_id).unwrap().mark_failed();
                             let (b, b_bytes) = data(true);
                             let mut next =
@@ -451,11 +451,9 @@ mod tests {
         let drain = gate.begin_drain(FilterDrainBoundary::Flush).unwrap();
         for delayed in [false, true] {
             if delayed {
-                assert!(demux
-                    .take_ready_filter_callback_report()
-                    .unwrap()
-                    .generated_events
-                    .is_empty());
+                let mut report = demux.take_ready_filter_callback_report().unwrap();
+                assert!(report.generated_events.is_empty());
+                assert!(report.take_callback_orders().is_empty());
             } else {
                 assert!(demux.take_ready_filter_events_for(7).unwrap().is_empty());
             }
@@ -468,10 +466,19 @@ mod tests {
         assert_eq!(demux.filter_snapshot(7).unwrap(), before);
         // 未確定drainは取消可能。保留中だったイベントとサイズ条件を保持する。
         drop(drain);
-        let report = demux.take_ready_filter_callback_report().unwrap();
+        let mut report = demux.take_ready_filter_callback_report().unwrap();
         assert_eq!(report.generated_events.len(), 1);
-        assert_eq!(report.callback_orders.len(), 1);
+        let orders = report.take_callback_orders();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].filter_id(), 7);
+        assert_eq!(
+            orders[0].event(),
+            &crate::FilterCallbackEvent::Status(FilterStatusEvent::DataReady)
+        );
         assert_eq!(demux.filter_snapshot(7).unwrap().queued_bytes, 0);
+        let mut next = demux.take_ready_filter_callback_report().unwrap();
+        assert!(next.generated_events.is_empty());
+        assert!(next.take_callback_orders().is_empty());
     }
 
     #[test]
@@ -515,7 +522,7 @@ mod tests {
         let mut demux = DemuxRuntime::new(1, 1);
         let mut filter = FilterRuntime::new_typed(7, 1, FilterOpenType::TsSection);
         filter.mark_started();
-        filter.set_delay_hint(FilterDelayHint::TimeDelayMs(5));
+        filter.set_delay_hint(FilterDelayHint::TimeDelayMs(60_000));
         filter.note_payload_queued(3);
 
         let gate = FilterProducerDrainGate::new(4).expect("gate");
@@ -531,19 +538,30 @@ mod tests {
         demux.filters.insert(7, filter);
         demux.filter_producer_gates.insert(7, gate);
 
-        assert!(demux
-            .take_ready_filter_callback_report()
-            .unwrap()
-            .generated_events
-            .is_empty());
+        let mut early = demux.take_ready_filter_callback_report().unwrap();
+        assert!(early.generated_events.is_empty());
+        assert!(early.take_callback_orders().is_empty());
         assert!(demux.next_filter_delivery_deadline().is_some());
 
-        std::thread::sleep(Duration::from_millis(10));
+        // 期限前の取得後に遅延を短縮し、実際の期限を過ぎてから取得する。
+        demux
+            .set_filter_delay_hint(7, FilterDelayHint::TimeDelayMs(1))
+            .unwrap();
+        let deadline = demux.next_filter_delivery_deadline().unwrap();
+        std::thread::sleep(
+            deadline.saturating_duration_since(std::time::Instant::now())
+                + Duration::from_millis(1),
+        );
 
-        let events = demux
-            .take_ready_filter_callback_report()
-            .unwrap()
-            .generated_events;
+        let mut report = demux.take_ready_filter_callback_report().unwrap();
+        let orders = report.take_callback_orders();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].filter_id(), 7);
+        assert_eq!(
+            orders[0].event(),
+            &crate::FilterCallbackEvent::Status(FilterStatusEvent::DataReady)
+        );
+        let events = report.generated_events;
         assert_eq!(events.len(), 1);
         assert!(matches!(
             events[0],
@@ -553,5 +571,8 @@ mod tests {
             }
         ));
         assert_eq!(demux.next_filter_delivery_deadline(), None);
+        let mut next = demux.take_ready_filter_callback_report().unwrap();
+        assert!(next.generated_events.is_empty());
+        assert!(next.take_callback_orders().is_empty());
     }
 }

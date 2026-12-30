@@ -2656,6 +2656,7 @@ mod raw_filter_event_projection_tests {
                                 .iter()
                                 .map(|s| match s.event() {
                                     FilterEventDelivery::Media(e) => e.data_id.0,
+                                    // 直前の抽出でMediaだけを保存している。
                                     _ => unreachable!(),
                                 })
                                 .collect();
@@ -2887,6 +2888,7 @@ mod raw_filter_event_projection_tests {
                 (FilterEventDelivery::Media(a), FilterEventDelivery::Media(b)) => {
                     assert_eq!(a.data_id, b.data_id);
                 }
+                // 両方の入力は直前のmedia抽出でMediaに限定される。
                 _ => unreachable!(),
             }
             b.discard_unprojected_filter_media(a_event.callback_order().unwrap())
@@ -3145,6 +3147,7 @@ mod raw_filter_event_projection_tests {
                                 assert_eq!(events.len(), 4, "{context}");
                                 let event_id = |s: &FilterEventDeliverySnapshot| match s.event() {
                                     FilterEventDelivery::Media(e) => e.data_id.0,
+                                    // eventsは直前の抽出でMediaに限定される。
                                     _ => unreachable!(),
                                 };
                                 let ids: Vec<_> = events.iter().map(event_id).collect();
@@ -3488,6 +3491,7 @@ mod raw_filter_event_projection_tests {
                             .iter()
                             .map(|s| match s.event() {
                                 FilterEventDelivery::Media(e) => e.data_id.0,
+                                // mediaは直前の抽出でMediaに限定される。
                                 _ => unreachable!(),
                             })
                             .collect();

@@ -4472,7 +4472,7 @@ mod tests {
         ] {
             for raw_source in [false, true] {
                 for time_hint in [false, true] {
-                    // unchanged, flush, delivery, empty-to-pending, appended event, and changed hint.
+                    // 0:不変、1:flush、2:配送、3:空から保留、4:イベント追加、5:遅延設定変更。
                     for scenario in 0..6 {
                         let mut demux = DemuxRuntime::new(1, 1);
                         demux
@@ -4684,7 +4684,7 @@ mod tests {
         const FILTER_ID: i32 = 74;
         const DVR_ID: i32 = 75;
         for kind in [DvrKind::Record, DvrKind::Playback] {
-            // 0=healthy control, 1=Filter, 2=DVR, 3=both.
+            // 0:正常対照、1:Filter障害、2:DVR障害、3:両方の障害。
             for failed in 0..4 {
                 for already_unhealthy in [false, true] {
                     let mut demux = DemuxRuntime::new(1, 1);
@@ -5313,6 +5313,7 @@ mod tests {
                                     stream_id: PES_STREAM_ID_WILDCARD,
                                     raw: false,
                                 }),
+                                // 外側の列挙でTsRaw、TsSection、TsPesだけを試験入力とする。
                                 _ => unreachable!(),
                             },
                         };
@@ -5854,7 +5855,7 @@ mod tests {
         ] {
             for count in [0, 15, 16, 17, 31, 32, 33] {
                 for discontinuity in [false, true] {
-                    // No-input control has no discontinuity; all other cases alter assembly.
+                    // 無入力の対照では不連続も発生させず、他条件では組立履歴を変化させる。
                     let mut demux = started_filter_pair_for_input_test(kind, pid);
                     demux
                         .register_filter(open_filter_runtime_with_queue(
@@ -9333,6 +9334,21 @@ mod tests {
         }
     }
 
+    fn take_record_index_callback_positions_for_test(
+        report: &mut PipelineReport,
+    ) -> Vec<(i32, i64, i64)> {
+        report
+            .take_callback_orders()
+            .into_iter()
+            .filter_map(|order| match order.event() {
+                FilterCallbackEvent::RecordIndex(data) => {
+                    Some((order.filter_id(), data.byte_number, data.pts))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     fn delayed_record_index_packets() -> [[u8; 188]; 4] {
         let mut pending = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x81, 22];
         pending.extend_from_slice(&pts_field(90_000));
@@ -9523,6 +9539,8 @@ mod tests {
                         ));
                     }
                     assert!(demux.next_filter_delivery_deadline().is_some());
+                    let mut early = demux.take_ready_filter_callback_report().unwrap();
+                    assert!(take_record_index_callback_positions_for_test(&mut early).is_empty());
                     match boundary {
                         1 | 2 => {
                             demux
@@ -9569,9 +9587,10 @@ mod tests {
                                 + std::time::Duration::from_millis(1),
                         );
                     }
-                    let indexes: Vec<_> = demux
-                        .take_ready_filter_callback_report()
-                        .unwrap()
+                    let mut report = demux.take_ready_filter_callback_report().unwrap();
+                    let callback_indexes =
+                        take_record_index_callback_positions_for_test(&mut report);
+                    let indexes: Vec<_> = report
                         .generated_events
                         .into_iter()
                         .filter_map(|event| match event {
@@ -9591,6 +9610,15 @@ mod tests {
                         },
                         "layers={layers} playback={playback:?} boundary={boundary}"
                     );
+                    assert_eq!(
+                        callback_indexes,
+                        indexes
+                            .iter()
+                            .map(|(byte, pts)| (74, *byte, *pts))
+                            .collect::<Vec<_>>()
+                    );
+                    let mut next = demux.take_ready_filter_callback_report().unwrap();
+                    assert!(take_record_index_callback_positions_for_test(&mut next).is_empty());
                     assert_eq!(snapshot.delivery_not_before.is_none(), discarded);
                 }
             }
@@ -9730,6 +9758,8 @@ mod tests {
                             |event| !matches!(event, PipelineGeneratedEvent::RecordIndex { .. })
                         ));
                     }
+                    let mut early = demux.take_ready_filter_callback_report().unwrap();
+                    assert!(take_record_index_callback_positions_for_test(&mut early).is_empty());
                     if boundary != 2 {
                         demux.detach_dvr_filter(75, 74).unwrap();
                     }
@@ -9761,9 +9791,10 @@ mod tests {
                                 + std::time::Duration::from_millis(2),
                         );
                     }
-                    let indexes: Vec<_> = demux
-                        .take_ready_filter_callback_report()
-                        .unwrap()
+                    let mut report = demux.take_ready_filter_callback_report().unwrap();
+                    let callback_indexes =
+                        take_record_index_callback_positions_for_test(&mut report);
+                    let indexes: Vec<_> = report
                         .generated_events
                         .into_iter()
                         .filter_map(|event| match event {
@@ -9782,6 +9813,9 @@ mod tests {
                         },
                         "layers={layers} playback={playback:?} boundary={boundary}"
                     );
+                    assert_eq!(callback_indexes, indexes);
+                    let mut next = demux.take_ready_filter_callback_report().unwrap();
+                    assert!(take_record_index_callback_positions_for_test(&mut next).is_empty());
                 }
             }
         }
@@ -10187,13 +10221,9 @@ mod tests {
                 demux
                     .set_filter_delay_hint(76, FilterDelayHint::DataSizeDelayBytes(0))
                     .unwrap();
-                assert!(sibling_indices(
-                    demux
-                        .take_ready_filter_callback_report()
-                        .unwrap()
-                        .generated_events
-                )
-                .is_empty());
+                let mut report = demux.take_ready_filter_callback_report().unwrap();
+                assert!(take_record_index_callback_positions_for_test(&mut report).is_empty());
+                assert!(sibling_indices(report.generated_events).is_empty());
                 demux
                     .remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(75))
                     .unwrap();
