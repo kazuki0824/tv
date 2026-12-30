@@ -4364,6 +4364,173 @@ mod tests {
     }
 
     #[test]
+    fn rollback_does_not_reopen_empty_quarantined_demux() {
+        for removed_filter in [false, true] {
+            for already_quarantined in [false, true] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                if removed_filter {
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(
+                            74,
+                            1,
+                            FilterOpenType::TsPes,
+                            None,
+                        ))
+                        .unwrap();
+                    demux.remove_filter(74).unwrap();
+                }
+                if already_quarantined {
+                    demux.quarantine();
+                }
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                demux.quarantine();
+                let result = demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
+                if already_quarantined {
+                    result.unwrap();
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().into_issuer_failure().kind,
+                        DemuxRuntimeErrorKind::InvalidState
+                    );
+                }
+                assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_does_not_clear_confirmed_callback_failure() {
+        const FILTER_ID: i32 = 74;
+        const DVR_ID: i32 = 75;
+        for kind in [DvrKind::Record, DvrKind::Playback] {
+            // 0=healthy control, 1=Filter, 2=DVR, 3=both.
+            for failed in 0..4 {
+                for already_unhealthy in [false, true] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    demux
+                        .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
+                            FILTER_ID,
+                            &OpenFilterRequest {
+                                open_type: FilterOpenType::TsPes,
+                                buffer_size: 4096,
+                                callback_present: true,
+                            },
+                            16,
+                        ))
+                        .unwrap();
+                    demux
+                        .register_dvr(DemuxRuntime::open_dvr_runtime(DVR_ID, 1, kind, 8192, true))
+                        .unwrap();
+                    let mark_failure = |demux: &mut DemuxRuntime| {
+                        if failed & 1 != 0 {
+                            demux.mark_filter_callback_unhealthy(FILTER_ID).unwrap();
+                        }
+                        if failed & 2 != 0 {
+                            demux.mark_dvr_callback_unhealthy(DVR_ID).unwrap();
+                        }
+                    };
+                    if already_unhealthy {
+                        mark_failure(&mut demux);
+                    }
+                    let saved_filter = demux.filter_snapshot(FILTER_ID).unwrap();
+                    let saved_dvr = demux.dvr_snapshot(DVR_ID).unwrap();
+                    let token = demux
+                        .rollback_token_from_typed_request(
+                            DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                        )
+                        .unwrap();
+                    demux.set_dvr_status_check_interval(DVR_ID, 250).unwrap();
+                    mark_failure(&mut demux);
+                    let live_filter = demux.filter_snapshot(FILTER_ID).unwrap();
+                    let live_dvr = demux.dvr_snapshot(DVR_ID).unwrap();
+                    let result = demux.restore_from_rollback_request(
+                        DemuxRuntimeRollbackRestoreRequest::new(token),
+                    );
+                    if failed == 0 || already_unhealthy {
+                        result.unwrap();
+                        assert_eq!(demux.filter_snapshot(FILTER_ID).unwrap(), saved_filter);
+                        assert_eq!(demux.dvr_snapshot(DVR_ID).unwrap(), saved_dvr);
+                    } else {
+                        assert_eq!(
+                            result.unwrap_err().into_issuer_failure().kind,
+                            DemuxRuntimeErrorKind::InvalidState
+                        );
+                        assert_eq!(demux.filter_snapshot(FILTER_ID).unwrap(), live_filter);
+                        assert_eq!(demux.dvr_snapshot(DVR_ID).unwrap(), live_dvr);
+                    }
+                    assert_eq!(
+                        demux.filter_snapshot(FILTER_ID).unwrap().callback_unhealthy,
+                        failed & 1 != 0,
+                    );
+                    assert_eq!(
+                        demux.dvr_snapshot(DVR_ID).unwrap().callback_unhealthy,
+                        failed & 2 != 0,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_does_not_remove_added_owner_with_confirmed_callback_failure() {
+        for kind in [DvrKind::Record, DvrKind::Playback] {
+            for failed in 0..4 {
+                let mut demux = DemuxRuntime::new(1, 1);
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                demux
+                    .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
+                        74,
+                        &OpenFilterRequest {
+                            open_type: FilterOpenType::TsPes,
+                            buffer_size: 4096,
+                            callback_present: true,
+                        },
+                        16,
+                    ))
+                    .unwrap();
+                demux
+                    .register_dvr(DemuxRuntime::open_dvr_runtime(75, 1, kind, 8192, true))
+                    .unwrap();
+                if failed & 1 != 0 {
+                    demux.mark_filter_callback_unhealthy(74).unwrap();
+                }
+                if failed & 2 != 0 {
+                    demux.mark_dvr_callback_unhealthy(75).unwrap();
+                }
+                let result = demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
+                if failed == 0 {
+                    result.unwrap();
+                    assert!(demux.filter_snapshot(74).is_err());
+                    assert!(demux.dvr_snapshot(75).is_err());
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().into_issuer_failure().kind,
+                        DemuxRuntimeErrorKind::InvalidState
+                    );
+                    assert_eq!(
+                        demux.filter_snapshot(74).unwrap().callback_unhealthy,
+                        failed & 1 != 0,
+                    );
+                    assert_eq!(
+                        demux.dvr_snapshot(75).unwrap().callback_unhealthy,
+                        failed & 2 != 0,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rollback_rejects_closed_delay_gate_without_reviving_pending_delivery() {
         let id = 74;
         let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];

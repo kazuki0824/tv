@@ -490,6 +490,10 @@ impl DvrRuntime {
     pub fn set_status_check_interval_ms(&mut self, interval_ms: u64) {
         self.status_check_interval_ms = interval_ms;
     }
+    pub(super) fn is_callback_unhealthy(&self) -> bool {
+        self.callback_unhealthy
+    }
+
     pub fn mark_callback_unhealthy(&mut self) {
         self.callback_unhealthy = true;
     }

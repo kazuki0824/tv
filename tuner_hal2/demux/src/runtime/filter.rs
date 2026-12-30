@@ -859,6 +859,10 @@ impl FilterRuntime {
         self.delivery_not_before = None;
     }
 
+    pub(super) fn is_callback_unhealthy(&self) -> bool {
+        self.callback_unhealthy
+    }
+
     pub fn mark_callback_unhealthy(&mut self) {
         self.callback_unhealthy = true;
     }

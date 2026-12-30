@@ -1825,6 +1825,7 @@ impl DemuxRuntime {
                 return Err(DemuxRuntimeError::invalid_state(*id));
             };
             if current.kind() != saved.kind()
+                || (current.is_callback_unhealthy() && !saved.is_callback_unhealthy())
                 || (current.state().is_closed_or_failed() && !saved.state().is_closed_or_failed())
             {
                 return Err(DemuxRuntimeError::invalid_state(*id));
@@ -1847,8 +1848,12 @@ impl DemuxRuntime {
         delivery_positions: &BTreeMap<i32, FilterRollbackDeliveryPosition>,
         dvr_positions: &BTreeMap<i32, DvrRollbackQueuePosition>,
     ) -> Result<(), DemuxRuntimeError> {
-        // 確定済みDemux入力境界は戻せない。未確定の境界だけ旧世代を復元する。
-        if snapshot.stream_boundary_generation != self.generation() {
+        // 確定済みDemux入力境界と障害による隔離は戻せない。
+        // 子ownerが存在しない場合も隔離の事実を保持する。
+        if snapshot.stream_boundary_generation != self.generation()
+            || (self.state == DemuxRuntimeState::Quarantined
+                && snapshot.state != DemuxRuntimeState::Quarantined)
+        {
             return Err(DemuxRuntimeError::invalid_state(self.demux_id));
         }
         self.validate_dvr_rollback_positions(&snapshot, dvr_positions)?;
@@ -1898,6 +1903,7 @@ impl DemuxRuntime {
             incompatible_queued_payload |=
                 saved.has_incompatible_queued_payload_for_rollback(current);
             if !current_gate.same_owner(saved_gate)
+                || (current.is_callback_unhealthy() && !saved.is_callback_unhealthy())
                 || (current.state().is_closed_or_failed() && !saved.state().is_closed_or_failed())
                 || !saved.reconcile_callback_start_for_rollback(current)
                 || !saved.reconcile_pending_delivery_for_rollback(current)
@@ -1921,6 +1927,7 @@ impl DemuxRuntime {
                 .rollback_delivery_position()
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
             if current.state() != FilterRuntimeState::Open
+                || current.is_callback_unhealthy()
                 || current.has_queued_payload_for_rollback()
                 || position.changed_since(None)
             {
@@ -1933,6 +1940,7 @@ impl DemuxRuntime {
             .filter(|(id, _)| !snapshot.dvrs.contains_key(id))
         {
             if current.state() != DvrRuntimeState::Open
+                || current.is_callback_unhealthy()
                 || !current.attached_record_filters().is_empty()
                 || self
                     .dvr_queue_runtimes
