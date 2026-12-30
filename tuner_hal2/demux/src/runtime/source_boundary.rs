@@ -158,23 +158,6 @@ impl SourceBoundaryTxn {
         self.generation = generation;
     }
 
-    fn commit_relation(
-        demux: &mut DemuxRuntime,
-        sink_filter_id: i32,
-        prepared: PreparedSourceRelationMutation,
-        next_source: FilterSource,
-    ) -> Result<(), DemuxRuntimeError> {
-        let committed = demux
-            .filter_mut(sink_filter_id)
-            .ok_or(DemuxRuntimeError::filter_missing(sink_filter_id))?
-            .commit_source_boundary(prepared, next_source);
-        if committed {
-            Ok(())
-        } else {
-            Err(DemuxRuntimeError::invalid_state(sink_filter_id))
-        }
-    }
-
     // 上流close/再構成は稼働中・隔離済みsinkも後片付けの対象にする。
     // 通常操作と同じく境界処理の成功後だけ接続を確定し、失敗時の旧relationを再試行に残す。
     pub(super) fn reset_existing_connection(
@@ -199,8 +182,7 @@ impl SourceBoundaryTxn {
             sink_filter_id,
             next_source_generation.is_none(),
         )?;
-        Self::commit_relation(
-            demux,
+        demux.commit_source_relation(
             sink_filter_id,
             prepared,
             next_source_generation.map_or(FilterSource::DemuxInput, |source_filter_generation| {
@@ -413,8 +395,7 @@ impl SourceBoundaryOperation {
 
         self.record_step(SourceBoundaryStep::DisconnectDownstream);
         self.record_step(SourceBoundaryStep::Commit);
-        let commit_result = SourceBoundaryTxn::commit_relation(
-            demux,
+        let commit_result = demux.commit_source_relation(
             self.sink_filter_id,
             prepared_relation,
             validated_next_source,

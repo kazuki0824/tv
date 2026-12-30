@@ -42,7 +42,7 @@ use super::queue_runtime::{
 };
 use super::source_boundary::{
     apply_filter_source_boundary_change, connect_filter_source_boundary_change,
-    SourceBoundaryReport, SourceBoundaryTxn,
+    PreparedSourceRelationMutation, SourceBoundaryReport, SourceBoundaryTxn,
 };
 mod filter_delay_delivery;
 pub use filter_delay_delivery::FilterDelayReportFailure;
@@ -4497,6 +4497,25 @@ impl DemuxRuntime {
             apply_filter_source_boundary_change(self, sink_filter_id, None);
         let result = outcome.map(|_| ());
         (source_boundary, result)
+    }
+
+    // Filterの格納先を把握するDemuxだけが対象を借用し、関係の確定は所有型で行う。
+    pub(super) fn commit_source_relation(
+        &mut self,
+        sink_filter_id: i32,
+        prepared: PreparedSourceRelationMutation,
+        next_source: FilterSource,
+    ) -> Result<(), DemuxRuntimeError> {
+        let committed = self
+            .filters
+            .get_mut(&sink_filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(sink_filter_id))?
+            .commit_source_boundary(prepared, next_source);
+        if committed {
+            Ok(())
+        } else {
+            Err(DemuxRuntimeError::invalid_state(sink_filter_id))
+        }
     }
 
     pub(super) fn reset_filter_source_boundary(
