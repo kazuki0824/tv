@@ -2423,7 +2423,7 @@ mod dvr_queue_cleanup_tests {
                 .unwrap();
         });
         entered_rx.recv().unwrap();
-        // old permit owns the in-flight slot until its destructor; the transferred revision cannot acquire first.
+        // 旧permitのDropまで進行中の枠を占有し、移管後の票を先行させない。
         assert!(acquired_rx.try_recv().is_err());
         drop(old);
         let mut new_permit = acquired_rx
