@@ -3244,6 +3244,10 @@ thread_local! {
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
 
+    static SCAN_BEFORE_REPLACEMENT_WAIT: std::cell::RefCell<
+        Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
+    > = const { std::cell::RefCell::new(None) };
+
     static SCAN_BEFORE_POWER_PREPARATION: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
@@ -7126,6 +7130,13 @@ fn start_frontend_backend_scan_session_worker_impl(
             finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
         }
         Err((tickets, reservation)) => {
+            #[cfg(test)]
+            if let Some((ready, proceed)) =
+                SCAN_BEFORE_REPLACEMENT_WAIT.with(|barrier| barrier.borrow_mut().take())
+            {
+                ready.send(()).unwrap();
+                proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+            }
             let wait_started_at = Instant::now();
             let (wait_outcome, reservation) = match wait_started_at
                 .checked_add(worker_reaper_deadline)
@@ -12356,7 +12367,15 @@ mod scan_contract_tests {
                     }
                     let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
                     let continuation_runtime = runtime.clone();
+                    let (wait_ready_tx, wait_ready_rx) = mpsc::channel();
+                    let (wait_go_tx, wait_go_rx) = mpsc::channel();
                     let continuation = std::thread::spawn(move || {
+                        if timeout {
+                            // 置換予約とfence確定後、deadline開始前に競合要求を進める。
+                            SCAN_BEFORE_REPLACEMENT_WAIT.with(|barrier| {
+                                *barrier.borrow_mut() = Some((wait_ready_tx, wait_go_rx));
+                            });
+                        }
                         begin_auto_scan_for_test(
                             &continuation_runtime,
                             object_id,
@@ -12366,6 +12385,9 @@ mod scan_contract_tests {
                         )
                     });
                     let continuation = if pending {
+                        if timeout {
+                            wait_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
                         let deadline = Instant::now() + Duration::from_secs(2);
                         loop {
                             let guard = runtime.lock().unwrap();
@@ -12396,17 +12418,19 @@ mod scan_contract_tests {
                             new_begin.join().unwrap(),
                             Err(ObjectMethodUseCaseBuildError::Runtime(_))
                         ));
-                        assert!(continuation.unwrap().join().unwrap().is_err());
                         return_tx.send(()).unwrap();
+                        wait_go_tx.send(()).unwrap();
+                        continuation.unwrap().join().unwrap().unwrap();
                         reaper
                             .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
                             .unwrap();
                         let guard = runtime.lock().unwrap();
                         assert_eq!(
-                            first_lease, None,
+                            guard.registry().frontend_fixed_power_lnb(frontend_id),
+                            None,
                             "profile={profile:?} competing={competing:?}"
                         );
-                        assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+                        assert_eq!(first_lease, None);
                         assert!(!guard.registry().fixed_power_begin_pending(frontend_id));
                         assert_eq!(
                             guard.registry().lnb_committed_rail_voltage(lnb_id),
