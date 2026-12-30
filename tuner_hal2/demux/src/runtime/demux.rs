@@ -1174,6 +1174,18 @@ impl DemuxRuntimeQuarantineRequest {
     }
 }
 
+// 1入力内でのみ共有するRaw伝播の訪問先と、最初の全走査で得た候補。
+#[derive(Default)]
+struct RawInputPropagation {
+    visited: BTreeSet<i32>,
+    downstream_candidates: BTreeSet<(i32, u64)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static RAW_DOWNSTREAM_CANDIDATE_INSERTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ValidatedPacketIngressRequest<'a> {
     validated: &'a crate::packet_pipeline::ValidatedTsPacket<'a>,
@@ -5536,6 +5548,11 @@ impl DemuxRuntime {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_raw_downstream_candidate_inserts_for_test() -> usize {
+        RAW_DOWNSTREAM_CANDIDATE_INSERTS.with(|count| count.replace(0))
+    }
+
     fn push_validated_ts_packet_ingress(
         &mut self,
         validated: &crate::packet_pipeline::ValidatedTsPacket<'_>,
@@ -5545,12 +5562,12 @@ impl DemuxRuntime {
         let pid = validated.pid();
         let mut deferred = Vec::new();
         let deferred_errors = self.collect_deferred_filter_callbacks(pid, &mut deferred);
-        let mut propagated_source_filters = BTreeSet::new();
+        let mut raw_propagation = RawInputPropagation::default();
         let mut record_index_plan = BTreeMap::new();
         let mut report = self.push_validated_ts_packet_from_origin_inner(
             validated,
             origin,
-            &mut propagated_source_filters,
+            &mut raw_propagation,
             input_observation,
             true,
             &mut record_index_plan,
@@ -5588,7 +5605,7 @@ impl DemuxRuntime {
         &mut self,
         validated: &crate::packet_pipeline::ValidatedTsPacket<'_>,
         origin: TsInputOrigin,
-        propagated_source_filters: &mut BTreeSet<i32>,
+        raw_propagation: &mut RawInputPropagation,
         input_observation: Option<crate::PacketHeaderObservation>,
         forwarded: bool,
         record_index_plan: &mut BTreeMap<i32, (TsInputOrigin, RecordIndexCommitMode)>,
@@ -5636,13 +5653,18 @@ impl DemuxRuntime {
             || ((validated.view().payload().is_some() || validated.discontinuity_indicator())
                 && !repeated);
         let mut raw_sources = Vec::new();
-        let mut raw_downstreams = BTreeSet::new();
+        // 再帰は訪問先登録後だけ到達する。入力の初回走査で全下流候補を記録する。
+        let collect_raw_downstreams = raw_propagation.visited.is_empty();
         let mut delivery_filters = Vec::new();
         for (filter_id, filter) in &mut self.filters {
             let view = filter.pipeline_view();
-            if let Some(source) = view.source_filter {
-                if view.started || filter.state() == FilterRuntimeState::Stopped {
-                    raw_downstreams.insert(source);
+            if collect_raw_downstreams {
+                if let Some(source) = view.source_filter {
+                    if view.started || filter.state() == FilterRuntimeState::Stopped {
+                        raw_propagation.downstream_candidates.insert(source);
+                        #[cfg(test)]
+                        RAW_DOWNSTREAM_CANDIDATE_INSERTS.with(|count| count.set(count.get() + 1));
+                    }
                 }
             }
             if !view.matches_packet_pid_from_origin(validated.pid(), origin) {
@@ -5717,8 +5739,7 @@ impl DemuxRuntime {
                     input_observation,
                 },
                 &raw_sources,
-                &raw_downstreams,
-                propagated_source_filters,
+                raw_propagation,
                 &mut skipped,
                 record_index_plan,
             );
@@ -5893,8 +5914,7 @@ impl DemuxRuntime {
                 input_observation,
             },
             &raw_sources,
-            &raw_downstreams,
-            propagated_source_filters,
+            raw_propagation,
             &mut report,
             record_index_plan,
         );
@@ -5905,8 +5925,7 @@ impl DemuxRuntime {
         &mut self,
         request: ValidatedPacketIngressRequest<'_>,
         raw_sources: &[(i32, u64)],
-        raw_downstreams: &BTreeSet<(i32, u64)>,
-        propagated_source_filters: &mut BTreeSet<i32>,
+        raw_propagation: &mut RawInputPropagation,
         report: &mut PipelineReport,
         record_index_plan: &mut BTreeMap<i32, (TsInputOrigin, RecordIndexCommitMode)>,
     ) {
@@ -5930,7 +5949,8 @@ impl DemuxRuntime {
                 continue;
             }
             let mut has_stopped_downstream = false;
-            let has_started_downstream = raw_downstreams
+            let has_started_downstream = raw_propagation
+                .downstream_candidates
                 .contains(&(source_filter_id, source_filter_generation))
                 && self.filters.values().any(|filter| {
                     let view = filter.pipeline_view();
@@ -5947,8 +5967,7 @@ impl DemuxRuntime {
             let previous_origin = self.pipeline.raw_output_upstream_origin(output);
             if !has_started_downstream && !has_stopped_downstream {
                 // 観測を省いた入力をまたいで旧候補と比較しない。履歴のある未訪問の枝だけ一度失効させる。
-                if previous_origin.is_some()
-                    && !propagated_source_filters.contains(&source_filter_id)
+                if previous_origin.is_some() && !raw_propagation.visited.contains(&source_filter_id)
                 {
                     self.reset_raw_output_origins(
                         source_filter_id,
@@ -5958,7 +5977,7 @@ impl DemuxRuntime {
                 }
                 continue;
             }
-            if !propagated_source_filters.insert(source_filter_id) {
+            if !raw_propagation.visited.insert(source_filter_id) {
                 continue;
             }
             let source_forwarded = has_started_downstream && source_started
@@ -5980,7 +5999,7 @@ impl DemuxRuntime {
             let downstream = self.push_validated_ts_packet_from_origin_inner(
                 validated,
                 output,
-                propagated_source_filters,
+                raw_propagation,
                 input_observation,
                 source_forwarded,
                 record_index_plan,

@@ -636,29 +636,31 @@ fn retry_current_callback_batch(
     context: Option<&SharedAidlServiceContext>,
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
     handle: AidlObjectHandle,
-    batch: &mut Vec<FilterEventDeliverySnapshot>,
+    mut batch: Vec<FilterEventDeliverySnapshot>,
     pending: &mut VecDeque<FilterEventDeliverySnapshot>,
-) -> Result<bool, HalError> {
-    let Some(first) = batch.first() else {
-        return Ok(false);
-    };
-    // 置換済み・配送済みのstartIdは再送しない。通常通知だけが順序票を保持し、
-    // 保留への移管と配送計画の再評価を行える。
-    if !first.has_callback_order() {
-        return Ok(false);
+) -> Result<(), HalError> {
+    // 置換済み・配送済みstartIdは再送しない。通常通知だけが順序票を保持する。
+    if !batch
+        .first()
+        .is_some_and(|first| first.has_callback_order())
+    {
+        return settle_undelivered_callbacks(context, runtime, batch, None);
     }
-    match plan_current_callback_batch(context, runtime, handle, batch)? {
-        FilterCallbackDispatchPlan::Stale => Ok(false),
-        FilterCallbackDispatchPlan::Deferred => Ok(true),
-        plan => {
-            for event in batch.drain(..).rev() {
+    match plan_current_callback_batch(context, runtime, handle, &mut batch) {
+        Ok(FilterCallbackDispatchPlan::Stale) => {
+            settle_undelivered_callbacks(context, runtime, batch, None)
+        }
+        Ok(FilterCallbackDispatchPlan::Deferred) => Ok(()),
+        Ok(plan) => {
+            for event in batch.into_iter().rev() {
                 pending.push_front(event);
             }
             if let FilterCallbackDispatchPlan::StartId(start) = plan {
                 pending.push_front(start);
             }
-            Ok(true)
+            Ok(())
         }
+        Err(error) => settle_undelivered_callbacks(context, runtime, batch, Some(error)),
     }
 }
 
@@ -677,7 +679,7 @@ fn fail_before_callback_call(
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
     handle: AidlObjectHandle,
     permit: maleicacid_tuner_hal2_service_runtime::FilterCallbackDeliveryPermit,
-    mut batch: Vec<FilterEventDeliverySnapshot>,
+    batch: Vec<FilterEventDeliverySnapshot>,
     pending: &mut VecDeque<FilterEventDeliverySnapshot>,
 ) -> Result<(), HalError> {
     let begun =
@@ -687,25 +689,21 @@ fn fail_before_callback_call(
                     .fail_filter_callback_before_call(permit)
                     .map_err(finish_rejected_issuer_callback)
             });
-    let retry = match begun {
-        Ok(true) => Ok(false),
-        Ok(false) => retry_current_callback_batch(context, runtime, handle, &mut batch, pending),
+    match begun {
+        Ok(true) => settle_undelivered_callbacks(context, runtime, batch, None),
+        Ok(false) => retry_current_callback_batch(context, runtime, handle, batch, pending),
         Err(primary) => {
             // 開始前失敗の精算自体に失敗した場合も、未記録のruntime障害として扱う。
-            finish_filter_callback_delivery_failure(
+            let recorded = finish_filter_callback_delivery_failure(
                 context,
                 runtime,
                 handle,
                 CallbackDeliveryFailurePhase::RuntimePolicySkip,
                 primary.clone(),
             )
-            .and(Err(primary))
+            .and(Err::<(), _>(primary));
+            settle_undelivered_callbacks(context, runtime, batch, recorded.err())
         }
-    };
-    match retry {
-        Ok(true) => Ok(()),
-        Ok(false) => settle_undelivered_callbacks(context, runtime, batch, None),
-        Err(error) => settle_undelivered_callbacks(context, runtime, batch, Some(error)),
     }
 }
 
@@ -769,22 +767,12 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 match TunerServiceRuntime::begin_filter_callback_delivery(runtime, &batch[0]) {
                     Ok(Some(permit)) => permit,
                     Ok(None) => {
-                        let recorded_error = match retry_current_callback_batch(
+                        failures.push_result(retry_current_callback_batch(
                             context.as_ref(),
                             runtime,
                             handle,
-                            &mut batch,
-                            &mut pending,
-                        ) {
-                            Ok(true) => continue,
-                            Ok(false) => None,
-                            Err(error) => Some(error),
-                        };
-                        failures.push_result(settle_undelivered_callbacks(
-                            context.as_ref(),
-                            runtime,
                             batch,
-                            recorded_error,
+                            &mut pending,
                         ));
                         continue;
                     }
@@ -923,22 +911,12 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 Ok(true) => {}
                 Ok(false) => {
                     drop(permit);
-                    let recorded_error = match retry_current_callback_batch(
+                    failures.push_result(retry_current_callback_batch(
                         Some(&context),
                         runtime,
                         handle,
-                        &mut batch,
-                        &mut pending,
-                    ) {
-                        Ok(true) => continue,
-                        Ok(false) => None,
-                        Err(error) => Some(error),
-                    };
-                    failures.push_result(settle_undelivered_callbacks(
-                        Some(&context),
-                        runtime,
                         batch,
-                        recorded_error,
+                        &mut pending,
                     ));
                     continue;
                 }

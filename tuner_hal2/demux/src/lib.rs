@@ -8892,6 +8892,30 @@ mod tests {
     }
 
     #[test]
+    fn raw_downstream_candidates_are_collected_once_per_input() {
+        let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+        for layers in 0..=3 {
+            for playback in [None, Some(87)] {
+                let mut demux = record_output_test_demux(
+                    layers,
+                    playback,
+                    DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                    RECORD_SC_TYPE_NONE,
+                    0,
+                );
+                let ts = record_output_test_ts(0, &pes, None);
+                let _ = DemuxRuntime::take_raw_downstream_candidate_inserts_for_test();
+                let _ = feed_test_input(&mut demux, playback, &ts);
+                assert_eq!(
+                    DemuxRuntime::take_raw_downstream_candidate_inserts_for_test(),
+                    layers as usize
+                );
+                assert_eq!(demux.read_record_dvr_queue_bytes_for_test(75).unwrap(), ts);
+            }
+        }
+    }
+
+    #[test]
     fn record_filter_only_flush_preserves_retransmission_commit_receipt() {
         let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
         let mask = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
