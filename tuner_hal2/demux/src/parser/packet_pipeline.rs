@@ -503,7 +503,7 @@ impl PipelineResyncState {
 /// `DemuxHandle` はこの構造体を1つだけ保持し、assembler/tracker/resyncを
 /// 個別フィールドとして持たない。これにより stream境界、source filter経路、
 /// DVR/record配送が同じpacket pipeline状態を共有する。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct PacketPipeline {
     pub(crate) section_assemblers:
         BTreeMap<(crate::TsInputOrigin, PacketPid, i32), PipelineSectionState>,
@@ -1766,6 +1766,18 @@ impl PacketPipeline {
         if let Some(state) = self.record_event_states.get_mut(&filter_id) {
             state.clear_parser_preserving_receipt();
         }
+    }
+
+    // 復元で失ってはならない入力・組立・録画解析の実状態。設定値は復元対象なので含めない。
+    pub(crate) fn same_input_history_for_rollback(&self, saved: &Self) -> bool {
+        self.section_assemblers == saved.section_assemblers
+            && self.pes_assemblers == saved.pes_assemblers
+            && self.section_assembler_generations == saved.section_assembler_generations
+            && self.pes_assembler_generations == saved.pes_assembler_generations
+            && self.continuity_trackers == saved.continuity_trackers
+            && self.record_event_states == saved.record_event_states
+            && self.resync == saved.resync
+            && self.diagnostic_counters == saved.diagnostic_counters
     }
 
     pub(crate) fn raw_output_upstream_origin(

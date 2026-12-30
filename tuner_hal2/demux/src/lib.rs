@@ -5479,6 +5479,120 @@ mod tests {
     }
 
     #[test]
+    fn rollback_configuration_precommit_and_committed_boundaries_without_input() {
+        for operation in 0..3 {
+            for committed in [false, true] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                let pid = 0x100;
+                let (sink_kind, first_kind) = if operation == 0 {
+                    (
+                        FilterOpenType::TsRecord,
+                        FilterConfigKind::TsRecord(RecordIndexSettings {
+                            ts_index_mask: DEMUX_TS_INDEX_FIRST_PACKET,
+                            sc_index_type: RECORD_SC_TYPE_NONE,
+                            sc_index_mask: 0,
+                        }),
+                    )
+                } else {
+                    (
+                        FilterOpenType::TsPes,
+                        FilterConfigKind::TsPes(PesSettings {
+                            stream_id: PES_STREAM_ID_WILDCARD,
+                            raw: false,
+                        }),
+                    )
+                };
+                demux
+                    .register_filter(open_filter_runtime_with_queue(74, 1, sink_kind, None))
+                    .unwrap();
+                let config = |tpid, kind| {
+                    FilterRuntimeConfigureRequest::new(
+                        74,
+                        FilterConfig {
+                            open_type: sink_kind,
+                            tpid,
+                            kind,
+                        },
+                    )
+                };
+                demux
+                    .configure_filter_runtime_with_typed_request(config(pid, first_kind.clone()))
+                    .1
+                    .unwrap();
+                if operation == 2 {
+                    for (id, source_pid) in [(72, pid), (73, pid + 1)] {
+                        demux
+                            .register_filter(open_filter_runtime_with_queue(
+                                id,
+                                1,
+                                FilterOpenType::TsRaw,
+                                None,
+                            ))
+                            .unwrap();
+                        demux
+                            .configure_filter_runtime_with_typed_request(
+                                FilterRuntimeConfigureRequest::new(
+                                    id,
+                                    FilterConfig {
+                                        open_type: FilterOpenType::TsRaw,
+                                        tpid: source_pid,
+                                        kind: FilterConfigKind::TsRaw,
+                                    },
+                                ),
+                            )
+                            .1
+                            .unwrap();
+                    }
+                }
+                let before = demux.filter_snapshot(74).unwrap();
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                let operation_result = match operation {
+                    0 => demux
+                        .configure_filter_runtime_with_typed_request(config(
+                            if committed { pid } else { -1 },
+                            FilterConfigKind::TsRecord(RecordIndexSettings {
+                                ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                                sc_index_type: RECORD_SC_TYPE_NONE,
+                                sc_index_mask: 0,
+                            }),
+                        ))
+                        .1
+                        .map(|_| ()),
+                    1 => demux
+                        .configure_filter_runtime_with_typed_request(config(
+                            if committed { pid + 1 } else { -1 },
+                            first_kind,
+                        ))
+                        .1
+                        .map(|_| ()),
+                    _ => demux
+                        .set_filter_source_non_null(74, if committed { 72 } else { 73 })
+                        .1
+                        .map(|_| ()),
+                };
+                assert_eq!(operation_result.is_ok(), committed);
+                let current = demux.filter_snapshot(74).unwrap();
+                let result = demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
+                if committed {
+                    assert_eq!(
+                        result.unwrap_err().into_issuer_failure().kind,
+                        DemuxRuntimeErrorKind::InvalidState
+                    );
+                    assert_eq!(demux.filter_snapshot(74).unwrap(), current);
+                } else {
+                    result.unwrap();
+                    assert_eq!(demux.filter_snapshot(74).unwrap(), before);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn incompatible_rollback_rejects_assembly_changes_even_when_last_ts_matches() {
         let mut section = vec![0x80, 0x70, 0x60];
         section.resize(3 + 0x60, 0x55);
@@ -5564,7 +5678,7 @@ mod tests {
                     } else {
                         result.unwrap();
                     }
-                    assert_eq!(demux.pipeline(), &current);
+                    assert!(demux.pipeline().same_input_history_for_rollback(&current));
                     let (next_cc, rest) = if discontinuity {
                         (2, &expected[split + 1..])
                     } else {
