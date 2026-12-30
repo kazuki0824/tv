@@ -1266,6 +1266,7 @@ impl PacketPipeline {
         &self,
         packet: &ValidatedTsPacket<'_>,
         filters: &'a [PipelineFilterView],
+        mut allow_assembly: impl FnMut(&PipelineFilterView) -> bool,
     ) -> (
         PipelineReport,
         Vec<&'a PipelineFilterView>,
@@ -1316,8 +1317,12 @@ impl PacketPipeline {
             } else {
                 for filter in filters {
                     match filter.open_kind {
-                        PipelineOpenKind::Section => sections.push(filter),
-                        PipelineOpenKind::Pes | PipelineOpenKind::Av => pes.push(filter),
+                        PipelineOpenKind::Section if allow_assembly(filter) => {
+                            sections.push(filter)
+                        }
+                        PipelineOpenKind::Pes | PipelineOpenKind::Av if allow_assembly(filter) => {
+                            pes.push(filter);
+                        }
                         _ => {}
                     }
                 }
@@ -1359,8 +1364,6 @@ impl PacketPipeline {
     ) -> PipelineReport {
         let view = packet.view();
         let pid = packet.pid();
-        let (mut report, mut section_filters, mut pes_filters) =
-            self.plan_selected_ts_packet_report(packet, filters);
         let preflight_tei = preflight_suppression_reasons.iter().any(|reason| {
             matches!(
                 reason,
@@ -1380,56 +1383,38 @@ impl PacketPipeline {
                 PipelineAssemblySuppressionReason::ContinuityCounterCollision
             )
         });
+        // 再送時も組立候補の採否を一度だけ判定し、両出力をその同じviewから生成する。
+        let (mut report, section_filters, pes_filters) =
+            self.plan_selected_ts_packet_report(packet, filters, |filter| {
+                if preflight_tei || (!preflight_duplicate && !preflight_counter_collision) {
+                    return true;
+                }
+                if preflight_counter_collision {
+                    return false;
+                }
+                // 停止中にその入力を失ったassemblerだけが再送を受理する。
+                let key = (origin, pid, filter.filter_id);
+                match filter.open_kind {
+                    PipelineOpenKind::Section => !self
+                        .section_assemblers
+                        .get(&key)
+                        .is_some_and(|state| !state.missed_candidate),
+                    PipelineOpenKind::Pes | PipelineOpenKind::Av => !self
+                        .pes_assemblers
+                        .get(&key)
+                        .is_some_and(|state| !state.missed_candidate),
+                    _ => false,
+                }
+            });
         if view.transport_error_indicator || preflight_tei {
             self.reset_assembly_for_origin_pid(origin, pid);
             return report;
         }
-        if preflight_duplicate || preflight_counter_collision {
-            // 入力側の再送でも、停止中にその入力を失ったassemblerは未配送。
-            // 既存assemblerは入力を受理済みで、再送を二重投入しない。
-            let allow_section = |filter_id| {
-                preflight_duplicate
-                    && !preflight_counter_collision
-                    && !self
-                        .section_assemblers
-                        .get(&(origin, pid, filter_id))
-                        .is_some_and(|state| !state.missed_candidate)
-            };
-            let allow_pes = |filter_id| {
-                preflight_duplicate
-                    && !preflight_counter_collision
-                    && !self
-                        .pes_assemblers
-                        .get(&(origin, pid, filter_id))
-                        .is_some_and(|state| !state.missed_candidate)
-            };
-            section_filters.retain(|filter| allow_section(filter.filter_id));
-            pes_filters.retain(|filter| allow_pes(filter.filter_id));
-            report.delivery_actions.retain(|action| match *action {
-                PipelineDeliveryAction::RawPacket { .. }
-                | PipelineDeliveryAction::RecordPacket { .. }
-                | PipelineDeliveryAction::DvrMirror { .. } => true,
-                PipelineDeliveryAction::SectionPayload { filter_id } => allow_section(filter_id),
-                PipelineDeliveryAction::PesPayload { filter_id }
-                | PipelineDeliveryAction::AvPayload { filter_id } => allow_pes(filter_id),
-            });
-            report.generated_events.retain(|event| match *event {
-                PipelineGeneratedEvent::DataReady { .. }
-                | PipelineGeneratedEvent::Record { .. } => true,
-                PipelineGeneratedEvent::Section { filter_id, .. } => allow_section(filter_id),
-                PipelineGeneratedEvent::Pes { filter_id, .. } => allow_pes(filter_id),
-                _ => false,
-            });
-            if !report.delivery_actions.iter().any(|action| {
-                matches!(
-                    action,
-                    PipelineDeliveryAction::SectionPayload { .. }
-                        | PipelineDeliveryAction::PesPayload { .. }
-                        | PipelineDeliveryAction::AvPayload { .. }
-                )
-            }) {
-                return report;
-            }
+        if (preflight_duplicate || preflight_counter_collision)
+            && section_filters.is_empty()
+            && pes_filters.is_empty()
+        {
+            return report;
         }
         let Some(payload) = view.payload else {
             return report;
@@ -2066,8 +2051,12 @@ mod test_support {
             origin: crate::TsInputOrigin,
             filters: &[PipelineFilterView],
         ) -> PipelineReport {
-            self.plan_selected_ts_packet_report(packet, &selected_filters(packet, origin, filters))
-                .0
+            self.plan_selected_ts_packet_report(
+                packet,
+                &selected_filters(packet, origin, filters),
+                |_| true,
+            )
+            .0
         }
 
         pub(super) fn plan_and_assemble_ts_packet_report_after_preflight(
@@ -3630,31 +3619,36 @@ mod pes_observation_tests {
         )
     }
 
+    fn shared_pid_filters(count: i32) -> Vec<PipelineFilterView> {
+        let mut filters = Vec::new();
+        for index in 0..count {
+            let raw = index % 2 != 0;
+            for (offset, open_kind) in [
+                (0, PipelineOpenKind::Pes),
+                (1, PipelineOpenKind::Section),
+                (2, PipelineOpenKind::Av),
+                (3, PipelineOpenKind::Raw),
+                (4, PipelineOpenKind::Record),
+            ] {
+                filters.push(PipelineFilterView {
+                    filter_id: 10 * index + offset,
+                    tpid: Some(0x100),
+                    started: true,
+                    source_filter: None,
+                    open_kind,
+                    section_raw: raw,
+                    pes_raw: raw,
+                    wants_record_index: true,
+                });
+            }
+        }
+        filters
+    }
+
     #[test]
     fn selected_views_keep_raw_modes_and_delivery_order_for_shared_pid() {
         for count in [1, 8, 16] {
-            let mut filters = Vec::new();
-            for index in 0..count {
-                let raw = index % 2 != 0;
-                for (offset, open_kind) in [
-                    (0, PipelineOpenKind::Pes),
-                    (1, PipelineOpenKind::Section),
-                    (2, PipelineOpenKind::Av),
-                    (3, PipelineOpenKind::Raw),
-                    (4, PipelineOpenKind::Record),
-                ] {
-                    filters.push(PipelineFilterView {
-                        filter_id: 10 * index + offset,
-                        tpid: Some(0x100),
-                        started: true,
-                        source_filter: None,
-                        open_kind,
-                        section_raw: raw,
-                        pes_raw: raw,
-                        wants_record_index: true,
-                    });
-                }
-            }
+            let filters = shared_pid_filters(count);
             let input = packet(0x100, 0, true, &[0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
             let validated = ValidatedTsPacket::validate(&input).unwrap();
             let mut pipeline = PacketPipeline::default();
@@ -3708,6 +3702,89 @@ mod pes_observation_tests {
                 .flat_map(|index| [(10 * index, index % 2 != 0), (10 * index + 2, false)])
                 .collect();
             assert_eq!(ready, expected_ready);
+        }
+    }
+
+    #[test]
+    fn selected_assembly_admission_is_once_per_view_for_both_outputs() {
+        for count in [1, 8, 16] {
+            let filters = shared_pid_filters(count);
+            let input = packet(0x100, 0, true, &[0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
+            let validated = ValidatedTsPacket::validate(&input).unwrap();
+            for mode in [0, 1, 2] {
+                let mut checked = Vec::new();
+                let allow = |id: i32| mode == 0 || (mode == 1 && id / 10 == 0);
+                let (report, sections, pes) = PacketPipeline::default()
+                    .plan_selected_ts_packet_report(&validated, &filters, |filter| {
+                        checked.push(filter.filter_id);
+                        allow(filter.filter_id)
+                    });
+                let expected_checks: Vec<_> = (0..count)
+                    .flat_map(|index| [10 * index, 10 * index + 1, 10 * index + 2])
+                    .collect();
+                assert_eq!(checked, expected_checks);
+                let expected_sections: Vec<_> = (0..count)
+                    .map(|index| 10 * index + 1)
+                    .filter(|id| allow(*id))
+                    .collect();
+                let expected_pes: Vec<_> = (0..count)
+                    .flat_map(|index| [10 * index, 10 * index + 2])
+                    .filter(|id| allow(*id))
+                    .collect();
+                assert_eq!(
+                    sections.iter().map(|f| f.filter_id).collect::<Vec<_>>(),
+                    expected_sections
+                );
+                assert_eq!(
+                    pes.iter().map(|f| f.filter_id).collect::<Vec<_>>(),
+                    expected_pes
+                );
+                let actual_actions: Vec<_> = report
+                    .delivery_actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        PipelineDeliveryAction::SectionPayload { filter_id }
+                        | PipelineDeliveryAction::PesPayload { filter_id }
+                        | PipelineDeliveryAction::AvPayload { filter_id } => Some(*filter_id),
+                        _ => None,
+                    })
+                    .collect();
+                let expected: Vec<_> = expected_sections.into_iter().chain(expected_pes).collect();
+                assert_eq!(actual_actions, expected);
+                let actual_events: Vec<_> = report
+                    .generated_events
+                    .iter()
+                    .filter_map(|event| match event {
+                        PipelineGeneratedEvent::Section { filter_id, raw }
+                        | PipelineGeneratedEvent::Pes { filter_id, raw } => {
+                            assert_eq!(*raw, *filter_id / 10 % 2 != 0);
+                            Some(*filter_id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(actual_events, expected);
+                assert_eq!(
+                    report.delivery_actions.len(),
+                    3 * count as usize + expected.len()
+                );
+            }
+            // 組立対象を持たない入力では、採否照合そのものを実行しない。
+            let mut adaptation_only = [0xff; TS_PACKET_SIZE];
+            adaptation_only[..6].copy_from_slice(&[0x47, 1, 0, 0x20, 183, 0]);
+            let mut tei = input;
+            tei[1] |= 0x80;
+            let mut scrambled = input;
+            scrambled[3] |= 0x80;
+            for suppressed in [adaptation_only, tei, scrambled] {
+                let validated = ValidatedTsPacket::validate(&suppressed).unwrap();
+                let (report, sections, pes) = PacketPipeline::default()
+                    .plan_selected_ts_packet_report(&validated, &filters, |_| {
+                        panic!("組立のない入力で採否を再照合した");
+                    });
+                assert!(sections.is_empty() && pes.is_empty());
+                assert_eq!(report.delivery_actions.len(), 3 * count as usize);
+            }
         }
     }
 
