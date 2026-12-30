@@ -1937,17 +1937,6 @@ impl DemuxRuntime {
                 saved.kind() == current.kind()
                     && saved.record_filter_relation_generation()
                         == current.record_filter_relation_generation()
-                    && (saved.kind() != DvrKind::Playback
-                        || match (
-                            snapshot.dvr_queue_runtimes.get(id),
-                            self.dvr_queue_runtimes.get(id),
-                        ) {
-                            (None, None) => true,
-                            (Some(saved), Some(current)) => saved
-                                .playback_coordinates()
-                                .is_ok_and(|coords| current.playback_coordinates() == Ok(coords)),
-                            _ => false,
-                        })
             })
         });
         if same_packet_owners {
