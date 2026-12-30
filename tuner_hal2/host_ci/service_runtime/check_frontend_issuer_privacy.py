@@ -23,6 +23,11 @@ mod issuer_privacy_probe {
         CompletedLnbControlTxn, PreparedLnbControlTxn,
     };
     use crate::object_close_txn::ObjectCleanupExecutionFence;
+    use crate::object_close_txn::{
+        ObjectArtifactCleanupCommand, ObjectRuntimeCleanupCommand, CloseCleanupAuthority,
+        ObjectCloseUseCasePlan, ObjectCloseCleanupAttempt, ObjectDropLeakQuarantinePlan,
+        CloseCleanupAttemptCompletion, QuarantineCleanupReport,
+    };
     use crate::object_domain_cleanup::{ObjectDomainCleanupCommand, ObjectDomainCleanupKind};
     use maleicacid_tuner_hal2_domain_request::AidlObjectKind;
     use maleicacid_tuner_hal2_lnb::FixedPowerLeaseIdentity;
@@ -77,6 +82,38 @@ mod issuer_privacy_probe {
             cleanup_kind: ObjectDomainCleanupKind::Lnb,
         };
     }
+
+    fn forbidden_artifact_cleanup_command_construction(value: ObjectArtifactCleanupCommand) {
+        let _ = ObjectArtifactCleanupCommand { ..value };
+    }
+
+    fn forbidden_runtime_cleanup_command_construction(value: ObjectRuntimeCleanupCommand) {
+        let _ = ObjectRuntimeCleanupCommand { ..value };
+    }
+
+    fn forbidden_close_cleanup_authority_construction(value: CloseCleanupAuthority) {
+        let _ = CloseCleanupAuthority { ..value };
+    }
+
+    fn forbidden_close_use_case_plan_construction(value: ObjectCloseUseCasePlan) {
+        let _ = ObjectCloseUseCasePlan { ..value };
+    }
+
+    fn forbidden_close_cleanup_attempt_construction(value: ObjectCloseCleanupAttempt) {
+        let _ = ObjectCloseCleanupAttempt { ..value };
+    }
+
+    fn forbidden_drop_leak_quarantine_plan_construction(value: ObjectDropLeakQuarantinePlan) {
+        let _ = ObjectDropLeakQuarantinePlan { ..value };
+    }
+
+    fn forbidden_close_attempt_completion_construction(value: CloseCleanupAttemptCompletion) {
+        let _ = CloseCleanupAttemptCompletion { ..value };
+    }
+
+    fn forbidden_quarantine_cleanup_report_construction(value: QuarantineCleanupReport) {
+        let _ = QuarantineCleanupReport { ..value };
+    }
 }
 """
 
@@ -84,7 +121,11 @@ mod issuer_privacy_probe {
 METHOD_PROBE = r"""
 #[cfg(test)]
 mod issuer_privacy_probe {
-    use crate::object_close_txn::ObjectCleanupExecutionFence;
+    use crate::object_close_txn::{
+        ObjectCleanupExecutionFence, ObjectArtifactCleanupCommand, ObjectArtifactCleanupKind,
+        ObjectCloseArtifactCleanupCommand, ObjectRuntimeCleanupCommand, ObjectRuntimeCleanupKind,
+    };
+    use crate::RuntimeObjectEntry;
     use crate::object_domain_cleanup::{ObjectDomainCleanupCommand, ObjectDomainCleanupKind};
     use crate::object_table::RuntimeObjectTable;
     use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
@@ -141,18 +182,43 @@ mod issuer_privacy_probe {
             ObjectDomainCleanupKind::LnbDropLeakRecord,
         );
     }
+
+    fn forbidden_runtime_cleanup(fence: ObjectCleanupExecutionFence) {
+        let _ = ObjectRuntimeCleanupCommand::new(
+            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister, Vec::new(), fence,
+        );
+    }
+
+    fn forbidden_artifact_cleanup(fence: ObjectCleanupExecutionFence, entry: &RuntimeObjectEntry) {
+        let _ = ObjectArtifactCleanupCommand::new(
+            ObjectArtifactCleanupKind::OwnerCallbackRegistration, entry, CleanupStep::StopWorker, fence,
+        );
+    }
+
+    fn forbidden_close_artifact_cleanup(
+        fence: ObjectCleanupExecutionFence, command: ObjectCloseArtifactCleanupCommand,
+    ) {
+        let _ = ObjectArtifactCleanupCommand::from_close(command, fence);
+    }
 }
 """
 
 
-LNB_PROBE = r"""
+ACCESS_PROBE = r"""
 #[cfg(test)]
-mod lnb_issuer_privacy_probe {
+mod issuer_access_privacy_probe {
     use crate::boot::lnb_txn::{ExecutedLnbLifecycleClose, ExecutedLnbDiseqc};
     use crate::boot::lnb_txn::lnb_control_txn::{
         CompletedLnbControlTxn, PreparedLnbControlTxn,
     };
     use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+    use maleicacid_tuner_hal2_domain_request::AidlObjectGeneration;
+    use crate::object_close_txn::{
+        ObjectArtifactCleanupCommand, ObjectRuntimeCleanupCommand, CloseCleanupAuthority,
+        ObjectCloseUseCasePlan, ObjectCloseCleanupAttempt, ObjectDropLeakQuarantinePlan,
+        CloseCleanupAttemptCompletion, QuarantineCleanupReport,
+    };
+
     fn forbidden_lnb_reuse_write(mut prepared: PreparedLnbControlTxn) {
         prepared.reuse_confirmed_voltage = true;
     }
@@ -178,6 +244,38 @@ mod lnb_issuer_privacy_probe {
         <_ as maleicacid_tuner_hal2_lnb::LnbBackendOps>::apply_lnb_state(
             &mut adapter, id.0, maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(),
         );
+    }
+
+    fn forbidden_artifact_cleanup_command_write(mut command: ObjectArtifactCleanupCommand) {
+        command.generation = AidlObjectGeneration(2);
+    }
+
+    fn forbidden_runtime_cleanup_command_write(mut command: ObjectRuntimeCleanupCommand) {
+        command.entries.clear();
+    }
+
+    fn forbidden_close_cleanup_authority_write(mut command: CloseCleanupAuthority) {
+        command.generation = AidlObjectGeneration(2);
+    }
+
+    fn forbidden_close_use_case_plan_write(mut command: ObjectCloseUseCasePlan) {
+        command.cascade_entries.clear();
+    }
+
+    fn forbidden_close_cleanup_attempt_write(mut command: ObjectCloseCleanupAttempt) {
+        command.cascade_entries.clear();
+    }
+
+    fn forbidden_drop_leak_quarantine_plan_write(mut command: ObjectDropLeakQuarantinePlan) {
+        command.cascade_entries.clear();
+    }
+
+    fn forbidden_close_attempt_completion_write(mut command: CloseCleanupAttemptCompletion) {
+        command.cleanup_result = Ok(());
+    }
+
+    fn forbidden_quarantine_cleanup_report_write(mut command: QuarantineCleanupReport) {
+        command.report = crate::ObjectCleanupExecutionReport::new();
     }
 }
 """
@@ -222,6 +320,14 @@ def main():
         "CommittedScanContinuation": {"runtime", "frontend_id", "generation", "lease", "inherited_release"},
         "LockedScanReplacement": {"runtime", "guard"},
         "ReservedFixedPowerBegin": {"runtime", "reservation"},
+        "ObjectArtifactCleanupCommand": {"fence", "kind", "object_kind", "object_id", "generation", "step", "owner_callback_cleanup_command"},
+        "ObjectRuntimeCleanupCommand": {"fence", "kind", "entries"},
+        "CloseCleanupAuthority": {"owner", "object_id", "generation", "key"},
+        "ObjectCloseUseCasePlan": {"authority", "cascade_entries", "domain_cleanup_step", "artifact_cleanup_commands"},
+        "ObjectCloseCleanupAttempt": {"completion", "cascade_entries", "domain_cleanup_step", "artifact_cleanup_commands", "domain_cleanup_command"},
+        "ObjectDropLeakQuarantinePlan": {"owner", "object_id", "generation", "cascade_entries", "artifact_cleanup_commands", "domain_cleanup_command"},
+        "CloseCleanupAttemptCompletion": {"identity", "cleanup_result"},
+        "QuarantineCleanupReport": {"owner", "object_id", "generation", "report"},
         "ObjectDomainCleanupCommand": {"fence", "object_kind", "cleanup_kind"},
         "PreparedLnbControlTxn": {"lnb_key", "runtime_apply", "backend", "reuse_confirmed_voltage"},
         "CompletedLnbControlTxn": {"lnb_key", "runtime_apply", "backend_result", "failure_diagnostic"},
@@ -244,7 +350,7 @@ def main():
             + result.stderr
         )
     result, errors = compile_probe(METHOD_PROBE)
-    expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "register_frontend_with_lnb", "register_verified_lnb", "reserved"]
+    expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "from_close", "new", "new", "new", "new", "register_frontend_with_lnb", "register_verified_lnb", "reserved"]
     actual_methods = sorted(
         match.group(1) for error in errors
         if (error.get("code") or {}).get("code") == "E0624"
@@ -268,21 +374,29 @@ def main():
             + "\n".join(error.get("rendered") or error["message"] for error in errors)
             + result.stderr
         )
-    result, errors = compile_probe(LNB_PROBE)
-    expected_lnb = [
+    result, errors = compile_probe(ACCESS_PROBE)
+    expected_private_access = [
+        ("E0616", "field `generation` of struct `object_close_txn::ObjectArtifactCleanupCommand` is private"),
+        ("E0616", "field `entries` of struct `object_close_txn::ObjectRuntimeCleanupCommand` is private"),
+        ("E0616", "field `generation` of struct `object_close_txn::CloseCleanupAuthority` is private"),
+        ("E0616", "field `cascade_entries` of struct `object_close_txn::ObjectCloseUseCasePlan` is private"),
+        ("E0616", "field `cascade_entries` of struct `object_close_txn::ObjectCloseCleanupAttempt` is private"),
+        ("E0616", "field `cascade_entries` of struct `object_close_txn::ObjectDropLeakQuarantinePlan` is private"),
+        ("E0616", "field `cleanup_result` of struct `object_close_txn::CloseCleanupAttemptCompletion` is private"),
+        ("E0616", "field `report` of struct `object_close_txn::QuarantineCleanupReport` is private"),
         ("E0603", "module `lnb_backend_adapter` is private"),
         ("E0616", "field `backend_result` of struct `CompletedLnbControlTxn` is private"),
         ("E0616", "field `backend_result` of struct `ExecutedLnbLifecycleClose` is private"),
         ("E0616", "field `outcome` of struct `ExecutedLnbDiseqc` is private"),
         ("E0616", "field `reuse_confirmed_voltage` of struct `PreparedLnbControlTxn` is private"),
     ]
-    actual_lnb = sorted(
+    actual_private_access = sorted(
         ((error.get("code") or {}).get("code"), error["message"])
         for error in errors
     )
-    if result.returncode == 0 or actual_lnb != expected_lnb:
+    if result.returncode == 0 or actual_private_access != sorted(expected_private_access):
         raise SystemExit(
-            f"Expected only private LNB gate errors {expected_lnb}; got {actual_lnb}\n"
+            f"Expected only private issuer access errors {expected_private_access}; got {actual_private_access}\n"
             + "\n".join(error.get("rendered") or error["message"] for error in errors)
             + result.stderr
         )
