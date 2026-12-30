@@ -302,8 +302,8 @@ impl FrontendBackendTunePlan {
         self.frontend_id
     }
 
-    pub fn with_frontend_control_fd(mut self, control_fd: Option<FrontendControlFd>) -> Self {
-        self.control_fd = control_fd;
+    pub fn with_frontend_control_fd(mut self, control_fd: FrontendControlFd) -> Self {
+        self.control_fd = Some(control_fd);
         self
     }
 
@@ -1354,12 +1354,16 @@ impl FrontendBackendTuneExecutor {
         plan: FrontendBackendTunePlan,
         previous_request: Option<FrontendTuneRequest>,
     ) -> Result<Self, HalError> {
-        let file = match &plan.control_fd {
-            Some(control_fd) => control_fd.open_worker(plan.backend, &plan.device_path, || {
-                open_rw(&plan.device_path)
-            })?,
-            None => Arc::new(BackendSessionFile::from(open_rw(&plan.device_path)?)),
-        };
+        // 未束縛のplanは要求の記述に限る。選局実行では共有FDの排他を迂回しない。
+        let control_fd = plan.control_fd.as_ref().ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend backend選局planに共有control FDがありません",
+            )
+        })?;
+        let file = control_fd.open_worker(plan.backend, &plan.device_path, || {
+            open_rw(&plan.device_path)
+        })?;
         let kind = match plan.backend {
             FrontendBackendKind::Px4CharDevice => FrontendBackendSessionKind::Px4 {
                 control_path: plan.device_path.clone(),
@@ -1868,7 +1872,84 @@ mod tests {
     }
 
     fn fresh_tune_executor(backend: FrontendBackendKind) -> FrontendBackendTuneExecutor {
-        FrontendBackendTuneExecutor::open(fresh_tune_plan(backend), None).unwrap()
+        let plan = fresh_tune_plan(backend);
+        let control = FrontendControlFd::new(plan.backend, plan.device_path.clone());
+        FrontendBackendTuneExecutor::open(plan.with_frontend_control_fd(control), None).unwrap()
+    }
+
+    #[test]
+    fn unbound_public_tune_plan_cannot_open_or_submit_outside_shared_fd() {
+        for backend in [
+            FrontendBackendKind::LinuxDvb,
+            FrontendBackendKind::Px4CharDevice,
+        ] {
+            let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
+            let mut first = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
+            first.frontend_id = 1;
+            let worker = FrontendBackendTuneExecutor::open(first, None).unwrap();
+            let shared_fd = worker.file_fd().unwrap();
+            // 同じnodeの他論理Frontendは、未束縛でも束縛済みでも物理open/ioctlへ進まない。
+            let unbound = fresh_tune_plan(backend);
+            let error =
+                FrontendBackendSession::open_and_submit_with_previous_report(&unbound, None)
+                    .unwrap_err();
+            assert_eq!(
+                error.error,
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend backend選局planに共有control FDがありません",
+                )
+            );
+            assert_eq!(error.step, None);
+            assert!(error.rollback_succeeded);
+            assert_eq!(
+                FrontendBackendSession::open_and_submit(
+                    &unbound.clone().with_frontend_control_fd(control.clone()),
+                )
+                .unwrap_err(),
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend control FD already has a worker",
+                )
+            );
+            // 独立したnodeは保持中のworkerの影響を受けず、正規のI/Oへ到達する。
+            let independent_path = FrontendDevicePath::new("/dev/zero");
+            let independent = FrontendControlFd::new(backend, independent_path.clone());
+            let mut other = fresh_tune_plan(backend);
+            other.device_path = independent_path;
+            let error = FrontendBackendSession::open_and_submit_with_previous_report(
+                &other.with_frontend_control_fd(independent),
+                None,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error.error,
+                HalError::IoctlFailed {
+                    errno: ERRNO_ENOTTY,
+                    ..
+                }
+            ));
+            assert!(error.step.is_some());
+            assert_eq!(shared_fd, worker.file_fd().unwrap());
+            assert!(control.has_active_worker().unwrap());
+            drop(worker);
+
+            // workerが存在しない場合も、未束縛のplanがnodeを開くことはない。
+            let mut missing = fresh_tune_plan(backend);
+            missing.device_path = FrontendDevicePath::new("/dev/null/nonexistent");
+            assert_eq!(
+                FrontendBackendSession::open_and_submit(&missing).unwrap_err(),
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend backend選局planに共有control FDがありません",
+                )
+            );
+            let bound = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
+            let replacement = FrontendBackendTuneExecutor::open(bound, None).unwrap();
+            assert!(control.has_active_worker().unwrap());
+            drop(replacement);
+            assert!(!control.has_active_worker().unwrap());
+        }
     }
 
     #[test]
@@ -1949,8 +2030,8 @@ mod tests {
                 for (wrong_backend, wrong_path) in
                     [(backend, missing.clone()), (other_backend, path.clone())]
                 {
-                    let mut tune = fresh_tune_plan(wrong_backend)
-                        .with_frontend_control_fd(Some(control.clone()));
+                    let mut tune =
+                        fresh_tune_plan(wrong_backend).with_frontend_control_fd(control.clone());
                     tune.device_path = wrong_path;
                     assert!(matches!(
                         FrontendBackendTuneExecutor::open(tune, None),
@@ -1962,8 +2043,7 @@ mod tests {
                 }
                 assert!(control.lock().unwrap().file.upgrade().is_none());
                 let worker = if worker_first {
-                    let tune =
-                        fresh_tune_plan(backend).with_frontend_control_fd(Some(control.clone()));
+                    let tune = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
                     Some(FrontendBackendTuneExecutor::open(tune, None).unwrap())
                 } else {
                     None
@@ -1994,8 +2074,8 @@ mod tests {
                             ..
                         })
                     ));
-                    let mut tune = fresh_tune_plan(wrong_backend)
-                        .with_frontend_control_fd(Some(control.clone()));
+                    let mut tune =
+                        fresh_tune_plan(wrong_backend).with_frontend_control_fd(control.clone());
                     tune.device_path = wrong_path;
                     // 給電だけがFDを保持する場合も、選局入口は同じ所有先を検査する。
                     assert!(matches!(
@@ -2021,7 +2101,7 @@ mod tests {
                     FrontendBackendLnbApplyOutcome::Indeterminate(HalError::IoctlFailed { .. })
                 ));
                 drop(worker);
-                let tune = fresh_tune_plan(backend).with_frontend_control_fd(Some(control.clone()));
+                let tune = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
                 let session = FrontendBackendTuneExecutor::open(tune, None)
                     .unwrap()
                     .into_session()
@@ -2105,7 +2185,7 @@ mod tests {
         );
         let plan = fresh_tune_executor(FrontendBackendKind::LinuxDvb)
             .plan
-            .with_frontend_control_fd(Some(control.clone()));
+            .with_frontend_control_fd(control.clone());
         // 最後の書込みFDが閉じればLinux DVBがOFFへ戻すため、workerがなくても
         // 同じopen file descriptionが生存することが電圧確定値の根拠になる。
         for _ in 0..2 {
@@ -2146,7 +2226,7 @@ mod tests {
             FrontendDevicePath::new("/dev/null"),
         );
         let mut plan = fresh_tune_executor(FrontendBackendKind::Px4CharDevice).plan;
-        plan = plan.with_frontend_control_fd(Some(control.clone()));
+        plan = plan.with_frontend_control_fd(control.clone());
         let executor = FrontendBackendTuneExecutor::open(plan.clone(), None).unwrap();
         let fd = executor.file_fd().unwrap();
         let lnb_plan = FrontendBackendLnbApplyPlan::new(
@@ -2286,7 +2366,7 @@ mod tests {
         );
         let plan = fresh_tune_executor(FrontendBackendKind::Px4CharDevice)
             .plan
-            .with_frontend_control_fd(Some(control.clone()));
+            .with_frontend_control_fd(control.clone());
         let worker = FrontendBackendTuneExecutor::open(plan.clone(), None)
             .unwrap()
             .into_session()

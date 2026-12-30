@@ -1090,11 +1090,77 @@ impl<'a> FrontendTxn<'a> {
             .runtime
             .registry
             .frontend_runtime(crate::registry::FrontendRuntimeId(plan.frontend_id()))
-            .map(maleicacid_tuner_hal2_device::FrontendRuntime::frontend_control_fd);
+            .map(maleicacid_tuner_hal2_device::FrontendRuntime::frontend_control_fd)
+            .ok_or_else(|| {
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "backend選局準備中にfrontend runtimeがありません",
+                )
+            })?;
         self.runtime.frontend_workers.prepare_backend_submit(
             kind,
             plan.with_frontend_control_fd(control_fd),
             previous_request,
         )
+    }
+}
+
+#[cfg(test)]
+mod backend_submit_control_fd_tests {
+    use super::*;
+    use maleicacid_tuner_hal2_common::{
+        FrontendBackendKind, FrontendDevicePath, FrontendIsdbtPartialReceptionRequirement,
+        FrontendSystem,
+    };
+    use maleicacid_tuner_hal2_device::FrontendBackendTunePlan;
+
+    #[test]
+    fn backend_submit_preparation_rejects_missing_frontend_before_worker_reservation() {
+        let mut runtime = TunerServiceRuntime::new();
+        for backend in [
+            FrontendBackendKind::Px4CharDevice,
+            FrontendBackendKind::LinuxDvb,
+        ] {
+            for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                let plan = FrontendBackendTunePlan::new(
+                    123,
+                    1,
+                    backend,
+                    FrontendDevicePath::new("/dev/null"),
+                    FrontendTuneRequest {
+                        system: FrontendSystem::IsdbT,
+                        frequency: 473_142_857,
+                        end_frequency: None,
+                        stream_id: None,
+                        stream_id_kind: None,
+                        bandwidth_hz: Some(6_000_000),
+                        symbol_rate: None,
+                        isdbt_layer_settings: Vec::new(),
+                        partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                    },
+                );
+                assert_eq!(
+                    runtime
+                        .frontend_txn()
+                        .prepare_backend_submit(kind, plan, None)
+                        .unwrap_err(),
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "backend選局準備中にfrontend runtimeがありません"
+                    )
+                );
+                assert_eq!(
+                    runtime
+                        .frontend_txn()
+                        .request_worker_stop_for_join(
+                            123,
+                            kind,
+                            FrontendWorkerCancelReason::StopRequested,
+                        )
+                        .complete(),
+                    FrontendWorkerStopOutcome::NotRunning,
+                );
+            }
+        }
     }
 }
