@@ -3066,6 +3066,27 @@ impl DemuxRuntime {
             .is_some_and(|gate| gate.owns_callback_order(order))
     }
 
+    /// 投影できなかったMediaを実際の順序票発行元でのみ回収する。
+    pub fn discard_unprojected_filter_media(
+        &mut self,
+        order: &FilterCallbackOrder,
+    ) -> Result<(), DemuxRuntimeError> {
+        let filter_id = order.filter_id();
+        let FilterCallbackEvent::Media(descriptor) = order.event() else {
+            return Ok(());
+        };
+        if !self.owns_filter_callback_order(order) {
+            return Ok(());
+        }
+        if !order
+            .claim_undelivered_media()
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?
+        {
+            return Ok(());
+        }
+        self.discard_undelivered_filter_data_id(filter_id, descriptor.data_id)
+    }
+
     pub fn project_filter_callback_start(
         &self,
         order: &FilterCallbackOrder,
@@ -5256,16 +5277,28 @@ impl DemuxRuntime {
         let mut failures = FirstErrorCollector::new();
         for event in events {
             if let PipelineGeneratedEvent::AvMedia { descriptor, .. } = event {
-                if !self
-                    .filter_av_backings
-                    .get_mut(&filter_id)
-                    .is_some_and(|backing| backing.discard_undelivered_data_id(descriptor.data_id))
-                {
-                    failures.push_error(DemuxRuntimeError::av_backing_failure(filter_id));
-                }
+                failures.push_result(
+                    self.discard_undelivered_filter_data_id(filter_id, descriptor.data_id),
+                );
             }
         }
         failures.into_result()
+    }
+
+    fn discard_undelivered_filter_data_id(
+        &mut self,
+        filter_id: i32,
+        data_id: AvDataId,
+    ) -> Result<(), DemuxRuntimeError> {
+        if self
+            .filter_av_backings
+            .get_mut(&filter_id)
+            .is_some_and(|backing| backing.discard_undelivered_data_id(data_id))
+        {
+            Ok(())
+        } else {
+            Err(DemuxRuntimeError::av_backing_failure(filter_id))
+        }
     }
 
     pub const fn pipeline_diagnostic_counters(&self) -> PipelineDiagnosticCounters {
