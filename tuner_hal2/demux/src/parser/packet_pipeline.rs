@@ -1260,40 +1260,17 @@ impl PacketPipeline {
         actions
     }
 
-    fn plan_section_filters(&self, filters: &[PipelineFilterView]) -> Vec<i32> {
-        filters
-            .iter()
-            .filter(|filter| filter.open_kind == PipelineOpenKind::Section)
-            .map(|filter| filter.filter_id)
-            .collect()
-    }
-
-    fn plan_pes_actions(&self, filters: &[PipelineFilterView]) -> Vec<PipelineDeliveryAction> {
-        filters
-            .iter()
-            .filter(|filter| {
-                matches!(
-                    filter.open_kind,
-                    PipelineOpenKind::Pes | PipelineOpenKind::Av
-                )
-            })
-            .map(|filter| match filter.open_kind {
-                PipelineOpenKind::Av => PipelineDeliveryAction::AvPayload {
-                    filter_id: filter.filter_id,
-                },
-                _ => PipelineDeliveryAction::PesPayload {
-                    filter_id: filter.filter_id,
-                },
-            })
-            .collect()
-    }
-
     // 入力元・PID・開始状態を照合済みのFilterだけを配送種別ごとに振り分ける。
-    fn plan_selected_ts_packet_report(
+    // 組立対象は選別済みviewを保持し、IDからraw設定を再検索しない。
+    fn plan_selected_ts_packet_report<'a>(
         &self,
         packet: &ValidatedTsPacket<'_>,
-        filters: &[PipelineFilterView],
-    ) -> PipelineReport {
+        filters: &'a [PipelineFilterView],
+    ) -> (
+        PipelineReport,
+        Vec<&'a PipelineFilterView>,
+        Vec<&'a PipelineFilterView>,
+    ) {
         let view = packet.view();
         let pid = packet.pid();
         let mut report = PipelineReport {
@@ -1303,31 +1280,7 @@ impl PacketPipeline {
         report
             .delivery_actions
             .extend(self.plan_packet_delivery(filters));
-        if view.payload.is_some() {
-            let section_filter_ids = self.plan_section_filters(filters);
-            let pes_actions = self.plan_pes_actions(filters);
-            if view.transport_error_indicator {
-                // TEI付きpacketはrecord/raw TSへは届かせるが、破損payloadを
-                // section/PES/AV assembly へ入れない。TEI診断はpreflight側で出す。
-            } else if view.scrambling_control != 0 {
-                if !section_filter_ids.is_empty() || !pes_actions.is_empty() {
-                    report.assembly_suppression_reasons.push(
-                        PipelineAssemblySuppressionReason::KeylessScrambledWithoutDescrambler,
-                    );
-                    report
-                        .diagnostics
-                        .push(PipelineDiagnostic::KeylessScrambledAssemblySuppressed { pid });
-                }
-            } else {
-                for filter_id in section_filter_ids {
-                    report
-                        .delivery_actions
-                        .push(PipelineDeliveryAction::SectionPayload { filter_id });
-                }
-                report.delivery_actions.extend(pes_actions);
-            }
-        }
-        for action in report.delivery_actions.iter() {
+        for action in &report.delivery_actions {
             match *action {
                 PipelineDeliveryAction::RawPacket { filter_id } => {
                     report
@@ -1339,33 +1292,62 @@ impl PacketPipeline {
                         .generated_events
                         .push(PipelineGeneratedEvent::Record { filter_id });
                 }
-                PipelineDeliveryAction::SectionPayload { filter_id } => {
+                _ => {}
+            }
+        }
+        let mut sections = Vec::new();
+        let mut pes = Vec::new();
+        // TEI付きpacketはrecord/raw TSへは届かせるが、破損payloadは組立へ渡さない。
+        if view.payload.is_some() && !view.transport_error_indicator {
+            if view.scrambling_control != 0 {
+                if filters.iter().any(|filter| {
+                    matches!(
+                        filter.open_kind,
+                        PipelineOpenKind::Section | PipelineOpenKind::Pes | PipelineOpenKind::Av
+                    )
+                }) {
+                    report.assembly_suppression_reasons.push(
+                        PipelineAssemblySuppressionReason::KeylessScrambledWithoutDescrambler,
+                    );
+                    report
+                        .diagnostics
+                        .push(PipelineDiagnostic::KeylessScrambledAssemblySuppressed { pid });
+                }
+            } else {
+                for filter in filters {
+                    match filter.open_kind {
+                        PipelineOpenKind::Section => sections.push(filter),
+                        PipelineOpenKind::Pes | PipelineOpenKind::Av => pes.push(filter),
+                        _ => {}
+                    }
+                }
+                for filter in &sections {
+                    report
+                        .delivery_actions
+                        .push(PipelineDeliveryAction::SectionPayload {
+                            filter_id: filter.filter_id,
+                        });
                     report
                         .generated_events
                         .push(PipelineGeneratedEvent::Section {
-                            filter_id,
-                            raw: filters
-                                .iter()
-                                .find(|filter| filter.filter_id == filter_id)
-                                .map(|filter| filter.section_raw)
-                                .unwrap_or(false),
+                            filter_id: filter.filter_id,
+                            raw: filter.section_raw,
                         });
                 }
-                PipelineDeliveryAction::PesPayload { filter_id }
-                | PipelineDeliveryAction::AvPayload { filter_id } => {
+                for filter in &pes {
+                    let filter_id = filter.filter_id;
+                    report.delivery_actions.push(match filter.open_kind {
+                        PipelineOpenKind::Av => PipelineDeliveryAction::AvPayload { filter_id },
+                        _ => PipelineDeliveryAction::PesPayload { filter_id },
+                    });
                     report.generated_events.push(PipelineGeneratedEvent::Pes {
                         filter_id,
-                        raw: filters
-                            .iter()
-                            .find(|filter| filter.filter_id == filter_id)
-                            .map(|filter| filter.pes_raw)
-                            .unwrap_or(false),
+                        raw: filter.pes_raw,
                     });
                 }
-                PipelineDeliveryAction::DvrMirror { .. } => {}
             }
         }
-        report
+        (report, sections, pes)
     }
     pub(crate) fn plan_and_assemble_selected_ts_packet_report_after_preflight(
         &mut self,
@@ -1377,7 +1359,8 @@ impl PacketPipeline {
     ) -> PipelineReport {
         let view = packet.view();
         let pid = packet.pid();
-        let mut report = self.plan_selected_ts_packet_report(packet, filters);
+        let (mut report, mut section_filters, mut pes_filters) =
+            self.plan_selected_ts_packet_report(packet, filters);
         let preflight_tei = preflight_suppression_reasons.iter().any(|reason| {
             matches!(
                 reason,
@@ -1420,6 +1403,8 @@ impl PacketPipeline {
                         .get(&(origin, pid, filter_id))
                         .is_some_and(|state| !state.missed_candidate)
             };
+            section_filters.retain(|filter| allow_section(filter.filter_id));
+            pes_filters.retain(|filter| allow_pes(filter.filter_id));
             report.delivery_actions.retain(|action| match *action {
                 PipelineDeliveryAction::RawPacket { .. }
                 | PipelineDeliveryAction::RecordPacket { .. }
@@ -1459,30 +1444,7 @@ impl PacketPipeline {
             return report;
         }
 
-        let has_section_action = report
-            .delivery_actions
-            .iter()
-            .any(|action| matches!(action, PipelineDeliveryAction::SectionPayload { .. }));
-        if has_section_action {
-            let section_filters: Vec<(i32, bool)> = report
-                .delivery_actions
-                .iter()
-                .filter_map(|action| match action {
-                    PipelineDeliveryAction::SectionPayload { filter_id } => Some((
-                        *filter_id,
-                        filters
-                            .iter()
-                            .find(|filter| filter.filter_id == *filter_id)
-                            .map(|filter| filter.section_raw)
-                            .unwrap_or(false),
-                    )),
-                    _ => None,
-                })
-                .collect();
-            let section_filter_ids = section_filters
-                .iter()
-                .map(|(filter_id, _)| *filter_id)
-                .collect::<Vec<_>>();
+        if !section_filters.is_empty() {
             let section_already_assembled = preflight_duplicate
                 && self
                     .section_assemblers
@@ -1494,7 +1456,9 @@ impl PacketPipeline {
                 Some(self.current_section_generation(origin, pid))
             };
             if let Some(section_generation) = section_generation {
-                for (filter_id, raw) in section_filters {
+                for filter in section_filters {
+                    let filter_id = filter.filter_id;
+                    let raw = filter.section_raw;
                     let outcome = self.assemble_section_for_filter(
                         origin,
                         pid,
@@ -1531,7 +1495,10 @@ impl PacketPipeline {
                     .diagnostics
                     .push(PipelineDiagnostic::SectionGenerationOverflow {
                         pid,
-                        filter_ids: section_filter_ids,
+                        filter_ids: section_filters
+                            .iter()
+                            .map(|filter| filter.filter_id)
+                            .collect(),
                     });
                 report.delivery_actions.retain(|action| {
                     !matches!(action, PipelineDeliveryAction::SectionPayload { .. })
@@ -1547,23 +1514,7 @@ impl PacketPipeline {
             self.drop_generations_for_pid_origin(origin, pid, true, false);
         }
 
-        let has_pes_action = report.delivery_actions.iter().any(|action| {
-            matches!(
-                action,
-                PipelineDeliveryAction::PesPayload { .. }
-                    | PipelineDeliveryAction::AvPayload { .. }
-            )
-        });
-        if has_pes_action {
-            let pes_filter_ids: Vec<i32> = report
-                .delivery_actions
-                .iter()
-                .filter_map(|action| match action {
-                    PipelineDeliveryAction::PesPayload { filter_id }
-                    | PipelineDeliveryAction::AvPayload { filter_id } => Some(*filter_id),
-                    _ => None,
-                })
-                .collect();
+        if !pes_filters.is_empty() {
             let pes_already_assembled = preflight_duplicate
                 && self
                     .pes_assemblers
@@ -1583,7 +1534,7 @@ impl PacketPipeline {
                     .diagnostics
                     .push(PipelineDiagnostic::PesGenerationOverflow {
                         pid,
-                        filter_ids: pes_filter_ids,
+                        filter_ids: pes_filters.iter().map(|filter| filter.filter_id).collect(),
                     });
                 report.delivery_actions.retain(|action| {
                     !matches!(
@@ -1600,19 +1551,13 @@ impl PacketPipeline {
                 // 組立へ渡すsliceは検証済み処理後TSのpayloadそのもの。組立内部の判定は既存の破棄理由が正本。
                 processed: PacketHeaderObservation::from_validated(packet),
             });
-            for filter_id in pes_filter_ids {
-                let av = report.delivery_actions.iter().any(|action| {
-                    matches!(action, PipelineDeliveryAction::AvPayload { filter_id: id } if *id == filter_id)
-                });
+            for filter in pes_filters {
+                let filter_id = filter.filter_id;
+                let av = filter.open_kind == PipelineOpenKind::Av;
                 let mut packets = self
                     .assemble_pes_for_filter(origin, filter_id, view, payload, observation, av)
                     .into_iter();
-                let raw = !av
-                    && !packets.as_slice().is_empty()
-                    && filters
-                        .iter()
-                        .find(|filter| filter.filter_id == filter_id)
-                        .is_some_and(|filter| filter.pes_raw);
+                let raw = !av && filter.pes_raw;
                 let packet_event = |packet| PipelineGeneratedEvent::PesPacketReady {
                     filter_id,
                     pid,
@@ -2122,6 +2067,7 @@ mod test_support {
             filters: &[PipelineFilterView],
         ) -> PipelineReport {
             self.plan_selected_ts_packet_report(packet, &selected_filters(packet, origin, filters))
+                .0
         }
 
         pub(super) fn plan_and_assemble_ts_packet_report_after_preflight(
@@ -3682,6 +3628,87 @@ mod pes_observation_tests {
             &preflight.assembly_suppression_reasons,
             enabled.then(|| PacketHeaderObservation::from_validated(&validated)),
         )
+    }
+
+    #[test]
+    fn selected_views_keep_raw_modes_and_delivery_order_for_shared_pid() {
+        for count in [1, 8, 16] {
+            let mut filters = Vec::new();
+            for index in 0..count {
+                let raw = index % 2 != 0;
+                for (offset, open_kind) in [
+                    (0, PipelineOpenKind::Pes),
+                    (1, PipelineOpenKind::Section),
+                    (2, PipelineOpenKind::Av),
+                    (3, PipelineOpenKind::Raw),
+                    (4, PipelineOpenKind::Record),
+                ] {
+                    filters.push(PipelineFilterView {
+                        filter_id: 10 * index + offset,
+                        tpid: Some(0x100),
+                        started: true,
+                        source_filter: None,
+                        open_kind,
+                        section_raw: raw,
+                        pes_raw: raw,
+                        wants_record_index: true,
+                    });
+                }
+            }
+            let input = packet(0x100, 0, true, &[0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
+            let validated = ValidatedTsPacket::validate(&input).unwrap();
+            let mut pipeline = PacketPipeline::default();
+            let report = pipeline.plan_and_assemble_selected_ts_packet_report_after_preflight(
+                &validated,
+                crate::TsInputOrigin::frontend(1),
+                &filters,
+                &[],
+                None,
+            );
+            let mut expected = Vec::new();
+            for index in 0..count {
+                expected.extend([
+                    PipelineGeneratedEvent::DataReady {
+                        filter_id: 10 * index + 3,
+                    },
+                    PipelineGeneratedEvent::Record {
+                        filter_id: 10 * index + 4,
+                    },
+                ]);
+            }
+            for index in 0..count {
+                expected.push(PipelineGeneratedEvent::Section {
+                    filter_id: 10 * index + 1,
+                    raw: index % 2 != 0,
+                });
+            }
+            for index in 0..count {
+                for offset in [0, 2] {
+                    expected.push(PipelineGeneratedEvent::Pes {
+                        filter_id: 10 * index + offset,
+                        raw: index % 2 != 0,
+                    });
+                }
+            }
+            assert_eq!(
+                &report.generated_events[..expected.len()],
+                expected.as_slice()
+            );
+            let ready: Vec<_> = report
+                .generated_events
+                .iter()
+                .filter_map(|event| match event {
+                    PipelineGeneratedEvent::PesPacketReady { filter_id, raw, .. } => {
+                        Some((*filter_id, *raw))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let expected_ready: Vec<_> = (0..count)
+                .flat_map(|index| [(10 * index, index % 2 != 0), (10 * index + 2, false)])
+                .collect();
+            assert_eq!(ready, expected_ready);
+        }
     }
 
     fn boundary(report: &PipelineReport) -> Option<PesDropBoundary> {

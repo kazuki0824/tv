@@ -4963,7 +4963,17 @@ impl DemuxRuntime {
         report
             .diagnostics
             .extend(self.collect_ready_filter_events(pid, &mut report.generated_events));
-        let _ = self.project_committed_filter_callbacks(Some(pid), &mut report);
+        for event in &report.generated_events {
+            if let Err((id, error)) =
+                self.project_committed_filter_callback(event, &mut report.callback_orders)
+            {
+                report
+                    .diagnostics
+                    .push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
+                        pid, id, error,
+                    ));
+            }
+        }
         report
     }
 
@@ -5432,11 +5442,13 @@ impl DemuxRuntime {
                     } if *diagnostic_pid == pid
             )
         });
+        if !timeline_gap {
+            return;
+        }
         for filter in self.filters.values_mut() {
-            if timeline_gap
-                && filter
-                    .pipeline_view()
-                    .accepts_packet_pid_from_origin(pid, origin)
+            if filter
+                .pipeline_view()
+                .accepts_packet_pid_from_origin(pid, origin)
             {
                 filter.reset_av_timestamp_association_for_origin(origin);
             }
@@ -6252,109 +6264,83 @@ impl DemuxRuntime {
     }
 
     // 入力の確定または遅延配送の実抽出からだけこの処理を呼ぶ。
-    fn project_committed_filter_callbacks(
+    fn project_committed_filter_callback(
         &mut self,
-        pid: Option<crate::packet_pipeline::PacketPid>,
-        report: &mut PipelineReport,
-    ) -> Result<(), DemuxRuntimeError> {
-        for event in &report.generated_events {
-            let (id, event) = match event {
-                PipelineGeneratedEvent::FilterStatus { filter_id, status } => {
-                    (*filter_id, FilterCallbackEvent::Status(*status))
-                }
-                PipelineGeneratedEvent::AvMedia {
-                    filter_id,
-                    descriptor,
-                } => (*filter_id, FilterCallbackEvent::Media(descriptor.clone())),
-                PipelineGeneratedEvent::SectionPayloadReady {
-                    filter_id,
-                    raw: false,
-                    bytes,
-                    ..
-                } => {
-                    let Some(header) = crate::parse_section_header(bytes, 12) else {
-                        let error = DemuxRuntimeError::queue_runtime_failure(*filter_id);
-                        self.quarantine_filter_runtime(*filter_id);
-                        if let Some(pid) = pid {
-                            report.diagnostics.push(
-                                PipelineDiagnostic::filter_queue_payload_delivery_failure(
-                                    pid, *filter_id, error,
-                                ),
-                            );
-                            continue;
-                        }
-                        return Err(error);
-                    };
-                    (
-                        *filter_id,
-                        FilterCallbackEvent::Section {
-                            data_length: bytes.len(),
-                            table_id: i32::from(header.table_id),
-                            version: i32::from(header.version.unwrap_or(0)),
-                            section_num: i32::from(header.section_number.unwrap_or(0)),
-                        },
-                    )
-                }
-                PipelineGeneratedEvent::PesPacketReady {
-                    filter_id,
-                    raw: false,
-                    packet,
-                    ..
-                } => (
+        event: &PipelineGeneratedEvent,
+        orders: &mut Vec<FilterCallbackOrder>,
+    ) -> Result<(), (i32, DemuxRuntimeError)> {
+        let (id, event) = match event {
+            PipelineGeneratedEvent::FilterStatus { filter_id, status } => {
+                (*filter_id, FilterCallbackEvent::Status(*status))
+            }
+            PipelineGeneratedEvent::AvMedia {
+                filter_id,
+                descriptor,
+            } => (*filter_id, FilterCallbackEvent::Media(descriptor.clone())),
+            PipelineGeneratedEvent::SectionPayloadReady {
+                filter_id,
+                raw: false,
+                bytes,
+                ..
+            } => {
+                let Some(header) = crate::parse_section_header(bytes, 12) else {
+                    let error = DemuxRuntimeError::queue_runtime_failure(*filter_id);
+                    self.quarantine_filter_runtime(*filter_id);
+                    return Err((*filter_id, error));
+                };
+                (
                     *filter_id,
-                    FilterCallbackEvent::Pes {
-                        stream_id: i32::from(packet.stream_id),
-                        data_length: packet.raw_bytes.len(),
+                    FilterCallbackEvent::Section {
+                        data_length: bytes.len(),
+                        table_id: i32::from(header.table_id),
+                        version: i32::from(header.version.unwrap_or(0)),
+                        section_num: i32::from(header.section_number.unwrap_or(0)),
                     },
-                ),
-                PipelineGeneratedEvent::RecordIndex { filter_id, data } => {
-                    (*filter_id, FilterCallbackEvent::RecordIndex(*data))
-                }
-                _ => continue,
-            };
-            let result = self
-                .filter_producer_gates
-                .get(&id)
-                .ok_or(DemuxRuntimeError::filter_missing(id))
-                .and_then(|gate| {
-                    gate.project_callback_order(id, event.clone())
-                        .map_err(|error| DemuxRuntimeError::queue_runtime_error(id, error))
-                });
-            match result {
-                Ok(Some(order)) => report.callback_orders.push(order),
-                Ok(None) => {
-                    if let FilterCallbackEvent::Media(descriptor) = event {
-                        if let Err(error) = self.discard_undelivered_filter_events(
-                            id,
-                            vec![PipelineGeneratedEvent::AvMedia {
-                                filter_id: id,
-                                descriptor,
-                            }],
-                        ) {
-                            if let Some(pid) = pid {
-                                report.diagnostics.push(
-                                    PipelineDiagnostic::filter_queue_payload_delivery_failure(
-                                        pid, id, error,
-                                    ),
-                                );
-                            } else {
-                                return Err(error);
-                            }
-                        }
+                )
+            }
+            PipelineGeneratedEvent::PesPacketReady {
+                filter_id,
+                raw: false,
+                packet,
+                ..
+            } => (
+                *filter_id,
+                FilterCallbackEvent::Pes {
+                    stream_id: i32::from(packet.stream_id),
+                    data_length: packet.raw_bytes.len(),
+                },
+            ),
+            PipelineGeneratedEvent::RecordIndex { filter_id, data } => {
+                (*filter_id, FilterCallbackEvent::RecordIndex(*data))
+            }
+            _ => return Ok(()),
+        };
+        let result = self
+            .filter_producer_gates
+            .get(&id)
+            .ok_or(DemuxRuntimeError::filter_missing(id))
+            .and_then(|gate| {
+                gate.project_callback_order(id, event.clone())
+                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(id, error))
+            });
+        match result {
+            Ok(Some(order)) => orders.push(order),
+            Ok(None) => {
+                if let FilterCallbackEvent::Media(descriptor) = event {
+                    if let Err(error) = self.discard_undelivered_filter_events(
+                        id,
+                        vec![PipelineGeneratedEvent::AvMedia {
+                            filter_id: id,
+                            descriptor,
+                        }],
+                    ) {
+                        return Err((id, error));
                     }
                 }
-                Err(error) => {
-                    self.quarantine_filter_runtime(id);
-                    if let Some(pid) = pid {
-                        report.diagnostics.push(
-                            PipelineDiagnostic::filter_queue_payload_delivery_failure(
-                                pid, id, error,
-                            ),
-                        );
-                    } else {
-                        return Err(error);
-                    }
-                }
+            }
+            Err(error) => {
+                self.quarantine_filter_runtime(id);
+                return Err((id, error));
             }
         }
         Ok(())

@@ -45,7 +45,10 @@ impl DemuxRuntime {
                 .extend(self.take_deferred_filter_callbacks(id)?);
         }
         report.generated_events = self.take_ready_filter_events()?;
-        self.project_committed_filter_callbacks(None, &mut report)?;
+        for event in &report.generated_events {
+            self.project_committed_filter_callback(event, &mut report.callback_orders)
+                .map_err(|(_, error)| error)?;
+        }
         Ok(report)
     }
 
