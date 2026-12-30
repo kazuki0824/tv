@@ -184,7 +184,7 @@ impl<'a> FrontendTxn<'a> {
     #[cfg(test)]
     pub(crate) fn restore_bound_demux_runtime_rollback_tokens(
         &mut self,
-        tokens: Vec<(DemuxRuntimeId, DemuxRuntimeRollbackToken)>,
+        tokens: Vec<DemuxRuntimeRollbackToken>,
     ) -> Result<(), HalError> {
         self.complete_bound_demux_runtime_rollback_tokens(tokens, DemuxRollbackCompletion::Restore)
     }
@@ -192,7 +192,7 @@ impl<'a> FrontendTxn<'a> {
     #[cfg(test)]
     pub(crate) fn commit_bound_demux_runtime_rollback_tokens(
         &mut self,
-        tokens: Vec<(DemuxRuntimeId, DemuxRuntimeRollbackToken)>,
+        tokens: Vec<DemuxRuntimeRollbackToken>,
     ) -> Result<(), HalError> {
         self.complete_bound_demux_runtime_rollback_tokens(tokens, DemuxRollbackCompletion::Commit)
     }
@@ -200,31 +200,12 @@ impl<'a> FrontendTxn<'a> {
     #[cfg(test)]
     fn complete_bound_demux_runtime_rollback_tokens(
         &mut self,
-        tokens: Vec<(DemuxRuntimeId, DemuxRuntimeRollbackToken)>,
+        tokens: Vec<DemuxRuntimeRollbackToken>,
         completion: DemuxRollbackCompletion,
     ) -> Result<(), HalError> {
         let mut failures = FirstErrorCollector::new();
-        for (demux_id, token) in tokens {
-            let issuer = DemuxRuntimeId(token.demux_id());
-            let result = if issuer == demux_id {
-                self.complete_demux_rollback_token(issuer, token, completion)
-            } else {
-                // 不一致票を別Demuxで復元せず、同じ登録簿の実発行元で保管分を破棄する。
-                // 確定要求自身もissuer identityを照合する。
-                fail_after_cleanup(
-                    "bound demux rollback issuer mismatch cleanup",
-                    HalError::invalid_state(
-                        HalInvalidStateKind::InvalidLifecycle,
-                        "bound demux rollback token issuer does not match the runtime ID",
-                    ),
-                    self.complete_demux_rollback_token(
-                        issuer,
-                        token,
-                        DemuxRollbackCompletion::Commit,
-                    ),
-                )
-            };
-            failures.push_result(result);
+        for token in tokens {
+            failures.push_result(self.complete_demux_rollback_token(token, completion));
         }
         failures.into_result()
     }
@@ -232,7 +213,6 @@ impl<'a> FrontendTxn<'a> {
     #[cfg(test)]
     fn complete_demux_rollback_token(
         &mut self,
-        issuer: DemuxRuntimeId,
         token: DemuxRuntimeRollbackToken,
         completion: DemuxRollbackCompletion,
     ) -> Result<(), HalError> {
@@ -241,7 +221,7 @@ impl<'a> FrontendTxn<'a> {
         let demux = self
             .runtime
             .registry
-            .demux_runtime_mut(issuer)
+            .demux_runtime_mut(DemuxRuntimeId(token.demux_id()))
             .ok_or_else(|| {
                 HalError::invalid_state(
                     HalInvalidStateKind::InvalidLifecycle,

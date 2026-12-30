@@ -255,7 +255,7 @@ impl TunerServiceRuntime {
     pub(crate) fn prepare_bound_demux_runtime_rollback_tokens(
         &mut self,
         frontend_id: FrontendRuntimeId,
-    ) -> Result<Vec<(DemuxRuntimeId, DemuxRuntimeRollbackToken)>, HalError> {
+    ) -> Result<Vec<DemuxRuntimeRollbackToken>, HalError> {
         let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
         let mut tokens = Vec::with_capacity(demux_ids.len());
         for demux_id in demux_ids {
@@ -276,7 +276,7 @@ impl TunerServiceRuntime {
                         .map_err(super::demux_runtime_error_to_hal)
                 });
             match prepared {
-                Ok(token) => tokens.push((demux_id, token)),
+                Ok(token) => tokens.push(token),
                 Err(primary) => {
                     // 準備段階ではまだ状態変更がない。発行済みの票を各発行元で
                     // 確定し、保存分だけを解放する。

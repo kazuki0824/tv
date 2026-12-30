@@ -8108,40 +8108,59 @@ mod scan_contract_tests {
 
     #[cfg(feature = "test-playback-fmq")]
     #[test]
-    fn bound_demux_completion_rejects_wrong_tuple_and_discards_only_its_issuer_snapshot() {
+    fn bound_demux_completion_rejects_replaced_issuer_and_preserves_new_snapshot() {
+        use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackTokenPrepareRequest;
         let frontend_id = 1_000_014;
         for restore in [false, true] {
-            let (runtime, ids) = rollback_batch_test_runtime(frontend_id);
-            let mut service = runtime.lock().unwrap();
-            let mut tokens = service
-                .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
-                .unwrap();
-            // 生産経路では同じregistry内で発行するため、誤対応を明示的に注入する。
-            let recipient = tokens.remove(1);
-            tokens[0].0 = recipient.0;
-            let result = if restore {
+            for replaced in 0..3 {
+                let (runtime, ids) = rollback_batch_test_runtime(frontend_id);
+                let mut service = runtime.lock().unwrap();
+                let tokens = service
+                    .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
+                    .unwrap();
+                let registry = service.registry_mut_for_test();
+                let entry = registry.unregister_demux(ids[replaced]).unwrap().unwrap();
+                registry.register_demux(entry).unwrap();
+                service
+                    .set_demux_frontend_data_source(ids[replaced].0, frontend_id)
+                    .unwrap();
+                let replacement = service
+                    .registry_mut_for_test()
+                    .demux_runtime_mut(ids[replaced])
+                    .unwrap()
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(ids[replaced].0),
+                    )
+                    .unwrap();
+                // 数値ID・番号・世代が一致しても、別lifetimeの票は消費しない。
+                assert_eq!(tokens[replaced].demux_id(), replacement.demux_id());
+                assert_eq!(tokens[replaced].sequence(), replacement.sequence());
+                assert_eq!(tokens[replaced].generation(), replacement.generation());
+                let result = if restore {
+                    service
+                        .frontend_txn()
+                        .restore_bound_demux_runtime_rollback_tokens(tokens)
+                } else {
+                    service
+                        .frontend_txn()
+                        .commit_bound_demux_runtime_rollback_tokens(tokens)
+                };
+                assert_eq!(
+                    result.unwrap_err(),
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "demux runtimeのライフサイクルが不正です",
+                    )
+                );
+                let mut expected = [0, 0, 0];
+                expected[replaced] = 1;
+                assert_eq!(rollback_batch_counts(&service, &ids), expected);
                 service
                     .frontend_txn()
-                    .restore_bound_demux_runtime_rollback_tokens(tokens)
-            } else {
-                service
-                    .frontend_txn()
-                    .commit_bound_demux_runtime_rollback_tokens(tokens)
-            };
-            assert_eq!(
-                result.unwrap_err(),
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "bound demux rollback token issuer does not match the runtime ID",
-                )
-            );
-            // 別発行元の元の票は未消費で、正常な後続Demuxも精算済み。
-            assert_eq!(rollback_batch_counts(&service, &ids), [0, 1, 0]);
-            service
-                .frontend_txn()
-                .commit_bound_demux_runtime_rollback_tokens(vec![recipient])
-                .unwrap();
-            assert_eq!(rollback_batch_counts(&service, &ids), [0, 0, 0]);
+                    .commit_bound_demux_runtime_rollback_tokens(vec![replacement])
+                    .unwrap();
+                assert_eq!(rollback_batch_counts(&service, &ids), [0, 0, 0]);
+            }
         }
     }
 
@@ -8150,19 +8169,16 @@ mod scan_contract_tests {
     fn bound_demux_completion_preserves_primary_when_issuer_disappears() {
         let frontend_id = 1_000_014;
         for restore in [false, true] {
-            for mismatch in [false, true] {
+            for missing in 0..3 {
                 let (runtime, ids) = rollback_batch_test_runtime(frontend_id);
                 let mut service = runtime.lock().unwrap();
-                let mut tokens = service
+                let tokens = service
                     .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
                     .unwrap();
                 service
                     .registry_mut_for_test()
-                    .unregister_demux(ids[0])
+                    .unregister_demux(ids[missing])
                     .unwrap();
-                if mismatch {
-                    tokens[0].0 = ids[1];
-                }
                 let result = if restore {
                     service
                         .frontend_txn()
@@ -8173,20 +8189,23 @@ mod scan_contract_tests {
                         .commit_bound_demux_runtime_rollback_tokens(tokens)
                 };
                 let error = result.unwrap_err();
-                let detail = if mismatch {
-                    "bound demux rollback token issuer does not match the runtime ID"
-                } else if restore {
+                let detail = if restore {
                     "bound demux runtime is missing while restoring tune rollback snapshot"
                 } else {
                     "bound demux runtime is missing while committing tune boundary"
                 };
                 assert_eq!(
                     error.primary_error(),
-                    &HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, detail,)
+                    &HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, detail)
                 );
-                assert_eq!(error.cleanup_error().is_some(), mismatch);
-                // 元runtimeの保存分は解放済み。後続の両発行元も取り残さない。
-                assert_eq!(rollback_batch_counts(&service, &ids[1..]), [0, 0]);
+                assert!(error.cleanup_error().is_none());
+                // 元runtimeの保存分は解放済み。残る両発行元も取り残さない。
+                let remaining: Vec<_> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != ids[missing])
+                    .collect();
+                assert_eq!(rollback_batch_counts(&service, &remaining), [0, 0]);
             }
         }
     }
@@ -8295,11 +8314,11 @@ mod scan_contract_tests {
         assert_eq!(
             actual_tokens
                 .iter()
-                .map(|(id, token)| (*id, token.generation(), token.sequence()))
+                .map(|token| (token.demux_id(), token.generation(), token.sequence()))
                 .collect::<Vec<_>>(),
             expected_tokens
                 .iter()
-                .map(|(id, token)| (*id, token.generation(), token.sequence()))
+                .map(|token| (token.demux_id(), token.generation(), token.sequence()))
                 .collect::<Vec<_>>()
         );
         guard
@@ -8979,11 +8998,11 @@ mod scan_contract_tests {
                 assert_eq!(
                     actual_tokens
                         .iter()
-                        .map(|(id, token)| (*id, token.generation(), token.sequence()))
+                        .map(|token| (token.demux_id(), token.generation(), token.sequence()))
                         .collect::<Vec<_>>(),
                     expected_tokens
                         .iter()
-                        .map(|(id, token)| (*id, token.generation(), token.sequence()))
+                        .map(|token| (token.demux_id(), token.generation(), token.sequence()))
                         .collect::<Vec<_>>()
                 );
                 guard
