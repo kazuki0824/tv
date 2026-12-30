@@ -109,7 +109,8 @@ pub use object_close_txn::{
     ObjectCleanupExecutionReport, ObjectCleanupFinishError, ObjectCleanupObjectTarget,
     ObjectCleanupStepOutcome, ObjectCloseCleanupAttempt, ObjectCloseCleanupFailure,
     ObjectCloseRuntimeExecutor, ObjectCloseTxn, ObjectCloseUseCasePlan,
-    ObjectRuntimeCleanupCommand, ObjectRuntimeCleanupKind, SharedObjectCleanupDiagnostics,
+    ObjectDropLeakQuarantineStart, ObjectRuntimeCleanupCommand, ObjectRuntimeCleanupKind,
+    SharedObjectCleanupDiagnostics,
 };
 pub use object_domain_cleanup::{
     ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor, ObjectDomainCleanupKind,

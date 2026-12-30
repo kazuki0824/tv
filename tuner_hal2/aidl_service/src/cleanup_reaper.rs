@@ -1578,13 +1578,17 @@ mod tests {
                 .unwrap();
             let handle =
                 AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation());
-            let _held_report = quarantine_object_drop_leak_use_case(
+            let maleicacid_tuner_hal2_service_runtime::ObjectDropLeakQuarantineStart::Prepared(
+                _held_report,
+            ) = quarantine_object_drop_leak_use_case(
                 &mut runtime,
                 handle.object_id(),
                 handle.generation(),
             )
             .unwrap()
-            .unwrap();
+            else {
+                panic!("quarantine plan was not prepared");
+            };
             let failure = runtime.failure_state();
             let mut snapshot = runtime.capability_snapshot();
             snapshot.cleanup_reaper_capacity = 1;

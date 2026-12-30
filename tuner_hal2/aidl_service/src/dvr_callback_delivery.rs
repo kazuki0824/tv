@@ -1597,13 +1597,16 @@ mod tests {
         };
         let first_job = spawn(first);
         let second_job = spawn(second);
-        let plan = quarantine_object_drop_leak_use_case(
-            &mut runtime.lock().unwrap(),
-            demux.object_id(),
-            demux.generation(),
-        )
-        .unwrap()
-        .unwrap();
+        let maleicacid_tuner_hal2_service_runtime::ObjectDropLeakQuarantineStart::Prepared(plan) =
+            quarantine_object_drop_leak_use_case(
+                &mut runtime.lock().unwrap(),
+                demux.object_id(),
+                demux.generation(),
+            )
+            .unwrap()
+        else {
+            panic!("quarantine plan was not prepared");
+        };
         let report = plan.execute_terminalization_report_with_executor(
             &mut RuntimeExecutor(&runtime),
             &mut NoDomainCleanup,

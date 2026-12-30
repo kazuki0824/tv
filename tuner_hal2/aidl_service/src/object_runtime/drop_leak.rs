@@ -7,7 +7,8 @@ use crate::service_context::SharedAidlServiceContext;
 use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, AidlObjectKind};
 use maleicacid_tuner_hal2_service_runtime::{
     aidl_object_cleanup_disposition, quarantine_object_drop_leak_use_case,
-    AidlObjectCleanupDisposition, ObjectCleanupDiagnosticRecord, TunerServiceRuntime,
+    AidlObjectCleanupDisposition, ObjectCleanupDiagnosticRecord, ObjectDropLeakQuarantineStart,
+    TunerServiceRuntime,
 };
 
 pub(crate) fn drop_leak_object(
@@ -86,7 +87,7 @@ pub(crate) fn quarantine_drop_leak_object(
         quarantine_object_drop_leak_use_case(&mut runtime, handle.object_id(), handle.generation())
             .map_err(status_from_hal_error)?
     };
-    let Some(plan) = plan else {
+    let ObjectDropLeakQuarantineStart::Prepared(plan) = plan else {
         return Ok(DropLeakQuarantineOutcome::OwnedByExistingCleanup);
     };
     let report = plan.execute_terminalization_report_with_executor(

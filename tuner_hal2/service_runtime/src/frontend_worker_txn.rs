@@ -9571,13 +9571,16 @@ mod scan_contract_tests {
                 if !cleanup_failed {
                     // OFFのみ失敗した場合も、実際のclose入口が回収を開始できる。
                     let close = if owner_drop {
-                        let plan = crate::quarantine_object_drop_leak_use_case(
-                            &mut runtime.lock().unwrap(),
-                            object.object_id(),
-                            object.generation(),
-                        )
-                        .unwrap()
-                        .expect("OFF-only failure leaves Drop cleanup eligible");
+                        let crate::ObjectDropLeakQuarantineStart::Prepared(plan) =
+                            crate::quarantine_object_drop_leak_use_case(
+                                &mut runtime.lock().unwrap(),
+                                object.object_id(),
+                                object.generation(),
+                            )
+                            .unwrap()
+                        else {
+                            panic!("quarantine plan was not prepared");
+                        };
                         plan.execute_frontend_domain_for_test(runtime.clone())
                     } else {
                         let plan = crate::close_object_use_case(
