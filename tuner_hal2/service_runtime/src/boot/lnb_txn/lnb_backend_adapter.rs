@@ -943,5 +943,48 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        wrong_authority
+            .execute(|permit| {
+                let close = service
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(a, LnbLifecycleReason::PublicClose)?
+                    .execute(&permit);
+                assert_eq!(
+                    close.backend_result,
+                    LnbBackendApplyOutcome::Rejected(LnbFailureKind::InvalidState)
+                );
+                assert!(matches!(
+                    service
+                        .lnb_mutation_context()
+                        .finish_lnb_lifecycle_close(close),
+                    Err(crate::boot::lnb_txn::LnbTxnCompletionFailure::Failed(
+                        HalError::InvalidState { .. }
+                    ))
+                ));
+                Ok(())
+            })
+            .unwrap();
+        authority
+            .execute(|permit| {
+                let repeated = service
+                    .lnb_mutation_context()
+                    .prepare_lnb_lifecycle_close(a, LnbLifecycleReason::PublicClose)?
+                    .execute(&permit);
+                assert_eq!(repeated.backend_result, LnbBackendApplyOutcome::Applied);
+                service
+                    .lnb_mutation_context()
+                    .finish_lnb_lifecycle_close(repeated)
+                    .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)?;
+                assert_eq!(
+                    service.registry().lnb_runtime(a).unwrap().state(),
+                    maleicacid_tuner_hal2_lnb::LnbRuntimeState::Closed
+                );
+                assert_eq!(
+                    service.registry().lnb_committed_rail_voltage(b),
+                    Some(LnbVoltage::Voltage15V)
+                );
+                Ok(())
+            })
+            .unwrap();
     }
 }

@@ -170,7 +170,20 @@ pub(crate) fn finish_lnb_close(
         });
     }
     if prepared.already_released {
-        return Ok(());
+        // 既解放のcloseは冪等だが、実行先の明示拒否を成功へ変換しない。
+        return match backend_result {
+            LnbBackendApplyOutcome::Applied => Ok(()),
+            LnbBackendApplyOutcome::Rejected(kind) => Err(LnbFailureRecord {
+                lnb_id: runtime.lnb_id(),
+                kind,
+                step: LnbFailureStep::ValidateState,
+            }),
+            LnbBackendApplyOutcome::Indeterminate => Err(LnbFailureRecord {
+                lnb_id: runtime.lnb_id(),
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::ValidateState,
+            }),
+        };
     }
     if let Some(original) = prepared.recovery {
         if let Some(failure) = runtime.record_recovery_failure(original, backend_result) {

@@ -4815,35 +4815,95 @@ mod tests {
     }
 
     #[test]
-    fn already_released_close_rejects_indeterminate_without_consuming_ticket() {
-        for reason in [
-            LnbLifecycleReason::PublicClose,
-            LnbLifecycleReason::OwnerLoss,
+    fn already_released_close_preserves_state_and_reports_every_outcome() {
+        for (reason, dropped) in [
+            (LnbLifecycleReason::PublicClose, false),
+            (LnbLifecycleReason::OwnerLoss, false),
+            (LnbLifecycleReason::OwnerLoss, true),
         ] {
-            let mut rails = LnbRailRegistry::default();
-            assert!(rails.register_endpoint(LNB_1, "rail".into()));
-            let first = rails.prepare_close(LNB_1, reason).unwrap();
-            assert!(first.requires_backend_io());
-            rails
-                .finish_close(LNB_1, first, LnbBackendApplyOutcome::Applied)
-                .unwrap();
-            let repeated = rails.prepare_close(LNB_1, reason).unwrap();
-            assert!(!repeated.requires_backend_io());
-            let Err(LnbCompletionFailure::Rejected {
-                prepared, outcome, ..
-            }) = rails.finish_close(LNB_1, repeated, LnbBackendApplyOutcome::Indeterminate)
-            else {
-                panic!("I/Oなしの再closeは物理結果不明を受理してはならない");
-            };
-            assert_eq!(outcome, LnbBackendApplyOutcome::Indeterminate);
-            assert_eq!(
-                rails.runtime(LNB_1).unwrap().state(),
-                LnbRuntimeState::Closed
-            );
-            assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
-            rails
-                .finish_close(LNB_1, prepared, LnbBackendApplyOutcome::Applied)
-                .unwrap();
+            for peer_powered in [false, true] {
+                let mut rails = LnbRailRegistry::default();
+                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                assert!(rails.register_endpoint(LNB_2, "rail".into()));
+                // Dropを記録する前には自分の給電需要も存在する。
+                request_15v(&mut rails, LNB_1.0);
+                if peer_powered {
+                    request_15v(&mut rails, LNB_2.0);
+                }
+                if dropped {
+                    rails.record_drop_leak(LNB_1).unwrap();
+                }
+                let first = rails.prepare_close(LNB_1, reason).unwrap();
+                assert_eq!(first.requires_backend_io(), !peer_powered);
+                rails
+                    .finish_close(LNB_1, first, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+
+                let state_before = rails.runtime(LNB_1).unwrap().state();
+                let failure_before = rails.runtime(LNB_1).unwrap().last_failure().cloned();
+                let generation_before = rails.runtime(LNB_1).unwrap().generation();
+                let power_before = rails.rail_committed_voltage(LNB_1);
+                let peer_before = rails.runtime(LNB_2).unwrap().public_voltage_demand();
+
+                assert_eq!(
+                    state_before,
+                    if dropped {
+                        LnbRuntimeState::Quarantined
+                    } else {
+                        LnbRuntimeState::Closed
+                    }
+                );
+                assert_eq!(
+                    power_before,
+                    Some(if peer_powered {
+                        LnbVoltage::Voltage15V
+                    } else {
+                        LnbVoltage::None
+                    })
+                );
+                let assert_unchanged = |rails: &LnbRailRegistry| {
+                    let runtime = rails.runtime(LNB_1).unwrap();
+                    assert_eq!(runtime.state(), state_before);
+                    assert_eq!(runtime.last_failure(), failure_before.as_ref());
+                    assert_eq!(runtime.generation(), generation_before);
+                    assert_eq!(rails.rail_committed_voltage(LNB_1), power_before);
+                    assert_eq!(
+                        rails.runtime(LNB_2).unwrap().public_voltage_demand(),
+                        peer_before
+                    );
+                    assert!(!runtime.has_public_voltage_demand());
+                };
+
+                for kind in [
+                    LnbFailureKind::InvalidState,
+                    LnbFailureKind::BackendApplyFailed,
+                ] {
+                    let repeated = rails.prepare_close(LNB_1, reason).unwrap();
+                    assert!(!repeated.requires_backend_io());
+                    let Err(LnbCompletionFailure::Failed(failure)) =
+                        rails.finish_close(LNB_1, repeated, LnbBackendApplyOutcome::Rejected(kind))
+                    else {
+                        panic!("既解放の明示拒否を成功にしてはならない");
+                    };
+                    assert_eq!(failure.kind, kind);
+                    assert_eq!(failure.step, LnbFailureStep::ValidateState);
+                    assert_unchanged(&rails);
+                }
+                let repeated = rails.prepare_close(LNB_1, reason).unwrap();
+                assert!(!repeated.requires_backend_io());
+                let Err(LnbCompletionFailure::Rejected {
+                    prepared, outcome, ..
+                }) = rails.finish_close(LNB_1, repeated, LnbBackendApplyOutcome::Indeterminate)
+                else {
+                    panic!("I/Oなしの再closeは物理結果不明を受理してはならない");
+                };
+                assert_eq!(outcome, LnbBackendApplyOutcome::Indeterminate);
+                assert_unchanged(&rails);
+                rails
+                    .finish_close(LNB_1, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                assert_unchanged(&rails);
+            }
         }
     }
 

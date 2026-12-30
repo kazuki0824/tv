@@ -362,18 +362,7 @@ impl<'a> LnbMutationContext<'a> {
         if let Some(record) = failure_diagnostic {
             self.runtime.record_lnb_backend_failure_diagnostic(record);
         }
-        accepted?;
-        // 既解放のcloseでも不一致のgateを成功扱いしない。
-        if let LnbBackendApplyOutcome::Rejected(kind) = backend_result {
-            return Err(LnbTxnCompletionFailure::Failed(map_lnb_failure(
-                LnbFailureRecord {
-                    lnb_id: lnb_key.0,
-                    kind,
-                    step: LnbFailureStep::ValidateState,
-                },
-            )));
-        }
-        Ok(())
+        accepted
     }
 
     pub(crate) fn record_lnb_drop_leak(&mut self, lnb_id: i32) -> Result<(), HalError> {
