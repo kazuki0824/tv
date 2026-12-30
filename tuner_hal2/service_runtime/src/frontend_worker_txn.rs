@@ -8036,7 +8036,16 @@ mod scan_contract_tests {
         let actual_tokens = guard
             .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
             .unwrap();
-        assert_eq!(actual_tokens, expected_tokens);
+        assert_eq!(
+            actual_tokens
+                .iter()
+                .map(|(id, token)| (*id, token.generation(), token.sequence()))
+                .collect::<Vec<_>>(),
+            expected_tokens
+                .iter()
+                .map(|(id, token)| (*id, token.generation(), token.sequence()))
+                .collect::<Vec<_>>()
+        );
         guard
             .frontend_txn()
             .commit_bound_demux_runtime_rollback_tokens(actual_tokens)
@@ -8711,7 +8720,16 @@ mod scan_contract_tests {
                 let actual_tokens = guard
                     .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
                     .unwrap();
-                assert_eq!(actual_tokens, expected_tokens);
+                assert_eq!(
+                    actual_tokens
+                        .iter()
+                        .map(|(id, token)| (*id, token.generation(), token.sequence()))
+                        .collect::<Vec<_>>(),
+                    expected_tokens
+                        .iter()
+                        .map(|(id, token)| (*id, token.generation(), token.sequence()))
+                        .collect::<Vec<_>>()
+                );
                 guard
                     .frontend_txn()
                     .commit_bound_demux_runtime_rollback_tokens(actual_tokens)

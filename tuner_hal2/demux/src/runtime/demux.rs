@@ -603,8 +603,27 @@ pub struct DemuxRuntimeSnapshot {
     filter_queue_mirror: BTreeMap<i32, VecDeque<Vec<u8>>>,
 }
 
+#[derive(Clone, Debug)]
+struct DemuxRollbackIdentity(Arc<()>);
+
+impl PartialEq for DemuxRollbackIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for DemuxRollbackIdentity {}
+
+#[derive(Debug)]
+struct DemuxRollbackEntry {
+    identity: DemuxRollbackIdentity,
+    snapshot: DemuxRuntimeSnapshot,
+}
+
 #[derive(Debug, Eq, PartialEq)]
+#[must_use = "復元票は復元または確定で消費する必要があります"]
 pub struct DemuxRuntimeRollbackToken {
+    identity: DemuxRollbackIdentity,
     demux_id: i32,
     token_id: u64,
     generation: u64,
@@ -615,11 +634,40 @@ impl DemuxRuntimeRollbackToken {
         self.generation
     }
 
-    const fn new(demux_id: i32, token_id: u64, generation: u64) -> Self {
+    // 発行回数を比較する診断用の値。別ownerで同じ番号となる場合もある。
+    pub const fn sequence(&self) -> u64 {
+        self.token_id
+    }
+
+    const fn new(
+        identity: DemuxRollbackIdentity,
+        demux_id: i32,
+        token_id: u64,
+        generation: u64,
+    ) -> Self {
         Self {
+            identity,
             demux_id,
             token_id,
             generation,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum DemuxRuntimeRollbackFailure {
+    Rejected {
+        error: DemuxRuntimeError,
+        token: DemuxRuntimeRollbackToken,
+    },
+    Failed(DemuxRuntimeError),
+}
+
+impl DemuxRuntimeRollbackFailure {
+    // 発行元の同一runtime上で実行する上位transaction用。
+    pub fn into_issuer_failure(self) -> DemuxRuntimeError {
+        match self {
+            Self::Rejected { error, .. } | Self::Failed(error) => error,
         }
     }
 }
@@ -966,7 +1014,7 @@ pub struct DemuxRuntime {
     av_data_id_allocator: Arc<AvDataIdAllocator>,
     pcr_clock_anchor_store: PcrClockAnchorStore,
     av_sync_registry: AvSyncRegistry,
-    rollback_snapshots: BTreeMap<u64, DemuxRuntimeSnapshot>,
+    rollback_snapshots: BTreeMap<u64, DemuxRollbackEntry>,
     next_rollback_token_id: u64,
     #[cfg(test)]
     next_record_relation_commit_fault: Option<RecordDvrFilterRelationCommitFault>,
@@ -1485,8 +1533,16 @@ impl DemuxRuntime {
                 })?;
         let snapshot = self.snapshot();
         let generation = snapshot.generation();
-        self.rollback_snapshots.insert(token_id, snapshot);
+        let identity = DemuxRollbackIdentity(Arc::new(()));
+        self.rollback_snapshots.insert(
+            token_id,
+            DemuxRollbackEntry {
+                identity: identity.clone(),
+                snapshot,
+            },
+        );
         Ok(DemuxRuntimeRollbackToken::new(
+            identity,
             self.demux_id,
             token_id,
             generation,
@@ -1496,46 +1552,57 @@ impl DemuxRuntime {
     pub fn restore_from_rollback_request(
         &mut self,
         request: DemuxRuntimeRollbackRestoreRequest,
-    ) -> Result<(), DemuxRuntimeError> {
+    ) -> Result<(), DemuxRuntimeRollbackFailure> {
         self.restore_from_rollback_token(request.token)
     }
 
     pub fn commit_rollback_request(
         &mut self,
         request: DemuxRuntimeRollbackCommitRequest,
-    ) -> Result<(), DemuxRuntimeError> {
-        let token = request.token;
+    ) -> Result<(), DemuxRuntimeRollbackFailure> {
+        self.take_rollback_snapshot(request.token).map(|_| ())
+    }
+
+    fn take_rollback_snapshot(
+        &mut self,
+        token: DemuxRuntimeRollbackToken,
+    ) -> Result<DemuxRuntimeSnapshot, DemuxRuntimeRollbackFailure> {
         if token.demux_id != self.demux_id {
-            return Err(DemuxRuntimeError::invalid_state(token.demux_id));
+            return Err(DemuxRuntimeRollbackFailure::Rejected {
+                error: DemuxRuntimeError::invalid_state(token.demux_id),
+                token,
+            });
         }
-        let snapshot = self
+        // 数値IDが一致しても別Demuxの票は消費しない。発行元で再試行できる。
+        let valid = self
             .rollback_snapshots
-            .remove(&token.token_id)
-            .ok_or(DemuxRuntimeError::invalid_state(self.demux_id))?;
-        if snapshot.generation() != token.generation {
-            self.rollback_snapshots.clear();
-            return Err(DemuxRuntimeError::invalid_state(self.demux_id));
+            .get(&token.token_id)
+            .is_some_and(|entry| {
+                entry.identity == token.identity && entry.snapshot.generation() == token.generation
+            });
+        if !valid {
+            return Err(DemuxRuntimeRollbackFailure::Rejected {
+                error: DemuxRuntimeError::invalid_state(self.demux_id),
+                token,
+            });
         }
-        Ok(())
+        self.rollback_snapshots
+            .remove(&token.token_id)
+            .map(|entry| entry.snapshot)
+            .ok_or(DemuxRuntimeRollbackFailure::Failed(
+                DemuxRuntimeError::invalid_state(self.demux_id),
+            ))
     }
 
     pub(crate) fn restore_from_rollback_token(
         &mut self,
         token: DemuxRuntimeRollbackToken,
-    ) -> Result<(), DemuxRuntimeError> {
-        if token.demux_id != self.demux_id {
-            return Err(DemuxRuntimeError::invalid_state(token.demux_id));
-        }
-        let snapshot = self
-            .rollback_snapshots
-            .remove(&token.token_id)
-            .ok_or(DemuxRuntimeError::invalid_state(self.demux_id))?;
-        if snapshot.generation() != token.generation {
-            self.rollback_snapshots.clear();
-            return Err(DemuxRuntimeError::invalid_state(self.demux_id));
-        }
-        self.rollback_snapshots.clear();
+    ) -> Result<(), DemuxRuntimeRollbackFailure> {
+        let snapshot = self.take_rollback_snapshot(token)?;
         self.restore(snapshot)
+            .map_err(DemuxRuntimeRollbackFailure::Failed)?;
+        self.rollback_snapshots.clear();
+        Ok(())
     }
 
     pub(crate) fn restore(
@@ -1554,18 +1621,19 @@ impl DemuxRuntime {
             }
         }
         // 同じ生存Filterの配送確定は外部作用なのでsnapshotで取り消さない。
-        // startId採番まで変化した古い票は別の再設定を含むため復元しない。
+        // startId採番まで変化した古い票や、除去済みおよび同じIDの別ownerは復元しない。
         for (filter_id, saved) in &mut snapshot.filters {
-            if let (Some(current), Some(current_gate), Some(saved_gate)) = (
+            let (Some(current), Some(current_gate), Some(saved_gate)) = (
                 self.filters.get(filter_id),
                 self.filter_producer_gates.get(filter_id),
                 snapshot.filter_producer_gates.get(filter_id),
-            ) {
-                if current_gate.same_owner(saved_gate)
-                    && !saved.reconcile_callback_start_for_rollback(current)
-                {
-                    return Err(DemuxRuntimeError::invalid_state(*filter_id));
-                }
+            ) else {
+                return Err(DemuxRuntimeError::invalid_state(*filter_id));
+            };
+            if !current_gate.same_owner(saved_gate)
+                || !saved.reconcile_callback_start_for_rollback(current)
+            {
+                return Err(DemuxRuntimeError::invalid_state(*filter_id));
             }
         }
         let mut filter_av_backings = std::mem::take(&mut self.filter_av_backings);
@@ -1606,6 +1674,9 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::invalid_state(filter.filter_id()));
         }
         let filter_id = filter.filter_id();
+        if self.filters.contains_key(&filter_id) {
+            return Err(DemuxRuntimeError::invalid_state(filter_id));
+        }
         let gate = FilterProducerDrainGate::new(pending_event_capacity)
             .map_err(|_| DemuxRuntimeError::queue_runtime_failure(filter_id))?;
         self.filter_queue_runtimes.remove(&filter_id);
@@ -2786,9 +2857,10 @@ impl DemuxRuntime {
             return Ok(());
         };
         // callback開始後のflushでは既に配送を開始したIDを消費する。
+        // 復元でPreparedへ戻っても開始済みの同じIDを消費する。
         // 別のreconfigureで置換された予約IDは消費しない。
         if let Some(filter) = self.filters.get_mut(&filter_id) {
-            filter.commit_pending_start_id(start_id);
+            filter.commit_delivered_start_id(start_id);
         }
         permit.mark_committed();
         Ok(())
@@ -2818,11 +2890,12 @@ impl DemuxRuntime {
         filter_id: i32,
         expected_start_id: i32,
     ) -> Result<bool, DemuxRuntimeError> {
-        Ok(self
+        let filter = self
             .filters
             .get_mut(&filter_id)
-            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
-            .commit_pending_start_id(expected_start_id))
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
+        Ok(filter.callback_start_id() == Some(expected_start_id)
+            && filter.commit_delivered_start_id(expected_start_id))
     }
 
     pub fn start_filter_runtime_from_typed_request(

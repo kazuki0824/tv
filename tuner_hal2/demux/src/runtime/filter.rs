@@ -941,8 +941,9 @@ impl FilterRuntime {
         true
     }
 
-    pub(crate) fn commit_pending_start_id(&mut self, expected_start_id: i32) -> bool {
-        if self.callback_start_id() != Some(expected_start_id) {
+    // 呼出元で配送開始を確認済み。rollbackがPreparedへ戻しても同じIDを確定できる。
+    pub(super) fn commit_delivered_start_id(&mut self, expected_start_id: i32) -> bool {
+        if self.pending_start_id() != Some(expected_start_id) {
             return false;
         }
         self.pending_start_id = None;

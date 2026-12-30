@@ -190,7 +190,9 @@ impl<'a> FrontendTxn<'a> {
                 })?;
             demux
                 .commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(token))
-                .map_err(super::demux_runtime_error_to_hal)?;
+                .map_err(|failure| {
+                    super::demux_runtime_error_to_hal(failure.into_issuer_failure())
+                })?;
         }
         Ok(())
     }
