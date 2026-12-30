@@ -674,17 +674,105 @@ impl TunerServiceRuntime {
                     HalInvalidStateKind::InvalidLifecycle,
                     "未配送AVのobjectがありません",
                 )
-            })?;
-        if entry.generation != snapshot.generation()
-            || entry.object_kind != maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter
-            || entry.ledger_id.0 != i64::from(snapshot.filter_id())
-        {
-            return Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "未配送AVの所有者が一致しません",
-            ));
+            })
+            .and_then(|entry| {
+                if entry.generation != snapshot.generation()
+                    || entry.object_kind
+                        != maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter
+                    || entry.ledger_id.0 != i64::from(snapshot.filter_id())
+                {
+                    return Err(HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "未配送AVの所有者が一致しません",
+                    ));
+                }
+                Ok(entry)
+            });
+        if let Some(order) = snapshot.callback_order() {
+            // public登録情報の成否とは独立に、実際の発行gateからのみ未配送Mediaを回収する。
+            if let Some(issuer) = self.issuing_filter_callback_demux(order) {
+                let mut failures = FirstErrorCollector::new();
+                if let Err(error) = entry {
+                    failures.push_error(error);
+                }
+                if let Some(registered) =
+                    self.registry.filter(FilterRuntimeId(snapshot.filter_id()))
+                {
+                    if self
+                        .registry
+                        .demux_runtime(DemuxRuntimeId(registered.owner_demux_id))
+                        .is_none()
+                    {
+                        failures.push_error(HalError::invalid_state(
+                            HalInvalidStateKind::InvalidLifecycle,
+                            "owner demux runtimeが見つかりません",
+                        ));
+                    }
+                }
+                let demux = self.registry.demux_runtime_mut(issuer).ok_or_else(|| {
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "照合した未配送AVの発行demuxがありません",
+                    )
+                })?;
+                failures.push_result(
+                    demux
+                        .discard_owned_undelivered_media(order)
+                        .map_err(super::demux_runtime_error_to_hal),
+                );
+                return failures.into_result();
+            }
+            let entry = entry?;
+            // gate退役後は同じservice・object世代の解放専用backingだけを対象とする。
+            // 現行登録先への数値IDによる解放は行わない。
+            let filter_id = snapshot.filter_id();
+            if entry.last_reference_ended
+                && self.registry.filter(FilterRuntimeId(filter_id)).is_none()
+            {
+                return Ok(());
+            }
+            if let Some(backing) = self.release_only_filter_av_backings.get(&filter_id) {
+                // AV data IDはservice内で一意。退役済みgateでは同一objectの保持中割当ても照合する。
+                if !matches!(
+                    backing.classify_release(
+                        maleicacid_tuner_hal2_demux::AvHandleReleaseDescriptor::Empty,
+                        event.data_id,
+                    ),
+                    maleicacid_tuner_hal2_demux::AvHandleReleaseOutcome::AllocationReleased { .. }
+                ) {
+                    return Ok(());
+                }
+                if !order.claim_undelivered_media().map_err(|error| {
+                    super::demux_runtime_error_to_hal(
+                        maleicacid_tuner_hal2_demux::DemuxRuntimeError::queue_runtime_error(
+                            filter_id, error,
+                        ),
+                    )
+                })? {
+                    return Ok(());
+                }
+                return self.release_filter_av_after_close(
+                    filter_id,
+                    maleicacid_tuner_hal2_demux::AvHandleReleaseDescriptor::Empty,
+                    event.data_id.0,
+                );
+            }
+            if let Some(registered) = self.registry.filter(FilterRuntimeId(filter_id)) {
+                if self
+                    .registry
+                    .demux_runtime(DemuxRuntimeId(registered.owner_demux_id))
+                    .is_none()
+                {
+                    return Err(HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "owner demux runtimeが見つかりません",
+                    ));
+                }
+            }
+            return Ok(());
         }
-        // 最終参照終了後の登録解除が先行した場合、割当ての回収は既に完了している。
+        // AIDL用fixtureには実際の順序票がないため、従来の解放入口を維持する。
+        let entry = entry?;
         if entry.last_reference_ended
             && self
                 .registry
@@ -692,18 +780,6 @@ impl TunerServiceRuntime {
                 .is_none()
         {
             return Ok(());
-        }
-        if let Some(order) = snapshot.callback_order() {
-            if !order.claim_undelivered_media().map_err(|error| {
-                super::demux_runtime_error_to_hal(
-                    maleicacid_tuner_hal2_demux::DemuxRuntimeError::queue_runtime_error(
-                        snapshot.filter_id(),
-                        error,
-                    ),
-                )
-            })? {
-                return Ok(());
-            }
         }
         self.release_filter_av_allocation(
             snapshot.filter_id(),
@@ -721,6 +797,15 @@ impl TunerServiceRuntime {
         if self.registry.filter(FilterRuntimeId(filter_id)).is_some() {
             return self.transact_release_filter_av_handle(filter_id, descriptor, av_data_id);
         }
+        self.release_filter_av_after_close(filter_id, descriptor, av_data_id)
+    }
+
+    fn release_filter_av_after_close(
+        &mut self,
+        filter_id: i32,
+        descriptor: maleicacid_tuner_hal2_demux::AvHandleReleaseDescriptor,
+        av_data_id: i64,
+    ) -> Result<(), HalError> {
         let data_id = maleicacid_tuner_hal2_demux::AvDataId(av_data_id);
         let Some(backing) = self.release_only_filter_av_backings.get_mut(&filter_id) else {
             return if av_data_id == 0

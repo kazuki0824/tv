@@ -1376,7 +1376,7 @@ impl TunerServiceRuntime {
         let delivery_generation = order.generation();
         if !entry.lifecycle.is_live() {
             return demux
-                .discard_unprojected_filter_media(&order)
+                .discard_owned_undelivered_media(&order)
                 .map_err(demux_runtime_error_to_hal);
         }
         let start = match demux.project_filter_callback_start(&order) {
@@ -1420,6 +1420,26 @@ impl TunerServiceRuntime {
         Ok(())
     }
 
+    fn issuing_filter_callback_demux(
+        &self,
+        order: &maleicacid_tuner_hal2_demux::FilterCallbackOrder,
+    ) -> Option<DemuxRuntimeId> {
+        let registered = self
+            .registry
+            .filter(FilterRuntimeId(order.filter_id()))
+            .map(|entry| DemuxRuntimeId(entry.owner_demux_id));
+        let owns = |id| {
+            self.registry
+                .demux_runtime(id)
+                .is_some_and(|demux| demux.owns_filter_callback_order(order))
+        };
+        if let Some(id) = registered.filter(|id| owns(*id)) {
+            return Some(id);
+        }
+        // public登録簿の欠損時も、数値IDではなく現存する発行gateを照合する。
+        self.registry.demux_ids().into_iter().find(|id| owns(*id))
+    }
+
     fn discard_unprojected_filter_media(
         &mut self,
         order: &maleicacid_tuner_hal2_demux::FilterCallbackOrder,
@@ -1427,15 +1447,13 @@ impl TunerServiceRuntime {
         if !matches!(order.event(), FilterEventDelivery::Media(_)) {
             return Ok(());
         }
-        // public登録簿の欠損時も、数値IDではなく現存する発行gateを照合する。
-        for demux_id in self.registry.demux_ids() {
-            if let Some(demux) = self.registry.demux_runtime_mut(demux_id) {
-                if demux.owns_filter_callback_order(order) {
-                    return demux
-                        .discard_unprojected_filter_media(order)
-                        .map_err(demux_runtime_error_to_hal);
-                }
-            }
+        if let Some(demux) = self
+            .issuing_filter_callback_demux(order)
+            .and_then(|id| self.registry.demux_runtime_mut(id))
+        {
+            return demux
+                .discard_owned_undelivered_media(order)
+                .map_err(demux_runtime_error_to_hal);
         }
         Ok(())
     }
@@ -3025,6 +3043,441 @@ mod raw_filter_event_projection_tests {
                 4
             );
             assert_eq!(flow(&service, d2, filter_id).active_event_local, 4);
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn projected_media_cleanup_recovers_actual_issuer_after_registration_fault() {
+        use crate::object_close_txn::{close_object_use_case, finish_simulated_public_close};
+        use crate::registry::FilterRegistryEntry;
+        use maleicacid_tuner_hal2_demux::{
+            AvHandleReleaseDescriptor, AvSettings, FilterRuntimeConfigureRequest,
+            FilterRuntimeOperationRequest, FilterRuntimeRegistrationRequest,
+        };
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Stage {
+            Initial,
+            Reprojected,
+            Closing,
+            Retired,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Fault {
+            None,
+            MissingRegistry,
+            WrongGate,
+            MissingDemux,
+            MissingObject,
+            GoneIssuer,
+        }
+        let config = FilterConfig {
+            open_type: FilterOpenType::TsAudio,
+            tpid: 0x100,
+            kind: FilterConfigKind::TsAv(AvSettings {
+                is_passthrough: false,
+                is_secure_memory: false,
+            }),
+        };
+        let packet = packet_with_payload(0x100, true, &callback_test_audio_pes());
+        let validated = ValidatedTsPacket::validate(&packet).unwrap();
+
+        for playback in [false, true] {
+            for depth in 0..=2 {
+                for delivered in [0, 1] {
+                    for stage in [
+                        Stage::Initial,
+                        Stage::Reprojected,
+                        Stage::Closing,
+                        Stage::Retired,
+                    ] {
+                        for defer in [false, true] {
+                            for fault in [
+                                Fault::None,
+                                Fault::MissingRegistry,
+                                Fault::WrongGate,
+                                Fault::MissingDemux,
+                                Fault::MissingObject,
+                                Fault::GoneIssuer,
+                            ] {
+                                if stage == Stage::Retired
+                                    && matches!(fault, Fault::None | Fault::MissingObject)
+                                {
+                                    // Retiredの通常形はMissingRegistry。object欠損時は退役後の証明が無いので回収不可。
+                                    continue;
+                                }
+                                if stage == Stage::Closing && fault == Fault::MissingObject {
+                                    // close中のobjectは通常の登録解除入口では消去できない。
+                                    continue;
+                                }
+                                if fault == Fault::GoneIssuer && stage != Stage::Initial {
+                                    continue;
+                                }
+                                let context = format!("playback={playback} depth={depth} delivered={delivered} stage={stage:?} defer={defer} fault={fault:?}");
+                                let (mut service, demux_id, filter_id) = configured_raw_filter(
+                                    config.open_type,
+                                    config.tpid,
+                                    config.kind.clone(),
+                                );
+                                attach_test_raw_chain(
+                                    &mut service,
+                                    demux_id,
+                                    filter_id,
+                                    config.tpid,
+                                    depth,
+                                );
+                                let dvr = playback
+                                    .then(|| open_callback_test_playback(&mut service, demux_id));
+                                let runtime = Arc::new(Mutex::new(service));
+                                let mut events: Vec<_> = callback_test_payload(
+                                    &runtime,
+                                    demux_id,
+                                    dvr,
+                                    0,
+                                    &callback_test_audio_pes(),
+                                )
+                                .into_iter()
+                                .filter(|s| {
+                                    s.filter_id() == filter_id
+                                        && matches!(s.event(), FilterEventDelivery::Media(_))
+                                })
+                                .collect();
+                                assert_eq!(events.len(), 4, "{context}");
+                                let event_id = |s: &FilterEventDeliverySnapshot| match s.event() {
+                                    FilterEventDelivery::Media(e) => e.data_id.0,
+                                    _ => unreachable!(),
+                                };
+                                let ids: Vec<_> = events.iter().map(event_id).collect();
+                                let delivered_events: Vec<_> = events.drain(..delivered).collect();
+                                for snapshot in &delivered_events {
+                                    complete_callback_for_test(&runtime, snapshot);
+                                }
+                                let object = AidlObjectId(20_000 + i64::from(filter_id));
+                                let generation = AidlObjectGeneration(1);
+                                let mut service = runtime.lock().unwrap();
+                                if stage == Stage::Reprojected {
+                                    service.transact_stop_filter_runtime(filter_id).unwrap();
+                                    service
+                                        .configure_filter_runtime_request(filter_id, config.clone())
+                                        .unwrap();
+                                    for snapshot in events.drain(..) {
+                                        service.defer_filter_callback_snapshot(snapshot).unwrap();
+                                    }
+                                    service.start_filter_runtime(filter_id).unwrap();
+                                    events = service
+                                        .poll_filter_delay_delivery()
+                                        .unwrap()
+                                        .snapshots
+                                        .into_iter()
+                                        .filter(|s| {
+                                            matches!(s.event(), FilterEventDelivery::Media(_))
+                                        })
+                                        .collect();
+                                    assert_eq!(events.len(), 4 - delivered, "{context}");
+                                }
+                                let mut close_plan =
+                                    if matches!(stage, Stage::Closing | Stage::Retired) {
+                                        Some(
+                                            close_object_use_case(
+                                                &mut service,
+                                                object,
+                                                generation,
+                                                AidlObjectKind::Filter,
+                                                AidlMethodCall::FilterClose,
+                                            )
+                                            .unwrap(),
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                if stage == Stage::Retired {
+                                    finish_simulated_public_close(
+                                        &mut service,
+                                        close_plan.take().unwrap(),
+                                    )
+                                    .unwrap();
+                                    assert!(
+                                        service
+                                            .release_only_filter_av_backings
+                                            .contains_key(&filter_id),
+                                        "{context}"
+                                    );
+                                }
+                                let wrong_demux =
+                                    if matches!(fault, Fault::WrongGate | Fault::GoneIssuer) {
+                                        let id = service.allocate_demux_runtime().unwrap().id.0;
+                                        let wrong = service
+                                            .registry
+                                            .demux_runtime_mut(DemuxRuntimeId(id))
+                                            .unwrap();
+                                        wrong
+                                            .register_filter_from_typed_request(
+                                                FilterRuntimeRegistrationRequest::new(
+                                                    filter_id,
+                                                    &OpenFilterRequest {
+                                                        open_type: config.open_type,
+                                                        buffer_size: 4096,
+                                                        callback_present: true,
+                                                    },
+                                                    16,
+                                                ),
+                                            )
+                                            .unwrap();
+                                        wrong
+                                            .configure_filter_runtime_with_typed_request(
+                                                FilterRuntimeConfigureRequest::new(
+                                                    filter_id,
+                                                    config.clone(),
+                                                ),
+                                            )
+                                            .1
+                                            .unwrap();
+                                        wrong
+                                            .start_filter_runtime_from_typed_request(
+                                                FilterRuntimeOperationRequest::new(filter_id),
+                                            )
+                                            .unwrap();
+                                        let _report = wrong
+                                            .push_validated_ts_packet_from_typed_request(
+                                                ValidatedPacketIngressRequest::new(
+                                                    &validated,
+                                                    TsInputOrigin::frontend(1),
+                                                ),
+                                            );
+                                        assert_eq!(
+                                            wrong
+                                                .av_flow_diagnostic_snapshot(filter_id)
+                                                .unwrap()
+                                                .active_event_local,
+                                            4,
+                                            "{context}"
+                                        );
+                                        Some(id)
+                                    } else {
+                                        None
+                                    };
+                                let saved_registry = if matches!(
+                                    fault,
+                                    Fault::MissingRegistry
+                                        | Fault::WrongGate
+                                        | Fault::MissingDemux
+                                        | Fault::GoneIssuer
+                                ) {
+                                    service
+                                        .registry
+                                        .unregister_filter(FilterRuntimeId(filter_id))
+                                } else {
+                                    None
+                                };
+                                if matches!(
+                                    fault,
+                                    Fault::WrongGate | Fault::MissingDemux | Fault::GoneIssuer
+                                ) {
+                                    service
+                                        .registry
+                                        .register_filter(FilterRegistryEntry {
+                                            id: FilterRuntimeId(filter_id),
+                                            owner_demux_id: wrong_demux.unwrap_or(i32::MAX),
+                                        })
+                                        .unwrap();
+                                }
+                                if fault == Fault::GoneIssuer {
+                                    service
+                                        .registry
+                                        .unregister_demux(DemuxRuntimeId(demux_id))
+                                        .unwrap();
+                                }
+                                let saved_object = if fault == Fault::MissingObject {
+                                    Some(service.object_table.remove(object, generation).unwrap())
+                                } else {
+                                    None
+                                };
+
+                                let deferred_live_control = defer
+                                    && fault == Fault::None
+                                    && matches!(stage, Stage::Initial | Stage::Reprojected);
+                                for snapshot in delivered_events.into_iter().chain(events) {
+                                    let result = if defer {
+                                        service.defer_filter_callback_snapshot(snapshot).map_err(
+                                            |error| match error {
+                                                FilterCallbackDeferError::Failed(error) => error,
+                                                other => {
+                                                    panic!("unexpected foreign owner {other:?}")
+                                                }
+                                            },
+                                        )
+                                    } else {
+                                        service.discard_undelivered_filter_media(&snapshot)
+                                    };
+                                    if fault == Fault::MissingObject {
+                                        assert_eq!(
+                                            result.unwrap_err(),
+                                            HalError::invalid_state(
+                                                HalInvalidStateKind::InvalidLifecycle,
+                                                "未配送AVのobjectがありません"
+                                            ),
+                                            "{context}"
+                                        );
+                                    } else if stage != Stage::Retired
+                                        && fault == Fault::MissingDemux
+                                    {
+                                        let expected = if defer && stage != Stage::Closing {
+                                            HalError::internal(
+                                                HalInternalKind::InvariantViolation,
+                                                "live filter demux is missing",
+                                            )
+                                        } else {
+                                            HalError::invalid_state(
+                                                HalInvalidStateKind::InvalidLifecycle,
+                                                "owner demux runtimeが見つかりません",
+                                            )
+                                        };
+                                        assert_eq!(result.unwrap_err(), expected, "{context}");
+                                    } else if defer
+                                        && fault == Fault::MissingRegistry
+                                        && matches!(stage, Stage::Initial | Stage::Reprojected)
+                                    {
+                                        assert_eq!(result.unwrap_err(), HalError::internal(
+                                            HalInternalKind::InvariantViolation, "live filter registry entry is missing during callback delivery"), "{context}");
+                                    } else {
+                                        result
+                                            .unwrap_or_else(|error| panic!("{context}: {error:?}"));
+                                    }
+                                }
+                                if deferred_live_control {
+                                    let ready =
+                                        service.poll_filter_delay_delivery().unwrap().snapshots;
+                                    assert_eq!(
+                                        ready
+                                            .iter()
+                                            .filter(|s| matches!(
+                                                s.event(),
+                                                FilterEventDelivery::Media(_)
+                                            ))
+                                            .count(),
+                                        4 - delivered,
+                                        "{context}"
+                                    );
+                                    for snapshot in ready {
+                                        service
+                                            .discard_undelivered_filter_media(&snapshot)
+                                            .unwrap();
+                                    }
+                                }
+                                if fault == Fault::GoneIssuer {
+                                    assert!(
+                                        service
+                                            .registry
+                                            .demux_runtime(DemuxRuntimeId(demux_id))
+                                            .is_none(),
+                                        "{context}"
+                                    );
+                                    let wrong = wrong_demux.unwrap();
+                                    assert_eq!(
+                                        service
+                                            .registry
+                                            .demux_runtime(DemuxRuntimeId(wrong))
+                                            .unwrap()
+                                            .av_flow_diagnostic_snapshot(filter_id)
+                                            .unwrap()
+                                            .active_event_local,
+                                        4,
+                                        "{context}"
+                                    );
+                                    continue;
+                                }
+                                if stage == Stage::Retired {
+                                    assert_eq!(
+                                        service
+                                            .release_only_filter_av_backings
+                                            .get(&filter_id)
+                                            .map(|backing| backing
+                                                .diagnostic_snapshot()
+                                                .active_event_local)
+                                            .unwrap_or(0),
+                                        delivered,
+                                        "{context}"
+                                    );
+                                } else {
+                                    let flow = service
+                                        .registry
+                                        .demux_runtime(DemuxRuntimeId(demux_id))
+                                        .unwrap()
+                                        .av_flow_diagnostic_snapshot(filter_id)
+                                        .unwrap();
+                                    assert_eq!(flow.active_event_local, delivered, "{context}");
+                                    assert_eq!(flow.active_bytes, delivered * 13, "{context}");
+                                    assert_eq!(
+                                        flow.discarded_undelivered,
+                                        (4 - delivered) as u64,
+                                        "{context}"
+                                    );
+                                }
+                                if let Some(wrong) = wrong_demux {
+                                    assert_eq!(
+                                        service
+                                            .registry
+                                            .demux_runtime(DemuxRuntimeId(wrong))
+                                            .unwrap()
+                                            .av_flow_diagnostic_snapshot(filter_id)
+                                            .unwrap()
+                                            .active_event_local,
+                                        4,
+                                        "{context}"
+                                    );
+                                }
+                                if matches!(fault, Fault::WrongGate | Fault::MissingDemux) {
+                                    service
+                                        .registry
+                                        .unregister_filter(FilterRuntimeId(filter_id))
+                                        .unwrap();
+                                }
+                                if let Some(entry) = saved_registry {
+                                    service.registry.register_filter(entry).unwrap();
+                                }
+                                if let Some(entry) = saved_object {
+                                    service.object_table.insert(entry).unwrap();
+                                }
+                                if stage != Stage::Retired {
+                                    let plan = close_plan.unwrap_or_else(|| {
+                                        close_object_use_case(
+                                            &mut service,
+                                            object,
+                                            generation,
+                                            AidlObjectKind::Filter,
+                                            AidlMethodCall::FilterClose,
+                                        )
+                                        .unwrap()
+                                    });
+                                    finish_simulated_public_close(&mut service, plan).unwrap();
+                                }
+                                for (index, data_id) in ids.into_iter().enumerate() {
+                                    assert_eq!(
+                                        service
+                                            .release_filter_av_handle_for_any_lifecycle(
+                                                object,
+                                                generation,
+                                                AvHandleReleaseDescriptor::Empty,
+                                                data_id,
+                                            )
+                                            .is_ok(),
+                                        index < delivered,
+                                        "{context}"
+                                    );
+                                }
+                                assert!(
+                                    !service
+                                        .release_only_filter_av_backings
+                                        .contains_key(&filter_id),
+                                    "{context}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

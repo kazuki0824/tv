@@ -3072,8 +3072,8 @@ impl DemuxRuntime {
             .is_some_and(|gate| gate.owns_callback_order(order))
     }
 
-    /// 投影できなかったMediaを実際の順序票発行元でのみ回収する。
-    pub fn discard_unprojected_filter_media(
+    /// 未配送Mediaを実際の順序票発行元でのみ回収する。
+    pub fn discard_owned_undelivered_media(
         &mut self,
         order: &FilterCallbackOrder,
     ) -> Result<(), DemuxRuntimeError> {
