@@ -4498,7 +4498,7 @@ mod tests {
                         }
                         let size_threshold = if scenario == 4 { 3 } else { 2 } * data_length;
                         let hint = if time_hint {
-                            FilterDelayHint::TimeDelayMs(100)
+                            FilterDelayHint::TimeDelayMs(60_000)
                         } else {
                             FilterDelayHint::DataSizeDelayBytes(size_threshold)
                         };
@@ -4539,6 +4539,10 @@ mod tests {
                         match scenario {
                             1 => demux.flush_filter_runtime(id).unwrap(),
                             2 if time_hint => {
+                                // 入力処理の所要時間に依存しないよう、配送直前だけ期限を短縮する。
+                                demux
+                                    .set_filter_delay_hint(id, FilterDelayHint::TimeDelayMs(1))
+                                    .unwrap();
                                 let deadline = demux.next_filter_delivery_deadline().unwrap();
                                 std::thread::sleep(
                                     deadline.saturating_duration_since(std::time::Instant::now())
@@ -4553,6 +4557,8 @@ mod tests {
                                     ),
                                     [data_length]
                                 );
+                                // 空になった後は保存時と同じヒントへ戻す。配送済みの期限は復活させない。
+                                demux.set_filter_delay_hint(id, hint).unwrap();
                             }
                             2 => assert_eq!(push(&mut demux, 1), [data_length, data_length]),
                             3 | 4 => assert!(push(&mut demux, 1).is_empty()),
@@ -4561,7 +4567,7 @@ mod tests {
                                     .set_filter_delay_hint(
                                         id,
                                         if time_hint {
-                                            FilterDelayHint::TimeDelayMs(60_000)
+                                            FilterDelayHint::TimeDelayMs(30_000)
                                         } else {
                                             FilterDelayHint::DataSizeDelayBytes(3 * data_length)
                                         },
@@ -4613,6 +4619,9 @@ mod tests {
                         let next = push(&mut demux, 2);
                         if time_hint {
                             assert!(next.is_empty(), "new event delivered before new deadline");
+                            demux
+                                .set_filter_delay_hint(id, FilterDelayHint::TimeDelayMs(1))
+                                .unwrap();
                             let deadline = demux.next_filter_delivery_deadline().unwrap();
                             std::thread::sleep(
                                 deadline.saturating_duration_since(std::time::Instant::now())
@@ -4853,7 +4862,7 @@ mod tests {
                         )).1.unwrap();
                         demux.start_filter_runtime(id).unwrap();
                         let hint = if time_hint {
-                            FilterDelayHint::TimeDelayMs(250)
+                            FilterDelayHint::TimeDelayMs(60_000)
                         } else {
                             FilterDelayHint::DataSizeDelayBytes((capacity + 2) * data_length)
                         };
@@ -4913,6 +4922,9 @@ mod tests {
                             assert_eq!(restored.queued_bytes, before.queued_bytes);
                             assert_eq!(restored.delivery_not_before, before.delivery_not_before);
                             if time_hint {
+                                demux
+                                    .set_filter_delay_hint(id, FilterDelayHint::TimeDelayMs(1))
+                                    .unwrap();
                                 let deadline = demux.next_filter_delivery_deadline().unwrap();
                                 std::thread::sleep(
                                     deadline.saturating_duration_since(std::time::Instant::now())

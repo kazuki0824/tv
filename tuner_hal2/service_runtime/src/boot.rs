@@ -5274,8 +5274,8 @@ mod raw_filter_event_projection_tests {
                             .set_filter_delay_hint_request(
                                 filter_id,
                                 FilterDelayHintRequest {
-                                    kind: FilterDelayHintKind::TimeDelayMs,
-                                    value: 100,
+                                    kind: FilterDelayHintKind::DataSizeDelayBytes,
+                                    value: 4096,
                                 },
                             )
                             .unwrap();
@@ -5297,28 +5297,22 @@ mod raw_filter_event_projection_tests {
                         )
                         .unwrap()
                         .is_none());
-                        let FilterCallbackBatch {
-                            snapshots: mut delayed,
-                            next_deadline: deadline,
-                        } = runtime
-                            .lock()
-                            .unwrap()
-                            .poll_filter_delay_delivery()
-                            .unwrap();
-                        if delayed.is_empty() {
-                            thread::sleep(
-                                deadline
-                                    .unwrap()
-                                    .saturating_duration_since(std::time::Instant::now())
-                                    + Duration::from_millis(1),
-                            );
-                            delayed = runtime
-                                .lock()
-                                .unwrap()
-                                .poll_filter_delay_delivery()
-                                .unwrap()
-                                .snapshots;
-                        }
+                        assert!(immediate.iter().all(|s| s.filter_id != filter_id
+                            || !matches!(s.event(), FilterEventDelivery::Pes { .. })));
+                        // 即時側とpoll側の順序を検査する。期限の経過ではなく既存のサイズ保留を解除する。
+                        let delayed = {
+                            let mut guard = runtime.lock().unwrap();
+                            guard
+                                .set_filter_delay_hint_request(
+                                    filter_id,
+                                    FilterDelayHintRequest {
+                                        kind: FilterDelayHintKind::DataSizeDelayBytes,
+                                        value: 0,
+                                    },
+                                )
+                                .unwrap();
+                            guard.poll_filter_delay_delivery().unwrap().snapshots
+                        };
                         let delayed_start = start_id_snapshot(&delayed, filter_id, 1);
                         assert!(delayed.iter().any(|s| s.filter_id == filter_id
                             && matches!(
@@ -5660,8 +5654,8 @@ mod raw_filter_event_projection_tests {
                 .set_filter_delay_hint_request(
                     filter_id,
                     FilterDelayHintRequest {
-                        kind: FilterDelayHintKind::TimeDelayMs,
-                        value: 100,
+                        kind: FilterDelayHintKind::DataSizeDelayBytes,
+                        value: 4096,
                     },
                 )
                 .unwrap();
@@ -5678,25 +5672,19 @@ mod raw_filter_event_projection_tests {
                 deliver_current_for_test(&runtime, snapshot);
             }
             drop(immediate);
-            let FilterCallbackBatch {
-                snapshots: mut ready,
-                next_deadline: deadline,
-            } = runtime
-                .lock()
-                .unwrap()
-                .poll_filter_delay_delivery()
-                .unwrap();
-            if let Some(deadline) = deadline {
-                std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
-                ready.extend(
-                    runtime
-                        .lock()
-                        .unwrap()
-                        .poll_filter_delay_delivery()
-                        .unwrap()
-                        .snapshots,
-                );
-            }
+            let ready = {
+                let mut guard = runtime.lock().unwrap();
+                guard
+                    .set_filter_delay_hint_request(
+                        filter_id,
+                        FilterDelayHintRequest {
+                            kind: FilterDelayHintKind::DataSizeDelayBytes,
+                            value: 0,
+                        },
+                    )
+                    .unwrap();
+                guard.poll_filter_delay_delivery().unwrap().snapshots
+            };
             assert_eq!(
                 ready
                     .iter()
@@ -5705,17 +5693,6 @@ mod raw_filter_event_projection_tests {
                     .count(),
                 1
             );
-            runtime
-                .lock()
-                .unwrap()
-                .set_filter_delay_hint_request(
-                    filter_id,
-                    FilterDelayHintRequest {
-                        kind: FilterDelayHintKind::TimeDelayMs,
-                        value: 0,
-                    },
-                )
-                .unwrap();
             let hook_runtime = runtime.clone();
             let hook_config = config.clone();
             PLAYBACK_AFTER_PACKET_TEST_HOOK.with(|slot| {
