@@ -4557,6 +4557,10 @@ mod tests {
                                     ),
                                     [data_length]
                                 );
+                                assert_eq!(
+                                    demux.filter_snapshot(id).unwrap().delivery_not_before,
+                                    None
+                                );
                                 // 空になった後は保存時と同じヒントへ戻す。配送済みの期限は復活させない。
                                 demux.set_filter_delay_hint(id, hint).unwrap();
                             }
@@ -10938,6 +10942,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn non_pes_start_codes_do_not_complete_unbounded_video_pes() {
+        let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
+        // ES start codes / PS pack and system headers / first valid PES ID / video.
+        for id in [0x00, 0xb3, 0xba, 0xbb, 0xbc, 0xe0] {
+            let pes = [0, 0, 1, id, 0, 4, 0x80, 0, 0, 0x55];
+            for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
+                for prior in [false, true] {
+                    let mut demux = record_index_demux(
+                        Some(FilterOpenType::TsPes),
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                        RECORD_SC_TYPE_SC,
+                        1 << 3,
+                    );
+                    let mut input = Vec::new();
+                    if prior {
+                        input.push(exact_pes_ts(0x100, 0, true, false, &previous));
+                    }
+                    let cc = u8::from(prior);
+                    if let Some(at) = split {
+                        input.push(exact_pes_ts(0x100, cc, true, false, &pes[..at]));
+                        input.push(exact_pes_ts(0x100, cc + 1, false, false, &pes[at..]));
+                    } else {
+                        input.push(exact_pes_ts(0x100, cc, true, false, &pes));
+                    }
+                    let mut malformed = false;
+                    for ts in &input {
+                        let report =
+                            demux.push_ts_packet_from_origin(ts, TsInputOrigin::frontend(1));
+                        malformed |= report.diagnostics.iter().any(|diagnostic| {
+                            matches!(
+                                diagnostic,
+                                PipelineDiagnostic::PesAssemblerDrop {
+                                    filter_id: 73,
+                                    reason: PesDropReason::MalformedPes(
+                                        PesHeaderError::InvalidStreamId
+                                    ) | PesDropReason::MalformedNextPes {
+                                        cause: PesHeaderError::InvalidStreamId,
+                                        ..
+                                    },
+                                    ..
+                                }
+                            )
+                        });
+                    }
+                    let invalid = id < 0xbc;
+                    let expected = if invalid {
+                        Vec::new()
+                    } else if prior {
+                        [previous.as_slice(), pes.as_slice()].concat()
+                    } else {
+                        pes.to_vec()
+                    };
+                    assert_eq!(
+                        malformed, invalid,
+                        "id={id:x}, split={split:?}, prior={prior}"
+                    );
+                    assert_eq!(demux.read_filter_fmq_bytes_for_test(73).unwrap(), expected);
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                        input.concat()
+                    );
+                }
+            }
+        }
+    }
+
     fn assert_shared_pes_validation_all_splits(pes: &[u8], invalid: bool) {
         for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
             for prior in [false, true] {
@@ -11932,6 +12003,9 @@ mod tests {
                         (Some([scale ^ 0x40, 33]), true),
                         (Some([scale ^ 0x80, 33]), true),
                     ] {
+                        if field.is_none() && scale != 0x40 {
+                            continue;
+                        }
                         check(
                             system_header_pes(0xf9, &[&entry], true, None, field),
                             invalid,
@@ -11970,6 +12044,9 @@ mod tests {
                 (Some([scale | 0x1f, 0xff]), false),
                 (Some([scale ^ 0x40, 33]), true),
             ] {
+                if field.is_none() && scale != 0x40 {
+                    continue;
+                }
                 check(system_header_pes(0xf9, &[], true, None, field), invalid);
                 for (pack, sequence) in [
                     (None, None),

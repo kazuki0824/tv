@@ -5636,9 +5636,15 @@ impl DemuxRuntime {
             || ((validated.view().payload().is_some() || validated.discontinuity_indicator())
                 && !repeated);
         let mut raw_sources = Vec::new();
+        let mut raw_downstreams = BTreeSet::new();
         let mut delivery_filters = Vec::new();
         for (filter_id, filter) in &mut self.filters {
             let view = filter.pipeline_view();
+            if let Some(source) = view.source_filter {
+                if view.started || filter.state() == FilterRuntimeState::Stopped {
+                    raw_downstreams.insert(source);
+                }
+            }
             if !view.matches_packet_pid_from_origin(validated.pid(), origin) {
                 continue;
             }
@@ -5711,6 +5717,7 @@ impl DemuxRuntime {
                     input_observation,
                 },
                 &raw_sources,
+                &raw_downstreams,
                 propagated_source_filters,
                 &mut skipped,
                 record_index_plan,
@@ -5886,6 +5893,7 @@ impl DemuxRuntime {
                 input_observation,
             },
             &raw_sources,
+            &raw_downstreams,
             propagated_source_filters,
             &mut report,
             record_index_plan,
@@ -5897,6 +5905,7 @@ impl DemuxRuntime {
         &mut self,
         request: ValidatedPacketIngressRequest<'_>,
         raw_sources: &[(i32, u64)],
+        raw_downstreams: &BTreeSet<(i32, u64)>,
         propagated_source_filters: &mut BTreeSet<i32>,
         report: &mut PipelineReport,
         record_index_plan: &mut BTreeMap<i32, (TsInputOrigin, RecordIndexCommitMode)>,
@@ -5921,14 +5930,16 @@ impl DemuxRuntime {
                 continue;
             }
             let mut has_stopped_downstream = false;
-            let has_started_downstream = self.filters.values().any(|filter| {
-                let view = filter.pipeline_view();
-                if view.source_filter != Some((source_filter_id, source_filter_generation)) {
-                    return false;
-                }
-                has_stopped_downstream |= filter.state() == FilterRuntimeState::Stopped;
-                view.started
-            });
+            let has_started_downstream = raw_downstreams
+                .contains(&(source_filter_id, source_filter_generation))
+                && self.filters.values().any(|filter| {
+                    let view = filter.pipeline_view();
+                    if view.source_filter != Some((source_filter_id, source_filter_generation)) {
+                        return false;
+                    }
+                    has_stopped_downstream |= filter.state() == FilterRuntimeState::Stopped;
+                    view.started
+                });
             let output = TsInputOrigin::SourceFilter {
                 source_filter_id,
                 source_filter_generation,
@@ -7293,6 +7304,39 @@ mod record_output_boundary_tests {
                 assert_eq!(
                     FilterRuntime::take_pipeline_view_calls_for_test(),
                     count as usize * 16
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn raw_without_downstream_does_not_rescan_every_filter() {
+        for started in [false, true] {
+            for count in [1, 4, 8, 16] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                for id in 1..=count {
+                    register_started_ts_filter(&mut demux, id, FilterOpenType::TsRaw, 0x100);
+                    if !started {
+                        demux.stop_filter_runtime(id).unwrap();
+                    }
+                }
+                let _ = FilterRuntime::take_pipeline_view_calls_for_test();
+                let mut packet = [0xff; TS_PACKET_SIZE];
+                packet[0] = 0x47;
+                packet[1] = 1;
+                packet[2] = 0;
+                for cc in 0..16 {
+                    packet[3] = 0x10 | cc;
+                    let report =
+                        demux.push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
+                    if !started {
+                        assert!(report.delivery_actions.is_empty());
+                        assert!(report.callback_orders.is_empty());
+                    }
+                }
+                assert_eq!(
+                    FilterRuntime::take_pipeline_view_calls_for_test(),
+                    count as usize * 32
                 );
             }
         }

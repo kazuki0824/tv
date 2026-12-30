@@ -4,7 +4,9 @@
 
 use super::bitstream::{nal_to_rbsp, BitReader};
 use crate::packet_pipeline::{PacketPid, ValidatedTsPacket};
-use crate::ts_core::{parse_pes_header_at_boundary, PesHeaderParseStatus, PesHeaderSummary};
+use crate::ts_core::{
+    is_pes_stream_id, parse_pes_header_at_boundary, PesHeaderParseStatus, PesHeaderSummary,
+};
 use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -290,9 +292,7 @@ impl RecordEventState {
                 let prefix = [0, 0, 1];
                 let prefix_len = input.len().min(prefix.len());
                 if input[..prefix_len] != prefix[..prefix_len]
-                    || input
-                        .get(3)
-                        .is_some_and(|id| !looks_like_record_index_pes_stream(*id))
+                    || input.get(3).is_some_and(|id| !is_pes_stream_id(*id))
                 {
                     // 新しいraw ES開始は前のPESと連結しない。
                     self.sc_prefix_carry.clear();
@@ -851,11 +851,6 @@ fn sc_record_event_data(
         pts: pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
         first_mb_in_slice: info.first_mb_in_slice,
     })
-}
-
-fn looks_like_record_index_pes_stream(stream_id: u8) -> bool {
-    // H.222.0 表2-22のPES stream_id範囲。映像・音声以外も共用ヘッダー判定へ渡す。
-    (0xbc..=0xff).contains(&stream_id)
 }
 
 fn find_sc_prefix(bytes: &[u8], annex_b: bool) -> Option<(usize, usize)> {

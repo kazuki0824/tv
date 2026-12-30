@@ -414,27 +414,24 @@ mod fixed_power_retention_probe {
 """
 
 
-def compile_probe(crate, directory, probe, source_path="src/lib.rs"):
-    # 検査中の編集や並行実行を妨げないよう、元の作業ツリーには書き込まない。
-    with tempfile.TemporaryDirectory(prefix="tuner-hal2-issuer-privacy-") as temporary:
-        copied = Path(temporary) / HOST_CI.parent.name
-        shutil.copytree(
-            HOST_CI.parent, copied,
-            ignore=shutil.ignore_patterns("target", "__pycache__"),
-        )
-        source = copied / directory / source_path
-        source.write_bytes(source.read_bytes() + probe.encode())
+def compile_probe(copied, target, crate, directory, probe, source_path="src/lib.rs"):
+    source = copied / directory / source_path
+    original = source.read_bytes()
+    try:
+        source.write_bytes(original + probe.encode())
         result = subprocess.run(
             [
                 "cargo", "check", "-p", f"maleicacid-tuner-hal2-{crate}-host-ci",
                 "--tests", "--locked", "--message-format=json",
-                "--target-dir", str(Path(temporary) / "target"),
+                "--target-dir", str(target),
             ],
             cwd=copied / HOST_CI.name,
             capture_output=True,
             text=True,
             check=False,
         )
+    finally:
+        source.write_bytes(original)
 
     errors = []
     for line in result.stdout.splitlines():
@@ -458,7 +455,17 @@ def private_field_errors(errors):
 
 
 def main():
-    crate = sys.argv[1]
+    # 他のジョブや元の作業ツリーから独立したコピーとtargetを検査内で使う。
+    with tempfile.TemporaryDirectory(prefix="tuner-hal2-issuer-privacy-") as temporary:
+        copied = Path(temporary) / HOST_CI.parent.name
+        shutil.copytree(
+            HOST_CI.parent, copied,
+            ignore=shutil.ignore_patterns("target", "__pycache__"),
+        )
+        check_probes(copied, Path(temporary) / "target", sys.argv[1])
+
+
+def check_probes(copied, target, crate):
     probes = {
         "service-runtime": (
             "service_runtime", SERVICE_PROBE, {
@@ -496,7 +503,7 @@ def main():
         ),
     }
     directory, probe, expected = probes[crate]
-    result, errors = compile_probe(crate, directory, probe)
+    result, errors = compile_probe(copied, target, crate, directory, probe)
 
     actual = private_field_errors(errors)
     # 非公開型の診断は個別フィールドのE0451を代替しない。無関係な診断も許容しない。
@@ -521,7 +528,7 @@ def main():
             + result.stderr
         )
     if crate == "demux":
-        result, errors = compile_probe(crate, directory, RELATION_PROBE, "src/runtime/mod.rs")
+        result, errors = compile_probe(copied, target, crate, directory, RELATION_PROBE, "src/runtime/mod.rs")
         expected_relation = {
             "RecordDvrFilterRelationTxn": {"filters", "generation", "state"},
             "PreparedStreamBoundary": {"reason", "expected_generation", "next_generation", "reset",
@@ -536,7 +543,7 @@ def main():
                 + "\n".join(error.get("rendered") or error["message"] for error in errors)
                 + result.stderr
             )
-        result, errors = compile_probe(crate, directory, DEMUX_CLEANUP_PROBE, "src/runtime/mod.rs")
+        result, errors = compile_probe(copied, target, crate, directory, DEMUX_CLEANUP_PROBE, "src/runtime/mod.rs")
         expected_cleanup = sorted([
             ("E0603", f"struct `{name}` is private")
             for name in ("CommittedDvrQueueCleanup", "CommittedFilterQueueCleanup",
@@ -553,7 +560,7 @@ def main():
                 + result.stderr
             )
     if crate == "service-runtime":
-        result, errors = compile_probe(crate, directory, METHOD_PROBE)
+        result, errors = compile_probe(copied, target, crate, directory, METHOD_PROBE)
         expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "from_close", "new", "new", "new", "new", "register_frontend_with_lnb", "register_verified_lnb", "reserved"]
         actual_methods = sorted(
             match.group(1) for error in errors
@@ -578,7 +585,7 @@ def main():
                 + "\n".join(error.get("rendered") or error["message"] for error in errors)
                 + result.stderr
             )
-        result, errors = compile_probe(crate, directory, ACCESS_PROBE)
+        result, errors = compile_probe(copied, target, crate, directory, ACCESS_PROBE)
         expected_private_access = [
             ("E0616", "field `generation` of struct `object_close_txn::ObjectArtifactCleanupCommand` is private"),
             ("E0616", "field `entries` of struct `object_close_txn::ObjectRuntimeCleanupCommand` is private"),
@@ -604,7 +611,7 @@ def main():
                 + "\n".join(error.get("rendered") or error["message"] for error in errors)
                 + result.stderr
             )
-        result, errors = compile_probe(crate, directory, FIXED_POWER_RETENTION_PROBE)
+        result, errors = compile_probe(copied, target, crate, directory, FIXED_POWER_RETENTION_PROBE)
         expected_retention = [("unused_must_use", "unused `FixedPowerLeaseRetention` that must be used")]
         actual_retention = [
             ((error.get("code") or {}).get("code"), error["message"])

@@ -700,6 +700,7 @@ fn valid_pes_stuffing(bytes: &[u8]) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PesHeaderError {
     StartCodePrefix,
+    InvalidStreamId,
     ZeroLengthNonVideo,
     FixedFlags,
     PacketLength,
@@ -718,6 +719,11 @@ pub(crate) enum PesHeaderParseStatus {
     Complete(PesHeaderSummary),
 }
 
+pub(crate) fn is_pes_stream_id(stream_id: u8) -> bool {
+    // H.222.0 表2-22: 下位の開始符号はES/PS構文であり、PES stream_idではない。
+    (0xbc..=0xff).contains(&stream_id)
+}
+
 pub(crate) fn parse_pes_header_at_boundary(
     bytes: &[u8],
     end_of_packet: bool,
@@ -729,6 +735,9 @@ pub(crate) fn parse_pes_header_at_boundary(
         return PesHeaderParseStatus::Malformed(PesHeaderError::StartCodePrefix);
     }
     let stream_id = bytes[3];
+    if !is_pes_stream_id(stream_id) {
+        return PesHeaderParseStatus::Malformed(PesHeaderError::InvalidStreamId);
+    }
     let packet_length = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
     if packet_length == 0 && !(0xe0..=0xef).contains(&stream_id) {
         return PesHeaderParseStatus::Malformed(PesHeaderError::ZeroLengthNonVideo);

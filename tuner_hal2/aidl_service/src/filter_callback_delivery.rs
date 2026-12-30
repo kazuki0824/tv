@@ -677,9 +677,9 @@ fn fail_before_callback_call(
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
     handle: AidlObjectHandle,
     permit: maleicacid_tuner_hal2_service_runtime::FilterCallbackDeliveryPermit,
-    batch: &mut Vec<FilterEventDeliverySnapshot>,
+    mut batch: Vec<FilterEventDeliverySnapshot>,
     pending: &mut VecDeque<FilterEventDeliverySnapshot>,
-) -> Result<bool, HalError> {
+) -> Result<(), HalError> {
     let begun =
         TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback failure authority")
             .and_then(|service| {
@@ -687,8 +687,9 @@ fn fail_before_callback_call(
                     .fail_filter_callback_before_call(permit)
                     .map_err(finish_rejected_issuer_callback)
             });
-    let begun = match begun {
-        Ok(begun) => begun,
+    let retry = match begun {
+        Ok(true) => Ok(false),
+        Ok(false) => retry_current_callback_batch(context, runtime, handle, &mut batch, pending),
         Err(primary) => {
             // 開始前失敗の精算自体に失敗した場合も、未記録のruntime障害として扱う。
             finish_filter_callback_delivery_failure(
@@ -697,14 +698,14 @@ fn fail_before_callback_call(
                 handle,
                 CallbackDeliveryFailurePhase::RuntimePolicySkip,
                 primary.clone(),
-            )?;
-            return Err(primary);
+            )
+            .and(Err(primary))
         }
     };
-    if begun {
-        Ok(false)
-    } else {
-        retry_current_callback_batch(context, runtime, handle, batch, pending)
+    match retry {
+        Ok(true) => Ok(()),
+        Ok(false) => settle_undelivered_callbacks(context, runtime, batch, None),
+        Err(error) => settle_undelivered_callbacks(context, runtime, batch, Some(error)),
     }
 }
 
@@ -809,23 +810,13 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     HalInternalKind::InvariantViolation,
                     "AIDL service context is not available for filter callback delivery",
                 ));
-                let recorded_error = match fail_before_callback_call(
+                failures.push_result(fail_before_callback_call(
                     None,
                     runtime,
                     handle,
                     permit,
-                    &mut batch,
-                    &mut pending,
-                ) {
-                    Ok(true) => continue,
-                    Ok(false) => None,
-                    Err(error) => Some(error),
-                };
-                failures.push_result(settle_undelivered_callbacks(
-                    None,
-                    runtime,
                     batch,
-                    recorded_error,
+                    &mut pending,
                 ));
                 continue;
             };
@@ -847,23 +838,13 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::CallbackArtifactLookup,
                         primary,
                     ));
-                    let recorded_error = match fail_before_callback_call(
+                    failures.push_result(fail_before_callback_call(
                         Some(&context),
                         runtime,
                         handle,
                         permit,
-                        &mut batch,
-                        &mut pending,
-                    ) {
-                        Ok(true) => continue,
-                        Ok(false) => None,
-                        Err(error) => Some(error),
-                    };
-                    failures.push_result(settle_undelivered_callbacks(
-                        Some(&context),
-                        runtime,
                         batch,
-                        recorded_error,
+                        &mut pending,
                     ));
                     continue;
                 }
@@ -918,23 +899,13 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     CallbackDeliveryFailurePhase::EventConversion,
                     primary,
                 ));
-                let recorded_error = match fail_before_callback_call(
+                failures.push_result(fail_before_callback_call(
                     Some(&context),
                     runtime,
                     handle,
                     permit,
-                    &mut batch,
-                    &mut pending,
-                ) {
-                    Ok(true) => continue,
-                    Ok(false) => None,
-                    Err(error) => Some(error),
-                };
-                failures.push_result(settle_undelivered_callbacks(
-                    Some(&context),
-                    runtime,
                     batch,
-                    recorded_error,
+                    &mut pending,
                 ));
                 continue;
             }
