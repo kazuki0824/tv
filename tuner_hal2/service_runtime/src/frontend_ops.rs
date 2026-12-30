@@ -252,10 +252,43 @@ enum FixedPowerReleaseResultPolicy {
 /// 実際に継続を確定した呼出しだけが精算・解放へ進める非複製票。
 #[must_use]
 pub(crate) struct CommittedScanContinuation {
+    runtime: SharedFrontendRuntime,
     frontend_id: FrontendRuntimeId,
     generation: u64,
     lease: Option<FixedPowerLeaseIdentity>,
     inherited_release: bool,
+}
+
+/// 継続の確定に用いる状態lockと発行元を、別々に指定できない形で保持する。
+pub(crate) struct LockedScanReplacement<'a> {
+    runtime: &'a SharedFrontendRuntime,
+    guard: std::sync::MutexGuard<'a, TunerServiceRuntime>,
+}
+
+impl<'a> LockedScanReplacement<'a> {
+    pub(crate) fn lock(
+        runtime: &'a SharedFrontendRuntime,
+        context: &'static str,
+    ) -> Result<Self, HalError> {
+        Ok(Self {
+            runtime,
+            guard: TunerServiceRuntime::lock_shared(runtime.as_ref(), context)?,
+        })
+    }
+}
+
+impl std::ops::Deref for LockedScanReplacement<'_> {
+    type Target = TunerServiceRuntime;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for LockedScanReplacement<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
 }
 
 // 呼び出しは終端受理・継続確定・物理gate内の開始/解除に限定する。
@@ -787,13 +820,15 @@ impl FrontendTuneScanTxn {
     }
 
     pub(crate) fn complete_locked_scan_continuation(
-        runtime: &mut TunerServiceRuntime,
+        locked: &mut LockedScanReplacement<'_>,
         frontend_id: i32,
         generation: u64,
         scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<CommittedScanContinuation, HalError> {
         // 旧workerの正常回収と置換fenceの照合を完了したscan継続だけがここへ進む。
+        let origin = std::sync::Arc::clone(locked.runtime);
+        let runtime = &mut **locked;
         let previous_generation = runtime
             .query()
             .frontend_runtime(FrontendRuntimeId(frontend_id))?
@@ -820,6 +855,7 @@ impl FrontendTuneScanTxn {
             .is_some_and(|proof| !proof.attempted)
         });
         Ok(CommittedScanContinuation {
+            runtime: origin,
             frontend_id,
             generation,
             lease: runtime.registry().fixed_power_lease_identity(frontend_id),
@@ -828,13 +864,13 @@ impl FrontendTuneScanTxn {
     }
 
     pub(crate) fn release_pending_frontend_fixed_power(
-        runtime: &SharedFrontendRuntime,
         continuation: CommittedScanContinuation,
         preserve_end_failure: bool,
     ) -> Result<(), HalError> {
         if !continuation.inherited_release {
             return Ok(());
         }
+        let runtime = &continuation.runtime;
         let frontend_id = continuation.frontend_id;
         let proof =
             TunerServiceRuntime::lock_shared(runtime.as_ref(), "pending fixed-power release")?
@@ -1103,19 +1139,20 @@ impl FrontendTuneScanTxn {
     pub(crate) fn finish_fixed_power_after_begin(
         preparation: FrontendFixedPowerPreparation,
         result: Result<(), HalError>,
-        committed_continuation: Option<CommittedScanContinuation>,
+        mut committed_continuation: Option<CommittedScanContinuation>,
     ) -> Result<(), HalError> {
-        let FrontendFixedPowerPreparation::Reserved(ReservedFixedPowerBegin {
-            runtime,
-            reservation,
-        }) = preparation
-        else {
-            return result;
-        };
-        // 呼出元から別runtimeを受け取らず、予約を発行したserviceを精算する。
-        let runtime = &runtime;
-        let frontend_id = reservation.frontend_id();
         let cleanup = (|| {
+            let FrontendFixedPowerPreparation::Reserved(ReservedFixedPowerBegin {
+                runtime,
+                reservation,
+            }) = preparation
+            else {
+                // 予約を持たない継続票はその発行元で別に解放する。
+                return Ok(());
+            };
+            // 呼出元から別runtimeを受け取らず、予約を発行したserviceを精算する。
+            let runtime = &runtime;
+            let frontend_id = reservation.frontend_id();
             let mut guard =
                 TunerServiceRuntime::lock_shared(runtime.as_ref(), "finish fixed-power begin")?;
             // 予約が残る間はleaseが解放されず、予約票は一度だけ消費される。
@@ -1124,13 +1161,20 @@ impl FrontendTuneScanTxn {
                 .registry_mut()
                 .settle_fixed_power_begin(reservation)
                 .map_err(|(error, _reservation)| error)?;
-            let committed_continuation_generation = committed_continuation
-                .as_ref()
-                .filter(|commit| {
-                    commit.frontend_id == frontend_id
-                        && commit.lease == guard.registry().fixed_power_lease_identity(frontend_id)
-                })
-                .map(|commit| commit.generation);
+            let matched = committed_continuation.as_ref().is_some_and(|commit| {
+                std::sync::Arc::ptr_eq(&commit.runtime, runtime)
+                    && commit.frontend_id == frontend_id
+                    && commit.lease == guard.registry().fixed_power_lease_identity(frontend_id)
+            });
+            // 別の予約を精算する場合、その結果を継続元のEND失敗として扱わない。
+            let begin_failed = result.is_err() && (matched || committed_continuation.is_none());
+            let committed_continuation_generation = if matched {
+                committed_continuation
+                    .take()
+                    .map(|commit| commit.generation)
+            } else {
+                None
+            };
             let current_generation = guard.query().frontend_runtime_generation(frontend_id)?;
             let evidence = guard
                 .registry()
@@ -1152,7 +1196,7 @@ impl FrontendTuneScanTxn {
             }
             if let Some(proof) = evidence {
                 if !proof.attempted {
-                    let policy = if result.is_err()
+                    let policy = if begin_failed
                         && committed_continuation_generation == Some(proof.generation)
                     {
                         FixedPowerReleaseResultPolicy::EndAcceptanceFailed
@@ -1165,7 +1209,7 @@ impl FrontendTuneScanTxn {
                 }
                 return Ok(());
             }
-            if result.is_err() && committed_continuation_generation.is_none() {
+            if begin_failed && committed_continuation_generation.is_none() {
                 if let Some(lease) = lease {
                     return Self::release_fixed_power(
                         runtime,
@@ -1179,6 +1223,22 @@ impl FrontendTuneScanTxn {
             }
             Ok(())
         })();
+        // 組み合わせが異なるときも、継続票は失わず元のruntime/Frontendへ戻す。
+        // 一方の状態lockを解放した後に他方へ進み、二つのservice lockを同時取得しない。
+        let cleanup = if let Some(continuation) = committed_continuation {
+            let continuation_cleanup =
+                Self::release_pending_frontend_fixed_power(continuation, result.is_err());
+            match (cleanup, continuation_cleanup) {
+                (Ok(()), result) | (result, Ok(())) => result,
+                (Err(primary), Err(secondary)) => Err(compose_primary_cleanup_failure(
+                    "fixed-power begin settlement and scan continuation cleanup failed",
+                    primary,
+                    secondary,
+                )),
+            }
+        } else {
+            cleanup
+        };
         match (result, cleanup) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -2204,7 +2264,7 @@ mod fixed_power_begin_tests {
         }
     }
 
-    const _: fn(&SharedFrontendRuntime, CommittedScanContinuation, bool) -> Result<(), HalError> =
+    const _: fn(CommittedScanContinuation, bool) -> Result<(), HalError> =
         FrontendTuneScanTxn::release_pending_frontend_fixed_power;
     const _: fn(
         FrontendFixedPowerPreparation,
@@ -2452,116 +2512,260 @@ mod fixed_power_begin_tests {
         }
     }
 
-    #[test]
-    fn committed_scan_continuation_preserves_acceptance_and_reservation_errors() {
-        let profile = LnbRegistryProfile::Px4Device15VOnly;
-        let frontend_id = FrontendRuntimeId(1);
-        let lnb_id = LnbRuntimeId(10001);
-        let primary = HalError::Unsupported("injected END acceptance failure");
-        let commit_continuation = |service: &mut TunerServiceRuntime| {
-            let tune_request = isdbs_tune_request();
-            let scan_request = (FrontendScanMode::Auto, tune_request.clone());
-            let mut txn = service.frontend_txn();
-            let locked_generation = txn
-                .prepare_frontend_worker_replacement_generation(frontend_id.0)
-                .unwrap();
-            txn.fence_frontend_worker_replacement_generation(frontend_id.0, locked_generation)
-                .unwrap();
-            txn.begin_frontend_scan_session(
-                frontend_id.0,
-                locked_generation,
-                scan_request.clone(),
-                vec![tune_request.clone()],
-            )
+    fn commit_continuation_for_test(
+        runtime: &SharedFrontendRuntime,
+        frontend_id: FrontendRuntimeId,
+    ) -> CommittedScanContinuation {
+        let mut service = LockedScanReplacement::lock(runtime, "test continuation").unwrap();
+        let tune_request = isdbs_tune_request();
+        let scan_request = (FrontendScanMode::Auto, tune_request.clone());
+        let mut txn = service.frontend_txn();
+        let locked_generation = txn
+            .prepare_frontend_worker_replacement_generation(frontend_id.0)
             .unwrap();
-            txn.mark_frontend_scan_session_locked_reported(frontend_id.0, locked_generation)
-                .unwrap();
-            let continuation_generation = txn
-                .prepare_frontend_worker_replacement_generation(frontend_id.0)
-                .unwrap();
-            txn.fence_frontend_worker_replacement_generation(
-                frontend_id.0,
-                continuation_generation,
-            )
+        txn.fence_frontend_worker_replacement_generation(frontend_id.0, locked_generation)
             .unwrap();
-            let continuation = FrontendTuneScanTxn::complete_locked_scan_continuation(
-                service,
-                frontend_id.0,
-                continuation_generation,
-                scan_request,
-                vec![tune_request],
-            )
-            .unwrap();
-            let proof = service
-                .registry()
-                .fixed_power_release_evidence(frontend_id)
-                .unwrap();
-            assert_eq!(proof.generation, continuation_generation);
-            assert_eq!(Some(&proof.lease), continuation.lease.as_ref());
-            assert!(proof.continuation);
-            assert!(!proof.attempted);
-            assert!(continuation.inherited_release);
-            continuation
-        };
-        for public_voltage in [false, true] {
-            let (mut service, _) = fixed_power_reentry_fixture(profile, false);
-            let registry = service.registry_mut_for_test();
-            if public_voltage {
-                let voltage = registry
-                    .prepare_public_lnb_voltage_apply(
-                        lnb_id,
-                        LnbElectricalState {
-                            voltage: LnbVoltage::Voltage15V,
-                            ..LnbElectricalState::safe()
-                        },
-                    )
-                    .unwrap();
-                registry
-                    .finish_lnb_state_apply(lnb_id, voltage, LnbBackendApplyOutcome::Applied)
-                    .unwrap();
-            }
-            let reservation = registry.reserve_fixed_power_begin(frontend_id).unwrap();
-            let continuation = commit_continuation(&mut service);
-            let runtime = std::sync::Arc::new(std::sync::Mutex::new(service));
-            let error = FrontendTuneScanTxn::finish_fixed_power_after_begin(
-                FrontendFixedPowerPreparation::reserved(&runtime, reservation),
-                Err(primary.clone()),
-                Some(continuation),
-            )
-            .unwrap_err();
-            assert_eq!(error.primary_error(), &primary);
-            assert_eq!(error.cleanup_error().is_some(), !public_voltage);
-            let guard = runtime.lock().unwrap();
-            assert_eq!(
-                guard.registry().frontend_fixed_power_lnb(frontend_id),
-                (!public_voltage).then_some(lnb_id)
-            );
-        }
-
-        // 違うserviceの継続票は発行元の開始予約に影響しない。
-        let (mut issuer, _) = fixed_power_reentry_fixture(profile, false);
-        let reservation = issuer
-            .registry_mut()
-            .reserve_fixed_power_begin(frontend_id)
-            .unwrap();
-        let issuer = std::sync::Arc::new(std::sync::Mutex::new(issuer));
-        let (mut receiver, _) = fixed_power_reentry_fixture(profile, false);
-        let continuation = commit_continuation(&mut receiver);
-        FrontendTuneScanTxn::finish_fixed_power_after_begin(
-            FrontendFixedPowerPreparation::reserved(&issuer, reservation),
-            Ok(()),
-            Some(continuation),
+        txn.begin_frontend_scan_session(
+            frontend_id.0,
+            locked_generation,
+            scan_request.clone(),
+            vec![tune_request.clone()],
         )
         .unwrap();
-        assert!(!issuer
-            .lock()
-            .unwrap()
+        txn.mark_frontend_scan_session_locked_reported(frontend_id.0, locked_generation)
+            .unwrap();
+        let continuation_generation = txn
+            .prepare_frontend_worker_replacement_generation(frontend_id.0)
+            .unwrap();
+        txn.fence_frontend_worker_replacement_generation(frontend_id.0, continuation_generation)
+            .unwrap();
+        let continuation = FrontendTuneScanTxn::complete_locked_scan_continuation(
+            &mut service,
+            frontend_id.0,
+            continuation_generation,
+            scan_request,
+            vec![tune_request],
+        )
+        .unwrap();
+        let proof = service
             .registry()
-            .fixed_power_begin_pending(frontend_id));
-        assert_eq!(
-            receiver.registry().frontend_fixed_power_lnb(frontend_id),
-            Some(lnb_id)
-        );
+            .fixed_power_release_evidence(frontend_id)
+            .unwrap();
+        assert_eq!(proof.generation, continuation_generation);
+        assert_eq!(Some(&proof.lease), continuation.lease.as_ref());
+        assert!(proof.continuation);
+        assert!(!proof.attempted);
+        assert!(continuation.inherited_release);
+        continuation
+    }
+
+    #[test]
+    fn committed_scan_continuation_preserves_acceptance_and_reservation_errors() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Pairing {
+            SameReservation,
+            NoReservation,
+            OtherServiceReservation,
+            OtherServiceWithoutReservation,
+            SharedRailPeer,
+            IndependentRailPeer,
+        }
+
+        let frontend = FrontendRuntimeId(1);
+        let lnb = LnbRuntimeId(10001);
+        let peer = FrontendRuntimeId(2);
+        let peer_lnb = LnbRuntimeId(10002);
+        let primary = HalError::Unsupported("injected END acceptance failure");
+        let target = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        let confirm_fixed = |service: &mut TunerServiceRuntime, frontend, lnb| {
+            let registry = service.registry_mut_for_test();
+            registry
+                .retain_frontend_fixed_power_lease(frontend, lnb)
+                .unwrap();
+            let on = registry.prepare_lnb_state_apply(lnb, target).unwrap();
+            registry
+                .finish_lnb_state_apply(lnb, on, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+        };
+
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            for public_voltage in [false, true] {
+                for delivered_failed in [false, true] {
+                    for pairing in [
+                        Pairing::SameReservation,
+                        Pairing::NoReservation,
+                        Pairing::OtherServiceReservation,
+                        Pairing::OtherServiceWithoutReservation,
+                        Pairing::SharedRailPeer,
+                        Pairing::IndependentRailPeer,
+                    ] {
+                        let (mut service, _) = match pairing {
+                            Pairing::IndependentRailPeer => {
+                                let mut service = power_profile_pair_runtime_on_device(
+                                    profile,
+                                    "/dev/null",
+                                    "/dev/zero",
+                                    "other-lnb",
+                                );
+                                let object = open_frontend(&mut service, frontend);
+                                confirm_fixed(&mut service, frontend, lnb);
+                                (service, object)
+                            }
+                            _ => fixed_power_reentry_fixture(
+                                profile,
+                                matches!(pairing, Pairing::SharedRailPeer),
+                            ),
+                        };
+                        if public_voltage {
+                            let registry = service.registry_mut_for_test();
+                            let voltage = registry
+                                .prepare_public_lnb_voltage_apply(lnb, target)
+                                .unwrap();
+                            registry
+                                .finish_lnb_state_apply(
+                                    lnb,
+                                    voltage,
+                                    LnbBackendApplyOutcome::Applied,
+                                )
+                                .unwrap();
+                        }
+                        if matches!(
+                            pairing,
+                            Pairing::SharedRailPeer | Pairing::IndependentRailPeer
+                        ) {
+                            confirm_fixed(&mut service, peer, peer_lnb);
+                        }
+                        let runtime = Arc::new(Mutex::new(service));
+                        let other = if matches!(
+                            pairing,
+                            Pairing::OtherServiceReservation
+                                | Pairing::OtherServiceWithoutReservation
+                        ) {
+                            let (other, _) = fixed_power_reentry_fixture(profile, false);
+                            Arc::new(Mutex::new(other))
+                        } else {
+                            Arc::clone(&runtime)
+                        };
+                        let reservation_frontend = if matches!(
+                            pairing,
+                            Pairing::SharedRailPeer | Pairing::IndependentRailPeer
+                        ) {
+                            peer
+                        } else {
+                            frontend
+                        };
+                        let preparation = if matches!(
+                            pairing,
+                            Pairing::NoReservation | Pairing::OtherServiceWithoutReservation
+                        ) {
+                            None
+                        } else {
+                            let reservation = other
+                                .lock()
+                                .unwrap()
+                                .registry_mut()
+                                .reserve_fixed_power_begin(reservation_frontend)
+                                .unwrap();
+                            Some(FrontendFixedPowerPreparation::reserved(&other, reservation))
+                        };
+                        let continuation = commit_continuation_for_test(&runtime, frontend);
+                        let delivered = if delivered_failed {
+                            Err(primary.clone())
+                        } else {
+                            Ok(())
+                        };
+
+                        // 予約なしの入口は呼出元からruntimeを指定できない。予約ありも
+                        // Bだけを精算してAの継続票を消失させず、発行元Aで回収を一度行う。
+                        let result = if let Some(preparation) = preparation {
+                            FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                                preparation,
+                                delivered,
+                                Some(continuation),
+                            )
+                        } else if delivered_failed {
+                            FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                                FrontendFixedPowerPreparation::NotRequired,
+                                delivered,
+                                Some(continuation),
+                            )
+                        } else {
+                            FrontendTuneScanTxn::release_pending_frontend_fixed_power(
+                                continuation,
+                                false,
+                            )
+                        };
+                        let logical = public_voltage || matches!(pairing, Pairing::SharedRailPeer);
+                        if delivered_failed {
+                            let error = result.unwrap_err();
+                            assert_eq!(error.primary_error(), &primary, "{pairing:?}");
+                            assert_eq!(error.cleanup_error().is_some(), !logical, "{pairing:?}");
+                        } else {
+                            assert!(result.is_ok(), "{pairing:?}");
+                        }
+                        {
+                            let guard = runtime.lock().unwrap();
+                            assert!(!guard.registry().fixed_power_begin_pending(frontend));
+                            assert_eq!(
+                                guard.registry().frontend_fixed_power_lnb(frontend),
+                                (!logical).then_some(lnb),
+                                "{pairing:?}"
+                            );
+                            if !logical {
+                                assert!(
+                                    guard
+                                        .registry()
+                                        .fixed_power_release_evidence(frontend)
+                                        .unwrap()
+                                        .attempted
+                                );
+                                assert_eq!(guard.registry().lnb_committed_rail_voltage(lnb), None);
+                            } else {
+                                assert_eq!(
+                                    guard.registry().lnb_committed_rail_voltage(lnb),
+                                    Some(LnbVoltage::Voltage15V)
+                                );
+                            }
+                        }
+                        if !matches!(pairing, Pairing::SameReservation | Pairing::NoReservation) {
+                            let guard = other.lock().unwrap();
+                            assert!(!guard
+                                .registry()
+                                .fixed_power_begin_pending(reservation_frontend));
+                            assert_eq!(
+                                guard
+                                    .registry()
+                                    .frontend_fixed_power_lnb(reservation_frontend),
+                                Some(if reservation_frontend == peer {
+                                    peer_lnb
+                                } else {
+                                    lnb
+                                })
+                            );
+                            assert_eq!(
+                                guard.registry().lnb_committed_rail_voltage(
+                                    if reservation_frontend == peer {
+                                        peer_lnb
+                                    } else {
+                                        lnb
+                                    }
+                                ),
+                                Some(LnbVoltage::Voltage15V)
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -6544,7 +6544,7 @@ fn finish_committed_scan_replacement(
                 return Err(error);
             }
         }
-        let mut guard = lock_runtime(
+        let mut guard = crate::frontend_ops::LockedScanReplacement::lock(
             runtime,
             "service runtime lock poisoned while completing scan replacement",
         )?;
@@ -6601,33 +6601,37 @@ fn finish_committed_scan_replacement(
                 transition.scan_request,
                 transition.candidates,
             )?;
-            if let Some(reservation) = reservation.take() {
+            let reservation_result = reservation.take().map_or(Ok(()), |reservation| {
                 reaper
                     .release_replacement_reservation(reservation)
                     .map_err(|error| {
                         guard.mark_service_critical();
                         error
-                    })?;
-            }
+                    })
+            });
             drop(guard);
-            #[cfg(test)]
-            if let Some((ready, proceed)) =
-                SCAN_CONTINUATION_BEFORE_END.with(|barrier| barrier.borrow_mut().take())
-            {
-                ready.send(()).unwrap();
-                proceed.recv_timeout(Duration::from_secs(2)).unwrap();
-            }
-            // 継続ENDは新しい物理探索の終端ではない。旧workerの解放未試行の
-            // 証跡を引き継ぐ。試行済みの記録も保持し、失敗したOFFを再試行しない。
-            let delivered = FrontendTuneScanTxn::accept_operation_event(
-                runtime,
-                frontend_id,
-                generation,
-                FrontendOperationEvent::ScanContinuationEnd {
-                    notifier: transition.scan_notifier,
-                },
-            )
-            .map(|_| ());
+            // 予約精算失敗でも発行済み継続票を捨てない。既存の後片付け義務・世代の
+            // 照合に従って解放可能な給電だけを回収し、END通知は行わず元の失敗を返す。
+            let delivered = reservation_result.and_then(|()| {
+                #[cfg(test)]
+                if let Some((ready, proceed)) =
+                    SCAN_CONTINUATION_BEFORE_END.with(|barrier| barrier.borrow_mut().take())
+                {
+                    ready.send(()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                // 継続ENDは新しい物理探索の終端ではない。旧workerの解放未試行の
+                // 証跡を引き継ぐ。試行済みの記録も保持し、失敗したOFFを再試行しない。
+                FrontendTuneScanTxn::accept_operation_event(
+                    runtime,
+                    frontend_id,
+                    generation,
+                    FrontendOperationEvent::ScanContinuationEnd {
+                        notifier: transition.scan_notifier,
+                    },
+                )
+                .map(|_| ())
+            });
             return match fixed_power.take() {
                 Some(preparation) => FrontendTuneScanTxn::finish_fixed_power_after_begin(
                     preparation,
@@ -6636,7 +6640,6 @@ fn finish_committed_scan_replacement(
                 ),
                 None => {
                     let cleanup = FrontendTuneScanTxn::release_pending_frontend_fixed_power(
-                        runtime,
                         continuation,
                         delivered.is_err(),
                     );
