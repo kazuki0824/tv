@@ -228,6 +228,7 @@ rust_defaults {
         "service_runtime/src/root_object_ops.rs",
         "service_runtime/src/root_method_txn.rs",
         "service_runtime/src/registry.rs",
+        "service_runtime/src/registry/frontend_lnb_relation.rs",
         "service_runtime/src/diagnostics.rs",
         "service_runtime/src/cleanup_execution.rs",
         "service_runtime/src/command_dispatch.rs",
@@ -610,6 +611,7 @@ rust_test {
         "service_runtime/src/root_object_ops.rs",
         "service_runtime/src/root_method_txn.rs",
         "service_runtime/src/registry.rs",
+        "service_runtime/src/registry/frontend_lnb_relation.rs",
         "service_runtime/src/diagnostics.rs",
         "service_runtime/src/cleanup_execution.rs",
         "service_runtime/src/command_dispatch.rs",
@@ -679,6 +681,7 @@ rust_test {
         "service_runtime/src/diagnostics.rs",
         "service_runtime/src/playback_consume_txn.rs",
         "service_runtime/src/registry.rs",
+        "service_runtime/src/registry/frontend_lnb_relation.rs",
     ],
     edition: "2021",
     rustlibs: [
