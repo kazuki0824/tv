@@ -149,7 +149,7 @@ impl FrontendRegistryEntry {
                 Some(profile @ LnbRegistryProfile::Px4Device15VOnly),
                 FrontendBackendKind::Px4CharDevice,
                 Some(key),
-            ) if key.backend == self.backend => Ok(Some((profile, key))),
+            ) if key.backend() == self.backend => Ok(Some((profile, key))),
             (
                 FrontendSystem::IsdbS,
                 SatellitePowerTopology::ExternalOrShared,
@@ -1642,7 +1642,11 @@ impl RuntimeRegistry {
                 id: entry.owner_frontend_id,
             },
         )?;
-        let physical_key = LnbPhysicalRailKey::new(owner.backend, physical_path);
+        let physical_key = LnbPhysicalRailKey::new(owner.backend, physical_path).ok_or(
+            RegistryCommitError::InvalidFrontendLnbProfile {
+                id: entry.owner_frontend_id,
+            },
+        )?;
         if !self.lnb_probe_is_compatible(
             owner.backend,
             &owner.device_path,

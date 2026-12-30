@@ -396,18 +396,30 @@ pub enum FrontendBackendKind {
 }
 
 /// 起動時に取得した物理基板の識別子。表示名ではなく機器種別と非損失パスで照合する。
+/// 空の物理パスは構築できない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_common::{FrontendBackendKind, LnbPhysicalRailKey};
+/// let _ = LnbPhysicalRailKey { backend: FrontendBackendKind::LinuxDvb, physical_device_identity: std::path::PathBuf::new() };
+/// ```
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LnbPhysicalRailKey {
-    pub backend: FrontendBackendKind,
-    pub physical_device_identity: PathBuf,
+    backend: FrontendBackendKind,
+    physical_device_identity: PathBuf,
 }
 
 impl LnbPhysicalRailKey {
-    pub fn new(backend: FrontendBackendKind, physical_device_identity: PathBuf) -> Self {
-        Self {
+    pub fn new(backend: FrontendBackendKind, physical_device_identity: PathBuf) -> Option<Self> {
+        if physical_device_identity.as_os_str().is_empty() {
+            return None;
+        }
+        Some(Self {
             backend,
             physical_device_identity,
-        }
+        })
+    }
+
+    pub fn backend(&self) -> FrontendBackendKind {
+        self.backend
     }
 }
 

@@ -1307,6 +1307,7 @@ mod tests {
             maleicacid_tuner_hal2_common::FrontendBackendKind::LinuxDvb,
             path.into(),
         )
+        .unwrap()
     }
 
     const LNB_1: LnbRuntimeId = LnbRuntimeId(1);

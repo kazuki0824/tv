@@ -524,6 +524,7 @@ mod tests {
             )
             .then(|| {
                 maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(backend, path_name.into())
+                    .unwrap()
             }),
             lnb_profile,
             satellite_power_topology: match (system, lnb_profile) {
@@ -1718,10 +1719,8 @@ mod tests {
         else {
             panic!("available probe required");
         };
-        *lnb_physical_key = Some(maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(
-            *backend,
-            key.into(),
-        ));
+        *lnb_physical_key =
+            maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(*backend, key.into());
         probe
     }
 
@@ -1917,20 +1916,42 @@ mod tests {
                         );
                     }
                     // 給電トポロジが未確認なら、satellite frontendを公開しない。
-                    for probe in &mut probes {
-                        if let FrontendProbeOutcome::Available {
-                            lnb_physical_key, ..
-                        } = probe
-                        {
-                            *lnb_physical_key = None;
+                    // 空のパスからも識別子は生成されず、既存の識別子なしの経路で拒否する。
+                    let valid_probes = probes.clone();
+                    for key in [
+                        None,
+                        maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(
+                            backend,
+                            PathBuf::new(),
+                        ),
+                    ] {
+                        assert!(key.is_none());
+                        for probe in &mut probes {
+                            if let FrontendProbeOutcome::Available {
+                                lnb_physical_key, ..
+                            } = probe
+                            {
+                                *lnb_physical_key = key.clone();
+                            }
                         }
+                        service = TunerServiceRuntime::new();
+                        assert_eq!(
+                            service.boot_from_probe_results(probes.clone()),
+                            ServiceBootOutcome::Degraded
+                        );
+                        assert!(service.query().frontend_ids().is_empty());
+                        assert!(service.query().lnb_ids().is_empty());
+                        assert_eq!(service.diagnostics().len(), 2);
+                        // 不適合候補は採番を消費せず、正しい再登録で欠番を作らない。
+                        service = TunerServiceRuntime::new();
+                        assert_eq!(
+                            service.boot_from_probe_results(
+                                probes.iter().cloned().chain(valid_probes.clone())
+                            ),
+                            ServiceBootOutcome::Degraded
+                        );
+                        assert_eq!(service.query().lnb_ids(), [0, 1]);
                     }
-                    service = TunerServiceRuntime::new();
-                    assert_eq!(
-                        service.boot_from_probe_results(probes),
-                        ServiceBootOutcome::Degraded
-                    );
-                    assert!(service.query().frontend_ids().is_empty());
                 }
             }
         }
@@ -2157,10 +2178,8 @@ mod tests {
                     unreachable!()
                 };
                 let wrong_backend = backends[1 - ixs[1]];
-                *lnb_physical_key = Some(LnbPhysicalRailKey::new(
-                    wrong_backend,
-                    physical_paths[0].clone(),
-                ));
+                *lnb_physical_key =
+                    LnbPhysicalRailKey::new(wrong_backend, physical_paths[0].clone());
                 let mut service = TunerServiceRuntime::new();
                 assert_eq!(
                     service.boot_from_probe_results(probes.clone()),
@@ -2493,12 +2512,11 @@ mod tests {
                                         } + if same_group || i == 0 { 1 } else { 2 };
                                     if lnb_physical_key.is_some() {
                                         // 同一backend内ではレールを共有させ、groupの条件だけを比較する。
-                                        *lnb_physical_key = Some(
+                                        *lnb_physical_key =
                                             maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(
                                                 backend,
                                                 "rail".into(),
-                                            ),
-                                        );
+                                            );
                                     }
                                     probe
                                 });
@@ -2619,7 +2637,7 @@ mod tests {
             ),
         ] {
             let key = |path: &str| {
-                maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(backend, path.into())
+                maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(backend, path.into()).unwrap()
             };
             let mut service = TunerServiceRuntime::new();
             assert_eq!(

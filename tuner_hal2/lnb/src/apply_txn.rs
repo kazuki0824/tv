@@ -533,6 +533,7 @@ mod tests {
                     maleicacid_tuner_hal2_common::FrontendBackendKind::LinuxDvb,
                     "rail".into()
                 )
+                .unwrap()
             ));
             let rail_ticket = rail.prepare_state_apply(id, target, true).unwrap();
             let LnbCompletionFailure::Rejected {

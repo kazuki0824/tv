@@ -124,7 +124,7 @@ fn lnb_board_key(
         LnbRegistryProfile::EarthPt1FixedLnb => FrontendBackendKind::LinuxDvb,
         LnbRegistryProfile::NoPower => return None,
     };
-    Some(LnbPhysicalRailKey::new(backend, identity.to_path_buf()))
+    LnbPhysicalRailKey::new(backend, identity.to_path_buf())
 }
 
 fn probe_satellite_power_topology(
@@ -1250,6 +1250,7 @@ mod tests {
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
             assert_ne!(lnb_board_key(profile, &a), lnb_board_key(profile, &b));
+            assert!(lnb_board_key(profile, std::path::Path::new("")).is_none());
         }
         assert!(lnb_board_key(LnbRegistryProfile::NoPower, &a).is_none());
     }
