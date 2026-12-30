@@ -7,11 +7,6 @@ publish = false
 [lib]
 path = "../../service_runtime/src/packet_path_host_tests.rs"
 
-# 独立試験のcrate rootはserviceのboot moduleを読み込まない。
-[features]
-default = ["packet-path-test-only"]
-packet-path-test-only = []
-
 [dependencies]
 maleicacid_tuner_hal2_common = { package = "maleicacid-tuner-hal2-common-host-ci", path = "../common" }
 maleicacid_tuner_hal2_demux = { package = "maleicacid-tuner-hal2-demux-host-ci", path = "../demux" }

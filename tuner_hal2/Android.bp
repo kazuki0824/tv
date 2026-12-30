@@ -673,7 +673,7 @@ rust_test {
     vendor: true,
     crate_name: "maleicacid_tuner_hal2_packet_path_test",
     crate_root: "service_runtime/src/packet_path_host_tests.rs",
-    features: ["packet-path-test-only"],
+    cfgs: ["packet_path_test_only"],
     srcs: [
         "service_runtime/src/packet_path_host_tests.rs",
         "service_runtime/src/frontend_ops/fixed_power_release_update.rs",

@@ -1085,6 +1085,17 @@ pub enum ObjectDropLeakQuarantineStart {
     Prepared(ObjectDropLeakQuarantinePlan),
 }
 
+#[cfg(test)]
+impl ObjectDropLeakQuarantineStart {
+    #[track_caller]
+    pub(crate) fn expect_prepared(self) -> ObjectDropLeakQuarantinePlan {
+        match self {
+            Self::Prepared(plan) => plan,
+            Self::ExistingCleanup => panic!("quarantine plan was not prepared"),
+        }
+    }
+}
+
 #[must_use]
 #[derive(Debug, Eq, PartialEq)]
 pub struct ObjectDropLeakQuarantinePlan {
@@ -3233,14 +3244,13 @@ mod tests {
             )),
         );
         assert!(result.is_err());
-        let ObjectDropLeakQuarantineStart::Prepared(_plan) = quarantine_object_drop_leak_use_case(
+        let _plan = quarantine_object_drop_leak_use_case(
             &mut runtime,
             AidlObjectId(30),
             AidlObjectGeneration(1),
         )
-        .expect("先行cleanup実行権限解放後は隔離できる") else {
-            panic!("quarantine plan was not prepared");
-        };
+        .expect("先行cleanup実行権限解放後は隔離できる")
+        .expect_prepared();
         assert_eq!(
             runtime
                 .object_table()
@@ -3380,11 +3390,9 @@ mod tests {
             })
             .unwrap();
         let (object_id, generation) = (demux.object_id(), demux.generation());
-        let ObjectDropLeakQuarantineStart::Prepared(_plan) =
-            quarantine_object_drop_leak_use_case(&mut runtime, object_id, generation).unwrap()
-        else {
-            panic!("quarantine plan was not prepared");
-        };
+        let _plan = quarantine_object_drop_leak_use_case(&mut runtime, object_id, generation)
+            .unwrap()
+            .expect_prepared();
         let disposition = |runtime: &TunerServiceRuntime| {
             aidl_object_cleanup_disposition(runtime, object_id, generation, AidlObjectKind::Demux)
                 .unwrap()
@@ -3992,16 +4000,13 @@ mod frontend_root_reopen_tests {
                     .unwrap();
             }
             let (command, completion) = if drop_leak {
-                let ObjectDropLeakQuarantineStart::Prepared(mut plan) =
-                    quarantine_object_drop_leak_use_case(
-                        &mut a,
-                        object.object_id(),
-                        object.generation(),
-                    )
-                    .unwrap()
-                else {
-                    panic!("quarantine plan was not prepared");
-                };
+                let mut plan = quarantine_object_drop_leak_use_case(
+                    &mut a,
+                    object.object_id(),
+                    object.generation(),
+                )
+                .unwrap()
+                .expect_prepared();
                 (plan.artifact_cleanup_commands.pop().unwrap(), None)
             } else {
                 let mut attempt = lnb_close_plan(&mut a, &object)
@@ -4074,16 +4079,13 @@ mod frontend_root_reopen_tests {
             assert_eq!(object.generation(), peer.generation());
             let id = a.registry().demux_ids()[0];
             let (fence, entries, kind, completion) = if drop_leak {
-                let ObjectDropLeakQuarantineStart::Prepared(plan) =
-                    quarantine_object_drop_leak_use_case(
-                        &mut a,
-                        object.object_id(),
-                        object.generation(),
-                    )
-                    .unwrap()
-                else {
-                    panic!("quarantine plan was not prepared");
-                };
+                let plan = quarantine_object_drop_leak_use_case(
+                    &mut a,
+                    object.object_id(),
+                    object.generation(),
+                )
+                .unwrap()
+                .expect_prepared();
                 (
                     ObjectCleanupExecutionFence {
                         owner: plan.owner,
@@ -4359,16 +4361,13 @@ mod frontend_root_reopen_tests {
                     let peer = open_lnb(&mut runtime, 10002);
                     let root = if frontend_root { &frontend } else { &lnb };
                     let command = if drop_leak {
-                        let ObjectDropLeakQuarantineStart::Prepared(plan) =
-                            quarantine_object_drop_leak_use_case(
-                                &mut runtime,
-                                root.object_id(),
-                                root.generation(),
-                            )
-                            .unwrap()
-                        else {
-                            panic!("quarantine plan was not prepared");
-                        };
+                        let plan = quarantine_object_drop_leak_use_case(
+                            &mut runtime,
+                            root.object_id(),
+                            root.generation(),
+                        )
+                        .unwrap()
+                        .expect_prepared();
                         // 同じ隔離義務から新しい指示を再発行しない。
                         assert!(quarantine_object_drop_leak_use_case(
                             &mut runtime,
@@ -4932,16 +4931,13 @@ mod frontend_root_reopen_tests {
                     assert_eq!(pending[0].requested_at, requested_at);
                 };
                 if matches!(order, Order::FrontendDrop) {
-                    let ObjectDropLeakQuarantineStart::Prepared(plan) =
-                        quarantine_object_drop_leak_use_case(
-                            &mut runtime.lock().unwrap(),
-                            frontend.object_id(),
-                            frontend.generation(),
-                        )
-                        .unwrap()
-                    else {
-                        panic!("quarantine plan was not prepared");
-                    };
+                    let plan = quarantine_object_drop_leak_use_case(
+                        &mut runtime.lock().unwrap(),
+                        frontend.object_id(),
+                        frontend.generation(),
+                    )
+                    .unwrap()
+                    .expect_prepared();
                     assert!(plan.domain_cleanup_command.is_some());
                     assert_recovery_owner();
                     let report = plan.execute_terminalization_report_with_executor(
@@ -5050,16 +5046,13 @@ mod frontend_root_reopen_tests {
                 .registry_mut_for_test()
                 .retain_frontend_fixed_power_lease(FrontendRuntimeId(2), peer)
                 .unwrap();
-            let ObjectDropLeakQuarantineStart::Prepared(mut plan) =
-                quarantine_object_drop_leak_use_case(
-                    &mut service,
-                    frontend.object_id(),
-                    frontend.generation(),
-                )
-                .unwrap()
-            else {
-                panic!("quarantine plan was not prepared");
-            };
+            let mut plan = quarantine_object_drop_leak_use_case(
+                &mut service,
+                frontend.object_id(),
+                frontend.generation(),
+            )
+            .unwrap()
+            .expect_prepared();
             assert!(plan.domain_cleanup_command.is_some());
             assert_eq!(
                 service
@@ -5358,14 +5351,13 @@ mod frontend_root_reopen_tests {
         runtime: &Arc<std::sync::Mutex<TunerServiceRuntime>>,
         object: &RuntimeObjectEntry,
     ) {
-        let ObjectDropLeakQuarantineStart::Prepared(plan) = quarantine_object_drop_leak_use_case(
+        let plan = quarantine_object_drop_leak_use_case(
             &mut runtime.lock().unwrap(),
             object.object_id(),
             object.generation(),
         )
-        .unwrap() else {
-            panic!("quarantine plan was not prepared");
-        };
+        .unwrap()
+        .expect_prepared();
         let report = plan.execute_terminalization_report_with_executor(
             &mut DropLeakTestExecutor(Arc::clone(runtime)),
             &mut DropLeakTestExecutor(Arc::clone(runtime)),
@@ -5597,16 +5589,13 @@ mod frontend_root_reopen_tests {
                 first.generation(),
                 ObjectDomainCleanupKind::FrontendQuarantine,
             );
-            let ObjectDropLeakQuarantineStart::Prepared(plan) =
-                quarantine_object_drop_leak_use_case(
-                    &mut guard,
-                    first.object_id(),
-                    first.generation(),
-                )
-                .unwrap()
-            else {
-                panic!("quarantine plan was not prepared");
-            };
+            let plan = quarantine_object_drop_leak_use_case(
+                &mut guard,
+                first.object_id(),
+                first.generation(),
+            )
+            .unwrap()
+            .expect_prepared();
             rejects(
                 &guard,
                 AidlObjectKind::Frontend,
@@ -5735,16 +5724,13 @@ mod frontend_root_reopen_tests {
                         .lnb_control_txn()
                         .prepare_voltage(lnb_id.0, LnbVoltageRequest::Voltage15V)
                         .unwrap();
-                    let ObjectDropLeakQuarantineStart::Prepared(plan) =
-                        quarantine_object_drop_leak_use_case(
-                            &mut guard,
-                            object.object_id(),
-                            object.generation(),
-                        )
-                        .unwrap()
-                    else {
-                        panic!("quarantine plan was not prepared");
-                    };
+                    let plan = quarantine_object_drop_leak_use_case(
+                        &mut guard,
+                        object.object_id(),
+                        object.generation(),
+                    )
+                    .unwrap()
+                    .expect_prepared();
                     for invalid in [
                         command(
                             guard.object_table(),
@@ -7692,16 +7678,13 @@ mod frontend_root_reopen_tests {
                     ObjectDomainCleanupKind::FrontendQuarantine
                         | ObjectDomainCleanupKind::LnbDropLeakRecord
                 ) {
-                    let ObjectDropLeakQuarantineStart::Prepared(mut plan) =
-                        quarantine_object_drop_leak_use_case(
-                            &mut runtime,
-                            object.object_id(),
-                            object.generation(),
-                        )
-                        .unwrap()
-                    else {
-                        panic!("quarantine plan was not prepared");
-                    };
+                    let mut plan = quarantine_object_drop_leak_use_case(
+                        &mut runtime,
+                        object.object_id(),
+                        object.generation(),
+                    )
+                    .unwrap()
+                    .expect_prepared();
                     plan.domain_cleanup_command.take().unwrap()
                 } else {
                     let method = if frontend {
@@ -7770,16 +7753,13 @@ mod frontend_root_reopen_tests {
                     },
                 )
                 .unwrap();
-            let ObjectDropLeakQuarantineStart::Prepared(plan) =
-                quarantine_object_drop_leak_use_case(
-                    &mut service,
-                    entry.object_id(),
-                    entry.generation(),
-                )
-                .unwrap()
-            else {
-                panic!("quarantine plan was not prepared");
-            };
+            let plan = quarantine_object_drop_leak_use_case(
+                &mut service,
+                entry.object_id(),
+                entry.generation(),
+            )
+            .unwrap()
+            .expect_prepared();
             (Arc::new(Mutex::new(service)), entry, plan)
         };
         let (a, a_entry, a_plan) = make();

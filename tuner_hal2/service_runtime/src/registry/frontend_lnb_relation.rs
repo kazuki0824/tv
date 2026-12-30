@@ -1,7 +1,7 @@
 use super::{FrontendRuntimeId, LnbRuntimeId};
-#[cfg(not(all(test, feature = "packet-path-test-only")))]
+#[cfg(not(all(test, packet_path_test_only)))]
 use crate::boot::TunerServiceRuntime;
-#[cfg(not(all(test, feature = "packet-path-test-only")))]
+#[cfg(not(all(test, packet_path_test_only)))]
 use maleicacid_tuner_hal2_common::{
     HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind,
 };
@@ -35,7 +35,7 @@ impl FrontendLnbRelationTxn {
     }
 
     // 独立packet-path試験はbootを持たないため、この入口は実service runtimeの試験で検証する。
-    #[cfg(not(all(test, feature = "packet-path-test-only")))]
+    #[cfg(not(all(test, packet_path_test_only)))]
     pub(crate) fn commit(
         service: &mut TunerServiceRuntime,
         frontend_id: FrontendRuntimeId,
@@ -90,7 +90,7 @@ impl FrontendLnbRelationTxn {
         Ok(())
     }
 
-    #[cfg(not(all(test, feature = "packet-path-test-only")))]
+    #[cfg(not(all(test, packet_path_test_only)))]
     pub(crate) fn release(service: &mut TunerServiceRuntime, frontend_id: FrontendRuntimeId) {
         service
             .registry_mut()
