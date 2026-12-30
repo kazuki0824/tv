@@ -7,7 +7,7 @@ use crate::object_lifecycle::{
 };
 use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::registry::{FrontendRuntimeId, LnbPhysicalIoAuthority, LnbRuntimeId};
-use maleicacid_tuner_hal2_common::{HalError, HalInternalKind};
+use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, HalInvalidArgumentKind};
 use maleicacid_tuner_hal2_domain_request::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, LnbSetSatellitePositionRequest,
     LnbToneRequest, LnbVoltageRequest,
@@ -60,21 +60,24 @@ impl TunerServiceRuntime {
         })
     }
 
-    #[cfg(test)]
-    fn send_lnb_diseqc(&mut self, lnb_id: i32, payload: &[u8]) -> Result<(), HalError> {
-        let authority = self
-            .registry()
-            .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
-            .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
-        authority.execute(|permit| {
-            let prepared = self
-                .lnb_mutation_context()
-                .prepare_lnb_diseqc(lnb_id, payload)?;
-            let executed = prepared.execute(&permit);
-            self.lnb_mutation_context()
-                .finish_lnb_diseqc(executed)
-                .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
-        })
+    fn send_lnb_diseqc(&self, lnb_id: i32, payload: &[u8]) -> Result<(), HalError> {
+        let lnb_key = LnbRuntimeId(lnb_id);
+        if self.registry().lnb(lnb_key).is_none() {
+            return Err(crate::boot::lnb_txn::missing_lnb_error());
+        }
+        self.registry()
+            .validate_lnb_diseqc(lnb_key)
+            .map_err(crate::boot::lnb_txn::map_lnb_failure)?;
+        if payload.is_empty() {
+            return Err(HalError::invalid_argument(
+                HalInvalidArgumentKind::NumericRange,
+                "DiSEqC message must not be empty",
+            ));
+        }
+        // 現行の全profileで送信能力が未確認なので、物理I/O権限を待たず状態不変で拒否する。
+        Err(HalError::Unsupported(
+            "DiSEqC is unavailable for this LNB profile",
+        ))
     }
 
     pub(crate) fn open_lnb_for_public_id(&mut self, lnb_id: i32) -> Result<(), HalError> {
@@ -219,32 +222,11 @@ pub fn send_lnb_diseqc_object_use_case(
     payload: Vec<u8>,
     dispatch: ObjectMethodExecutionToken,
 ) -> Result<(), HalError> {
-    let (lnb_id, authority) = live_lnb_io_authority(&runtime, object_id, generation)?;
-    authority.execute(|permit| {
-        let prepared = {
-            let mut guard = lock_shared_lnb_runtime(&runtime)?;
-            dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-            let current_lnb_id = guard.public_runtime_id_for_object_method(
-                object_id,
-                generation,
-                AidlObjectKind::Lnb,
-            )?;
-            if current_lnb_id != lnb_id {
-                return Err(HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "LNB object changed physical endpoint before DiSEqC I/O preparation",
-                ));
-            }
-            guard
-                .lnb_mutation_context()
-                .prepare_lnb_diseqc(lnb_id, &payload)?
-        };
-        let executed = prepared.execute(&permit);
-        lock_shared_lnb_runtime(&runtime)?
-            .lnb_mutation_context()
-            .finish_lnb_diseqc(executed)
-            .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
-    })
+    let mut guard = lock_shared_lnb_runtime(&runtime)?;
+    dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
+    let lnb_id =
+        guard.public_runtime_id_for_object_method(object_id, generation, AidlObjectKind::Lnb)?;
+    guard.send_lnb_diseqc(lnb_id, &payload)
 }
 
 fn lnb_io_authority_for_runtime_id(
@@ -492,7 +474,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     fn diseqc_empty_payload_is_invalid_argument() {
-        let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let err = runtime.send_lnb_diseqc(10001, &[]).unwrap_err();
         assert!(matches!(err, HalError::InvalidArgument { .. }));
         assert_eq!(
@@ -507,7 +489,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     fn diseqc_valid_payload_is_profile_unsupported_not_success() {
-        let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let err = runtime
             .send_lnb_diseqc(10001, &[0xe0, 0x10, 0x5a])
             .unwrap_err();
@@ -527,7 +509,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     fn diseqc_oversized_payload_is_still_profile_unsupported() {
-        let mut runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
         let payload = vec![0_u8; maleicacid_tuner_hal2_lnb::LnbDiseqcMessage::MAX_LEN + 1];
         let err = runtime.send_lnb_diseqc(10001, &payload).unwrap_err();
         assert_eq!(
@@ -542,6 +524,107 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .state(),
             maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
         );
+    }
+
+    #[test]
+    fn unsupported_diseqc_does_not_wait_for_physical_gate() {
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, AidlObjectKind};
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        let id = LnbRuntimeId(10001);
+        let unsupported = HalError::Unsupported("DiSEqC is unavailable for this LNB profile");
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::NoPower,
+        ] {
+            let mut service = runtime_with_lnb(profile);
+            let object = crate::tests::open_lnb(&mut service, id.0);
+            let object_id = object.object_id();
+            let generation = object.generation();
+            let authority = service.registry().lnb_physical_io_authority(id).unwrap();
+            for close_started in [false, true] {
+                let close = close_started.then(|| {
+                    service
+                        .lnb_mutation_context()
+                        .prepare_lnb_lifecycle_close(id, LnbLifecycleReason::PublicClose)
+                        .unwrap()
+                });
+                let observe = |service: &TunerServiceRuntime| {
+                    let lnb = service.registry().lnb_runtime(id).unwrap();
+                    (
+                        lnb.state(),
+                        lnb.generation(),
+                        lnb.public_voltage_demand(),
+                        service.registry().lnb_committed_rail_voltage(id),
+                        service.diagnostics().len(),
+                    )
+                };
+                let before = observe(&service);
+                let runtime = Arc::new(Mutex::new(service));
+                let (done, completed) = mpsc::channel();
+                let check_runtime = Arc::clone(&runtime);
+                let results = std::thread::scope(|scope| {
+                    let result = authority
+                        .execute(|_| {
+                            let worker = scope.spawn(move || {
+                                let errors = [0, 2, 65].map(|size| {
+                                    let result = ObjectMethodUseCase::execute_shared_after_live(
+                                        &check_runtime,
+                                        object_id,
+                                        generation,
+                                        AidlObjectKind::Lnb,
+                                        || {
+                                            let payload = vec![0; size];
+                                            Ok::<_, HalError>((
+                                                AidlMethodCall::LnbSendDiseqc(payload.clone()),
+                                                payload,
+                                            ))
+                                        },
+                                        |runtime, dispatch, payload| {
+                                            crate::lnb_ops::send_lnb_diseqc_object_use_case(
+                                                runtime, object_id, generation, payload, dispatch,
+                                            )
+                                        },
+                                    );
+                                    match result {
+                                        Err(ObjectMethodUseCaseBuildError::Runtime(error)) => error,
+                                        other => panic!("unexpected DiSEqC result {other:?}"),
+                                    }
+                                });
+                                done.send(errors).unwrap();
+                            });
+                            // timeout時も排他を解放してからworkerを回収する。
+                            Ok((completed.recv_timeout(Duration::from_secs(2)), worker))
+                        })
+                        .unwrap();
+                    result.1.join().unwrap();
+                    result.0.unwrap()
+                });
+                if close_started {
+                    assert!(results
+                        .iter()
+                        .all(|error| matches!(error, HalError::InvalidState { .. })));
+                } else {
+                    assert!(matches!(results[0], HalError::InvalidArgument { .. }));
+                    assert_eq!(results[1], unsupported);
+                    assert_eq!(results[2], unsupported);
+                }
+                service = Arc::try_unwrap(runtime).ok().unwrap().into_inner().unwrap();
+                assert_eq!(observe(&service), before);
+                if let Some(close) = close {
+                    service
+                        .lnb_mutation_context()
+                        .finish_lnb_lifecycle_close(
+                            close.complete_for_test(LnbBackendApplyOutcome::Applied),
+                        )
+                        .unwrap();
+                }
+            }
+        }
     }
 
     #[test]
@@ -622,20 +705,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             LnbRuntimeState::Open
                         );
                     }
-                    // 実送信準備は同じレールの未回収隔離の間だけ排他する。
-                    let command = service.registry_mut_for_test().prepare_lnb_diseqc(target);
-                    if same_rail && peer_condition != 2 {
-                        assert!(command.is_err());
-                    } else {
-                        service
-                            .registry_mut_for_test()
-                            .finish_lnb_diseqc(
-                                target,
-                                command.unwrap(),
-                                LnbBackendApplyOutcome::Applied,
-                            )
-                            .unwrap();
-                    }
                     let close = service
                         .registry_mut_for_test()
                         .prepare_lnb_close(peer, LnbLifecycleReason::OwnerLoss)
@@ -652,14 +721,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             LnbRuntimeState::Quarantined
                         }
                     );
-                    let command = service
-                        .registry_mut_for_test()
-                        .prepare_lnb_diseqc(target)
-                        .unwrap();
-                    service
-                        .registry_mut_for_test()
-                        .finish_lnb_diseqc(target, command, LnbBackendApplyOutcome::Applied)
-                        .unwrap();
                     for size in [0, 2, 65] {
                         // 自endpointのClosedまたは漏れ隔離なら入力やprofileより生存状態が先。
                         assert!(matches!(

@@ -6,10 +6,9 @@ use maleicacid_tuner_hal2_common::{
 };
 use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
 use maleicacid_tuner_hal2_lnb::{
-    LnbBackendApplyOutcome, LnbBackendOps, LnbCompletionFailure, LnbDiseqcMessage,
-    LnbElectricalState, LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbLifecycleReason,
-    LnbRuntimeState, LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose,
-    PreparedLnbDiseqcCompletion,
+    LnbBackendApplyOutcome, LnbBackendOps, LnbCompletionFailure, LnbElectricalState,
+    LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntimeState,
+    LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose,
 };
 
 use self::lnb_backend_adapter::{
@@ -18,24 +17,6 @@ use self::lnb_backend_adapter::{
 use super::TunerServiceRuntime;
 use crate::registry::{LnbPhysicalIoPermit, LnbRegistryProfile, LnbRuntimeId};
 use crate::LnbBackendFailureDiagnosticRecord;
-
-#[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-
-pub(crate) struct PreparedLnbDiseqc {
-    lnb_key: LnbRuntimeId,
-    completion: PreparedLnbDiseqcCompletion,
-    lnb_id: i32,
-    message: LnbDiseqcMessage,
-    backend: ServiceRuntimeLnbBackendSnapshot,
-}
-
-#[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
-#[derive(Debug)]
-pub(crate) struct ExecutedLnbDiseqc {
-    lnb_key: LnbRuntimeId,
-    completion: PreparedLnbDiseqcCompletion,
-    outcome: LnbBackendApplyOutcome,
-}
 
 /// 完了先が拒否した場合だけ、診断を含む既知の結果と一回限りの票を返す。
 #[must_use = "拒否された完了票は発行元runtimeへ戻す必要があります"]
@@ -58,20 +39,6 @@ impl<T> LnbTxnCompletionFailure<T> {
                 )
             }
             Self::Failed(error) => error,
-        }
-    }
-}
-
-impl PreparedLnbDiseqc {
-    pub(crate) fn execute(self, permit: &LnbPhysicalIoPermit<'_>) -> ExecutedLnbDiseqc {
-        let outcome = ServiceRuntimeLnbProfileAdapter::new(self.backend, permit).map_or(
-            LnbBackendApplyOutcome::Rejected(LnbFailureKind::InvalidState),
-            |mut backend| backend.send_diseqc_message(self.lnb_id, &self.message),
-        );
-        ExecutedLnbDiseqc {
-            lnb_key: self.lnb_key,
-            completion: self.completion,
-            outcome,
         }
     }
 }
@@ -146,82 +113,6 @@ impl TunerServiceRuntime {
 }
 
 impl<'a> LnbMutationContext<'a> {
-    pub(crate) fn prepare_lnb_diseqc(
-        &mut self,
-        lnb_id: i32,
-        payload: &[u8],
-    ) -> Result<PreparedLnbDiseqc, HalError> {
-        let lnb_key = LnbRuntimeId(lnb_id);
-        if self.runtime.registry().lnb(lnb_key).is_none() {
-            return Err(missing_lnb_error());
-        }
-        self.runtime
-            .registry()
-            .validate_lnb_diseqc(lnb_key)
-            .map_err(map_lnb_failure)?;
-        if payload.is_empty() {
-            return Err(HalError::invalid_argument(
-                HalInvalidArgumentKind::NumericRange,
-                "DiSEqC message must not be empty",
-            ));
-        }
-        let backend = ServiceRuntimeLnbBackendSnapshot::new(self.runtime.registry(), lnb_key)
-            .map_err(|kind| {
-                map_lnb_failure(LnbFailureRecord {
-                    lnb_id,
-                    kind,
-                    step: LnbFailureStep::SendDiseqc,
-                })
-            })?;
-        if !backend.supports_diseqc() {
-            return Err(HalError::Unsupported(
-                "DiSEqC is unavailable for this LNB profile",
-            ));
-        }
-        let message = LnbDiseqcMessage::new(lnb_id, payload).map_err(map_lnb_failure)?;
-        let completion = self
-            .runtime
-            .registry_mut()
-            .prepare_lnb_diseqc(lnb_key)
-            .map_err(map_lnb_failure)?;
-        Ok(PreparedLnbDiseqc {
-            lnb_key,
-            completion,
-            lnb_id,
-            message,
-            backend,
-        })
-    }
-
-    pub(crate) fn finish_lnb_diseqc(
-        &mut self,
-        executed: ExecutedLnbDiseqc,
-    ) -> Result<(), LnbTxnCompletionFailure<ExecutedLnbDiseqc>> {
-        let lnb_key = executed.lnb_key;
-        match self.runtime.registry_mut().finish_lnb_diseqc(
-            lnb_key,
-            executed.completion,
-            executed.outcome,
-        ) {
-            Ok(()) => Ok(()),
-            Err(LnbCompletionFailure::Failed(failure)) => {
-                Err(LnbTxnCompletionFailure::Failed(map_lnb_failure(failure)))
-            }
-            Err(LnbCompletionFailure::Rejected {
-                failure,
-                prepared,
-                outcome,
-            }) => Err(LnbTxnCompletionFailure::Rejected {
-                error: map_lnb_failure(failure),
-                completed: ExecutedLnbDiseqc {
-                    lnb_key,
-                    completion: prepared,
-                    outcome,
-                },
-            }),
-        }
-    }
-
     pub(crate) fn open_lnb_for_public_id(&mut self, lnb_id: i32) -> Result<(), HalError> {
         let lnb_key = LnbRuntimeId(lnb_id);
         if self.runtime.registry().lnb(lnb_key).is_none() {
@@ -448,11 +339,9 @@ pub(crate) fn validate_voltage_for_profile(
 
 #[cfg(test)]
 #[test]
-fn close_and_diseqc_preparation_and_completion_are_one_shot() {
+fn close_preparation_and_completion_are_one_shot() {
     static_assertions::assert_not_impl_any!(PreparedLnbLifecycleClose: Clone, Copy);
     static_assertions::assert_not_impl_any!(ExecutedLnbLifecycleClose: Clone, Copy);
-    static_assertions::assert_not_impl_any!(PreparedLnbDiseqc: Clone, Copy);
-    static_assertions::assert_not_impl_any!(ExecutedLnbDiseqc: Clone, Copy);
     let _: fn(PreparedLnbLifecycleClose, &LnbPhysicalIoPermit<'_>) -> ExecutedLnbLifecycleClose =
         PreparedLnbLifecycleClose::execute;
     let _: fn(
@@ -460,11 +349,4 @@ fn close_and_diseqc_preparation_and_completion_are_one_shot() {
         ExecutedLnbLifecycleClose,
     ) -> Result<(), LnbTxnCompletionFailure<ExecutedLnbLifecycleClose>> =
         LnbMutationContext::<'static>::finish_lnb_lifecycle_close;
-    let _: fn(PreparedLnbDiseqc, &LnbPhysicalIoPermit<'_>) -> ExecutedLnbDiseqc =
-        PreparedLnbDiseqc::execute;
-    let _: fn(
-        &mut LnbMutationContext<'static>,
-        ExecutedLnbDiseqc,
-    ) -> Result<(), LnbTxnCompletionFailure<ExecutedLnbDiseqc>> =
-        LnbMutationContext::<'static>::finish_lnb_diseqc;
 }

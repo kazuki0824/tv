@@ -17,7 +17,6 @@ mod issuer_privacy_probe {
     use crate::registry::FrontendRuntimeId;
     use crate::boot::lnb_txn::{
         PreparedLnbLifecycleClose, ExecutedLnbLifecycleClose,
-        PreparedLnbDiseqc, ExecutedLnbDiseqc,
     };
     use crate::boot::lnb_txn::lnb_control_txn::{
         CompletedLnbControlTxn, PreparedLnbControlTxn,
@@ -46,14 +45,6 @@ mod issuer_privacy_probe {
 
     fn forbidden_close_completion(completed: ExecutedLnbLifecycleClose) {
         let _ = ExecutedLnbLifecycleClose { ..completed };
-    }
-
-    fn forbidden_diseqc_preparation(prepared: PreparedLnbDiseqc) {
-        let _ = PreparedLnbDiseqc { ..prepared };
-    }
-
-    fn forbidden_diseqc_completion(completed: ExecutedLnbDiseqc) {
-        let _ = ExecutedLnbDiseqc { ..completed };
     }
 
     fn forbidden_update(id: FrontendRuntimeId, lease: FixedPowerLeaseIdentity) {
@@ -215,7 +206,7 @@ mod issuer_privacy_probe {
 ACCESS_PROBE = r"""
 #[cfg(test)]
 mod issuer_access_privacy_probe {
-    use crate::boot::lnb_txn::{ExecutedLnbLifecycleClose, ExecutedLnbDiseqc};
+    use crate::boot::lnb_txn::ExecutedLnbLifecycleClose;
     use crate::boot::lnb_txn::lnb_control_txn::{
         CompletedLnbControlTxn, PreparedLnbControlTxn,
     };
@@ -235,9 +226,6 @@ mod issuer_access_privacy_probe {
     }
     fn forbidden_close_result_write(mut completed: ExecutedLnbLifecycleClose) {
         completed.backend_result = LnbBackendApplyOutcome::Applied;
-    }
-    fn forbidden_diseqc_result_write(mut completed: ExecutedLnbDiseqc) {
-        completed.outcome = LnbBackendApplyOutcome::Applied;
     }
     fn forbidden_lnb_raw_adapter(
         registry: &crate::registry::RuntimeRegistry,
@@ -352,8 +340,6 @@ def main():
         "CompletedLnbControlTxn": {"lnb_key", "runtime_apply", "backend_result", "failure_diagnostic"},
         "PreparedLnbLifecycleClose": {"lnb_key", "runtime_close", "backend"},
         "ExecutedLnbLifecycleClose": {"lnb_key", "runtime_close", "backend_result", "failure_diagnostic"},
-        "PreparedLnbDiseqc": {"lnb_key", "completion", "lnb_id", "message", "backend"},
-        "ExecutedLnbDiseqc": {"lnb_key", "completion", "outcome"},
     }
     actual = {}
     for error in errors:
@@ -413,7 +399,6 @@ def main():
         ("E0603", "module `lnb_backend_adapter` is private"),
         ("E0616", "field `backend_result` of struct `CompletedLnbControlTxn` is private"),
         ("E0616", "field `backend_result` of struct `ExecutedLnbLifecycleClose` is private"),
-        ("E0616", "field `outcome` of struct `ExecutedLnbDiseqc` is private"),
         ("E0616", "field `reuse_confirmed_voltage` of struct `PreparedLnbControlTxn` is private"),
     ]
     actual_private_access = sorted(

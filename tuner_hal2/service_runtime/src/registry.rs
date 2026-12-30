@@ -39,8 +39,7 @@ use maleicacid_tuner_hal2_device::{FrontendControlFd, FrontendRuntime};
 use maleicacid_tuner_hal2_lnb::{
     FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseIdentity,
     FixedPowerLeaseRelease, FixedPowerLeaseRetention, LnbBackendApplyOutcome, LnbElectricalState,
-    LnbFailureRecord, LnbRailRegistry, LnbRuntime, PreparedLnbClose, PreparedLnbDiseqcCompletion,
-    PreparedLnbStateApply,
+    LnbFailureRecord, LnbRailRegistry, LnbRuntime, PreparedLnbClose, PreparedLnbStateApply,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -1251,23 +1250,6 @@ impl RuntimeRegistry {
 
     pub(crate) fn validate_lnb_diseqc(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
         self.lnb_registry.rails.validate_diseqc(id)
-    }
-
-    pub(crate) fn prepare_lnb_diseqc(
-        &mut self,
-        id: LnbRuntimeId,
-    ) -> Result<PreparedLnbDiseqcCompletion, LnbFailureRecord> {
-        self.lnb_registry.rails.prepare_diseqc(id)
-    }
-
-    pub(crate) fn finish_lnb_diseqc(
-        &mut self,
-        id: LnbRuntimeId,
-        prepared: PreparedLnbDiseqcCompletion,
-        outcome: LnbBackendApplyOutcome,
-    ) -> Result<(), maleicacid_tuner_hal2_lnb::LnbCompletionFailure<PreparedLnbDiseqcCompletion>>
-    {
-        self.lnb_registry.rails.finish_diseqc(id, prepared, outcome)
     }
 
     pub(crate) fn lnb_physical_key(&self, id: LnbRuntimeId) -> Option<&LnbPhysicalRailKey> {

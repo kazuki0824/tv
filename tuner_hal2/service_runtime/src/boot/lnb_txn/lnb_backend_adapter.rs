@@ -62,10 +62,6 @@ impl ServiceRuntimeLnbBackendSnapshot {
             authority,
         })
     }
-
-    pub(super) const fn supports_diseqc(&self) -> bool {
-        false
-    }
 }
 
 pub(super) struct ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
