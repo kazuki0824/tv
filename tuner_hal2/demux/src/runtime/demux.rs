@@ -1,3 +1,4 @@
+use std::cell::Cell;
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
@@ -643,6 +644,7 @@ struct DemuxRollbackEntry {
     snapshot: DemuxRuntimeSnapshot,
     delivery_positions: BTreeMap<i32, FilterRollbackDeliveryPosition>,
     dvr_positions: BTreeMap<i32, DvrRollbackQueuePosition>,
+    incompatible_dvr_status: Cell<Option<i32>>,
 }
 
 /// 発行済みの復元票は複製できない。
@@ -1740,6 +1742,7 @@ impl DemuxRuntime {
                 snapshot,
                 delivery_positions,
                 dvr_positions,
+                incompatible_dvr_status: Cell::new(None),
             },
         );
         Ok(DemuxRuntimeRollbackToken::new(
@@ -1799,6 +1802,11 @@ impl DemuxRuntime {
         token: DemuxRuntimeRollbackToken,
     ) -> Result<(), DemuxRuntimeRollbackFailure> {
         let entry = self.take_rollback_snapshot(token)?;
+        if let Some(id) = entry.incompatible_dvr_status.get() {
+            return Err(DemuxRuntimeRollbackFailure::Failed(
+                DemuxRuntimeError::invalid_state(id),
+            ));
+        }
         self.restore(
             entry.snapshot,
             &entry.delivery_positions,
@@ -1865,9 +1873,7 @@ impl DemuxRuntime {
                 .dvrs
                 .get(id)
                 .ok_or_else(|| DemuxRuntimeError::invalid_state(*id))?;
-            if !saved.reconcile_delivery_for_rollback(current) {
-                return Err(DemuxRuntimeError::invalid_state(*id));
-            }
+            saved.reconcile_delivery_for_rollback(current);
         }
 
         // snapshotのgateは現行のArcを共有する。rollbackでは古い索引の複製を戻さず、
@@ -4005,7 +4011,30 @@ impl DemuxRuntime {
         let availability = queue
             .availability_snapshot()
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
-        Ok(dvr.status_event_for_snapshot(availability.readable_bytes, availability.writable_bytes))
+        let Some(observation) = dvr
+            .observe_status_for_snapshot(availability.readable_bytes, availability.writable_bytes)
+        else {
+            return Ok(None);
+        };
+        // 復元票が存在する間だけ受付事実を反映する。configureで消去される現行値を
+        // 復元時に比較しても、受付済みか未観測かは識別できない。
+        if !self.rollback_snapshots.is_empty() {
+            if let Ok(position) = queue.rollback_dvr_position() {
+                for entry in self.rollback_snapshots.values() {
+                    if let (Some(saved), Some(saved_position)) = (
+                        entry.snapshot.dvrs.get(&dvr_id),
+                        entry.dvr_positions.get(&dvr_id),
+                    ) {
+                        if saved_position.same_queue_epoch(&position)
+                            && !saved.retain_status_observation_for_rollback(dvr, &observation)
+                        {
+                            entry.incompatible_dvr_status.set(Some(dvr_id));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(observation.event())
     }
 
     pub fn stop_dvr_runtime_from_typed_request(

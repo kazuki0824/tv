@@ -66,6 +66,29 @@ pub enum DvrStatusEvent {
     PlaybackSpaceFull,
 }
 
+impl DvrStatusEvent {
+    fn status_bit(self) -> i32 {
+        match self {
+            Self::RecordDataReady | Self::PlaybackSpaceEmpty => DVR_STATUS_BIT_0,
+            Self::RecordLowWater | Self::PlaybackSpaceAlmostEmpty => DVR_STATUS_BIT_1,
+            Self::RecordHighWater | Self::PlaybackSpaceAlmostFull => DVR_STATUS_BIT_2,
+            Self::RecordOverflow | Self::PlaybackSpaceFull => DVR_STATUS_BIT_3,
+        }
+    }
+}
+
+// 通知maskによる抑止も含め、今回実際に消費したstatusの意味を保持する。
+pub(super) struct DvrStatusObservation {
+    status: DvrStatusEvent,
+    enabled: bool,
+}
+
+impl DvrStatusObservation {
+    pub(super) fn event(&self) -> Option<DvrStatusEvent> {
+        self.enabled.then_some(self.status)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PlaybackStats {
     pub injected_bytes: u64,
@@ -367,18 +390,8 @@ impl DvrRuntime {
 
     // FMQの読み書きと通知受付は同じqueue epochでも確定する。
     // 設定票を戻す際も現行ownerの確定済み配送・受理状態を取り消さない。
-    pub(super) fn reconcile_delivery_for_rollback(&mut self, current: &Self) -> bool {
-        let same_watermark_policy = self.status_mask == current.status_mask
-            && self.low_threshold_bytes == current.low_threshold_bytes
-            && self.high_threshold_bytes == current.high_threshold_bytes;
-        if let Some(status) = current.last_watermark_status.get() {
-            if !same_watermark_policy {
-                // 新設定で受付済みの通知を旧設定の通知履歴に混在させない。
-                return false;
-            }
-            self.last_watermark_status.set(Some(status));
-        }
-        // configureだけが未確定で現在のwatermarkが未観測なら、旧設定の履歴を保持する。
+    pub(super) fn reconcile_delivery_for_rollback(&mut self, current: &Self) {
+        // watermarkの確定履歴は受付時に復元票へ反映済み。現行値はconfigureで消去され得る。
         self.pending_overflow.set(current.pending_overflow.get());
         self.pending_data_ready
             .set(current.pending_data_ready.get());
@@ -388,7 +401,30 @@ impl DvrRuntime {
         {
             self.playback_completion = current.playback_completion.clone();
         }
-        true
+    }
+
+    // 保存時の設定に対して受付済みstatusを意味の変更なしで反映できるか判定する。
+    pub(super) fn retain_status_observation_for_rollback(
+        &self,
+        current: &Self,
+        observation: &DvrStatusObservation,
+    ) -> bool {
+        match observation.status {
+            DvrStatusEvent::RecordDataReady | DvrStatusEvent::RecordOverflow => {
+                // 旧maskなら通知される事象を新maskで捨てた場合（および逆）は戻せない。
+                self.status_enabled(observation.status.status_bit()) == observation.enabled
+            }
+            status => {
+                if self.status_mask != current.status_mask
+                    || self.low_threshold_bytes != current.low_threshold_bytes
+                    || self.high_threshold_bytes != current.high_threshold_bytes
+                {
+                    return false;
+                }
+                self.last_watermark_status.set(Some(status));
+                true
+            }
+        }
     }
 
     pub fn configure_with_generation(&mut self, generation: u64) {
@@ -502,20 +538,32 @@ impl DvrRuntime {
         (self.status_mask & bit) != 0
     }
 
-    pub fn status_event_for_snapshot(
+    #[cfg(test)]
+    fn status_event_for_snapshot(
         &self,
         readable_bytes: usize,
         writable_bytes: usize,
     ) -> Option<DvrStatusEvent> {
+        self.observe_status_for_snapshot(readable_bytes, writable_bytes)
+            .and_then(|observation| observation.event())
+    }
+
+    pub(super) fn observe_status_for_snapshot(
+        &self,
+        readable_bytes: usize,
+        writable_bytes: usize,
+    ) -> Option<DvrStatusObservation> {
         if self.kind == DvrKind::Record && self.pending_overflow.replace(false) {
-            return self
-                .status_enabled(DVR_STATUS_BIT_3)
-                .then_some(DvrStatusEvent::RecordOverflow);
+            return Some(DvrStatusObservation {
+                status: DvrStatusEvent::RecordOverflow,
+                enabled: self.status_enabled(DVR_STATUS_BIT_3),
+            });
         }
         if self.kind == DvrKind::Record && self.pending_data_ready.replace(false) {
-            return self
-                .status_enabled(DVR_STATUS_BIT_0)
-                .then_some(DvrStatusEvent::RecordDataReady);
+            return Some(DvrStatusObservation {
+                status: DvrStatusEvent::RecordDataReady,
+                enabled: self.status_enabled(DVR_STATUS_BIT_0),
+            });
         }
 
         let policy = match self.kind {
@@ -543,18 +591,10 @@ impl DvrRuntime {
         if self.last_watermark_status.replace(Some(semantic_status)) == Some(semantic_status) {
             return None;
         }
-        let enabled_bit = match semantic_status {
-            DvrStatusEvent::RecordLowWater | DvrStatusEvent::PlaybackSpaceAlmostEmpty => {
-                DVR_STATUS_BIT_1
-            }
-            DvrStatusEvent::RecordHighWater | DvrStatusEvent::PlaybackSpaceAlmostFull => {
-                DVR_STATUS_BIT_2
-            }
-            DvrStatusEvent::PlaybackSpaceFull => DVR_STATUS_BIT_3,
-            DvrStatusEvent::PlaybackSpaceEmpty => DVR_STATUS_BIT_0,
-            DvrStatusEvent::RecordDataReady | DvrStatusEvent::RecordOverflow => return None,
-        };
-        self.status_enabled(enabled_bit).then_some(semantic_status)
+        Some(DvrStatusObservation {
+            status: semantic_status,
+            enabled: self.status_enabled(semantic_status.status_bit()),
+        })
     }
 
     pub fn mark_started(&mut self) {

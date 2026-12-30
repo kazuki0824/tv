@@ -15960,6 +15960,297 @@ mod tests {
     }
 
     #[test]
+    fn dvr_rollback_retains_watermark_observations_across_repeated_configure() {
+        use DvrStatusEvent::*;
+        let cases = [
+            (DvrKind::Record, RecordLowWater, 1, 0),
+            (DvrKind::Record, RecordHighWater, 1, 188),
+            (DvrKind::Playback, PlaybackSpaceEmpty, 0, 0),
+            (DvrKind::Playback, PlaybackSpaceAlmostEmpty, 1, 0),
+            (DvrKind::Playback, PlaybackSpaceAlmostFull, 1, 188),
+            (DvrKind::Playback, PlaybackSpaceFull, 1, 376),
+        ];
+        for (kind, expected, low, bytes) in cases {
+            for scenario in 0..7 {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_dvr(DemuxRuntime::open_dvr_runtime(37, 1, kind, 376, true))
+                    .unwrap();
+                demux.configure_dvr_runtime(37).unwrap();
+                let mask = if scenario == 6 { 0 } else { 0b1111 };
+                if kind == DvrKind::Record && bytes > 0 {
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(
+                            36,
+                            1,
+                            FilterOpenType::TsRecord,
+                            None,
+                        ))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            36,
+                            FilterPipelineConfig {
+                                tpid: Some(0x100),
+                                raw: false,
+                                record_index: None,
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(36).unwrap();
+                    demux.attach_dvr_filter(37, 36).unwrap();
+                    demux.start_dvr_runtime(37).unwrap();
+                    let _ = demux.push_ts_packet_from_origin(
+                        &raw_ts_packet(0x100, 0, &[1, 2, 3, 4]),
+                        TsInputOrigin::frontend(1),
+                    );
+                    // Watermark試験の前に、独立のRecord DataReadyを消費する。
+                    demux.dvr_mut(37).unwrap().configure_settings(
+                        0b1111,
+                        low,
+                        100,
+                        DvrDataFormat::Ts,
+                        188,
+                    );
+                    assert_eq!(demux.dvr_status_event(37).unwrap(), Some(RecordDataReady));
+                } else if kind == DvrKind::Playback {
+                    demux.start_dvr_runtime(37).unwrap();
+                    if bytes > 0 {
+                        assert_eq!(
+                            demux
+                                .write_playback_dvr_queue_bytes_for_test(37, &vec![0x47; bytes])
+                                .unwrap(),
+                            bytes
+                        );
+                    }
+                }
+                demux.dvr_mut(37).unwrap().configure_settings(
+                    mask,
+                    low,
+                    100,
+                    DvrDataFormat::Ts,
+                    188,
+                );
+                if scenario == 1 {
+                    assert_eq!(demux.dvr_status_event(37).unwrap(), Some(expected));
+                }
+                let saved = demux.dvr_snapshot(37).unwrap();
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                if [2, 3, 6].contains(&scenario) {
+                    assert_eq!(
+                        demux.dvr_status_event(37).unwrap(),
+                        (mask != 0).then_some(expected)
+                    );
+                    assert_eq!(
+                        demux.dvr_snapshot(37).unwrap().last_watermark_status,
+                        Some(expected)
+                    );
+                }
+                demux.stop_dvr_runtime(37).unwrap();
+                demux.configure_dvr_runtime(37).unwrap();
+                let new_mask = if scenario == 5 { 0 } else { mask };
+                let new_high = if scenario == 3 || scenario == 5 {
+                    100
+                } else {
+                    101
+                };
+                demux.dvr_mut(37).unwrap().configure_settings(
+                    new_mask,
+                    low,
+                    new_high,
+                    DvrDataFormat::Ts,
+                    188,
+                );
+                if [4, 5].contains(&scenario) {
+                    assert_eq!(
+                        demux.dvr_status_event(37).unwrap(),
+                        (new_mask != 0).then_some(expected)
+                    );
+                    assert_eq!(
+                        demux.dvr_snapshot(37).unwrap().last_watermark_status,
+                        Some(expected)
+                    );
+                }
+                // 設定再適用は現行のlast_watermark_statusを消去するが、復元票の受付事実は消せない。
+                demux.configure_dvr_runtime(37).unwrap();
+                demux.dvr_mut(37).unwrap().configure_settings(
+                    new_mask,
+                    low,
+                    new_high,
+                    DvrDataFormat::Ts,
+                    188,
+                );
+                let live = demux.dvr_snapshot(37).unwrap();
+                assert_eq!(live.last_watermark_status, None);
+                let restore = demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
+                if [4, 5].contains(&scenario) {
+                    assert_eq!(
+                        restore.unwrap_err().into_issuer_failure().kind,
+                        DemuxRuntimeErrorKind::InvalidState,
+                        "kind={kind:?}, expected={expected:?}, scenario={scenario}"
+                    );
+                    assert_eq!(demux.dvr_snapshot(37).unwrap(), live);
+                    assert_eq!(
+                        demux.dvr_status_event(37).unwrap(),
+                        (new_mask != 0).then_some(expected)
+                    );
+                } else {
+                    restore.unwrap();
+                    let mut wanted = saved;
+                    if [2, 3, 6].contains(&scenario) {
+                        wanted.last_watermark_status = Some(expected);
+                    }
+                    assert_eq!(
+                        demux.dvr_snapshot(37).unwrap(),
+                        wanted,
+                        "kind={kind:?}, expected={expected:?}, scenario={scenario}"
+                    );
+                    assert_eq!(
+                        demux.dvr_status_event(37).unwrap(),
+                        (scenario == 0 && mask != 0).then_some(expected)
+                    );
+                }
+                assert_eq!(demux.dvr_status_event(37).unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn dvr_rollback_retains_masked_record_status_consumption() {
+        for overflow in [false, true] {
+            for saved_enabled in [false, true] {
+                for current_enabled in [false, true] {
+                    for scenario in 0..3 {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        demux
+                            .register_filter(open_filter_runtime_with_queue(
+                                36,
+                                1,
+                                FilterOpenType::TsRecord,
+                                None,
+                            ))
+                            .unwrap();
+                        demux
+                            .configure_filter_runtime(
+                                36,
+                                FilterPipelineConfig {
+                                    tpid: Some(0x100),
+                                    raw: false,
+                                    record_index: None,
+                                },
+                            )
+                            .unwrap();
+                        demux.start_filter_runtime(36).unwrap();
+                        demux
+                            .register_dvr(DemuxRuntime::open_dvr_runtime(
+                                37,
+                                1,
+                                DvrKind::Record,
+                                if overflow { 1 } else { 188 },
+                                true,
+                            ))
+                            .unwrap();
+                        demux.configure_dvr_runtime(37).unwrap();
+                        let bit = if overflow { 0b1000 } else { 0b0001 };
+                        let saved_mask = if saved_enabled { bit } else { 0 };
+                        let current_mask = if current_enabled { bit } else { 0 };
+                        let event = if overflow {
+                            DvrStatusEvent::RecordOverflow
+                        } else {
+                            DvrStatusEvent::RecordDataReady
+                        };
+                        demux.dvr_mut(37).unwrap().configure_settings(
+                            saved_mask,
+                            0,
+                            188,
+                            DvrDataFormat::Ts,
+                            188,
+                        );
+                        demux.attach_dvr_filter(37, 36).unwrap();
+                        demux.start_dvr_runtime(37).unwrap();
+                        let packet = raw_ts_packet(0x100, 0, &[1, 2, 3, 4]);
+                        if scenario != 1 {
+                            let _ = demux
+                                .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
+                        }
+                        let token = demux
+                            .rollback_token_from_typed_request(
+                                DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                            )
+                            .unwrap();
+                        if scenario == 0 {
+                            assert_eq!(
+                                demux.dvr_status_event(37).unwrap(),
+                                saved_enabled.then_some(event)
+                            );
+                        }
+                        if scenario == 1 {
+                            let _ = demux
+                                .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
+                        }
+                        demux.stop_dvr_runtime(37).unwrap();
+                        demux.configure_dvr_runtime(37).unwrap();
+                        demux.dvr_mut(37).unwrap().configure_settings(
+                            current_mask,
+                            0,
+                            188,
+                            DvrDataFormat::Ts,
+                            188,
+                        );
+                        if scenario == 1 {
+                            assert_eq!(
+                                demux.dvr_status_event(37).unwrap(),
+                                current_enabled.then_some(event)
+                            );
+                        }
+                        demux.configure_dvr_runtime(37).unwrap();
+                        demux.dvr_mut(37).unwrap().configure_settings(
+                            current_mask,
+                            0,
+                            188,
+                            DvrDataFormat::Ts,
+                            188,
+                        );
+                        let live = demux.dvr_snapshot(37).unwrap();
+                        let restore = demux.restore_from_rollback_request(
+                            DemuxRuntimeRollbackRestoreRequest::new(token),
+                        );
+                        if scenario == 1 && saved_enabled != current_enabled {
+                            assert_eq!(restore.unwrap_err().into_issuer_failure().kind, DemuxRuntimeErrorKind::InvalidState,
+                                "overflow={overflow}, saved={saved_enabled}, current={current_enabled}");
+                            assert_eq!(demux.dvr_snapshot(37).unwrap(), live);
+                        } else {
+                            restore.unwrap();
+                            let restored = demux.dvr_snapshot(37).unwrap();
+                            assert_eq!(restored.status_mask, saved_mask);
+                            assert_eq!(
+                                restored.pending_overflow || restored.pending_data_ready,
+                                scenario == 2
+                            );
+                            assert_eq!(
+                                demux.dvr_status_event(37).unwrap(),
+                                (scenario == 2 && saved_enabled).then_some(event)
+                            );
+                        }
+                        assert_eq!(demux.dvr_status_event(37).unwrap(), None);
+                        if !overflow {
+                            assert_eq!(
+                                demux.read_record_dvr_queue_bytes_for_test(37).unwrap(),
+                                packet.to_vec()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dvr_rollback_rejects_closed_removed_replaced_and_committed_epoch() {
         let id = 33;
         for kind in [DvrKind::Record, DvrKind::Playback] {

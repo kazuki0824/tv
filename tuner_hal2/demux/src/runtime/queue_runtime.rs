@@ -190,9 +190,11 @@ pub(super) struct DvrRollbackQueuePosition {
 
 impl DvrRollbackQueuePosition {
     pub(super) fn same_lifetime_epoch(&self, current: &Self) -> bool {
-        Arc::ptr_eq(&self.protocol, &current.protocol)
-            && self.epoch == current.epoch
-            && self.state == current.state
+        self.same_queue_epoch(current) && self.state == current.state
+    }
+
+    pub(super) fn same_queue_epoch(&self, current: &Self) -> bool {
+        Arc::ptr_eq(&self.protocol, &current.protocol) && self.epoch == current.epoch
     }
 
     pub(super) fn is_open(&self) -> bool {
