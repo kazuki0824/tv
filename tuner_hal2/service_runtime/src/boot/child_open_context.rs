@@ -291,13 +291,16 @@ impl TunerServiceRuntime {
             ));
         }
         let removed = self.registry.unregister_filter(FilterRuntimeId(id));
-        if removed.is_some() {
-            if let Some(backing) = release_only_backing {
-                if !last_reference_ended && !backing.release_is_complete() {
-                    self.release_only_filter_av_backings.insert(id, backing);
-                    self.release_only_filter_types.insert(id, open_type);
-                }
+        if let Some(backing) = release_only_backing {
+            if last_reference_ended || backing.release_is_complete() {
+                // 最終参照終了または解放完了が確定した保有物だけを破棄する。
+                drop(backing);
+            } else {
+                self.release_only_filter_av_backings.insert(id, backing);
+                self.release_only_filter_types.insert(id, open_type);
             }
+        }
+        if removed.is_some() {
             self.capacity_ledger.release_filter(id)?;
         }
         Ok(removed)
@@ -742,7 +745,7 @@ impl TunerServiceRuntime {
                     .discard_owned_undelivered_media(order)
                     .map_err(super::demux_runtime_error_to_hal)?;
                 if backing.release_is_complete() {
-                    self.release_only_filter_av_backings.remove(&filter_id);
+                    drop(self.release_only_filter_av_backings.remove(&filter_id));
                     self.release_only_filter_types.remove(&filter_id);
                 }
                 return Ok(());
@@ -823,7 +826,7 @@ impl TunerServiceRuntime {
         let complete = backing.release_is_complete();
         Self::map_av_handle_release_outcome(outcome)?;
         if complete {
-            self.release_only_filter_av_backings.remove(&filter_id);
+            drop(self.release_only_filter_av_backings.remove(&filter_id));
             self.release_only_filter_types.remove(&filter_id);
         }
         Ok(())

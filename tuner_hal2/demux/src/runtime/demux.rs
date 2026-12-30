@@ -1201,7 +1201,22 @@ impl<'a> ValidatedPacketIngressRequest<'a> {
 
 /// Filterの登録解除後も保持する割当てと、その実際のcallback発行元。
 /// 外部から別のgate・backingの組を構成できない。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::DemuxRuntime;
+/// fn discard(runtime: &mut DemuxRuntime) {
+///     runtime.take_filter_av_backing_for_release_only(1).unwrap().unwrap();
+/// }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, ReleaseOnlyFilterAvBacking};
+/// fn discard(runtime: &mut DemuxRuntime, backing: ReleaseOnlyFilterAvBacking) {
+///     runtime.restore_filter_av_backing_after_failed_remove(backing).unwrap_err();
+/// }
+/// ```
 #[derive(Debug)]
+#[must_use = "解放専用AV backingを保持・復元するか、解放完了または最終参照終了後に明示的に破棄してください"]
 pub struct ReleaseOnlyFilterAvBacking {
     filter_id: i32,
     gate: FilterProducerDrainGate,
@@ -1242,6 +1257,7 @@ impl ReleaseOnlyFilterAvBacking {
         self.backing.release_is_complete()
     }
 
+    #[cfg(any(test, feature = "test-playback-fmq"))]
     pub fn diagnostic_snapshot(&self) -> AvFlowDiagnosticSnapshot {
         self.backing.diagnostic_snapshot()
     }
