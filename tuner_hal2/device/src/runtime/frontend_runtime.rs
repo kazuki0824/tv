@@ -1088,25 +1088,23 @@ impl FrontendRuntime {
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
         let previous_generation = self.generation;
-        if !self.is_locked_scan_continuation(&scan_request) {
+        if previous_generation.checked_add(1) != Some(generation)
+            || !self.is_locked_scan_continuation(&scan_request)
+        {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "scan continuation requires a matching locked-report session",
             ));
         }
+        let mut session = FrontendScanSession::start(generation, scan_request, candidates)?;
         self.cancel_scan_session(
             previous_generation,
             FrontendWorkerCancelReason::SupersededByNewRequest,
         )?;
         self.commit_generation(generation)?;
-        self.begin_scan_session(generation, scan_request, candidates)?;
-        let session = self.scan_session.as_mut().ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "new scan continuation session is missing",
-            )
-        })?;
+        self.mark_scanning(generation);
         session.complete();
+        self.scan_session = Some(session);
         self.record_terminal_event(FrontendTerminalEvent {
             generation,
             kind: FrontendTerminalEventKind::ScanEnd,
@@ -1127,6 +1125,7 @@ impl FrontendRuntime {
         if generation != self.generation
             || !self.scan_session.as_ref().is_some_and(|session| {
                 session.phase() == FrontendScanPhase::LockedReported
+                    && session.generation().checked_add(1) == Some(generation)
                     && session.scan_request() == &scan_request
             })
         {
@@ -2034,6 +2033,60 @@ mod tests {
                 kind: FrontendTerminalEventKind::TuneFailed,
                 reason: FrontendTerminalEventReason::BackendFailure,
             }),
+        );
+    }
+
+    #[test]
+    fn unfenced_scan_continuation_rejects_invalid_generation_or_candidates_before_cancel() {
+        let request = maleicacid_tuner_hal2_common::FrontendTuneRequest {
+            system: maleicacid_tuner_hal2_common::FrontendSystem::IsdbT,
+            frequency: 473_142_857,
+            end_frequency: None,
+            stream_id: None,
+            stream_id_kind: None,
+            bandwidth_hz: Some(6_000_000),
+            symbol_rate: None,
+            isdbt_layer_settings: Vec::new(),
+            partial_reception:
+                maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
+        };
+        let scan_request = (
+            maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+            request.clone(),
+        );
+        let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
+        runtime.commit_generation(1).unwrap();
+        runtime
+            .begin_scan_session(1, scan_request.clone(), vec![request.clone()])
+            .unwrap();
+        runtime.mark_scan_session_locked_reported(1).unwrap();
+        let before = runtime.snapshot();
+        for (generation, candidates) in [
+            (0, vec![request.clone()]),
+            (1, vec![request.clone()]),
+            (3, vec![request.clone()]),
+            (2, vec![]),
+        ] {
+            assert!(runtime
+                .complete_locked_scan_continuation(generation, scan_request.clone(), candidates)
+                .is_err());
+            assert_eq!(runtime.snapshot(), before);
+            assert_eq!(
+                runtime.active_scan_session().unwrap().phase(),
+                FrontendScanPhase::LockedReported
+            );
+        }
+        runtime
+            .complete_locked_scan_continuation(2, scan_request, vec![request])
+            .unwrap();
+        assert_eq!(
+            runtime.active_scan_session().unwrap().phase(),
+            FrontendScanPhase::Completed
+        );
+        assert_eq!(runtime.last_terminal_event().unwrap().generation, 2);
+        assert_eq!(
+            runtime.last_terminal_event().unwrap().kind,
+            FrontendTerminalEventKind::ScanEnd
         );
     }
 

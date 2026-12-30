@@ -863,7 +863,7 @@ impl FrontendTuneScanTxn {
         })
     }
 
-    pub(crate) fn release_pending_frontend_fixed_power(
+    fn release_pending_frontend_fixed_power(
         continuation: CommittedScanContinuation,
         preserve_end_failure: bool,
     ) -> Result<(), HalError> {
