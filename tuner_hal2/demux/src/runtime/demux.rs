@@ -1901,6 +1901,9 @@ impl DemuxRuntime {
             if self
                 .pipeline
                 .has_new_input_history_since(&snapshot.pipeline)
+                // 入力不連続で消去された履歴やPCR失効も旧設定と混在させない。
+                || snapshot.pipeline.has_new_input_history_since(&self.pipeline)
+                || self.pcr_clock_anchor_store != snapshot.pcr_clock_anchor_store
                 || self
                     .filters
                     .values()

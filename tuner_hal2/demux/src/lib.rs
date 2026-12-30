@@ -5010,6 +5010,86 @@ mod tests {
     }
 
     #[test]
+    fn incompatible_rollback_does_not_revive_discontinuity_or_pcr_loss() {
+        let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
+        for changed in [false, true] {
+            for pcr in [false, true] {
+                let pid = 0x14;
+                let mut demux = started_filter_pair_for_input_test(
+                    if pcr {
+                        FilterOpenType::TsPcr
+                    } else {
+                        FilterOpenType::TsSection
+                    },
+                    pid,
+                );
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        75,
+                        1,
+                        FilterOpenType::TsVideo,
+                        None,
+                    ))
+                    .unwrap();
+                if pcr {
+                    feed_test_input(&mut demux, None, &pcr_packet(pid as u16, 0, 90_000));
+                    assert!(demux.pcr_anchor_observation_for_test(74).is_some());
+                } else {
+                    feed_test_input(
+                        &mut demux,
+                        None,
+                        &exact_pes_ts(pid as u16, 0, true, false, &[&[0], &tdt[..5]].concat()),
+                    );
+                }
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                demux
+                    .configure_filter_av_stream_type(
+                        75,
+                        AvStreamTypeConfig {
+                            kind: AvStreamKind::Video,
+                            stream_type: 5,
+                        },
+                    )
+                    .unwrap();
+                if changed {
+                    feed_test_input(
+                        &mut demux,
+                        None,
+                        &discontinuity_packet_without_pcr(pid as u16, 1),
+                    );
+                }
+                let result = demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
+                if changed {
+                    assert_eq!(
+                        result.unwrap_err().into_issuer_failure().kind,
+                        DemuxRuntimeErrorKind::InvalidState
+                    );
+                } else {
+                    result.unwrap();
+                }
+                if pcr {
+                    assert_eq!(demux.pcr_anchor_observation_for_test(74).is_none(), changed);
+                } else {
+                    feed_test_input(
+                        &mut demux,
+                        None,
+                        &exact_pes_ts(pid as u16, 1, false, false, &tdt[5..]),
+                    );
+                    assert_eq!(
+                        demux.read_filter_fmq_bytes_for_test(74).unwrap(),
+                        if changed { &[][..] } else { tdt.as_slice() }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rollback_retains_same_owner_pcr_observation_and_invalidation() {
         let id = 74;
         let pid = 0x100;
