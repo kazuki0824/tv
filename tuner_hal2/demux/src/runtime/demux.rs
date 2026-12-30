@@ -665,6 +665,20 @@ impl DemuxRuntimeRollbackToken {
 }
 
 /// 受理されなかった完了操作では元の配送権限を呼出し元へ返す。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, FilterCallbackPermit};
+/// fn discard(runtime: &mut DemuxRuntime, permit: FilterCallbackPermit) {
+///     runtime.commit_callback_delivery(1, permit).unwrap_err();
+/// }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, FilterCallbackPermit};
+/// fn discard(runtime: &DemuxRuntime, permit: FilterCallbackPermit) {
+///     runtime.fail_callback_before_call(1, permit).unwrap_err();
+/// }
+/// ```
 #[must_use = "拒否されたcallback配送権限は発行元で処理してください"]
 #[derive(Debug)]
 pub struct FilterCallbackCompletionRejection {

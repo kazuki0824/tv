@@ -311,6 +311,13 @@ impl FilterEventDeliverySnapshot {
 }
 
 /// 保留移管の発行元違いでは、呼出し元が正しいownerで回収できるよう未消費の票を返す。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::{FilterEventDeliverySnapshot, TunerServiceRuntime};
+/// fn discard(runtime: &mut TunerServiceRuntime, snapshot: FilterEventDeliverySnapshot) {
+///     runtime.defer_filter_callback_snapshot(snapshot).unwrap_err();
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub enum FilterCallbackDeferError {
@@ -414,6 +421,20 @@ impl FilterCallbackDeliveryPermit {
 }
 
 /// 発行元違い・未開始等で拒否した完了操作は元の配送権限を返す。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::{FilterCallbackDeliveryPermit, TunerServiceRuntime};
+/// fn discard(runtime: &mut TunerServiceRuntime, permit: FilterCallbackDeliveryPermit) {
+///     runtime.commit_filter_callback_delivery(permit).unwrap_err();
+/// }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_service_runtime::{FilterCallbackDeliveryPermit, TunerServiceRuntime};
+/// fn discard(runtime: &TunerServiceRuntime, permit: FilterCallbackDeliveryPermit) {
+///     runtime.fail_filter_callback_before_call(permit).unwrap_err();
+/// }
+/// ```
 #[must_use = "拒否されたcallback配送権限は発行元で処理してください"]
 #[derive(Debug)]
 pub struct FilterCallbackCompletionRejection {
