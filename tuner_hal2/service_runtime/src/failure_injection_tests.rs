@@ -462,9 +462,12 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
 
     // lifecycleの値を検査するだけでなく、実際のPlayback消費関数を
     // 隔離前後で呼び、隔離後に副作用が発生する入口が拒否されることを確認する。
-    let _plan =
+    let crate::ObjectDropLeakQuarantineStart::Prepared(_plan) =
         quarantine_object_drop_leak_use_case(&mut runtime.lock().unwrap(), object_id, generation)
-            .expect("旧世代の隔離確定");
+            .expect("旧世代の隔離確定")
+    else {
+        panic!("旧世代の隔離計画が発行されていません");
+    };
     resume_tx.send(()).expect("workerを隔離後に再開");
     assert!(
         matches!(
