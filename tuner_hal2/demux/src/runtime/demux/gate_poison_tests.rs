@@ -73,13 +73,14 @@ fn dropped_producer_poison_reaches_demux_callers() {
 fn drain_poison_after_prepare_reaches_cleanup_callers() {
     for discard_events in [true, false] {
         let (mut demux, gate) = configured_filter();
-        let mut plan = demux
+        let plan = demux
             .prepare_filter_queue_cleanup(FilterRuntimeOperationRequest::new(17))
             .unwrap();
         gate.poison_data_lock_for_test();
         let error = if discard_events {
             demux
-                .discard_filter_pending_events_for_queue_cleanup(&mut plan)
+                .discard_filter_pending_events_for_queue_cleanup(plan)
+                .map(|_| ())
                 .unwrap_err()
         } else {
             demux
@@ -89,7 +90,38 @@ fn drain_poison_after_prepare_reaches_cleanup_callers() {
         };
         assert_poison(error, false);
         assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+        // 本物のdrain取消し失敗は隔離順序を修正しても診断から消さない。
+        assert!(matches!(
+            gate.begin_producer().unwrap_err().kind,
+            QueueRuntimeErrorKind::GateLockPoisoned {
+                producer_release: false,
+                drain_rollback: true,
+                ..
+            }
+        ));
     }
+}
+
+#[test]
+fn flush_fmq_failure_cancels_drain_before_isolating_filter() {
+    let (mut demux, gate) = configured_filter();
+    demux.filter_queue_runtimes.remove(&17).unwrap();
+    let (report, result) =
+        demux.execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(17));
+    assert_eq!(
+        result.unwrap_err().kind,
+        DemuxRuntimeErrorKind::QueueMissing
+    );
+    assert_eq!(
+        report.outcome(),
+        Some(FilterRuntimeOperationOutcome::Isolated {
+            failed_step: FilterRuntimeOperationStep::QueueClear,
+        })
+    );
+    assert!(gate.is_closed_and_drained().unwrap());
+    demux
+        .remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(17))
+        .unwrap();
 }
 
 #[test]

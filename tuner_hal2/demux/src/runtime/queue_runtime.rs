@@ -2780,6 +2780,31 @@ mod dvr_queue_cleanup_tests {
     }
 
     #[test]
+    fn cancelling_drain_with_changed_generation_retains_cleanup_failure() {
+        for change_parser_generation in [false, true] {
+            let gate = FilterProducerDrainGate::new(4).unwrap();
+            let drain = gate.begin_drain(FilterDrainBoundary::Flush).unwrap();
+            {
+                let mut data = gate.inner.data.lock().unwrap();
+                if change_parser_generation {
+                    data.parser_state_generation += 1;
+                } else {
+                    data.filter_delivery_generation += 1;
+                }
+            }
+            drop(drain);
+            assert_eq!(
+                gate.close().unwrap_err().kind,
+                QueueRuntimeErrorKind::GateCleanupFailed {
+                    producer_release: false,
+                    drain_rollback: true,
+                }
+            );
+            assert!(!gate.inner.data.is_poisoned());
+        }
+    }
+
+    #[test]
     fn filter_cleanup_poison_count_survives_multiple_drops_and_saturates() {
         let gate = FilterProducerDrainGate::new(4).unwrap();
         let first = gate.begin_producer().unwrap();
