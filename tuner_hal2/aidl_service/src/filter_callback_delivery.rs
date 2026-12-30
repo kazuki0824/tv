@@ -150,6 +150,53 @@ fn release_undelivered_media(
     recorded_error.map_or(release_result, Err)
 }
 
+// 保留処理の先頭エラーは状態lock内で確定済み。移管先の起床失敗は別の後処理失敗として保持する。
+fn wake_after_callback_defer(
+    runtime: &Arc<Mutex<TunerServiceRuntime>>,
+    deferred: bool,
+    defer_result: Result<(), HalError>,
+) -> Result<(), HalError> {
+    let wake_result = if deferred {
+        maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime)
+    } else {
+        Ok(())
+    };
+    match defer_result {
+        Ok(()) => wake_result,
+        Err(primary) => fail_after_cleanup(
+            "filter callback defer failed and wake failed",
+            primary,
+            wake_result,
+        ),
+    }
+}
+
+fn finish_undelivered_length_recovery(
+    context: Option<&SharedAidlServiceContext>,
+    runtime: &Arc<Mutex<TunerServiceRuntime>>,
+    handle: AidlObjectHandle,
+    prior: Option<HalError>,
+    recovery: Result<(), HalError>,
+) -> Result<(), HalError> {
+    if let Err(error) = recovery {
+        // 合成結果全体を比較し、新しい起床失敗を含む結果を既報の主因だけで除外しない。
+        if !prior
+            .as_ref()
+            .is_some_and(|previous| previous == &error || previous.primary_error() == &error)
+        {
+            let result = finish_filter_callback_delivery_failure(
+                context,
+                runtime,
+                handle,
+                CallbackDeliveryFailurePhase::RuntimePolicySkip,
+                error,
+            );
+            return prior.map_or(result, Err);
+        }
+    }
+    prior.map_or(Ok(()), Err)
+}
+
 // 未開始の長さ票はFMQのbyte列と不可分。計画・開始前の失敗でも正本の保留経路へ戻す。
 // Binder開始済みと境界失効済みの票は同じservice入口で失効と判定される。
 fn settle_undelivered_callbacks(
@@ -197,26 +244,8 @@ fn settle_undelivered_callbacks(
             Ok(())
         })();
         failures.push_result(result);
-        if deferred {
-            failures.push_result(
-                maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime),
-            );
-        }
-        if let Err(error) = failures.into_result() {
-            if !prior
-                .as_ref()
-                .is_some_and(|previous| previous == &error || previous.primary_error() == &error)
-            {
-                let result = finish_filter_callback_delivery_failure(
-                    context,
-                    runtime,
-                    handle,
-                    CallbackDeliveryFailurePhase::RuntimePolicySkip,
-                    error,
-                );
-                return prior.map_or(result, Err);
-            }
-        }
+        let recovery = wake_after_callback_defer(runtime, deferred, failures.into_result());
+        return finish_undelivered_length_recovery(context, runtime, handle, prior, recovery);
     }
     prior.map_or(Ok(()), Err)
 }
@@ -581,13 +610,9 @@ fn plan_current_callback_batch(
                     }
                 }
             }
+            let defer_result = failures.into_result();
             drop(service);
-            if deferred {
-                failures.push_result(
-                    maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime),
-                );
-            }
-            failures.into_result()?;
+            wake_after_callback_defer(runtime, deferred, defer_result)?;
         }
         Ok(plan)
     })();
@@ -1017,6 +1042,125 @@ mod tests {
     use super::*;
     use maleicacid_tuner_hal2_binder_adapter::{AidlObjectGeneration, AidlObjectId};
     use maleicacid_tuner_hal2_demux::{AvDataId, AvMediaEventDescriptor, AvMediaEventMetadata};
+
+    #[test]
+    fn deferred_callback_wake_failure_preserves_first_error_and_distinct_diagnostic() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct WakeProbe {
+            error: Option<HalError>,
+            calls: AtomicUsize,
+        }
+        impl FilterEventDispatcher for WakeProbe {
+            fn wake(&self) -> Result<(), HalError> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                self.error.clone().map_or(Ok(()), Err)
+            }
+
+            fn dispatch(
+                &self,
+                _runtime: &Arc<Mutex<TunerServiceRuntime>>,
+                _snapshots: Vec<FilterEventDeliverySnapshot>,
+            ) -> Result<(), HalError> {
+                panic!("保留移管では直接配送しない")
+            }
+        }
+
+        let handle = AidlObjectHandle::new(
+            AidlObjectKind::Filter,
+            AidlObjectId(31),
+            AidlObjectGeneration(4),
+        );
+        let defer_error =
+            HalError::internal(HalInternalKind::InvariantViolation, "Filter保留移管失敗");
+        let wake_error = HalError::internal(HalInternalKind::InvariantViolation, "Filter起床失敗");
+        let prior_error = HalError::internal(HalInternalKind::InvariantViolation, "既報の配送失敗");
+
+        for transfer in [false, true] {
+            for prior in [None, Some(defer_error.clone()), Some(prior_error.clone())] {
+                for defer_failed in [false, true] {
+                    for wake_failed in [false, true] {
+                        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                        let probe = Arc::new(WakeProbe {
+                            error: wake_failed.then(|| wake_error.clone()),
+                            calls: AtomicUsize::new(0),
+                        });
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .install_filter_event_dispatcher(probe.clone())
+                            .unwrap();
+                        let context =
+                            AidlServiceContext::from_shared_runtime_for_test(Arc::clone(&runtime));
+
+                        if let Some(error) = prior.clone() {
+                            assert_eq!(
+                                finish_filter_callback_delivery_failure(
+                                    Some(&context),
+                                    &runtime,
+                                    handle,
+                                    CallbackDeliveryFailurePhase::RuntimePolicySkip,
+                                    error.clone(),
+                                ),
+                                Err(error),
+                            );
+                        }
+                        let defer_result = if defer_failed {
+                            Err(defer_error.clone())
+                        } else {
+                            Ok(())
+                        };
+                        let recovery = wake_after_callback_defer(&runtime, transfer, defer_result);
+                        let wake_failed = transfer && wake_failed;
+                        let expected = match (defer_failed, wake_failed) {
+                            (false, false) => Ok(()),
+                            (false, true) => Err(wake_error.clone()),
+                            (true, false) => Err(defer_error.clone()),
+                            (true, true) => Err(HalError::composed_failure(
+                                "filter callback defer failed and wake failed",
+                                defer_error.clone(),
+                                wake_error.clone(),
+                            )),
+                        };
+                        assert_eq!(probe.calls.load(Ordering::Relaxed), usize::from(transfer));
+                        assert_eq!(recovery, expected);
+                        let result = finish_undelivered_length_recovery(
+                            Some(&context),
+                            &runtime,
+                            handle,
+                            prior.clone(),
+                            recovery,
+                        );
+                        assert_eq!(result, prior.clone().map_or_else(|| expected.clone(), Err));
+                        let diagnostics = context
+                            .filter_callback_delivery_diagnostic_snapshot()
+                            .unwrap();
+                        let records = diagnostics.records();
+                        let before = usize::from(prior.is_some());
+                        if let Some(error) = prior.as_ref() {
+                            assert_eq!(&records[0].error, error);
+                        }
+                        let new_record = (defer_failed || wake_failed)
+                            && !(prior.as_ref() == Some(&defer_error)
+                                && defer_failed
+                                && !wake_failed);
+                        assert_eq!(records.len(), before + usize::from(new_record));
+                        if new_record {
+                            let record = &records[before];
+                            let error = expected.unwrap_err();
+                            assert_eq!(record.error, error);
+                            assert_eq!(record.object_id, handle.object_id());
+                            assert_eq!(record.generation, handle.generation());
+                            assert_eq!(
+                                record.phase,
+                                FilterCallbackDeliveryDiagnosticPhase::CallbackRegistryAccounting
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn post_delivery_commit_failure_survives_runtime_poison_in_fallback_diagnostics() {
