@@ -38,10 +38,11 @@ use super::pcr_clock_anchor::{
     PcrClockAnchorStore, PcrObservationOutcome, PreparedPcrInvalidation,
 };
 use super::queue_runtime::{
-    DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackDeferOutcome, FilterCallbackEvent,
-    FilterCallbackOrder, FilterCallbackOrderPlan, FilterCallbackPermit, FilterCallbackStart,
-    FilterRollbackDeliveryPosition, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
-    QueueEpochDrainTxn, QueueRuntime, QueueRuntimeError, QueueRuntimeErrorKind,
+    DvrQueueDrainStep, DvrRollbackQueuePosition, FilterCallbackAdmission,
+    FilterCallbackDeferOutcome, FilterCallbackEvent, FilterCallbackOrder, FilterCallbackOrderPlan,
+    FilterCallbackPermit, FilterCallbackStart, FilterRollbackDeliveryPosition,
+    QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn, QueueRuntime,
+    QueueRuntimeError, QueueRuntimeErrorKind,
 };
 use super::source_boundary::{
     apply_filter_source_boundary_change, connect_filter_source_boundary_change,
@@ -641,6 +642,7 @@ struct DemuxRollbackEntry {
     identity: DemuxRollbackIdentity,
     snapshot: DemuxRuntimeSnapshot,
     delivery_positions: BTreeMap<i32, FilterRollbackDeliveryPosition>,
+    dvr_positions: BTreeMap<i32, DvrRollbackQueuePosition>,
 }
 
 /// 発行済みの復元票は複製できない。
@@ -1700,6 +1702,22 @@ impl DemuxRuntime {
                     .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
+        let dvr_positions = self
+            .dvrs
+            .iter()
+            .map(|(id, dvr)| {
+                let position = self
+                    .dvr_queue_runtimes
+                    .get(id)
+                    .ok_or_else(|| DemuxRuntimeError::queue_missing(*id))?
+                    .rollback_dvr_position()
+                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
+                if !dvr.state().is_closed_or_failed() && !position.is_open() {
+                    return Err(DemuxRuntimeError::invalid_state(*id));
+                }
+                Ok((*id, position))
+            })
+            .collect::<Result<BTreeMap<_, _>, DemuxRuntimeError>>()?;
         let token_id = self.next_rollback_token_id;
         self.next_rollback_token_id =
             self.next_rollback_token_id
@@ -1717,6 +1735,7 @@ impl DemuxRuntime {
                 identity: identity.clone(),
                 snapshot,
                 delivery_positions,
+                dvr_positions,
             },
         );
         Ok(DemuxRuntimeRollbackToken::new(
@@ -1776,9 +1795,45 @@ impl DemuxRuntime {
         token: DemuxRuntimeRollbackToken,
     ) -> Result<(), DemuxRuntimeRollbackFailure> {
         let entry = self.take_rollback_snapshot(token)?;
-        self.restore(entry.snapshot, &entry.delivery_positions)
-            .map_err(DemuxRuntimeRollbackFailure::Failed)?;
+        self.restore(
+            entry.snapshot,
+            &entry.delivery_positions,
+            &entry.dvr_positions,
+        )
+        .map_err(DemuxRuntimeRollbackFailure::Failed)?;
         self.rollback_snapshots.clear();
+        Ok(())
+    }
+
+    // DVRのconfigureでは論理世代を変更するため、単純なgeneration比較は未確定操作の
+    // 巻き戻しまで拒否する。保存時に固定したqueue ownerと確定epochで判定する。
+    fn validate_dvr_rollback_positions(
+        &self,
+        snapshot: &DemuxRuntimeSnapshot,
+        positions: &BTreeMap<i32, DvrRollbackQueuePosition>,
+    ) -> Result<(), DemuxRuntimeError> {
+        for (id, saved) in &snapshot.dvrs {
+            let (Some(current), Some(queue), Some(saved_position)) = (
+                self.dvrs.get(id),
+                self.dvr_queue_runtimes.get(id),
+                positions.get(id),
+            ) else {
+                return Err(DemuxRuntimeError::invalid_state(*id));
+            };
+            if current.kind() != saved.kind()
+                || (current.state().is_closed_or_failed() && !saved.state().is_closed_or_failed())
+            {
+                return Err(DemuxRuntimeError::invalid_state(*id));
+            }
+            let position = queue
+                .rollback_dvr_position()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
+            if !saved_position.same_lifetime_epoch(&position)
+                || (!saved.state().is_closed_or_failed() && !position.is_open())
+            {
+                return Err(DemuxRuntimeError::invalid_state(*id));
+            }
+        }
         Ok(())
     }
 
@@ -1786,11 +1841,13 @@ impl DemuxRuntime {
         &mut self,
         mut snapshot: DemuxRuntimeSnapshot,
         delivery_positions: &BTreeMap<i32, FilterRollbackDeliveryPosition>,
+        dvr_positions: &BTreeMap<i32, DvrRollbackQueuePosition>,
     ) -> Result<(), DemuxRuntimeError> {
         // 確定済みDemux入力境界は戻せない。未確定の境界だけ旧世代を復元する。
         if snapshot.stream_boundary_generation != self.generation() {
             return Err(DemuxRuntimeError::invalid_state(self.demux_id));
         }
+        self.validate_dvr_rollback_positions(&snapshot, dvr_positions)?;
         // snapshotのgateは現行のArcを共有する。rollbackでは古い索引の複製を戻さず、
         // 現在の保留所有状態から派生索引を再構築する。
         let mut deferred_callback_filters = BTreeSet::new();

@@ -179,6 +179,27 @@ impl QueueEpochProtocol {
     }
 }
 
+// 復元票の取得時に固定する、DVR queue-epoch ownerの生存位置。
+// 新しい世代や寿命を発行せず、既存protocolの同一性とその時点の状態だけを保持する。
+#[derive(Debug)]
+pub(super) struct DvrRollbackQueuePosition {
+    protocol: Arc<QueueEpochProtocol>,
+    epoch: u64,
+    state: QueueEpochState,
+}
+
+impl DvrRollbackQueuePosition {
+    pub(super) fn same_lifetime_epoch(&self, current: &Self) -> bool {
+        Arc::ptr_eq(&self.protocol, &current.protocol)
+            && self.epoch == current.epoch
+            && self.state == current.state
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.state == QueueEpochState::Open
+    }
+}
+
 #[derive(Debug)]
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
 pub(crate) struct QueueEpochToken {
@@ -629,6 +650,21 @@ impl QueueRuntime {
             epoch: state.epoch,
             next_epoch,
             active: true,
+        })
+    }
+
+    pub(super) fn rollback_dvr_position(
+        &self,
+    ) -> Result<DvrRollbackQueuePosition, QueueRuntimeError> {
+        let protocol = self
+            .dvr_epoch
+            .as_ref()
+            .ok_or_else(|| protocol_error("DVRキューのエポック制御が設定されていません"))?;
+        let state = protocol.state.lock().map_err(epoch_poison)?;
+        Ok(DvrRollbackQueuePosition {
+            protocol: Arc::clone(protocol),
+            epoch: state.epoch,
+            state: state.state,
         })
     }
 

@@ -14566,6 +14566,160 @@ mod tests {
     }
 
     #[test]
+    fn dvr_rollback_rejects_closed_removed_replaced_and_committed_epoch() {
+        let id = 33;
+        for kind in [DvrKind::Record, DvrKind::Playback] {
+            // Demux隔離、削除、同じ数値IDの再登録、削除なしの同ID置換、
+            // flush確定、新しい作用なしの対照をそれぞれ独立に検査する。
+            for scenario in 0..6 {
+                let mut demux = DemuxRuntime::new(1, 1);
+                let register_and_stop = |demux: &mut DemuxRuntime| {
+                    demux
+                        .register_dvr_from_typed_request(DvrRuntimeRegistrationRequest::new(
+                            id, kind, 4096, false,
+                        ))
+                        .unwrap();
+                    demux
+                        .configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(
+                            id,
+                        ))
+                        .1
+                        .unwrap();
+                    demux
+                        .start_dvr_runtime_from_typed_request(DvrRuntimeOperationRequest::new(id))
+                        .unwrap();
+                    demux
+                        .stop_dvr_runtime_from_typed_request(DvrRuntimeOperationRequest::new(id))
+                        .unwrap();
+                };
+                register_and_stop(&mut demux);
+                let initial = demux.dvr_snapshot(id).unwrap();
+                assert_eq!(initial.state, DvrRuntimeState::Stopped);
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                match scenario {
+                    0 => {
+                        demux.quarantine_runtime_from_typed_request(
+                            DemuxRuntimeQuarantineRequest::new(),
+                        )
+                    }
+                    1 | 2 => {
+                        demux
+                            .remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(id))
+                            .unwrap();
+                        if scenario == 2 {
+                            register_and_stop(&mut demux);
+                        }
+                    }
+                    3 => register_and_stop(&mut demux),
+                    4 => {
+                        let report = demux
+                            .execute_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(id))
+                            .unwrap();
+                        assert!(report.runtime_state_result.is_ok());
+                        assert!(report.record_index_reset.is_ok());
+                        let snapshot = demux.dvr_snapshot(id).unwrap();
+                        if kind == DvrKind::Playback {
+                            assert_eq!(snapshot.generation, initial.generation + 1);
+                        } else {
+                            assert_eq!(snapshot.generation, initial.generation);
+                        }
+                    }
+                    _ => {}
+                }
+                let state_before = demux.state();
+                let dvr_before = demux.dvr_snapshot(id);
+                let restore = demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
+                if scenario == 5 {
+                    restore.unwrap();
+                } else {
+                    assert_eq!(
+                        restore.unwrap_err().into_issuer_failure().kind,
+                        DemuxRuntimeErrorKind::InvalidState,
+                        "kind={kind:?} scenario={scenario}",
+                    );
+                }
+                assert_eq!(demux.state(), state_before);
+                assert_eq!(demux.dvr_snapshot(id), dvr_before);
+                if scenario >= 2 {
+                    let report = demux
+                        .execute_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(id))
+                        .unwrap();
+                    assert!(report.runtime_state_result.is_ok());
+                    assert!(report.record_index_reset.is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dvr_rollback_keeps_uncommitted_configuration_and_empty_new_child_removal() {
+        for kind in [DvrKind::Record, DvrKind::Playback] {
+            for reconfigure in [false, true] {
+                for remove_before_restore in [false, true] {
+                    let id = 33;
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    let register = |demux: &mut DemuxRuntime, id| {
+                        demux
+                            .register_dvr_from_typed_request(DvrRuntimeRegistrationRequest::new(
+                                id, kind, 4096, false,
+                            ))
+                            .unwrap();
+                    };
+                    register(&mut demux, id);
+                    let configure = |demux: &mut DemuxRuntime| {
+                        demux
+                            .configure_dvr_runtime_with_typed_request(
+                                DvrRuntimeConfigureRequest::new(id),
+                            )
+                            .1
+                            .unwrap();
+                    };
+                    if reconfigure {
+                        configure(&mut demux);
+                        demux
+                            .start_dvr_runtime_from_typed_request(DvrRuntimeOperationRequest::new(
+                                id,
+                            ))
+                            .unwrap();
+                        demux
+                            .stop_dvr_runtime_from_typed_request(DvrRuntimeOperationRequest::new(
+                                id,
+                            ))
+                            .unwrap();
+                    }
+                    let saved = demux.dvr_snapshot(id).unwrap();
+                    let token = demux
+                        .rollback_token_from_typed_request(
+                            DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                        )
+                        .unwrap();
+                    configure(&mut demux);
+                    assert_ne!(demux.dvr_snapshot(id).unwrap().generation, saved.generation);
+                    // 新規の空DVRはrollback対象であり、その除去が保存済みDVRの寿命を変えない。
+                    register(&mut demux, id + 1);
+                    if remove_before_restore {
+                        demux
+                            .remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(id + 1))
+                            .unwrap();
+                    }
+                    demux
+                        .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(
+                            token,
+                        ))
+                        .unwrap();
+                    assert_eq!(demux.dvr_snapshot(id).unwrap(), saved);
+                    assert!(demux.dvr_snapshot(id + 1).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dvr_configure_txn_does_not_rollback_generation_overflow() {
         let mut demux = DemuxRuntime::new(1, 1);
         demux
