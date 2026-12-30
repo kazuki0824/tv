@@ -1172,6 +1172,75 @@ impl<'a> ValidatedPacketIngressRequest<'a> {
     }
 }
 
+/// Filterの登録解除後も保持する割当てと、その実際のcallback発行元。
+/// 外部から別のgate・backingの組を構成できない。
+#[derive(Debug)]
+pub struct ReleaseOnlyFilterAvBacking {
+    filter_id: i32,
+    gate: FilterProducerDrainGate,
+    backing: AvSharedBacking,
+}
+
+impl ReleaseOnlyFilterAvBacking {
+    pub fn discard_owned_undelivered_media(
+        &mut self,
+        order: &FilterCallbackOrder,
+    ) -> Result<(), DemuxRuntimeError> {
+        if order.filter_id() != self.filter_id {
+            return Ok(());
+        }
+        let FilterCallbackEvent::Media(descriptor) = order.event() else {
+            return Ok(());
+        };
+        // 退役済み通知は保持中の割当てがなければ既存の失効通知として扱う。
+        if !matches!(
+            self.backing
+                .classify_release(AvHandleReleaseDescriptor::Empty, descriptor.data_id),
+            AvHandleReleaseOutcome::AllocationReleased { .. }
+        ) {
+            return Ok(());
+        }
+        reclaim_owned_undelivered_media(&self.gate, Some(&mut self.backing), order)
+    }
+
+    pub fn apply_release_after_close(
+        &mut self,
+        descriptor: AvHandleReleaseDescriptor,
+        data_id: AvDataId,
+    ) -> AvHandleReleaseOutcome {
+        self.backing.apply_release_after_close(descriptor, data_id)
+    }
+
+    pub fn release_is_complete(&self) -> bool {
+        self.backing.release_is_complete()
+    }
+
+    pub fn diagnostic_snapshot(&self) -> AvFlowDiagnosticSnapshot {
+        self.backing.diagnostic_snapshot()
+    }
+
+    #[cfg(test)]
+    fn active_allocation_count(&self) -> usize {
+        self.backing.active_allocation_count()
+    }
+}
+
+fn reclaim_owned_undelivered_media(
+    gate: &FilterProducerDrainGate,
+    backing: Option<&mut AvSharedBacking>,
+    order: &FilterCallbackOrder,
+) -> Result<(), DemuxRuntimeError> {
+    let filter_id = order.filter_id();
+    if gate
+        .reclaim_owned_undelivered_media(order, backing)
+        .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?
+    {
+        Ok(())
+    } else {
+        Err(DemuxRuntimeError::av_backing_failure(filter_id))
+    }
+}
+
 #[derive(Debug)]
 pub struct DemuxRuntime {
     demux_id: i32,
@@ -1662,17 +1731,41 @@ impl DemuxRuntime {
     pub fn take_filter_av_backing_for_release_only(
         &mut self,
         filter_id: i32,
-    ) -> Result<Option<AvSharedBacking>, DemuxRuntimeError> {
+    ) -> Result<Option<ReleaseOnlyFilterAvBacking>, DemuxRuntimeError> {
         self.close_filter_producer_gate(filter_id)?;
-        Ok(self.filter_av_backings.remove(&filter_id))
+        if !self.filter_av_backings.contains_key(&filter_id) {
+            return Ok(None);
+        }
+        let gate = self
+            .filter_producer_gates
+            .get(&filter_id)
+            .cloned()
+            .ok_or(DemuxRuntimeError::av_backing_failure(filter_id))?;
+        Ok(self
+            .filter_av_backings
+            .remove(&filter_id)
+            .map(|backing| ReleaseOnlyFilterAvBacking {
+                filter_id,
+                gate,
+                backing,
+            }))
     }
 
     pub fn restore_filter_av_backing_after_failed_remove(
         &mut self,
-        filter_id: i32,
-        backing: AvSharedBacking,
-    ) {
-        self.filter_av_backings.insert(filter_id, backing);
+        backing: ReleaseOnlyFilterAvBacking,
+    ) -> Result<(), Box<ReleaseOnlyFilterAvBacking>> {
+        let filter_id = backing.filter_id;
+        if self.filter_av_backings.contains_key(&filter_id)
+            || !self
+                .filter_producer_gates
+                .get(&filter_id)
+                .is_some_and(|gate| gate.same_owner(&backing.gate))
+        {
+            return Err(Box::new(backing));
+        }
+        self.filter_av_backings.insert(filter_id, backing.backing);
+        Ok(())
     }
 
     pub fn snapshot(&self) -> DemuxRuntimeSnapshot {
@@ -3091,19 +3184,10 @@ impl DemuxRuntime {
         order: &FilterCallbackOrder,
     ) -> Result<(), DemuxRuntimeError> {
         let filter_id = order.filter_id();
-        let FilterCallbackEvent::Media(descriptor) = order.event() else {
+        let Some(gate) = self.filter_producer_gates.get(&filter_id) else {
             return Ok(());
         };
-        if !self.owns_filter_callback_order(order) {
-            return Ok(());
-        }
-        if !order
-            .claim_undelivered_media()
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?
-        {
-            return Ok(());
-        }
-        self.discard_undelivered_filter_data_id(filter_id, descriptor.data_id)
+        reclaim_owned_undelivered_media(gate, self.filter_av_backings.get_mut(&filter_id), order)
     }
 
     pub fn project_filter_callback_start(
@@ -6767,11 +6851,15 @@ impl DemuxRuntime {
             }
             _ => return Ok(()),
         };
+        let media_data_id = match &event {
+            FilterCallbackEvent::Media(descriptor) => Some(descriptor.data_id),
+            _ => None,
+        };
         let result = self
             .filter_producer_gates
             .get(&id)
             .ok_or(None)
-            .and_then(|gate| gate.project_callback_order(id, event.clone()).map_err(Some));
+            .and_then(|gate| gate.project_callback_order(id, event).map_err(Some));
         // 発行済みの票だけが後段に所有権を渡せる。未発行のMediaはここで回収する。
         let projection_failure = match result {
             Ok(Some(order)) => {
@@ -6781,17 +6869,9 @@ impl DemuxRuntime {
             Ok(None) => None,
             Err(error) => Some(error),
         };
-        let cleanup = if let FilterCallbackEvent::Media(descriptor) = event {
-            self.discard_undelivered_filter_events(
-                id,
-                vec![PipelineGeneratedEvent::AvMedia {
-                    filter_id: id,
-                    descriptor,
-                }],
-            )
-        } else {
-            Ok(())
-        };
+        let cleanup = media_data_id.map_or(Ok(()), |data_id| {
+            self.discard_undelivered_filter_data_id(id, data_id)
+        });
         if let Some(projection) = projection_failure {
             self.quarantine_filter_runtime(id);
             let primary = projection.map_or_else(
@@ -7333,6 +7413,142 @@ mod undelivered_av_tests {
         delivered.data_id
     }
 
+    fn projected_media() -> (DemuxRuntime, FilterCallbackOrder, AvDataId) {
+        let mut demux = DemuxRuntime::new(1, 1);
+        let id = 19;
+        demux
+            .register_filter(DemuxRuntime::open_filter_runtime(
+                id,
+                1,
+                PipelineOpenKind::Av,
+                None,
+            ))
+            .unwrap();
+        demux
+            .configure_filter_runtime(
+                id,
+                FilterPipelineConfig {
+                    tpid: Some(401),
+                    raw: false,
+                    record_index: None,
+                },
+            )
+            .unwrap();
+        demux.start_filter_runtime(id).unwrap();
+        let AvPayloadDeliveryOutcome::Delivered(descriptor) =
+            demux.allocate_filter_av_payload_for_test(id, 13).unwrap()
+        else {
+            panic!("AV backing allocation failed")
+        };
+        let data_id = descriptor.data_id;
+        let order = demux
+            .filter_producer_gates
+            .get(&id)
+            .unwrap()
+            .project_callback_order(id, FilterCallbackEvent::Media(descriptor))
+            .unwrap()
+            .unwrap();
+        (demux, order, data_id)
+    }
+
+    #[test]
+    fn failed_actual_media_reclaim_does_not_consume_terminal_authority() {
+        let (mut demux, order, _) = projected_media();
+        let id = order.filter_id();
+        let backing = demux.filter_av_backings.remove(&id).unwrap();
+        assert_eq!(
+            demux.discard_owned_undelivered_media(&order),
+            Err(DemuxRuntimeError::av_backing_failure(id))
+        );
+        // 同じ票・同じbackingを戻した再試行だけで回収が成立する。
+        demux.filter_av_backings.insert(id, backing);
+        demux.discard_owned_undelivered_media(&order).unwrap();
+        assert_eq!(
+            demux.filter_av_active_allocation_count_for_test(id),
+            Some(0)
+        );
+        demux.discard_owned_undelivered_media(&order).unwrap();
+        assert_eq!(
+            demux
+                .av_flow_diagnostic_snapshot(id)
+                .unwrap()
+                .discarded_undelivered,
+            1
+        );
+        assert!(
+            demux.filter_callback_admission(&order).unwrap().is_none()
+                || demux
+                    .filter_callback_admission(&order)
+                    .unwrap()
+                    .unwrap()
+                    .acquire()
+                    .unwrap()
+                    .is_none()
+        );
+    }
+
+    #[test]
+    fn retired_media_backing_requires_issuing_gate_even_when_ids_match() {
+        for delivered in [false, true] {
+            let (mut a, a_order, a_id) = projected_media();
+            let (mut b, b_order, b_id) = projected_media();
+            let id = a_order.filter_id();
+            assert_eq!(id, b_order.filter_id());
+            assert_eq!(a_id, b_id);
+            if delivered {
+                let mut permit = a
+                    .filter_callback_admission(&a_order)
+                    .unwrap()
+                    .unwrap()
+                    .acquire()
+                    .unwrap()
+                    .unwrap();
+                assert!(a
+                    .begin_callback_delivery_call(id, &mut permit, &[&a_order])
+                    .unwrap());
+                a.commit_callback_delivery(id, permit).unwrap();
+            }
+            // live側にもforeign orderを渡し、数値上同じ割当てを消費しない。
+            b.discard_owned_undelivered_media(&a_order).unwrap();
+            assert_eq!(b.filter_av_active_allocation_count_for_test(id), Some(1));
+            let mut a_backing = a
+                .take_filter_av_backing_for_release_only(id)
+                .unwrap()
+                .unwrap();
+            let b_backing = b
+                .take_filter_av_backing_for_release_only(id)
+                .unwrap()
+                .unwrap();
+            // 別gateへ復元することも出来ない。元のbackingを返す。
+            let mut b_backing = *a
+                .restore_filter_av_backing_after_failed_remove(b_backing)
+                .unwrap_err();
+            b_backing.discard_owned_undelivered_media(&a_order).unwrap();
+            a_backing.discard_owned_undelivered_media(&b_order).unwrap();
+            assert_eq!(a_backing.active_allocation_count(), 1);
+            assert_eq!(b_backing.active_allocation_count(), 1);
+            a.remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(id))
+                .unwrap();
+            b.remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(id))
+                .unwrap();
+            a_backing.discard_owned_undelivered_media(&a_order).unwrap();
+            b_backing.discard_owned_undelivered_media(&b_order).unwrap();
+            assert_eq!(a_backing.active_allocation_count(), usize::from(delivered));
+            assert_eq!(b_backing.active_allocation_count(), 0);
+            // 同じ票からの再回収は冪等で、配送済みの割当てにはクライアントの解放が必要。
+            a_backing.discard_owned_undelivered_media(&a_order).unwrap();
+            b_backing.discard_owned_undelivered_media(&b_order).unwrap();
+            if delivered {
+                assert_eq!(
+                    a_backing.apply_release_after_close(AvHandleReleaseDescriptor::Empty, a_id),
+                    AvHandleReleaseOutcome::AllocationReleased { data_id: a_id }
+                );
+            }
+            assert!(a_backing.release_is_complete());
+            assert!(b_backing.release_is_complete());
+        }
+    }
+
     #[test]
     fn extracted_av_batch_recovers_all_remaining_ids_after_one_discard_failure() {
         #[derive(Clone, Copy, Debug)]
@@ -7398,7 +7614,9 @@ mod undelivered_av_tests {
                                 let backing = result.unwrap().unwrap();
                                 assert_eq!(backing.active_allocation_count(), 1);
                                 assert_eq!(backing.diagnostic_snapshot().active_bytes, 13);
-                                demux.restore_filter_av_backing_after_failed_remove(19, backing);
+                                demux
+                                    .restore_filter_av_backing_after_failed_remove(backing)
+                                    .unwrap();
                             }
                         }
                         Cleanup::StreamBoundary => {

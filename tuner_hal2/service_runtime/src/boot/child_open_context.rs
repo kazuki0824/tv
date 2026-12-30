@@ -274,7 +274,13 @@ impl TunerServiceRuntime {
             .is_err()
         {
             if let Some(backing) = release_only_backing {
-                demux_runtime.restore_filter_av_backing_after_failed_remove(id, backing);
+                if let Err(backing) =
+                    demux_runtime.restore_filter_av_backing_after_failed_remove(backing)
+                {
+                    // 後片付け失敗時も元gate付きの割当てを失わない。
+                    self.release_only_filter_av_backings.insert(id, *backing);
+                    self.release_only_filter_types.insert(id, open_type);
+                }
             }
             demux_runtime.quarantine_runtime_from_typed_request(
                 maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
@@ -661,9 +667,9 @@ impl TunerServiceRuntime {
         &mut self,
         snapshot: &crate::FilterEventDeliverySnapshot,
     ) -> Result<(), HalError> {
-        let crate::FilterEventDelivery::Media(event) = snapshot.event() else {
+        if !matches!(snapshot.event(), crate::FilterEventDelivery::Media(_)) {
             return Ok(());
-        };
+        }
         // 数値IDが一致しても別登録簿の票は回収権限にならない。
         self.validate_callback_snapshot_origin(snapshot)?;
         let entry = self
@@ -731,31 +737,15 @@ impl TunerServiceRuntime {
             {
                 return Ok(());
             }
-            if let Some(backing) = self.release_only_filter_av_backings.get(&filter_id) {
-                // AV data IDはservice内で一意。退役済みgateでは同一objectの保持中割当ても照合する。
-                if !matches!(
-                    backing.classify_release(
-                        maleicacid_tuner_hal2_demux::AvHandleReleaseDescriptor::Empty,
-                        event.data_id,
-                    ),
-                    maleicacid_tuner_hal2_demux::AvHandleReleaseOutcome::AllocationReleased { .. }
-                ) {
-                    return Ok(());
+            if let Some(backing) = self.release_only_filter_av_backings.get_mut(&filter_id) {
+                backing
+                    .discard_owned_undelivered_media(order)
+                    .map_err(super::demux_runtime_error_to_hal)?;
+                if backing.release_is_complete() {
+                    self.release_only_filter_av_backings.remove(&filter_id);
+                    self.release_only_filter_types.remove(&filter_id);
                 }
-                if !order.claim_undelivered_media().map_err(|error| {
-                    super::demux_runtime_error_to_hal(
-                        maleicacid_tuner_hal2_demux::DemuxRuntimeError::queue_runtime_error(
-                            filter_id, error,
-                        ),
-                    )
-                })? {
-                    return Ok(());
-                }
-                return self.release_filter_av_after_close(
-                    filter_id,
-                    maleicacid_tuner_hal2_demux::AvHandleReleaseDescriptor::Empty,
-                    event.data_id.0,
-                );
+                return Ok(());
             }
             if let Some(registered) = self.registry.filter(FilterRuntimeId(filter_id)) {
                 if self
@@ -771,21 +761,31 @@ impl TunerServiceRuntime {
             }
             return Ok(());
         }
-        // AIDL用fixtureには実際の順序票がないため、従来の解放入口を維持する。
-        let entry = entry?;
-        if entry.last_reference_ended
-            && self
-                .registry
-                .filter(FilterRuntimeId(snapshot.filter_id()))
-                .is_none()
+        // 実順序票を持たない数値解放はAIDL試験専用fixtureからだけ到達可能。
+        #[cfg(feature = "aidl-service-test-support")]
+        if let super::FilterCallbackSnapshotDelivery::Fixture(crate::FilterEventDelivery::Media(
+            event,
+        )) = &snapshot.delivery
         {
-            return Ok(());
+            let entry = entry?;
+            if entry.last_reference_ended
+                && self
+                    .registry
+                    .filter(FilterRuntimeId(snapshot.filter_id()))
+                    .is_none()
+            {
+                return Ok(());
+            }
+            return self.release_filter_av_allocation(
+                snapshot.filter_id(),
+                maleicacid_tuner_hal2_demux::AvHandleReleaseDescriptor::Empty,
+                event.data_id.0,
+            );
         }
-        self.release_filter_av_allocation(
-            snapshot.filter_id(),
-            maleicacid_tuner_hal2_demux::AvHandleReleaseDescriptor::Empty,
-            event.data_id.0,
-        )
+        Err(HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "未配送Mediaにcallback順序票がありません",
+        ))
     }
 
     fn release_filter_av_allocation(

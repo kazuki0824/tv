@@ -19,10 +19,10 @@ use maleicacid_tuner_hal2_demux::config::{
 };
 use maleicacid_tuner_hal2_demux::OpenFilterRequest;
 use maleicacid_tuner_hal2_demux::{
-    AvSharedBacking, DemuxRuntimeError, DemuxRuntimeErrorKind,
-    DemuxRuntimeState, DvrKind, DvrRuntimeState, FilterCallbackOrderPlan, PipelineBoundaryReason,
-    PipelineDiagnostic, PipelineReport, PipelineResetReport, StreamBoundaryReport, TsInputOrigin,
-    TsPacketValidationError, ValidatedTsPacket,
+    DemuxRuntimeError, DemuxRuntimeErrorKind, DemuxRuntimeState,
+    DvrKind, DvrRuntimeState, FilterCallbackOrderPlan, PipelineBoundaryReason, PipelineDiagnostic,
+    PipelineReport, PipelineResetReport, ReleaseOnlyFilterAvBacking, StreamBoundaryReport,
+    TsInputOrigin, TsPacketValidationError, ValidatedTsPacket,
 };
 #[cfg(test)]
 use maleicacid_tuner_hal2_descrambler::DescramblerKeyToken;
@@ -863,7 +863,7 @@ pub struct TunerServiceRuntime {
     failure_state: ServiceFailureState,
     capability_snapshot: CapabilitySnapshot,
     capacity_ledger: CapacityLedger,
-    release_only_filter_av_backings: BTreeMap<i32, AvSharedBacking>,
+    release_only_filter_av_backings: BTreeMap<i32, ReleaseOnlyFilterAvBacking>,
     release_only_filter_types: BTreeMap<i32, FilterOpenType>,
     registry: RuntimeRegistry,
     object_table: RuntimeObjectTable,
@@ -1889,22 +1889,11 @@ mod raw_filter_event_projection_tests {
                     is_secure_memory: false,
                 }),
             );
-            let mut backing = AvSharedBacking::new();
-            let allocation = backing
-                .allocate_payload_bytes(
-                    &[1, 2, 3],
-                    maleicacid_tuner_hal2_demux::AvMediaEventMetadata::default(),
-                )
-                .unwrap();
-            assert!(matches!(
-                allocation,
-                maleicacid_tuner_hal2_demux::AvPayloadDeliveryOutcome::Delivered(_)
-            ));
-            runtime
-                .registry
-                .demux_runtime_mut(DemuxRuntimeId(demux_id))
-                .unwrap()
-                .restore_filter_av_backing_after_failed_remove(filter_id, backing);
+            let packet = packet_with_payload(0x101, true, &callback_test_audio_pes());
+            let (_, media) = push_and_project(&mut runtime, demux_id, &packet);
+            assert!(media
+                .iter()
+                .any(|snapshot| matches!(snapshot.event(), FilterEventDelivery::Media(_))));
             let object_id = AidlObjectId(20_000 + i64::from(filter_id));
             if last_reference {
                 runtime
@@ -2608,7 +2597,6 @@ mod raw_filter_event_projection_tests {
             .unwrap()
     }
 
-    #[cfg(feature = "test-playback-fmq")]
     fn callback_test_audio_pes() -> Vec<u8> {
         // 48kHz AAC-LCの13byte ADTSを4個、PTS=90000の同じPESへ格納する。
         let mut pes = vec![0, 0, 1, 0xc0, 0, 60, 0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21];
@@ -2924,13 +2912,54 @@ mod raw_filter_event_projection_tests {
     }
 
     #[cfg(feature = "test-playback-fmq")]
+    fn add_duplicate_filter_gate_for_test(
+        service: &mut TunerServiceRuntime,
+        filter_id: i32,
+        config: &FilterConfig,
+        validated: &ValidatedTsPacket<'_>,
+    ) -> (i32, PipelineReport) {
+        use maleicacid_tuner_hal2_demux::{
+            FilterRuntimeConfigureRequest, FilterRuntimeOperationRequest,
+            FilterRuntimeRegistrationRequest,
+        };
+        // 独立gateに同じfilter IDを持たせる不変条件違反を注入する。
+        let id = service.allocate_demux_runtime().unwrap().id.0;
+        let wrong = service
+            .registry
+            .demux_runtime_mut(DemuxRuntimeId(id))
+            .unwrap();
+        wrong
+            .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
+                filter_id,
+                &OpenFilterRequest {
+                    open_type: config.open_type,
+                    buffer_size: 4096,
+                    callback_present: true,
+                },
+                16,
+            ))
+            .unwrap();
+        wrong
+            .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                filter_id,
+                config.clone(),
+            ))
+            .1
+            .unwrap();
+        wrong
+            .start_filter_runtime_from_typed_request(FilterRuntimeOperationRequest::new(filter_id))
+            .unwrap();
+        let report = wrong.push_validated_ts_packet_from_typed_request(
+            ValidatedPacketIngressRequest::new(validated, TsInputOrigin::frontend(1)),
+        );
+        (id, report)
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn live_projection_rejects_wrong_registered_gate_with_equal_ids() {
         use crate::registry::FilterRegistryEntry;
-        use maleicacid_tuner_hal2_demux::{
-            AvSettings, FilterRuntimeConfigureRequest, FilterRuntimeOperationRequest,
-            FilterRuntimeRegistrationRequest,
-        };
+        use maleicacid_tuner_hal2_demux::AvSettings;
         let config = FilterConfig {
             open_type: FilterOpenType::TsAudio,
             tpid: 0x100,
@@ -2962,36 +2991,8 @@ mod raw_filter_event_projection_tests {
         };
         for issuer_present in [false, true] {
             let (mut service, d1, filter_id) = make();
-            let d2 = service.allocate_demux_runtime().unwrap().id.0;
-            let wrong = service
-                .registry
-                .demux_runtime_mut(DemuxRuntimeId(d2))
-                .unwrap();
-            // 独立gateに同じfilter IDを持たせる不変条件違反を注入する。
-            wrong
-                .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
-                    filter_id,
-                    &OpenFilterRequest {
-                        open_type: config.open_type,
-                        buffer_size: 4096,
-                        callback_present: true,
-                    },
-                    16,
-                ))
-                .unwrap();
-            wrong
-                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
-                    filter_id,
-                    config.clone(),
-                ))
-                .1
-                .unwrap();
-            wrong
-                .start_filter_runtime_from_typed_request(FilterRuntimeOperationRequest::new(
-                    filter_id,
-                ))
-                .unwrap();
-            let mut wrong_report = push(&mut service, d2);
+            let (d2, mut wrong_report) =
+                add_duplicate_filter_gate_for_test(&mut service, filter_id, &config, &validated);
             let (mut foreign, df, ff) = make();
             assert_eq!(ff, filter_id);
             let mut report = if issuer_present {
@@ -3051,10 +3052,7 @@ mod raw_filter_event_projection_tests {
     fn projected_media_cleanup_recovers_actual_issuer_after_registration_fault() {
         use crate::object_close_txn::{close_object_use_case, finish_simulated_public_close};
         use crate::registry::FilterRegistryEntry;
-        use maleicacid_tuner_hal2_demux::{
-            AvHandleReleaseDescriptor, AvSettings, FilterRuntimeConfigureRequest,
-            FilterRuntimeOperationRequest, FilterRuntimeRegistrationRequest,
-        };
+        use maleicacid_tuner_hal2_demux::{AvHandleReleaseDescriptor, AvSettings};
         use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
 
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3207,52 +3205,22 @@ mod raw_filter_event_projection_tests {
                                 }
                                 let wrong_demux =
                                     if matches!(fault, Fault::WrongGate | Fault::GoneIssuer) {
-                                        let id = service.allocate_demux_runtime().unwrap().id.0;
-                                        let wrong = service
-                                            .registry
-                                            .demux_runtime_mut(DemuxRuntimeId(id))
-                                            .unwrap();
-                                        wrong
-                                            .register_filter_from_typed_request(
-                                                FilterRuntimeRegistrationRequest::new(
-                                                    filter_id,
-                                                    &OpenFilterRequest {
-                                                        open_type: config.open_type,
-                                                        buffer_size: 4096,
-                                                        callback_present: true,
-                                                    },
-                                                    16,
-                                                ),
-                                            )
-                                            .unwrap();
-                                        wrong
-                                            .configure_filter_runtime_with_typed_request(
-                                                FilterRuntimeConfigureRequest::new(
-                                                    filter_id,
-                                                    config.clone(),
-                                                ),
-                                            )
-                                            .1
-                                            .unwrap();
-                                        wrong
-                                            .start_filter_runtime_from_typed_request(
-                                                FilterRuntimeOperationRequest::new(filter_id),
-                                            )
-                                            .unwrap();
-                                        let _report = wrong
-                                            .push_validated_ts_packet_from_typed_request(
-                                                ValidatedPacketIngressRequest::new(
-                                                    &validated,
-                                                    TsInputOrigin::frontend(1),
-                                                ),
-                                            );
+                                        let (id, _report) = add_duplicate_filter_gate_for_test(
+                                            &mut service,
+                                            filter_id,
+                                            &config,
+                                            &validated,
+                                        );
                                         assert_eq!(
-                                            wrong
+                                            service
+                                                .registry
+                                                .demux_runtime(DemuxRuntimeId(id))
+                                                .unwrap()
                                                 .av_flow_diagnostic_snapshot(filter_id)
                                                 .unwrap()
                                                 .active_event_local,
                                             4,
-                                            "{context}"
+                                            "{context}",
                                         );
                                         Some(id)
                                     } else {

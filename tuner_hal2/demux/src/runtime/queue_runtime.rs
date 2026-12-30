@@ -1258,6 +1258,13 @@ pub enum FilterCallbackEvent {
 ///     let _ = demux.block_filter_callback_generation(start);
 /// }
 /// ```
+/// 未配送Mediaの終端確定は実割当ての回収と分離して公開しない。
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_demux::FilterCallbackOrder;
+/// fn consume_without_reclaim(order: &FilterCallbackOrder) {
+///     order.claim_undelivered_media().unwrap();
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "callback配送権限は正規の配送入口で処理してください"]
 pub struct FilterCallbackOrder {
@@ -1337,16 +1344,26 @@ impl FilterCallbackOrder {
     pub fn event(&self) -> &FilterCallbackEvent {
         &self.event
     }
-    /// Mediaの未配送回収を一度だけ確定し、同じ票からの配送開始を遮断する。
-    /// flushで古い世代になった未配送票も回収できる。
-    pub fn claim_undelivered_media(&self) -> Result<bool, QueueRuntimeError> {
+    /// 未配送Mediaの実割当てを回収した場合だけ終端を確定する。
+    /// 発行gateの所有者だけが自分のbackingを渡す。
+    fn reclaim_undelivered_media(
+        &self,
+        backing: Option<&mut crate::av::AvSharedBacking>,
+    ) -> Result<bool, QueueRuntimeError> {
+        let FilterCallbackEvent::Media(descriptor) = &self.event else {
+            return Ok(true);
+        };
         let Some(terminal) = &self.key.media_terminal else {
             return Ok(false);
         };
         let mut data = self.key.gate.lock_data()?;
-        if terminal.swap(true, Ordering::Relaxed) {
+        if terminal.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        if !backing.is_some_and(|backing| backing.discard_undelivered_data_id(descriptor.data_id)) {
             return Ok(false);
         }
+        terminal.store(true, Ordering::Relaxed);
         if data.filter_delivery_generation == self.key.generation
             && data
                 .projected_callback_orders
@@ -1891,6 +1908,18 @@ impl FilterProducerDrainGate {
 
     pub(crate) fn owns_callback_order(&self, order: &FilterCallbackOrder) -> bool {
         Arc::ptr_eq(&self.inner, &order.key.gate)
+    }
+
+    /// 回収不要または実回収済みならtrue、実割当ての欠損ならfalseとする。
+    pub(super) fn reclaim_owned_undelivered_media(
+        &self,
+        order: &FilterCallbackOrder,
+        backing: Option<&mut crate::av::AvSharedBacking>,
+    ) -> Result<bool, QueueRuntimeError> {
+        if !self.owns_callback_order(order) {
+            return Ok(true);
+        }
+        order.reclaim_undelivered_media(backing)
     }
 
     pub(crate) fn owns_callback_permit(&self, permit: &FilterCallbackPermit) -> bool {
