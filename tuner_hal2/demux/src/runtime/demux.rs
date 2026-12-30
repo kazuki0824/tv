@@ -2578,7 +2578,9 @@ impl DemuxRuntime {
         // 録画TSはDVRへ書く。Filter側の未配送通知だけを失効し、累積録画位置は維持する。
         let drain = self
             .begin_filter_output_boundary_drain(filter_id)
-            .inspect_err(|_| self.quarantine_filter_runtime(filter_id))?;
+            .inspect_err(|_| {
+                self.quarantine_filter_runtime(filter_id);
+            })?;
         if let Some(drain) = drain {
             if let Err(error) = drain.commit() {
                 self.quarantine_filter_runtime(filter_id);
@@ -2616,7 +2618,9 @@ impl DemuxRuntime {
             .is_some_and(FilterRuntime::queue_present);
         let mut drain = self
             .begin_filter_output_boundary_drain(filter_id)
-            .inspect_err(|_| self.quarantine_filter_runtime(filter_id))?;
+            .inspect_err(|_| {
+                self.quarantine_filter_runtime(filter_id);
+            })?;
         if queue_present && self.clear_filter_queue_runtime(filter_id).is_err() {
             drop(drain);
             self.quarantine_filter_runtime(filter_id);
@@ -3480,21 +3484,16 @@ impl DemuxRuntime {
     }
 
     pub(crate) fn validate_callback_delivery_for_same_configure(
-        &mut self,
+        &self,
         filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
-        let result = self
-            .filter_producer_gates
+        self.filter_producer_gates
             .get(&filter_id)
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))
             .and_then(|gate| {
                 gate.validate_same_configure()
                     .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
-            });
-        if result.is_err() {
-            self.quarantine_filter_runtime(filter_id);
-        }
-        result
+            })
     }
 
     #[cfg(test)]
@@ -5428,10 +5427,16 @@ impl DemuxRuntime {
         }
     }
 
-    pub(crate) fn quarantine_filter_runtime(&mut self, filter_id: i32) {
+    /// 局所隔離を続行し、実際の後片付けで発生した最初の失敗を返す。
+    pub(crate) fn quarantine_filter_runtime(
+        &mut self,
+        filter_id: i32,
+    ) -> Option<DemuxRuntimeError> {
         let downstream_ids = self.source_filter_downstream_ids(filter_id);
         let source_generation = self.filters.get(&filter_id).map(FilterRuntime::generation);
-        if self.close_filter_producer_gate(filter_id).is_err() {
+        let mut failures = FirstErrorCollector::new();
+        if let Err(error) = self.close_filter_producer_gate(filter_id) {
+            failures.push_error(error);
             self.state = DemuxRuntimeState::Quarantined;
         }
         if let Some(filter) = self.filters.get_mut(&filter_id) {
@@ -5439,10 +5444,10 @@ impl DemuxRuntime {
         }
         if !downstream_ids.is_empty() {
             if let Some(source_generation) = source_generation {
-                if self
-                    .reset_raw_filter_boundary(filter_id, source_generation, true)
-                    .is_err()
+                if let Err(error) =
+                    self.reset_raw_filter_boundary(filter_id, source_generation, true)
                 {
+                    failures.push_error(error);
                     self.state = DemuxRuntimeState::Quarantined;
                 }
             }
@@ -5450,18 +5455,20 @@ impl DemuxRuntime {
         self.invalidate_pcr_clock_anchor(filter_id);
         if let Some(source_generation) = source_generation {
             for sink_filter_id in downstream_ids {
-                if SourceBoundaryTxn::reset_existing_connection(
+                if let Err(error) = SourceBoundaryTxn::reset_existing_connection(
                     self,
                     sink_filter_id,
                     filter_id,
                     Some(source_generation),
-                )
-                .is_err()
-                {
-                    self.quarantine_filter_runtime(sink_filter_id);
+                ) {
+                    failures.push_error(error);
+                    if let Some(error) = self.quarantine_filter_runtime(sink_filter_id) {
+                        failures.push_error(error);
+                    }
                 }
             }
         }
+        failures.into_result().err()
     }
 
     pub(crate) fn quarantine_dvr_runtime(&mut self, dvr_id: i32) {

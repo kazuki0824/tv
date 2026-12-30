@@ -3063,6 +3063,88 @@ mod raw_filter_event_projection_tests {
 
     #[cfg(feature = "test-playback-fmq")]
     #[test]
+    fn same_settings_reconfigure_preserves_primary_without_fabricating_rollback() {
+        use maleicacid_tuner_hal2_demux::{
+            FilterConfigureOutcome, FilterConfigureStep, FilterRuntimeState,
+        };
+        let config = FilterConfig {
+            open_type: FilterOpenType::TsRaw,
+            tpid: 0x100,
+            kind: FilterConfigKind::TsRaw,
+        };
+        for fault in 0..3 {
+            let (mut service, demux_id, filter_id) =
+                configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+            service.transact_stop_filter_runtime(filter_id).unwrap();
+            let demux = service
+                .registry
+                .demux_runtime(DemuxRuntimeId(demux_id))
+                .unwrap();
+            match fault {
+                1 => demux.close_filter_producer_gate_for_test(filter_id),
+                2 => demux.poison_filter_producer_gate_for_test(filter_id),
+                _ => {}
+            }
+            let result = service.configure_filter_runtime_request(filter_id, config.clone());
+            let diagnostic = service.demux_transaction_diagnostics();
+            let demux = service
+                .registry
+                .demux_runtime(DemuxRuntimeId(demux_id))
+                .unwrap();
+            let filter = demux.filter_snapshot(filter_id).unwrap();
+            if fault == 0 {
+                result.unwrap();
+                assert!(diagnostic.records().is_empty());
+                assert_eq!(filter.state, FilterRuntimeState::Stopped);
+                assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                continue;
+            }
+            assert_eq!(filter.state, FilterRuntimeState::Failed);
+            let [DemuxTransactionDiagnosticRecord::FilterConfigure {
+                report,
+                error: primary,
+                ..
+            }] = diagnostic.records()
+            else {
+                panic!("設定失敗の診断を1件報告すること");
+            };
+            assert_eq!(
+                report.steps(),
+                &[
+                    FilterConfigureStep::ValidateState,
+                    FilterConfigureStep::ValidateSettings,
+                    FilterConfigureStep::ValidateCallbackDelivery,
+                    FilterConfigureStep::QuarantineAfterValidationFailure,
+                ]
+            );
+            let Some(FilterConfigureOutcome::QuarantinedBeforeCommit {
+                failed_step: FilterConfigureStep::ValidateCallbackDelivery,
+                cleanup_error,
+            }) = report.outcome()
+            else {
+                panic!("設定変更前の隔離結果を報告すること");
+            };
+            let public = result.unwrap_err();
+            if fault == 1 {
+                assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                assert_eq!(cleanup_error, None);
+                assert_eq!(&public, primary);
+                assert!(public.cleanup_error().is_none());
+            } else {
+                assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                assert_eq!(public.primary_error(), primary);
+                assert!(matches!(
+                    public.primary_error(),
+                    HalError::FilterGateLockPoisoned { .. }
+                ));
+                let cleanup = TunerServiceRuntime::map_filter_runtime_error(cleanup_error.unwrap());
+                assert_eq!(public.cleanup_error(), Some(&cleanup));
+                assert!(matches!(cleanup, HalError::FilterGateLockPoisoned { .. }));
+            }
+        }
+    }
+
+    #[test]
     fn unprojected_media_cleanup_rejects_equal_ids_from_another_gate() {
         use maleicacid_tuner_hal2_demux::AvSettings;
         let config = FilterConfigKind::TsAv(AvSettings {
@@ -3116,7 +3198,6 @@ mod raw_filter_event_projection_tests {
         assert_eq!(flow(&b).active_event_local, 4);
     }
 
-    #[cfg(feature = "test-playback-fmq")]
     fn add_duplicate_filter_gate_for_test(
         service: &mut TunerServiceRuntime,
         filter_id: i32,
@@ -3160,7 +3241,6 @@ mod raw_filter_event_projection_tests {
         (id, report)
     }
 
-    #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn live_projection_rejects_wrong_registered_gate_with_equal_ids() {
         use crate::registry::FilterRegistryEntry;

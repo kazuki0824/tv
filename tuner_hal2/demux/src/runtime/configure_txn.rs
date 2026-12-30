@@ -9,6 +9,8 @@ use crate::packet_pipeline::{FilterPipelineConfig, PipelineOpenKind};
 pub enum FilterConfigureStep {
     ValidateState,
     ValidateSettings,
+    ValidateCallbackDelivery,
+    QuarantineAfterValidationFailure,
     ClearOldFmq,
     ClearOldAvBacking,
     DisconnectOldSource,
@@ -36,6 +38,10 @@ pub enum FilterConfigureOutcome {
     Noop,
     Failed {
         failed_step: FilterConfigureStep,
+    },
+    QuarantinedBeforeCommit {
+        failed_step: FilterConfigureStep,
+        cleanup_error: Option<DemuxRuntimeError>,
     },
     RolledBack {
         failed_step: FilterConfigureStep,
@@ -244,13 +250,14 @@ impl FilterConfigureTxn {
             // 同一設定ではFMQと対応する未配送通知（投影済みを含む）を保持する。
             // 古いstartIdだけを新しい予約で置換する。
             if snapshot.has_started_once {
+                self.record_step(FilterConfigureStep::ValidateCallbackDelivery);
                 if let Err(error) =
                     demux.validate_callback_delivery_for_same_configure(self.filter_id)
                 {
-                    self.outcome = Some(FilterConfigureOutcome::Quarantined {
-                        failed_step: FilterConfigureStep::Commit,
-                        rollback_step: FilterConfigureStep::QuarantineOnRollbackFailure,
-                        rollback_error: error.kind,
+                    self.record_step(FilterConfigureStep::QuarantineAfterValidationFailure);
+                    self.outcome = Some(FilterConfigureOutcome::QuarantinedBeforeCommit {
+                        failed_step: FilterConfigureStep::ValidateCallbackDelivery,
+                        cleanup_error: demux.quarantine_filter_runtime(self.filter_id),
                     });
                     return (self, Err(error));
                 }

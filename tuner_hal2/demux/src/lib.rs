@@ -14680,6 +14680,104 @@ mod tests {
     }
 
     #[test]
+    fn same_settings_reconfigure_reports_only_actual_quarantine_cleanup_failure() {
+        let config = FilterConfig {
+            open_type: FilterOpenType::TsRaw,
+            tpid: 0x100,
+            kind: FilterConfigKind::TsRaw,
+        };
+        for fault in 0..4 {
+            let mut demux = DemuxRuntime::new(1, 1);
+            let id = 74;
+            demux
+                .register_filter(open_filter_runtime_with_queue(
+                    id,
+                    1,
+                    config.open_type,
+                    None,
+                ))
+                .unwrap();
+            let request = || FilterRuntimeConfigureRequest::new(id, config.clone());
+            demux
+                .configure_filter_runtime_with_typed_request(request())
+                .1
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+            let sink_id = 75;
+            if fault == 3 {
+                start_wildcard_pes_filter_for_test(&mut demux, sink_id, config.tpid);
+                demux.stop_filter_runtime(sink_id).unwrap();
+                demux.set_filter_source_non_null(sink_id, id).1.unwrap();
+            }
+            demux.stop_filter_runtime(id).unwrap();
+            let before = demux.filter_snapshot(id).unwrap();
+            match fault {
+                1 => demux.close_filter_producer_gate_for_test(id),
+                2 => demux.poison_filter_producer_gate_for_test(id),
+                3 => {
+                    demux.close_filter_producer_gate_for_test(id);
+                    demux.poison_filter_producer_gate_for_test(sink_id);
+                }
+                _ => {}
+            }
+            let (report, result) = demux.configure_filter_runtime_with_typed_request(request());
+            let after = demux.filter_snapshot(id).unwrap();
+            assert_eq!(after.generation, before.generation);
+            assert_eq!(after.pipeline_config, before.pipeline_config);
+            let mut steps = vec![
+                FilterConfigureStep::ValidateState,
+                FilterConfigureStep::ValidateSettings,
+                FilterConfigureStep::ValidateCallbackDelivery,
+            ];
+            if fault == 0 {
+                steps.push(FilterConfigureStep::Commit);
+                assert_eq!(result, Ok(FilterConfigureOutcome::Noop));
+                assert_eq!(report.outcome(), Some(FilterConfigureOutcome::Noop));
+                assert_eq!(after.state, FilterRuntimeState::Stopped);
+                assert_eq!(demux.state(), DemuxRuntimeState::Open);
+            } else {
+                steps.push(FilterConfigureStep::QuarantineAfterValidationFailure);
+                let primary = result.unwrap_err();
+                let Some(FilterConfigureOutcome::QuarantinedBeforeCommit {
+                    failed_step: FilterConfigureStep::ValidateCallbackDelivery,
+                    cleanup_error,
+                }) = report.outcome()
+                else {
+                    panic!("事前検査の失敗と隔離結果を報告すること");
+                };
+                assert_eq!(after.state, FilterRuntimeState::Failed);
+                assert_eq!(after.next_start_id, before.next_start_id);
+                if fault == 1 {
+                    assert_eq!(primary.kind, DemuxRuntimeErrorKind::QueueRuntimeFailure);
+                    assert_eq!(cleanup_error, None);
+                    assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                } else {
+                    if fault == 2 {
+                        assert!(matches!(
+                            primary.kind,
+                            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                        ));
+                    } else {
+                        assert_eq!(primary.kind, DemuxRuntimeErrorKind::QueueRuntimeFailure);
+                        assert_eq!(
+                            demux.filter_snapshot(sink_id).unwrap().state,
+                            FilterRuntimeState::Failed
+                        );
+                    }
+                    let cleanup = cleanup_error.unwrap();
+                    assert_eq!(cleanup.id, Some(if fault == 2 { id } else { sink_id }));
+                    assert!(matches!(
+                        cleanup.kind,
+                        DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                    ));
+                    assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                }
+            }
+            assert_eq!(report.steps(), steps);
+        }
+    }
+
+    #[test]
     fn same_settings_public_reconfigure_preserves_input_receipt_and_prepares_start_id() {
         let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
         let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];

@@ -441,23 +441,37 @@ impl TunerServiceRuntime {
                         primary.clone(),
                     ),
                 );
-                if matches!(
-                    report.outcome(),
-                    Some(maleicacid_tuner_hal2_demux::FilterConfigureOutcome::Quarantined { .. })
-                ) {
-                    Err(compose_primary_cleanup_failure(
+                match report.outcome() {
+                    Some(maleicacid_tuner_hal2_demux::FilterConfigureOutcome::Quarantined {
+                        ..
+                    }) => Err(compose_primary_cleanup_failure(
                         "filterの設定と巻き戻しの両方に失敗しました",
                         primary,
                         HalError::cleanup_failed(
                             "filter設定の巻き戻し",
                             format_filter_configure_report(diagnostic_id, &report),
                         ),
-                    ))
-                } else {
-                    Err(attach_diagnostic_detail_to_public_error(
+                    )),
+                    Some(
+                        maleicacid_tuner_hal2_demux::FilterConfigureOutcome::QuarantinedBeforeCommit {
+                            cleanup_error: Some(cleanup),
+                            ..
+                        },
+                    ) => Err(compose_primary_cleanup_failure(
+                        "filter設定の事前検査と隔離後片付けの両方に失敗しました",
+                        primary,
+                        Self::map_filter_runtime_error(cleanup),
+                    )),
+                    Some(
+                        maleicacid_tuner_hal2_demux::FilterConfigureOutcome::QuarantinedBeforeCommit {
+                            cleanup_error: None,
+                            ..
+                        },
+                    ) => Err(primary),
+                    _ => Err(attach_diagnostic_detail_to_public_error(
                         primary,
                         format_filter_configure_report(diagnostic_id, &report),
-                    ))
+                    )),
                 }
             }
         }
