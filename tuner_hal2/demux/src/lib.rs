@@ -9153,9 +9153,9 @@ mod tests {
             }
         }
 
-        // 13bit全体を検査し、0も指定の存在として扱う。
+        // 13bit全体を検査し、0byteの容量を本文ありで拒否する。
         for (bound, size, invalid) in [
-            (0u16, 0u16, false),
+            (0u16, 0u16, true),
             (0, 1, true),
             (0x200, 0x1ff, false),
             (0x200, 0x200, false),
@@ -9316,7 +9316,7 @@ mod tests {
                     ([0x40, 7], false),
                     ([0x40, 8], false),
                     ([0x40, 9], true),
-                    ([0x60, 0], false),
+                    ([0x60, 0], true),
                     ([0x60, 1], false),
                     ([0x60, 2], true),
                     ([0x80, 1], true),
@@ -9350,19 +9350,123 @@ mod tests {
                 }
             }
 
-            // 空の指定と0byteの指定を混同しない。任意欄がなくても本文があれば指定は必要。
+            // 任意欄がなくても本文には正の容量が可能な指定が必要。
             for (entries, field, invalid) in [
                 (vec![], None, true),
                 (vec![], Some([0x40, 0]), true),
                 (vec![], Some([0x60, 1]), true),
-                (vec![[0xbd, 0xc0, 0]], Some([0x40, 0]), false),
-                (vec![[0xbd, 0xe0, 0]], Some([0x60, 0]), false),
+                (vec![[0xbd, 0xc0, 0]], Some([0x40, 0]), true),
+                (vec![[0xbd, 0xe0, 0]], Some([0x60, 0]), true),
                 (vec![[0xbd, 0xc0, 0]], Some([0x40, 1]), true),
                 (vec![[0xbd, 0xe0, 0]], Some([0x60, 1]), true),
             ] {
                 let entries: Vec<_> = entries.iter().map(|entry| entry.as_slice()).collect();
                 let pes = system_header_pes(stream_id, &entries, true, extension, field);
                 assert_shared_pes_validation_all_splits(&pes, invalid);
+            }
+        }
+    }
+
+    #[test]
+    fn mpeg2_ps_zero_buffer_capacity_distinguishes_empty_and_nonempty_es() {
+        let mpeg2 = [0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8];
+        let mpeg1 = [0, 0, 1, 0xba, 0x21, 0, 1, 0, 1, 0x80, 0, 3];
+        // 音声、映像、補助映像、既知/不明の拡張とprivateの両尺度を照合する。
+        for (stream_id, extension, scale, declared) in [
+            (0xc0, None, 0x40, 0xb8),
+            (0xe0, None, 0x60, 0xb9),
+            (0xfd, Some(0x10), 0x60, 0xb9),
+            (0xfd, Some(0x1f), 0x60, 0xfd),
+            (0xfd, Some(0x02), 0x40, 0xfd),
+            (0xfa, None, 0x40, 0xfa),
+            (0xfd, Some(0x40), 0x40, 0xfd),
+            (0xfd, Some(0x40), 0x60, 0xfd),
+            (0xbd, None, 0x40, 0xbd),
+            (0xbd, None, 0x60, 0xbd),
+        ] {
+            let check = |pes: Vec<u8>, invalid: bool| {
+                assert_shared_pes_validation_all_splits(&pes, invalid);
+                let mut empty = pes;
+                let payload_offset = 9 + usize::from(empty[8]);
+                empty.truncate(payload_offset);
+                empty[4..6].copy_from_slice(&((payload_offset - 6) as u16).to_be_bytes());
+                for split in std::iter::once(None).chain((1..empty.len()).map(Some)) {
+                    for prior in [false, true] {
+                        assert_shared_pes_validation(&empty, split, prior, false, false);
+                    }
+                }
+            };
+            // headerだけ、または原形式識別子だけでも同一PES内の入力容量は確定する。
+            for (pack, sequence, known_mpeg2) in [
+                (None, Some(0x80), true),
+                (Some(mpeg2.as_slice()), Some(0x80), true),
+                (Some(mpeg2.as_slice()), None, false),
+                (None, None, false),
+                (Some(mpeg1.as_slice()), Some(0xc0), false),
+            ] {
+                for size in [0, 1] {
+                    check(
+                        pes_with_pack_fields(
+                            stream_id,
+                            pack,
+                            sequence,
+                            Some([scale, size]),
+                            extension,
+                        ),
+                        known_mpeg2 && size == 0,
+                    );
+                }
+            }
+            for sequence in [false, true] {
+                for (bound, actual) in [
+                    (0, None),
+                    (0, Some(0)),
+                    (1, None),
+                    (1, Some(0)),
+                    (1, Some(1)),
+                ] {
+                    let entry = [declared, scale | 0x80, bound];
+                    check(
+                        system_header_pes(
+                            stream_id,
+                            &[&entry],
+                            sequence,
+                            extension,
+                            actual.map(|size| [scale, size]),
+                        ),
+                        sequence && (bound == 0 || actual == Some(0)),
+                    );
+                }
+            }
+        }
+        // 同種の別ES番号に正の容量があれば、0の候補だけで本文を拒否しない。
+        for (stream_id, scale, zero, positive) in
+            [(0xc0, 0x40, 0xc1, 0xc2), (0xe0, 0x60, 0xe1, 0xe2)]
+        {
+            let zero = [zero, scale | 0x80, 0];
+            let positive = [positive, scale | 0x80, 1];
+            for entries in [
+                [zero.as_slice(), positive.as_slice()],
+                [positive.as_slice(), zero.as_slice()],
+            ] {
+                for field in [None, Some([scale, 1])] {
+                    let pes = system_header_pes(stream_id, &entries, true, None, field);
+                    assert_shared_pes_validation_all_splits(&pes, false);
+                }
+            }
+        }
+        // F9はESでなくpadding packet等を運ぶ。原PSのpacket headerを含む本文は0容量でも有効。
+        for scale in [0x40, 0x60] {
+            for field in [None, Some([scale, 0])] {
+                let mut pes =
+                    system_header_pes(0xf9, &[&[0xbe, scale | 0x80, 0]], true, None, field);
+                let payload_offset = 9 + usize::from(pes[8]);
+                pes[payload_offset..].copy_from_slice(&[0xbe, 0, 2, 0xff, 0xff]);
+                for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
+                    for prior in [false, true] {
+                        assert_shared_pes_validation(&pes, split, prior, false, false);
+                    }
+                }
             }
         }
     }
@@ -9421,40 +9525,44 @@ mod tests {
     fn mpeg2_ps_zero_video_bound_distinguishes_empty_and_nonempty_payload() {
         use crate::ts_core::{parse_pes_header_at_boundary, PesHeaderParseStatus};
         for (stream_id, extension) in [(0xe0, None), (0xfd, Some(0x10))] {
-            let mut pes = system_header_pes(
-                stream_id,
-                &[&[0xb9, 0xe0, 8]],
-                true,
-                extension,
-                Some([0x60, 8]),
-            );
-            pes[40] &= 0xe0;
-            let payload_offset = 9 + usize::from(pes[8]);
-            // 宣言長から空が確定する有界PESはFMQ、PTSを維持し、SC索引は生成しない。
-            let mut empty = pes[..payload_offset].to_vec();
-            empty[4..6].copy_from_slice(&((payload_offset - 6) as u16).to_be_bytes());
-            for split in std::iter::once(None).chain((1..empty.len()).map(Some)) {
-                for prior in [false, true] {
-                    assert_shared_pes_validation(&empty, split, prior, false, false);
+            // video_bound=0、宣言上限0、実容量0は共通の空本文判定を使う。
+            for (bound, actual, zero_video_bound) in [
+                (8, Some([0x60, 8]), true),
+                (0, None, false),
+                (8, Some([0x60, 0]), false),
+            ] {
+                let mut pes =
+                    system_header_pes(stream_id, &[&[0xb9, 0xe0, bound]], true, extension, actual);
+                if zero_video_bound {
+                    pes[40] &= 0xe0;
                 }
-            }
-            if stream_id == 0xe0 {
-                // 無界映像PESを同じ条件で試し、先頭本文byteが到着して初めて拒否する。
-                pes[4..6].fill(0);
-                let header = &pes[..payload_offset];
-                assert!(matches!(
-                    parse_pes_header_at_boundary(header, false),
-                    PesHeaderParseStatus::Incomplete
-                ));
-                assert!(matches!(
-                    parse_pes_header_at_boundary(header, true),
-                    PesHeaderParseStatus::Complete(_)
-                ));
-                assert!(matches!(
-                    parse_pes_header_at_boundary(&pes[..payload_offset + 1], false),
-                    PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields)
-                ));
-                assert_shared_pes_validation_all_splits(&pes, true);
+                let payload_offset = 9 + usize::from(pes[8]);
+                // 宣言長から空が確定する有界PESはFMQ、PTSを維持し、SC索引は生成しない。
+                let mut empty = pes[..payload_offset].to_vec();
+                empty[4..6].copy_from_slice(&((payload_offset - 6) as u16).to_be_bytes());
+                for split in std::iter::once(None).chain((1..empty.len()).map(Some)) {
+                    for prior in [false, true] {
+                        assert_shared_pes_validation(&empty, split, prior, false, false);
+                    }
+                }
+                if stream_id == 0xe0 {
+                    // 無界映像PESを同じ条件で試し、先頭本文byteが到着して初めて拒否する。
+                    pes[4..6].fill(0);
+                    let header = &pes[..payload_offset];
+                    assert!(matches!(
+                        parse_pes_header_at_boundary(header, false),
+                        PesHeaderParseStatus::Incomplete
+                    ));
+                    assert!(matches!(
+                        parse_pes_header_at_boundary(header, true),
+                        PesHeaderParseStatus::Complete(_)
+                    ));
+                    assert!(matches!(
+                        parse_pes_header_at_boundary(&pes[..payload_offset + 1], false),
+                        PesHeaderParseStatus::Malformed(PesHeaderError::OptionalFields)
+                    ));
+                    assert_shared_pes_validation_all_splits(&pes, true);
+                }
             }
         }
     }

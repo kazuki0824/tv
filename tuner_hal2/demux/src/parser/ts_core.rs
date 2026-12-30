@@ -629,6 +629,10 @@ fn parse_pes_optional_fields(
     let audio = (0xc0..=0xdf).contains(&stream_id);
     let mut requires_empty_payload = false;
     if original_format == Some(PackFormat::Mpeg2) {
+        // §§2.4.3.7, 2.5.2.3: 0byteの入力バッファにはES本文を入れられない。
+        // F9は原PSのESでなく補助packetを収容するため、この判定の対象外。
+        requires_empty_payload =
+            stream_id != 0xf9 && pes_buffer.as_ref().is_some_and(|buffer| buffer.bytes == 0);
         if (audio || video)
             && pes_buffer
                 .as_ref()
@@ -645,7 +649,7 @@ fn parse_pes_optional_fields(
             // video_bound=0とは両立しない。ただし空PESだけでは矛盾を確定できない。
             // audio_boundはC0..DFのうちMPEG-1/2 audioだけを数えるため、
             // 音声codecを特定しないこの解析器では同じ判定を音声に適用しない。
-            requires_empty_payload = video && !bounds.video_bound_nonzero;
+            requires_empty_payload |= video && !bounds.video_bound_nonzero;
             // §2.7.9: CSPSの音声codecが不明でも、PES自身の実サイズは最大の例外を超えられない。
             // system headerの宣言上限は実サイズ以上の値なので、この絶対上限を適用しない。
             if audio
@@ -680,10 +684,11 @@ fn parse_pes_optional_fields(
             {
                 return None;
             }
-            // §2.5.3.6: 全ESの上限指定がないsystem headerは、種別不明でも
-            // 実際のES本文とは両立しない。任意のPES自身の上限欄の有無に依存させない。
+            // §2.5.3.6: 適用可能な上限がないか最大値が0のsystem headerは
+            // ES本文とは両立しない。補助packetのF9の0指定はES容量と解釈しない。
             // 本文のないPESだけからESの存在を確定しない。
-            requires_empty_payload |= applicable.is_none();
+            requires_empty_payload |=
+                applicable.is_none() || (stream_id != 0xf9 && applicable == Some(0));
         }
     }
     (valid_pes_stuffing(&optional_header[cursor..])
