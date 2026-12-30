@@ -749,17 +749,17 @@ impl TunerServiceRuntime {
         runtime: &std::sync::Arc<std::sync::Mutex<Self>>,
         object_id: maleicacid_tuner_hal2_domain_request::AidlObjectId,
         generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
-    ) -> Result<
-        Vec<super::FilterEventDeliverySnapshot>,
-        (HalError, Vec<super::FilterEventDeliverySnapshot>),
-    > {
+    ) -> Result<Vec<super::FilterEventDeliverySnapshot>, super::FilterCallbackBatchFailure> {
         let mut events = Vec::new();
         let result = Self::consume_playback_dvr_into(runtime, object_id, generation, &mut events);
         // DVRの成否と、既に確定したFilterの通知の寿命は別。失敗時も同じowner順で返す。
         super::FilterEventDeliverySnapshot::order_delivery_batch(&mut events);
         match result {
             Ok(()) => Ok(events),
-            Err(error) => Err((error, events)),
+            Err(error) => Err(super::FilterCallbackBatchFailure {
+                error,
+                snapshots: events,
+            }),
         }
     }
 

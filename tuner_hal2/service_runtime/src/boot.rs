@@ -316,6 +316,15 @@ impl FilterEventDeliverySnapshot {
 /// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
 /// fn discard(runtime: &mut TunerServiceRuntime) { runtime.poll_filter_delay_delivery().unwrap_err(); }
 /// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use std::sync::{Arc, Mutex};
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// use maleicacid_tuner_hal2_domain_request::{AidlObjectId, AidlObjectGeneration};
+/// fn discard(runtime: &Arc<Mutex<TunerServiceRuntime>>) {
+///     TunerServiceRuntime::consume_playback_dvr_for_object(runtime, AidlObjectId(1), AidlObjectGeneration(1)).unwrap_err();
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "失敗結果に含まれる取得済み通知を配送または回収する必要があります"]
 pub struct FilterCallbackBatchFailure {
@@ -1750,29 +1759,6 @@ impl TunerServiceRuntime {
         };
         permit.complete(|filter_id, gate| demux.commit_callback_delivery(filter_id, gate))
     }
-
-    #[cfg(test)]
-    fn commit_filter_start_id_delivery_for_test(
-        &mut self,
-        snapshot: &FilterEventDeliverySnapshot,
-    ) -> Result<(), HalError> {
-        let gate = self
-            .callback_delivery_admission(snapshot)?
-            .unwrap()
-            .acquire()
-            .unwrap()
-            .unwrap();
-        let mut permit = FilterCallbackDeliveryPermit {
-            origin: self.registry.callback_snapshot_origin(),
-            gate,
-            object_id: snapshot.object_id,
-            object_generation: snapshot.generation,
-            filter_id: snapshot.filter_id,
-        };
-        assert!(self.begin_filter_callback_delivery_call(&mut permit)?);
-        self.commit_filter_callback_delivery(permit)
-            .map_err(FilterCallbackCompletionRejection::into_issuer_failure)
-    }
 }
 
 #[cfg(test)]
@@ -2227,6 +2213,8 @@ mod raw_filter_event_projection_tests {
                     runtime
                         .configure_filter_runtime_request(filter_id, config.clone())
                         .unwrap();
+                    let shared = Arc::new(Mutex::new(runtime));
+                    let mut runtime = shared.lock().unwrap();
                     let pending = |runtime: &TunerServiceRuntime| {
                         runtime
                             .registry
@@ -2262,9 +2250,9 @@ mod raw_filter_event_projection_tests {
                                     && item.event().clone() == FilterEventDelivery::StartId(1)
                             })
                             .unwrap();
-                        runtime
-                            .commit_filter_start_id_delivery_for_test(start)
-                            .unwrap();
+                        drop(runtime);
+                        complete_callback_for_test(&shared, start);
+                        runtime = shared.lock().unwrap();
                         assert_eq!(event_types(snapshots), [1, 0]);
                         runtime.transact_stop_filter_runtime(filter_id).unwrap();
                     }
@@ -2328,9 +2316,9 @@ mod raw_filter_event_projection_tests {
                                     && item.event().clone() == FilterEventDelivery::StartId(1)
                             })
                             .unwrap();
-                        runtime
-                            .commit_filter_start_id_delivery_for_test(start)
-                            .unwrap();
+                        drop(runtime);
+                        complete_callback_for_test(&shared, start);
+                        runtime = shared.lock().unwrap();
                     }
                     assert_eq!(
                         event_types(snapshots),
@@ -2503,18 +2491,6 @@ mod raw_filter_event_projection_tests {
             .unwrap()
         } else {
             push_and_project(&mut runtime.lock().unwrap(), demux_id, &packet).1
-        }
-    }
-
-    #[cfg(feature = "test-playback-fmq")]
-    fn callback_test_pes_config() -> FilterConfig {
-        FilterConfig {
-            open_type: FilterOpenType::TsPes,
-            tpid: 0x100,
-            kind: FilterConfigKind::TsPes(PesSettings {
-                stream_id: 0xffff,
-                raw: false,
-            }),
         }
     }
 
@@ -3709,7 +3685,7 @@ mod raw_filter_event_projection_tests {
     #[test]
     fn filter_callback_start_id_serializes_immediate_and_delayed_workers() {
         use std::{sync::mpsc, thread, time::Duration};
-        let config = callback_test_pes_config();
+        let config = callback_test_config(false, false);
         for depth in 0..=3 {
             for playback in [false, true] {
                 for immediate_first in [false, true] {
@@ -3900,7 +3876,7 @@ mod raw_filter_event_projection_tests {
     #[test]
     fn projected_filter_callbacks_respect_flush_and_successful_start_id() {
         use crate::queue_cleanup_use_case::QueueCleanupUseCase;
-        let config = callback_test_pes_config();
+        let config = callback_test_config(false, false);
         for depth in 0..=3 {
             for playback in [false, true] {
                 // 投影後、受理後・callback開始前、開始後、配送成功後。
@@ -4104,7 +4080,7 @@ mod raw_filter_event_projection_tests {
     #[test]
     fn playback_batch_orders_reprojected_notification_before_local_waiter() {
         use super::demux_filter_dvr_ops::PLAYBACK_AFTER_PACKET_TEST_HOOK;
-        let config = callback_test_pes_config();
+        let config = callback_test_config(false, false);
         for depth in 0..=3 {
             let (mut service, demux_id, filter_id) =
                 configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
@@ -4215,7 +4191,7 @@ mod raw_filter_event_projection_tests {
     fn playback_and_delay_poll_share_owner_order_for_multiple_filters() {
         use super::demux_filter_dvr_ops::PLAYBACK_AFTER_PACKET_TEST_HOOK;
         use std::{sync::mpsc, time::Duration};
-        let config = callback_test_pes_config();
+        let config = callback_test_config(false, false);
         for kind in [
             FilterDelayHintKind::TimeDelayMs,
             FilterDelayHintKind::DataSizeDelayBytes,
@@ -4393,7 +4369,7 @@ mod raw_filter_event_projection_tests {
     #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn callback_start_id_success_cannot_consume_a_newer_reservation() {
-        let config = callback_test_pes_config();
+        let config = callback_test_config(false, false);
         let (mut runtime, demux_id, filter_id) =
             configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
         restart_callback_test_filter(&mut runtime, filter_id, &config);
@@ -4459,7 +4435,6 @@ mod raw_filter_event_projection_tests {
         );
     }
 
-    #[cfg(feature = "test-playback-fmq")]
     fn complete_callback_for_test(
         runtime: &Arc<Mutex<TunerServiceRuntime>>,
         snapshot: &FilterEventDeliverySnapshot,
@@ -4710,41 +4685,41 @@ mod raw_filter_event_projection_tests {
                     let (a, a_bytes) = callback_test_data(section, false);
                     let packet = packet_with_payload(0x100, true, &a);
                     let runtime = Arc::new(Mutex::new(service));
-                    let (error, snapshots) = if let Some((dvr, object)) = dvr {
-                        runtime
-                            .lock()
-                            .unwrap()
-                            .registry
-                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
-                            .unwrap()
-                            .write_playback_dvr_queue_bytes_for_test(dvr, &packet)
-                            .unwrap();
-                        TunerServiceRuntime::consume_playback_dvr_for_object(
-                            &runtime,
-                            object,
-                            AidlObjectGeneration(1),
-                        )
-                        .unwrap_err()
-                    } else {
-                        let mut guard = runtime.lock().unwrap();
-                        let mut report = guard
-                            .registry
-                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
-                            .unwrap()
-                            .push_validated_ts_packet_from_typed_request(
-                                ValidatedPacketIngressRequest::new(
-                                    &ValidatedTsPacket::validate(&packet).unwrap(),
-                                    TsInputOrigin::frontend(1),
-                                ),
-                            );
-                        let FilterCallbackBatchFailure { error, snapshots } = guard
-                            .filter_event_delivery_snapshots(
-                                std::slice::from_mut(&mut report),
-                                &mut BTreeSet::new(),
+                    let FilterCallbackBatchFailure { error, snapshots } =
+                        if let Some((dvr, object)) = dvr {
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .registry
+                                .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                                .unwrap()
+                                .write_playback_dvr_queue_bytes_for_test(dvr, &packet)
+                                .unwrap();
+                            TunerServiceRuntime::consume_playback_dvr_for_object(
+                                &runtime,
+                                object,
+                                AidlObjectGeneration(1),
                             )
-                            .unwrap_err();
-                        (error, snapshots)
-                    };
+                            .unwrap_err()
+                        } else {
+                            let mut guard = runtime.lock().unwrap();
+                            let mut report = guard
+                                .registry
+                                .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                                .unwrap()
+                                .push_validated_ts_packet_from_typed_request(
+                                    ValidatedPacketIngressRequest::new(
+                                        &ValidatedTsPacket::validate(&packet).unwrap(),
+                                        TsInputOrigin::frontend(1),
+                                    ),
+                                );
+                            guard
+                                .filter_event_delivery_snapshots(
+                                    std::slice::from_mut(&mut report),
+                                    &mut BTreeSet::new(),
+                                )
+                                .unwrap_err()
+                        };
                     assert_eq!(
                         error,
                         HalError::internal(
@@ -4921,7 +4896,7 @@ mod raw_filter_event_projection_tests {
                             &runtime, dvr.1, generation,
                         );
                         let snapshots = if matches!(boundary, DvrBoundary::Close) {
-                            let (error, snapshots) =
+                            let FilterCallbackBatchFailure { error, snapshots } =
                                 result.expect_err("Closing DVR must fail next consume");
                             assert!(
                                 matches!(
@@ -5450,7 +5425,7 @@ mod raw_filter_event_projection_tests {
     #[test]
     fn projected_callback_transfer_preserves_large_playback_batch() {
         for packets in [31usize, 32, 256] {
-            let config = callback_test_pes_config();
+            let config = callback_test_config(false, false);
             let (mut service, demux_id, filter_id) =
                 configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
             let (dvr_id, object_id) =
@@ -5682,28 +5657,7 @@ mod raw_filter_event_projection_tests {
                 for section in [false, true] {
                     // reconfigureのみ、stop/startのみ、明示flush、A通知済・未読。
                     for mode in 0..4 {
-                        let config = if section {
-                            FilterConfig {
-                                open_type: FilterOpenType::TsSection,
-                                tpid: 0x100,
-                                kind: FilterConfigKind::TsSection {
-                                    check_crc: false,
-                                    repeat: true,
-                                    raw: false,
-                                    length_field_bits: 12,
-                                    condition: SectionCondition {
-                                        kind: SectionConditionKind::SectionBits,
-                                        filter: Vec::new(),
-                                        mask: Vec::new(),
-                                        mode: Vec::new(),
-                                        table_id: None,
-                                        version: None,
-                                    },
-                                },
-                            }
-                        } else {
-                            callback_test_pes_config()
-                        };
+                        let config = callback_test_config(section, false);
                         let (mut runtime, demux_id, filter_id) = configured_raw_filter(
                             config.open_type,
                             config.tpid,
@@ -5719,23 +5673,8 @@ mod raw_filter_event_projection_tests {
                         let dvr =
                             playback.then(|| open_callback_test_playback(&mut runtime, demux_id));
                         let runtime = Arc::new(Mutex::new(runtime));
-                        let (mut a, mut b) = if section {
-                            (
-                                vec![0x70, 0x70, 5, 0xea, 0x60, 0x12, 0x34, 0x01],
-                                vec![0x70, 0x70, 5, 0xea, 0x60, 0x12, 0x34, 0x02],
-                            )
-                        } else {
-                            (
-                                vec![0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3],
-                                vec![0, 0, 1, 0xe0, 0, 8, 0x80, 0, 0, 4, 5, 6, 7, 8],
-                            )
-                        };
-                        let a_bytes = a.clone();
-                        let b_bytes = b.clone();
-                        if section {
-                            a.insert(0, 0);
-                            b.insert(0, 0);
-                        }
+                        let (a, a_bytes) = callback_test_data(section, false);
+                        let (b, b_bytes) = callback_test_data(section, true);
                         let old = callback_test_payload(&runtime, demux_id, dvr, 0, &a);
                         let old_event = typed_event(&old, filter_id);
                         let mut notifications = Vec::new();
@@ -5885,7 +5824,7 @@ mod raw_filter_event_projection_tests {
     #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn projected_callback_start_id_is_armed_by_start_and_survives_stop() {
-        let config = callback_test_pes_config();
+        let config = callback_test_config(false, false);
         let invalid = FilterConfig {
             tpid: -1,
             ..config.clone()
@@ -6102,16 +6041,11 @@ mod raw_filter_event_projection_tests {
                     let snapshots = consume();
                     verify(&snapshots, packet_count, &filters);
                     // 先頭Filterの配送を未確定として残し、他のFilterだけ実配送成功後の入口で確定する。
-                    {
-                        let mut service = runtime.lock().unwrap();
-                        for snapshot in &snapshots {
-                            if let FilterEventDelivery::StartId(_) = snapshot.event().clone() {
-                                if snapshot.filter_id != filters[0] {
-                                    service
-                                        .commit_filter_start_id_delivery_for_test(&snapshot)
-                                        .unwrap();
-                                }
-                            }
+                    for snapshot in &snapshots {
+                        if matches!(snapshot.event(), FilterEventDelivery::StartId(_))
+                            && snapshot.filter_id != filters[0]
+                        {
+                            complete_callback_for_test(&runtime, snapshot);
                         }
                     }
                     // 次の読出しでは未確定Filterの通知だけが再び先頭に現れる。
@@ -6119,7 +6053,7 @@ mod raw_filter_event_projection_tests {
                     let snapshots = consume();
                     verify(&snapshots, 1, &filters[..1]);
                     {
-                        let mut service = runtime.lock().unwrap();
+                        let service = runtime.lock().unwrap();
                         for &id in &filters {
                             assert_eq!(
                                 service
@@ -6131,14 +6065,15 @@ mod raw_filter_event_projection_tests {
                                 (id == filters[0]).then_some(1)
                             );
                         }
-                        // 実際のcallback成功時だけ使用する確定入口へ投影結果を通す。
-                        for snapshot in snapshots {
-                            if let FilterEventDelivery::StartId(_) = snapshot.event().clone() {
-                                service
-                                    .commit_filter_start_id_delivery_for_test(&snapshot)
-                                    .unwrap();
-                            }
+                    }
+                    // 実際の受付・再検証・callback開始・成功確定の入口を通す。
+                    for snapshot in snapshots {
+                        if matches!(snapshot.event(), FilterEventDelivery::StartId(_)) {
+                            complete_callback_for_test(&runtime, &snapshot);
                         }
+                    }
+                    {
+                        let service = runtime.lock().unwrap();
                         for &id in &filters {
                             assert_eq!(
                                 service

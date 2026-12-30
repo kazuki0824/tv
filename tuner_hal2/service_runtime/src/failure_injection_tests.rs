@@ -425,8 +425,11 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
     )
     .expect("Playback DVR開始");
 
-    TunerServiceRuntime::consume_playback_dvr_for_object(&runtime, object_id, generation)
-        .expect("隔離前は本物のPlayback消費入口が利用可能");
+    assert!(
+        TunerServiceRuntime::consume_playback_dvr_for_object(&runtime, object_id, generation)
+            .expect("隔離前は本物のPlayback消費入口が利用可能")
+            .is_empty()
+    );
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(0);
     let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(0);
@@ -445,8 +448,11 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
                 object_id,
                 generation,
             )
-            .map(|_| ())
-            .map_err(|(error, _)| error)
+            .map(|snapshots| assert!(snapshots.is_empty()))
+            .map_err(|failure| {
+                assert!(failure.snapshots.is_empty());
+                failure.error
+            })
         },
         || {},
     )

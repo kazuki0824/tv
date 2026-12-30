@@ -17,7 +17,7 @@ use maleicacid_tuner_hal2_service_runtime::{
     ClassifiedWorkerTerminalResult, DvrNotifierStart, DvrNotifierWorker,
     DvrPostCommitNotificationDiagnosticRecord, DvrPostCommitNotificationFailureKind,
     DvrPostCommitNotificationPhase, DvrStatusNotifierCleanupDiagnosticRecord,
-    DvrStatusPollSnapshot, ObjectArtifactCleanupCommand, ObjectCloseCleanupFailure,
+    DvrStatusPollSnapshot, FilterCallbackBatchFailure, ObjectArtifactCleanupCommand, ObjectCloseCleanupFailure,
     TunerServiceRuntime, WorkerBodyCompletionObservation, WorkerFailureClassifier,
     WorkerReaperRelease, WorkerRuntime, WorkerRuntimeOwnerFailure, WorkerRuntimeSupervisor,
     WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
@@ -365,7 +365,7 @@ fn consume_playback_dvr_once(
         handle.generation(),
     ) {
         Ok(events) => (events, Ok(())),
-        Err((error, events)) => (events, Err(error)),
+        Err(FilterCallbackBatchFailure { error, snapshots }) => (snapshots, Err(error)),
     };
     wake_and_dispatch_playback_filter_events(
         consume_result,

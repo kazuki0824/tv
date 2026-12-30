@@ -11,7 +11,7 @@ use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::{
 use binder::ParcelFileDescriptor;
 use maleicacid_tuner_hal2_binder_adapter::AidlObjectKind;
 use maleicacid_tuner_hal2_common::{
-    FirstErrorCollector, HalError, HalErrorDetail, HalInternalKind,
+    fail_after_cleanup, FirstErrorCollector, HalError, HalErrorDetail, HalInternalKind,
 };
 use maleicacid_tuner_hal2_demux::{
     FilterStatusEvent, TsRecordEventData, RECORD_SC_TYPE_SC, RECORD_SC_TYPE_SC_AVC,
@@ -148,16 +148,11 @@ fn run_filter_delay_delivery(
                 snapshots,
             }) => {
                 // 抽出失敗でも既に取得済みの正常な票を既存配送経路へ渡す。
-                return match dispatch_filter_event_snapshots(&context, snapshots) {
-                    Ok(()) => Err(error),
-                    Err(delivery_error) => Err(
-                        maleicacid_tuner_hal2_common::compose_primary_cleanup_failure(
-                            "filter delay extraction and committed callback delivery failed",
-                            error,
-                            delivery_error,
-                        ),
-                    ),
-                };
+                return fail_after_cleanup(
+                    "filter delay extraction and committed callback delivery failed",
+                    error,
+                    dispatch_filter_event_snapshots(&context, snapshots),
+                );
             }
         };
         if !snapshots.is_empty() {
@@ -358,7 +353,7 @@ fn filter_callback_diagnostic_phase(
 }
 
 fn finish_filter_callback_delivery_failure(
-    context: &SharedAidlServiceContext,
+    context: Option<&SharedAidlServiceContext>,
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
     handle: AidlObjectHandle,
     phase: CallbackDeliveryFailurePhase,
@@ -385,6 +380,9 @@ fn finish_filter_callback_delivery_failure(
                 handle.generation(),
                 primary.clone(),
             );
+            let Some(context) = context else {
+                return Err(primary);
+            };
             match context.record_filter_callback_delivery_failure_fallback(record) {
                 Ok(()) => Err(primary),
                 Err(record_error) => Err(
@@ -442,31 +440,54 @@ fn take_callback_event_batch(
 
 // 配送計画と保留への移管は同じservice lock内で確定し、起床通知だけを解放後に行う。
 fn plan_current_callback_batch(
+    context: Option<&SharedAidlServiceContext>,
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
+    handle: AidlObjectHandle,
     batch: &mut Vec<FilterEventDeliverySnapshot>,
 ) -> Result<FilterCallbackDispatchPlan, HalError> {
     let Some(first) = batch.first() else {
         return Ok(FilterCallbackDispatchPlan::Stale);
     };
-    let mut service =
-        TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback配送計画")?;
-    let plan = service.plan_filter_callback_dispatch(first)?;
-    if matches!(plan, FilterCallbackDispatchPlan::Deferred) {
-        for event in batch.drain(..) {
-            service.defer_filter_callback_snapshot(event).map_err(
-                maleicacid_tuner_hal2_service_runtime::FilterCallbackDeferError::into_issuer_failure,
-            )?;
+    let result = (|| {
+        let mut service =
+            TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback配送計画")?;
+        let plan = service.plan_filter_callback_dispatch(first)?;
+        if matches!(plan, FilterCallbackDispatchPlan::Deferred) {
+            // 途中で失敗しても未処理の票を呼出し元の未配送回収に残す。
+            let mut remaining = std::mem::take(batch).into_iter();
+            while let Some(event) = remaining.next() {
+                if let Err(error) = service.defer_filter_callback_snapshot(event) {
+                    batch.extend(remaining);
+                    return Err(error.into_issuer_failure());
+                }
+            }
+            drop(service);
+            maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime)?;
         }
-        drop(service);
-        maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(runtime)?;
+        Ok(plan)
+    })();
+    match result {
+        Err(primary) => {
+            // 初回計画も再計画も同じ入口で一度だけ記録する。runtime lockは既に解放済み。
+            finish_filter_callback_delivery_failure(
+                context,
+                runtime,
+                handle,
+                CallbackDeliveryFailurePhase::RuntimePolicySkip,
+                primary.clone(),
+            )?;
+            Err(primary)
+        }
+        Ok(plan) => Ok(plan),
     }
-    Ok(plan)
 }
 
 // 同一設定でstartIdだけが置換された場合は、FMQに対応する通知を失わない。
 // 明示的なflush/closeで順序票が失効した場合は従来どおり破棄する。
 fn retry_current_callback_batch(
+    context: Option<&SharedAidlServiceContext>,
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
+    handle: AidlObjectHandle,
     batch: &mut Vec<FilterEventDeliverySnapshot>,
     pending: &mut VecDeque<FilterEventDeliverySnapshot>,
 ) -> Result<bool, HalError> {
@@ -478,7 +499,7 @@ fn retry_current_callback_batch(
     if !first.has_callback_order() {
         return Ok(false);
     }
-    match plan_current_callback_batch(runtime, batch)? {
+    match plan_current_callback_batch(context, runtime, handle, batch)? {
         FilterCallbackDispatchPlan::Stale => Ok(false),
         FilterCallbackDispatchPlan::Deferred => Ok(true),
         plan => {
@@ -496,7 +517,9 @@ fn retry_current_callback_batch(
 // Binder呼出し前の失敗が終端となるのは、受付済みの試行がまだ有効な場合だけ。
 // 並行configureで置換された通常通知は配送計画を再評価する。
 fn fail_before_callback_call(
+    context: Option<&SharedAidlServiceContext>,
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
+    handle: AidlObjectHandle,
     permit: maleicacid_tuner_hal2_service_runtime::FilterCallbackDeliveryPermit,
     batch: &mut Vec<FilterEventDeliverySnapshot>,
     pending: &mut VecDeque<FilterEventDeliverySnapshot>,
@@ -508,7 +531,7 @@ fn fail_before_callback_call(
     if begun {
         Ok(false)
     } else {
-        retry_current_callback_batch(runtime, batch, pending)
+        retry_current_callback_batch(context, runtime, handle, batch, pending)
     }
 }
 
@@ -536,7 +559,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             );
             // startIdとstatusは単独配送。通常eventは同一Filter/世代の連続分だけ集約する。
             let mut batch = take_callback_event_batch(snapshot, &mut pending);
-            let plan = plan_current_callback_batch(runtime, &mut batch);
+            let context = self.context.upgrade();
+            let plan = plan_current_callback_batch(context.as_ref(), runtime, handle, &mut batch);
             match plan {
                 Ok(FilterCallbackDispatchPlan::Ready) => {}
                 Ok(FilterCallbackDispatchPlan::StartId(start)) => {
@@ -557,13 +581,18 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     continue;
                 }
             }
-            let context = self.context.upgrade();
             // 同じFilterのcallback開始を直列化する権限。待機にもBinderにもservice lockを持たない。
             let mut permit =
                 match TunerServiceRuntime::begin_filter_callback_delivery(runtime, &batch[0]) {
                     Ok(Some(permit)) => permit,
                     Ok(None) => {
-                        match retry_current_callback_batch(runtime, &mut batch, &mut pending) {
+                        match retry_current_callback_batch(
+                            context.as_ref(),
+                            runtime,
+                            handle,
+                            &mut batch,
+                            &mut pending,
+                        ) {
                             Ok(true) => continue,
                             Ok(false) => {}
                             Err(error) => failures.push_error(error),
@@ -572,17 +601,13 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         continue;
                     }
                     Err(primary) => {
-                        if let Some(context) = context.as_ref() {
-                            failures.push_result(finish_filter_callback_delivery_failure(
-                                context,
-                                runtime,
-                                handle,
-                                CallbackDeliveryFailurePhase::RuntimePolicySkip,
-                                primary,
-                            ));
-                        } else {
-                            failures.push_error(primary);
-                        }
+                        failures.push_result(finish_filter_callback_delivery_failure(
+                            context.as_ref(),
+                            runtime,
+                            handle,
+                            CallbackDeliveryFailurePhase::RuntimePolicySkip,
+                            primary,
+                        ));
                         failures.push_result(release_undelivered_media(runtime, &batch));
                         continue;
                     }
@@ -592,7 +617,14 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     HalInternalKind::InvariantViolation,
                     "AIDL service context is not available for filter callback delivery",
                 ));
-                match fail_before_callback_call(runtime, permit, &mut batch, &mut pending) {
+                match fail_before_callback_call(
+                    None,
+                    runtime,
+                    handle,
+                    permit,
+                    &mut batch,
+                    &mut pending,
+                ) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => failures.push_error(error),
@@ -612,13 +644,20 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 Ok(callback) => callback,
                 Err(primary) => {
                     failures.push_result(finish_filter_callback_delivery_failure(
-                        &context,
+                        Some(&context),
                         runtime,
                         handle,
                         CallbackDeliveryFailurePhase::CallbackArtifactLookup,
                         primary,
                     ));
-                    match fail_before_callback_call(runtime, permit, &mut batch, &mut pending) {
+                    match fail_before_callback_call(
+                        Some(&context),
+                        runtime,
+                        handle,
+                        permit,
+                        &mut batch,
+                        &mut pending,
+                    ) {
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(error) => failures.push_error(error),
@@ -656,7 +695,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                             std::slice::from_ref(snapshot),
                         ));
                         failures.push_result(finish_filter_callback_delivery_failure(
-                            &context,
+                            Some(&context),
                             runtime,
                             handle,
                             CallbackDeliveryFailurePhase::EventConversion,
@@ -669,13 +708,20 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             });
             if let Some(primary) = required_failure {
                 failures.push_result(finish_filter_callback_delivery_failure(
-                    &context,
+                    Some(&context),
                     runtime,
                     handle,
                     CallbackDeliveryFailurePhase::EventConversion,
                     primary,
                 ));
-                match fail_before_callback_call(runtime, permit, &mut batch, &mut pending) {
+                match fail_before_callback_call(
+                    Some(&context),
+                    runtime,
+                    handle,
+                    permit,
+                    &mut batch,
+                    &mut pending,
+                ) {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => failures.push_error(error),
@@ -697,7 +743,13 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 Ok(true) => {}
                 Ok(false) => {
                     drop(permit);
-                    match retry_current_callback_batch(runtime, &mut batch, &mut pending) {
+                    match retry_current_callback_batch(
+                        Some(&context),
+                        runtime,
+                        handle,
+                        &mut batch,
+                        &mut pending,
+                    ) {
                         Ok(true) => continue,
                         Ok(false) => {}
                         Err(error) => failures.push_error(error),
@@ -707,7 +759,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 }
                 Err(primary) => {
                     failures.push_result(finish_filter_callback_delivery_failure(
-                        &context,
+                        Some(&context),
                         runtime,
                         handle,
                         CallbackDeliveryFailurePhase::RuntimePolicySkip,
@@ -731,7 +783,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 let primary =
                     HalError::callback_failed(operation, format!("binder failure: {error:?}"));
                 failures.push_result(finish_filter_callback_delivery_failure(
-                    &context,
+                    Some(&context),
                     runtime,
                     handle,
                     CallbackDeliveryFailurePhase::BinderDelivery,
@@ -751,7 +803,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 });
                 if let Err(error) = commit_result {
                     failures.push_result(finish_filter_callback_delivery_failure(
-                        &context,
+                        Some(&context),
                         runtime,
                         handle,
                         CallbackDeliveryFailurePhase::PostDeliveryCommit,
@@ -788,7 +840,7 @@ mod tests {
         );
         let primary = HalError::internal(HalInternalKind::InvariantViolation, "startId確定失敗");
         let error = finish_filter_callback_delivery_failure(
-            &context,
+            Some(&context),
             &runtime,
             handle,
             CallbackDeliveryFailurePhase::PostDeliveryCommit,
@@ -808,6 +860,47 @@ mod tests {
         assert_eq!(snapshot.records()[0].generation, handle.generation());
         assert_eq!(snapshot.records()[0].error, primary);
         assert!(runtime.is_poisoned());
+    }
+
+    #[test]
+    fn initial_callback_plan_failure_is_recorded_once_but_stale_is_not() {
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let context = AidlServiceContext::from_shared_runtime_for_test(Arc::clone(&runtime));
+        let event = || {
+            snapshot(FilterEventDelivery::Pes {
+                stream_id: 0xe0,
+                data_length: 12,
+            })
+        };
+
+        // 発行済み順序票を持たない通常通知はStale。診断対象ではない。
+        dispatch_filter_event_snapshots(&context, vec![event()]).unwrap();
+        assert!(context
+            .filter_callback_delivery_diagnostic_snapshot()
+            .unwrap()
+            .records()
+            .is_empty());
+
+        let poisoned = Arc::clone(&runtime);
+        assert!(std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("配送計画時のpoisonを注入");
+        })
+        .join()
+        .is_err());
+        let error = dispatch_filter_event_snapshots(&context, vec![event()]).unwrap_err();
+        let diagnostics = context
+            .filter_callback_delivery_diagnostic_snapshot()
+            .unwrap();
+        assert_eq!(diagnostics.records().len(), 1);
+        let record = &diagnostics.records()[0];
+        assert_eq!(record.object_id, AidlObjectId(1));
+        assert_eq!(record.generation, AidlObjectGeneration(2));
+        assert_eq!(
+            record.phase,
+            FilterCallbackDeliveryDiagnosticPhase::CallbackRegistryAccounting
+        );
+        assert_eq!(record.error, error);
     }
 
     fn snapshot(event: FilterEventDelivery) -> FilterEventDeliverySnapshot {
