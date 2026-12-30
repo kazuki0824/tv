@@ -929,6 +929,11 @@ impl FilterRuntime {
         self.queued_bytes != 0
     }
 
+    pub(super) fn has_incompatible_queued_payload_for_rollback(&self, current: &Self) -> bool {
+        self.queued_bytes != current.queued_bytes
+            || (self.queued_bytes != 0 && !self.same_packet_history_owner(current))
+    }
+
     // gateはsnapshotと共有されるため、既に配送・破棄されたbatchを復元してはならない。
     // 現行の未配送batch accountingを引き継ぎ、異なるhintでの混在は拒否する。
     pub(super) fn reconcile_pending_delivery_for_rollback(&mut self, current: &Self) -> bool {

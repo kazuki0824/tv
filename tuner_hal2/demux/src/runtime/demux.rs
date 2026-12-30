@@ -1875,6 +1875,7 @@ impl DemuxRuntime {
         }
         // 同じ生存Filterの配送確定は外部作用なのでsnapshotで取り消さない。
         // startId採番まで変化した古い票や、除去済みおよび同じIDの別ownerは復元しない。
+        let mut incompatible_queued_payload = false;
         for (filter_id, saved) in &mut snapshot.filters {
             let (Some(current), Some(current_gate), Some(saved_gate)) = (
                 self.filters.get(filter_id),
@@ -1883,6 +1884,9 @@ impl DemuxRuntime {
             ) else {
                 return Err(DemuxRuntimeError::invalid_state(*filter_id));
             };
+            // 配送状態を現行値で照合する前に、保存時点からのpayload差分を判定する。
+            incompatible_queued_payload |=
+                saved.has_incompatible_queued_payload_for_rollback(current);
             if !current_gate.same_owner(saved_gate)
                 || (current.state().is_closed_or_failed() && !saved.state().is_closed_or_failed())
                 || !saved.reconcile_callback_start_for_rollback(current)
@@ -1954,10 +1958,7 @@ impl DemuxRuntime {
                 // 入力不連続で消去された履歴やPCR失効も旧設定と混在させない。
                 || snapshot.pipeline.has_new_input_history_since(&self.pipeline)
                 || self.pcr_clock_anchor_store != snapshot.pcr_clock_anchor_store
-                || self
-                    .filters
-                    .values()
-                    .any(FilterRuntime::has_queued_payload_for_rollback)
+                || incompatible_queued_payload
             {
                 return Err(DemuxRuntimeError::invalid_state(self.demux_id));
             }

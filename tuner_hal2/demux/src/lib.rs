@@ -5010,6 +5010,104 @@ mod tests {
     }
 
     #[test]
+    fn incompatible_rollback_accepts_unchanged_sibling_buffered_before_save() {
+        let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for (kind, pid, payload, expected) in [
+            (
+                FilterOpenType::TsSection,
+                0x14,
+                [&[0], tdt.as_slice()].concat(),
+                tdt.as_slice(),
+            ),
+            (FilterOpenType::TsPes, 0x100, pes.to_vec(), pes.as_slice()),
+        ] {
+            for changed in [false, true] {
+                let mut demux = started_filter_pair_for_input_test(kind, pid);
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        75,
+                        1,
+                        FilterOpenType::TsVideo,
+                        None,
+                    ))
+                    .unwrap();
+                for id in [73, 74] {
+                    demux
+                        .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(1000))
+                        .unwrap();
+                }
+                let first = exact_pes_ts(pid as u16, 0, true, false, &payload);
+                feed_test_input(&mut demux, None, &first);
+                let before = demux.filter_snapshot(74).unwrap().queued_bytes;
+                assert_eq!(before, expected.len());
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                demux
+                    .configure_filter_av_stream_type(
+                        75,
+                        AvStreamTypeConfig {
+                            kind: AvStreamKind::Video,
+                            stream_type: 5,
+                        },
+                    )
+                    .unwrap();
+                if changed {
+                    feed_test_input(
+                        &mut demux,
+                        None,
+                        &exact_pes_ts(pid as u16, 1, true, false, &payload),
+                    );
+                }
+                let result = demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
+                if changed {
+                    assert_eq!(
+                        result.unwrap_err().into_issuer_failure().kind,
+                        DemuxRuntimeErrorKind::InvalidState
+                    );
+                } else {
+                    result.unwrap();
+                }
+                for id in [73, 74] {
+                    assert_eq!(
+                        demux.filter_snapshot(id).unwrap().queued_bytes,
+                        if changed { 2 * before } else { before }
+                    );
+                    assert_eq!(
+                        demux.snapshot_filter_queue_bytes_for_test(id).unwrap(),
+                        if changed {
+                            [expected, expected].concat()
+                        } else {
+                            expected.to_vec()
+                        }
+                    );
+                    demux
+                        .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(0))
+                        .unwrap();
+                }
+                let orders = demux
+                    .take_ready_filter_callback_report()
+                    .unwrap()
+                    .take_callback_orders();
+                assert_eq!(
+                    orders
+                        .iter()
+                        .filter(|order| matches!(
+                            order.event(),
+                            FilterCallbackEvent::Section { .. } | FilterCallbackEvent::Pes { .. }
+                        ))
+                        .count(),
+                    if changed { 4 } else { 2 }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn incompatible_rollback_does_not_revive_discontinuity_or_pcr_loss() {
         let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
         for changed in [false, true] {
