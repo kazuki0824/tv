@@ -94,6 +94,34 @@ pub struct FrontendRegistryEntry {
 }
 
 impl FrontendRegistryEntry {
+    fn probe_capability_is_consistent(&self) -> bool {
+        let capability = self.capability;
+        let scalar = capability.scalar;
+        let expected_tag = match self.backend {
+            FrontendBackendKind::Px4CharDevice => 0x1000_0000,
+            FrontendBackendKind::LinuxDvb => 0x2000_0000,
+        };
+        if capability.exclusive_group_id < 0
+            || (capability.exclusive_group_id & 0x7000_0000) != expected_tag
+            || scalar.min_frequency_hz <= 0
+            || scalar.max_frequency_hz < scalar.min_frequency_hz
+            || scalar.min_symbol_rate < 0
+            || scalar.max_symbol_rate < scalar.min_symbol_rate
+            || scalar.acquire_range_hz < 0
+        {
+            return false;
+        }
+        match self.system {
+            FrontendSystem::IsdbT => capability
+                .isdbt_segment
+                .is_some_and(|segment| segment.is_segment_auto),
+            FrontendSystem::IsdbS => {
+                capability.isdbt_segment.is_none() && scalar.max_symbol_rate > 0
+            }
+            FrontendSystem::IsdbS3 | FrontendSystem::DvbS => false,
+        }
+    }
+
     fn probe_lnb_power_is_consistent(&self, has_rail_key: bool) -> bool {
         match (self.system, self.satellite_power_topology, self.lnb_profile) {
             (
@@ -599,6 +627,7 @@ impl ResolvedDescramblerPacketMaterial {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RegistryCommitError {
     DuplicateFrontendId { id: FrontendRuntimeId },
+    InvalidFrontendCapability { id: FrontendRuntimeId },
     InvalidFrontendLnbProfile { id: FrontendRuntimeId },
     DuplicateDemuxId { id: DemuxRuntimeId },
     DuplicateLnbId { id: LnbRuntimeId },
@@ -671,15 +700,62 @@ impl RuntimeRegistry {
         &mut self,
         entry: FrontendRegistryEntry,
     ) -> Result<(), RegistryCommitError> {
-        self.register_frontend_with_lnb(entry, None)
+        if self.frontends.contains_key(&entry.id) {
+            return Err(RegistryCommitError::DuplicateFrontendId { id: entry.id });
+        }
+        let shared_control_fd = self.matching_control_fd(&entry);
+        self.register_frontend_with_lnb(entry, None, shared_control_fd)
     }
 
-    /// 起動時候補はFrontend IDと付随LNBの登録を検証してから採番・確定する。
+    fn matching_control_fd(&self, entry: &FrontendRegistryEntry) -> Option<FrontendControlFd> {
+        self.frontends
+            .values()
+            .find(|existing| {
+                existing.backend == entry.backend && existing.device_path == entry.device_path
+            })
+            .and_then(|existing| self.frontend_runtime(existing.id))
+            .map(FrontendRuntime::frontend_control_fd)
+    }
+
+    /// 物理nodeの排他groupと、PX4のgroup単位のnode一意性を同じ登録簿で確認する。
+    /// 同一nodeの制御FDもこの走査で取得し、確定時の再検索を不要にする。
+    fn validated_probe_control_fd(
+        &self,
+        entry: &FrontendRegistryEntry,
+    ) -> Result<Option<FrontendControlFd>, RegistryCommitError> {
+        if !entry.probe_capability_is_consistent() {
+            return Err(RegistryCommitError::InvalidFrontendCapability { id: entry.id });
+        }
+        let mut shared_control_fd = None;
+        for existing in self.frontends.values() {
+            let same_group =
+                existing.capability.exclusive_group_id == entry.capability.exclusive_group_id;
+            if existing.device_path == entry.device_path {
+                if existing.backend != entry.backend || !same_group {
+                    return Err(RegistryCommitError::InvalidFrontendCapability { id: entry.id });
+                }
+                if shared_control_fd.is_none() {
+                    shared_control_fd = self
+                        .frontend_runtime(existing.id)
+                        .map(FrontendRuntime::frontend_control_fd);
+                }
+            } else if entry.backend == FrontendBackendKind::Px4CharDevice
+                && existing.backend == entry.backend
+                && same_group
+            {
+                return Err(RegistryCommitError::InvalidFrontendCapability { id: entry.id });
+            }
+        }
+        Ok(shared_control_fd)
+    }
+
+    /// 起動時候補はFrontendの物理排他groupと付随LNBの登録を検証してから採番・確定する。
     pub(crate) fn register_probe_candidate(
         &mut self,
         entry: FrontendRegistryEntry,
         lnb_physical_key: Option<String>,
     ) -> Result<(), RegistryCommitError> {
+        let shared_control_fd = self.validated_probe_control_fd(&entry)?;
         if !entry.probe_lnb_power_is_consistent(lnb_physical_key.is_some()) {
             return Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id });
         }
@@ -713,26 +789,17 @@ impl RuntimeRegistry {
             }
             None => None,
         };
-        self.register_frontend_with_lnb(entry, lnb)
+        self.register_frontend_with_lnb(entry, lnb, shared_control_fd)
     }
 
+    // 検証済み候補・選抜済みsource・test専用入口からだけ、新規IDを確定する。
     fn register_frontend_with_lnb(
         &mut self,
         entry: FrontendRegistryEntry,
         lnb: Option<(LnbRegistryEntry, String)>,
+        shared_control_fd: Option<FrontendControlFd>,
     ) -> Result<(), RegistryCommitError> {
-        if self.frontends.contains_key(&entry.id) {
-            return Err(RegistryCommitError::DuplicateFrontendId { id: entry.id });
-        }
-        let control_fd = self
-            .frontends
-            .values()
-            .find(|existing| {
-                existing.backend == entry.backend && existing.device_path == entry.device_path
-            })
-            .and_then(|existing| self.frontend_runtimes.get(&existing.id))
-            .map(FrontendRuntime::frontend_control_fd);
-        let control_fd = control_fd.unwrap_or_else(|| {
+        let control_fd = shared_control_fd.unwrap_or_else(|| {
             FrontendControlFd::new(
                 entry.backend,
                 FrontendDevicePath::new(entry.device_path.clone()),
@@ -756,8 +823,9 @@ impl RuntimeRegistry {
         let mut selected = Self::default();
         for entry in self.frontends.values() {
             if retained_ids.contains(&entry.id.0) {
+                let shared_control_fd = selected.matching_control_fd(entry);
                 selected
-                    .register_frontend_with_lnb(entry.clone(), None)
+                    .register_frontend_with_lnb(entry.clone(), None, shared_control_fd)
                     .map_err(|_| {
                         HalError::internal(
                             HalInternalKind::InvariantViolation,
@@ -1647,9 +1715,6 @@ impl RuntimeRegistry {
         physical_key: String,
     ) -> Result<(), RegistryCommitError> {
         if self.lnb_registry.entries.contains_key(&entry.id) {
-            return Err(RegistryCommitError::DuplicateLnbId { id: entry.id });
-        }
-        if !self.lnb_profile_matches_rail(&physical_key, entry.profile) {
             return Err(RegistryCommitError::DuplicateLnbId { id: entry.id });
         }
         if !self

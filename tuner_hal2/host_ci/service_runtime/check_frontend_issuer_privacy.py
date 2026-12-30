@@ -123,7 +123,7 @@ mod issuer_privacy_probe {
         lnb: crate::registry::LnbRegistryEntry,
         key: String,
     ) {
-        let _ = registry.register_frontend_with_lnb(frontend, None);
+        let _ = registry.register_frontend_with_lnb(frontend, None, None);
         let _ = registry.register_verified_lnb(lnb, key);
     }
 

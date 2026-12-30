@@ -80,6 +80,7 @@ pub(crate) fn registry_commit_error_to_hal(
             HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, context)
         }
         RegistryCommitError::RuntimeIdExhausted { .. }
+        | RegistryCommitError::InvalidFrontendCapability { .. }
         | RegistryCommitError::InvalidFrontendLnbProfile { .. } => {
             HalError::internal(HalInternalKind::InvariantViolation, context)
         }

@@ -2202,6 +2202,258 @@ mod tests {
         }
     }
 
+    // 同一候補を直接登録と通常起動の双方で検証し、選抜後のID・診断まで比較する。
+    fn assert_probe_registration(
+        probes: [FrontendProbeOutcome; 2],
+        accepted: [bool; 2],
+    ) -> crate::registry::RuntimeRegistry {
+        use crate::diagnostics::StartupDiagnosticRecord;
+        use crate::registry::{
+            FrontendRegistryEntry, LnbRuntimeId, RegistryCommitError, RuntimeRegistry,
+        };
+        let mut registry = RuntimeRegistry::default();
+        let mut retained = Vec::new();
+        let mut lnbs = Vec::new();
+        let mut diagnostics = Vec::new();
+        for (probe, accept) in probes.iter().cloned().zip(accepted) {
+            let FrontendProbeOutcome::Available {
+                id,
+                backend,
+                system,
+                path,
+                lnb_physical_key,
+                lnb_profile,
+                satellite_power_topology,
+                capability,
+            } = probe
+            else {
+                panic!("試験用の有効候補がありません");
+            };
+            let entry = FrontendRegistryEntry {
+                id,
+                backend,
+                system,
+                device_path: path.clone(),
+                lnb_profile,
+                satellite_power_topology,
+                capability,
+            };
+            let powered = lnb_physical_key.is_some();
+            let result = registry.register_probe_candidate(entry, lnb_physical_key);
+            if accept {
+                result.unwrap();
+                retained.push(id.0);
+                retained.sort_unstable();
+                if powered {
+                    lnbs.push(lnbs.len() as i32);
+                }
+            } else {
+                assert_eq!(
+                    result,
+                    Err(RegistryCommitError::InvalidFrontendCapability { id })
+                );
+                diagnostics.push(StartupDiagnosticRecord::capability_suppressed(
+                    backend,
+                    path,
+                    CapabilitySuppressionReason::InvalidCapabilityProfile,
+                ));
+            }
+            assert_eq!(
+                registry.frontend_ids(),
+                retained
+                    .iter()
+                    .copied()
+                    .map(FrontendRuntimeId)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                registry.lnb_ids(),
+                lnbs.iter().copied().map(LnbRuntimeId).collect::<Vec<_>>()
+            );
+        }
+        let selected = registry.selected_probe_registry(&retained).unwrap();
+        assert_eq!(selected.frontend_ids(), registry.frontend_ids());
+        assert_eq!(selected.lnb_ids(), registry.lnb_ids());
+        let mut service = TunerServiceRuntime::new();
+        assert_eq!(
+            service.boot_from_probe_results(probes),
+            if diagnostics.is_empty() {
+                ServiceBootOutcome::Ready
+            } else {
+                ServiceBootOutcome::Degraded
+            }
+        );
+        assert_eq!(service.query().frontend_ids(), retained);
+        assert_eq!(service.query().lnb_ids(), lnbs);
+        assert_eq!(service.diagnostics(), diagnostics);
+        selected
+    }
+
+    #[test]
+    fn probe_registration_protects_physical_exclusivity_before_lnb_allocation() {
+        let dvb = FrontendBackendKind::LinuxDvb;
+        let px4 = FrontendBackendKind::Px4CharDevice;
+        let modes = |backend| {
+            [
+                (
+                    FrontendSystem::IsdbS,
+                    Some(if backend == dvb {
+                        LnbRegistryProfile::EarthPt1FixedLnb
+                    } else {
+                        LnbRegistryProfile::Px4Device15VOnly
+                    }),
+                ),
+                (FrontendSystem::IsdbS, Some(LnbRegistryProfile::NoPower)),
+                (FrontendSystem::IsdbT, None),
+            ]
+        };
+        for backends in [[dvb, dvb], [px4, px4], [dvb, px4]] {
+            for same_node in [false, true] {
+                for same_group in [false, true] {
+                    // backend namespaceが異なるgroupは個別に有効な同一値を持たない。
+                    if same_group && backends[0] != backends[1] {
+                        continue;
+                    }
+                    for reverse in [false, true] {
+                        let [a, b] = if reverse { [1, 0] } else { [0, 1] };
+                        // ISDB-S内部給電、外部給電、ISDB-Tを個別・相互に検証する。
+                        for first_mode in modes(backends[0]) {
+                            for second_mode in modes(backends[1]) {
+                                let modes = [first_mode, second_mode];
+                                let probes = [a, b].map(|i| {
+                                    let backend = backends[i];
+                                    let (system, profile) = modes[i];
+                                    let name = if same_node || i == 0 {
+                                        "/dev/node-a"
+                                    } else {
+                                        "/dev/node-b"
+                                    };
+                                    let mut probe =
+                                        available(i as i32, backend, system, name, profile);
+                                    let FrontendProbeOutcome::Available {
+                                        lnb_physical_key,
+                                        capability,
+                                        ..
+                                    } = &mut probe
+                                    else {
+                                        panic!("試験用の有効候補がありません");
+                                    };
+                                    capability.exclusive_group_id =
+                                        if backend == dvb {
+                                            0x2000_0000
+                                        } else {
+                                            0x1000_0000
+                                        } + if same_group || i == 0 { 1 } else { 2 };
+                                    if lnb_physical_key.is_some() {
+                                        // 同一backend内ではレールを共有させ、groupの条件だけを比較する。
+                                        *lnb_physical_key = Some(
+                                            if backend == dvb {
+                                                "pt1-rail"
+                                            } else {
+                                                "px4-rail"
+                                            }
+                                            .into(),
+                                        );
+                                    }
+                                    probe
+                                });
+                                let reject = if same_node {
+                                    !same_group || backends[0] != backends[1]
+                                } else {
+                                    same_group && backends == [px4, px4]
+                                };
+                                let selected = assert_probe_registration(probes, [true, !reject]);
+                                if !reject {
+                                    let fd = |id| {
+                                        selected
+                                            .frontend_runtime(FrontendRuntimeId(id))
+                                            .unwrap()
+                                            .frontend_control_fd()
+                                    };
+                                    assert_eq!(fd(a as i32) == fd(b as i32), same_node);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn probe_registration_checks_capability_values_at_the_same_entry_as_boot() {
+        use crate::registry::FrontendCapabilitySnapshot;
+        type Change = fn(&mut FrontendSystem, &mut FrontendCapabilitySnapshot);
+        // 公開するcapabilityの既存条件を個別に崩す。正常対照は同じprobeを使う。
+        let general: [Change; 8] = [
+            |_, c| c.exclusive_group_id = -1,
+            |_, c| c.exclusive_group_id ^= 0x3000_0000,
+            |_, c| c.scalar.min_frequency_hz = 0,
+            |_, c| c.scalar.max_frequency_hz = c.scalar.min_frequency_hz - 1,
+            |_, c| c.scalar.min_symbol_rate = -1,
+            |_, c| c.scalar.max_symbol_rate = c.scalar.min_symbol_rate - 1,
+            |_, c| c.scalar.acquire_range_hz = -1,
+            |s, _| *s = FrontendSystem::DvbS,
+        ];
+        let terrestrial: [Change; 3] = [
+            |_, c| c.isdbt_segment = None,
+            |_, c| {
+                if let Some(segment) = &mut c.isdbt_segment {
+                    segment.is_segment_auto = false;
+                }
+            },
+            |s, _| *s = FrontendSystem::IsdbS3,
+        ];
+        let satellite: [Change; 3] = [
+            |_, c| {
+                c.isdbt_segment = Some(crate::registry::IsdbtSegmentCapability {
+                    is_segment_auto: true,
+                    is_full_segment: true,
+                });
+            },
+            |_, c| {
+                c.scalar.min_symbol_rate = 0;
+                c.scalar.max_symbol_rate = 0;
+            },
+            |s, _| *s = FrontendSystem::IsdbS3,
+        ];
+        for backend in [
+            FrontendBackendKind::LinuxDvb,
+            FrontendBackendKind::Px4CharDevice,
+        ] {
+            for system in [FrontendSystem::IsdbT, FrontendSystem::IsdbS] {
+                let profile = if system == FrontendSystem::IsdbS {
+                    Some(if backend == FrontendBackendKind::LinuxDvb {
+                        LnbRegistryProfile::EarthPt1FixedLnb
+                    } else {
+                        LnbRegistryProfile::Px4Device15VOnly
+                    })
+                } else {
+                    None
+                };
+                let good = available(1, backend, system, "/dev/node", profile);
+                for change in general
+                    .into_iter()
+                    .chain(if system == FrontendSystem::IsdbT {
+                        terrestrial
+                    } else {
+                        satellite
+                    })
+                {
+                    let mut bad = good.clone();
+                    let FrontendProbeOutcome::Available {
+                        system, capability, ..
+                    } = &mut bad
+                    else {
+                        panic!("試験用の有効候補がありません");
+                    };
+                    change(system, capability);
+                    assert_probe_registration([bad, good.clone()], [false, true]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn probe_registration_derives_lnb_owner_and_allocates_only_valid_candidates() {
         use crate::registry::{LnbRuntimeId, RegistryCommitError, RuntimeRegistry};

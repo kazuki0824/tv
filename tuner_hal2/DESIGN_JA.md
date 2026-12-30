@@ -438,7 +438,7 @@ TS AUDIOのPTS-sparse event associationは`demux/src/av/audio_timestamp.rs::Audi
 
 Filter lifecycleと`startId`のcaller-visibleな保持・破棄境界、presence/value、配送順は`../TUNER_HAL_DESIGN_JA.md`のFilter lifecycle契約だけを正本とする。実装上は既存`FilterRuntime`をlifecycle依存状態と未配送`startId` artifactのownerとし、`QueueCleanupUseCase` / `StreamBoundaryTxn`その他の既存typed境界からだけ更新する。別owner、queue、worker、時計を追加せず、本書では公開`stop()` / `start()` / `flush()` / reconfigureの結果を再規定しない。
 
-物理frontendの`exclusiveGroupId`に関するcaller-visible capability policyは`../TUNER_HAL_DESIGN_JA.md`だけを正本とする。`tuner_hal2`ではdevice probeで得た物理identityを`aidl_service/src/service_entry.rs`のcapability構築経路へ渡し、`service_runtime/src/registry.rs::FrontendCapabilitySnapshot`へ格納してAIDL応答へ投影する実装接続だけを所有する。group値、公開条件、共有条件を本書で再定義しない。
+物理frontendの`exclusiveGroupId`に関するcaller-visible capability policyは`../TUNER_HAL_DESIGN_JA.md`だけを正本とする。`tuner_hal2`ではdevice probeで得た物理identityを`aidl_service/src/service_entry.rs`のcapability構築経路へ渡し、`service_runtime/src/registry.rs::RuntimeRegistry::register_probe_candidate()`で値・同一nodeの対照・PX4 groupの一意性を登録前に検証してから、`FrontendCapabilitySnapshot`へ格納してAIDL応答へ投影する実装接続だけを所有する。group値、公開条件、共有条件を本書で再定義しない。
 
 公開frontend IDのcaller-visible範囲・opaque性・TRM handle往復条件は`../TUNER_HAL_DESIGN_JA.md`だけを正本とする。`tuner_hal2`では`aidl_service/src/service_entry.rs::FrontendIdAllocator`が起動時probeの決定論的順序へ単一のID空間から割り当て、`service_runtime`は割当済みIDをopaqueな`FrontendRuntimeId`として保持する。公開値域は正本から導出し、backend種別、device family、unit、DVB tupleをfrontend IDから復元する実装を置かない。
 

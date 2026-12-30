@@ -166,35 +166,6 @@ pub enum ServiceBootOutcome {
     Degraded,
 }
 
-fn frontend_capability_is_consistent(
-    backend: FrontendBackendKind,
-    system: FrontendSystem,
-    capability: crate::registry::FrontendCapabilitySnapshot,
-) -> bool {
-    let scalar = capability.scalar;
-    let expected_tag = match backend {
-        FrontendBackendKind::Px4CharDevice => 0x1000_0000,
-        FrontendBackendKind::LinuxDvb => 0x2000_0000,
-    };
-    if capability.exclusive_group_id < 0
-        || (capability.exclusive_group_id & 0x7000_0000) != expected_tag
-        || scalar.min_frequency_hz <= 0
-        || scalar.max_frequency_hz < scalar.min_frequency_hz
-        || scalar.min_symbol_rate < 0
-        || scalar.max_symbol_rate < scalar.min_symbol_rate
-        || scalar.acquire_range_hz < 0
-    {
-        return false;
-    }
-    match system {
-        FrontendSystem::IsdbT => capability
-            .isdbt_segment
-            .is_some_and(|segment| segment.is_segment_auto),
-        FrontendSystem::IsdbS => capability.isdbt_segment.is_none() && scalar.max_symbol_rate > 0,
-        FrontendSystem::IsdbS3 | FrontendSystem::DvbS => false,
-    }
-}
-
 fn dvb_dvr_path_for_frontend_path(path: &std::path::Path) -> Option<PathBuf> {
     let parent = path.parent()?;
     Some(parent.join("dvr0"))
@@ -3779,9 +3750,6 @@ impl TunerServiceRuntime {
                 ));
         }
 
-        let mut physical_group_by_path: BTreeMap<PathBuf, (FrontendBackendKind, i32)> =
-            BTreeMap::new();
-        let mut px4_path_by_group: BTreeMap<i32, PathBuf> = BTreeMap::new();
         for result in results {
             match result {
                 FrontendProbeOutcome::Available {
@@ -3794,16 +3762,6 @@ impl TunerServiceRuntime {
                     satellite_power_topology,
                     capability,
                 } => {
-                    let path_group_mismatch = physical_group_by_path.get(&path).is_some_and(
-                        |(known_backend, known_group)| {
-                            *known_backend != backend
-                                || *known_group != capability.exclusive_group_id
-                        },
-                    );
-                    let px4_group_collision = backend == FrontendBackendKind::Px4CharDevice
-                        && px4_path_by_group
-                            .get(&capability.exclusive_group_id)
-                            .is_some_and(|known_path| known_path != &path);
                     let entry = FrontendRegistryEntry {
                         id,
                         backend,
@@ -3813,31 +3771,16 @@ impl TunerServiceRuntime {
                         satellite_power_topology,
                         capability,
                     };
-                    if !frontend_capability_is_consistent(backend, system, capability)
-                        || path_group_mismatch
-                        || px4_group_collision
-                    {
-                        self.diagnostics
-                            .push(StartupDiagnosticRecord::capability_suppressed(
-                                backend,
-                                path,
-                                CapabilitySuppressionReason::InvalidCapabilityProfile,
-                            ));
-                        continue;
-                    }
                     // 必要なLNBの検証・採番・確定が済んだ候補だけをfrontend選抜に含める。
                     match self
                         .registry
                         .register_probe_candidate(entry, lnb_physical_key)
                     {
-                        Ok(()) => {
-                            physical_group_by_path
-                                .insert(path.clone(), (backend, capability.exclusive_group_id));
-                            if backend == FrontendBackendKind::Px4CharDevice {
-                                px4_path_by_group.insert(capability.exclusive_group_id, path);
-                            }
-                        }
-                        Err(RegistryCommitError::InvalidFrontendLnbProfile { .. }) => {
+                        Ok(()) => {}
+                        Err(
+                            RegistryCommitError::InvalidFrontendCapability { .. }
+                            | RegistryCommitError::InvalidFrontendLnbProfile { .. },
+                        ) => {
                             self.diagnostics
                                 .push(StartupDiagnosticRecord::capability_suppressed(
                                     backend,
