@@ -2101,21 +2101,8 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::queue_runtime_failure(filter_id));
         }
         if let Some(drain) = drain.as_mut() {
-            let pending_events = match drain.take_pending_events() {
-                Ok(events) => events,
-                Err(error) => {
-                    self.quarantine_filter_runtime(filter_id);
-                    return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
-                }
-            };
-            self.deferred_callback_filters.remove(&filter_id);
-            if self
-                .discard_undelivered_filter_events(filter_id, pending_events)
-                .is_err()
-            {
-                self.quarantine_filter_runtime(filter_id);
-                return Err(DemuxRuntimeError::av_backing_failure(filter_id));
-            }
+            self.discard_filter_drain_events(filter_id, drain)
+                .inspect_err(|_| self.quarantine_filter_runtime(filter_id))?;
         }
         #[cfg(test)]
         {
@@ -2612,21 +2599,8 @@ impl DemuxRuntime {
             self.quarantine_filter_runtime(filter_id);
             return Err(DemuxRuntimeError::queue_runtime_failure(filter_id));
         }
-        let pending_events = match drain.take_pending_events() {
-            Ok(events) => events,
-            Err(error) => {
-                self.quarantine_filter_runtime(filter_id);
-                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
-            }
-        };
-        self.deferred_callback_filters.remove(&filter_id);
-        if self
-            .discard_undelivered_filter_events(filter_id, pending_events)
-            .is_err()
-        {
-            self.quarantine_filter_runtime(filter_id);
-            return Err(DemuxRuntimeError::av_backing_failure(filter_id));
-        }
+        self.discard_filter_drain_events(filter_id, &mut drain)
+            .inspect_err(|_| self.quarantine_filter_runtime(filter_id))?;
         if self
             .pipeline
             .configure_filter(filter_id, config.clone())
@@ -3178,22 +3152,8 @@ impl DemuxRuntime {
         &mut self,
         plan: &mut FilterQueueCleanupPlan,
     ) -> Result<(), DemuxRuntimeError> {
-        let pending_events = match plan.drain.take_pending_events() {
-            Ok(events) => events,
-            Err(error) => {
-                self.quarantine_filter_runtime(plan.filter_id);
-                return Err(DemuxRuntimeError::queue_runtime_error(
-                    plan.filter_id,
-                    error,
-                ));
-            }
-        };
-        self.deferred_callback_filters.remove(&plan.filter_id);
-        if let Err(error) = self.discard_undelivered_filter_events(plan.filter_id, pending_events) {
-            self.quarantine_filter_runtime(plan.filter_id);
-            return Err(error);
-        }
-        Ok(())
+        self.discard_filter_drain_events(plan.filter_id, &mut plan.drain)
+            .inspect_err(|_| self.quarantine_filter_runtime(plan.filter_id))
     }
 
     fn clear_filter_payload_state_for_queue_cleanup(
@@ -4622,11 +4582,7 @@ impl DemuxRuntime {
             self.clear_filter_queue_runtime(sink_filter_id)?;
         }
         if let Some(drain) = drain.as_mut() {
-            let pending_events = drain
-                .take_pending_events()
-                .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
-            self.deferred_callback_filters.remove(&sink_filter_id);
-            self.discard_undelivered_filter_events(sink_filter_id, pending_events)?;
+            self.discard_filter_drain_events(sink_filter_id, drain)?;
         }
         self.pipeline
             .clear_filter_state_for_source_boundary(sink_filter_id);
@@ -5023,6 +4979,18 @@ impl DemuxRuntime {
             .close()
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?;
         self.discard_undelivered_filter_events(filter_id, pending)
+    }
+
+    fn discard_filter_drain_events(
+        &mut self,
+        filter_id: i32,
+        drain: &mut FilterDrainTxn,
+    ) -> Result<(), DemuxRuntimeError> {
+        let events = drain
+            .take_pending_events()
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?;
+        self.deferred_callback_filters.remove(&filter_id);
+        self.discard_undelivered_filter_events(filter_id, events)
     }
 
     fn discard_undelivered_filter_events(

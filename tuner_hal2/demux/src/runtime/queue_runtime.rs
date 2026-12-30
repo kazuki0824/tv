@@ -2110,7 +2110,22 @@ impl FilterDrainTxn {
         Ok(pending)
     }
 
-    pub(crate) fn commit(mut self) -> Result<(), QueueRuntimeError> {
+    pub(crate) fn commit(self) -> Result<(), QueueRuntimeError> {
+        self.commit_pending_events(None)
+    }
+
+    pub(crate) fn commit_and_take_pending_events(
+        self,
+    ) -> Result<Vec<PipelineGeneratedEvent>, QueueRuntimeError> {
+        let mut events = Vec::new();
+        self.commit_pending_events(Some(&mut events))?;
+        Ok(events)
+    }
+
+    fn commit_pending_events(
+        mut self,
+        pending_events: Option<&mut Vec<PipelineGeneratedEvent>>,
+    ) -> Result<(), QueueRuntimeError> {
         self.inner.check_cleanup()?;
         let mut data = self.inner.lock_data()?;
         if data.state != GateState::Draining
@@ -2124,7 +2139,12 @@ impl FilterDrainTxn {
         }
         match self.boundary {
             FilterDrainBoundary::Flush | FilterDrainBoundary::Reconfigure => {
-                data.pending_events.clear();
+                if let Some(events) = pending_events {
+                    events.extend(data.drain_pending_events());
+                    events.extend(data.drain_deferred_callbacks());
+                } else {
+                    data.pending_events.clear();
+                }
             }
         }
         data.projected_callback_orders.clear();
@@ -2137,34 +2157,6 @@ impl FilterDrainTxn {
         self.active = false;
         self.inner.drained.notify_all();
         Ok(())
-    }
-
-    pub(crate) fn commit_and_take_pending_events(
-        mut self,
-    ) -> Result<Vec<PipelineGeneratedEvent>, QueueRuntimeError> {
-        self.inner.check_cleanup()?;
-        let mut data = self.inner.lock_data()?;
-        if data.state != GateState::Draining
-            || data.filter_delivery_generation != self.delivery_generation
-            || data.parser_state_generation != self.parser_generation
-            || data.admitted_producer_count != 0
-        {
-            return Err(gate_error(
-                "確定前にfilter producerの排出状態が変化しました",
-            ));
-        }
-        let mut pending_events = data.drain_pending_events();
-        pending_events.extend(data.drain_deferred_callbacks());
-        data.projected_callback_orders.clear();
-        data.callback_generation_blocked = false;
-        data.callback_length_blocked = false;
-        data.next_callback_order = 0;
-        data.filter_delivery_generation = self.next_delivery_generation;
-        data.parser_state_generation = self.next_parser_generation;
-        data.state = GateState::Open;
-        self.active = false;
-        self.inner.drained.notify_all();
-        Ok(pending_events)
     }
 }
 
