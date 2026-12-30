@@ -533,7 +533,9 @@ mod tests {
                 lnb_profile,
                 Some(LnbRegistryProfile::Px4Device15VOnly | LnbRegistryProfile::EarthPt1FixedLnb)
             )
-            .then(|| path_name.to_string()),
+            .then(|| {
+                maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(backend, path_name.into())
+            }),
             lnb_profile,
             satellite_power_topology: match (system, lnb_profile) {
                 (
@@ -1716,14 +1718,22 @@ mod tests {
         assert_eq!(lnb.profile, LnbRegistryProfile::EarthPt1FixedLnb);
     }
 
-    fn probe_with_rail_key(mut probe: FrontendProbeOutcome, key: &str) -> FrontendProbeOutcome {
+    fn probe_with_rail_key(
+        mut probe: FrontendProbeOutcome,
+        key: impl Into<std::path::PathBuf>,
+    ) -> FrontendProbeOutcome {
         let FrontendProbeOutcome::Available {
-            lnb_physical_key, ..
+            lnb_physical_key,
+            backend,
+            ..
         } = &mut probe
         else {
             panic!("available probe required");
         };
-        *lnb_physical_key = Some(key.into());
+        *lnb_physical_key = Some(maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(
+            *backend,
+            key.into(),
+        ));
         probe
     }
 
@@ -2040,8 +2050,13 @@ mod tests {
     }
 
     #[test]
-    fn probe_suppresses_only_incompatible_rail_profile_before_frontend_publication() {
+    fn probe_keeps_rail_identity_typed_and_non_lossy() {
         use crate::diagnostics::StartupDiagnosticRecord;
+        use maleicacid_tuner_hal2_common::LnbPhysicalRailKey;
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
         let ids = [2_000_001, 1_010_001];
         let profiles = [
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -2052,63 +2067,134 @@ mod tests {
             FrontendBackendKind::LinuxDvb,
             FrontendBackendKind::Px4CharDevice,
         ];
+        // 表示文字列が一致してもバイト列が異なる物理パスは独立する。
+        let physical_paths =
+            [0x80, 0x81].map(|byte| std::path::PathBuf::from(OsString::from_vec(vec![b'/', byte])));
+        assert_eq!(
+            physical_paths[0].display().to_string(),
+            physical_paths[1].display().to_string()
+        );
         for reverse in [false, true] {
             let [a, b] = if reverse { [1, 0] } else { [0, 1] };
-            for same_key in [false, true] {
-                let probes = [a, b].map(|i| {
+            for (same_backend, same_path) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let ixs = if same_backend { [a, a] } else { [a, b] };
+                let first_id = ids[a];
+                let second_id = if same_backend { first_id + 10 } else { ids[b] };
+                let second_path = if same_backend {
+                    match backends[a] {
+                        FrontendBackendKind::LinuxDvb => "/dev/dvb/adapter2/frontend0",
+                        FrontendBackendKind::Px4CharDevice => "/dev/px4video1",
+                    }
+                } else {
+                    paths[b]
+                };
+                let mut probes = [
                     probe_with_rail_key(
                         available(
-                            ids[i],
-                            backends[i],
+                            first_id,
+                            backends[a],
                             FrontendSystem::IsdbS,
-                            paths[i],
-                            Some(profiles[i]),
+                            paths[a],
+                            Some(profiles[a]),
                         ),
-                        if i == 0 || same_key {
-                            "rail-a"
-                        } else {
-                            "rail-b"
-                        },
-                    )
-                });
+                        physical_paths[0].clone(),
+                    ),
+                    probe_with_rail_key(
+                        available(
+                            second_id,
+                            backends[ixs[1]],
+                            FrontendSystem::IsdbS,
+                            second_path,
+                            Some(profiles[ixs[1]]),
+                        ),
+                        physical_paths[usize::from(!same_path)].clone(),
+                    ),
+                ];
+                if same_backend && backends[a] == FrontendBackendKind::LinuxDvb {
+                    let FrontendProbeOutcome::Available { capability, .. } = &mut probes[1] else {
+                        unreachable!()
+                    };
+                    capability.exclusive_group_id += 1;
+                }
                 let mut service = TunerServiceRuntime::new();
-                let outcome = service.boot_from_probe_results(probes.clone());
-                if same_key {
-                    assert_eq!(outcome, ServiceBootOutcome::Degraded);
-                    assert_eq!(service.query().frontend_ids(), [ids[a]]);
-                    assert!(service.query().lnb_for_frontend_id(ids[b]).is_none());
-                    assert_eq!(service.query().lnb_ids().len(), 1);
-                    assert_eq!(
-                        service.diagnostics(),
-                        [StartupDiagnosticRecord::capability_suppressed(
-                            backends[b],
-                            paths[b],
-                            CapabilitySuppressionReason::InvalidCapabilityProfile,
-                        )]
-                    );
-                } else {
-                    assert_eq!(outcome, ServiceBootOutcome::Ready);
-                    assert_eq!(service.query().frontend_ids(), [ids[1], ids[0]]);
-                    assert_eq!(service.query().lnb_ids().len(), 2);
-                }
-                for i in [a, b].into_iter().filter(|i| !same_key || *i == a) {
-                    let entry = service.query().lnb_for_frontend_id(ids[i]).unwrap();
-                    assert_eq!(entry.profile, profiles[i]);
-                    let lnb = entry.id;
-                    acquire_probe_fixed_15v(&mut service, FrontendRuntimeId(ids[i]), lnb);
-                }
-                if same_key {
-                    // 不適合候補の後で同じFrontendを別レールへ登録し、連続IDを確認する。
-                    let compatible = probe_with_rail_key(probes[1].clone(), "rail-b");
-                    let mut service = TunerServiceRuntime::new();
-                    assert_eq!(
-                        service.boot_from_probe_results(probes.into_iter().chain([compatible])),
-                        ServiceBootOutcome::Degraded
-                    );
-                    assert_eq!(service.query().lnb_ids(), [0, 1]);
-                    assert_eq!(service.query().lnb_for_frontend_id(ids[a]).unwrap().id.0, 0);
-                    assert_eq!(service.query().lnb_for_frontend_id(ids[b]).unwrap().id.0, 1);
-                }
+                assert_eq!(
+                    service.boot_from_probe_results(probes.clone()),
+                    ServiceBootOutcome::Ready
+                );
+                let first = service.query().lnb_for_frontend_id(first_id).unwrap().id;
+                let second = service.query().lnb_for_frontend_id(second_id).unwrap().id;
+                let shared = same_backend && same_path;
+                let first_io = service.registry().lnb_physical_io_authority(first).unwrap();
+                let second_io = service
+                    .registry()
+                    .lnb_physical_io_authority(second)
+                    .unwrap();
+                first_io
+                    .execute(|permit| {
+                        assert_eq!(second_io.matches_permit(&permit), shared);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(
+                    service.registry().lnb_physical_key(first)
+                        == service.registry().lnb_physical_key(second),
+                    shared
+                );
+                assert_eq!(
+                    service
+                        .registry()
+                        .lnb_control_frontend(second)
+                        .unwrap()
+                        .id
+                        .0,
+                    if shared { first_id } else { second_id }
+                );
+                acquire_probe_fixed_15v(&mut service, FrontendRuntimeId(first_id), first);
+                assert_eq!(
+                    service.registry().lnb_committed_rail_voltage(second),
+                    Some(if shared {
+                        LnbVoltage::Voltage15V
+                    } else {
+                        LnbVoltage::None
+                    })
+                );
+                // 既存レールとは独立して、別backendを称する不正な票を拒否する。
+                let compatible = probes[1].clone();
+                let FrontendProbeOutcome::Available {
+                    lnb_physical_key, ..
+                } = &mut probes[1]
+                else {
+                    unreachable!()
+                };
+                let wrong_backend = backends[1 - ixs[1]];
+                *lnb_physical_key = Some(LnbPhysicalRailKey::new(
+                    wrong_backend,
+                    physical_paths[0].clone(),
+                ));
+                let mut service = TunerServiceRuntime::new();
+                assert_eq!(
+                    service.boot_from_probe_results(probes.clone()),
+                    ServiceBootOutcome::Degraded
+                );
+                assert_eq!(service.query().frontend_ids(), [first_id]);
+                assert!(service.query().lnb_for_frontend_id(second_id).is_none());
+                assert_eq!(
+                    service.diagnostics(),
+                    [StartupDiagnosticRecord::capability_suppressed(
+                        backends[ixs[1]],
+                        second_path,
+                        CapabilitySuppressionReason::InvalidCapabilityProfile
+                    )]
+                );
+                // 不適合候補を拒否しても、正しい再登録時のIDに欠番を作らない。
+                let mut service = TunerServiceRuntime::new();
+                assert_eq!(
+                    service.boot_from_probe_results(probes.into_iter().chain([compatible])),
+                    ServiceBootOutcome::Degraded
+                );
+                assert_eq!(service.query().lnb_ids(), [0, 1]);
             }
         }
     }
@@ -2420,12 +2506,10 @@ mod tests {
                                     if lnb_physical_key.is_some() {
                                         // 同一backend内ではレールを共有させ、groupの条件だけを比較する。
                                         *lnb_physical_key = Some(
-                                            if backend == dvb {
-                                                "pt1-rail"
-                                            } else {
-                                                "px4-rail"
-                                            }
-                                            .into(),
+                                            maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(
+                                                backend,
+                                                "rail".into(),
+                                            ),
                                         );
                                     }
                                     probe
@@ -2546,6 +2630,9 @@ mod tests {
                 LnbRegistryProfile::Px4Device15VOnly,
             ),
         ] {
+            let key = |path: &str| {
+                maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(backend, path.into())
+            };
             let mut service = TunerServiceRuntime::new();
             assert_eq!(
                 service.boot_from_probe_results([available(
@@ -2560,16 +2647,16 @@ mod tests {
             let first = service.frontend_entry(first_id).unwrap().clone();
             let mut registry = RuntimeRegistry::default();
             registry
-                .register_probe_candidate(first.clone(), Some("rail".into()))
+                .register_probe_candidate(first.clone(), Some(key("rail")))
                 .unwrap();
             assert_eq!(
-                registry.register_probe_candidate(first.clone(), Some("rail".into())),
+                registry.register_probe_candidate(first.clone(), Some(key("rail"))),
                 Err(RegistryCommitError::DuplicateFrontendId { id: first.id })
             );
             let mut entry = first.clone();
             entry.id = FrontendRuntimeId(first_id + 1);
             // 同一nodeの異なるレールと、給電endpointのない候補は採番前に拒否する。
-            for key in [None, Some("new-rail".into())] {
+            for key in [None, Some(key("new-rail"))] {
                 assert_eq!(
                     registry.register_probe_candidate(entry.clone(), key),
                     Err(RegistryCommitError::InvalidFrontendLnbProfile { id: entry.id })
@@ -2579,7 +2666,7 @@ mod tests {
             assert_eq!(registry.lnb_ids(), [LnbRuntimeId(0)]);
             // 正規の共有レールと別nodeの新規レールの双方を登録できる。
             registry
-                .register_probe_candidate(entry.clone(), Some("rail".into()))
+                .register_probe_candidate(entry.clone(), Some(key("rail")))
                 .unwrap();
             let old = registry.lnb_for_frontend(first.id).unwrap();
             let shared = registry.lnb_for_frontend(entry.id).unwrap();
@@ -2591,7 +2678,7 @@ mod tests {
             entry.device_path = path(second_path);
             entry.capability.exclusive_group_id = first.capability.exclusive_group_id + 1;
             registry
-                .register_probe_candidate(entry.clone(), Some("new-rail".into()))
+                .register_probe_candidate(entry.clone(), Some(key("new-rail")))
                 .unwrap();
             let new = registry.lnb_for_frontend(entry.id).unwrap();
             assert_eq!(new.id, LnbRuntimeId(2));
@@ -2622,17 +2709,17 @@ mod tests {
                         .exclusive_group_id
                 };
                 assert_eq!(group(retained[0]) == group(retained[1]), same_node);
-                assert_eq!(selected.lnb_physical_key(lnbs[0]), Some("rail"));
+                assert_eq!(selected.lnb_physical_key(lnbs[0]), Some(&key("rail")));
                 assert_eq!(
                     selected.lnb_physical_key(lnbs[1]),
-                    Some(if same_node { "rail" } else { "new-rail" })
+                    Some(&key(if same_node { "rail" } else { "new-rail" }))
                 );
             }
 
             // 他の登録簿や再構成後の登録簿へ採番状態を持ち込まず、欠番も詰めない。
             let mut independent = RuntimeRegistry::default();
             independent
-                .register_probe_candidate(first.clone(), Some("rail".into()))
+                .register_probe_candidate(first.clone(), Some(key("rail")))
                 .unwrap();
             assert_eq!(independent.lnb_ids(), [LnbRuntimeId(0)]);
             assert_eq!(
@@ -2645,7 +2732,7 @@ mod tests {
             let mut next = first.clone();
             next.id = FrontendRuntimeId(first_id + 3);
             selected
-                .register_probe_candidate(next, Some("rail".into()))
+                .register_probe_candidate(next, Some(key("rail")))
                 .unwrap();
             assert_eq!(
                 selected.lnb_ids(),
@@ -2653,7 +2740,7 @@ mod tests {
             );
             selected.clear_frontends_and_lnbs();
             selected
-                .register_probe_candidate(first.clone(), Some("rail".into()))
+                .register_probe_candidate(first.clone(), Some(key("rail")))
                 .unwrap();
             assert_eq!(selected.lnb_ids(), [LnbRuntimeId(0)]);
 
@@ -2670,15 +2757,15 @@ mod tests {
             let mut next = first.clone();
             next.id = FrontendRuntimeId(first_id + 1);
             assert_eq!(
-                selected_max.register_probe_candidate(first.clone(), Some("rail".into())),
+                selected_max.register_probe_candidate(first.clone(), Some(key("rail"))),
                 Err(RegistryCommitError::DuplicateFrontendId { id: first.id })
             );
             assert_eq!(
-                selected_max.register_probe_candidate(next.clone(), Some("other-rail".into())),
+                selected_max.register_probe_candidate(next.clone(), Some(key("other-rail"))),
                 Err(RegistryCommitError::InvalidFrontendLnbProfile { id: next.id })
             );
             assert_eq!(
-                selected_max.register_probe_candidate(next, Some("rail".into())),
+                selected_max.register_probe_candidate(next, Some(key("rail"))),
                 Err(RegistryCommitError::RuntimeIdExhausted {
                     kind: crate::registry::RuntimeRegistryKind::Lnb
                 })
@@ -2708,7 +2795,10 @@ mod tests {
             );
             assert!(registry.lnb_for_frontend(alias.id).is_none());
             registry.register_lnb(lnb, "rail".into()).unwrap();
-            assert_eq!(registry.lnb_physical_key(LnbRuntimeId(3)), Some("rail"));
+            assert_eq!(
+                registry.lnb_physical_key(LnbRuntimeId(3)),
+                Some(&key("rail"))
+            );
         }
     }
 

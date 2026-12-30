@@ -8,7 +8,7 @@ use binder::BinderFeatures;
 use maleicacid_tuner_hal2_common::os_abi::{last_errno, raw_ioctl_ptr};
 use maleicacid_tuner_hal2_common::{
     japan_isdbt_frequency_contract_range_hz, FrontendBackendKind, FrontendSystem, HalError,
-    HalErrorDetail, ANDROID15_TRM_RESOURCE_ID_MAX, TUNER_SERVICE_NAME,
+    HalErrorDetail, LnbPhysicalRailKey, ANDROID15_TRM_RESOURCE_ID_MAX, TUNER_SERVICE_NAME,
 };
 use maleicacid_tuner_hal2_device::dvb::{
     DtvProperties, DtvProperty, DtvPropertyBuffer, DtvPropertyUnion, DvbFrontendInfo,
@@ -115,13 +115,16 @@ fn probe_lnb_profile_for_frontend(
     })
 }
 
-fn lnb_board_key(profile: LnbRegistryProfile, identity: &std::path::Path) -> Option<String> {
+fn lnb_board_key(
+    profile: LnbRegistryProfile,
+    identity: &std::path::Path,
+) -> Option<LnbPhysicalRailKey> {
     let backend = match profile {
-        LnbRegistryProfile::Px4Device15VOnly => "px4",
-        LnbRegistryProfile::EarthPt1FixedLnb => "pt1",
+        LnbRegistryProfile::Px4Device15VOnly => FrontendBackendKind::Px4CharDevice,
+        LnbRegistryProfile::EarthPt1FixedLnb => FrontendBackendKind::LinuxDvb,
         LnbRegistryProfile::NoPower => return None,
     };
-    Some(format!("{backend}-board-{}", identity.display()))
+    Some(LnbPhysicalRailKey::new(backend, identity.to_path_buf()))
 }
 
 fn probe_satellite_power_topology(
@@ -1234,7 +1237,21 @@ mod tests {
         let a = std::path::Path::new("/sys/devices/usb1/1-1/1-1:1.0");
         let b = std::path::Path::new("/sys/devices/usb1/1-2/1-2:1.0");
         assert_ne!(lnb_board_key(profile, a), lnb_board_key(profile, b));
-        assert!(lnb_board_key(LnbRegistryProfile::NoPower, a).is_none());
+        assert_ne!(
+            lnb_board_key(profile, a),
+            lnb_board_key(LnbRegistryProfile::EarthPt1FixedLnb, a)
+        );
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let [a, b] = [0x80, 0x81].map(|byte| PathBuf::from(OsString::from_vec(vec![b'/', byte])));
+        assert_eq!(a.display().to_string(), b.display().to_string());
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            assert_ne!(lnb_board_key(profile, &a), lnb_board_key(profile, &b));
+        }
+        assert!(lnb_board_key(LnbRegistryProfile::NoPower, &a).is_none());
     }
 
     #[test]

@@ -23,7 +23,7 @@ use maleicacid_tuner_hal2_common::{
     FrontendBackendKind, FrontendDevicePath, FrontendSystem, HalError, HalInternalKind,
     HalInvalidArgumentKind, HalInvalidStateKind, ANDROID15_TRM_RESOURCE_ID_MAX,
 };
-pub use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbRuntimeId};
+pub use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbPhysicalRailKey, LnbRuntimeId};
 use maleicacid_tuner_hal2_demux::{
     AvDataIdAllocator, DemuxRuntime, DvrKind, FilterOpenType, FilterRuntimeState,
 };
@@ -127,8 +127,8 @@ impl FrontendRegistryEntry {
 
     fn validated_probe_lnb(
         &self,
-        rail_key: Option<String>,
-    ) -> Result<Option<(LnbRegistryProfile, String)>, RegistryCommitError> {
+        rail_key: Option<LnbPhysicalRailKey>,
+    ) -> Result<Option<(LnbRegistryProfile, LnbPhysicalRailKey)>, RegistryCommitError> {
         match (
             self.system,
             self.satellite_power_topology,
@@ -149,7 +149,7 @@ impl FrontendRegistryEntry {
                 Some(profile @ LnbRegistryProfile::Px4Device15VOnly),
                 FrontendBackendKind::Px4CharDevice,
                 Some(key),
-            ) => Ok(Some((profile, key))),
+            ) if key.backend == self.backend => Ok(Some((profile, key))),
             (
                 FrontendSystem::IsdbS,
                 SatellitePowerTopology::ExternalOrShared,
@@ -333,7 +333,7 @@ struct FixedPowerReleaseState {
 pub struct LnbRegistry {
     entries: BTreeMap<LnbRuntimeId, LnbRegistryEntry>,
     rails: LnbRailRegistry,
-    physical_io: BTreeMap<String, LnbPhysicalIoAuthority>,
+    physical_io: BTreeMap<LnbPhysicalRailKey, LnbPhysicalIoAuthority>,
     frontend_lnb_relation: FrontendLnbRelationTxn,
     fixed_power_release: BTreeMap<FrontendRuntimeId, FixedPowerReleaseState>,
 }
@@ -768,7 +768,7 @@ impl RuntimeRegistry {
     pub(crate) fn register_probe_candidate(
         &mut self,
         entry: FrontendRegistryEntry,
-        lnb_physical_key: Option<String>,
+        lnb_physical_key: Option<LnbPhysicalRailKey>,
     ) -> Result<(), RegistryCommitError> {
         let shared_control_fd = self.validated_probe_control_fd(&entry)?;
         let lnb = entry.validated_probe_lnb(lnb_physical_key)?;
@@ -1270,7 +1270,7 @@ impl RuntimeRegistry {
         self.lnb_registry.rails.finish_diseqc(id, prepared, outcome)
     }
 
-    pub(crate) fn lnb_physical_key(&self, id: LnbRuntimeId) -> Option<&str> {
+    pub(crate) fn lnb_physical_key(&self, id: LnbRuntimeId) -> Option<&LnbPhysicalRailKey> {
         self.lnb_registry.rails.physical_key(id)
     }
 
@@ -1595,7 +1595,11 @@ impl RuntimeRegistry {
         Ok(frontend)
     }
 
-    fn lnb_profile_matches_rail(&self, physical_key: &str, profile: LnbRegistryProfile) -> bool {
+    fn lnb_profile_matches_rail(
+        &self,
+        physical_key: &LnbPhysicalRailKey,
+        profile: LnbRegistryProfile,
+    ) -> bool {
         self.lnb_registry
             .rails
             .first_endpoint_on_key(physical_key)
@@ -1613,7 +1617,7 @@ impl RuntimeRegistry {
         &self,
         backend: FrontendBackendKind,
         path: &std::path::Path,
-        physical_key: &str,
+        physical_key: &LnbPhysicalRailKey,
         profile: LnbRegistryProfile,
     ) -> bool {
         self.lnb_profile_matches_rail(physical_key, profile)
@@ -1631,13 +1635,14 @@ impl RuntimeRegistry {
     pub(crate) fn register_lnb(
         &mut self,
         entry: LnbRegistryEntry,
-        physical_key: String,
+        physical_path: PathBuf,
     ) -> Result<(), RegistryCommitError> {
         let owner = self.frontend(entry.owner_frontend_id).ok_or(
             RegistryCommitError::InvalidFrontendLnbProfile {
                 id: entry.owner_frontend_id,
             },
         )?;
+        let physical_key = LnbPhysicalRailKey::new(owner.backend, physical_path);
         if !self.lnb_probe_is_compatible(
             owner.backend,
             &owner.device_path,
@@ -1655,7 +1660,7 @@ impl RuntimeRegistry {
     fn register_verified_lnb(
         &mut self,
         entry: LnbRegistryEntry,
-        physical_key: String,
+        physical_key: LnbPhysicalRailKey,
     ) -> Result<(), RegistryCommitError> {
         if self.lnb_registry.entries.contains_key(&entry.id) {
             return Err(RegistryCommitError::DuplicateLnbId { id: entry.id });

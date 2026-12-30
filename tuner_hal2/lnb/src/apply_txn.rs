@@ -527,7 +527,13 @@ mod tests {
             assert_eq!(a.backend_committed_state(), expected_electrical);
 
             let mut rail = LnbRailRegistry::default();
-            assert!(rail.register_endpoint(id, "rail".into()));
+            assert!(rail.register_endpoint(
+                id,
+                maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(
+                    maleicacid_tuner_hal2_common::FrontendBackendKind::LinuxDvb,
+                    "rail".into()
+                )
+            ));
             let rail_ticket = rail.prepare_state_apply(id, target, true).unwrap();
             let LnbCompletionFailure::Rejected {
                 failure,

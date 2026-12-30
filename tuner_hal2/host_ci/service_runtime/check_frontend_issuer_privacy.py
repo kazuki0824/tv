@@ -172,7 +172,7 @@ mod issuer_privacy_probe {
         registry: &mut crate::registry::RuntimeRegistry,
         frontend: crate::registry::FrontendRegistryEntry,
         lnb: crate::registry::LnbRegistryEntry,
-        key: String,
+        key: maleicacid_tuner_hal2_common::LnbPhysicalRailKey,
     ) {
         let _ = registry.register_verified_frontend(frontend, None);
         let _ = registry.register_verified_lnb(lnb, key);

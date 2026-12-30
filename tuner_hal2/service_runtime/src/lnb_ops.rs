@@ -484,7 +484,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     owner_frontend_id: FrontendRuntimeId(1),
                     profile,
                 },
-                "test-lnb".to_string(),
+                "test-lnb".into(),
             )
             .unwrap();
         runtime

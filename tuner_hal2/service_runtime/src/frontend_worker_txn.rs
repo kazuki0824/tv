@@ -15015,7 +15015,10 @@ mod scan_contract_tests {
                 backend: FrontendBackendKind::Px4CharDevice,
                 system: FrontendSystem::IsdbS,
                 path: "/dev/px4video0".into(),
-                lnb_physical_key: Some("test-px4-rail".into()),
+                lnb_physical_key: Some(maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(
+                    FrontendBackendKind::Px4CharDevice,
+                    "test-px4-rail".into()
+                )),
                 lnb_profile: Some(crate::registry::LnbRegistryProfile::Px4Device15VOnly),
                 satellite_power_topology: SatellitePowerTopology::InternalFixed15V,
                 capability: FrontendCapabilitySnapshot {

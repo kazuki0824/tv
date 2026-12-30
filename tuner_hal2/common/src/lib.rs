@@ -389,10 +389,26 @@ pub fn fail_after_cleanup<T>(
     ))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum FrontendBackendKind {
     Px4CharDevice,
     LinuxDvb,
+}
+
+/// 起動時に取得した物理基板の識別子。表示名ではなく機器種別と非損失パスで照合する。
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct LnbPhysicalRailKey {
+    pub backend: FrontendBackendKind,
+    pub physical_device_identity: PathBuf,
+}
+
+impl LnbPhysicalRailKey {
+    pub fn new(backend: FrontendBackendKind, physical_device_identity: PathBuf) -> Self {
+        Self {
+            backend,
+            physical_device_identity,
+        }
+    }
 }
 
 impl FrontendBackendKind {

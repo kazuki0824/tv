@@ -12,7 +12,7 @@ use crate::error_mapping::object_table_error_to_hal;
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, fail_after_cleanup, FirstErrorCollector, FrontendBackendKind,
     FrontendDevicePath, FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind,
-    HalInvalidArgumentKind, HalInvalidStateKind, TS_PACKET_SIZE,
+    HalInvalidArgumentKind, HalInvalidStateKind, LnbPhysicalRailKey, TS_PACKET_SIZE,
 };
 use maleicacid_tuner_hal2_demux::config::{
     AvStreamKind, AvStreamTypeConfig, FilterConfig, FilterDelayHint, FilterOpenType,
@@ -141,7 +141,7 @@ pub enum FrontendProbeOutcome {
         system: FrontendSystem,
         path: PathBuf,
         lnb_profile: Option<LnbRegistryProfile>,
-        lnb_physical_key: Option<String>,
+        lnb_physical_key: Option<LnbPhysicalRailKey>,
         satellite_power_topology: SatellitePowerTopology,
         capability: crate::registry::FrontendCapabilitySnapshot,
     },

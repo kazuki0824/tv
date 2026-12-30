@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use maleicacid_tuner_hal2_common::{
-    FrontendRuntimeId, HalError, HalInternalKind, HalInvalidStateKind, LnbRuntimeId,
+    FrontendRuntimeId, HalError, HalInternalKind, HalInvalidStateKind, LnbPhysicalRailKey,
+    LnbRuntimeId,
 };
 
 use crate::lifecycle_txn::{finish_lnb_close, prepare_lnb_close_for_rail};
@@ -303,9 +304,9 @@ impl CommittedRailVoltage {
 #[derive(Debug, Default)]
 pub struct LnbRailRegistry {
     runtimes: BTreeMap<LnbRuntimeId, LnbRuntime>,
-    physical_keys: BTreeMap<LnbRuntimeId, String>,
+    physical_keys: BTreeMap<LnbRuntimeId, LnbPhysicalRailKey>,
     // endpointの適用履歴とは別に、物理レール自身の最後の確定電圧を一つだけ保持する。
-    committed_voltages: BTreeMap<String, CommittedRailVoltage>,
+    committed_voltages: BTreeMap<LnbPhysicalRailKey, CommittedRailVoltage>,
     fixed_power_leases: BTreeMap<FrontendRuntimeId, FixedPowerLease>,
 }
 
@@ -321,7 +322,7 @@ impl LnbRailRegistry {
         self.runtimes.get(&id)
     }
 
-    pub fn first_endpoint_on_key(&self, key: &str) -> Option<LnbRuntimeId> {
+    pub fn first_endpoint_on_key(&self, key: &LnbPhysicalRailKey) -> Option<LnbRuntimeId> {
         self.physical_keys
             .iter()
             .find_map(|(id, candidate)| (candidate == key).then_some(*id))
@@ -336,7 +337,11 @@ impl LnbRailRegistry {
             })
     }
 
-    pub fn register_endpoint(&mut self, id: LnbRuntimeId, physical_key: String) -> bool {
+    pub fn register_endpoint(
+        &mut self,
+        id: LnbRuntimeId,
+        physical_key: LnbPhysicalRailKey,
+    ) -> bool {
         if self.runtimes.contains_key(&id) {
             return false;
         }
@@ -354,8 +359,8 @@ impl LnbRailRegistry {
             .map(|lease| lease.lnb_id)
     }
 
-    pub fn physical_key(&self, id: LnbRuntimeId) -> Option<&str> {
-        self.physical_keys.get(&id).map(String::as_str)
+    pub fn physical_key(&self, id: LnbRuntimeId) -> Option<&LnbPhysicalRailKey> {
+        self.physical_keys.get(&id)
     }
 
     pub fn fixed_power_lease_count(&self, id: LnbRuntimeId) -> Option<usize> {
@@ -1297,6 +1302,13 @@ mod tests {
     use super::*;
     use crate::{LnbRuntimeState, LnbVoltage};
 
+    fn key(path: impl Into<std::path::PathBuf>) -> LnbPhysicalRailKey {
+        LnbPhysicalRailKey::new(
+            maleicacid_tuner_hal2_common::FrontendBackendKind::LinuxDvb,
+            path.into(),
+        )
+    }
+
     const LNB_1: LnbRuntimeId = LnbRuntimeId(1);
     const LNB_2: LnbRuntimeId = LnbRuntimeId(2);
     const LNB_3: LnbRuntimeId = LnbRuntimeId(3);
@@ -1309,8 +1321,8 @@ mod tests {
 
     fn shared_rail_registry_for_test() -> LnbRailRegistry {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(LNB_1, "rail".into()));
-        assert!(rails.register_endpoint(LNB_2, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, key("rail")));
+        assert!(rails.register_endpoint(LNB_2, key("rail")));
         rails
     }
 
@@ -1348,7 +1360,7 @@ mod tests {
                     (crate::LnbTone::On, Some(3)),
                 ] {
                     let mut rails = LnbRailRegistry::default();
-                    assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                    assert!(rails.register_endpoint(LNB_1, key("rail")));
                     if confirmed_off {
                         let off = rails
                             .prepare_state_apply(LNB_1, LnbElectricalState::safe(), public)
@@ -1430,8 +1442,8 @@ mod tests {
             for (fixed, owner_loss) in [(false, false), (true, false), (false, true)] {
                 for rejected in [false, true] {
                     let mut rails = LnbRailRegistry::default();
-                    assert!(rails.register_endpoint(LnbRuntimeId(a), "rail".into()));
-                    assert!(rails.register_endpoint(LnbRuntimeId(b), "rail".into()));
+                    assert!(rails.register_endpoint(LnbRuntimeId(a), key("rail")));
+                    assert!(rails.register_endpoint(LnbRuntimeId(b), key("rail")));
                     let b_close = rails
                         .prepare_close(LnbRuntimeId(b), LnbLifecycleReason::PublicClose)
                         .unwrap();
@@ -1584,7 +1596,7 @@ mod tests {
     fn new_fixed_lease_only_accepts_recoverable_quarantine() {
         let mut rails = LnbRailRegistry::default();
         for id in 1..=3 {
-            assert!(rails.register_endpoint(LnbRuntimeId(id), format!("rail-{id}")));
+            assert!(rails.register_endpoint(LnbRuntimeId(id), key(format!("rail-{id}"))));
         }
         rails.record_drop_leak(LNB_1).unwrap();
         let acquisition = rails
@@ -1625,10 +1637,10 @@ mod tests {
                     for same_rail in [false, true] {
                         for cancel_first in [false, true] {
                             let mut rails = LnbRailRegistry::default();
-                            assert!(rails.register_endpoint(LnbRuntimeId(a), "rail".into()));
+                            assert!(rails.register_endpoint(LnbRuntimeId(a), key("rail")));
                             assert!(rails.register_endpoint(
                                 LnbRuntimeId(b),
-                                if same_rail { "rail" } else { "other" }.into()
+                                key(if same_rail { "rail" } else { "other" })
                             ));
 
                             let a_frontend = FrontendRuntimeId(a);
@@ -1752,7 +1764,7 @@ mod tests {
         for public in [false, true] {
             let mut rails = LnbRailRegistry::default();
             for id in [1, 2, 3] {
-                assert!(rails.register_endpoint(LnbRuntimeId(id), "rail".into()));
+                assert!(rails.register_endpoint(LnbRuntimeId(id), key("rail")));
             }
             request_15v(&mut rails, 1);
             if public {
@@ -1843,10 +1855,10 @@ mod tests {
                         [(false, false), (false, true), (true, false), (true, true)]
                     {
                         let mut rails = LnbRailRegistry::default();
-                        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                        assert!(rails.register_endpoint(LNB_1, key("rail")));
                         assert!(rails.register_endpoint(
                             LNB_2,
-                            if same_rail { "rail" } else { "other" }.into()
+                            key(if same_rail { "rail" } else { "other" })
                         ));
                         if confirmed_off {
                             let off = rails
@@ -1916,7 +1928,7 @@ mod tests {
                             .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
                             .unwrap();
                         assert_eq!(
-                            rails.committed_voltages.get("rail"),
+                            rails.committed_voltages.get(&key("rail")),
                             Some(&CommittedRailVoltage::Applied(LnbVoltage::None))
                         );
                         assert_eq!(
@@ -1966,10 +1978,10 @@ mod tests {
                         let mut rails = LnbRailRegistry::default();
                         assert!(rails.register_endpoint(
                             LNB_1,
-                            if same_rail { "rail" } else { "other" }.into()
+                            key(if same_rail { "rail" } else { "other" })
                         ));
-                        assert!(rails.register_endpoint(LNB_2, "rail".into()));
-                        assert!(rails.register_endpoint(LNB_3, "rail".into()));
+                        assert!(rails.register_endpoint(LNB_2, key("rail")));
+                        assert!(rails.register_endpoint(LNB_3, key("rail")));
                         if drop_peer == DropPosition::BeforeClose {
                             rails.record_drop_leak(LNB_3).unwrap();
                         }
@@ -2037,7 +2049,7 @@ mod tests {
         for power_on in [false, true] {
             let mut rails = LnbRailRegistry::default();
             for id in [LNB_1, LNB_2, LNB_3, LNB_4] {
-                assert!(rails.register_endpoint(id, "rail".into()));
+                assert!(rails.register_endpoint(id, key("rail")));
             }
             for id in [LNB_1, LNB_4] {
                 reject_public_close(&mut rails, id);
@@ -2085,7 +2097,7 @@ mod tests {
                     .unwrap();
             }
             assert_eq!(
-                rails.committed_voltages.get("rail"),
+                rails.committed_voltages.get(&key("rail")),
                 Some(&CommittedRailVoltage::Applied(LnbVoltage::None))
             );
         }
@@ -2138,7 +2150,7 @@ mod tests {
                 ] {
                     let mut rails = shared_rail_registry_for_test();
                     if peer_close_rejected {
-                        assert!(rails.register_endpoint(LNB_3, "rail".into()));
+                        assert!(rails.register_endpoint(LNB_3, key("rail")));
                         reject_public_close(&mut rails, LNB_3);
                     }
                     let owner = FrontendRuntimeId(1);
@@ -2210,7 +2222,7 @@ mod tests {
                         .finish_close(LNB_1, close, LnbBackendApplyOutcome::Applied)
                         .unwrap();
                     assert_eq!(
-                        rails.committed_voltages.get("rail"),
+                        rails.committed_voltages.get(&key("rail")),
                         Some(&CommittedRailVoltage::Applied(LnbVoltage::None))
                     );
                 }
@@ -2232,9 +2244,9 @@ mod tests {
             {
                 for rollback_peer in [false, true] {
                     let mut rails = LnbRailRegistry::default();
-                    assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                    assert!(rails.register_endpoint(LNB_1, key("rail")));
                     assert!(rails
-                        .register_endpoint(LNB_2, if same_rail { "rail" } else { "other" }.into()));
+                        .register_endpoint(LNB_2, key(if same_rail { "rail" } else { "other" })));
                     let _acquisition =
                         finish_initial_fixed_off(&mut rails, drop_before, settle_begin, outcome);
                     let owner = FrontendRuntimeId(1);
@@ -2379,7 +2391,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(rails.fixed_power_lnb(peer), None);
                 assert_eq!(
-                    rails.committed_voltages.get("rail"),
+                    rails.committed_voltages.get(&key("rail")),
                     Some(&CommittedRailVoltage::Applied(LnbVoltage::None))
                 );
             }
@@ -2482,7 +2494,7 @@ mod tests {
                 Some(LnbBackendApplyOutcome::Indeterminate),
             ] {
                 let mut rails = shared_rail_registry_for_test();
-                assert!(rails.register_endpoint(LNB_3, "other".into()));
+                assert!(rails.register_endpoint(LNB_3, key("other")));
                 let frontend = FrontendRuntimeId(1);
                 let lnb = LNB_1;
                 let acquisition = rails
@@ -2519,8 +2531,8 @@ mod tests {
     fn provisional_acquisition_rollback_returns_ticket_during_peer_apply() {
         for same_rail in [false, true] {
             let mut rails = LnbRailRegistry::default();
-            assert!(rails.register_endpoint(LNB_1, "rail".into()));
-            assert!(rails.register_endpoint(LNB_2, if same_rail { "rail" } else { "other" }.into()));
+            assert!(rails.register_endpoint(LNB_1, key("rail")));
+            assert!(rails.register_endpoint(LNB_2, key(if same_rail { "rail" } else { "other" })));
             let close = rails
                 .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
                 .unwrap();
@@ -2665,7 +2677,7 @@ mod tests {
         let mut rails = LnbRailRegistry::default();
         let mut other = LnbRailRegistry::default();
         for registry in [&mut rails, &mut other] {
-            assert!(registry.register_endpoint(LNB_1, "rail".into()));
+            assert!(registry.register_endpoint(LNB_1, key("rail")));
         }
         let foreign = other
             .retain_fixed_power_lease(frontend, lnb)
@@ -2764,7 +2776,7 @@ mod tests {
             let mut first = LnbRailRegistry::default();
             let mut second = LnbRailRegistry::default();
             for rails in [&mut first, &mut second] {
-                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                assert!(rails.register_endpoint(LNB_1, key("rail")));
                 assert!(rails
                     .retain_fixed_power_lease(frontend, lnb)
                     .unwrap()
@@ -2827,7 +2839,7 @@ mod tests {
     #[test]
     fn committed_voltage_tracks_physical_completion_not_requests_or_endpoint_lifetime() {
         let mut rails = shared_rail_registry_for_test();
-        assert!(rails.register_endpoint(LNB_3, "other".into()));
+        assert!(rails.register_endpoint(LNB_3, key("other")));
         let assert_voltage = |rails: &LnbRailRegistry, voltage| {
             assert_eq!(rails.rail_committed_voltage(LNB_1), voltage);
             assert_eq!(rails.rail_committed_voltage(LNB_2), voltage);
@@ -2846,7 +2858,7 @@ mod tests {
             .finish_state_apply(LNB_2, prepared, LnbBackendApplyOutcome::Applied)
             .unwrap();
         assert_voltage(&rails, Some(LnbVoltage::Voltage15V));
-        assert!(rails.register_endpoint(LNB_4, "rail".into()));
+        assert!(rails.register_endpoint(LNB_4, key("rail")));
         assert_eq!(
             rails.rail_committed_voltage(LNB_4),
             Some(LnbVoltage::Voltage15V)
@@ -2933,10 +2945,10 @@ mod tests {
                     for own_fixed_remains in [false, true] {
                         for unknown in [false, true] {
                             let mut rails = LnbRailRegistry::default();
-                            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                            assert!(rails.register_endpoint(LNB_1, key("rail")));
                             assert!(rails.register_endpoint(
                                 LNB_2,
-                                if peer_same_rail { "rail" } else { "other" }.into()
+                                key(if peer_same_rail { "rail" } else { "other" })
                             ));
                             if peer_public {
                                 request_15v(&mut rails, 2);
@@ -3022,8 +3034,8 @@ mod tests {
         let mut rails = LnbRailRegistry::default();
         let mut other = LnbRailRegistry::default();
         for owner in [&mut rails, &mut other] {
-            assert!(owner.register_endpoint(LNB_1, "rail".into()));
-            assert!(owner.register_endpoint(LNB_2, "other".into()));
+            assert!(owner.register_endpoint(LNB_1, key("rail")));
+            assert!(owner.register_endpoint(LNB_2, key("other")));
         }
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_1)
@@ -3057,7 +3069,7 @@ mod tests {
             .unwrap();
         // 全初期化で旧leaseの寿命を終了させても既存の票は再利用できない。
         rails.clear();
-        assert!(rails.register_endpoint(LNB_2, "other".into()));
+        assert!(rails.register_endpoint(LNB_2, key("other")));
         assert!(rails
             .retain_fixed_power_lease(FrontendRuntimeId(9), LNB_2)
             .unwrap()
@@ -3099,7 +3111,7 @@ mod tests {
     fn drop_leak_does_not_interrupt_prepared_off_or_close() {
         for closing in [false, true] {
             let mut rails = LnbRailRegistry::default();
-            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_1, key("rail")));
             if !closing {
                 assert!(rails
                     .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
@@ -3221,7 +3233,7 @@ mod tests {
     fn owner_loss_drop_initial_off_requires_physical_confirmation() {
         for confirmed in [false, true] {
             let mut rails = LnbRailRegistry::default();
-            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_1, key("rail")));
             if confirmed {
                 let ticket = rails
                     .prepare_state_apply(LNB_1, LnbElectricalState::safe(), true)
@@ -3245,7 +3257,7 @@ mod tests {
                 .unwrap();
             assert!(rails.runtime(LNB_1).unwrap().has_released_drop_leak());
             assert_eq!(
-                rails.committed_voltages.get("rail"),
+                rails.committed_voltages.get(&key("rail")),
                 Some(&CommittedRailVoltage::Applied(LnbVoltage::None))
             );
         }
@@ -3258,7 +3270,7 @@ mod tests {
                 for order in [[1, 2], [2, 1]] {
                     let mut rails = LnbRailRegistry::default();
                     for id in [1, 2, 3] {
-                        assert!(rails.register_endpoint(LnbRuntimeId(id), "rail".into()));
+                        assert!(rails.register_endpoint(LnbRuntimeId(id), key("rail")));
                     }
                     let bit = |id| 1 << (id - 1);
                     for id in [1, 2] {
@@ -3290,7 +3302,7 @@ mod tests {
                         let io_required = peer_before.is_none()
                             && !(reason == LnbLifecycleReason::OwnerLoss
                                 && demand & bit(id) == 0
-                                && rails.committed_voltages.get("rail")
+                                && rails.committed_voltages.get(&key("rail"))
                                     == Some(&CommittedRailVoltage::Applied(LnbVoltage::None)));
                         assert_eq!(prepared.requires_backend_io(), io_required);
                         if io_required && index == 1 {
@@ -3372,7 +3384,7 @@ mod tests {
             for unknown_first in [false, true] {
                 let mut rails = LnbRailRegistry::default();
                 for id in [1, 2, 3] {
-                    assert!(rails.register_endpoint(LnbRuntimeId(id), "rail".into()));
+                    assert!(rails.register_endpoint(LnbRuntimeId(id), key("rail")));
                 }
                 request_15v(&mut rails, 1);
                 request_15v(&mut rails, 2);
@@ -3465,7 +3477,7 @@ mod tests {
     #[test]
     fn late_drop_record_does_not_invalidate_closed_no_io_completion() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, key("rail")));
         let first = rails
             .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
             .unwrap();
@@ -3500,7 +3512,7 @@ mod tests {
             (true, LnbBackendApplyOutcome::Indeterminate),
         ] {
             let mut sole = LnbRailRegistry::default();
-            assert!(sole.register_endpoint(LNB_1, "rail".into()));
+            assert!(sole.register_endpoint(LNB_1, key("rail")));
             request_15v(&mut sole, 1);
             let physical = sole
                 .prepare_close(LNB_1, LnbLifecycleReason::PublicClose)
@@ -3622,7 +3634,7 @@ mod tests {
     #[test]
     fn previous_open_lifetime_receipts_do_not_change_reopened_runtime() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, key("rail")));
         request_15v(&mut rails, 1);
         let diseqc = rails.prepare_diseqc(LNB_1).unwrap();
         assert!(rails
@@ -3692,7 +3704,7 @@ mod tests {
             .map(move |outcome| (foreign_11v, outcome))
         }) {
             let mut sole = LnbRailRegistry::default();
-            assert!(sole.register_endpoint(LNB_1, "rail".into()));
+            assert!(sole.register_endpoint(LNB_1, key("rail")));
             request_15v(&mut sole, 1);
             let low = sole
                 .prepare_state_apply(
@@ -3849,9 +3861,9 @@ mod tests {
                 LnbBackendApplyOutcome::Indeterminate,
             ] {
                 let mut rails = LnbRailRegistry::default();
-                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                assert!(rails.register_endpoint(LNB_1, key("rail")));
                 assert!(
-                    rails.register_endpoint(LNB_2, if same_rail { "rail" } else { "other" }.into())
+                    rails.register_endpoint(LNB_2, key(if same_rail { "rail" } else { "other" }))
                 );
                 request_15v(&mut rails, 1);
 
@@ -3950,9 +3962,9 @@ mod tests {
                     for peer_demand in [false, true] {
                         for diseqc in [true, false] {
                             let mut rails = LnbRailRegistry::default();
-                            assert!(rails.register_endpoint(id, "rail".into()));
-                            assert!(rails.register_endpoint(peer, "rail".into()));
-                            assert!(rails.register_endpoint(LNB_3, "other".into()));
+                            assert!(rails.register_endpoint(id, key("rail")));
+                            assert!(rails.register_endpoint(peer, key("rail")));
+                            assert!(rails.register_endpoint(LNB_3, key("other")));
                             let frontend = FrontendRuntimeId(id.0);
                             if fixed {
                                 assert!(rails
@@ -4186,7 +4198,7 @@ mod tests {
                         LnbBackendApplyOutcome::Indeterminate,
                     ] {
                         let mut rails = shared_rail_registry_for_test();
-                        assert!(rails.register_endpoint(LNB_3, "other".into()));
+                        assert!(rails.register_endpoint(LNB_3, key("other")));
                         let frontend = FrontendRuntimeId(1);
                         if fixed {
                             assert!(rails
@@ -4327,11 +4339,11 @@ mod tests {
     #[test]
     fn stale_diseqc_receipt_after_registry_reset_cannot_change_new_rail_voltage() {
         let mut rails = LnbRailRegistry::default();
-        assert!(rails.register_endpoint(LNB_1, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, key("rail")));
         let old = rails.prepare_diseqc(LNB_1).unwrap();
         rails.clear();
-        assert!(rails.register_endpoint(LNB_1, "rail".into()));
-        assert!(rails.register_endpoint(LNB_2, "rail".into()));
+        assert!(rails.register_endpoint(LNB_1, key("rail")));
+        assert!(rails.register_endpoint(LNB_2, key("rail")));
         request_15v(&mut rails, 2);
         let current = rails.prepare_diseqc(LNB_1).unwrap();
         let error = rails
@@ -4362,7 +4374,7 @@ mod tests {
             let mut first = LnbRailRegistry::default();
             let mut second = LnbRailRegistry::default();
             for rails in [&mut first, &mut second] {
-                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                assert!(rails.register_endpoint(LNB_1, key("rail")));
                 request_15v(rails, 1);
             }
             let foreign = first.prepare_diseqc(LNB_1).unwrap();
@@ -4422,7 +4434,7 @@ mod tests {
     #[test]
     fn pending_electrical_change_blocks_competing_rail_prepare_and_new_demand() {
         let mut rails = shared_rail_registry_for_test();
-        assert!(rails.register_endpoint(LNB_3, "other".into()));
+        assert!(rails.register_endpoint(LNB_3, key("other")));
         let low = LnbElectricalState {
             voltage: LnbVoltage::Voltage11V,
             ..LnbElectricalState::safe()
@@ -4468,7 +4480,7 @@ mod tests {
     #[test]
     fn fixed_power_release_counts_only_leases_on_same_rail() {
         let mut rails = shared_rail_registry_for_test();
-        assert!(rails.register_endpoint(LNB_3, "other".into()));
+        assert!(rails.register_endpoint(LNB_3, key("other")));
         assert!(!rails.rail_has_fixed_power_demand(LNB_1));
         assert!(!rails.rail_has_fixed_power_demand(LNB_3));
         assert!(rails
@@ -4579,15 +4591,9 @@ mod tests {
                 LnbLifecycleReason::OwnerLoss,
             ] {
                 let mut rails = LnbRailRegistry::default();
-                assert!(rails.register_endpoint(LNB_1, "rail".into()));
-                assert!(rails.register_endpoint(
-                    LNB_2,
-                    if same_rail {
-                        "rail".into()
-                    } else {
-                        "other".into()
-                    }
-                ));
+                assert!(rails.register_endpoint(LNB_1, key("rail")));
+                assert!(rails
+                    .register_endpoint(LNB_2, if same_rail { key("rail") } else { key("other") }));
                 let first = rails.prepare_close(LNB_1, first_reason).unwrap();
                 assert!(first.requires_backend_io());
                 assert!(matches!(
@@ -4651,9 +4657,9 @@ mod tests {
                 (true, true, false),
             ] {
                 let mut rails = LnbRailRegistry::default();
-                assert!(rails.register_endpoint(LNB_1, "rail".into()));
+                assert!(rails.register_endpoint(LNB_1, key("rail")));
                 assert!(
-                    rails.register_endpoint(LNB_2, if same_rail { "rail" } else { "other" }.into())
+                    rails.register_endpoint(LNB_2, key(if same_rail { "rail" } else { "other" }))
                 );
                 rails.record_drop_leak(LNB_1).unwrap();
                 let reason = LnbLifecycleReason::OwnerLoss;
@@ -4762,7 +4768,7 @@ mod tests {
     fn owner_loss_reuses_confirmed_last_fixed_off_only() {
         for (confirmed_off, public_15v) in [(false, false), (true, false), (true, true)] {
             let mut rails = LnbRailRegistry::default();
-            assert!(rails.register_endpoint(LNB_1, "rail".into()));
+            assert!(rails.register_endpoint(LNB_1, key("rail")));
             if confirmed_off {
                 let frontend = FrontendRuntimeId(1);
                 assert!(rails
@@ -4868,7 +4874,7 @@ mod tests {
                 for dropped in [false, true] {
                     let mut rails = LnbRailRegistry::default();
                     for id in order {
-                        assert!(rails.register_endpoint(id, "rail".into()));
+                        assert!(rails.register_endpoint(id, key("rail")));
                         request_voltage(&mut rails, id, voltage);
                     }
                     if dropped {
