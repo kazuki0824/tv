@@ -1028,6 +1028,28 @@ impl GateData {
     }
 }
 
+// 復元票の準備時だけ取得する配送位置。既存gate ownerの値を複製して照合する。
+#[derive(Debug)]
+pub(super) struct FilterRollbackDeliveryPosition {
+    generation: u64,
+    next_order: u64,
+    record_bytes: u64,
+}
+
+impl FilterRollbackDeliveryPosition {
+    pub(super) fn changed_since(&self, previous: Option<&Self>) -> bool {
+        match previous {
+            Some(previous) => {
+                // 確定済み排出境界の後は順序番号が再び0になる。旧設定とは混在させない。
+                self.generation != previous.generation
+                    || self.next_order != previous.next_order
+                    || self.record_bytes != previous.record_bytes
+            }
+            None => self.next_order != 0 || self.record_bytes != 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct GateInner {
     data: Mutex<GateData>,
@@ -1734,6 +1756,20 @@ impl FilterProducerDrainGate {
         drop(key);
         Ok(FilterCallbackDeferOutcome::Deferred)
     }
+    // 同一世代内の順序発行は単調増加する。録画済みbyte位置も復元票で戻せない。
+    pub(super) fn rollback_delivery_position(
+        &self,
+    ) -> Result<FilterRollbackDeliveryPosition, QueueRuntimeError> {
+        self.inner.check_cleanup()?;
+        let data = self.inner.lock_data()?;
+        self.inner.check_cleanup()?;
+        Ok(FilterRollbackDeliveryPosition {
+            generation: data.filter_delivery_generation,
+            next_order: data.next_callback_order,
+            record_bytes: data.record_output_byte_offset,
+        })
+    }
+
     // 閉鎖済みgateには生存状態の復元票を適用できない。drain中の保留は有効なまま扱う。
     pub(crate) fn deferred_callbacks_for_rollback(
         &self,

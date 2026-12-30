@@ -3576,9 +3576,12 @@ mod tests {
             })
             .unwrap();
         let before_identity = first_fd_identity(before_restore);
-        let snapshot = demux.snapshot();
-
-        demux.restore(snapshot).unwrap();
+        let token = demux
+            .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
+            .unwrap();
+        demux
+            .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+            .unwrap();
         let after_restore = demux
             .filter_queue_descriptor_export_plan(29)
             .and_then(|plan| {
@@ -4647,7 +4650,107 @@ mod tests {
     }
 
     #[test]
-    fn rollback_accepts_unpopulated_boundary_but_rejects_new_input_in_other_generation() {
+    fn incompatible_rollback_rejects_callback_progress_even_after_cc_wrap() {
+        let id = 74;
+        let pid = 0x100;
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for new_input in [false, true] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            demux
+                .register_filter(open_filter_runtime_with_queue(
+                    id,
+                    1,
+                    FilterOpenType::TsPes,
+                    None,
+                ))
+                .unwrap();
+            demux
+                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                    id,
+                    FilterConfig {
+                        open_type: FilterOpenType::TsPes,
+                        tpid: pid,
+                        kind: FilterConfigKind::TsPes(PesSettings {
+                            stream_id: PES_STREAM_ID_WILDCARD,
+                            raw: false,
+                        }),
+                    },
+                ))
+                .1
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+            let deliver = |demux: &mut DemuxRuntime, cc| {
+                let packet = exact_pes_ts(pid as u16, cc, true, false, &pes);
+                let orders = demux
+                    .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1))
+                    .take_callback_orders();
+                assert_eq!(
+                    orders
+                        .iter()
+                        .filter(|order| matches!(order.event(), FilterCallbackEvent::Pes { .. }))
+                        .count(),
+                    1
+                );
+                for order in &orders {
+                    let mut permit = demux
+                        .filter_callback_admission(order)
+                        .unwrap()
+                        .unwrap()
+                        .acquire()
+                        .unwrap()
+                        .unwrap();
+                    assert!(demux
+                        .begin_callback_delivery_call(id, &mut permit, &[order])
+                        .unwrap());
+                    demux.commit_callback_delivery(id, permit).unwrap();
+                }
+            };
+            deliver(&mut demux, 0);
+            let initial_pipeline = demux.pipeline().clone();
+            let token = demux
+                .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
+                .unwrap();
+            // 新規Filterを追加する前の復元票と異なる構成になったが、旧Filterの入力は進行し得る。
+            demux
+                .register_filter(open_filter_runtime_with_queue(
+                    id + 1,
+                    1,
+                    FilterOpenType::TsPes,
+                    None,
+                ))
+                .unwrap();
+            if new_input {
+                for cc in 1..=16 {
+                    deliver(&mut demux, cc & 0x0f);
+                }
+                assert!(!demux
+                    .pipeline()
+                    .has_new_input_history_since(&initial_pipeline));
+                assert_eq!(demux.filter_snapshot(id).unwrap().queued_bytes, 0);
+                let saved = demux.filter_snapshot(id).unwrap();
+                assert_eq!(
+                    demux
+                        .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(
+                            token
+                        ))
+                        .unwrap_err()
+                        .into_issuer_failure()
+                        .kind,
+                    DemuxRuntimeErrorKind::InvalidState
+                );
+                assert_eq!(demux.filter_snapshot(id).unwrap(), saved);
+                assert!(demux.filter_snapshot(id + 1).is_ok());
+            } else {
+                demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+                    .unwrap();
+                assert!(demux.filter_snapshot(id + 1).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_rejects_committed_stream_boundary_even_without_new_input() {
         let id = 74;
         let pid = 0x100;
         let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
@@ -4724,10 +4827,21 @@ mod tests {
                     0
                 );
             } else {
-                demux
-                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
-                    .unwrap();
-                assert_eq!(demux.generation(), generation);
+                let current_generation = demux.generation();
+                let current = demux.filter_snapshot(id).unwrap();
+                assert_ne!(current_generation, generation);
+                assert_eq!(
+                    demux
+                        .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(
+                            token
+                        ))
+                        .unwrap_err()
+                        .into_issuer_failure()
+                        .kind,
+                    DemuxRuntimeErrorKind::InvalidState
+                );
+                assert_eq!(demux.generation(), current_generation);
+                assert_eq!(demux.filter_snapshot(id).unwrap(), current);
             }
         }
     }

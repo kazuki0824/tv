@@ -40,8 +40,8 @@ use super::pcr_clock_anchor::{
 use super::queue_runtime::{
     DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackDeferOutcome, FilterCallbackEvent,
     FilterCallbackOrder, FilterCallbackOrderPlan, FilterCallbackPermit, FilterCallbackStart,
-    QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn, QueueRuntime,
-    QueueRuntimeError, QueueRuntimeErrorKind,
+    FilterRollbackDeliveryPosition, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
+    QueueEpochDrainTxn, QueueRuntime, QueueRuntimeError, QueueRuntimeErrorKind,
 };
 use super::source_boundary::{
     apply_filter_source_boundary_change, connect_filter_source_boundary_change,
@@ -640,6 +640,7 @@ impl Eq for DemuxRollbackIdentity {}
 struct DemuxRollbackEntry {
     identity: DemuxRollbackIdentity,
     snapshot: DemuxRuntimeSnapshot,
+    delivery_positions: BTreeMap<i32, FilterRollbackDeliveryPosition>,
 }
 
 /// 発行済みの復元票は複製できない。
@@ -1690,6 +1691,15 @@ impl DemuxRuntime {
         if request.demux_id != self.demux_id {
             return Err(DemuxRuntimeError::invalid_state(request.demux_id));
         }
+        let delivery_positions = self
+            .filter_producer_gates
+            .iter()
+            .map(|(id, gate)| {
+                gate.rollback_delivery_position()
+                    .map(|position| (*id, position))
+                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
         let token_id = self.next_rollback_token_id;
         self.next_rollback_token_id =
             self.next_rollback_token_id
@@ -1706,6 +1716,7 @@ impl DemuxRuntime {
             DemuxRollbackEntry {
                 identity: identity.clone(),
                 snapshot,
+                delivery_positions,
             },
         );
         Ok(DemuxRuntimeRollbackToken::new(
@@ -1733,7 +1744,7 @@ impl DemuxRuntime {
     fn take_rollback_snapshot(
         &mut self,
         token: DemuxRuntimeRollbackToken,
-    ) -> Result<DemuxRuntimeSnapshot, DemuxRuntimeRollbackFailure> {
+    ) -> Result<DemuxRollbackEntry, DemuxRuntimeRollbackFailure> {
         if token.demux_id != self.demux_id {
             return Err(DemuxRuntimeRollbackFailure::Rejected {
                 error: DemuxRuntimeError::invalid_state(token.demux_id),
@@ -1755,7 +1766,6 @@ impl DemuxRuntime {
         }
         self.rollback_snapshots
             .remove(&token.token_id)
-            .map(|entry| entry.snapshot)
             .ok_or(DemuxRuntimeRollbackFailure::Failed(
                 DemuxRuntimeError::invalid_state(self.demux_id),
             ))
@@ -1765,17 +1775,22 @@ impl DemuxRuntime {
         &mut self,
         token: DemuxRuntimeRollbackToken,
     ) -> Result<(), DemuxRuntimeRollbackFailure> {
-        let snapshot = self.take_rollback_snapshot(token)?;
-        self.restore(snapshot)
+        let entry = self.take_rollback_snapshot(token)?;
+        self.restore(entry.snapshot, &entry.delivery_positions)
             .map_err(DemuxRuntimeRollbackFailure::Failed)?;
         self.rollback_snapshots.clear();
         Ok(())
     }
 
-    pub(crate) fn restore(
+    fn restore(
         &mut self,
         mut snapshot: DemuxRuntimeSnapshot,
+        delivery_positions: &BTreeMap<i32, FilterRollbackDeliveryPosition>,
     ) -> Result<(), DemuxRuntimeError> {
+        // 確定済みDemux入力境界は戻せない。未確定の境界だけ旧世代を復元する。
+        if snapshot.stream_boundary_generation != self.generation() {
+            return Err(DemuxRuntimeError::invalid_state(self.demux_id));
+        }
         // snapshotのgateは現行のArcを共有する。rollbackでは古い索引の複製を戻さず、
         // 現在の保留所有状態から派生索引を再構築する。
         let mut deferred_callback_filters = BTreeSet::new();
@@ -1817,8 +1832,7 @@ impl DemuxRuntime {
         }
         // 同じ入力世代・Filter設定では、共有gate/FMQと現在の再送・組立履歴を一緒に保持する。
         // 異なる世代・関係・設定の履歴に復元する場合は、受理済みの新しいデータと混在させない。
-        let same_packet_owners = snapshot.stream_boundary_generation == self.generation()
-            && snapshot.filters.len() == self.filters.len()
+        let same_packet_owners = snapshot.filters.len() == self.filters.len()
             && snapshot.filters.iter().all(|(id, saved)| {
                 self.filters
                     .get(id)
@@ -1853,15 +1867,26 @@ impl DemuxRuntime {
                     .ok_or_else(|| DemuxRuntimeError::invalid_state(*id))?;
                 saved.preserve_input_history_for_rollback(current);
             }
-        } else if self
-            .pipeline
-            .has_new_input_history_since(&snapshot.pipeline)
-            || self
-                .filters
-                .values()
-                .any(FilterRuntime::has_queued_payload_for_rollback)
-        {
-            return Err(DemuxRuntimeError::invalid_state(self.demux_id));
+        } else {
+            if self
+                .pipeline
+                .has_new_input_history_since(&snapshot.pipeline)
+                || self
+                    .filters
+                    .values()
+                    .any(FilterRuntime::has_queued_payload_for_rollback)
+            {
+                return Err(DemuxRuntimeError::invalid_state(self.demux_id));
+            }
+            // CCは周回して同じ値に戻り得る。既存の順序発行位置と録画済みbyte位置も照合する。
+            for (id, gate) in &self.filter_producer_gates {
+                let position = gate
+                    .rollback_delivery_position()
+                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
+                if position.changed_since(delivery_positions.get(id)) {
+                    return Err(DemuxRuntimeError::invalid_state(*id));
+                }
+            }
         }
         let mut filter_av_backings = std::mem::take(&mut self.filter_av_backings);
         filter_av_backings.retain(|filter_id, _| {

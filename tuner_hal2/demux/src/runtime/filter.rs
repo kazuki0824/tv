@@ -940,9 +940,7 @@ impl FilterRuntime {
         }
         self.queued_bytes = current.queued_bytes;
         self.delivery_not_before = current.delivery_not_before;
-        if raw && changed_hint {
-            self.delivery_not_before = None;
-        } else if !self.state.is_started() || self.queued_bytes == 0 {
+        if (raw && changed_hint) || !self.state.is_started() || self.queued_bytes == 0 {
             self.delivery_not_before = None;
         } else if !current.state.is_started() {
             // 停止中のbatchを開始状態に戻す場合は既存start時と同じ再armを行う。
