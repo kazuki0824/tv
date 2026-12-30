@@ -12209,9 +12209,8 @@ mod scan_contract_tests {
     #[test]
     fn fresh_fixed_power_begin_waits_for_scan_continuation_reap_before_acquisition() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
-        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId, AFTER_LNB_PHYSICAL_IO};
-        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FrontendSettingsRequest};
         use maleicacid_tuner_hal2_lnb::LnbVoltage;
 
         for profile in [
@@ -12321,48 +12320,22 @@ mod scan_contract_tests {
                                 }
                             }));
                         });
-                        ObjectMethodUseCase::execute_shared_after_live(
-                            &competing_runtime,
-                            object_id,
-                            object_generation,
-                            AidlObjectKind::Frontend,
-                            || {
-                                Ok::<_, HalError>((
-                                    match competing {
-                                        FrontendWorkerKind::Tune => {
-                                            AidlMethodCall::FrontendTune(competing_request.clone())
-                                        }
-                                        FrontendWorkerKind::Scan => {
-                                            AidlMethodCall::FrontendScan(competing_request.clone())
-                                        }
-                                    },
-                                    FrontendSettingsRequest {
-                                        request: competing_request,
-                                        requested_settings: Vec::new(),
-                                    },
-                                ))
-                            },
-                            |shared, token, settings| match competing {
-                                FrontendWorkerKind::Tune => FrontendTuneScanTxn::begin_tune(
-                                    shared,
-                                    object_id,
-                                    object_generation,
-                                    settings,
-                                    competing,
-                                    Arc::new(|_, _, _| Ok(())),
-                                    token,
-                                ),
-                                FrontendWorkerKind::Scan => FrontendTuneScanTxn::begin_scan(
-                                    shared,
-                                    object_id,
-                                    object_generation,
-                                    settings,
-                                    FrontendScanMode::Auto,
-                                    Arc::new(|_, _, _| Ok(())),
-                                    token,
-                                ),
-                            },
-                        )
+                        match competing {
+                            FrontendWorkerKind::Tune => begin_frontend_tune(
+                                &competing_runtime,
+                                object_id,
+                                object_generation,
+                                competing_request,
+                                Arc::new(|_, _, _| Ok(())),
+                            ),
+                            FrontendWorkerKind::Scan => begin_auto_scan_for_test(
+                                &competing_runtime,
+                                object_id,
+                                object_generation,
+                                competing_request,
+                                Arc::new(|_, _, _| Ok(())),
+                            ),
+                        }
                     });
                     begin_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                     finish_tx.send(()).unwrap();
