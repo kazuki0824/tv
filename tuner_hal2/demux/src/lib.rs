@@ -1418,6 +1418,7 @@ mod tests {
                 .unwrap();
         }
         demux.set_filter_source_non_null(55, 54).1.unwrap();
+        assert_eq!(demux.filter(55).unwrap().source_relation_generation(), 2);
         demux.start_filter_runtime(54).unwrap();
         demux.start_filter_runtime(55).unwrap();
         demux
@@ -1448,6 +1449,7 @@ mod tests {
         demux.flush_filter_runtime(54).unwrap();
         let new_source_generation = demux.filter(54).unwrap().generation();
         assert_eq!(new_source_generation, old_source_generation + 1);
+        assert_eq!(demux.filter(55).unwrap().source_relation_generation(), 3);
         assert_eq!(
             demux.filter(55).unwrap().state(),
             FilterRuntimeState::Started
@@ -1472,6 +1474,7 @@ mod tests {
         );
 
         demux.remove_filter(54).unwrap();
+        assert_eq!(demux.filter(55).unwrap().source_relation_generation(), 4);
         assert_eq!(
             demux.filter(55).unwrap().state(),
             FilterRuntimeState::Started

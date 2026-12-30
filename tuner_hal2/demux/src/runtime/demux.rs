@@ -4497,49 +4497,6 @@ impl DemuxRuntime {
         (source_boundary, result)
     }
 
-    pub(super) fn disconnect_filter_source_after_boundary(
-        &mut self,
-        sink_filter_id: i32,
-        expected_relation_generation: u64,
-        next_relation_generation: u64,
-    ) -> Result<(), DemuxRuntimeError> {
-        let committed = self
-            .filters
-            .get_mut(&sink_filter_id)
-            .ok_or(DemuxRuntimeError::filter_missing(sink_filter_id))?
-            .disconnect_source(expected_relation_generation, next_relation_generation);
-        if committed {
-            Ok(())
-        } else {
-            Err(DemuxRuntimeError::invalid_state(sink_filter_id))
-        }
-    }
-
-    pub(super) fn connect_filter_source_after_boundary(
-        &mut self,
-        sink_filter_id: i32,
-        expected_relation_generation: u64,
-        next_relation_generation: u64,
-        source_filter_id: i32,
-        source_filter_generation: u64,
-    ) -> Result<(), DemuxRuntimeError> {
-        let committed = self
-            .filters
-            .get_mut(&sink_filter_id)
-            .ok_or(DemuxRuntimeError::filter_missing(sink_filter_id))?
-            .set_source_filter(
-                expected_relation_generation,
-                next_relation_generation,
-                source_filter_id,
-                source_filter_generation,
-            );
-        if committed {
-            Ok(())
-        } else {
-            Err(DemuxRuntimeError::invalid_state(sink_filter_id))
-        }
-    }
-
     pub(super) fn reset_filter_source_boundary(
         &mut self,
         sink_filter_id: i32,

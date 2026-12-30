@@ -17,6 +17,8 @@ use crate::ts_core::PesPacket;
 use crate::TsInputOrigin;
 use std::time::{Duration, Instant};
 
+use super::source_boundary::{PreparedSourceRelationMutation, SourceBoundaryTxn};
+
 #[cfg(test)]
 std::thread_local! {
     static PIPELINE_VIEW_CALLS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -197,8 +199,7 @@ pub struct FilterRuntime {
     tpid: Option<i32>,
     pes_stream_id: Option<i32>,
     raw: bool,
-    source: FilterSource,
-    source_relation_generation: u64,
+    source_relation: SourceBoundaryTxn,
     queue_present: bool,
     av_backing_present: bool,
     av_stream_type_hint: Option<AvStreamTypeConfig>,
@@ -261,8 +262,7 @@ impl FilterRuntime {
             tpid: None,
             pes_stream_id: None,
             raw: false,
-            source: FilterSource::DemuxInput,
-            source_relation_generation: 1,
+            source_relation: SourceBoundaryTxn::new(),
             queue_present: false,
             av_backing_present: false,
             av_stream_type_hint: None,
@@ -294,8 +294,7 @@ impl FilterRuntime {
             tpid: None,
             pes_stream_id: None,
             raw: false,
-            source: FilterSource::DemuxInput,
-            source_relation_generation: 1,
+            source_relation: SourceBoundaryTxn::new(),
             queue_present: false,
             av_backing_present: false,
             av_stream_type_hint: None,
@@ -399,8 +398,8 @@ impl FilterRuntime {
             tpid: self.tpid,
             pes_stream_id: self.pes_stream_id,
             raw: self.raw,
-            source: self.source,
-            source_relation_generation: self.source_relation_generation,
+            source: self.source_relation.source(),
+            source_relation_generation: self.source_relation.generation(),
             queue_present: self.queue_present,
             av_backing_present: self.av_backing_present,
             av_stream_type_hint: self.av_stream_type_hint,
@@ -431,8 +430,8 @@ impl FilterRuntime {
         self.tpid = snapshot.tpid;
         self.pes_stream_id = snapshot.pes_stream_id;
         self.raw = snapshot.raw;
-        self.source = snapshot.source;
-        self.source_relation_generation = snapshot.source_relation_generation;
+        self.source_relation
+            .restore_for_test(snapshot.source, snapshot.source_relation_generation);
         self.queue_present = snapshot.queue_present;
         self.av_backing_present = snapshot.av_backing_present;
         self.av_stream_type_hint = snapshot.av_stream_type_hint;
@@ -777,54 +776,19 @@ impl FilterRuntime {
 
     #[cfg(test)]
     pub(crate) const fn source_relation_generation(&self) -> u64 {
-        self.source_relation_generation
+        self.source_relation.generation()
     }
 
-    #[cfg(test)]
-    fn prepare_next_source_relation_generation(&self) -> Option<u64> {
-        self.source_relation_generation
-            .checked_add(1)
-            .filter(|generation| *generation != 0)
-    }
-
-    pub(crate) fn disconnect_source(
+    // 接続確定時だけ、FilterRuntime自身のAV時刻関連付けも破棄する。
+    pub(super) fn commit_source_boundary(
         &mut self,
-        expected_generation: u64,
-        next_generation: u64,
+        prepared: PreparedSourceRelationMutation,
+        next_source: FilterSource,
     ) -> bool {
-        if self.source_relation_generation != expected_generation
-            || expected_generation.checked_add(1) != Some(next_generation)
-            || next_generation == 0
-        {
+        if !self.source_relation.commit(prepared, next_source) {
             return false;
         }
-        self.source = FilterSource::DemuxInput;
-        self.source_relation_generation = next_generation;
-        self.audio_timestamp_association.reset();
-        self.video_timestamp_association.reset();
-        true
-    }
-
-    pub(crate) fn set_source_filter(
-        &mut self,
-        expected_generation: u64,
-        next_generation: u64,
-        source_filter_id: i32,
-        source_filter_generation: u64,
-    ) -> bool {
-        if self.source_relation_generation != expected_generation
-            || expected_generation.checked_add(1) != Some(next_generation)
-            || next_generation == 0
-        {
-            return false;
-        }
-        self.source = FilterSource::SourceFilter {
-            source_filter_id,
-            source_filter_generation,
-        };
-        self.source_relation_generation = next_generation;
-        self.audio_timestamp_association.reset();
-        self.video_timestamp_association.reset();
+        self.reset_av_timestamp_association();
         true
     }
 
@@ -834,20 +798,19 @@ impl FilterRuntime {
         source_filter_id: i32,
         source_filter_generation: u64,
     ) -> bool {
-        let Some(next_generation) = self.prepare_next_source_relation_generation() else {
+        if !self
+            .source_relation
+            .set_source_filter_for_test(source_filter_id, source_filter_generation)
+        {
             return false;
-        };
-        self.set_source_filter(
-            self.source_relation_generation,
-            next_generation,
-            source_filter_id,
-            source_filter_generation,
-        )
+        }
+        self.reset_av_timestamp_association();
+        true
     }
 
     #[cfg(test)]
     pub(super) fn set_source_relation_generation_for_test(&mut self, generation: u64) {
-        self.source_relation_generation = generation;
+        self.source_relation.set_generation_for_test(generation);
     }
 
     #[cfg(test)]
@@ -862,7 +825,7 @@ impl FilterRuntime {
             filter_id: self.filter_id,
             tpid: self.tpid,
             started: self.state.is_started(),
-            source_filter: match self.source {
+            source_filter: match self.source_relation.source() {
                 FilterSource::DemuxInput => None,
                 FilterSource::SourceFilter {
                     source_filter_id,
