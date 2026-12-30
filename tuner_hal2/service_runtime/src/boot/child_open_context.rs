@@ -16,7 +16,9 @@ use crate::diagnostics::{
 use crate::error_mapping::{object_table_error_to_hal, registry_commit_error_to_hal};
 use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::open_rollback::finish_open_rollback;
-use maleicacid_tuner_hal2_common::{compose_primary_cleanup_failure, FirstErrorCollector};
+use maleicacid_tuner_hal2_common::{
+    compose_primary_cleanup_failure, fail_after_cleanup, FirstErrorCollector,
+};
 use maleicacid_tuner_hal2_demux::{
     DvrDataFormat as RuntimeDvrDataFormat, FilterRuntimeState, ReleaseOnlyFilterAvRetention,
     SourceBoundaryReport,
@@ -671,11 +673,21 @@ impl TunerServiceRuntime {
         &mut self,
         snapshot: &crate::FilterEventDeliverySnapshot,
     ) -> Result<(), HalError> {
+        self.discard_undelivered_filter_media_after_validation(snapshot, Ok(()))
+    }
+
+    pub(super) fn discard_undelivered_filter_media_after_validation(
+        &mut self,
+        snapshot: &crate::FilterEventDeliverySnapshot,
+        prior_validation: Result<(), HalError>,
+    ) -> Result<(), HalError> {
         if !matches!(snapshot.event(), crate::FilterEventDelivery::Media(_)) {
-            return Ok(());
+            return prior_validation;
         }
         // 数値IDが一致しても別登録簿の票は回収権限にならない。
-        self.validate_callback_snapshot_origin(snapshot)?;
+        if let Err(error) = self.validate_callback_snapshot_origin(snapshot) {
+            return prior_validation.and(Err(error));
+        }
         let entry = self
             .object_table
             .entry(snapshot.object_id())
@@ -701,55 +713,75 @@ impl TunerServiceRuntime {
         if let Some(order) = snapshot.callback_order() {
             // public登録情報の成否とは独立に、実際の発行gateからのみ未配送Mediaを回収する。
             if let Some(issuer) = self.issuing_filter_callback_demux(order) {
-                let mut failures = FirstErrorCollector::new();
-                if let Err(error) = entry {
-                    failures.push_error(error);
-                }
-                if let Some(registered) =
-                    self.registry.filter(FilterRuntimeId(snapshot.filter_id()))
-                {
-                    if self
-                        .registry
-                        .demux_runtime(DemuxRuntimeId(registered.owner_demux_id))
-                        .is_none()
+                let validation = prior_validation.and(entry.map(|_| ())).and_then(|()| {
+                    if let Some(registered) =
+                        self.registry.filter(FilterRuntimeId(snapshot.filter_id()))
                     {
-                        failures.push_error(HalError::invalid_state(
-                            HalInvalidStateKind::InvalidLifecycle,
-                            "owner demux runtimeが見つかりません",
-                        ));
+                        if self
+                            .registry
+                            .demux_runtime(DemuxRuntimeId(registered.owner_demux_id))
+                            .is_none()
+                        {
+                            return Err(HalError::invalid_state(
+                                HalInvalidStateKind::InvalidLifecycle,
+                                "owner demux runtimeが見つかりません",
+                            ));
+                        }
                     }
-                }
-                let demux = self.registry.demux_runtime_mut(issuer).ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "照合した未配送AVの発行demuxがありません",
-                    )
-                })?;
-                failures.push_result(
-                    demux
-                        .discard_owned_undelivered_media(order)
-                        .map_err(super::demux_runtime_error_to_hal),
-                );
-                return failures.into_result();
+                    Ok(())
+                });
+                let cleanup = self
+                    .registry
+                    .demux_runtime_mut(issuer)
+                    .ok_or_else(|| {
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "照合した未配送AVの発行demuxがありません",
+                        )
+                    })
+                    .and_then(|demux| {
+                        demux
+                            .discard_owned_undelivered_media(order)
+                            .map_err(super::demux_runtime_error_to_hal)
+                    });
+                // 同一票の登録簿不整合と実割当て回収失敗は別の失敗として保持する。
+                return match validation {
+                    Ok(()) => cleanup,
+                    Err(primary) => fail_after_cleanup(
+                        "未配送AVの所有者照合と実割当て回収がともに失敗しました",
+                        primary,
+                        cleanup,
+                    ),
+                };
             }
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return prior_validation.and(Err(error)),
+            };
             // gate退役後は同じservice・object世代の解放専用backingだけを対象とする。
             // 現行登録先への数値IDによる解放は行わない。
             let filter_id = snapshot.filter_id();
             if entry.last_reference_ended
                 && self.registry.filter(FilterRuntimeId(filter_id)).is_none()
             {
-                return Ok(());
+                return prior_validation;
             }
             if let Some(backing) = self.release_only_filter_av_backings.get_mut(&filter_id) {
-                backing
+                let cleanup = backing
                     .discard_owned_undelivered_media(order)
-                    .map_err(super::demux_runtime_error_to_hal)?;
-                if backing.release_is_complete() {
+                    .map_err(super::demux_runtime_error_to_hal);
+                if cleanup.is_ok() && backing.release_is_complete() {
                     drop(self.release_only_filter_av_backings.remove(&filter_id));
                     self.release_only_filter_types.remove(&filter_id);
                 }
-                return Ok(());
+                return match prior_validation {
+                    Ok(()) => cleanup,
+                    Err(primary) => fail_after_cleanup(
+                        "未配送AVの所有者照合と解放専用backing回収がともに失敗しました",
+                        primary,
+                        cleanup,
+                    ),
+                };
             }
             if let Some(registered) = self.registry.filter(FilterRuntimeId(filter_id)) {
                 if self
@@ -757,13 +789,13 @@ impl TunerServiceRuntime {
                     .demux_runtime(DemuxRuntimeId(registered.owner_demux_id))
                     .is_none()
                 {
-                    return Err(HalError::invalid_state(
+                    return prior_validation.and(Err(HalError::invalid_state(
                         HalInvalidStateKind::InvalidLifecycle,
                         "owner demux runtimeが見つかりません",
-                    ));
+                    )));
                 }
             }
-            return Ok(());
+            return prior_validation;
         }
         // 実順序票を持たない数値解放はAIDL試験専用fixtureからだけ到達可能。
         #[cfg(feature = "aidl-service-test-support")]
@@ -771,25 +803,36 @@ impl TunerServiceRuntime {
             event,
         )) = &snapshot.delivery
         {
-            let entry = entry?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return prior_validation.and(Err(error)),
+            };
             if entry.last_reference_ended
                 && self
                     .registry
                     .filter(FilterRuntimeId(snapshot.filter_id()))
                     .is_none()
             {
-                return Ok(());
+                return prior_validation;
             }
-            return self.release_filter_av_allocation(
+            let cleanup = self.release_filter_av_allocation(
                 snapshot.filter_id(),
                 maleicacid_tuner_hal2_demux::AvHandleReleaseDescriptor::Empty,
                 event.data_id.0,
             );
+            return match prior_validation {
+                Ok(()) => cleanup,
+                Err(primary) => fail_after_cleanup(
+                    "未配送AVの所有者照合と試験用割当て回収がともに失敗しました",
+                    primary,
+                    cleanup,
+                ),
+            };
         }
-        Err(HalError::internal(
+        prior_validation.and(Err(HalError::internal(
             HalInternalKind::InvariantViolation,
             "未配送Mediaにcallback順序票がありません",
-        ))
+        )))
     }
 
     fn release_filter_av_allocation(

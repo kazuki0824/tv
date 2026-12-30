@@ -1387,22 +1387,24 @@ impl TunerServiceRuntime {
             .filter(FilterRuntimeId(filter_id))
             .map(|filter| DemuxRuntimeId(filter.owner_demux_id));
         let Some(demux_id) = demux_id else {
-            let mut failures = FirstErrorCollector::new();
-            failures.push_error(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "event配送準備中にlive filter registry entryがありません",
-            ));
-            failures.push_result(self.settle_unprojected_filter_callback(order));
-            return failures.into_result();
+            return fail_after_cleanup(
+                "Filter配送票の投影と未配送精算がともに失敗しました",
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "event配送準備中にlive filter registry entryがありません",
+                ),
+                self.settle_unprojected_filter_callback(order),
+            );
         };
         let Some(demux) = self.registry.demux_runtime_mut(demux_id) else {
-            let mut failures = FirstErrorCollector::new();
-            failures.push_error(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "event配送準備中にlive filter demuxがありません",
-            ));
-            failures.push_result(self.settle_unprojected_filter_callback(order));
-            return failures.into_result();
+            return fail_after_cleanup(
+                "Filter配送票の投影と未配送精算がともに失敗しました",
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "event配送準備中にlive filter demuxがありません",
+                ),
+                self.settle_unprojected_filter_callback(order),
+            );
         };
         // 登録簿が別の現存gateを指していても、そのgate向けの通知に変換しない。
         if !demux.owns_filter_callback_order(&order) {
@@ -1417,10 +1419,11 @@ impl TunerServiceRuntime {
         let start = match demux.project_filter_callback_start(&order) {
             Ok(start) => start,
             Err(error) => {
-                let mut failures = FirstErrorCollector::new();
-                failures.push_error(demux_runtime_error_to_hal(error));
-                failures.push_result(self.settle_unprojected_filter_callback(order));
-                return failures.into_result();
+                return fail_after_cleanup(
+                    "Filter配送票の投影と未配送精算がともに失敗しました",
+                    demux_runtime_error_to_hal(error),
+                    self.settle_unprojected_filter_callback(order),
+                );
             }
         };
         if let Some(start) = start {
@@ -1652,37 +1655,34 @@ impl TunerServiceRuntime {
                 FilterEventDelivery::Section { .. } | FilterEventDelivery::Pes { .. }
             )
         {
-            let mut failures = FirstErrorCollector::new();
-            match self.filter_callback_owner_demux(
+            let validation_error = match self.filter_callback_owner_demux(
                 snapshot.object_id,
                 snapshot.generation,
                 snapshot.filter_id,
             ) {
                 Ok(Some(id)) if self.registry.demux_runtime(id).is_none() => {
-                    failures.push_error(HalError::internal(
+                    Some(HalError::internal(
                         HalInternalKind::InvariantViolation,
                         "live filter demux is missing",
-                    ));
+                    ))
                 }
-                Err(error) => failures.push_error(error),
-                _ => {}
-            }
+                Err(error) => Some(error),
+                _ => None,
+            };
             let FilterCallbackSnapshotDelivery::Ordinary(order) = snapshot.delivery else {
                 return Ok(false);
             };
-            let deferred = match self.defer_issued_length_callback(order) {
-                Ok(deferred) => deferred,
-                Err(error) => {
-                    failures.push_error(error);
-                    false
-                }
-            };
-            return failures
-                .into_result()
-                .map(|()| deferred)
-                .map_err(FilterCallbackDeferError::Failed);
+            let deferred = self.defer_issued_length_callback(order);
+            return match validation_error {
+                None => deferred,
+                Some(primary) => fail_after_cleanup(
+                    "Filter長さ通知の所有者照合と保留移管がともに失敗しました",
+                    primary,
+                    deferred.map(|_| ()),
+                ),
+            }
+            .map_err(FilterCallbackDeferError::Failed);
         }
-        let mut failures = FirstErrorCollector::new();
         let demux_id = match self.filter_callback_owner_demux(
             snapshot.object_id,
             snapshot.generation,
@@ -1690,24 +1690,24 @@ impl TunerServiceRuntime {
         ) {
             Ok(Some(id)) => id,
             result => {
-                if let Err(error) = result {
-                    failures.push_error(error);
-                }
-                failures.push_result(self.discard_undelivered_filter_media(&snapshot));
-                return failures
-                    .into_result()
+                return self
+                    .discard_undelivered_filter_media_after_validation(
+                        &snapshot,
+                        result.map(|_| ()),
+                    )
                     .map(|()| false)
                     .map_err(FilterCallbackDeferError::Failed);
             }
         };
         let Some(demux) = self.registry.demux_runtime_mut(demux_id) else {
-            failures.push_error(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "live filter demux is missing",
-            ));
-            failures.push_result(self.discard_undelivered_filter_media(&snapshot));
-            return failures
-                .into_result()
+            return self
+                .discard_undelivered_filter_media_after_validation(
+                    &snapshot,
+                    Err(HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "live filter demux is missing",
+                    )),
+                )
                 .map(|()| false)
                 .map_err(FilterCallbackDeferError::Failed);
         };
@@ -1722,31 +1722,35 @@ impl TunerServiceRuntime {
         let FilterCallbackSnapshotDelivery::Ordinary(order) = delivery else {
             return Ok(false);
         };
-        let order = match demux.defer_filter_callback_order(order) {
+        let (order, defer_error) = match demux.defer_filter_callback_order(order) {
             Ok(maleicacid_tuner_hal2_demux::FilterCallbackDeferOutcome::Deferred) => {
                 return Ok(true)
             }
-            Ok(maleicacid_tuner_hal2_demux::FilterCallbackDeferOutcome::Unconsumed(order)) => order,
+            Ok(maleicacid_tuner_hal2_demux::FilterCallbackDeferOutcome::Unconsumed(order)) => {
+                (order, None)
+            }
             Err(failure) => {
                 let (error, order) = *failure;
-                failures.push_error(demux_runtime_error_to_hal(error));
-                order
+                (order, Some(demux_runtime_error_to_hal(error)))
             }
         };
-        failures.push_result(
-            self.discard_undelivered_filter_media(&FilterEventDeliverySnapshot {
-                origin,
-                object_id,
-                generation,
-                filter_id,
-                delivery_generation,
-                delivery: FilterCallbackSnapshotDelivery::Ordinary(order),
-            }),
-        );
-        failures
-            .into_result()
-            .map(|()| false)
-            .map_err(FilterCallbackDeferError::Failed)
+        let cleanup = self.discard_undelivered_filter_media(&FilterEventDeliverySnapshot {
+            origin,
+            object_id,
+            generation,
+            filter_id,
+            delivery_generation,
+            delivery: FilterCallbackSnapshotDelivery::Ordinary(order),
+        });
+        match defer_error {
+            None => cleanup.map(|()| false),
+            Some(primary) => fail_after_cleanup(
+                "Filter配送票の保留移管と未配送回収がともに失敗しました",
+                primary,
+                cleanup,
+            ),
+        }
+        .map_err(FilterCallbackDeferError::Failed)
     }
 
     fn callback_delivery_admission(
@@ -3163,6 +3167,243 @@ mod raw_filter_event_projection_tests {
                 4
             );
             assert_eq!(flow(&service, d2, filter_id).active_event_local, 4);
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn media_ticket_preserves_validation_and_actual_backing_recovery_errors() {
+        use crate::registry::FilterRegistryEntry;
+        use maleicacid_tuner_hal2_demux::AvSettings;
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Fault {
+            None,
+            MissingObject,
+            MissingDemux,
+        }
+        let config = FilterConfigKind::TsAv(AvSettings {
+            is_passthrough: false,
+            is_secure_memory: false,
+        });
+        let packet = packet_with_payload(0x100, true, &callback_test_audio_pes());
+        let object_missing = HalError::invalid_state(
+            HalInvalidStateKind::InvalidLifecycle,
+            "未配送AVのobjectがありません",
+        );
+        let demux_missing = HalError::invalid_state(
+            HalInvalidStateKind::InvalidLifecycle,
+            "owner demux runtimeが見つかりません",
+        );
+        let backing_missing = HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "demux runtime queue操作に失敗しました",
+        );
+
+        for fault in [Fault::None, Fault::MissingObject, Fault::MissingDemux] {
+            for backing_removed in [false, true] {
+                // 通常の保留では割当て回収をしないため、deferは失効/登録簿異常のみに限る。
+                for defer in [false, true] {
+                    if fault == Fault::None && defer {
+                        continue;
+                    }
+                    let (mut service, demux_id, filter_id) =
+                        configured_raw_filter(FilterOpenType::TsAudio, 0x100, config.clone());
+                    let (_, snapshots) = push_and_project(&mut service, demux_id, &packet);
+                    let mut media: Vec<_> = snapshots
+                        .into_iter()
+                        .filter(|s| matches!(s.event(), FilterEventDelivery::Media(_)))
+                        .collect();
+                    assert_eq!(media.len(), 4);
+                    let snapshot = media.remove(0);
+                    let (object, generation) = (snapshot.object_id(), snapshot.generation());
+                    if backing_removed {
+                        // 実TSから確保したbackingを故障注入で欠損させる。実発行gateは残す。
+                        assert!(service
+                            .registry
+                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .remove_filter_av_backing_for_test(filter_id));
+                    }
+                    let primary = match fault {
+                        Fault::None => None,
+                        Fault::MissingObject => {
+                            service.object_table.remove(object, generation).unwrap();
+                            Some(object_missing.clone())
+                        }
+                        Fault::MissingDemux => {
+                            service
+                                .registry
+                                .unregister_filter(FilterRuntimeId(filter_id))
+                                .unwrap();
+                            service
+                                .registry
+                                .register_filter(FilterRegistryEntry {
+                                    id: FilterRuntimeId(filter_id),
+                                    owner_demux_id: i32::MAX,
+                                })
+                                .unwrap();
+                            Some(if defer {
+                                HalError::internal(
+                                    HalInternalKind::InvariantViolation,
+                                    "live filter demux is missing",
+                                )
+                            } else {
+                                demux_missing.clone()
+                            })
+                        }
+                    };
+                    let result = if defer {
+                        service
+                            .defer_filter_callback_snapshot(snapshot)
+                            .map(|_| ())
+                            .map_err(|error| {
+                                let FilterCallbackDeferError::Failed(error) = error else {
+                                    panic!("only owner-coupled settlement should fail");
+                                };
+                                error
+                            })
+                    } else {
+                        service.discard_undelivered_filter_media(&snapshot)
+                    };
+                    match (primary, backing_removed) {
+                        (None, false) => result.unwrap(),
+                        (Some(primary), false) => assert_eq!(result.unwrap_err(), primary),
+                        (None, true) => assert_eq!(result.unwrap_err(), backing_missing),
+                        (Some(primary), true) => {
+                            let error = result.unwrap_err();
+                            assert_eq!(error.primary_error(), &primary, "{fault:?} defer={defer}");
+                            assert_eq!(
+                                error.cleanup_error(),
+                                Some(&backing_missing),
+                                "{fault:?} defer={defer}"
+                            );
+                        }
+                    }
+                    if !backing_removed {
+                        assert_eq!(
+                            service
+                                .registry
+                                .demux_runtime(DemuxRuntimeId(demux_id))
+                                .unwrap()
+                                .av_flow_diagnostic_snapshot(filter_id)
+                                .unwrap()
+                                .active_event_local,
+                            3
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn projection_and_length_defer_preserve_same_ticket_cleanup_failure() {
+        use maleicacid_tuner_hal2_demux::AvSettings;
+        for backing_removed in [false, true] {
+            let (mut service, demux_id, filter_id) = configured_raw_filter(
+                FilterOpenType::TsAudio,
+                0x100,
+                FilterConfigKind::TsAv(AvSettings {
+                    is_passthrough: false,
+                    is_secure_memory: false,
+                }),
+            );
+            let packet = packet_with_payload(0x100, true, &callback_test_audio_pes());
+            let mut report = service
+                .registry
+                .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                .unwrap()
+                .push_validated_ts_packet_from_typed_request(ValidatedPacketIngressRequest::new(
+                    &ValidatedTsPacket::validate(&packet).unwrap(),
+                    TsInputOrigin::frontend(1),
+                ));
+            let order = report
+                .take_callback_orders()
+                .into_iter()
+                .find(|order| matches!(order.event(), FilterEventDelivery::Media(_)))
+                .unwrap();
+            if backing_removed {
+                assert!(service
+                    .registry
+                    .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                    .unwrap()
+                    .remove_filter_av_backing_for_test(filter_id));
+            }
+            service
+                .registry
+                .unregister_filter(FilterRuntimeId(filter_id))
+                .unwrap();
+            let error = service
+                .project_filter_delivery_snapshot(order, &mut BTreeSet::new(), &mut Vec::new())
+                .unwrap_err();
+            assert_eq!(
+                error.primary_error(),
+                &HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "event配送準備中にlive filter registry entryがありません"
+                )
+            );
+            let backing_missing = HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "demux runtime queue操作に失敗しました",
+            );
+            assert_eq!(
+                error.cleanup_error(),
+                backing_removed.then_some(&backing_missing)
+            );
+        }
+
+        for section in [false, true] {
+            let config = callback_test_config(section, false);
+            let (payload, _) = callback_test_data(section, false);
+            let packet = packet_with_payload(0x100, true, &payload);
+            for poisoned in [false, true] {
+                let (mut service, demux_id, filter_id) =
+                    configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+                let (_, snapshots) = push_and_project(&mut service, demux_id, &packet);
+                let snapshot = snapshots
+                    .into_iter()
+                    .find(|s| {
+                        matches!(
+                            s.event(),
+                            FilterEventDelivery::Section { .. } | FilterEventDelivery::Pes { .. }
+                        )
+                    })
+                    .unwrap();
+                if poisoned {
+                    service
+                        .registry
+                        .demux_runtime(DemuxRuntimeId(demux_id))
+                        .unwrap()
+                        .poison_filter_producer_gate_for_test(filter_id);
+                }
+                service
+                    .registry
+                    .unregister_filter(FilterRuntimeId(filter_id))
+                    .unwrap();
+                let FilterCallbackDeferError::Failed(error) = service
+                    .defer_filter_callback_snapshot(snapshot)
+                    .unwrap_err()
+                else {
+                    panic!("expected validation failure");
+                };
+                assert_eq!(
+                    error.primary_error(),
+                    &HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "live filter registry entry is missing during callback delivery"
+                    )
+                );
+                if poisoned {
+                    assert!(
+                        matches!(error.cleanup_error(), Some(HalError::FilterGateLockPoisoned { filter_id: Some(id), .. }) if *id == filter_id)
+                    );
+                } else {
+                    assert_eq!(error.cleanup_error(), None);
+                }
+            }
         }
     }
 

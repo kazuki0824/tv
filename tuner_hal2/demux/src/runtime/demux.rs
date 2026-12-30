@@ -2920,8 +2920,8 @@ impl DemuxRuntime {
             .map(AvSharedBacking::active_allocation_count)
     }
 
-    #[cfg(test)]
-    pub(crate) fn remove_filter_av_backing_for_test(&mut self, filter_id: i32) -> bool {
+    #[cfg(any(test, feature = "test-playback-fmq"))]
+    pub fn remove_filter_av_backing_for_test(&mut self, filter_id: i32) -> bool {
         self.filter_av_backings.remove(&filter_id).is_some()
     }
 
