@@ -3083,7 +3083,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[cfg(feature = "test-px4-session")]
-    fn retain_reader_after_session_close(
+    pub(crate) fn retain_reader_after_session_close(
         service: &TunerServiceRuntime,
         active_frontend: i32,
     ) -> (

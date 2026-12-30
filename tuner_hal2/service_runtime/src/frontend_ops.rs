@@ -261,6 +261,7 @@ enum FixedPowerRelease {
 #[derive(Clone, Copy)]
 enum FixedPowerReleaseResultPolicy {
     Owner,
+    WorkerTerminal,
     CommittedContinuation,
     EndAcceptanceFailed,
 }
@@ -620,7 +621,7 @@ impl FrontendTuneScanTxn {
                 runtime,
                 frontend_id,
                 proof,
-                FixedPowerReleaseResultPolicy::Owner,
+                FixedPowerReleaseResultPolicy::WorkerTerminal,
             ) {
                 return FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(error);
             }
@@ -968,7 +969,8 @@ impl FrontendTuneScanTxn {
         .frontend_worker_cleanup_diagnostic_sink();
         let generation = proof.generation;
         let diagnose_only = match policy {
-            FixedPowerReleaseResultPolicy::Owner => proof.continuation,
+            FixedPowerReleaseResultPolicy::Owner
+            | FixedPowerReleaseResultPolicy::WorkerTerminal => proof.continuation,
             FixedPowerReleaseResultPolicy::CommittedContinuation => true,
             FixedPowerReleaseResultPolicy::EndAcceptanceFailed => false,
         };
@@ -976,6 +978,16 @@ impl FrontendTuneScanTxn {
             Err(error) if diagnose_only => {
                 record_deferred_fixed_power_release_failure(&sink, frontend_id, generation, error);
                 Ok(())
+            }
+            Err(error) if matches!(policy, FixedPowerReleaseResultPolicy::WorkerTerminal) => {
+                // 終端の操作診断票は既に受理済み。後続回収ではこのOFF失敗を記録し直さない。
+                record_deferred_fixed_power_release_failure(
+                    &sink,
+                    frontend_id,
+                    generation,
+                    error.clone(),
+                );
+                Err(error)
             }
             result => result,
         }

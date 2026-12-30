@@ -4246,14 +4246,35 @@ mod px4_stop_before_join_tests {
     #[cfg(feature = "test-px4-session")]
     #[test]
     fn live_eof_fixed_lnb_off_failure_does_not_retain_worker_cleanup() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        for (public_voltage, peer_reader) in [(true, false), (false, true), (false, false)] {
+            for operation_failed in [false, true] {
+                check_live_eof_fixed_lnb_release(public_voltage, peer_reader, operation_failed);
+            }
+        }
+    }
+
+    #[cfg(feature = "test-px4-session")]
+    fn check_live_eof_fixed_lnb_release(
+        public_voltage: bool,
+        peer_reader: bool,
+        operation_failed: bool,
+    ) {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::{
+            power_profile_pair_runtime_on_device, retain_reader_after_session_close,
+        };
         use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{
             LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
         };
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+        let mut service = power_profile_pair_runtime_on_device(
+            LnbRegistryProfile::Px4Device15VOnly,
+            "/dev/null",
+            "/dev/zero",
+            "test-lnb",
+        );
         let registry = service.registry_mut_for_test();
         assert!(registry
             .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
@@ -4267,6 +4288,15 @@ mod px4_stop_before_join_tests {
         registry
             .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
             .unwrap();
+        if public_voltage {
+            crate::tests::apply_public_voltage_for_test(
+                &mut service,
+                lnb_id.0,
+                LnbVoltageRequest::Voltage15V,
+            );
+        }
+        // 別のnode/readerが回収されていない場合は物理OFF準備だけが拒否される。
+        let _peer_reader = peer_reader.then(|| retain_reader_after_session_close(&service, 2));
         service
             .install_filter_event_dispatcher(Arc::new(crate::tests::NoopFilterEventDispatcher))
             .unwrap();
@@ -4325,7 +4355,14 @@ mod px4_stop_before_join_tests {
                 );
                 assert_eq!(result, Ok(()));
                 assert_eq!(cleanup_proof, Some(Ok(())));
-                frontend_worker_execution_result(result, cleanup_proof)
+                frontend_worker_execution_result(
+                    if operation_failed {
+                        Err(HalError::Unsupported("injected operation failure"))
+                    } else {
+                        result
+                    },
+                    cleanup_proof,
+                )
             },
             move |terminal| {
                 finish_frontend_worker_execution(&terminal_runtime, terminal);
@@ -4337,45 +4374,151 @@ mod px4_stop_before_join_tests {
         )
         .unwrap();
         let (result, cleanup) = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(result.is_err());
+        assert_eq!(result.is_err(), !public_voltage || operation_failed);
         assert_eq!(cleanup, Ok(()));
+        if operation_failed {
+            assert_eq!(
+                result.as_ref().unwrap_err().primary_error(),
+                &HalError::Unsupported("injected operation failure")
+            );
+        }
+        let off_failure = if public_voltage {
+            None
+        } else {
+            let error = result.as_ref().unwrap_err();
+            Some(if operation_failed {
+                error.cleanup_error().unwrap()
+            } else {
+                error
+            })
+        };
+        let check_diagnostics = |guard: &TunerServiceRuntime| {
+            let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
+            let failures = diagnostics
+                .records()
+                .iter()
+                .flat_map(|record| {
+                    record.report().outcomes().iter().filter_map(move |step| {
+                        if let FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
+                            target,
+                            operation_generation,
+                            result,
+                        } = step
+                        {
+                            assert_eq!(
+                                record.kind(),
+                                FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease
+                            );
+                            assert_eq!(target.frontend_id(), frontend_id.0);
+                            assert_eq!(*operation_generation, generation);
+                            Some(result.as_ref().unwrap_err())
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(failures, off_failure.into_iter().collect::<Vec<_>>());
+            // 既受理の操作失敗は一度だけ、OFFは別stepとして記録する。
+            let terminal_count = diagnostics
+                .records()
+                .iter()
+                .filter(|record| {
+                    record.kind() == FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
+                })
+                .count();
+            assert_eq!(terminal_count, usize::from(operation_failed));
+        };
         {
             let guard = runtime.lock().unwrap();
             let after = guard
                 .query()
                 .frontend_runtime_snapshot(frontend_id.0)
                 .unwrap();
-            assert_eq!(after.state, FrontendRuntimeState::Idle);
+            assert_eq!(
+                after.state,
+                if operation_failed {
+                    FrontendRuntimeState::Failed
+                } else {
+                    FrontendRuntimeState::Idle
+                }
+            );
             assert_eq!(after.signal_state, FrontendSignalState::Unknown);
             assert!(!after.tune_lock_qualified);
             assert!(after
                 .live_pump_reports
                 .iter()
                 .any(|report| report.reached_eof));
+            check_diagnostics(&guard);
+            let lnb_failures = guard.startup_diagnostic_snapshot().records().iter().filter(|record| {
+        matches!(record, crate::StartupDiagnosticRecord::LnbBackendFailure { record } if record.lnb_id == lnb_id.0)
+    }).count();
+            assert_eq!(lnb_failures, usize::from(!public_voltage && !peer_reader));
+        }
+        if operation_failed {
+            // 本体の障害を受理するとDemuxの隔離も起こるため、独立した回収票による
+            // 終端再受付を検査し、ここではDemuxのcloseを対象にしない。
+            let ticket = runtime
+                .lock()
+                .unwrap()
+                .frontend_txn()
+                .request_worker_stop_for_join(
+                    frontend_id.0,
+                    FrontendWorkerKind::Tune,
+                    FrontendWorkerCancelReason::FrontendClosing,
+                );
+            let outcome = ticket.complete();
+            assert!(matches!(
+                &outcome, FrontendWorkerStopOutcome::Completed {
+                    result: reaped_result,
+                    cleanup_result: Ok(()), ..
+                } if reaped_result == &result
+            ));
+            accept_frontend_worker_terminal_outcomes(
+                &runtime,
+                &[(FrontendWorkerKind::Tune, outcome)],
+            )
+            .unwrap();
+            let mut guard = runtime.lock().unwrap();
+            assert!(!guard
+                .frontend_txn()
+                .has_frontend_cleanup_obligations(frontend_id, None));
+            check_diagnostics(&guard);
+            return;
         }
         // 実close入口から2回とも給電適用まで到達し、workerの隔離へ誤って昇格しない。
         for _ in 0..2 {
-            let error = close_frontend_workers_and_live_data(
+            let result = close_frontend_workers_and_live_data(
                 runtime.clone(),
                 frontend_id.0,
                 FrontendWorkerCancelReason::FrontendClosing,
-            )
-            .unwrap_err();
-            assert!(
-                !matches!(error, HalError::WorkerCleanupFailed { .. }),
-                "{error:?}"
             );
+            assert_eq!(result.is_err(), !public_voltage);
+            if let Err(error) = result {
+                assert!(
+                    !matches!(error, HalError::WorkerCleanupFailed { .. }),
+                    "{error:?}"
+                );
+            }
             let mut guard = runtime.lock().unwrap();
             assert!(!guard
                 .frontend_txn()
                 .has_frontend_cleanup_obligations(frontend_id, None));
             let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
-            assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+            assert_eq!(
+                lnb.state(),
+                if public_voltage || peer_reader {
+                    LnbRuntimeState::Open
+                } else {
+                    LnbRuntimeState::Quarantined
+                },
+            );
             assert_eq!(lnb.registry_state(), original);
             assert_eq!(
                 guard.registry().frontend_fixed_power_lnb(frontend_id),
-                Some(lnb_id)
+                (!public_voltage).then_some(lnb_id),
             );
+            check_diagnostics(&guard);
         }
     }
 

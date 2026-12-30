@@ -713,6 +713,13 @@ pub struct FrontendWorkerContext {
 ///     FrontendWorkerTerminal { context: ctx, physical_cleanup_accepted: flag, completion: Ok(()).into() }
 /// }
 /// ```
+///
+/// ```compile_fail,E0594
+/// use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
+/// fn replace_cleanup(terminal: &mut FrontendWorkerTerminal<'_>) {
+///     terminal.completion().cleanup_result = Ok(());
+/// }
+/// ```
 pub struct FrontendWorkerTerminal<'a> {
     context: &'a FrontendWorkerContext,
     physical_cleanup_accepted: &'a AtomicBool,
@@ -731,16 +738,20 @@ impl FrontendWorkerTerminal<'_> {
     // 終端受付は実worker結果を変更できず、失敗だけを追加できる。
     // 回収結果と診断票のすり替えを防ぎ、同じ結果をjoin/reaperへ渡す。
     pub fn record_terminal_acceptance_failure(&mut self, error: HalError) {
-        self.completion.cleanup_result = Err(
-            match std::mem::replace(&mut self.completion.cleanup_result, Ok(())) {
-                Ok(()) => error.clone(),
-                Err(primary) => compose_primary_cleanup_failure(
-                    "frontend worker cleanup and terminal acceptance both failed",
-                    primary,
-                    error.clone(),
-                ),
-            },
-        );
+        // 公開済みの物理回収証跡は取消さない。別処理が既にこの証跡でレールを
+        // 解放していても、後段障害だけで回収義務を復活させない。
+        if !self.physical_cleanup_accepted.load(Ordering::Acquire) {
+            self.completion.cleanup_result = Err(
+                match std::mem::replace(&mut self.completion.cleanup_result, Ok(())) {
+                    Ok(()) => error.clone(),
+                    Err(primary) => compose_primary_cleanup_failure(
+                        "frontend worker cleanup and terminal acceptance both failed",
+                        primary,
+                        error.clone(),
+                    ),
+                },
+            );
+        }
         self.record_fixed_power_release_failure(error);
     }
 
@@ -2282,6 +2293,128 @@ mod tests {
             registry.start(12, FrontendWorkerKind::Scan, 9, |_| Ok(())),
             Ok(())
         ));
+    }
+
+    #[test]
+    fn worker_finish_can_only_add_failures_to_owned_completion() {
+        let frontend_id = FrontendRuntimeId(7);
+        let generation = 1;
+        let primary = HalError::Unsupported("worker body failed");
+        let acceptance_error = HalError::Unsupported("terminal acceptance failed");
+        let off_error = HalError::Unsupported("fixed power off failed");
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for cleanup_succeeded in [false, true] {
+                for (accept_first, acceptance_failed, off_failed) in [
+                    (false, false, false),
+                    (true, false, true),
+                    (false, true, false),
+                    (true, true, false),
+                ] {
+                    let mut registry = FrontendWorkerRegistry::default();
+                    let original = FrontendWorkerCompletion::from(if cleanup_succeeded {
+                        Ok(())
+                    } else {
+                        Err(primary.clone())
+                    });
+                    let receipt = original.terminal_diagnostic_receipt.clone();
+                    let worker_receipt = receipt.clone();
+                    let acceptance_error_in_worker = acceptance_error.clone();
+                    let off_error_in_worker = off_error.clone();
+                    let (finished_tx, finished_rx) = mpsc::channel();
+                    let (resume_tx, resume_rx) = mpsc::channel();
+                    let ticket = registry
+                        .prepare_backend_submit(kind, submit_plan_generation(generation), None)
+                        .unwrap();
+                    registry
+                        .start_with_prepared_submit(
+                            ticket,
+                            move |_, ticket| {
+                                assert_eq!(
+                                    ticket.complete(),
+                                    FrontendWorkerStopOutcome::NotRunning
+                                );
+                                original
+                            },
+                            move |terminal| {
+                                if accept_first {
+                                    terminal.accept_physical_cleanup();
+                                }
+                                if acceptance_failed {
+                                    terminal.record_terminal_acceptance_failure(
+                                        acceptance_error_in_worker,
+                                    );
+                                }
+                                if off_failed {
+                                    terminal
+                                        .record_fixed_power_release_failure(off_error_in_worker);
+                                }
+                                if !accept_first {
+                                    terminal.accept_physical_cleanup();
+                                }
+                                assert!(Arc::ptr_eq(
+                                    &worker_receipt,
+                                    &terminal.completion().terminal_diagnostic_receipt
+                                ));
+                                finished_tx.send(()).unwrap();
+                                resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            },
+                        )
+                        .unwrap();
+                    finished_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let expected_cleanup =
+                        cleanup_succeeded && (accept_first || !acceptance_failed);
+                    assert_eq!(
+                        registry.has_frontend_cleanup_obligations(frontend_id, None),
+                        !expected_cleanup
+                    );
+                    let ticket = registry.request_stop_for_join(
+                        frontend_id.0,
+                        kind,
+                        FrontendWorkerCancelReason::FrontendClosing,
+                    );
+                    resume_tx.send(()).unwrap();
+                    let FrontendWorkerStopOutcome::Completed {
+                        result,
+                        cleanup_result,
+                        terminal_diagnostic_receipt,
+                        ..
+                    } = ticket.complete()
+                    else {
+                        panic!("worker must return actual completed result");
+                    };
+                    assert!(Arc::ptr_eq(&receipt, &terminal_diagnostic_receipt));
+                    assert_eq!(cleanup_result.is_ok(), expected_cleanup);
+                    assert_eq!(
+                        result.is_ok(),
+                        cleanup_succeeded && !acceptance_failed && !off_failed
+                    );
+                    if !cleanup_succeeded {
+                        assert_eq!(result.as_ref().unwrap_err().primary_error(), &primary);
+                        assert_eq!(
+                            cleanup_result.as_ref().unwrap_err().primary_error(),
+                            &primary
+                        );
+                    }
+                    if acceptance_failed || off_failed {
+                        let expected_error = if acceptance_failed {
+                            &acceptance_error
+                        } else {
+                            &off_error
+                        };
+                        let error = result.as_ref().unwrap_err();
+                        if cleanup_succeeded {
+                            assert_eq!(error, expected_error);
+                        } else {
+                            assert_eq!(error.cleanup_error(), Some(expected_error));
+                        }
+                    }
+                    assert_eq!(
+                        registry.has_frontend_cleanup_obligations(frontend_id, None),
+                        !expected_cleanup
+                    );
+                }
+            }
+        }
     }
 
     #[test]
