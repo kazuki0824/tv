@@ -490,11 +490,13 @@ mod tests {
             let mut b = LnbRuntime::new(id.0);
             let a_ticket = prepare_lnb_state_apply(&mut a, target).unwrap();
             let b_ticket = prepare_lnb_state_apply(&mut b, target).unwrap();
+            let failure = finish_lnb_state_apply(&mut b, a_ticket, expected).unwrap_err();
+            assert_eq!(failure.failure().kind, LnbFailureKind::InvalidState);
             let LnbCompletionFailure::Rejected {
                 failure,
                 prepared,
                 outcome,
-            } = finish_lnb_state_apply(&mut b, a_ticket, expected).unwrap_err()
+            } = failure
             else {
                 panic!("foreign standalone ticket must be returned")
             };

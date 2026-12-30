@@ -202,6 +202,30 @@ pub struct PreparedLnbDiseqcCompletion {
 ///     finish_lnb_state_apply(runtime, ticket, LnbBackendApplyOutcome::Applied).unwrap_err();
 /// }
 /// ```
+/// 拒否結果の診断は借用で読み取る。発行元以外で票を消費して診断だけに変換する入口は公開しない。
+/// ```compile_fail,E0624
+/// use maleicacid_tuner_hal2_lnb::{finish_lnb_state_apply, LnbBackendApplyOutcome, LnbRuntime, PreparedLnbStateApply};
+/// fn discard_at_wrong_issuer(other: &mut LnbRuntime, ticket: PreparedLnbStateApply) {
+///     let _failure = finish_lnb_state_apply(other, ticket, LnbBackendApplyOutcome::Applied)
+///         .unwrap_err().into_failure();
+/// }
+/// ```
+/// ```compile_fail,E0624
+/// use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbCompletionFailure, LnbRailRegistry, PreparedLnbClose};
+/// use maleicacid_tuner_hal2_common::LnbRuntimeId;
+/// fn discard_close(other: &mut LnbRailRegistry, ticket: PreparedLnbClose) {
+///     let _result = other.finish_close(LnbRuntimeId(1), ticket, LnbBackendApplyOutcome::Applied)
+///         .map_err(LnbCompletionFailure::into_failure);
+/// }
+/// ```
+/// ```compile_fail,E0624
+/// use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbCompletionFailure, LnbRailRegistry, PreparedLnbDiseqcCompletion};
+/// use maleicacid_tuner_hal2_common::LnbRuntimeId;
+/// fn discard_diseqc(other: &mut LnbRailRegistry, ticket: PreparedLnbDiseqcCompletion) {
+///     let _result = other.finish_diseqc(LnbRuntimeId(1), ticket, LnbBackendApplyOutcome::Applied)
+///         .map_err(LnbCompletionFailure::into_failure);
+/// }
+/// ```
 #[must_use = "rejected completion returns its receipt and backend outcome"]
 #[derive(Debug)]
 pub enum LnbCompletionFailure<P> {
@@ -214,7 +238,15 @@ pub enum LnbCompletionFailure<P> {
 }
 
 impl<P> LnbCompletionFailure<P> {
-    pub fn into_failure(self) -> LnbFailureRecord {
+    /// 診断の参照を取得しても、拒否された票とbackend結果は保持される。
+    pub fn failure(&self) -> &LnbFailureRecord {
+        match self {
+            Self::Rejected { failure, .. } | Self::Failed(failure) => failure,
+        }
+    }
+
+    // 同一runtimeで準備・物理適用・完了まで行う内部処理にだけ許可する。
+    pub(crate) fn into_failure(self) -> LnbFailureRecord {
         match self {
             Self::Rejected { failure, .. } | Self::Failed(failure) => failure,
         }
@@ -3424,11 +3456,15 @@ mod tests {
             };
             // 同じID・世代で準備済みでも、他ownerの票は状態を変えずに拒否する。
             let generation = target.runtime(LNB_1).unwrap().generation();
-            let Err(LnbCompletionFailure::Rejected {
+            let failure = target
+                .finish_close(LNB_1, foreign, expected_outcome)
+                .unwrap_err();
+            assert_eq!(failure.failure().step, LnbFailureStep::ValidateState);
+            let LnbCompletionFailure::Rejected {
                 prepared: foreign,
                 outcome,
                 ..
-            }) = target.finish_close(LNB_1, foreign, expected_outcome)
+            } = failure
             else {
                 panic!("foreign close must return completion");
             };
@@ -3612,11 +3648,15 @@ mod tests {
                 (&mut sole, high, low, LnbVoltage::Voltage11V)
             };
             let generation = target.runtime(LNB_1).unwrap().generation();
-            let Err(LnbCompletionFailure::Rejected {
+            let failure = target
+                .finish_state_apply(LNB_1, foreign, expected_outcome)
+                .unwrap_err();
+            assert_eq!(failure.failure().step, LnbFailureStep::ValidateState);
+            let LnbCompletionFailure::Rejected {
                 prepared: foreign,
                 outcome,
                 ..
-            }) = target.finish_state_apply(LNB_1, foreign, expected_outcome)
+            } = failure
             else {
                 panic!("foreign apply must return completion");
             };
@@ -4231,7 +4271,7 @@ mod tests {
         let error = rails
             .finish_diseqc(LNB_1, old, LnbBackendApplyOutcome::Indeterminate)
             .unwrap_err();
-        assert_eq!(error.into_failure().step, LnbFailureStep::ValidateState);
+        assert_eq!(error.failure().step, LnbFailureStep::ValidateState);
         assert_eq!(
             rails.runtime(LNB_1).unwrap().state(),
             LnbRuntimeState::Applying
@@ -4261,11 +4301,13 @@ mod tests {
             }
             let foreign = first.prepare_diseqc(LNB_1).unwrap();
             let own = second.prepare_diseqc(LNB_1).unwrap();
-            let Err(LnbCompletionFailure::Rejected {
+            let failure = second.finish_diseqc(LNB_1, foreign, expected).unwrap_err();
+            assert_eq!(failure.failure().kind, LnbFailureKind::InvalidState);
+            let LnbCompletionFailure::Rejected {
                 failure,
                 prepared: foreign,
                 outcome,
-            }) = second.finish_diseqc(LNB_1, foreign, expected)
+            } = failure
             else {
                 panic!("foreign DiSEqC must return completion");
             };
