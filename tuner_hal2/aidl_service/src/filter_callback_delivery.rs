@@ -445,10 +445,10 @@ fn plan_current_callback_batch(
     handle: AidlObjectHandle,
     batch: &mut Vec<FilterEventDeliverySnapshot>,
 ) -> Result<FilterCallbackDispatchPlan, HalError> {
-    let Some(first) = batch.first() else {
-        return Ok(FilterCallbackDispatchPlan::Stale);
-    };
     let result = (|| {
+        let Some(first) = batch.first() else {
+            return Ok(FilterCallbackDispatchPlan::Stale);
+        };
         let mut service =
             TunerServiceRuntime::lock_shared(runtime.as_ref(), "filter callback配送計画")?;
         let plan = service.plan_filter_callback_dispatch(first)?;
