@@ -1815,6 +1815,54 @@ impl DemuxRuntime {
                 return Err(DemuxRuntimeError::invalid_state(*filter_id));
             }
         }
+        // 同じ入力世代・Filter設定では、共有gate/FMQと現在の再送・組立履歴を一緒に保持する。
+        // 異なる世代・関係・設定の履歴に復元する場合は、受理済みの新しいデータと混在させない。
+        let same_packet_owners = snapshot.stream_boundary_generation == self.generation()
+            && snapshot.filters.len() == self.filters.len()
+            && snapshot.filters.iter().all(|(id, saved)| {
+                self.filters
+                    .get(id)
+                    .is_some_and(|current| saved.same_packet_history_owner(current))
+            })
+            && snapshot.dvrs.len() == self.dvrs.len()
+            && snapshot.dvrs.iter().all(|(id, saved)| {
+                self.dvrs.get(id).is_some_and(|current| {
+                    saved.kind() == current.kind()
+                        && saved.record_filter_relation_generation()
+                            == current.record_filter_relation_generation()
+                        && (saved.kind() != DvrKind::Playback
+                            || match (
+                                snapshot.dvr_queue_runtimes.get(id),
+                                self.dvr_queue_runtimes.get(id),
+                            ) {
+                                (None, None) => true,
+                                (Some(saved), Some(current)) => {
+                                    saved.playback_coordinates().is_ok_and(|coords| {
+                                        current.playback_coordinates() == Ok(coords)
+                                    })
+                                }
+                                _ => false,
+                            })
+                })
+            });
+        if same_packet_owners {
+            for (id, saved) in &mut snapshot.filters {
+                let current = self
+                    .filters
+                    .get(id)
+                    .ok_or_else(|| DemuxRuntimeError::invalid_state(*id))?;
+                saved.preserve_input_history_for_rollback(current);
+            }
+        } else if self
+            .pipeline
+            .has_new_input_history_since(&snapshot.pipeline)
+            || self
+                .filters
+                .values()
+                .any(FilterRuntime::has_queued_payload_for_rollback)
+        {
+            return Err(DemuxRuntimeError::invalid_state(self.demux_id));
+        }
         let mut filter_av_backings = std::mem::take(&mut self.filter_av_backings);
         filter_av_backings.retain(|filter_id, _| {
             snapshot
@@ -1827,7 +1875,9 @@ impl DemuxRuntime {
         self.state = snapshot.state;
         self.stream_boundary
             .restore(snapshot.stream_boundary_generation);
-        self.pipeline = snapshot.pipeline;
+        if !same_packet_owners {
+            self.pipeline = snapshot.pipeline;
+        }
         self.filters = snapshot.filters;
         self.dvrs = snapshot.dvrs;
         self.filter_producer_gates = snapshot.filter_producer_gates;

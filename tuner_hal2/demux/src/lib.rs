@@ -4503,6 +4503,311 @@ mod tests {
     }
 
     #[test]
+    fn rollback_preserves_accepted_section_pes_and_one_shot_input_history() {
+        let id = 74;
+        let tdt = [0x70, 0x70, 5, 0xe8, 0x02, 0x11, 0x22, 0x33];
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for (kind, repeat, pid, payload, data_length) in [
+            (
+                FilterOpenType::TsSection,
+                true,
+                0x14,
+                [&[0], tdt.as_slice()].concat(),
+                8,
+            ),
+            (
+                FilterOpenType::TsSection,
+                false,
+                0x14,
+                [&[0], tdt.as_slice()].concat(),
+                8,
+            ),
+            (FilterOpenType::TsPes, true, 0x100, pes.to_vec(), 12),
+        ] {
+            for raw_source in [false, true] {
+                for playback in [None, Some(87)] {
+                    for duplicate in [false, true] {
+                        for restore in [false, true] {
+                            let mut demux = DemuxRuntime::new(1, 1);
+                            demux
+                                .register_filter(open_filter_runtime_with_queue(id, 1, kind, None))
+                                .unwrap();
+                            demux.configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                                id, FilterConfig {
+                                    open_type: kind, tpid: pid,
+                                    kind: if kind == FilterOpenType::TsSection {
+                                        FilterConfigKind::TsSection {
+                                            check_crc: false, repeat, raw: false, length_field_bits: 12,
+                                            condition: crate::config::SectionRuntimeConfig::match_all_repeat().condition,
+                                        }
+                                    } else {
+                                        FilterConfigKind::TsPes(PesSettings { stream_id: PES_STREAM_ID_WILDCARD, raw: false })
+                                    },
+                                },
+                            )).1.unwrap();
+                            demux.start_filter_runtime(id).unwrap();
+                            if raw_source {
+                                connect_raw_source_for_stop_test(&mut demux, id - 1, id, pid);
+                            }
+                            if let Some(dvr) = playback {
+                                start_record_test_playback(&mut demux, dvr);
+                            }
+                            demux
+                                .set_filter_delay_hint(
+                                    id,
+                                    FilterDelayHint::DataSizeDelayBytes(2 * data_length),
+                                )
+                                .unwrap();
+                            let count_data = |orders: &[FilterCallbackOrder]| {
+                                orders
+                                    .iter()
+                                    .filter(|order| {
+                                        order.filter_id() == id
+                                            && matches!(
+                                                order.event(),
+                                                FilterCallbackEvent::Section { .. }
+                                                    | FilterCallbackEvent::Pes { .. }
+                                            )
+                                    })
+                                    .count()
+                            };
+                            let push = |demux: &mut DemuxRuntime, packet: &[u8; 188]| {
+                                let orders = if let Some(dvr) = playback {
+                                    assert_eq!(
+                                        demux
+                                            .write_playback_dvr_queue_bytes_for_test(dvr, packet)
+                                            .unwrap(),
+                                        188
+                                    );
+                                    demux
+                                        .consume_playback_dvr_queue_for_test(dvr)
+                                        .unwrap()
+                                        .packet_reports
+                                        .iter_mut()
+                                        .flat_map(|report| report.take_callback_orders())
+                                        .collect::<Vec<_>>()
+                                } else {
+                                    demux
+                                        .push_ts_packet_from_origin(
+                                            packet,
+                                            TsInputOrigin::frontend(1),
+                                        )
+                                        .take_callback_orders()
+                                };
+                                count_data(&orders)
+                            };
+                            let token = demux
+                                .rollback_token_from_typed_request(
+                                    DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                                )
+                                .unwrap();
+                            let first = exact_pes_ts(pid as u16, 0, true, false, &payload);
+                            assert_eq!(push(&mut demux, &first), 0);
+                            if restore {
+                                demux
+                                    .restore_from_rollback_request(
+                                        DemuxRuntimeRollbackRestoreRequest::new(token),
+                                    )
+                                    .unwrap();
+                            } else {
+                                demux
+                                    .commit_rollback_request(
+                                        DemuxRuntimeRollbackCommitRequest::new(token),
+                                    )
+                                    .unwrap();
+                            }
+                            let second = if duplicate {
+                                first
+                            } else {
+                                let mut data = payload.clone();
+                                *data.last_mut().unwrap() ^= 1;
+                                exact_pes_ts(pid as u16, 1, true, false, &data)
+                            };
+                            let expect_two = !duplicate && repeat;
+                            assert_eq!(push(&mut demux, &second), if expect_two { 2 } else { 0 },
+                                "kind={kind:?} repeat={repeat} raw={raw_source} playback={playback:?} duplicate={duplicate} restore={restore}");
+                            demux
+                                .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(0))
+                                .unwrap();
+                            assert_eq!(
+                                count_data(
+                                    &demux
+                                        .take_ready_filter_callback_report()
+                                        .unwrap()
+                                        .take_callback_orders()
+                                ),
+                                usize::from(!expect_two)
+                            );
+                            assert_eq!(demux.filter_snapshot(id).unwrap().queued_bytes, 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_accepts_unpopulated_boundary_but_rejects_new_input_in_other_generation() {
+        let id = 74;
+        let pid = 0x100;
+        let pes = [0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 0xa1, 0xa2, 0xa3];
+        for new_input in [false, true] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            demux
+                .register_filter(open_filter_runtime_with_queue(
+                    id,
+                    1,
+                    FilterOpenType::TsPes,
+                    None,
+                ))
+                .unwrap();
+            demux
+                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                    id,
+                    FilterConfig {
+                        open_type: FilterOpenType::TsPes,
+                        tpid: pid,
+                        kind: FilterConfigKind::TsPes(PesSettings {
+                            stream_id: PES_STREAM_ID_WILDCARD,
+                            raw: false,
+                        }),
+                    },
+                ))
+                .1
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+            let packet = exact_pes_ts(pid as u16, 0, true, false, &pes);
+            let count_data = |orders: &[FilterCallbackOrder]| {
+                orders
+                    .iter()
+                    .filter(|order| matches!(order.event(), FilterCallbackEvent::Pes { .. }))
+                    .count()
+            };
+            let first = demux
+                .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1))
+                .take_callback_orders();
+            assert_eq!(count_data(&first), 1);
+            let generation = demux.generation();
+            let token = demux
+                .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
+                .unwrap();
+            demux
+                .apply_stream_boundary(PipelineBoundaryReason::TuneStart)
+                .unwrap();
+            if new_input {
+                let packet = exact_pes_ts(pid as u16, 1, true, false, &pes);
+                let second = demux
+                    .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(2))
+                    .take_callback_orders();
+                assert_eq!(count_data(&second), 1);
+                assert_eq!(demux.filter_snapshot(id).unwrap().queued_bytes, 0);
+                let current = demux.filter_snapshot(id).unwrap();
+                let current_generation = demux.generation();
+                assert_eq!(
+                    demux
+                        .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(
+                            token
+                        ))
+                        .unwrap_err()
+                        .into_issuer_failure()
+                        .kind,
+                    DemuxRuntimeErrorKind::InvalidState
+                );
+                assert_eq!(demux.generation(), current_generation);
+                assert_eq!(demux.filter_snapshot(id).unwrap(), current);
+                assert_eq!(
+                    count_data(
+                        &demux
+                            .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(2))
+                            .take_callback_orders()
+                    ),
+                    0
+                );
+            } else {
+                demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+                    .unwrap();
+                assert_eq!(demux.generation(), generation);
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_retains_raw_immediate_delivery_without_a_delayed_hint_conflict() {
+        let id = 74;
+        for old_hint in [0, 1000] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            demux
+                .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
+                    id,
+                    &OpenFilterRequest {
+                        open_type: FilterOpenType::TsRaw,
+                        buffer_size: 4096,
+                        callback_present: true,
+                    },
+                    64,
+                ))
+                .unwrap();
+            demux
+                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                    id,
+                    FilterConfig {
+                        open_type: FilterOpenType::TsRaw,
+                        tpid: 0x100,
+                        kind: FilterConfigKind::TsRaw,
+                    },
+                ))
+                .1
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+            demux
+                .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(old_hint))
+                .unwrap();
+            let token = demux
+                .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
+                .unwrap();
+            let packet = exact_pes_ts(0x100, 0, true, false, &[0x55; 5]);
+            let orders = demux
+                .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1))
+                .take_callback_orders();
+            assert!(!orders.is_empty());
+            for order in &orders {
+                let mut permit = demux
+                    .filter_callback_admission(order)
+                    .unwrap()
+                    .unwrap()
+                    .acquire()
+                    .unwrap()
+                    .unwrap();
+                assert!(demux
+                    .begin_callback_delivery_call(id, &mut permit, &[order])
+                    .unwrap());
+                demux.commit_callback_delivery(id, permit).unwrap();
+            }
+            assert_eq!(demux.filter_snapshot(id).unwrap().queued_bytes, 188);
+            demux
+                .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(2000))
+                .unwrap();
+            demux
+                .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+                .unwrap();
+            let snapshot = demux.filter_snapshot(id).unwrap();
+            assert_eq!(
+                snapshot.delay_hints.data_size_delay_bytes,
+                (old_hint != 0).then_some(old_hint)
+            );
+            assert_eq!(snapshot.queued_bytes, 188);
+            assert_eq!(demux.next_filter_delivery_deadline(), None);
+            assert!(demux
+                .take_ready_filter_callback_report()
+                .unwrap()
+                .take_callback_orders()
+                .is_empty());
+            assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), packet);
+        }
+    }
+
+    #[test]
     fn foreign_rollback_token_cannot_consume_matching_recipient_token() {
         // 同じAV allocatorを共有しても、Demuxの復元票は各取得で異なる。
         for foreign_commit in [false, true] {

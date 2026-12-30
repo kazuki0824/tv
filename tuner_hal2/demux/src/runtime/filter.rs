@@ -904,15 +904,45 @@ impl FilterRuntime {
         true
     }
 
+    // 世代・入力元・組立設定が同一のときだけ現在の入力履歴を引き継げる。
+    pub(super) fn same_packet_history_owner(&self, current: &Self) -> bool {
+        self.generation == current.generation
+            && self.source_relation == current.source_relation
+            && self.open_type == current.open_type
+            && self.open_kind == current.open_kind
+            && self.tpid == current.tpid
+            && self.raw == current.raw
+            && self.pipeline_config == current.pipeline_config
+            && self.section_config == current.section_config
+            && self.pes_stream_id == current.pes_stream_id
+            && self.av_stream_type_hint == current.av_stream_type_hint
+    }
+
+    pub(super) fn preserve_input_history_for_rollback(&mut self, current: &Self) {
+        self.section_delivery_state = current.section_delivery_state.clone();
+        self.audio_timestamp_association = current.audio_timestamp_association.clone();
+        self.video_timestamp_association = current.video_timestamp_association.clone();
+        self.last_watermark_status = current.last_watermark_status;
+    }
+
+    pub(super) fn has_queued_payload_for_rollback(&self) -> bool {
+        self.queued_bytes != 0
+    }
+
     // gateはsnapshotと共有されるため、既に配送・破棄されたbatchを復元してはならない。
     // 現行の未配送batch accountingを引き継ぎ、異なるhintでの混在は拒否する。
     pub(super) fn reconcile_pending_delivery_for_rollback(&mut self, current: &Self) -> bool {
-        if current.queued_bytes != 0 && self.delay_hints != current.delay_hints {
+        // Rawのpayload accountingは即時通知済みFMQにも残る。遅延保留の混在ではない。
+        let raw = self.open_kind == PipelineOpenKind::Raw;
+        let changed_hint = self.delay_hints != current.delay_hints;
+        if !raw && current.queued_bytes != 0 && changed_hint {
             return false;
         }
         self.queued_bytes = current.queued_bytes;
         self.delivery_not_before = current.delivery_not_before;
-        if !self.state.is_started() || self.queued_bytes == 0 {
+        if raw && changed_hint {
+            self.delivery_not_before = None;
+        } else if !self.state.is_started() || self.queued_bytes == 0 {
             self.delivery_not_before = None;
         } else if !current.state.is_started() {
             // 停止中のbatchを開始状態に戻す場合は既存start時と同じ再armを行う。

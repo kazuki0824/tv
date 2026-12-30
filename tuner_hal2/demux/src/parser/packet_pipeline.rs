@@ -1768,6 +1768,20 @@ impl PacketPipeline {
         }
     }
 
+    // 新しい入力観測を含む状態は、異なる組立設定や入力世代の復元票と混ぜない。
+    // 境界に伴う履歴の消去だけは新たな入力の受理ではない。
+    pub(crate) fn has_new_input_history_since(&self, saved: &Self) -> bool {
+        self.continuity_trackers.iter().any(|(origin, state)| {
+            let saved = saved.continuity_trackers.get(origin);
+            state
+                .inner
+                .has_new_input_history_since(saved.map(|entry| &entry.inner))
+                || state.upstream_origin.is_some_and(|upstream| {
+                    saved.and_then(|entry| entry.upstream_origin) != Some(upstream)
+                })
+        })
+    }
+
     pub(crate) fn raw_output_upstream_origin(
         &self,
         output: crate::TsInputOrigin,

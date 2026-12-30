@@ -112,6 +112,12 @@ impl ContinuityTracker {
         }
     }
 
+    pub(crate) fn has_new_input_history_since(&self, saved: Option<&Self>) -> bool {
+        self.states
+            .iter()
+            .any(|(pid, state)| saved.and_then(|saved| saved.states.get(pid)) != Some(state))
+    }
+
     pub(crate) fn is_duplicate(&self, pid: PacketPid, packet: &[u8; TS_PACKET_SIZE]) -> bool {
         self.states
             .get(&pid)
