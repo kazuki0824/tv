@@ -1632,7 +1632,7 @@ mod tests {
         probe
     }
 
-    fn acquire_probe_fixed_15v(
+    pub(crate) fn acquire_probe_fixed_15v(
         service: &mut TunerServiceRuntime,
         frontend: FrontendRuntimeId,
         lnb: crate::registry::LnbRuntimeId,
@@ -1743,20 +1743,7 @@ mod tests {
                             service.boot_from_probe_results(probes.iter().cloned()),
                             ServiceBootOutcome::Ready
                         );
-                        let acquisition = service
-                            .registry_mut_for_test()
-                            .retain_frontend_fixed_power_lease(frontends[b], lnb[b])
-                            .unwrap();
-                        let fixed = service
-                            .lnb_control_txn()
-                            .prepare_internal_fixed_15v(lnb[b])
-                            .unwrap();
-                        service
-                            .lnb_control_txn()
-                            .finish(fixed.complete_for_test(LnbBackendApplyOutcome::Applied))
-                            .unwrap();
-                        // 適用完了は取得取消権を消費するため、追加の取消は不要。
-                        drop(acquisition);
+                        acquire_probe_fixed_15v(&mut service, frontends[b], lnb[b]);
                         let voltage = service
                             .lnb_control_txn()
                             .prepare_voltage(lnb[a].0, LnbVoltageRequest::Voltage11V);

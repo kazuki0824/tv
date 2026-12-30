@@ -10,9 +10,9 @@ use crate::descrambler_key_table::DescramblerKeyLookupError;
 use crate::descrambler_key_table::DescramblerKeySlotId;
 use crate::error_mapping::object_table_error_to_hal;
 use maleicacid_tuner_hal2_common::{
-    compose_primary_cleanup_failure, FirstErrorCollector, FrontendBackendKind, FrontendDevicePath,
-    FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind, HalInvalidArgumentKind,
-    HalInvalidStateKind, TS_PACKET_SIZE,
+    compose_primary_cleanup_failure, fail_after_cleanup, FirstErrorCollector, FrontendBackendKind,
+    FrontendDevicePath, FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind,
+    HalInvalidArgumentKind, HalInvalidStateKind, TS_PACKET_SIZE,
 };
 use maleicacid_tuner_hal2_demux::config::{
     AvStreamKind, AvStreamTypeConfig, FilterConfig, FilterDelayHint, FilterOpenType,
@@ -3857,14 +3857,11 @@ impl TunerServiceRuntime {
             Ok(composition) => composition,
             Err(error) => {
                 self.state = ServiceState::Degraded;
-                let result = match diagnostic_clear_result {
-                    Ok(()) => Err(error),
-                    Err(cleanup) => Err(compose_primary_cleanup_failure(
-                        "起動能力の構成と診断初期化が失敗しました",
-                        error,
-                        cleanup,
-                    )),
-                };
+                let result = fail_after_cleanup(
+                    "起動能力の構成と診断初期化が失敗しました",
+                    error,
+                    diagnostic_clear_result,
+                );
                 return (ServiceBootOutcome::Degraded, result);
             }
         };
@@ -3884,15 +3881,14 @@ impl TunerServiceRuntime {
             Ok(registry) => registry,
             Err(primary) => {
                 self.state = ServiceState::Degraded;
-                let error = match diagnostic_clear_result.clone() {
-                    Ok(()) => primary,
-                    Err(cleanup) => compose_primary_cleanup_failure(
+                return (
+                    ServiceBootOutcome::Degraded,
+                    fail_after_cleanup(
                         "起動能力の確定と診断初期化が失敗しました",
                         primary,
-                        cleanup,
+                        diagnostic_clear_result,
                     ),
-                };
-                return (ServiceBootOutcome::Degraded, Err(error));
+                );
             }
         };
         self.capability_snapshot = snapshot;

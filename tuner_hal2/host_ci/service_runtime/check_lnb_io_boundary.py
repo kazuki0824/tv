@@ -23,6 +23,26 @@ DEVICE_ONLY = {
 SYMBOL = re.compile(r"\b(?:" + "|".join(sorted(ADAPTER_ONLY | DEVICE_ONLY)) + r")\b")
 
 
+ASSIGNMENT_SYMBOL = re.compile(r"\b(?:assignment_leases|commit_lnb_assignment|release_lnb_assignment)\b")
+
+
+def find_assignment_violations(root):
+    design = (root / "DESIGN_JA.md").read_text(encoding="utf-8")
+    anchors = re.findall(r"`(service_runtime/src/[^ `]+\.rs)::FrontendLnbRelationTxn`", design)
+    if len(anchors) != 1 or not (root / anchors[0]).is_file():
+        raise ValueError("FrontendLnbRelationTxnの規範実装アンカーがない、または一意ではありません")
+    owner = root / anchors[0]
+    violations = []
+    for path in sorted((root / "service_runtime/src").rglob("*.rs")):
+        for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if line.lstrip().startswith("//"):
+                continue
+            for symbol in ASSIGNMENT_SYMBOL.findall(line):
+                if path != owner or symbol != "assignment_leases":
+                    violations.append((str(path.relative_to(root)), line_no, symbol))
+    return violations
+
+
 def find_violations(root):
     design = (root / "DESIGN_JA.md").read_text(encoding="utf-8")
     anchors = re.findall(r"`(service_runtime/src/[^ `]+\.rs)::ServiceRuntimeLnbProfileAdapter`", design)
@@ -76,6 +96,27 @@ class LnbIoBoundaryTest(unittest.TestCase):
                              ["apply_frontend_backend_lnb_voltage"])
 
 
+    def test_assignment_state_and_old_registry_entries_are_not_accessible(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            owner = root / "service_runtime/src/registry/frontend_lnb_relation.rs"
+            owner.parent.mkdir(parents=True)
+            (root / "DESIGN_JA.md").write_text(
+                "`service_runtime/src/registry/frontend_lnb_relation.rs::FrontendLnbRelationTxn`",
+                encoding="utf-8",
+            )
+            owner.write_text("self.assignment_leases.insert(id, lnb);", encoding="utf-8")
+            caller = root / "service_runtime/src/registry.rs"
+            caller.write_text("owner.assignment_leases.clear();\nfn commit_lnb_assignment() {}\nfn release_lnb_assignment() {}",
+                              encoding="utf-8")
+            self.assertEqual(
+                {symbol for _, _, symbol in find_assignment_violations(root)},
+                {"assignment_leases", "commit_lnb_assignment", "release_lnb_assignment"},
+            )
+            caller.write_text("FrontendLnbRelationTxn::release(registry, id);", encoding="utf-8")
+            self.assertEqual(find_assignment_violations(root), [])
+
+
 def main():
     violations = find_violations(ROOT)
     if violations:
@@ -83,7 +124,13 @@ def main():
             f"{path}:{line}: LnbRegistryを迂回する物理電圧操作候補: {symbol}"
             for path, line, symbol in violations
         ))
-    print("LNB voltage plans and I/O references are limited to the designated owner.")
+    assignment_violations = find_assignment_violations(ROOT)
+    if assignment_violations:
+        raise SystemExit("\n".join(
+            f"{path}:{line}: FrontendLnbRelationTxnを迂回する割当変更候補: {symbol}"
+            for path, line, symbol in assignment_violations
+        ))
+    print("LNB voltage plans, I/O and assignment mutation stay within their designated owners.")
 
 
 if __name__ == "__main__":

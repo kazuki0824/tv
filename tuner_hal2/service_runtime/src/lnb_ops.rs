@@ -27,11 +27,11 @@ impl TunerServiceRuntime {
             .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
             .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
         authority.execute(|_permit| {
-            crate::frontend_ops::FrontendLnbRelationTxn::new(
-                crate::registry::FrontendRuntimeId(frontend_id),
+            crate::registry::FrontendLnbRelationTxn::commit(
+                self.registry_mut(),
+                FrontendRuntimeId(frontend_id),
                 LnbRuntimeId(lnb_id),
             )
-            .commit(self)
         })
     }
 
@@ -349,7 +349,7 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
             ));
         }
         for frontend_id in guard.registry().selected_frontends_for_lnb(lnb_id) {
-            crate::frontend_ops::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
+            crate::registry::FrontendLnbRelationTxn::release(guard.registry_mut(), frontend_id);
         }
         Ok(())
     })
@@ -377,7 +377,7 @@ pub(crate) fn close_lnbs_from_frontend_owner_loss_report(
     }
     if outcomes.iter().all(|(_, result)| result.is_ok()) {
         if let Err(error) = lock_shared_lnb_runtime(&runtime).map(|mut guard| {
-            crate::frontend_ops::FrontendLnbRelationTxn::release(&mut guard, frontend_id)
+            crate::registry::FrontendLnbRelationTxn::release(guard.registry_mut(), frontend_id)
         }) {
             return vec![(frontend_id.0, Err(error))];
         }
@@ -812,8 +812,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .rail_reference_count(LnbRuntimeId(10001)),
             Some(1)
         );
-        crate::frontend_ops::FrontendLnbRelationTxn::release(
-            &mut runtime,
+        crate::registry::FrontendLnbRelationTxn::release(
+            runtime.registry_mut(),
             crate::registry::FrontendRuntimeId(1),
         );
         assert_eq!(
@@ -850,11 +850,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Applied,
             )
             .unwrap();
-        assert!(registry.commit_lnb_assignment(frontend, lnb).is_err());
+        assert!(crate::registry::FrontendLnbRelationTxn::commit(registry, frontend, lnb).is_err());
         assert_eq!(registry.selected_lnb_for_frontend(frontend), None);
         assert_eq!(registry.lnb_registry().rail_reference_count(lnb), Some(0));
         registry.reopen_lnb(lnb).unwrap();
-        registry.commit_lnb_assignment(frontend, lnb).unwrap();
+        crate::registry::FrontendLnbRelationTxn::commit(registry, frontend, lnb).unwrap();
         assert_eq!(registry.selected_lnb_for_frontend(frontend), Some(lnb));
         assert_eq!(registry.lnb_registry().rail_reference_count(lnb), Some(1));
     }
@@ -901,7 +901,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             Some(1)
         );
         // 正規の解放後は別IDを指定できる。
-        crate::frontend_ops::FrontendLnbRelationTxn::release(&mut runtime, frontend);
+        crate::registry::FrontendLnbRelationTxn::release(runtime.registry_mut(), frontend);
         runtime.set_frontend_lnb(frontend.0, replacement.0).unwrap();
         let registry = runtime.registry();
         assert_eq!(
@@ -919,7 +919,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             registry.lnb_registry().rail_reference_count(replacement),
             Some(1)
         );
-        crate::frontend_ops::FrontendLnbRelationTxn::release(&mut runtime, frontend);
+        crate::registry::FrontendLnbRelationTxn::release(runtime.registry_mut(), frontend);
         assert!(runtime
             .registry()
             .selected_frontends_for_lnb(replacement)
@@ -1941,18 +1941,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             LnbRuntimeState::Failed
                         );
                     }
-                    service
-                        .registry_mut_for_test()
-                        .retain_frontend_fixed_power_lease(peer_frontend, b)
-                        .unwrap();
-                    let on = service
-                        .lnb_control_txn()
-                        .prepare_internal_fixed_15v(b)
-                        .unwrap();
-                    service
-                        .lnb_control_txn()
-                        .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
+                    crate::tests::acquire_probe_fixed_15v(&mut service, peer_frontend, b);
                     let off = service
                         .lnb_control_txn()
                         .prepare_internal_fixed_off(b, peer_frontend)
@@ -2099,18 +2088,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .prepare_voltage(a.0, LnbVoltageRequest::Voltage15V)
                     .is_err());
                 guard.registry_mut_for_test().reopen_lnb(b).unwrap();
-                guard
-                    .registry_mut_for_test()
-                    .retain_frontend_fixed_power_lease(peer_frontend, b)
-                    .unwrap();
-                let on = guard
-                    .lnb_control_txn()
-                    .prepare_internal_fixed_15v(b)
-                    .unwrap();
-                guard
-                    .lnb_control_txn()
-                    .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::acquire_probe_fixed_15v(&mut guard, peer_frontend, b);
                 assert_eq!(
                     guard.registry().lnb_committed_rail_voltage(a),
                     Some(LnbVoltage::Voltage15V)
@@ -2130,8 +2108,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let b = LnbRuntimeId(10002);
         service.set_frontend_lnb(1, a.0).unwrap();
         // 未割当のpeerからの解放はAの割当を消費しない。
-        crate::frontend_ops::FrontendLnbRelationTxn::release(
-            &mut service,
+        crate::registry::FrontendLnbRelationTxn::release(
+            service.registry_mut(),
             crate::registry::FrontendRuntimeId(2),
         );
         assert_eq!(
@@ -2142,8 +2120,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         );
         service.set_frontend_lnb(2, b.0).unwrap();
         for _ in 0..2 {
-            crate::frontend_ops::FrontendLnbRelationTxn::release(
-                &mut service,
+            crate::registry::FrontendLnbRelationTxn::release(
+                service.registry_mut(),
                 crate::registry::FrontendRuntimeId(1),
             );
             assert_eq!(
@@ -2163,8 +2141,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 Some(1)
             );
         }
-        crate::frontend_ops::FrontendLnbRelationTxn::release(
-            &mut service,
+        crate::registry::FrontendLnbRelationTxn::release(
+            service.registry_mut(),
             crate::registry::FrontendRuntimeId(2),
         );
         assert_eq!(
@@ -2237,18 +2215,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
                     .unwrap();
                 if cleanup == Some(true) {
-                    service
-                        .registry_mut_for_test()
-                        .retain_frontend_fixed_power_lease(frontend, b)
-                        .unwrap();
-                    let on = service
-                        .lnb_control_txn()
-                        .prepare_internal_fixed_15v(b)
-                        .unwrap();
-                    service
-                        .lnb_control_txn()
-                        .finish(on.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
+                    crate::tests::acquire_probe_fixed_15v(&mut service, frontend, b);
                 }
                 let request = FrontendTuneRequest {
                     system: FrontendSystem::IsdbS,
@@ -2664,7 +2631,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     fn last_fixed_power_off_checks_every_rail_control_fd_but_not_other_boards() {
         use crate::boot::lnb_txn::LnbTxnCompletionFailure;
         use crate::frontend_ops::FrontendTuneScanTxn;
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
         use std::sync::{Arc, Mutex};
 
         for profile in [
@@ -2678,18 +2645,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     let mut service = distinct_nodes_on_shared_rail(profile);
                     let frontend = FrontendRuntimeId(2);
                     let lnb = LnbRuntimeId(10002);
-                    service
-                        .registry_mut_for_test()
-                        .retain_frontend_fixed_power_lease(frontend, lnb)
-                        .unwrap();
-                    let prepared = service
-                        .lnb_control_txn()
-                        .prepare_internal_fixed_15v(lnb)
-                        .unwrap();
-                    service
-                        .lnb_control_txn()
-                        .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
-                        .unwrap();
+                    crate::tests::acquire_probe_fixed_15v(&mut service, frontend, lnb);
                     let active_fd = service
                         .registry()
                         .frontend_runtime(FrontendRuntimeId(active_frontend))
@@ -2854,18 +2810,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .finish(public.complete_for_test(LnbBackendApplyOutcome::Applied))
             .unwrap();
         let frontend = FrontendRuntimeId(2);
-        service
-            .registry_mut_for_test()
-            .retain_frontend_fixed_power_lease(frontend, b)
-            .unwrap();
-        let fixed = service
-            .lnb_control_txn()
-            .prepare_internal_fixed_15v(b)
-            .unwrap();
-        service
-            .lnb_control_txn()
-            .finish(fixed.complete_for_test(LnbBackendApplyOutcome::Applied))
-            .unwrap();
+        crate::tests::acquire_probe_fixed_15v(&mut service, frontend, b);
         let (active_fd, reader) = retain_reader_after_session_close(&service, active_frontend);
         let runtime = Arc::new(Mutex::new(service));
         // Aの公開需要が残るのでBの固定給電はreaderを残して論理解放できる。
@@ -3020,7 +2965,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     fn last_fixed_power_off_is_independent_of_assignment_release_order() {
-        use crate::frontend_ops::{FrontendLnbRelationTxn, FrontendTuneScanTxn};
+        use crate::frontend_ops::FrontendTuneScanTxn;
+        use crate::registry::FrontendLnbRelationTxn;
         use maleicacid_tuner_hal2_lnb::{
             LnbBackendApplyOutcome, LnbFailureKind, LnbFailureStep, LnbLifecycleReason, LnbVoltage,
         };
@@ -3044,22 +2990,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .lnb_control_txn()
                     .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
                     .unwrap();
-                let registry = service.registry_mut_for_test();
-                registry
-                    .retain_frontend_fixed_power_lease(fixed_frontend, b)
-                    .unwrap();
-                let prepared = registry
-                    .prepare_lnb_state_apply(
-                        b,
-                        LnbElectricalState {
-                            voltage: LnbVoltage::Voltage15V,
-                            ..LnbElectricalState::safe()
-                        },
-                    )
-                    .unwrap();
-                registry
-                    .finish_lnb_state_apply(b, prepared, LnbBackendApplyOutcome::Applied)
-                    .unwrap();
+                crate::tests::acquire_probe_fixed_15v(&mut service, fixed_frontend, b);
                 let runtime = Arc::new(Mutex::new(service));
                 let authority = super::lnb_io_authority_for_runtime_id(&runtime, a).unwrap();
                 super::close_lnb_runtime_with_authority(
@@ -3071,7 +3002,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .unwrap();
                 if assignment_first {
                     FrontendLnbRelationTxn::release(
-                        &mut runtime.lock().unwrap(),
+                        runtime.lock().unwrap().registry_mut(),
                         crate::registry::FrontendRuntimeId(1),
                     );
                 }
@@ -3086,7 +3017,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 );
                 if !assignment_first {
                     FrontendLnbRelationTxn::release(
-                        &mut runtime.lock().unwrap(),
+                        runtime.lock().unwrap().registry_mut(),
                         crate::registry::FrontendRuntimeId(1),
                     );
                 }

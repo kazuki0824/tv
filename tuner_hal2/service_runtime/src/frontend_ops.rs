@@ -1244,30 +1244,6 @@ impl FrontendTuneScanTxn {
     }
 }
 
-pub(crate) struct FrontendLnbRelationTxn {
-    frontend_id: FrontendRuntimeId,
-    lnb_id: LnbRuntimeId,
-}
-
-impl FrontendLnbRelationTxn {
-    pub(crate) const fn new(frontend_id: FrontendRuntimeId, lnb_id: LnbRuntimeId) -> Self {
-        Self {
-            frontend_id,
-            lnb_id,
-        }
-    }
-
-    pub(crate) fn commit(self, runtime: &mut TunerServiceRuntime) -> Result<(), HalError> {
-        runtime
-            .registry_mut()
-            .commit_lnb_assignment(self.frontend_id, self.lnb_id)
-    }
-
-    pub(crate) fn release(runtime: &mut TunerServiceRuntime, frontend_id: FrontendRuntimeId) {
-        runtime.registry_mut().release_lnb_assignment(frontend_id);
-    }
-}
-
 pub fn set_frontend_lnb_object_use_case(
     runtime: SharedFrontendRuntime,
     object_id: AidlObjectId,
@@ -1318,7 +1294,7 @@ pub fn set_frontend_lnb_object_use_case(
                 "frontend object changed runtime id before LNB assignment",
             ));
         }
-        FrontendLnbRelationTxn::new(frontend_id, lnb_id).commit(&mut guard)
+        crate::registry::FrontendLnbRelationTxn::commit(guard.registry_mut(), frontend_id, lnb_id)
     })
 }
 
@@ -1887,22 +1863,7 @@ mod fixed_power_begin_tests {
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
         let object = open_frontend(&mut service, frontend_id);
-        let registry = service.registry_mut_for_test();
-        registry
-            .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-            .unwrap();
-        let prepared = registry
-            .prepare_lnb_state_apply(
-                lnb_id,
-                LnbElectricalState {
-                    voltage: LnbVoltage::Voltage15V,
-                    ..LnbElectricalState::safe()
-                },
-            )
-            .unwrap();
-        registry
-            .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
-            .unwrap();
+        crate::tests::acquire_probe_fixed_15v(&mut service, frontend_id, lnb_id);
         (service, object)
     }
 
@@ -2286,22 +2247,8 @@ mod fixed_power_begin_tests {
             LnbBackendApplyOutcome::Indeterminate,
         ] {
             let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+            crate::tests::acquire_probe_fixed_15v(&mut service, frontend, lnb);
             let registry = service.registry_mut_for_test();
-            registry
-                .retain_frontend_fixed_power_lease(frontend, lnb)
-                .unwrap();
-            let on = registry
-                .prepare_lnb_state_apply(
-                    lnb,
-                    LnbElectricalState {
-                        voltage: LnbVoltage::Voltage15V,
-                        ..LnbElectricalState::safe()
-                    },
-                )
-                .unwrap();
-            registry
-                .finish_lnb_state_apply(lnb, on, LnbBackendApplyOutcome::Applied)
-                .unwrap();
             let begin = registry.reserve_fixed_power_begin(frontend).unwrap();
             service
                 .frontend_txn()
@@ -2576,16 +2523,7 @@ mod fixed_power_begin_tests {
             voltage: LnbVoltage::Voltage15V,
             ..LnbElectricalState::safe()
         };
-        let confirm_fixed = |service: &mut TunerServiceRuntime, frontend, lnb| {
-            let registry = service.registry_mut_for_test();
-            registry
-                .retain_frontend_fixed_power_lease(frontend, lnb)
-                .unwrap();
-            let on = registry.prepare_lnb_state_apply(lnb, target).unwrap();
-            registry
-                .finish_lnb_state_apply(lnb, on, LnbBackendApplyOutcome::Applied)
-                .unwrap();
-        };
+        let confirm_fixed = crate::tests::acquire_probe_fixed_15v;
 
         for profile in [
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -2773,7 +2711,7 @@ mod fixed_power_begin_tests {
             ..LnbElectricalState::safe()
         };
         let registry = service.registry_mut_for_test();
-        registry.commit_lnb_assignment(frontend, own).unwrap();
+        crate::registry::FrontendLnbRelationTxn::commit(registry, frontend, own).unwrap();
         let peer_demand = registry
             .prepare_public_lnb_voltage_apply(peer, target)
             .unwrap();
@@ -2802,7 +2740,7 @@ mod fixed_power_begin_tests {
             .registry_mut_for_test()
             .prepare_public_lnb_voltage_apply(peer, target)
             .unwrap();
-        FrontendLnbRelationTxn::release(&mut service, frontend);
+        crate::registry::FrontendLnbRelationTxn::release(service.registry_mut(), frontend);
         let registry = service.registry_mut_for_test();
         assert_eq!(registry.selected_lnb_for_frontend(frontend), None);
         assert_eq!(registry.lnb_registry().rail_reference_count(own), Some(0));

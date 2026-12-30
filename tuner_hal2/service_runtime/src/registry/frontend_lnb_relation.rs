@@ -1,0 +1,93 @@
+use super::{FrontendRuntimeId, LnbRuntimeId, RuntimeRegistry};
+use maleicacid_tuner_hal2_common::{
+    HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind,
+};
+use std::collections::BTreeMap;
+
+/// 割当とlease参照の唯一の正本。service runtime lock内で検証・確定する。
+#[derive(Debug, Default)]
+pub(crate) struct FrontendLnbRelationTxn {
+    assignment_leases: BTreeMap<FrontendRuntimeId, LnbRuntimeId>,
+}
+
+impl FrontendLnbRelationTxn {
+    pub(super) fn clear(&mut self) {
+        self.assignment_leases.clear();
+    }
+
+    pub(super) fn selected_lnb(&self, frontend_id: FrontendRuntimeId) -> Option<LnbRuntimeId> {
+        self.assignment_leases.get(&frontend_id).copied()
+    }
+
+    pub(super) fn selected_frontends(&self, lnb_id: LnbRuntimeId) -> Vec<FrontendRuntimeId> {
+        self.assignment_leases
+            .iter()
+            .filter_map(|(frontend_id, lease)| (*lease == lnb_id).then_some(*frontend_id))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn selected_lnbs(&self) -> impl Iterator<Item = LnbRuntimeId> + '_ {
+        self.assignment_leases.values().copied()
+    }
+
+    pub(crate) fn commit(
+        registry: &mut RuntimeRegistry,
+        frontend_id: FrontendRuntimeId,
+        lnb_id: LnbRuntimeId,
+    ) -> Result<(), HalError> {
+        if !registry.frontends.contains_key(&frontend_id) {
+            return Err(HalError::invalid_argument(
+                HalInvalidArgumentKind::NumericRange,
+                "frontend id is missing for LNB binding",
+            ));
+        }
+        let missing_lnb = || {
+            HalError::invalid_argument(
+                HalInvalidArgumentKind::NumericRange,
+                "LNB runtime id is missing",
+            )
+        };
+        let entry = registry
+            .lnb_registry
+            .entries
+            .get(&lnb_id)
+            .ok_or_else(missing_lnb)?;
+        if entry.owner_frontend_id != frontend_id {
+            return Err(HalError::invalid_argument(
+                HalInvalidArgumentKind::NumericRange,
+                "LNB does not belong to this frontend",
+            ));
+        }
+        let runtime = registry.lnb_runtime(lnb_id).ok_or_else(missing_lnb)?;
+        if runtime.state() != maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "LNB runtime is not open",
+            ));
+        }
+        if registry.selected_lnb_for_frontend(frontend_id) == Some(lnb_id) {
+            return Ok(());
+        }
+        registry.validated_lnb_frontend(entry).map_err(|_| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB transaction failed",
+            )
+        })?;
+        registry
+            .lnb_registry
+            .frontend_lnb_relation
+            .assignment_leases
+            .insert(frontend_id, lnb_id);
+        Ok(())
+    }
+
+    pub(crate) fn release(registry: &mut RuntimeRegistry, frontend_id: FrontendRuntimeId) {
+        registry
+            .lnb_registry
+            .frontend_lnb_relation
+            .assignment_leases
+            .remove(&frontend_id);
+    }
+}

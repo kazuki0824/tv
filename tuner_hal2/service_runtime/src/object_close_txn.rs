@@ -6415,7 +6415,7 @@ mod frontend_root_reopen_tests {
         use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
         use crate::tests::start_frontend_worker_fixture;
         use maleicacid_tuner_hal2_device::{FrontendWorkerCancelReason, FrontendWorkerKind};
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
         use std::sync::{mpsc, Mutex};
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
@@ -6431,18 +6431,7 @@ mod frontend_root_reopen_tests {
                 .open_frontend_root_object_for_id(1, open_method())
                 .unwrap();
             for (frontend, lnb) in [(FrontendRuntimeId(1), a), (peer, b)] {
-                service
-                    .registry_mut_for_test()
-                    .retain_frontend_fixed_power_lease(frontend, lnb)
-                    .unwrap();
-                let p = service
-                    .lnb_control_txn()
-                    .prepare_internal_fixed_15v(lnb)
-                    .unwrap();
-                service
-                    .lnb_control_txn()
-                    .finish(p.complete_for_test(LnbBackendApplyOutcome::Applied))
-                    .unwrap();
+                crate::tests::acquire_probe_fixed_15v(&mut service, frontend, lnb);
             }
             let (entered_tx, entered_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
@@ -6548,16 +6537,11 @@ mod frontend_root_reopen_tests {
                 .lnb_control_txn()
                 .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
                 .unwrap();
-            let registry = service.registry_mut_for_test();
-            registry.retain_frontend_fixed_power_lease(peer, b).unwrap();
+            crate::tests::acquire_probe_fixed_15v(&mut service, peer, b);
             let target = LnbElectricalState {
                 voltage: LnbVoltage::Voltage15V,
                 ..LnbElectricalState::safe()
             };
-            let prepared = registry.prepare_lnb_state_apply(b, target).unwrap();
-            registry
-                .finish_lnb_state_apply(b, prepared, LnbBackendApplyOutcome::Applied)
-                .unwrap();
             service.record_lnb_drop_leak(a.0).unwrap();
             let (started_tx, started_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
@@ -6688,18 +6672,7 @@ mod frontend_root_reopen_tests {
                     };
                     apply(&mut service, LnbVoltageRequest::Voltage15V);
                     if fixed_history {
-                        service
-                            .registry_mut_for_test()
-                            .retain_frontend_fixed_power_lease(frontend, a)
-                            .unwrap();
-                        let p = service
-                            .lnb_control_txn()
-                            .prepare_internal_fixed_15v(a)
-                            .unwrap();
-                        service
-                            .lnb_control_txn()
-                            .finish(p.complete_for_test(LnbBackendApplyOutcome::Applied))
-                            .unwrap();
+                        crate::tests::acquire_probe_fixed_15v(&mut service, frontend, a);
                     }
                     let history = service
                         .registry()
@@ -7349,8 +7322,7 @@ mod frontend_root_reopen_tests {
         use crate::FrontendTuneScanTxn;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{
-            LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbLifecycleReason,
-            LnbRuntimeState, LnbVoltage,
+            LnbBackendApplyOutcome, LnbFailureKind, LnbLifecycleReason, LnbRuntimeState, LnbVoltage,
         };
         use std::sync::Mutex;
         for profile in [
@@ -7377,22 +7349,7 @@ mod frontend_root_reopen_tests {
                         },
                     )
                     .unwrap();
-                let registry = service.registry_mut_for_test();
-                registry
-                    .retain_frontend_fixed_power_lease(frontend, a)
-                    .unwrap();
-                let prepared = registry
-                    .prepare_lnb_state_apply(
-                        a,
-                        LnbElectricalState {
-                            voltage: LnbVoltage::Voltage15V,
-                            ..LnbElectricalState::safe()
-                        },
-                    )
-                    .unwrap();
-                registry
-                    .finish_lnb_state_apply(a, prepared, LnbBackendApplyOutcome::Applied)
-                    .unwrap();
+                crate::tests::acquire_probe_fixed_15v(&mut service, frontend, a);
                 let runtime = Arc::new(Mutex::new(service));
                 complete_drop_leak(&runtime, &object);
                 assert!(
@@ -7514,18 +7471,11 @@ mod frontend_root_reopen_tests {
                         },
                     )
                     .unwrap();
-                let registry = service.registry_mut_for_test();
-                registry
-                    .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
-                    .unwrap();
+                crate::tests::acquire_probe_fixed_15v(&mut service, frontend_id, lnb_id);
                 let target = LnbElectricalState {
                     voltage: LnbVoltage::Voltage15V,
                     ..LnbElectricalState::safe()
                 };
-                let prepared = registry.prepare_lnb_state_apply(lnb_id, target).unwrap();
-                registry
-                    .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
-                    .unwrap();
                 let runtime = Arc::new(Mutex::new(service));
                 let release = || {
                     FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(

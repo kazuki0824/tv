@@ -4,7 +4,7 @@ use crate::method_dispatch::plan_object_method_dispatch;
 use crate::open_rollback::finish_open_rollback;
 use crate::root_method_txn::{is_public_demux_id, published_demux_ids};
 use crate::{RuntimeObjectEntry, RuntimeOwnerRelation};
-use maleicacid_tuner_hal2_common::{compose_primary_cleanup_failure, HalError};
+use maleicacid_tuner_hal2_common::{compose_primary_cleanup_failure, fail_after_cleanup, HalError};
 use maleicacid_tuner_hal2_domain_request::{
     AidlMethodAdapter, AidlMethodCall, AidlObjectGeneration, AidlObjectId, AidlObjectKind,
 };
@@ -355,19 +355,15 @@ impl RootOpenTxn<'_> {
         })();
         match result {
             Ok(committed) => Ok(committed),
-            Err(primary) => match self
-                .runtime
-                .object_table_mut()
-                .cancel_prepared(entry.object_id, entry.generation)
-                .map_err(object_table_error_to_hal)
-            {
-                Ok(_) => Err(primary),
-                Err(cleanup) => Err(compose_primary_cleanup_failure(
-                    "LNB root object open failure",
-                    primary,
-                    cleanup,
-                )),
-            },
+            Err(primary) => fail_after_cleanup(
+                "LNB root object open failure",
+                primary,
+                self.runtime
+                    .object_table_mut()
+                    .cancel_prepared(entry.object_id, entry.generation)
+                    .map(|_| ())
+                    .map_err(object_table_error_to_hal),
+            ),
         }
     }
 

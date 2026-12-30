@@ -1,3 +1,6 @@
+mod frontend_lnb_relation;
+pub(crate) use frontend_lnb_relation::FrontendLnbRelationTxn;
+
 use crate::descrambler_key_table::DescramblerPacketKeys;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -319,14 +322,14 @@ pub struct LnbRegistry {
     entries: BTreeMap<LnbRuntimeId, LnbRegistryEntry>,
     rails: LnbRailRegistry,
     physical_io: BTreeMap<String, LnbPhysicalIoAuthority>,
-    assignment_leases: BTreeMap<FrontendRuntimeId, LnbRuntimeId>,
+    frontend_lnb_relation: FrontendLnbRelationTxn,
     fixed_power_release: BTreeMap<FrontendRuntimeId, FixedPowerReleaseState>,
 }
 
 impl LnbRegistry {
     fn clear(&mut self) {
         self.entries.clear();
-        self.assignment_leases.clear();
+        self.frontend_lnb_relation.clear();
         self.fixed_power_release.clear();
         self.rails.clear();
         self.physical_io.clear();
@@ -337,9 +340,8 @@ impl LnbRegistry {
         let fixed = self.rails.fixed_power_lease_count(id)?;
         let key = self.rails.physical_key(id)?;
         let assignment_count = self
-            .assignment_leases
-            .values()
-            .copied()
+            .frontend_lnb_relation
+            .selected_lnbs()
             .filter(|lnb_id| self.rails.physical_key(*lnb_id) == Some(key))
             .count();
         Some(fixed + assignment_count)
@@ -1565,17 +1567,14 @@ impl RuntimeRegistry {
         frontend_id: FrontendRuntimeId,
     ) -> Option<LnbRuntimeId> {
         self.lnb_registry
-            .assignment_leases
-            .get(&frontend_id)
-            .copied()
+            .frontend_lnb_relation
+            .selected_lnb(frontend_id)
     }
 
     pub fn selected_frontends_for_lnb(&self, lnb_id: LnbRuntimeId) -> Vec<FrontendRuntimeId> {
         self.lnb_registry
-            .assignment_leases
-            .iter()
-            .filter_map(|(frontend_id, lease)| (*lease == lnb_id).then_some(*frontend_id))
-            .collect()
+            .frontend_lnb_relation
+            .selected_frontends(lnb_id)
     }
 
     /// 割当と実際のI/O準備が共用する接続条件。
@@ -1596,60 +1595,6 @@ impl RuntimeRegistry {
             return Err(error);
         }
         Ok(frontend)
-    }
-
-    pub(crate) fn commit_lnb_assignment(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        lnb_id: LnbRuntimeId,
-    ) -> Result<(), HalError> {
-        if !self.frontends.contains_key(&frontend_id) {
-            return Err(HalError::invalid_argument(
-                HalInvalidArgumentKind::NumericRange,
-                "frontend id is missing for LNB binding",
-            ));
-        }
-        let missing_lnb = || {
-            HalError::invalid_argument(
-                HalInvalidArgumentKind::NumericRange,
-                "LNB runtime id is missing",
-            )
-        };
-        let entry = self
-            .lnb_registry
-            .entries
-            .get(&lnb_id)
-            .ok_or_else(missing_lnb)?;
-        if entry.owner_frontend_id != frontend_id {
-            return Err(HalError::invalid_argument(
-                HalInvalidArgumentKind::NumericRange,
-                "LNB does not belong to this frontend",
-            ));
-        }
-        let runtime = self.lnb_runtime(lnb_id).ok_or_else(missing_lnb)?;
-        if runtime.state() != maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open {
-            return Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "LNB runtime is not open",
-            ));
-        }
-        if self.selected_lnb_for_frontend(frontend_id) == Some(lnb_id) {
-            return Ok(());
-        }
-        self.validated_lnb_frontend(entry).map_err(|_| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "LNB transaction failed",
-            )
-        })?;
-        self.lnb_registry
-            .assignment_leases
-            .insert(frontend_id, lnb_id);
-        Ok(())
-    }
-
-    pub(crate) fn release_lnb_assignment(&mut self, frontend_id: FrontendRuntimeId) {
-        self.lnb_registry.assignment_leases.remove(&frontend_id);
     }
 
     fn lnb_profile_matches_rail(&self, physical_key: &str, profile: LnbRegistryProfile) -> bool {
