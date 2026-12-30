@@ -11400,7 +11400,7 @@ mod scan_contract_tests {
                     public_voltage.then_some(lnb_id),
                 );
                 let request = fixed_power_isdbs_request(None);
-                // Scan workerに加え、実際の世代に属するRunning sessionも準備する。
+                // 旧workerだけでなく、実際に確定した選局または走査状態を準備する。
                 let old_generation = if old_kind == FrontendWorkerKind::Scan {
                     crate::tests::commit_single_candidate_auto_scan_for_test(
                         &mut service,
@@ -11408,7 +11408,27 @@ mod scan_contract_tests {
                         &request,
                     )
                 } else {
-                    0
+                    let mut old_request = request.clone();
+                    old_request.frequency = 1_087_840_000;
+                    let mut txn = service.frontend_txn();
+                    let generation = txn
+                        .prepare_frontend_worker_replacement_generation(frontend_id.0)
+                        .unwrap();
+                    txn.fence_frontend_worker_replacement_generation(frontend_id.0, generation)
+                        .unwrap();
+                    txn.commit_frontend_tune_after_fence(
+                        frontend_id.0,
+                        generation,
+                        old_request.clone(),
+                    )
+                    .unwrap();
+                    let before = service
+                        .query()
+                        .frontend_runtime_snapshot(frontend_id.0)
+                        .unwrap();
+                    assert!(before.live_reader_descriptor.is_some());
+                    assert_eq!(before.active_tune_request, Some(old_request));
+                    generation
                 };
                 let replacement_generation = old_generation + 1;
                 let (started_tx, started_rx) = mpsc::channel();
@@ -11505,6 +11525,17 @@ mod scan_contract_tests {
                         );
                         std::thread::yield_now();
                     }
+                }
+                if old_kind == FrontendWorkerKind::Tune {
+                    let waiting = runtime
+                        .lock()
+                        .unwrap()
+                        .query()
+                        .frontend_runtime_snapshot(frontend_id.0)
+                        .unwrap();
+                    assert_eq!(waiting.generation, replacement_generation);
+                    assert!(waiting.live_reader_descriptor.is_none());
+                    assert!(waiting.active_tune_request.is_none());
                 }
                 if complete_before_stop {
                     release_tx.send(()).unwrap();
@@ -12367,6 +12398,8 @@ mod scan_contract_tests {
                     }
                     let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
                     let continuation_runtime = runtime.clone();
+                    let (continuation_notification_tx, continuation_notification_rx) =
+                        mpsc::channel();
                     let (wait_ready_tx, wait_ready_rx) = mpsc::channel();
                     let (wait_go_tx, wait_go_rx) = mpsc::channel();
                     let continuation = std::thread::spawn(move || {
@@ -12381,7 +12414,10 @@ mod scan_contract_tests {
                             object_id,
                             object_generation,
                             request,
-                            Arc::new(|_, _, _| Ok(())),
+                            Arc::new(move |_, _, event| {
+                                continuation_notification_tx.send(event).unwrap();
+                                Ok(())
+                            }),
                         )
                     });
                     let continuation = if pending {
@@ -12416,7 +12452,12 @@ mod scan_contract_tests {
                     if timeout {
                         assert!(matches!(
                             new_begin.join().unwrap(),
-                            Err(ObjectMethodUseCaseBuildError::Runtime(_))
+                            Err(ObjectMethodUseCaseBuildError::Runtime(
+                                HalError::CleanupFailed {
+                                    resource: "ワーカー回収の受付待機",
+                                    ..
+                                }
+                            ))
                         ));
                         return_tx.send(()).unwrap();
                         wait_go_tx.send(()).unwrap();
@@ -12424,7 +12465,11 @@ mod scan_contract_tests {
                         reaper
                             .wait_until_frontend_released(frontend_id.0, Duration::from_secs(2))
                             .unwrap();
-                        let guard = runtime.lock().unwrap();
+                        assert_eq!(
+                            continuation_notification_rx.try_iter().collect::<Vec<_>>(),
+                            vec![FrontendScanNotification::End]
+                        );
+                        let mut guard = runtime.lock().unwrap();
                         assert_eq!(
                             guard.registry().frontend_fixed_power_lnb(frontend_id),
                             None,
@@ -12435,6 +12480,15 @@ mod scan_contract_tests {
                         assert_eq!(
                             guard.registry().lnb_committed_rail_voltage(lnb_id),
                             Some(LnbVoltage::Voltage15V)
+                        );
+                        crate::tests::apply_public_voltage_for_test(
+                            &mut guard,
+                            lnb_id.0,
+                            maleicacid_tuner_hal2_domain_request::LnbVoltageRequest::None,
+                        );
+                        assert_eq!(
+                            guard.registry().lnb_committed_rail_voltage(lnb_id),
+                            Some(LnbVoltage::None)
                         );
                     } else {
                         if let Some(continuation) = continuation {

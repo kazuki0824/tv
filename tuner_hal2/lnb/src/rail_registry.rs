@@ -2272,29 +2272,13 @@ mod tests {
                                 .unwrap();
                         }
                     }
-                    if rollback_peer {
-                        assert_eq!(
-                            rails
-                                .rollback_fixed_power_acquisition(peer_acquisition)
-                                .is_err(),
-                            peer_must_off
-                        );
-                    }
-                    if peer_must_off {
-                        assert_eq!(
-                            rails.release_fixed_power_lease(peer).unwrap(),
-                            FixedPowerLeaseRelease::RequiresOff(LNB_2)
-                        );
-                        let off = rails.prepare_fixed_power_off(LNB_2, peer).unwrap();
-                        rails
-                            .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
-                            .unwrap();
-                    } else if !rollback_peer {
-                        assert_eq!(
-                            rails.release_fixed_power_lease(peer).unwrap(),
-                            FixedPowerLeaseRelease::Released
-                        );
-                    }
+                    settle_peer_fixed_power_for_test(
+                        &mut rails,
+                        peer,
+                        peer_acquisition,
+                        rollback_peer,
+                        peer_must_off,
+                    );
                     let close = rails
                         .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
                         .unwrap();
@@ -2307,6 +2291,36 @@ mod tests {
                     assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
                 }
             }
+        }
+    }
+
+    fn settle_peer_fixed_power_for_test(
+        rails: &mut LnbRailRegistry,
+        peer: FrontendRuntimeId,
+        acquisition: FixedPowerLeaseAcquisition,
+        rollback_peer: bool,
+        requires_off: bool,
+    ) {
+        if rollback_peer {
+            assert_eq!(
+                rails.rollback_fixed_power_acquisition(acquisition).is_err(),
+                requires_off
+            );
+        }
+        if requires_off {
+            assert_eq!(
+                rails.release_fixed_power_lease(peer).unwrap(),
+                FixedPowerLeaseRelease::RequiresOff(LNB_2)
+            );
+            let off = rails.prepare_fixed_power_off(LNB_2, peer).unwrap();
+            rails
+                .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
+                .unwrap();
+        } else if !rollback_peer {
+            assert_eq!(
+                rails.release_fixed_power_lease(peer).unwrap(),
+                FixedPowerLeaseRelease::Released
+            );
         }
     }
 
@@ -2349,27 +2363,13 @@ mod tests {
                     rails.release_fixed_power_lease(owner).unwrap(),
                     FixedPowerLeaseRelease::Released
                 );
-                if rollback_peer {
-                    assert_eq!(
-                        rails.rollback_fixed_power_acquisition(acquisition).is_err(),
-                        powered
-                    );
-                }
-                if powered {
-                    assert_eq!(
-                        rails.release_fixed_power_lease(peer).unwrap(),
-                        FixedPowerLeaseRelease::RequiresOff(LNB_2)
-                    );
-                    let off = rails.prepare_fixed_power_off(LNB_2, peer).unwrap();
-                    rails
-                        .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
-                        .unwrap();
-                } else if !rollback_peer {
-                    assert_eq!(
-                        rails.release_fixed_power_lease(peer).unwrap(),
-                        FixedPowerLeaseRelease::Released
-                    );
-                }
+                settle_peer_fixed_power_for_test(
+                    &mut rails,
+                    peer,
+                    acquisition,
+                    rollback_peer,
+                    powered,
+                );
                 let close = rails
                     .prepare_close(LNB_1, LnbLifecycleReason::OwnerLoss)
                     .unwrap();
