@@ -581,17 +581,17 @@ impl<'a> FrontendTxn<'a> {
                 "frontend worker is already running",
             ));
         }
-        if let Some(outcome @ FrontendWorkerStopOutcome::Completed { result: Err(_), .. }) =
+        if let Some(mut outcome @ FrontendWorkerStopOutcome::Completed { result: Err(_), .. }) =
             take_registry_completed_fixture(&mut self.runtime.frontend_workers, frontend_id, kind)
         {
             // 終端受理済み・旧世代の操作結果は現行状態に再適用しない。
             // 物理回収の未完義務は引き続きworker registryが所有する。
-            if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome) {
+            if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(&mut outcome) {
                 let acceptance =
                     FrontendWorkerTerminationUseCase::accept_worker_terminal(self.runtime, event)?;
                 if acceptance == FrontendWorkerTerminalEventAcceptance::DiscardedStale {
                     let _diagnostic_result =
-                        record_reaped_frontend_operation_failure(self.runtime, &outcome);
+                        record_reaped_frontend_operation_failure(self.runtime, &mut outcome);
                 }
             }
         }

@@ -27,6 +27,12 @@ pub struct LnbApplyOutcome {
 ///     let _ = PreparedLnbStateApply { target_state: maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(), ..ticket };
 /// }
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_lnb::{PreparedLnbStateApply, LnbElectricalState};
+/// fn alter(mut ticket: PreparedLnbStateApply) {
+///     ticket.target_state = LnbElectricalState::safe();
+/// }
+/// ```
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::PreparedLnbStateApply;
 /// fn duplicate(ticket: PreparedLnbStateApply) {

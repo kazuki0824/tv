@@ -182,7 +182,7 @@ fn live_reader_descriptor_for_frontend_entry(
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
                     format!(
-                        "DVB frontend path has no parent directory: {}",
+                        "DVB frontend path has no valid frontend index: {}",
                         entry.device_path.display()
                     ),
                 )

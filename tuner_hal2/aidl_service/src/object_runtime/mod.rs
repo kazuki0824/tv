@@ -853,14 +853,6 @@ impl<'a> AidlObjectDomainCleanupExecutor<'a> {
         )?
         .cleanup_result
     }
-
-    fn cleanup_lnb(&self, command: ObjectDomainCleanupCommand) -> Result<(), HalError> {
-        close_lnb_explicit_after_object_close_begin_use_case(self.context.runtime(), command)
-    }
-
-    fn record_lnb_drop_leak(&self, command: ObjectDomainCleanupCommand) -> Result<(), HalError> {
-        record_lnb_drop_leak_after_domain_cleanup_command(self.context.runtime(), command)
-    }
 }
 
 impl<'a> ObjectDomainCleanupExecutor for AidlObjectDomainCleanupExecutor<'a> {
@@ -872,14 +864,14 @@ impl<'a> ObjectDomainCleanupExecutor for AidlObjectDomainCleanupExecutor<'a> {
     }
 
     fn execute_lnb_cleanup(&mut self, command: ObjectDomainCleanupCommand) -> Result<(), HalError> {
-        self.cleanup_lnb(command)
+        close_lnb_explicit_after_object_close_begin_use_case(self.context.runtime(), command)
     }
 
     fn execute_lnb_drop_leak_record(
         &mut self,
         command: ObjectDomainCleanupCommand,
     ) -> Result<(), HalError> {
-        self.record_lnb_drop_leak(command)
+        record_lnb_drop_leak_after_domain_cleanup_command(self.context.runtime(), command)
     }
 }
 

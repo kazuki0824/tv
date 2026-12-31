@@ -762,7 +762,8 @@ mod tests {
     fn demux_frontend_bind_rejection_does_not_prevent_a_later_valid_bind() {
         use maleicacid_tuner_hal2_service_runtime::{
             FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, SatellitePowerTopology, ServiceBootOutcome,
+            FrontendScalarCapability, IsdbtSegmentCapability, SatellitePowerTopology,
+            ServiceBootOutcome,
         };
 
         let mut runtime = TunerServiceRuntime::new();
@@ -783,8 +784,11 @@ mod tests {
                         max_symbol_rate: 0,
                         acquire_range_hz: 0,
                     },
-                    exclusive_group_id: 7,
-                    isdbt_segment: None,
+                    exclusive_group_id: 0x1000_0007,
+                    isdbt_segment: Some(IsdbtSegmentCapability {
+                        is_segment_auto: true,
+                        is_full_segment: true,
+                    }),
                 },
             }]),
             ServiceBootOutcome::Ready
@@ -822,7 +826,8 @@ mod tests {
         use maleicacid_tuner_hal2_service_runtime::{
             FilterEventDeliverySnapshot, FilterEventDispatcher, FrontendCapabilitySnapshot,
             FrontendDemuxPacketSink, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, SatellitePowerTopology, ServiceBootOutcome,
+            FrontendScalarCapability, IsdbtSegmentCapability, SatellitePowerTopology,
+            ServiceBootOutcome,
         };
         use std::sync::{Arc, Mutex};
 
@@ -869,8 +874,11 @@ mod tests {
                         max_symbol_rate: 0,
                         acquire_range_hz: 0,
                     },
-                    exclusive_group_id: 7,
-                    isdbt_segment: None,
+                    exclusive_group_id: 0x1000_0007,
+                    isdbt_segment: Some(IsdbtSegmentCapability {
+                        is_segment_auto: true,
+                        is_full_segment: true,
+                    }),
                 },
             }]),
             ServiceBootOutcome::Ready
@@ -1092,7 +1100,8 @@ mod tests {
     fn dropped_frontend_object_releases_lease_for_reopen() {
         use maleicacid_tuner_hal2_service_runtime::{
             FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, SatellitePowerTopology, ServiceBootOutcome,
+            FrontendScalarCapability, IsdbtSegmentCapability, SatellitePowerTopology,
+            ServiceBootOutcome,
         };
 
         let mut runtime = TunerServiceRuntime::new();
@@ -1113,8 +1122,11 @@ mod tests {
                         max_symbol_rate: 0,
                         acquire_range_hz: 0,
                     },
-                    exclusive_group_id: 7,
-                    isdbt_segment: None,
+                    exclusive_group_id: 0x1000_0007,
+                    isdbt_segment: Some(IsdbtSegmentCapability {
+                        is_segment_auto: true,
+                        is_full_segment: true,
+                    }),
                 },
             }]),
             ServiceBootOutcome::Ready

@@ -1013,20 +1013,21 @@ mod tests {
                         1_000_000,
                         kind,
                         generation,
-                        move |_| FrontendWorkerCompletion {
-                            result: Err(HalError::Unsupported("worker operation failure")),
-                            terminal_diagnostic_receipt: Arc::default(),
-                            cleanup_result: if cleanup_fail {
-                                Err(HalError::Unsupported("worker cleanup failure"))
-                            } else {
-                                Ok(())
-                            },
+                        move |_| {
+                            FrontendWorkerCompletion::new(
+                                Err(HalError::Unsupported("worker operation failure")),
+                                if cleanup_fail {
+                                    Err(HalError::Unsupported("worker cleanup failure"))
+                                } else {
+                                    Ok(())
+                                },
+                            )
                         },
                         move |terminal| {
                             let acceptance =
                                 FrontendTuneScanTxn::accept_worker_terminal_from_worker(
                                     &worker_runtime,
-                                    &terminal,
+                                    terminal,
                                 )
                                 .unwrap();
                             accepted_tx.send(acceptance).unwrap();
@@ -1106,7 +1107,7 @@ mod tests {
                         FrontendWorkerCancelReason::FrontendClosing,
                     )
                 };
-                let outcome = ticket.complete();
+                let mut outcome = ticket.complete();
                 if cleanup_fail {
                     // 最初の回収票で失敗が確定したため、再発行時は同じ隔離義務を返す。
                     assert!(
@@ -1119,7 +1120,8 @@ mod tests {
                     );
                     let guard = runtime.lock().unwrap();
                     crate::frontend_worker_txn::record_reaped_frontend_operation_failure(
-                        &guard, &outcome,
+                        &guard,
+                        &mut outcome,
                     )
                     .unwrap();
                     assert_eq!(
@@ -1131,6 +1133,167 @@ mod tests {
                     );
                 } else {
                     assert_eq!(outcome, FrontendWorkerStopOutcome::NotRunning);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-px4-session")]
+    #[test]
+    fn frontend_worker_post_acceptance_cancel_poison_keeps_cleanup_and_records_once() {
+        use crate::frontend_ops::{FrontendTuneScanTxn, FrontendWorkerTerminalEventAcceptance};
+        use crate::frontend_worker_txn::{
+            record_reaped_frontend_operation_failure, FrontendWorkerCleanupDiagnosticKind,
+        };
+        use maleicacid_tuner_hal2_common::RuntimeLockKind;
+        use maleicacid_tuner_hal2_control_core::{WorkerExit, WorkerFailureDomain};
+        use maleicacid_tuner_hal2_device::{
+            FrontendWorkerCancelReason, FrontendWorkerKind, FrontendWorkerStopOutcome,
+        };
+        const ID: i32 = 1_000_000;
+
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for accepted in [false, true] {
+                for poison in [false, true] {
+                    let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                    let worker_runtime = Arc::clone(&runtime);
+                    let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+                    let generation = {
+                        let mut guard = runtime.lock().unwrap();
+                        guard.boot_from_probe_results([available(
+                            ID,
+                            FrontendBackendKind::Px4CharDevice,
+                            FrontendSystem::IsdbT,
+                            "/dev/px4video0",
+                            None,
+                        )]);
+                        let generation = guard
+                            .frontend_txn()
+                            .prepare_frontend_worker_generation(ID, kind)
+                            .unwrap();
+                        if kind == FrontendWorkerKind::Scan {
+                            guard
+                                .frontend_txn()
+                                .fence_frontend_worker_replacement_generation(ID, generation)
+                                .unwrap();
+                            guard
+                                .frontend_txn()
+                                .commit_frontend_scan_after_fence(
+                                    ID,
+                                    generation,
+                                    (
+                                        maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                                        isdbt_request(473_142_857),
+                                    ),
+                                    vec![isdbt_request(473_142_857)],
+                                )
+                                .unwrap();
+                        } else {
+                            guard
+                                .frontend_txn()
+                                .install_frontend_live_reader_descriptor_for_generation(
+                                    ID, kind, generation,
+                                )
+                                .unwrap();
+                        }
+                        start_frontend_worker_terminal_fixture(
+                            &mut guard,
+                            ID,
+                            kind,
+                            generation,
+                            |_| Ok(()),
+                            move |terminal| {
+                                if accepted {
+                                    assert_eq!(
+                                        FrontendTuneScanTxn::accept_worker_terminal_from_worker(
+                                            &worker_runtime,
+                                            terminal
+                                        )
+                                        .unwrap(),
+                                        FrontendWorkerTerminalEventAcceptance::Accepted,
+                                    );
+                                }
+                                if poison {
+                                    terminal.poison_cancel_reason_for_test();
+                                }
+                                finish_tx.send(()).unwrap();
+                            },
+                        )
+                        .unwrap();
+                        generation
+                    };
+                    finish_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    let ticket = loop {
+                        let mut guard = runtime.lock().unwrap();
+                        if !guard
+                            .frontend_txn()
+                            .is_frontend_worker_running_for_generation(ID, kind, generation)
+                        {
+                            break guard.frontend_txn().request_worker_stop_for_join(
+                                ID,
+                                kind,
+                                FrontendWorkerCancelReason::FrontendClosing,
+                            );
+                        }
+                        drop(guard);
+                        assert!(std::time::Instant::now() < deadline);
+                        std::thread::yield_now();
+                    };
+                    let mut outcome = ticket.complete();
+                    match &outcome {
+                        FrontendWorkerStopOutcome::Completed {
+                            result,
+                            cleanup_result,
+                            exit,
+                            ..
+                        } => {
+                            if poison {
+                                assert!(
+                                    matches!(result, Err(HalError::LockPoisoned(p)) if p.lock == RuntimeLockKind::FrontendCancelReason)
+                                );
+                                assert_eq!(
+                                    *exit,
+                                    WorkerExit::RuntimeFailure(
+                                        WorkerFailureDomain::Signal.runtime_failure_kind()
+                                    )
+                                );
+                                if !accepted {
+                                    assert!(
+                                        matches!(cleanup_result, Err(HalError::LockPoisoned(p)) if p.lock == RuntimeLockKind::FrontendCancelReason)
+                                    );
+                                }
+                            } else {
+                                assert_eq!(*result, Ok(()));
+                                assert_eq!(*exit, WorkerExit::Normal);
+                            }
+                            assert_eq!(cleanup_result.is_ok(), accepted || !poison);
+                        }
+                        other => panic!("実ワーカー回収結果がありません: {other:?}"),
+                    }
+                    let mut guard = runtime.lock().unwrap();
+                    assert_eq!(
+                        guard
+                            .frontend_txn()
+                            .has_frontend_cleanup_obligations(FrontendRuntimeId(ID), None),
+                        poison && !accepted
+                    );
+                    record_reaped_frontend_operation_failure(&guard, &mut outcome).unwrap();
+                    record_reaped_frontend_operation_failure(&guard, &mut outcome).unwrap();
+                    let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
+                    let terminal_diagnostics = diagnostics
+                        .records()
+                        .iter()
+                        .filter(|record| {
+                            record.kind() == FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(terminal_diagnostics.len(), usize::from(poison));
+                    if poison {
+                        assert!(
+                            matches!(terminal_diagnostics[0].public_error(), Some(HalError::LockPoisoned(p)) if p.lock == RuntimeLockKind::FrontendCancelReason)
+                        );
+                    }
                 }
             }
         }
@@ -1535,19 +1698,18 @@ mod tests {
                     }
                     cancel_seen_tx.send(()).unwrap();
                     release_rx.recv().unwrap();
-                    maleicacid_tuner_hal2_device::FrontendWorkerCompletion {
-                        terminal_diagnostic_receipt: Arc::default(),
-                        result: if fail {
+                    maleicacid_tuner_hal2_device::FrontendWorkerCompletion::new(
+                        if fail {
                             Err(HalError::Unsupported("worker operation failure"))
                         } else {
                             Ok(())
                         },
-                        cleanup_result: if cleanup_fail {
+                        if cleanup_fail {
                             Err(HalError::Unsupported("worker cleanup failure"))
                         } else {
                             Ok(())
                         },
-                    }
+                    )
                 },
             )
             .unwrap();
@@ -1612,43 +1774,67 @@ mod tests {
 
     #[test]
     fn dvb_frontend_live_reader_descriptor_uses_adapter_dvr_path() {
-        let mut runtime = TunerServiceRuntime::new();
-        runtime.boot_from_probe_results([available(
-            2_000_000,
-            FrontendBackendKind::LinuxDvb,
-            FrontendSystem::IsdbT,
-            "/dev/dvb/adapter3/frontend1",
-            None,
-        )]);
-
-        let generation = runtime
-            .frontend_txn()
-            .prepare_frontend_worker_generation(
-                2_000_000,
-                maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
-            )
-            .unwrap();
-        runtime
-            .frontend_txn()
-            .install_frontend_live_reader_descriptor_for_generation(
-                2_000_000,
-                maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
-                generation,
-            )
-            .unwrap();
-        let reader = runtime
-            .registry()
-            .frontend_runtime(FrontendRuntimeId(2_000_000))
-            .unwrap()
-            .live_reader_descriptor()
-            .unwrap();
-        match &reader.kind {
-            maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptorKind::DvbDvrDevice {
-                dvr_path,
-            } => {
-                assert_eq!(dvr_path.display(), "/dev/dvb/adapter3/dvr0");
+        const ID: i32 = 2_000_000;
+        let kind = maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune;
+        for (node, expected) in [
+            (
+                "/dev/dvb/adapter3/frontend0",
+                Some("/dev/dvb/adapter3/dvr0"),
+            ),
+            (
+                "/dev/dvb/adapter3/frontend1",
+                Some("/dev/dvb/adapter3/dvr1"),
+            ),
+            (
+                "/dev/dvb/adapter4/frontend10",
+                Some("/dev/dvb/adapter4/dvr10"),
+            ),
+            ("/dev/dvb/adapter3/frontendx", None),
+        ] {
+            let mut runtime = TunerServiceRuntime::new();
+            runtime.boot_from_probe_results([available(
+                ID,
+                FrontendBackendKind::LinuxDvb,
+                FrontendSystem::IsdbT,
+                node,
+                None,
+            )]);
+            let generation = runtime
+                .frontend_txn()
+                .prepare_frontend_worker_generation(ID, kind)
+                .unwrap();
+            let result = runtime
+                .frontend_txn()
+                .install_frontend_live_reader_descriptor_for_generation(ID, kind, generation);
+            if let Some(expected) = expected {
+                result.unwrap();
+                let reader = runtime
+                    .registry()
+                    .frontend_runtime(FrontendRuntimeId(ID))
+                    .unwrap()
+                    .live_reader_descriptor()
+                    .unwrap();
+                match &reader.kind {
+                    maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptorKind::DvbDvrDevice { dvr_path } => {
+                        assert_eq!(dvr_path.display(), expected);
+                    }
+                    other => panic!("unexpected reader kind: {other:?}"),
+                }
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(HalError::Internal {
+                        kind: maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                        ..
+                    })
+                ));
+                assert!(runtime
+                    .registry()
+                    .frontend_runtime(FrontendRuntimeId(ID))
+                    .unwrap()
+                    .live_reader_descriptor()
+                    .is_none());
             }
-            other => panic!("unexpected reader kind: {other:?}"),
         }
     }
 

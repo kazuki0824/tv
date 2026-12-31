@@ -1,10 +1,12 @@
 use crate::boot::TunerServiceRuntime;
+use crate::diagnostics::WorkerFailureCategory;
 use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCase;
 use crate::frontend_worker_txn::{
-    record_deferred_fixed_power_release_failure, start_frontend_backend_scan_session_worker,
-    start_frontend_backend_tune_worker, stop_frontend_scan_object, stop_frontend_tune_object,
-    wait_for_frontend_reaper_release, FrontendScanNotification, FrontendScanNotifier,
-    FrontendTuneNotification, FrontendTuneNotifier,
+    record_deferred_fixed_power_release_failure, record_frontend_worker_terminal_failure,
+    start_frontend_backend_scan_session_worker, start_frontend_backend_tune_worker,
+    stop_frontend_scan_object, stop_frontend_tune_object, wait_for_frontend_reaper_release,
+    FrontendScanNotification, FrontendScanNotifier, FrontendTuneNotification, FrontendTuneNotifier,
+    SharedFrontendWorkerCleanupDiagnostics,
 };
 use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::registry::{FrontendRuntimeId, LnbRuntimeId, SatellitePowerTopology};
@@ -63,17 +65,25 @@ pub(crate) enum FrontendOperationEventAcceptance {
     DiscardedStale,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct FrontendWorkerTerminalEvent {
+// 終端診断は実際の完了受付・回収結果からだけ確定する。読取り用の結果は権限を持たない。
+enum FrontendWorkerDiagnosticSource<'a, 'worker> {
+    Worker(&'a mut FrontendWorkerTerminal<'worker>),
+    Stop(&'a mut FrontendWorkerStopOutcome),
+    #[cfg(test)]
+    Test,
+}
+
+pub(crate) struct FrontendWorkerTerminalEvent<'a, 'worker> {
     frontend_id: i32,
     owner_generation: u64,
     worker_kind: FrontendWorkerKind,
     terminal_result: WorkerTerminalResult<()>,
     cleanup_succeeded: bool,
-    terminal_diagnostic_receipt: std::sync::Arc<std::sync::OnceLock<()>>,
+    diagnostic_source: FrontendWorkerDiagnosticSource<'a, 'worker>,
 }
 
-impl FrontendWorkerTerminalEvent {
+impl<'a, 'worker> FrontendWorkerTerminalEvent<'a, 'worker> {
+    #[cfg(test)]
     pub(crate) fn new(
         frontend_id: i32,
         owner_generation: u64,
@@ -87,11 +97,11 @@ impl FrontendWorkerTerminalEvent {
             worker_kind,
             terminal_result,
             cleanup_succeeded,
-            terminal_diagnostic_receipt: std::sync::Arc::default(),
+            diagnostic_source: FrontendWorkerDiagnosticSource::Test,
         }
     }
 
-    fn from_worker_completion(terminal: &FrontendWorkerTerminal<'_>) -> Self {
+    fn from_worker_completion(terminal: &'a mut FrontendWorkerTerminal<'worker>) -> Self {
         let ctx = terminal.context();
         let completion = terminal.completion();
         Self {
@@ -104,14 +114,43 @@ impl FrontendWorkerTerminalEvent {
                 Err(error) => WorkerTerminalResult::RuntimeFailure(error.clone()),
             },
             cleanup_succeeded: completion.cleanup_result.is_ok(),
-            terminal_diagnostic_receipt: std::sync::Arc::clone(
-                &completion.terminal_diagnostic_receipt,
-            ),
+            diagnostic_source: FrontendWorkerDiagnosticSource::Worker(terminal),
         }
     }
 
-    pub(crate) fn claim_terminal_diagnostic(&self) -> bool {
-        self.terminal_diagnostic_receipt.set(()).is_ok()
+    pub(crate) fn record_terminal_failure(
+        &mut self,
+        runtime: &TunerServiceRuntime,
+        failure: Option<&(WorkerFailureCategory, HalError)>,
+    ) -> Result<(), HalError> {
+        // 正常終端では診断を記録しない。後段の取消理由取得で初めて失敗した場合は
+        // 同じ票を使って回収時に記録する。
+        let Some((category, error)) = failure else {
+            return Ok(());
+        };
+        let frontend_id = self.frontend_id;
+        let owner_generation = self.owner_generation;
+        let worker_kind = self.worker_kind;
+        let record = || {
+            record_frontend_worker_terminal_failure(
+                runtime,
+                frontend_id,
+                worker_kind,
+                owner_generation,
+                *category,
+                error.clone(),
+            )
+        };
+        match &mut self.diagnostic_source {
+            FrontendWorkerDiagnosticSource::Worker(terminal) => {
+                terminal.record_terminal_diagnostic_once(record)
+            }
+            FrontendWorkerDiagnosticSource::Stop(outcome) => {
+                outcome.record_terminal_diagnostic_once(record)
+            }
+            #[cfg(test)]
+            FrontendWorkerDiagnosticSource::Test => record(),
+        }
     }
 
     pub(crate) const fn frontend_id(&self) -> i32 {
@@ -130,11 +169,11 @@ impl FrontendWorkerTerminalEvent {
         self.cleanup_succeeded && matches!(self.terminal_result, WorkerTerminalResult::Normal(()))
     }
 
-    pub(crate) fn into_terminal_result(self) -> WorkerTerminalResult<()> {
-        self.terminal_result
+    pub(crate) fn terminal_result(&self) -> &WorkerTerminalResult<()> {
+        &self.terminal_result
     }
 
-    pub(crate) fn from_stop_outcome(outcome: &FrontendWorkerStopOutcome) -> Option<Self> {
+    pub(crate) fn from_stop_outcome(outcome: &'a mut FrontendWorkerStopOutcome) -> Option<Self> {
         match outcome {
             FrontendWorkerStopOutcome::NotRunning => None,
             FrontendWorkerStopOutcome::BackendSubmitFailed {
@@ -142,37 +181,39 @@ impl FrontendWorkerTerminalEvent {
                 kind,
                 generation,
                 failure,
-            } => Some(Self::new(
-                *frontend_id,
-                *generation,
-                *kind,
-                match failure.cleanup_result() {
+            } => Some(Self {
+                frontend_id: *frontend_id,
+                owner_generation: *generation,
+                worker_kind: *kind,
+                terminal_result: match failure.cleanup_result() {
                     Ok(()) => WorkerTerminalResult::Normal(()),
                     Err(error) => WorkerTerminalResult::RuntimeFailure(error),
                 },
-                failure.cleanup_result().is_ok(),
-            )),
+                cleanup_succeeded: failure.cleanup_result().is_ok(),
+                diagnostic_source: FrontendWorkerDiagnosticSource::Stop(outcome),
+            }),
             FrontendWorkerStopOutcome::StopRequestFailed {
                 frontend_id,
                 kind,
                 generation,
                 error,
                 ..
-            } => Some(Self::new(
-                *frontend_id,
-                *generation,
-                *kind,
-                WorkerTerminalResult::RuntimeFailure(error.clone()),
-                false,
-            )),
+            } => Some(Self {
+                frontend_id: *frontend_id,
+                owner_generation: *generation,
+                worker_kind: *kind,
+                terminal_result: WorkerTerminalResult::RuntimeFailure(error.clone()),
+                cleanup_succeeded: false,
+                diagnostic_source: FrontendWorkerDiagnosticSource::Stop(outcome),
+            }),
             FrontendWorkerStopOutcome::Completed {
                 frontend_id,
                 kind,
                 generation,
                 result,
                 exit,
-                terminal_diagnostic_receipt,
                 cleanup_result,
+                ..
             } => Some(Self {
                 frontend_id: *frontend_id,
                 owner_generation: *generation,
@@ -184,7 +225,7 @@ impl FrontendWorkerTerminalEvent {
                     (_, Ok(())) => WorkerTerminalResult::Normal(()),
                 },
                 cleanup_succeeded: cleanup_result.is_ok(),
-                terminal_diagnostic_receipt: std::sync::Arc::clone(terminal_diagnostic_receipt),
+                diagnostic_source: FrontendWorkerDiagnosticSource::Stop(outcome),
             }),
         }
     }
@@ -259,9 +300,9 @@ enum FixedPowerRelease {
 }
 
 #[derive(Clone, Copy)]
-enum FixedPowerReleaseResultPolicy {
+enum FixedPowerReleaseResultPolicy<'a> {
     Owner,
-    WorkerTerminal,
+    WorkerTerminal(&'a SharedFrontendWorkerCleanupDiagnostics),
     CommittedContinuation,
     EndAcceptanceFailed,
 }
@@ -531,31 +572,36 @@ impl FrontendTuneScanTxn {
     #[cfg(test)]
     pub(crate) fn accept_worker_terminal(
         runtime: &SharedFrontendRuntime,
-        event: FrontendWorkerTerminalEvent,
+        event: FrontendWorkerTerminalEvent<'_, '_>,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
         // 実workerを生成しない既存の操作状態fixture専用。製品の終端受付からは到達しない。
         let frontend_id = FrontendRuntimeId(event.frontend_id());
-        let (acceptance, pending_release) = {
+        let (acceptance, pending_release, sink) = {
             let mut guard = TunerServiceRuntime::lock_shared(runtime.as_ref(), "test terminal")?;
-            Self::accept_worker_terminal_locked(&mut guard, event)?
+            let (acceptance, pending_release) =
+                Self::accept_worker_terminal_locked(&mut guard, event)?;
+            (
+                acceptance,
+                pending_release,
+                guard.frontend_worker_cleanup_diagnostic_sink(),
+            )
         };
         Ok(Self::finish_worker_terminal_power_release(
             runtime,
             frontend_id,
             acceptance,
             pending_release,
+            &sink,
         ))
     }
 
     pub(crate) fn accept_worker_terminal_from_worker(
         runtime: &SharedFrontendRuntime,
-        terminal: &FrontendWorkerTerminal<'_>,
+        terminal: &mut FrontendWorkerTerminal<'_>,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
-        let worker_context = terminal.context();
-        let event = FrontendWorkerTerminalEvent::from_worker_completion(terminal);
-        let frontend_id = FrontendRuntimeId(event.frontend_id());
-        let cleanup_succeeded = event.cleanup_succeeded;
-        let (acceptance, pending_release) = {
+        let frontend_id = FrontendRuntimeId(terminal.context().frontend_id());
+        let cleanup_succeeded = terminal.completion().cleanup_result.is_ok();
+        let (acceptance, pending_release, sink) = {
             let mut guard = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
                 "frontendワーカー終端受付中にservice runtimeのロックが汚染されました",
@@ -564,27 +610,33 @@ impl FrontendTuneScanTxn {
             // detached slotは既存stop/close/reaperが回収票によって終端を受理する。
             if !guard
                 .frontend_txn()
-                .owns_frontend_worker_context(worker_context)
+                .owns_frontend_worker_context(terminal.context())
             {
                 return Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale);
             }
+            let event = FrontendWorkerTerminalEvent::from_worker_completion(terminal);
             let accepted = Self::accept_worker_terminal_locked(&mut guard, event)?;
             if cleanup_succeeded && accepted.0 == FrontendWorkerTerminalEventAcceptance::Accepted {
                 terminal.accept_physical_cleanup();
             }
-            accepted
+            (
+                accepted.0,
+                accepted.1,
+                guard.frontend_worker_cleanup_diagnostic_sink(),
+            )
         };
         Ok(Self::finish_worker_terminal_power_release(
             runtime,
             frontend_id,
             acceptance,
             pending_release,
+            &sink,
         ))
     }
 
     fn accept_worker_terminal_locked(
         guard: &mut TunerServiceRuntime,
-        event: FrontendWorkerTerminalEvent,
+        event: FrontendWorkerTerminalEvent<'_, '_>,
     ) -> Result<
         (
             FrontendWorkerTerminalEventAcceptance,
@@ -615,13 +667,14 @@ impl FrontendTuneScanTxn {
         frontend_id: FrontendRuntimeId,
         acceptance: FrontendWorkerTerminalEventAcceptance,
         pending_release: Option<crate::registry::FixedPowerReleaseEvidence>,
+        sink: &SharedFrontendWorkerCleanupDiagnostics,
     ) -> FrontendWorkerTerminalEventAcceptance {
         if let Some(proof) = pending_release {
             if let Err(error) = Self::release_pending_evidence(
                 runtime,
                 frontend_id,
                 proof,
-                FixedPowerReleaseResultPolicy::WorkerTerminal,
+                FixedPowerReleaseResultPolicy::WorkerTerminal(sink),
             ) {
                 return FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(error);
             }
@@ -960,17 +1013,21 @@ impl FrontendTuneScanTxn {
         runtime: &SharedFrontendRuntime,
         frontend_id: FrontendRuntimeId,
         proof: crate::registry::FixedPowerReleaseEvidence,
-        policy: FixedPowerReleaseResultPolicy,
+        policy: FixedPowerReleaseResultPolicy<'_>,
     ) -> Result<(), HalError> {
-        let sink = TunerServiceRuntime::lock_shared(
-            runtime.as_ref(),
-            "pending fixed-power release diagnostic",
-        )?
-        .frontend_worker_cleanup_diagnostic_sink();
+        // 終端受付時に取得済みの診断先を使い、後続lock失敗も既存OFF診断へ渡す。
+        let sink = match policy {
+            FixedPowerReleaseResultPolicy::WorkerTerminal(sink) => sink.clone(),
+            _ => TunerServiceRuntime::lock_shared(
+                runtime.as_ref(),
+                "pending fixed-power release diagnostic",
+            )?
+            .frontend_worker_cleanup_diagnostic_sink(),
+        };
         let generation = proof.generation;
         let diagnose_only = match policy {
             FixedPowerReleaseResultPolicy::Owner
-            | FixedPowerReleaseResultPolicy::WorkerTerminal => proof.continuation,
+            | FixedPowerReleaseResultPolicy::WorkerTerminal(_) => proof.continuation,
             FixedPowerReleaseResultPolicy::CommittedContinuation => true,
             FixedPowerReleaseResultPolicy::EndAcceptanceFailed => false,
         };
@@ -979,8 +1036,8 @@ impl FrontendTuneScanTxn {
                 record_deferred_fixed_power_release_failure(&sink, frontend_id, generation, error);
                 Ok(())
             }
-            Err(error) if matches!(policy, FixedPowerReleaseResultPolicy::WorkerTerminal) => {
-                // 終端の操作診断票は既に受理済み。後続回収ではこのOFF失敗を記録し直さない。
+            Err(error) if matches!(policy, FixedPowerReleaseResultPolicy::WorkerTerminal(_)) => {
+                // 後続回収でOFF失敗を操作診断に重複記録しないよう、既存の給電診断へ渡す。
                 record_deferred_fixed_power_release_failure(
                     &sink,
                     frontend_id,
@@ -1566,19 +1623,19 @@ mod terminal_tests {
             ),
         ];
         for (exit, result, terminal) in cases {
-            let outcome = FrontendWorkerStopOutcome::Completed {
+            let mut outcome = FrontendWorkerStopOutcome::Completed {
                 frontend_id: 1,
                 kind: FrontendWorkerKind::Tune,
                 generation: 7,
                 exit,
                 cleanup_result: result.clone(),
                 result,
-                terminal_diagnostic_receipt: std::sync::Arc::default(),
+                terminal_diagnostic_receipt: Default::default(),
             };
-            let event = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome).unwrap();
+            let event = FrontendWorkerTerminalEvent::from_stop_outcome(&mut outcome).unwrap();
             assert_eq!(event.frontend_id(), 1);
             assert_eq!(event.owner_generation(), 7);
-            assert_eq!(event.into_terminal_result(), terminal);
+            assert_eq!(event.terminal_result(), &terminal);
         }
     }
 }
@@ -2117,20 +2174,21 @@ mod fixed_power_begin_tests {
                             id.0,
                             kind,
                             generation,
-                            move |_| FrontendWorkerCompletion {
-                                result: Err(HalError::Unsupported("worker operation failure")),
-                                cleanup_result: if cleanup_succeeded {
-                                    Ok(())
-                                } else {
-                                    Err(HalError::Unsupported("worker cleanup failure"))
-                                },
-                                terminal_diagnostic_receipt: Arc::default(),
+                            move |_| {
+                                FrontendWorkerCompletion::new(
+                                    Err(HalError::Unsupported("worker operation failure")),
+                                    if cleanup_succeeded {
+                                        Ok(())
+                                    } else {
+                                        Err(HalError::Unsupported("worker cleanup failure"))
+                                    },
+                                )
                             },
                             move |terminal| {
                                 let accepted =
                                     FrontendTuneScanTxn::accept_worker_terminal_from_worker(
                                         &worker_runtime,
-                                        &terminal,
+                                        terminal,
                                     )
                                     .unwrap();
                                 accepted_tx.send(accepted).unwrap();
@@ -2265,7 +2323,7 @@ mod fixed_power_begin_tests {
                                     .send(
                                         FrontendTuneScanTxn::accept_worker_terminal_from_worker(
                                             &terminal_target,
-                                            &terminal,
+                                            terminal,
                                         )
                                         .unwrap(),
                                     )
@@ -2316,14 +2374,13 @@ mod fixed_power_begin_tests {
                             let terminal_target = target.clone();
                             crate::tests::start_frontend_worker_terminal_fixture(
                                 &mut foreign, id.0, kind, foreign_generation,
-                                move |_| FrontendWorkerCompletion {
-                                    result: if operation_failed { Err(HalError::Unsupported("foreign terminal failure")) } else { Ok(()) },
-                                    cleanup_result: if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else { Ok(()) },
-                                    terminal_diagnostic_receipt: Arc::default(),
-                                },
+                                move |_| FrontendWorkerCompletion::new(
+if operation_failed { Err(HalError::Unsupported("foreign terminal failure")) } else { Ok(()) },
+if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else { Ok(()) },
+),
                                 move |terminal| {
                                     foreign_tx.send(FrontendTuneScanTxn::accept_worker_terminal_from_worker(
-                                        &terminal_target, &terminal).unwrap()).unwrap();
+                                        &terminal_target, terminal).unwrap()).unwrap();
                                     resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                                 },
                             ).unwrap();
@@ -2384,7 +2441,7 @@ mod fixed_power_begin_tests {
                             FrontendWorkerTerminalEventAcceptance::DiscardedStale
                         );
                         assert_unchanged();
-                        let outcome = ticket.complete();
+                        let mut outcome = ticket.complete();
                         assert!(
                             matches!(&outcome, FrontendWorkerStopOutcome::Completed {
                             frontend_id, kind: completed_kind, generation: completed_generation,
@@ -2395,7 +2452,7 @@ mod fixed_power_begin_tests {
                             "{outcome:?}"
                         );
                         let event =
-                            FrontendWorkerTerminalEvent::from_stop_outcome(&outcome).unwrap();
+                            FrontendWorkerTerminalEvent::from_stop_outcome(&mut outcome).unwrap();
                         assert_eq!(
                             FrontendWorkerTerminationUseCase::accept_worker_terminal(
                                 &mut target.lock().unwrap(),
@@ -3224,14 +3281,16 @@ mod fixed_power_begin_tests {
                 // tone/position候補も現在の需要なしから導出し、15Vを復活させない。
                 let mut guard = runtime.lock().unwrap();
                 let result = if position {
-                    guard.lnb_control_txn().prepare_satellite_position(
-                        lnb_id.0,
-                        maleicacid_tuner_hal2_domain_request::LnbSetSatellitePositionRequest {
-                            position: 0,
-                        },
-                    )
+                    guard
+                        .lnb_control_txn()
+                        .reject_unsupported_satellite_position(
+                            lnb_id.0,
+                            maleicacid_tuner_hal2_domain_request::LnbSetSatellitePositionRequest {
+                                position: 0,
+                            },
+                        )
                 } else {
-                    guard.lnb_control_txn().prepare_tone(
+                    guard.lnb_control_txn().reject_unsupported_tone(
                         lnb_id.0,
                         maleicacid_tuner_hal2_domain_request::LnbToneRequest::None,
                     )
@@ -3476,15 +3535,14 @@ mod fixed_power_begin_tests {
                 let error = HalError::Unsupported("injected old worker stop failure");
                 let old_error = error.clone();
                 start_frontend_worker_fixture(&mut runtime, frontend_id.0, kind, 0, move |_| {
-                    FrontendWorkerCompletion {
-                        result: Ok(()),
-                        cleanup_result: if cleanup_failed {
+                    FrontendWorkerCompletion::new(
+                        Ok(()),
+                        if cleanup_failed {
                             Err(old_error)
                         } else {
                             Ok(())
                         },
-                        terminal_diagnostic_receipt: std::sync::Arc::default(),
-                    }
+                    )
                 })
                 .unwrap();
                 runtime

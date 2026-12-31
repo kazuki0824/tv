@@ -6848,12 +6848,14 @@ mod frontend_root_reopen_tests {
                                 let result = if operation == 1 {
                                     service
                                         .lnb_control_txn()
-                                        .prepare_tone(10001, LnbToneRequest::None)
+                                        .reject_unsupported_tone(10001, LnbToneRequest::None)
                                 } else {
-                                    service.lnb_control_txn().prepare_satellite_position(
-                                        10001,
-                                        LnbSetSatellitePositionRequest { position: 0 },
-                                    )
+                                    service
+                                        .lnb_control_txn()
+                                        .reject_unsupported_satellite_position(
+                                            10001,
+                                            LnbSetSatellitePositionRequest { position: 0 },
+                                        )
                                 };
                                 assert!(matches!(result, Err(HalError::Unsupported(_))));
                             }
@@ -7086,14 +7088,16 @@ mod frontend_root_reopen_tests {
                         crate::tests::apply_public_voltage_for_test(&mut service, b.0, initial);
                         if let Some(position) = operation {
                             let result = if position {
-                                service.lnb_control_txn().prepare_satellite_position(
-                                    a.0,
-                                    LnbSetSatellitePositionRequest { position: 0 },
-                                )
+                                service
+                                    .lnb_control_txn()
+                                    .reject_unsupported_satellite_position(
+                                        a.0,
+                                        LnbSetSatellitePositionRequest { position: 0 },
+                                    )
                             } else {
                                 service
                                     .lnb_control_txn()
-                                    .prepare_tone(a.0, LnbToneRequest::None)
+                                    .reject_unsupported_tone(a.0, LnbToneRequest::None)
                             };
                             assert!(matches!(result, Err(HalError::Unsupported(_))));
                         }

@@ -642,7 +642,7 @@ impl FrontendBackendSession {
                     return Err(HalError::internal(
                         HalInternalKind::InvariantViolation,
                         format!(
-                            "DVB frontendとlive readerのadapterが一致しません: frontend={} dvr={}",
+                            "DVB frontendとlive readerのadapterまたは番号が一致しません: frontend={} dvr={}",
                             frontend_path.display(),
                             dvr_path.display()
                         ),
@@ -2961,6 +2961,93 @@ mod tests {
                 )
                 .unwrap()))
                 .is_ok());
+        }
+    }
+
+    #[test]
+    fn dvb_live_reader_requires_matching_frontend_index() {
+        let adapter = dvb::DvbTestAdapter::new("/dev/null");
+        let backend = FrontendBackendKind::LinuxDvb;
+        let indexes = [0, 1, 10];
+        for index in indexes {
+            let frontend = adapter
+                .frontend_path()
+                .with_file_name(format!("frontend{index}"));
+            if index != 0 {
+                std::os::unix::fs::symlink("/dev/null", &frontend).unwrap();
+            }
+            std::fs::write(
+                adapter.dvr_path().with_file_name(format!("dvr{index}")),
+                [index as u8],
+            )
+            .unwrap();
+        }
+        for active in indexes {
+            let path = FrontendDevicePath::new(
+                adapter
+                    .frontend_path()
+                    .with_file_name(format!("frontend{active}")),
+            );
+            let control = FrontendControlFd::new(backend, path.clone());
+            let session = FrontendBackendSession::open_session_for_test(
+                backend,
+                &control,
+                File::open(path.as_path()).unwrap(),
+            )
+            .unwrap();
+            for requested in indexes {
+                let descriptor = FrontendLiveReaderDescriptor::dvb_dvr_device(
+                    active,
+                    FrontendDevicePath::new(
+                        adapter.dvr_path().with_file_name(format!("dvr{requested}")),
+                    ),
+                );
+                if active == requested {
+                    let mut reader = session.open_live_reader(&descriptor).unwrap();
+                    let mut byte = [0; 1];
+                    assert_eq!(reader.read(&mut byte).unwrap(), 1);
+                    assert_eq!(byte, [active as u8]);
+                } else {
+                    assert!(matches!(
+                        session.open_live_reader(&descriptor),
+                        Err(HalError::Internal {
+                            kind: HalInternalKind::InvariantViolation,
+                            ..
+                        })
+                    ));
+                }
+            }
+        }
+        // 有効なdvr0が存在しても、不明なfrontend番号の代替にはしない。
+        for name in [
+            "frontend",
+            "frontendx",
+            "frontend-1",
+            "frontend+1",
+            "frontend4294967296",
+            "dvr0",
+        ] {
+            let path = adapter.frontend_path().with_file_name(name);
+            assert_eq!(dvb::dvr_path_for_frontend_path(&path), None);
+            let path = FrontendDevicePath::new(path);
+            let control = FrontendControlFd::new(backend, path.clone());
+            let session = FrontendBackendSession::open_session_for_test(
+                backend,
+                &control,
+                File::open("/dev/null").unwrap(),
+            )
+            .unwrap();
+            let descriptor = FrontendLiveReaderDescriptor::dvb_dvr_device(
+                0,
+                FrontendDevicePath::new(adapter.dvr_path()),
+            );
+            assert!(matches!(
+                session.open_live_reader(&descriptor),
+                Err(HalError::Internal {
+                    kind: HalInternalKind::InvariantViolation,
+                    ..
+                })
+            ));
         }
     }
 

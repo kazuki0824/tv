@@ -30,6 +30,13 @@ struct FixedPowerLease {
 ///     let _ = FixedPowerLeaseAcquisition { frontend_id: maleicacid_tuner_hal2_common::FrontendRuntimeId(2), ..ticket };
 /// }
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_lnb::FixedPowerLeaseAcquisition;
+/// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
+/// fn alter(mut ticket: FixedPowerLeaseAcquisition) {
+///     ticket.frontend_id = FrontendRuntimeId(2);
+/// }
+/// ```
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::FixedPowerLeaseAcquisition;
 /// fn require_clone<T: Clone>() {}
@@ -90,6 +97,13 @@ impl FixedPowerLeaseRetention {
 ///     let _ = FixedPowerLeaseIdentity { frontend_id: FrontendRuntimeId(2), ..identity };
 /// }
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
+/// use maleicacid_tuner_hal2_lnb::FixedPowerLeaseIdentity;
+/// fn alter(mut identity: FixedPowerLeaseIdentity) {
+///     identity.frontend_id = FrontendRuntimeId(2);
+/// }
+/// ```
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
 /// use maleicacid_tuner_hal2_lnb::LnbRailRegistry;
@@ -127,6 +141,13 @@ pub enum FixedPowerLeaseRelease {
 ///     let _ = FixedPowerBeginReservation { frontend_id: maleicacid_tuner_hal2_common::FrontendRuntimeId(2), ..ticket };
 /// }
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_lnb::FixedPowerBeginReservation;
+/// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
+/// fn alter(mut ticket: FixedPowerBeginReservation) {
+///     ticket.frontend_id = FrontendRuntimeId(2);
+/// }
+/// ```
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::FixedPowerBeginReservation;
 /// fn duplicate(reservation: FixedPowerBeginReservation) {
@@ -161,6 +182,13 @@ impl FixedPowerBeginReservation {
 /// use maleicacid_tuner_hal2_lnb::PreparedLnbDiseqcCompletion;
 /// fn forge(ticket: PreparedLnbDiseqcCompletion) {
 ///     let _ = PreparedLnbDiseqcCompletion { lnb_id: maleicacid_tuner_hal2_common::LnbRuntimeId(2), ..ticket };
+/// }
+/// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_lnb::PreparedLnbDiseqcCompletion;
+/// use maleicacid_tuner_hal2_common::LnbRuntimeId;
+/// fn alter(mut ticket: PreparedLnbDiseqcCompletion) {
+///     ticket.lnb_id = LnbRuntimeId(2);
 /// }
 /// ```
 /// ```compile_fail
@@ -877,8 +905,8 @@ impl LnbRailRegistry {
         runtime.record_unclosed_drop().map(|_| ())
     }
 
-    /// 未対応応答は実送信を開始しないため、通常の電圧適用中も公開寿命内とする。
-    pub fn validate_diseqc_lifetime(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
+    /// 公開制御の非対応判定では物理I/Oを開始しないため、通常の電圧適用中も公開寿命内とする。
+    pub fn validate_control_lifetime(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
         if !self.runtimes.get(&id).is_some_and(|runtime| {
             matches!(
                 runtime.state(),
@@ -2739,7 +2767,7 @@ mod tests {
                 FixedPowerLeaseRelease::RequiresOff(lnb)
             );
             let off = rails.prepare_fixed_power_off(lnb, frontend).unwrap();
-            assert!(rails.validate_diseqc_lifetime(lnb).is_ok());
+            assert!(rails.validate_control_lifetime(lnb).is_ok());
             assert!(rails.prepare_diseqc(lnb).is_err());
             assert!(rails.prepare_diseqc(LNB_2).is_err());
             let failure = LnbFailureKind::BackendApplyFailed;
@@ -2771,8 +2799,8 @@ mod tests {
                 rails.runtime(lnb).unwrap().state(),
                 LnbRuntimeState::RecoveringFixedPowerOff
             );
-            assert!(rails.validate_diseqc_lifetime(lnb).is_err());
-            assert!(rails.validate_diseqc_lifetime(LNB_2).is_ok());
+            assert!(rails.validate_control_lifetime(lnb).is_err());
+            assert!(rails.validate_control_lifetime(LNB_2).is_ok());
             assert!(rails.prepare_diseqc(lnb).is_err());
             assert!(rails.prepare_diseqc(LNB_2).is_err());
             assert!(rails.release_fixed_power_lease(frontend).is_err());

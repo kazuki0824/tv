@@ -694,30 +694,6 @@ impl FrontendRuntime {
         );
     }
 
-    pub fn record_backend_request_failure_after_fence(
-        &mut self,
-        generation: u64,
-        error: HalError,
-        backend_stopped: bool,
-    ) -> Result<(), HalError> {
-        if generation != self.generation || self.live_reader_descriptor.is_some() {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "backend request failure requires the matching fenced frontend generation",
-            ));
-        }
-        self.active_tune_request = None;
-        self.scan_session = None;
-        self.set_signal_state(FrontendSignalState::Unknown);
-        if backend_stopped {
-            self.last_error = Some(error);
-            self.mark_idle();
-        } else {
-            self.mark_failed(error);
-        }
-        Ok(())
-    }
-
     pub fn record_backend_activation_failure_after_commit(
         &mut self,
         generation: u64,
@@ -2899,13 +2875,18 @@ mod tests {
                     2 => runtime
                         .mark_worker_stop_pending_failure(1, HalError::Unsupported("stop"))
                         .unwrap(),
-                    3 => runtime
-                        .record_backend_request_failure_after_fence(
-                            1,
-                            HalError::Unsupported("submit"),
-                            true,
-                        )
-                        .unwrap(),
+                    3 => {
+                        runtime
+                            .begin_scan_session(1, scan_request.clone(), candidates.clone())
+                            .unwrap();
+                        runtime
+                            .record_backend_activation_failure_after_commit(
+                                1,
+                                HalError::Unsupported("submit"),
+                                true,
+                            )
+                            .unwrap();
+                    }
                     4..=7 => {
                         if end < 6 {
                             runtime
@@ -2983,6 +2964,94 @@ mod tests {
                         candidates.clone(),
                     )
                     .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn backend_activation_failure_requires_current_committed_operation() {
+        let (_, scan_request, candidates) = scan_notification_test_runtime(false, 1);
+        let error = HalError::Unsupported("submit");
+        for backend_stopped in [false, true] {
+            for with_reader in [false, true] {
+                for end in 0..5 {
+                    let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
+                    runtime.fence_for_worker_replacement(1).unwrap();
+                    let fenced = runtime.snapshot();
+                    assert!(runtime
+                        .record_backend_activation_failure_after_commit(
+                            1,
+                            error.clone(),
+                            backend_stopped,
+                        )
+                        .is_err());
+                    assert_eq!(runtime.snapshot(), fenced);
+                    if with_reader {
+                        runtime
+                            .commit_scan_after_fence(
+                                1,
+                                scan_notification_test_reader(),
+                                scan_request.clone(),
+                                candidates.clone(),
+                            )
+                            .unwrap();
+                    } else {
+                        runtime
+                            .begin_scan_session(1, scan_request.clone(), candidates.clone())
+                            .unwrap();
+                    }
+                    match end {
+                        0 => {}
+                        1 => runtime.mark_scan_session_locked_reported(1).unwrap(),
+                        2 => runtime.clear_live_reader_and_mark_closing(),
+                        3 => runtime.clear_live_reader_and_mark_idle(),
+                        4 => {
+                            runtime
+                                .record_backend_activation_failure_after_commit(
+                                    1,
+                                    error.clone(),
+                                    false,
+                                )
+                                .unwrap();
+                        }
+                        // 外側のendは0..5に限定され、0～4を全て処理済み。
+                        _ => unreachable!(),
+                    }
+                    let before = runtime.snapshot();
+                    for stale_generation in [0, 2] {
+                        assert!(runtime
+                            .record_backend_activation_failure_after_commit(
+                                stale_generation,
+                                error.clone(),
+                                backend_stopped,
+                            )
+                            .is_err());
+                        assert_eq!(runtime.snapshot(), before);
+                    }
+                    let result = runtime.record_backend_activation_failure_after_commit(
+                        1,
+                        error.clone(),
+                        backend_stopped,
+                    );
+                    if end == 0 {
+                        result.unwrap();
+                        assert_eq!(
+                            runtime.state(),
+                            if backend_stopped {
+                                FrontendRuntimeState::Idle
+                            } else {
+                                FrontendRuntimeState::Failed
+                            }
+                        );
+                        assert!(runtime.live_reader_descriptor().is_none());
+                    } else {
+                        assert!(result.is_err(), "end={end}");
+                        assert_eq!(runtime.snapshot(), before);
+                        if end == 1 {
+                            assert!(runtime.is_locked_scan_continuation(&scan_request));
+                        }
+                    }
+                }
             }
         }
     }

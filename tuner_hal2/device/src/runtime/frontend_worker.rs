@@ -44,7 +44,7 @@ pub struct FrontendWorkerKey {
     pub kind: FrontendWorkerKind,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum FrontendWorkerStartError {
     AlreadyRunning {
         frontend_id: i32,
@@ -58,7 +58,7 @@ pub enum FrontendWorkerStartError {
         generation: u64,
         exit: WorkerExit,
         error: HalError,
-        terminal_diagnostic_receipt: Arc<OnceLock<()>>,
+        terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt,
     },
     SpawnFailed {
         error: HalError,
@@ -70,27 +70,51 @@ pub enum FrontendWorkerStartError {
     },
 }
 
+// 実終端と回収票で同じ受付証跡を共有し、診断処理を経ずに変更する入口は公開しない。
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct FrontendWorkerDiagnosticReceipt(Arc<OnceLock<()>>);
+
+impl FrontendWorkerDiagnosticReceipt {
+    fn share_for_recovery(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
+    fn record_once(&self, record: impl FnOnce() -> Result<(), HalError>) -> Result<(), HalError> {
+        if self.0.set(()).is_ok() {
+            record()
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// 操作結果とは独立した物理後片付けの証跡を既存の終端結果で運ぶ。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct FrontendWorkerCompletion {
     pub result: Result<(), HalError>,
     pub cleanup_result: Result<(), HalError>,
     // 操作終端の診断受付証跡は物理回収票の再取得・複製でも共有する。
-    pub terminal_diagnostic_receipt: Arc<OnceLock<()>>,
+    terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt,
+}
+
+impl FrontendWorkerCompletion {
+    pub fn new(result: Result<(), HalError>, cleanup_result: Result<(), HalError>) -> Self {
+        Self {
+            result,
+            cleanup_result,
+            terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt::default(),
+        }
+    }
 }
 
 impl From<Result<(), HalError>> for FrontendWorkerCompletion {
     fn from(result: Result<(), HalError>) -> Self {
         // 明示的な後片付け成功の証跡がない失敗は回収未確定とする。
-        Self {
-            cleanup_result: result.clone(),
-            result,
-            terminal_diagnostic_receipt: Arc::default(),
-        }
+        Self::new(result.clone(), result)
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum FrontendWorkerStopOutcome {
     BackendSubmitFailed {
         frontend_id: i32,
@@ -113,11 +137,78 @@ pub enum FrontendWorkerStopOutcome {
         exit: WorkerExit,
         result: Result<(), HalError>,
         cleanup_result: Result<(), HalError>,
-        terminal_diagnostic_receipt: Arc<OnceLock<()>>,
+        terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt,
     },
 }
 
 impl FrontendWorkerStopOutcome {
+    // 回収不能時の既存保管値へ同じ証跡を引継ぐ。読取り側に複製権限を公開しない。
+    fn share_for_recovery(&self) -> Self {
+        match self {
+            Self::NotRunning => Self::NotRunning,
+            Self::BackendSubmitFailed {
+                frontend_id,
+                kind,
+                generation,
+                failure,
+            } => Self::BackendSubmitFailed {
+                frontend_id: *frontend_id,
+                kind: *kind,
+                generation: *generation,
+                failure: failure.clone(),
+            },
+            Self::StopRequestFailed {
+                frontend_id,
+                kind,
+                generation,
+                reason,
+                error,
+            } => Self::StopRequestFailed {
+                frontend_id: *frontend_id,
+                kind: *kind,
+                generation: *generation,
+                reason: *reason,
+                error: error.clone(),
+            },
+            Self::Completed {
+                frontend_id,
+                kind,
+                generation,
+                exit,
+                result,
+                cleanup_result,
+                terminal_diagnostic_receipt,
+            } => Self::Completed {
+                frontend_id: *frontend_id,
+                kind: *kind,
+                generation: *generation,
+                exit: *exit,
+                result: result.clone(),
+                cleanup_result: cleanup_result.clone(),
+                terminal_diagnostic_receipt: terminal_diagnostic_receipt.share_for_recovery(),
+            },
+        }
+    }
+
+    /// 回収済みの完了結果を診断処理へ接続する。結果参照に証跡の変更口を含めない。
+    pub fn record_terminal_diagnostic_once(
+        &mut self,
+        record: impl FnOnce() -> Result<(), HalError>,
+    ) -> Result<(), HalError> {
+        match self {
+            Self::Completed {
+                terminal_diagnostic_receipt,
+                result,
+                exit,
+                ..
+            } if result.is_err() || *exit == WorkerExit::PanicOrJoinFailure => {
+                terminal_diagnostic_receipt.record_once(record)
+            }
+            Self::Completed { .. } | Self::NotRunning => Ok(()),
+            _ => record(),
+        }
+    }
+
     fn backend_submit_completion(
         frontend_id: i32,
         kind: FrontendWorkerKind,
@@ -132,7 +223,7 @@ impl FrontendWorkerStopOutcome {
                 exit: WorkerExit::Normal,
                 result: Ok(()),
                 cleanup_result: Ok(()),
-                terminal_diagnostic_receipt: Arc::default(),
+                terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt::default(),
             },
             Err(failure) => Self::BackendSubmitFailed {
                 frontend_id,
@@ -265,7 +356,7 @@ impl FrontendWorkerCleanup {
         } else {
             if !matches!(self, Self::Join(join) if join.slot.quarantined_live_pump.get().is_some())
             {
-                *self = Self::Failed(outcome.clone());
+                *self = Self::Failed(outcome.share_for_recovery());
             }
             WorkerCleanupProgress::Quarantined(outcome)
         }
@@ -278,7 +369,7 @@ impl FrontendWorkerCleanup {
             }
             Self::Join(join) => join.complete(),
             Self::BackendSubmitJoin(join) => join.complete(),
-            Self::Failed(outcome) => outcome.clone(),
+            Self::Failed(outcome) => outcome.share_for_recovery(),
         };
         self.finish(outcome)
     }
@@ -290,7 +381,7 @@ impl FrontendWorkerCleanup {
             }
             Self::Join(join) => join.try_complete(),
             Self::BackendSubmitJoin(join) => join.try_complete(),
-            Self::Failed(outcome) => Some(outcome.clone()),
+            Self::Failed(outcome) => Some(outcome.share_for_recovery()),
         };
         match outcome {
             Some(outcome) => self.finish(outcome),
@@ -351,7 +442,7 @@ fn cleanup_authority_failure(
         exit,
         result: Err(error.clone()),
         cleanup_result: Err(error),
-        terminal_diagnostic_receipt: Arc::default(),
+        terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt::default(),
     }
 }
 
@@ -720,6 +811,57 @@ pub struct FrontendWorkerContext {
 ///     terminal.completion().cleanup_result = Ok(());
 /// }
 /// ```
+///
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
+/// fn skip_diagnostic(terminal: &FrontendWorkerTerminal<'_>) {
+///     terminal.completion().terminal_diagnostic_receipt.set(()).ok();
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use maleicacid_tuner_hal2_device::{FrontendWorkerCompletion, FrontendWorkerTerminal};
+/// fn clone_completion(terminal: &FrontendWorkerTerminal<'_>) {
+///     let _: FrontendWorkerCompletion = FrontendWorkerCompletion::clone(terminal.completion());
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
+/// fn skip_diagnostic_from_result(terminal: &mut FrontendWorkerTerminal<'_>) {
+///     terminal.completion().record_terminal_diagnostic_once(|| Ok(())).unwrap();
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome;
+/// fn clone_outcome(outcome: &FrontendWorkerStopOutcome) {
+///     let _: FrontendWorkerStopOutcome = FrontendWorkerStopOutcome::clone(outcome);
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// use maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome;
+/// fn mark_receipt(outcome: &FrontendWorkerStopOutcome) {
+///     if let FrontendWorkerStopOutcome::Completed { terminal_diagnostic_receipt, .. } = outcome {
+///         terminal_diagnostic_receipt.record_once(|| Ok(())).unwrap();
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0596
+/// use maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome;
+/// fn skip_diagnostic(outcome: &FrontendWorkerStopOutcome) {
+///     outcome.record_terminal_diagnostic_once(|| Ok(())).unwrap();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
+/// fn alter(terminal: &mut FrontendWorkerTerminal<'_>) {
+///     terminal.completion = Ok(()).into();
+/// }
+/// ```
 pub struct FrontendWorkerTerminal<'a> {
     context: &'a FrontendWorkerContext,
     physical_cleanup_accepted: &'a AtomicBool,
@@ -733,6 +875,20 @@ impl FrontendWorkerTerminal<'_> {
 
     pub fn completion(&self) -> &FrontendWorkerCompletion {
         &self.completion
+    }
+
+    /// 実ワーカーの終端を診断処理へ渡す受付だけが、一回限りの証跡を確定できる。
+    pub fn record_terminal_diagnostic_once(
+        &mut self,
+        record: impl FnOnce() -> Result<(), HalError>,
+    ) -> Result<(), HalError> {
+        if self.completion.result.is_err() {
+            self.completion
+                .terminal_diagnostic_receipt
+                .record_once(record)
+        } else {
+            Ok(())
+        }
     }
 
     // 終端受付は実worker結果を変更できず、失敗だけを追加できる。
@@ -752,10 +908,19 @@ impl FrontendWorkerTerminal<'_> {
                 },
             );
         }
-        self.record_fixed_power_release_failure(error);
+        self.append_terminal_failure(error);
     }
 
+    /// 固定給電OFFの失敗は既存の給電診断で記録済みのため、回収時に操作診断を重複させない。
     pub fn record_fixed_power_release_failure(&mut self, error: HalError) {
+        self.completion
+            .terminal_diagnostic_receipt
+            .0
+            .get_or_init(|| ());
+        self.append_terminal_failure(error);
+    }
+
+    fn append_terminal_failure(&mut self, error: HalError) {
         self.completion.result = Err(
             match std::mem::replace(&mut self.completion.result, Ok(())) {
                 Ok(()) => error,
@@ -766,6 +931,17 @@ impl FrontendWorkerTerminal<'_> {
                 ),
             },
         );
+    }
+
+    // ホストのservice runtime回帰で終端受付後の取消理由ロック障害を再現する。
+    #[cfg(feature = "test-px4-session")]
+    pub fn poison_cancel_reason_for_test(&self) {
+        let reason = &self.context.cancel_reason;
+        assert!(std::panic::catch_unwind(|| {
+            let _guard = reason.lock().unwrap();
+            panic!("取消理由ロックの汚染を注入");
+        })
+        .is_err());
     }
 
     /// serviceが現行終端を受理した状態ロック内でのみ呼ぶ。
@@ -1203,30 +1379,24 @@ impl FrontendWorkerRegistry {
                 completion,
             };
             finish(&mut terminal);
+            let exit = match &terminal.completion.result {
+                Ok(()) => match worker_cancel_reason.lock() {
+                    Ok(guard) => (*guard)
+                        .map(|reason| WorkerExit::StopRequested(reason.to_worker_stop_reason()))
+                        .unwrap_or(WorkerExit::Normal),
+                    Err(poison) => {
+                        // 既受理の物理回収と診断票は保ったまま、後段の障害だけを追加する。
+                        terminal.record_terminal_acceptance_failure(HalError::LockPoisoned(poison));
+                        WorkerExit::RuntimeFailure(WorkerFailureDomain::Signal.runtime_failure_kind())
+                    }
+                },
+                Err(error) => owner_failure_exit(error),
+            };
             let completion = terminal.completion;
             let result = &completion.result;
             worker_stop_phase.store(FrontendStopPhase::TerminalHandoff as u8, Ordering::Release);
             eprintln!("frontend stop phase=terminal_handoff frontend_id={frontend_id} kind={kind:?} generation={generation} result={result:?}");
-            match result {
-                Ok(()) => match worker_cancel_reason.lock() {
-                    Ok(guard) => {
-                        let exit = (*guard)
-                            .map(|reason| WorkerExit::StopRequested(reason.to_worker_stop_reason()))
-                            .unwrap_or(WorkerExit::Normal);
-                        Ok((completion, exit))
-                    }
-                    Err(poison) => Ok((
-                        Err(HalError::LockPoisoned(poison)).into(),
-                        WorkerExit::RuntimeFailure(
-                            WorkerFailureDomain::Signal.runtime_failure_kind(),
-                        ),
-                    )),
-                },
-                Err(error) => {
-                    let exit = owner_failure_exit(error);
-                    Ok((completion, exit))
-                }
-            }
+            Ok((completion, exit))
         })
         .map_err(|error| FrontendWorkerStartError::SpawnFailed { error })?;
 
@@ -1298,7 +1468,7 @@ impl FrontendWorkerRegistry {
                             )
                         });
                     let terminal_diagnostic_receipt =
-                        Arc::clone(&completion.terminal_diagnostic_receipt);
+                        completion.terminal_diagnostic_receipt.share_for_recovery();
                     slot.pending_completed = Some((completion, exit));
                     return Err(FrontendWorkerStartError::CompletedFailurePending {
                         frontend_id,
@@ -1504,7 +1674,16 @@ impl FrontendWorkerRegistry {
             completion.cleanup_result.is_err() || slot.quarantined_live_pump.get().is_some();
         let mut slot = self.slots.remove(&key)?;
         if retained {
-            slot.pending_completed = Some((completion.clone(), exit));
+            slot.pending_completed = Some((
+                FrontendWorkerCompletion {
+                    result: completion.result.clone(),
+                    cleanup_result: completion.cleanup_result.clone(),
+                    terminal_diagnostic_receipt: completion
+                        .terminal_diagnostic_receipt
+                        .share_for_recovery(),
+                },
+                exit,
+            ));
             let owner = WorkerRuntime::retain_cleanup(FrontendWorkerCleanup::Join(
                 FrontendWorkerDetachedJoin {
                     frontend_id,
@@ -1625,7 +1804,7 @@ mod tests {
                     FrontendWorkerCompletion {
                         result: Err(error),
                         cleanup_result: Ok(()),
-                        terminal_diagnostic_receipt: Arc::default(),
+                        terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt::default(),
                     }
                 })
                 .unwrap();
@@ -2316,8 +2495,8 @@ mod tests {
                     } else {
                         Err(primary.clone())
                     });
-                    let receipt = original.terminal_diagnostic_receipt.clone();
-                    let worker_receipt = receipt.clone();
+                    let receipt = original.terminal_diagnostic_receipt.share_for_recovery();
+                    let worker_receipt = receipt.share_for_recovery();
                     let acceptance_error_in_worker = acceptance_error.clone();
                     let off_error_in_worker = off_error.clone();
                     let (finished_tx, finished_rx) = mpsc::channel();
@@ -2352,8 +2531,8 @@ mod tests {
                                     terminal.accept_physical_cleanup();
                                 }
                                 assert!(Arc::ptr_eq(
-                                    &worker_receipt,
-                                    &terminal.completion().terminal_diagnostic_receipt
+                                    &worker_receipt.0,
+                                    &terminal.completion().terminal_diagnostic_receipt.0
                                 ));
                                 finished_tx.send(()).unwrap();
                                 resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2382,7 +2561,7 @@ mod tests {
                     else {
                         panic!("worker must return actual completed result");
                     };
-                    assert!(Arc::ptr_eq(&receipt, &terminal_diagnostic_receipt));
+                    assert!(Arc::ptr_eq(&receipt.0, &terminal_diagnostic_receipt.0));
                     assert_eq!(cleanup_result.is_ok(), expected_cleanup);
                     assert_eq!(
                         result.is_ok(),
@@ -2683,7 +2862,7 @@ mod tests {
                 generation: 12,
                 exit,
                 error: error.clone(),
-                terminal_diagnostic_receipt: Arc::default(),
+                terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt::default(),
             })
         );
         assert_eq!(
@@ -2695,7 +2874,7 @@ mod tests {
                 exit,
                 result: Err(error.clone()),
                 cleanup_result: Err(error),
-                terminal_diagnostic_receipt: Arc::default(),
+                terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt::default(),
             })
         );
     }

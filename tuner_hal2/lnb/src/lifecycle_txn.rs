@@ -50,6 +50,12 @@ pub struct LnbLifecycleOutcome {
 ///     let _ = PreparedLnbClose { logical_close: true, ..ticket };
 /// }
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_lnb::PreparedLnbClose;
+/// fn alter(mut ticket: PreparedLnbClose) {
+///     ticket.logical_close = true;
+/// }
+/// ```
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::PreparedLnbClose;
 /// fn duplicate(ticket: PreparedLnbClose) {

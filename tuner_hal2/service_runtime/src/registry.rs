@@ -1251,11 +1251,11 @@ impl RuntimeRegistry {
         self.lnb_registry.rails.record_drop_leak(id)
     }
 
-    pub(crate) fn validate_lnb_diseqc_lifetime(
+    pub(crate) fn validate_lnb_control_lifetime(
         &self,
         id: LnbRuntimeId,
     ) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry.rails.validate_diseqc_lifetime(id)
+        self.lnb_registry.rails.validate_control_lifetime(id)
     }
 
     pub(crate) fn lnb_physical_key(&self, id: LnbRuntimeId) -> Option<&LnbPhysicalRailKey> {

@@ -8,8 +8,7 @@ use crate::frontend_ops::{
     FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance, SharedFrontendRuntime,
 };
 use crate::frontend_worker_txn::{
-    cleanup_frontend_object_after_close_begin, record_frontend_worker_terminal_failure,
-    FrontendCloseCleanupReport,
+    cleanup_frontend_object_after_close_begin, FrontendCloseCleanupReport,
 };
 use crate::worker_failure_classifier::WorkerFailureClassifier;
 use crate::ObjectDomainCleanupCommand;
@@ -21,7 +20,7 @@ pub struct FrontendWorkerTerminationUseCase;
 impl FrontendWorkerTerminationUseCase {
     pub(crate) fn accept_worker_terminal(
         runtime: &mut TunerServiceRuntime,
-        event: FrontendWorkerTerminalEvent,
+        mut event: FrontendWorkerTerminalEvent<'_, '_>,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
         let snapshot = runtime
             .query()
@@ -30,31 +29,18 @@ impl FrontendWorkerTerminationUseCase {
             return Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale);
         }
 
-        let record_terminal = event.claim_terminal_diagnostic();
-
         let frontend_id = event.frontend_id();
         let owner_generation = event.owner_generation();
         let worker_kind = event.worker_kind();
         let completed_normally = event.completed_normally();
         let terminal_failure = WorkerFailureClassifier::classify_terminal(
-            event.into_terminal_result(),
+            event.terminal_result().clone(),
             "frontend worker panicked or could not be joined",
         )
         .into_failure();
 
-        if record_terminal {
-            if let Some((category, error)) = terminal_failure.as_ref() {
-                // 診断store失敗はcounterへ残るが、正本state受理やcleanup資源寿命へ昇格させない。
-                let _diagnostic_result = record_frontend_worker_terminal_failure(
-                    runtime,
-                    frontend_id,
-                    worker_kind,
-                    owner_generation,
-                    *category,
-                    error.clone(),
-                );
-            }
-        }
+        // 記録失敗の診断はcounterへ残るが、正本state受理やcleanup資源寿命へ昇格させない。
+        let _diagnostic_result = event.record_terminal_failure(runtime, terminal_failure.as_ref());
 
         // 診断を先に受け取った経路があっても、現行操作の状態更新を省かない。
         // 状態更新の一回性は従来どおり現在世代とTuning/Scanningの判定で保つ。

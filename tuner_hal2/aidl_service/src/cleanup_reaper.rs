@@ -2267,8 +2267,8 @@ mod tests {
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, finish_object_close_use_case, FrontendCapabilitySnapshot,
             FrontendProbeOutcome, FrontendRuntimeId, FrontendScalarCapability,
-            ObjectCloseCleanupFailure, SatellitePowerTopology, ServiceBootOutcome,
-            TunerServiceRuntime,
+            IsdbtSegmentCapability, ObjectCloseCleanupFailure, SatellitePowerTopology,
+            ServiceBootOutcome, TunerServiceRuntime,
         };
         use std::sync::Mutex;
 
@@ -2291,8 +2291,11 @@ mod tests {
                         max_symbol_rate: 0,
                         acquire_range_hz: 0,
                     },
-                    exclusive_group_id: 7,
-                    isdbt_segment: None,
+                    exclusive_group_id: 0x1000_0007,
+                    isdbt_segment: Some(IsdbtSegmentCapability {
+                        is_segment_auto: true,
+                        is_full_segment: true,
+                    }),
                 },
             }]),
             ServiceBootOutcome::Ready

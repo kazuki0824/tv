@@ -1,5 +1,6 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
+#[cfg(test)]
 use crate::boot::lnb_txn::lnb_control_txn::{LnbControlTxn, PreparedLnbControlTxn};
 use crate::object_domain_cleanup::ObjectDomainCleanupCommand;
 use crate::object_lifecycle::{
@@ -47,7 +48,8 @@ impl TunerServiceRuntime {
 
     #[cfg(test)]
     fn apply_lnb_tone(&mut self, lnb_id: i32, request: LnbToneRequest) -> Result<(), HalError> {
-        self.execute_lnb_control_for_test(lnb_id, |txn| txn.prepare_tone(lnb_id, request))
+        self.lnb_control_txn()
+            .reject_unsupported_tone(lnb_id, request)
     }
 
     #[cfg(test)]
@@ -56,9 +58,8 @@ impl TunerServiceRuntime {
         lnb_id: i32,
         request: LnbSetSatellitePositionRequest,
     ) -> Result<(), HalError> {
-        self.execute_lnb_control_for_test(lnb_id, |txn| {
-            txn.prepare_satellite_position(lnb_id, request)
-        })
+        self.lnb_control_txn()
+            .reject_unsupported_satellite_position(lnb_id, request)
     }
 
     fn send_lnb_diseqc(&self, lnb_id: i32, payload: &[u8]) -> Result<(), HalError> {
@@ -67,7 +68,7 @@ impl TunerServiceRuntime {
             return Err(crate::boot::lnb_txn::missing_lnb_error());
         }
         self.registry()
-            .validate_lnb_diseqc_lifetime(lnb_key)
+            .validate_lnb_control_lifetime(lnb_key)
             .map_err(crate::boot::lnb_txn::map_lnb_failure)?;
         if payload.is_empty() {
             return Err(HalError::invalid_argument(
@@ -129,36 +130,34 @@ fn lock_shared_lnb_runtime(
     )
 }
 
-fn live_lnb_io_authority(
-    runtime: &SharedLnbRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-) -> Result<(i32, LnbPhysicalIoAuthority), HalError> {
-    let guard = lock_shared_lnb_runtime(runtime)?;
-    let lnb_id =
-        guard.public_runtime_id_for_object_method(object_id, generation, AidlObjectKind::Lnb)?;
-    let authority = guard
-        .registry()
-        .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
-        .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
-    Ok((lnb_id, authority))
-}
-
-fn execute_lnb_control_object_use_case<F>(
+pub fn apply_lnb_voltage_object_use_case(
     runtime: SharedLnbRuntime,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
+    request: LnbVoltageRequest,
     dispatch: ObjectMethodExecutionToken,
-    prepare: F,
-) -> Result<(), HalError>
-where
-    F: FnOnce(&mut LnbControlTxn<'_>, i32) -> Result<PreparedLnbControlTxn, HalError>,
-{
-    let (lnb_id, authority) = live_lnb_io_authority(&runtime, object_id, generation)?;
+) -> Result<(), HalError> {
+    let (lnb_id, authority) = {
+        let mut guard = lock_shared_lnb_runtime(&runtime)?;
+        dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
+        let lnb_id = guard.public_runtime_id_for_object_method(
+            object_id,
+            generation,
+            AidlObjectKind::Lnb,
+        )?;
+        // 物理I/O不要の未対応値は、別endpointの操作完了を待たず拒否する。
+        guard
+            .lnb_control_txn()
+            .validate_public_voltage(lnb_id, request)?;
+        let authority = guard
+            .registry()
+            .lnb_physical_io_authority(LnbRuntimeId(lnb_id))
+            .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
+        (lnb_id, authority)
+    };
     authority.execute(|permit| {
         let prepared = {
             let mut guard = lock_shared_lnb_runtime(&runtime)?;
-            dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
             let current_lnb_id = guard.public_runtime_id_for_object_method(
                 object_id,
                 generation,
@@ -170,25 +169,13 @@ where
                     "LNB object changed physical endpoint before I/O preparation",
                 ));
             }
-            prepare(&mut guard.lnb_control_txn(), lnb_id)?
+            guard.lnb_control_txn().prepare_voltage(lnb_id, request)?
         };
         let completed = prepared.execute(&permit);
         lock_shared_lnb_runtime(&runtime)?
             .lnb_control_txn()
             .finish(completed)
             .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
-    })
-}
-
-pub fn apply_lnb_voltage_object_use_case(
-    runtime: SharedLnbRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    request: LnbVoltageRequest,
-    dispatch: ObjectMethodExecutionToken,
-) -> Result<(), HalError> {
-    execute_lnb_control_object_use_case(runtime, object_id, generation, dispatch, |txn, lnb_id| {
-        txn.prepare_voltage(lnb_id, request)
     })
 }
 
@@ -199,9 +186,13 @@ pub fn apply_lnb_tone_object_use_case(
     request: LnbToneRequest,
     dispatch: ObjectMethodExecutionToken,
 ) -> Result<(), HalError> {
-    execute_lnb_control_object_use_case(runtime, object_id, generation, dispatch, |txn, lnb_id| {
-        txn.prepare_tone(lnb_id, request)
-    })
+    let mut guard = lock_shared_lnb_runtime(&runtime)?;
+    dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
+    let lnb_id =
+        guard.public_runtime_id_for_object_method(object_id, generation, AidlObjectKind::Lnb)?;
+    guard
+        .lnb_control_txn()
+        .reject_unsupported_tone(lnb_id, request)
 }
 
 pub fn apply_lnb_satellite_position_object_use_case(
@@ -211,9 +202,13 @@ pub fn apply_lnb_satellite_position_object_use_case(
     request: LnbSetSatellitePositionRequest,
     dispatch: ObjectMethodExecutionToken,
 ) -> Result<(), HalError> {
-    execute_lnb_control_object_use_case(runtime, object_id, generation, dispatch, |txn, lnb_id| {
-        txn.prepare_satellite_position(lnb_id, request)
-    })
+    let mut guard = lock_shared_lnb_runtime(&runtime)?;
+    dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
+    let lnb_id =
+        guard.public_runtime_id_for_object_method(object_id, generation, AidlObjectKind::Lnb)?;
+    guard
+        .lnb_control_txn()
+        .reject_unsupported_satellite_position(lnb_id, request)
 }
 
 pub fn send_lnb_diseqc_object_use_case(
@@ -528,9 +523,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     #[test]
-    fn unsupported_diseqc_does_not_wait_for_physical_gate() {
+    fn unsupported_lnb_controls_do_not_wait_for_physical_gate() {
         use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
-        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, AidlObjectKind};
+        use maleicacid_tuner_hal2_domain_request::{
+            AidlMethodCall, AidlObjectKind, LnbSetSatellitePositionRequest, LnbToneRequest,
+        };
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason};
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
@@ -546,17 +543,23 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
         let id = LnbRuntimeId(10001);
         let frontend = FrontendRuntimeId(1);
-        let unsupported = HalError::Unsupported("DiSEqC is unavailable for this LNB profile");
-        for profile in [
+
+        for (profile, holder) in [
             LnbRegistryProfile::EarthPt1FixedLnb,
             LnbRegistryProfile::Px4Device15VOnly,
             LnbRegistryProfile::NoPower,
-        ] {
-            let mut service = runtime_with_lnb(profile);
+        ]
+        .into_iter()
+        .flat_map(|profile| [10001, 10002, 10003].map(|holder| (profile, holder)))
+        {
+            let mut service = distinct_nodes_on_shared_rail(profile);
             let object = crate::tests::open_lnb(&mut service, id.0);
             let object_id = object.object_id();
             let generation = object.generation();
-            let authority = service.registry().lnb_physical_io_authority(id).unwrap();
+            let authority = service
+                .registry()
+                .lnb_physical_io_authority(LnbRuntimeId(holder))
+                .unwrap();
             let runtime = Arc::new(Mutex::new(service));
             for phase in [
                 Phase::Open,
@@ -669,30 +672,61 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             };
                             assert_eq!(before.0, expected_state, "{profile:?}/{phase:?}");
                             let worker = scope.spawn(move || {
-                                let errors = [0, 2, 65].map(|size| {
+                                let mut requests = vec![
+                                    AidlMethodCall::LnbSendDiseqc(vec![]),
+                                    AidlMethodCall::LnbSendDiseqc(vec![0; 2]),
+                                    AidlMethodCall::LnbSendDiseqc(vec![0; 65]),
+                                    AidlMethodCall::LnbSetTone(LnbToneRequest::None),
+                                    AidlMethodCall::LnbSetTone(LnbToneRequest::Continuous),
+                                    AidlMethodCall::LnbSetSatellitePosition(
+                                        LnbSetSatellitePositionRequest { position: 0 },
+                                    ),
+                                    AidlMethodCall::LnbSetSatellitePosition(
+                                        LnbSetSatellitePositionRequest { position: 1 },
+                                    ),
+                                ];
+                                if profile != LnbRegistryProfile::EarthPt1FixedLnb {
+                                    requests.push(AidlMethodCall::LnbSetVoltage(
+                                        LnbVoltageRequest::Voltage11V,
+                                    ));
+                                }
+                                if profile == LnbRegistryProfile::NoPower {
+                                    requests.push(AidlMethodCall::LnbSetVoltage(
+                                        LnbVoltageRequest::Voltage15V,
+                                    ));
+                                }
+                                let errors = requests.into_iter().map(|method| {
                                     let result = ObjectMethodUseCase::execute_shared_after_live(
                                         &check_runtime,
                                         object_id,
                                         generation,
                                         AidlObjectKind::Lnb,
-                                        || {
-                                            let payload = vec![0; size];
-                                            Ok::<_, HalError>((
-                                                AidlMethodCall::LnbSendDiseqc(payload.clone()),
-                                                payload,
-                                            ))
-                                        },
-                                        |runtime, dispatch, payload| {
-                                            crate::lnb_ops::send_lnb_diseqc_object_use_case(
-                                                runtime, object_id, generation, payload, dispatch,
-                                            )
+                                        || Ok::<_, HalError>((method.clone(), method)),
+                                        |runtime, dispatch, method| match method {
+                                            AidlMethodCall::LnbSendDiseqc(payload) =>
+                                                crate::lnb_ops::send_lnb_diseqc_object_use_case(
+                                                    runtime, object_id, generation, payload, dispatch,
+                                                ),
+                                            AidlMethodCall::LnbSetTone(request) =>
+                                                crate::lnb_ops::apply_lnb_tone_object_use_case(
+                                                    runtime, object_id, generation, request, dispatch,
+                                                ),
+                                            AidlMethodCall::LnbSetSatellitePosition(request) =>
+                                                crate::lnb_ops::apply_lnb_satellite_position_object_use_case(
+                                                    runtime, object_id, generation, request, dispatch,
+                                                ),
+                                            AidlMethodCall::LnbSetVoltage(request) =>
+                                                crate::lnb_ops::apply_lnb_voltage_object_use_case(
+                                                    runtime, object_id, generation, request, dispatch,
+                                                ),
+                                            other => panic!("試験対象外の公開操作: {other:?}"),
                                         },
                                     );
                                     match result {
                                         Err(ObjectMethodUseCaseBuildError::Runtime(error)) => error,
-                                        other => panic!("予期しないDiSEqC応答: {other:?}"),
+                                        other => panic!("予期しないLNB応答: {other:?}"),
                                     }
-                                });
+                                }).collect::<Vec<_>>();
                                 done.send(errors).unwrap();
                             });
                             // 完了通知を待つ間は状態ロックを持たない。
@@ -724,14 +758,133 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 });
                 if matches!(phase, Phase::Open | Phase::Applying) {
                     assert!(matches!(results[0], HalError::InvalidArgument { .. }));
-                    assert_eq!(results[1], unsupported);
-                    assert_eq!(results[2], unsupported);
+                    for error in &results[1..3] {
+                        assert_eq!(
+                            *error,
+                            HalError::Unsupported("DiSEqC is unavailable for this LNB profile")
+                        );
+                    }
+                    for error in &results[3..5] {
+                        assert_eq!(
+                            *error,
+                            HalError::Unsupported("LNB tone is unavailable for this fixed profile")
+                        );
+                    }
+                    for error in &results[5..7] {
+                        assert_eq!(
+                            *error,
+                            HalError::Unsupported(
+                                "LNB satellite position is unavailable for this fixed profile"
+                            )
+                        );
+                    }
+                    for error in &results[7..] {
+                        assert_eq!(
+                            *error,
+                            HalError::Unsupported(
+                                "LNB voltage is unavailable for this fixed profile"
+                            )
+                        );
+                    }
                 } else {
                     assert!(results
                         .iter()
                         .all(|error| matches!(error, HalError::InvalidState { .. })));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn supported_lnb_voltage_waits_and_revalidates_after_peer_gate() {
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, AidlObjectKind};
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason};
+        use std::sync::{mpsc, Arc, Mutex};
+        use std::time::Duration;
+
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            let mut service = distinct_nodes_on_shared_rail(profile);
+            let id = LnbRuntimeId(10001);
+            let peer = LnbRuntimeId(10002);
+            let object = crate::tests::open_lnb(&mut service, id.0);
+            let object_id = object.object_id();
+            let generation = object.generation();
+            let authority = service.registry().lnb_physical_io_authority(peer).unwrap();
+            let runtime = Arc::new(Mutex::new(service));
+            let request = LnbVoltageRequest::Voltage15V;
+            let (started, entering) = mpsc::channel();
+            let (done, completed) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let worker = authority
+                    .execute(|_| {
+                        let check_runtime = Arc::clone(&runtime);
+                        let worker = scope.spawn(move || {
+                            let result = ObjectMethodUseCase::execute_shared_after_live(
+                                &check_runtime,
+                                object_id,
+                                generation,
+                                AidlObjectKind::Lnb,
+                                || {
+                                    Ok::<_, HalError>((
+                                        AidlMethodCall::LnbSetVoltage(request),
+                                        request,
+                                    ))
+                                },
+                                |runtime, dispatch, request| {
+                                    started.send(()).unwrap();
+                                    crate::lnb_ops::apply_lnb_voltage_object_use_case(
+                                        runtime, object_id, generation, request, dispatch,
+                                    )
+                                },
+                            );
+                            done.send(result).unwrap();
+                        });
+                        entering.recv_timeout(Duration::from_secs(2)).unwrap();
+                        let early = completed.recv_timeout(Duration::from_millis(100));
+                        let mut service = runtime.lock().unwrap();
+                        // 同じレールのI/O権限を保持している間に対象endpointの物理closeを確定する。
+                        // gate解放後の実適用は旧の公開寿命を使ってはならない。
+                        let close = service
+                            .lnb_mutation_context()
+                            .prepare_lnb_lifecycle_close(id, LnbLifecycleReason::PublicClose)
+                            .unwrap();
+                        service
+                            .lnb_mutation_context()
+                            .finish_lnb_lifecycle_close(
+                                close.complete_for_test(LnbBackendApplyOutcome::Applied),
+                            )
+                            .unwrap();
+                        Ok((
+                            worker,
+                            early,
+                            service.registry().lnb_runtime(id).unwrap().generation(),
+                        ))
+                    })
+                    .unwrap();
+                let result = if let Ok(result) = worker.1 {
+                    // 不正にgateを迂回した場合もロックを解放してからスレッドを回収する。
+                    worker.0.join().unwrap();
+                    panic!("対応電圧はgate解放前に返ってはいけない: {result:?}");
+                } else {
+                    worker.0.join().unwrap();
+                    completed.recv_timeout(Duration::from_secs(2)).unwrap()
+                };
+                assert!(matches!(
+                    result,
+                    Err(ObjectMethodUseCaseBuildError::Runtime(
+                        HalError::InvalidState { .. }
+                    ))
+                ));
+                let service = runtime.lock().unwrap();
+                let lnb = service.registry().lnb_runtime(id).unwrap();
+                assert_eq!(lnb.state(), LnbRuntimeState::Closed);
+                assert_eq!(lnb.generation(), worker.2);
+                assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
+            });
         }
     }
 
@@ -2736,7 +2889,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             let acceptance =
                                 FrontendTuneScanTxn::accept_worker_terminal_from_worker(
                                     &worker_runtime,
-                                    &terminal,
+                                    terminal,
                                 )
                                 .unwrap();
                             let (accepted, waiting) = completed.unwrap();
@@ -3712,14 +3865,16 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .unwrap();
             for position in [false, true] {
                 let result = if position {
-                    guard.lnb_control_txn().prepare_satellite_position(
-                        first_id,
-                        maleicacid_tuner_hal2_domain_request::LnbSetSatellitePositionRequest {
-                            position: 0,
-                        },
-                    )
+                    guard
+                        .lnb_control_txn()
+                        .reject_unsupported_satellite_position(
+                            first_id,
+                            maleicacid_tuner_hal2_domain_request::LnbSetSatellitePositionRequest {
+                                position: 0,
+                            },
+                        )
                 } else {
-                    guard.lnb_control_txn().prepare_tone(
+                    guard.lnb_control_txn().reject_unsupported_tone(
                         first_id,
                         maleicacid_tuner_hal2_domain_request::LnbToneRequest::None,
                     )

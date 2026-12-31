@@ -407,6 +407,12 @@ pub fn device_path_has_valid_bytes(path: &Path) -> bool {
 /// use maleicacid_tuner_hal2_common::{FrontendBackendKind, LnbPhysicalRailKey};
 /// let _ = LnbPhysicalRailKey { backend: FrontendBackendKind::LinuxDvb, physical_device_identity: std::path::PathBuf::new() };
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_common::LnbPhysicalRailKey;
+/// fn alter(mut key: LnbPhysicalRailKey) {
+///     key.physical_device_identity = std::path::PathBuf::new();
+/// }
+/// ```
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct LnbPhysicalRailKey {
     backend: FrontendBackendKind,

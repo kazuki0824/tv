@@ -9,10 +9,18 @@ pub use tune_mapping::{
     DvbTunePropertyPairs, DvbTuneRequest,
 };
 
-/// 選局nodeと同じDVB adapter内のDVR nodeを導出する。
+/// 選局nodeと同じDVB adapter・frontend番号に対応するDVR nodeを導出する。
 pub fn dvr_path_for_frontend_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
     let parent = path.parent()?;
-    Some(parent.join("dvr0"))
+    let index = path.file_name()?.to_str()?.strip_prefix("frontend")?;
+    if parent.as_os_str().is_empty()
+        || index.is_empty()
+        || !index.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let index = index.parse::<u32>().ok()?;
+    Some(parent.join(format!("dvr{index}")))
 }
 
 // ホスト回帰で実際のreader openと別adapterのidentityを検査するための試験fixture。

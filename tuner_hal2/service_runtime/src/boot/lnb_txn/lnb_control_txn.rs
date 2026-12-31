@@ -120,11 +120,11 @@ impl LnbControlTxn<'_> {
         request: LnbVoltageRequest,
         public_voltage: bool,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        let entry = self
+        let profile = self
             .runtime
             .registry()
             .lnb(lnb_key)
-            .cloned()
+            .map(|entry| entry.profile)
             .ok_or_else(missing_lnb_error)?;
         let mut candidate = self
             .runtime
@@ -132,13 +132,13 @@ impl LnbControlTxn<'_> {
             .lnb_runtime(lnb_key)
             .map(|runtime| runtime.registry_state())
             .ok_or_else(missing_lnb_error)?;
-        candidate.voltage = validate_voltage_for_profile(entry.profile, request)?;
+        candidate.voltage = validate_voltage_for_profile(profile, request)?;
         // 公開0Vが受理される場合は最後の物理OFFとなる。既に論理解放された
         // peerのreaderも給電を失うため、close/固定給電OFFと同様に回収を待つ。
         // 固定需要がある場合は既存のレール契約で拒否されるため、FD寿命の照会は不要。
         if public_voltage
             && candidate.voltage == maleicacid_tuner_hal2_lnb::LnbVoltage::None
-            && entry.profile != crate::registry::LnbRegistryProfile::NoPower
+            && profile != crate::registry::LnbRegistryProfile::NoPower
             && !self.runtime.registry().lnb_has_fixed_power_demand(lnb_key)
             && self
                 .runtime
@@ -191,21 +191,47 @@ impl LnbControlTxn<'_> {
         )
     }
 
-    pub(crate) fn prepare_tone(
-        &mut self,
-        _lnb_id: i32,
+    pub(crate) fn validate_public_voltage(
+        &self,
+        lnb_id: i32,
+        request: LnbVoltageRequest,
+    ) -> Result<(), HalError> {
+        let lnb_id = LnbRuntimeId(lnb_id);
+        self.runtime
+            .registry()
+            .validate_lnb_control_lifetime(lnb_id)
+            .map_err(map_lnb_failure)?;
+        let entry = self
+            .runtime
+            .registry()
+            .lnb(lnb_id)
+            .ok_or_else(missing_lnb_error)?;
+        validate_voltage_for_profile(entry.profile, request).map(|_| ())
+    }
+
+    pub(crate) fn reject_unsupported_tone(
+        &self,
+        lnb_id: i32,
         _request: LnbToneRequest,
-    ) -> Result<PreparedLnbControlTxn, HalError> {
+    ) -> Result<(), HalError> {
+        self.runtime
+            .registry()
+            .validate_lnb_control_lifetime(LnbRuntimeId(lnb_id))
+            .map_err(map_lnb_failure)?;
         Err(HalError::Unsupported(
             "LNB tone is unavailable for this fixed profile",
         ))
     }
 
-    pub(crate) fn prepare_satellite_position(
-        &mut self,
-        _lnb_id: i32,
+    pub(crate) fn reject_unsupported_satellite_position(
+        &self,
+        lnb_id: i32,
         _request: LnbSetSatellitePositionRequest,
-    ) -> Result<PreparedLnbControlTxn, HalError> {
+    ) -> Result<(), HalError> {
+        self.runtime
+            .registry()
+            .validate_lnb_control_lifetime(LnbRuntimeId(lnb_id))
+            .map_err(map_lnb_failure)?;
         Err(HalError::Unsupported(
             "LNB satellite position is unavailable for this fixed profile",
         ))
