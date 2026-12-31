@@ -7963,9 +7963,14 @@ mod scan_contract_tests {
     #[cfg(feature = "test-playback-fmq")]
     fn rollback_batch_test_runtime(
         frontend_id: i32,
-    ) -> (SharedRuntime, Vec<crate::registry::DemuxRuntimeId>) {
+    ) -> (
+        SharedRuntime,
+        Vec<crate::registry::DemuxRuntimeId>,
+        crate::dvb_test_adapter::DvbTestAdapter,
+    ) {
+        let adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        open_stop_kind_test_frontend(&runtime, frontend_id);
+        open_stop_kind_test_frontend(&runtime, frontend_id, &adapter);
         let ids = {
             let mut service = runtime.lock().unwrap();
             for _ in 0..2 {
@@ -7984,7 +7989,7 @@ mod scan_contract_tests {
             }
             ids
         };
-        (runtime, ids)
+        (runtime, ids, adapter)
     }
 
     #[cfg(feature = "test-playback-fmq")]
@@ -8045,7 +8050,7 @@ mod scan_contract_tests {
     fn prepare_bound_demux_rollback_discards_partial_batch_on_actual_gate_failure() {
         let frontend_id = 1_000_014;
         for failure in [Some(0), Some(1), Some(2), None] {
-            let (runtime, ids) = rollback_batch_test_runtime(frontend_id);
+            let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
             let mut service = runtime.lock().unwrap();
             if let Some(failure) = failure {
                 service
@@ -8088,7 +8093,7 @@ mod scan_contract_tests {
         let frontend_id = 1_000_014;
         for restore in [false, true] {
             for failure in [Some(0), Some(1), Some(2), None] {
-                let (runtime, ids) = rollback_batch_test_runtime(frontend_id);
+                let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
                 let mut service = runtime.lock().unwrap();
                 let tokens = service
                     .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
@@ -8168,7 +8173,7 @@ mod scan_contract_tests {
         let frontend_id = 1_000_014;
         for restore in [false, true] {
             for replaced in 0..3 {
-                let (runtime, ids) = rollback_batch_test_runtime(frontend_id);
+                let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
                 let mut service = runtime.lock().unwrap();
                 let tokens = service
                     .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
@@ -8238,7 +8243,7 @@ mod scan_contract_tests {
         let frontend_id = 1_000_014;
         for restore in [false, true] {
             for missing in 0..3 {
-                let (runtime, ids) = rollback_batch_test_runtime(frontend_id);
+                let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
                 let mut service = runtime.lock().unwrap();
                 let tokens = service
                     .prepare_bound_demux_runtime_rollback_tokens(frontend_id)

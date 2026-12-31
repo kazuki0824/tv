@@ -699,6 +699,11 @@ impl FilterRuntime {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn buffered_video_payload_for_test(&self) -> &[u8] {
+        self.video_timestamp_association.buffered_payload_for_test()
+    }
+
     pub(crate) fn reset_av_timestamp_association(&mut self) {
         self.audio_timestamp_association.reset();
         self.video_timestamp_association.reset();
@@ -922,10 +927,19 @@ impl FilterRuntime {
             && self.av_stream_type_hint == current.av_stream_type_hint
     }
 
-    pub(super) fn preserve_input_history_for_rollback(&mut self, current: &Self) {
-        self.section_delivery_state = current.section_delivery_state.clone();
-        self.audio_timestamp_association = current.audio_timestamp_association.clone();
-        self.video_timestamp_association = current.video_timestamp_association.clone();
+    pub(super) fn preserve_input_history_for_rollback(&mut self, current: &mut Self) {
+        std::mem::swap(
+            &mut self.section_delivery_state,
+            &mut current.section_delivery_state,
+        );
+        std::mem::swap(
+            &mut self.audio_timestamp_association,
+            &mut current.audio_timestamp_association,
+        );
+        std::mem::swap(
+            &mut self.video_timestamp_association,
+            &mut current.video_timestamp_association,
+        );
         self.last_watermark_status = current.last_watermark_status;
     }
 

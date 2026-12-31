@@ -2,6 +2,7 @@ use maleicacid_tuner_hal2_common::{LockPoisonDiagnostic, PoisonTrackedMutex, Run
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::File;
+use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1174,7 +1175,9 @@ impl GateInner {
             }
         };
         self.drained.notify_all();
-        eprintln!(
+        // 診断出力先の書き込み失敗で、記録済みの汚染情報や局所取消しを失わない。
+        let _ = writeln!(
+            std::io::stderr(),
             "filter gateロック汚染: ロック=FilterProducerDrainGate.data 検出回数={} 飽和={} producer解放={} drain巻戻し={}",
             recorded >> 3,
             recorded >> 3 == u64::MAX >> 3,
@@ -2598,6 +2601,59 @@ mod dvr_queue_cleanup_tests {
             panic!("後続callbackが受付待機へ到達しませんでした");
         }
         (worker, receive)
+    }
+
+    #[test]
+    fn poisoned_projected_callback_drop_preserves_typed_failure_without_panicking() {
+        let outcomes = [false, true].map(|admitted| {
+            let gate = FilterProducerDrainGate::new(4).unwrap();
+            let order = projected_notice(&gate);
+            let permit = admitted.then(|| {
+                gate.callback_admission(&order)
+                    .unwrap()
+                    .acquire()
+                    .unwrap()
+                    .unwrap()
+            });
+            gate.poison_data_lock_for_test();
+            let permit_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(permit);
+            }));
+            let order_drop = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(order);
+            }));
+            let expected = QueueRuntimeErrorKind::GateLockPoisoned {
+                lock: QueueRuntimeLockKind::FilterProducerDrainGateData,
+                poison_count: if admitted { 2 } else { 1 },
+                counter_saturated: false,
+                producer_release: false,
+                drain_rollback: false,
+            };
+            assert_eq!(gate.begin_producer().unwrap_err().kind, expected);
+            assert_eq!(gate.close().unwrap_err().kind, expected);
+            assert!(gate.inner.data.is_poisoned());
+            (permit_drop.is_ok(), order_drop.is_ok())
+        });
+        assert_eq!(outcomes, [(true, true), (true, true)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poisoned_callback_drop_survives_stderr_write_failure() {
+        // 実際に標準エラー出力がENOSPCになる子プロセスで、診断出力の失敗経路を検査する。
+        let full = File::options().write(true).open("/dev/full").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::queue_runtime::dvr_queue_cleanup_tests::poisoned_projected_callback_drop_preserves_typed_failure_without_panicking",
+                "--nocapture",
+            ])
+            .stderr(std::process::Stdio::from(full))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 
     #[test]

@@ -792,7 +792,8 @@ mod tests {
     fn runtime_with_frontend_7() -> TunerServiceRuntime {
         use maleicacid_tuner_hal2_service_runtime::{
             FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
-            FrontendScalarCapability, SatellitePowerTopology, ServiceBootOutcome,
+            FrontendScalarCapability, IsdbtSegmentCapability, SatellitePowerTopology,
+            ServiceBootOutcome,
         };
         let mut runtime = TunerServiceRuntime::new();
         assert_eq!(
@@ -812,8 +813,11 @@ mod tests {
                         max_symbol_rate: 0,
                         acquire_range_hz: 0,
                     },
-                    exclusive_group_id: 7,
-                    isdbt_segment: None,
+                    exclusive_group_id: 0x1000_0007,
+                    isdbt_segment: Some(IsdbtSegmentCapability {
+                        is_segment_auto: true,
+                        is_full_segment: true,
+                    }),
                 },
             }]),
             ServiceBootOutcome::Ready
@@ -985,14 +989,14 @@ mod tests {
         let _frontend = service.openFrontendById(7).unwrap();
         let demux = service.openDemux(&mut Vec::new()).unwrap();
         demux.setFrontendDataSource(7).unwrap();
-        let make_filter = |received: Arc<AtomicUsize>| {
+        let make_filter = |received: Arc<AtomicUsize>, subtype, pid| {
             let callback =
                 BnFilterCallback::new_binder(CountMedia(received), BinderFeatures::default());
             let filter = demux
                 .openFilter(
                     &DemuxFilterType {
                         mainType: DemuxFilterMainType::TS,
-                        subType: DemuxFilterSubType::TsFilterType(DemuxTsFilterType::AUDIO),
+                        subType: DemuxFilterSubType::TsFilterType(subtype),
                     },
                     4096,
                     &callback,
@@ -1000,7 +1004,7 @@ mod tests {
                 .unwrap();
             filter
                 .configure(&DemuxFilterSettings::Ts(DemuxTsFilterSettings {
-                    tpid: 0x100,
+                    tpid: pid,
                     filterSettings: DemuxTsFilterSettingsFilterSettings::Av(Default::default()),
                 }))
                 .unwrap();
@@ -1009,8 +1013,8 @@ mod tests {
         };
         let stale_count = Arc::new(AtomicUsize::new(0));
         let healthy_count = Arc::new(AtomicUsize::new(0));
-        let stale = make_filter(stale_count.clone());
-        let healthy = make_filter(healthy_count.clone());
+        let stale = make_filter(stale_count.clone(), DemuxTsFilterType::AUDIO, 0x100);
+        let healthy = make_filter(healthy_count.clone(), DemuxTsFilterType::VIDEO, 0x101);
         let stale_id = stale.getId().unwrap();
         let healthy_id = healthy.getId().unwrap();
 
@@ -1024,9 +1028,42 @@ mod tests {
         packet[4] = (188 - 5 - pes.len()) as u8;
         packet[5] = 0;
         packet[188 - pes.len()..].copy_from_slice(&pes);
-        FrontendDemuxPacketSink::new(runtime.clone(), 7, 0, capture.clone())
-            .deliver_ts_packet(&packet)
-            .unwrap();
+        let mut sink = FrontendDemuxPacketSink::new(runtime.clone(), 7, 0, capture.clone());
+        sink.deliver_ts_packet(&packet).unwrap();
+
+        // 映像は音声と別PIDの、PTSを持つ4個のMPEG-2 PESを配送する。
+        for counter in 0..4u8 {
+            let video_pes = [
+                0,
+                0,
+                1,
+                0xe0,
+                0,
+                16,
+                0x80,
+                0x80,
+                5,
+                0x21,
+                0,
+                5,
+                0xbf,
+                0x21 + 2 * counter,
+                0,
+                0,
+                1,
+                0xb3,
+                0x2d,
+                0x01,
+                0xe0,
+                0x34,
+            ];
+            let mut packet = [0xff; 188];
+            packet[..4].copy_from_slice(&[0x47, 0x41, 1, 0x30 | counter]);
+            packet[4] = (188 - 5 - video_pes.len()) as u8;
+            packet[5] = 0;
+            packet[188 - video_pes.len()..].copy_from_slice(&video_pes);
+            sink.deliver_ts_packet(&packet).unwrap();
+        }
 
         let (mut invalid, valid): (Vec<_>, Vec<_>) =
             std::mem::take(&mut *capture.0.lock().unwrap())
@@ -1043,6 +1080,10 @@ mod tests {
                 .count(),
             4
         );
+        assert!(valid
+            .iter()
+            .filter(|s| matches!(s.event(), FilterEventDelivery::Media(_)))
+            .all(|s| s.filter_id() == healthy_id && s.has_callback_order()));
         let object_id = invalid[0].object_id();
         let generation = invalid[0].generation();
 

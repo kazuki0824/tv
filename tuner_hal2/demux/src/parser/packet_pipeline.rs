@@ -600,11 +600,6 @@ impl PipelineReport {
         self.diagnostics.extend(diagnostics);
     }
 
-    /// 再取得した保留票も含め、配送または回収すべき順序票の有無を返す。
-    pub fn has_callback_orders(&self) -> bool {
-        !self.callback_orders.is_empty()
-    }
-
     /// ```compile_fail
     /// #![deny(unused_must_use)]
     /// use maleicacid_tuner_hal2_demux::PipelineReport;
@@ -1822,7 +1817,12 @@ impl PacketPipeline {
             && self.continuity_trackers == saved.continuity_trackers
             && self.record_event_states == saved.record_event_states
             && self.resync == saved.resync
-            && self.diagnostic_counters == saved.diagnostic_counters
+    }
+
+    pub(crate) fn restore_for_rollback(&mut self, mut saved: Self) {
+        // 診断累計は入力履歴や設定の復元と独立して現行値を保持する。
+        saved.diagnostic_counters = self.diagnostic_counters;
+        *self = saved;
     }
 
     pub(crate) fn raw_output_upstream_origin(
@@ -2659,6 +2659,37 @@ mod continuity_duplicate_tests {
         packet[4] = 183;
         packet[5] = 0x00;
         packet
+    }
+
+    #[test]
+    fn rollback_preserves_all_saturated_pipeline_diagnostics() {
+        let mut pipeline = PacketPipeline::default();
+        pipeline.diagnostic_counters = PipelineDiagnosticCounters {
+            malformed_ts_packets: u64::MAX - 1,
+            tei_packets_observed: u64::MAX - 1,
+            duplicate_packets_observed: u64::MAX - 1,
+            continuity_discontinuities_observed: u64::MAX - 1,
+            counter_saturated: false,
+        };
+        let saved = pipeline.clone();
+        for _ in 0..2 {
+            pipeline.note_malformed_ts_packet();
+            pipeline.diagnostic_counters.note_tei();
+            pipeline.diagnostic_counters.note_duplicate();
+            pipeline.diagnostic_counters.note_continuity_discontinuity();
+            assert!(pipeline.same_input_history_for_rollback(&saved));
+            pipeline.restore_for_rollback(saved.clone());
+            assert_eq!(
+                pipeline.diagnostic_counters(),
+                PipelineDiagnosticCounters {
+                    malformed_ts_packets: u64::MAX,
+                    tei_packets_observed: u64::MAX,
+                    duplicate_packets_observed: u64::MAX,
+                    continuity_discontinuities_observed: u64::MAX,
+                    counter_saturated: true,
+                }
+            );
+        }
     }
 
     #[test]

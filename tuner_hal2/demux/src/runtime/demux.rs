@@ -2141,10 +2141,6 @@ impl DemuxRuntime {
             {
                 return Err(DemuxRuntimeError::invalid_state(*filter_id));
             }
-            // 別Filterの設定変更とは独立して、同じ入力ownerの配送・観測履歴を保持する。
-            if saved.same_packet_history_owner(current) {
-                saved.preserve_input_history_for_rollback(current);
-            }
         }
         // 同じ入力世代・Filter設定では、共有gate/FMQと現在の再送・組立履歴を一緒に保持する。
         // 異なる世代・関係・設定の履歴に復元する場合は、受理済みの新しいデータと混在させない。
@@ -2218,6 +2214,15 @@ impl DemuxRuntime {
                 }
             }
         }
+        // 拒否し得る検証が完了した後で、同じ入力ownerの履歴を現行Filterから移す。
+        // 直後に置換するFilterから未完AV等のpayloadを複製しない。
+        for (id, saved) in &mut snapshot.filters {
+            if let Some(current) = self.filters.get_mut(id) {
+                if saved.same_packet_history_owner(current) {
+                    saved.preserve_input_history_for_rollback(current);
+                }
+            }
+        }
         let mut filter_av_backings = std::mem::take(&mut self.filter_av_backings);
         filter_av_backings.retain(|filter_id, _| {
             snapshot
@@ -2230,7 +2235,7 @@ impl DemuxRuntime {
         self.stream_boundary
             .restore(snapshot.stream_boundary_generation);
         if !same_packet_owners {
-            self.pipeline = snapshot.pipeline;
+            self.pipeline.restore_for_rollback(snapshot.pipeline);
             self.pcr_clock_anchor_store = snapshot.pcr_clock_anchor_store;
         }
         self.filters = snapshot.filters;
@@ -3301,7 +3306,7 @@ impl DemuxRuntime {
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))
     }
 
-    pub fn active_filter_callback_start_id(
+    pub(crate) fn active_filter_callback_start_id(
         &self,
         filter_id: i32,
     ) -> Result<Option<i32>, DemuxRuntimeError> {
@@ -5805,7 +5810,8 @@ impl DemuxRuntime {
             if !view.matches_packet_pid_from_origin(validated.pid(), origin) {
                 return;
             }
-            if forwarded && view.started {
+            let selected_for_delivery = forwarded && view.started;
+            if selected_for_delivery {
                 delivery_filters.push(view);
             }
             // 直結Sectionのtargetは実際に対象PIDの入力元が切り替わった時点で失効する。
@@ -5842,7 +5848,7 @@ impl DemuxRuntime {
                     if filter.state().is_started()
                         || filter.state() == FilterRuntimeState::Stopped =>
                 {
-                    raw_sources.push((filter_id, filter.generation()));
+                    raw_sources.push((filter_id, filter.generation(), selected_for_delivery));
                 }
                 PipelineOpenKind::Record if forwarded => {
                     // 録画索引の連続性判断は入力元のpreflightで確定する。
@@ -6088,7 +6094,7 @@ impl DemuxRuntime {
     fn propagate_raw_source_input(
         &mut self,
         request: ValidatedPacketIngressRequest<'_>,
-        raw_sources: &[(i32, u64)],
+        raw_sources: &[(i32, u64, bool)],
         raw_propagation: &mut RawInputPropagation,
         report: &mut PipelineReport,
         record_index_plan: &mut BTreeMap<i32, (TsInputOrigin, RecordIndexCommitMode)>,
@@ -6098,7 +6104,7 @@ impl DemuxRuntime {
             origin,
             input_observation,
         } = request;
-        for &(source_filter_id, source_filter_generation) in raw_sources {
+        for &(source_filter_id, source_filter_generation, selected_for_delivery) in raw_sources {
             // 配送確定や先行枝の処理で失敗・境界変更が起きた場合は旧候補を使わない。
             let Some(source) = self.filters.get(&source_filter_id) else {
                 continue;
@@ -6150,10 +6156,9 @@ impl DemuxRuntime {
             if !raw_propagation.visited.insert(source_filter_id) {
                 continue;
             }
-            let source_forwarded = has_started_downstream && source_started
-                && report.delivery_actions.iter().any(|action| {
-                    matches!(action, PipelineDeliveryAction::RawPacket { filter_id } if *filter_id == source_filter_id)
-                });
+            // 受付時の配送選択と現在の世代・稼働状態の両方を満たす場合だけ下流へ配送する。
+            let source_forwarded =
+                has_started_downstream && source_started && selected_for_delivery;
             if previous_origin != Some(origin) {
                 if previous_origin.is_some() {
                     // 別入力の断片と連続性を共有しない。停止中も既存の観測経路と同じ寿命で保持する。
@@ -6568,32 +6573,24 @@ impl DemuxRuntime {
                             committed_permits.entry(filter_id)
                         {
                             entry.insert(permit);
-                        } else if let Err(error) = permit.commit() {
-                            let isolation = self.quarantine_filter_runtime(filter_id);
-                            diagnostics.push(
-                                PipelineDiagnostic::filter_queue_payload_delivery_failure(
-                                    pid,
-                                    filter_id,
-                                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
-                                        .with_isolation_result(isolation),
-                                ),
+                        } else {
+                            self.finish_filter_producer_commit(
+                                pid,
+                                filter_id,
+                                permit.commit(),
+                                &mut diagnostics,
                             );
                         }
                     }
                 }
                 Ok(RecordDvrMirrorWriteOutcome::Overflow) => {
                     for (filter_id, permit) in admitted {
-                        if let Err(error) = permit.commit() {
-                            let isolation = self.quarantine_filter_runtime(filter_id);
-                            diagnostics.push(
-                                PipelineDiagnostic::filter_queue_payload_delivery_failure(
-                                    pid,
-                                    filter_id,
-                                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
-                                        .with_isolation_result(isolation),
-                                ),
-                            );
-                        }
+                        self.finish_filter_producer_commit(
+                            pid,
+                            filter_id,
+                            permit.commit(),
+                            &mut diagnostics,
+                        );
                         diagnostics.push(PipelineDiagnostic::record_dvr_mirror_overflow(
                             pid, filter_id, dvr_id,
                         ));
@@ -6601,17 +6598,12 @@ impl DemuxRuntime {
                 }
                 Err(error) => {
                     for (filter_id, permit) in admitted {
-                        if let Err(error) = permit.commit() {
-                            let isolation = self.quarantine_filter_runtime(filter_id);
-                            diagnostics.push(
-                                PipelineDiagnostic::filter_queue_payload_delivery_failure(
-                                    pid,
-                                    filter_id,
-                                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
-                                        .with_isolation_result(isolation),
-                                ),
-                            );
-                        }
+                        self.finish_filter_producer_commit(
+                            pid,
+                            filter_id,
+                            permit.commit(),
+                            &mut diagnostics,
+                        );
                         diagnostics.push(PipelineDiagnostic::record_dvr_mirror_failure(
                             pid,
                             filter_id,
@@ -6669,14 +6661,12 @@ impl DemuxRuntime {
                 mode,
             );
             let has_index = !events.is_empty();
-            if let Err(error) = permit.commit_record_output(TS_PACKET_SIZE, events) {
-                let isolation = self.quarantine_filter_runtime(filter_id);
-                diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
-                    pid,
-                    filter_id,
-                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
-                        .with_isolation_result(isolation),
-                ));
+            if !self.finish_filter_producer_commit(
+                pid,
+                filter_id,
+                permit.commit_record_output(TS_PACKET_SIZE, events),
+                &mut diagnostics,
+            ) {
                 continue;
             }
             if has_index {
@@ -6686,6 +6676,29 @@ impl DemuxRuntime {
             }
         }
         diagnostics
+    }
+
+    // 確定結果の失敗を持つ対象だけを隔離し、主因と実際の隔離失敗を保持する。
+    fn finish_filter_producer_commit(
+        &mut self,
+        pid: crate::packet_pipeline::PacketPid,
+        filter_id: i32,
+        result: Result<(), QueueRuntimeError>,
+        diagnostics: &mut Vec<PipelineDiagnostic>,
+    ) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                let isolation = self.quarantine_filter_runtime(filter_id);
+                diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
+                    pid,
+                    filter_id,
+                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                        .with_isolation_result(isolation),
+                ));
+                false
+            }
+        }
     }
 
     fn record_dvr_target_ids_for_filter(&self, filter_id: i32) -> Vec<i32> {
@@ -6984,22 +6997,16 @@ impl DemuxRuntime {
             } else {
                 Some(event)
             };
-            let permit_committed = if let Err(error) = permit.commit() {
-                let isolation = self.quarantine_filter_runtime(filter_id);
-                diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
-                    pid,
-                    filter_id,
-                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
-                        .with_isolation_result(isolation),
-                ));
-                false
-            } else if let Some(event) = unqueued_event {
-                committed_events.push(event);
-                true
-            } else {
-                true
-            };
+            let permit_committed = self.finish_filter_producer_commit(
+                pid,
+                filter_id,
+                permit.commit(),
+                &mut diagnostics,
+            );
             if permit_committed {
+                if let Some(event) = unqueued_event {
+                    committed_events.push(event);
+                }
                 if let Some(prepared) = prepared_section_delivery {
                     let committed = self
                         .filters

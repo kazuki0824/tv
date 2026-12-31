@@ -5862,6 +5862,205 @@ mod tests {
     }
 
     #[test]
+    fn rollback_does_not_depend_on_pipeline_diagnostic_counters() {
+        for changed_owner in [false, true] {
+            for malformed_count in [0, 1, 3] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        75,
+                        1,
+                        FilterOpenType::TsVideo,
+                        None,
+                    ))
+                    .unwrap();
+                let before = demux.filter_snapshot(75).unwrap();
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                    )
+                    .unwrap();
+                if changed_owner {
+                    demux
+                        .configure_filter_av_stream_type(
+                            75,
+                            AvStreamTypeConfig {
+                                kind: AvStreamKind::Video,
+                                stream_type: 5,
+                            },
+                        )
+                        .unwrap();
+                }
+                for _ in 0..malformed_count {
+                    let report = demux
+                        .note_malformed_playback_packet(TsPacketValidationError::MissingSyncByte);
+                    assert_eq!(report.malformed_packets, 1);
+                }
+                let diagnostics = demux.pipeline_diagnostic_counters();
+                assert_eq!(diagnostics.malformed_ts_packets, malformed_count);
+                demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
+                    .unwrap();
+                assert_eq!(demux.filter_snapshot(75).unwrap(), before);
+                assert_eq!(demux.pipeline_diagnostic_counters(), diagnostics);
+            }
+        }
+    }
+
+    #[test]
+    fn rollback_moves_live_avc_buffer_only_after_all_validation() {
+        use crate::av::avc_timing::tests::au;
+        use std::os::unix::fs::FileExt;
+
+        let id = 39;
+        let pid = 0x140;
+        let origin = TsInputOrigin::frontend(1);
+        for filler_size in [4096, 65536, 2 * 1024 * 1024] {
+            for scenario in 0..3 {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        id,
+                        1,
+                        FilterOpenType::TsVideo,
+                        None,
+                    ))
+                    .unwrap();
+                demux
+                    .configure_filter_runtime(
+                        id,
+                        FilterPipelineConfig {
+                            tpid: Some(pid),
+                            raw: false,
+                            record_index: None,
+                        },
+                    )
+                    .unwrap();
+                demux
+                    .configure_filter_av_stream_type(
+                        id,
+                        AvStreamTypeConfig {
+                            kind: AvStreamKind::Video,
+                            stream_type: 5,
+                        },
+                    )
+                    .unwrap();
+                demux.start_filter_runtime(id).unwrap();
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        75,
+                        1,
+                        FilterOpenType::TsVideo,
+                        None,
+                    ))
+                    .unwrap();
+                let mut cc = 0;
+                let mut feed = |demux: &mut DemuxRuntime, payload: &[u8], pts| {
+                    let mut pes = bounded_audio_pes(payload, pts);
+                    pes[3] = 0xe0;
+                    let mut descriptors = Vec::new();
+                    for (index, chunk) in pes.chunks(182).enumerate() {
+                        let report = demux.push_ts_packet_from_origin(
+                            &exact_pes_ts(pid as u16, cc, index == 0, false, chunk),
+                            origin,
+                        );
+                        cc = (cc + 1) & 0xf;
+                        descriptors.extend(av_descriptors(&report, id));
+                    }
+                    descriptors
+                };
+
+                let mut first = au(true, true, 60, 0, 1001, 30000);
+                let mut filler = vec![0, 0, 0, 1, 12];
+                filler.extend(std::iter::repeat(0xff).take(filler_size));
+                filler.push(0x80);
+                assert!(feed(&mut demux, &first, Some(90_000)).is_empty());
+                let early_token = (scenario == 0).then(|| {
+                    demux
+                        .rollback_token_from_typed_request(
+                            DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                        )
+                        .unwrap()
+                });
+                for chunk in filler.chunks(32 * 1024) {
+                    assert!(feed(&mut demux, chunk, None).is_empty());
+                }
+                first.extend_from_slice(&filler);
+                let token = early_token.unwrap_or_else(|| {
+                    demux
+                        .rollback_token_from_typed_request(
+                            DemuxRuntimeRollbackTokenPrepareRequest::new(1),
+                        )
+                        .unwrap()
+                });
+                if scenario == 1 {
+                    demux
+                        .configure_filter_av_stream_type(
+                            75,
+                            AvStreamTypeConfig {
+                                kind: AvStreamKind::Video,
+                                stream_type: 5,
+                            },
+                        )
+                        .unwrap();
+                } else if scenario == 2 {
+                    // 保存外の開始済みownerにより、全Filterの照合後でも復元を拒否する。
+                    demux
+                        .register_filter(open_filter_runtime_with_queue(
+                            88,
+                            1,
+                            FilterOpenType::TsPes,
+                            None,
+                        ))
+                        .unwrap();
+                    demux
+                        .configure_filter_runtime(
+                            88,
+                            FilterPipelineConfig {
+                                tpid: Some(pid + 1),
+                                raw: false,
+                                record_index: None,
+                            },
+                        )
+                        .unwrap();
+                    demux.start_filter_runtime(88).unwrap();
+                }
+                let buffer = demux.filter(id).unwrap().buffered_video_payload_for_test();
+                assert_eq!(buffer, first);
+                let allocation = buffer.as_ptr();
+                let result = demux
+                    .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
+                if scenario == 2 {
+                    assert_eq!(
+                        result.unwrap_err().error(),
+                        &DemuxRuntimeError::invalid_state(88)
+                    );
+                } else {
+                    result.unwrap();
+                }
+                let buffer = demux.filter(id).unwrap().buffered_video_payload_for_test();
+                assert_eq!(buffer.as_ptr(), allocation);
+                assert_eq!(buffer, first);
+                let mut next = au(false, false, 2, 0, 1001, 30000);
+                next.extend_from_slice(&[0, 0, 0, 1, 9, 0x10]);
+                let descriptors = feed(&mut demux, &next, None);
+                assert_eq!(descriptors.len(), 2);
+                assert_eq!(descriptors[0].metadata.pts_90khz, Some(90_000));
+                assert_eq!(descriptors[1].metadata.pts_90khz, Some(96_006));
+                assert_eq!(descriptors[0].data_length, first.len());
+                let mut observed = vec![0; descriptors[0].data_length];
+                descriptors[0]
+                    .event_local_file
+                    .as_ref()
+                    .unwrap()
+                    .read_exact_at(&mut observed, descriptors[0].offset as u64)
+                    .unwrap();
+                assert_eq!(observed, first);
+            }
+        }
+    }
+
+    #[test]
     fn incompatible_rollback_rejects_assembly_changes_even_when_last_ts_matches() {
         let mut section = vec![0x80, 0x70, 0x60];
         section.resize(3 + 0x60, 0x55);
@@ -8913,6 +9112,87 @@ mod tests {
                     layers as usize
                 );
                 assert_eq!(demux.read_record_dvr_queue_bytes_for_test(75).unwrap(), ts);
+            }
+        }
+    }
+
+    #[test]
+    fn raw_delivery_selection_preserves_each_connected_branch() {
+        let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+        let pid = 0x100;
+        for count in [1, 2, 4, 8, 16] {
+            for layers in [1, 2] {
+                for (source_started, sink_started) in [(true, true), (true, false), (false, true)] {
+                    for playback in [None, Some(87)] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        let direct_id = (layers + 1) * count + 1;
+                        start_wildcard_pes_filter_for_test(&mut demux, direct_id, pid);
+                        for index in 0..count {
+                            let source = (layers + 1) * index + 1;
+                            let sink = source + layers;
+                            start_wildcard_pes_filter_for_test(&mut demux, sink, pid);
+                            for id in (source..sink).rev() {
+                                connect_raw_source_for_stop_test(&mut demux, id, id + 1, pid);
+                            }
+                            if !sink_started {
+                                demux.stop_filter_runtime(sink).unwrap();
+                            }
+                            if !source_started {
+                                demux.stop_filter_runtime(source).unwrap();
+                            }
+                        }
+                        if let Some(id) = playback {
+                            start_record_test_playback(&mut demux, id);
+                        }
+                        let ts = exact_pes_ts(pid as u16, 0, true, false, &pes);
+                        let _ = DemuxRuntime::take_raw_downstream_candidate_inserts_for_test();
+                        let events = feed_test_input(&mut demux, playback, &ts);
+                        assert_eq!(
+                            DemuxRuntime::take_raw_downstream_candidate_inserts_for_test(),
+                            (count * layers) as usize,
+                        );
+                        assert_eq!(
+                            events
+                                .iter()
+                                .filter(|event| matches!(
+                                    event,
+                                    PipelineGeneratedEvent::PesPacketReady { .. }
+                                ))
+                                .count(),
+                            1 + if source_started && sink_started {
+                                count as usize
+                            } else {
+                                0
+                            },
+                        );
+                        for index in 0..count {
+                            let source = (layers + 1) * index + 1;
+                            let sink = source + layers;
+                            for id in source..sink {
+                                assert_eq!(
+                                    demux.read_filter_fmq_bytes_for_test(id).unwrap(),
+                                    if source_started {
+                                        ts.to_vec()
+                                    } else {
+                                        Vec::new()
+                                    },
+                                );
+                            }
+                            assert_eq!(
+                                demux.read_filter_fmq_bytes_for_test(sink).unwrap(),
+                                if source_started && sink_started {
+                                    pes.to_vec()
+                                } else {
+                                    Vec::new()
+                                },
+                            );
+                        }
+                        assert_eq!(
+                            demux.read_filter_fmq_bytes_for_test(direct_id).unwrap(),
+                            pes
+                        );
+                    }
+                }
             }
         }
     }

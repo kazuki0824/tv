@@ -163,6 +163,57 @@ fn producer_poison_reaches_packet_delivery_diagnostic() {
 }
 
 #[test]
+fn producer_commit_diagnostic_retains_real_failure_and_isolation_result() {
+    for record in [false, true] {
+        for poison in [false, true] {
+            let (mut demux, gate) = configured_filter();
+            demux.start_filter_runtime(17).unwrap();
+            let permit = gate.begin_producer().unwrap();
+            if poison {
+                gate.poison_data_lock_for_test();
+            }
+            let result = if record {
+                permit.commit_record_output(TS_PACKET_SIZE, Vec::new())
+            } else {
+                permit.commit()
+            };
+            let original = result.clone();
+            let pid = PacketPid::from_config_pid(ConfigInputPid::validate_tpid(0x123).unwrap());
+            let mut diagnostics = Vec::new();
+            assert_eq!(
+                demux.finish_filter_producer_commit(pid, 17, result, &mut diagnostics),
+                !poison
+            );
+            if poison {
+                assert_eq!(diagnostics.len(), 1);
+                let expected = DemuxRuntimeError::queue_runtime_error(17, original.unwrap_err());
+                assert!(matches!(
+                    &diagnostics[0],
+                    PipelineDiagnostic::FilterQueuePayloadDeliveryFailure {
+                        pid: observed_pid, filter_id: 17, error,
+                    } if *observed_pid == pid
+                        && error.primary_error() == expected
+                        && error.isolation_error().is_some()
+                ));
+                assert_eq!(
+                    demux.filter(17).unwrap().state(),
+                    FilterRuntimeState::Failed
+                );
+                assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+            } else {
+                original.unwrap();
+                assert!(diagnostics.is_empty());
+                assert_eq!(
+                    demux.filter(17).unwrap().state(),
+                    FilterRuntimeState::Started
+                );
+                assert_eq!(demux.state(), DemuxRuntimeState::Open);
+            }
+        }
+    }
+}
+
+#[test]
 fn raw_source_close_commits_connection_only_after_tail_boundary() {
     for depth in [2, 3, 4, 6] {
         for remove in [false, true] {
