@@ -159,10 +159,6 @@ pub(crate) fn finish_lnb_close(
             return Err(runtime.quarantine_indeterminate_backend(LnbFailureStep::ApplyBackend));
         }
     }
-    if prepared.logical_close {
-        runtime.commit_logical_close();
-    } else {
-        runtime.commit_successful_close();
-    }
+    runtime.commit_close();
     Ok(())
 }

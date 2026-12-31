@@ -5548,8 +5548,8 @@ mod frontend_root_reopen_tests {
                     LnbVoltage::Voltage15V
                 );
                 assert_eq!(
-                    last_runtime.backend_committed_state().voltage,
-                    LnbVoltage::Voltage15V
+                    guard.registry().lnb_committed_rail_voltage(last),
+                    Some(LnbVoltage::Voltage15V)
                 );
             }
             FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
@@ -6113,8 +6113,8 @@ mod frontend_root_reopen_tests {
         let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
         assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
         assert_eq!(
-            lnb.backend_committed_state().voltage,
-            LnbVoltage::Voltage15V
+            guard.registry().lnb_committed_rail_voltage(lnb_id),
+            Some(LnbVoltage::Voltage15V)
         );
         assert_eq!(lnb.generation(), 1);
         assert!(lnb.drop_leak_recorded());
@@ -6155,8 +6155,7 @@ mod frontend_root_reopen_tests {
         use maleicacid_tuner_hal2_device::FrontendWorkerCancelReason;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{
-            LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbLifecycleReason,
-            LnbRuntimeState, LnbVoltage,
+            LnbBackendApplyOutcome, LnbFailureKind, LnbLifecycleReason, LnbRuntimeState, LnbVoltage,
         };
         use std::sync::Mutex;
 
@@ -6254,10 +6253,7 @@ mod frontend_root_reopen_tests {
                 assert!(lnb.drop_leak_recorded());
                 assert_eq!(lnb.last_failure(), Some(&original));
                 assert_eq!(lnb.public_voltage_demand(), Some(LnbVoltage::Voltage15V));
-                assert_eq!(
-                    lnb.backend_committed_state().voltage,
-                    LnbVoltage::Voltage15V
-                );
+                assert_eq!(guard.registry().lnb_committed_rail_voltage(lnb_id), None);
                 assert!(matches!(
                     guard
                         .object_table()
@@ -6288,7 +6284,10 @@ mod frontend_root_reopen_tests {
                     .unwrap();
                 let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
                 assert!(released_drop_leak_for_test(lnb));
-                assert_eq!(lnb.backend_committed_state(), LnbElectricalState::safe());
+                assert_eq!(
+                    guard.registry().lnb_committed_rail_voltage(lnb_id),
+                    Some(LnbVoltage::None)
+                );
                 assert!(guard.registry_mut_for_test().reopen_lnb(lnb_id).is_err());
                 let no_io = guard
                     .registry_mut_for_test()
@@ -6391,8 +6390,7 @@ mod frontend_root_reopen_tests {
         use maleicacid_tuner_hal2_device::FrontendWorkerCancelReason;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{
-            LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbLifecycleReason,
-            LnbRuntimeState, LnbVoltage,
+            LnbBackendApplyOutcome, LnbFailureKind, LnbLifecycleReason, LnbRuntimeState, LnbVoltage,
         };
         use std::sync::Mutex;
 
@@ -6474,8 +6472,8 @@ mod frontend_root_reopen_tests {
                     let state = guard.registry().lnb_runtime(first).unwrap();
                     assert!(released_drop_leak_for_test(state));
                     assert_eq!(
-                        state.backend_committed_state().voltage,
-                        LnbVoltage::Voltage15V
+                        guard.registry().lnb_committed_rail_voltage(first),
+                        Some(LnbVoltage::Voltage15V)
                     );
                     assert_eq!(
                         guard
@@ -6554,21 +6552,12 @@ mod frontend_root_reopen_tests {
                     assert!(guard.registry_mut_for_test().reopen_lnb(id).is_err());
                 }
                 assert_eq!(
-                    guard
-                        .registry()
-                        .lnb_runtime(first)
-                        .unwrap()
-                        .backend_committed_state()
-                        .voltage,
-                    LnbVoltage::Voltage15V
+                    guard.registry().lnb_committed_rail_voltage(first),
+                    Some(LnbVoltage::None)
                 );
                 assert_eq!(
-                    guard
-                        .registry()
-                        .lnb_runtime(last)
-                        .unwrap()
-                        .backend_committed_state(),
-                    LnbElectricalState::safe()
+                    guard.registry().lnb_committed_rail_voltage(last),
+                    Some(LnbVoltage::None)
                 );
                 crate::tests::apply_public_voltage_for_test(
                     &mut guard,
@@ -6639,11 +6628,7 @@ mod frontend_root_reopen_tests {
                     if historical_demand {
                         apply(&mut service, a, LnbVoltageRequest::Voltage15V);
                     }
-                    let history = service
-                        .registry()
-                        .lnb_runtime(a)
-                        .unwrap()
-                        .backend_committed_state();
+                    let rail_before = service.registry().lnb_committed_rail_voltage(a);
                     let runtime = Arc::new(Mutex::new(service));
                     let mut attempt = {
                         let mut guard = runtime.lock().unwrap();
@@ -6670,7 +6655,7 @@ mod frontend_root_reopen_tests {
                         finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
                         let lnb = guard.registry().lnb_runtime(a).unwrap();
                         assert_eq!(lnb.state(), LnbRuntimeState::Closed);
-                        assert_eq!(lnb.backend_committed_state(), history);
+                        assert_eq!(guard.registry().lnb_committed_rail_voltage(a), rail_before);
                         assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
                         assert!(!lnb.has_public_voltage_demand());
                         let new_object = crate::tests::open_lnb(&mut guard, a.0);
@@ -6693,9 +6678,12 @@ mod frontend_root_reopen_tests {
                             apply(&mut guard, b, LnbVoltageRequest::None);
                         }
                         let peer = guard.registry().lnb_runtime(b).unwrap();
-                        assert_eq!(peer.backend_committed_state(), LnbElectricalState::safe());
+                        assert_eq!(
+                            guard.registry().lnb_committed_rail_voltage(b),
+                            Some(LnbVoltage::None)
+                        );
                         assert!(!peer.has_public_voltage_demand());
-                        // Aの過去の15V証跡で新寿命のDropを物理不明と誤分類しない。
+                        // Aの旧寿命での給電によって新寿命のDropを物理不明と誤分類しない。
                         apply(&mut guard, b, LnbVoltageRequest::Voltage15V);
                         let a_state = guard.registry().lnb_runtime(a).unwrap();
                         assert_eq!(
@@ -6706,7 +6694,10 @@ mod frontend_root_reopen_tests {
                                 LnbRuntimeState::Open
                             }
                         );
-                        assert_eq!(a_state.backend_committed_state(), history);
+                        assert_eq!(
+                            guard.registry().lnb_committed_rail_voltage(a),
+                            Some(LnbVoltage::Voltage15V)
+                        );
                         assert_eq!(a_state.registry_state(), LnbElectricalState::safe());
                         assert!(!a_state.has_public_voltage_demand());
                         assert_eq!(a_state.drop_leak_recorded(), dropped);
@@ -6744,7 +6735,10 @@ mod frontend_root_reopen_tests {
                         finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
                         let state = guard.registry().lnb_runtime(a).unwrap();
                         assert_eq!(state.state(), LnbRuntimeState::Quarantined);
-                        assert_eq!(state.backend_committed_state(), history);
+                        assert_eq!(
+                            guard.registry().lnb_committed_rail_voltage(a),
+                            Some(LnbVoltage::Voltage15V)
+                        );
                         assert_eq!(
                             guard
                                 .registry()
@@ -6952,12 +6946,8 @@ mod frontend_root_reopen_tests {
             ));
             assert_eq!(guard.registry().frontend_fixed_power_lnb(peer), Some(b));
             assert_eq!(
-                guard
-                    .registry()
-                    .lnb_runtime(b)
-                    .unwrap()
-                    .backend_committed_state(),
-                target
+                guard.registry().lnb_committed_rail_voltage(b),
+                Some(target.voltage)
             );
             assert!(guard
                 .frontend_txn()
@@ -7022,11 +7012,6 @@ mod frontend_root_reopen_tests {
                     if fixed_history {
                         crate::tests::acquire_probe_fixed_15v(&mut service, frontend, a);
                     }
-                    let history = service
-                        .registry()
-                        .lnb_runtime(a)
-                        .unwrap()
-                        .backend_committed_state();
                     let runtime = Arc::new(Mutex::new(service));
                     let drop_at = |stage| {
                         if drop_stage == Some(stage) {
@@ -7056,7 +7041,10 @@ mod frontend_root_reopen_tests {
                     let mut guard = runtime.lock().unwrap();
                     apply(&mut guard, LnbVoltageRequest::Voltage15V);
                     let state = guard.registry().lnb_runtime(a).unwrap();
-                    assert_eq!(state.backend_committed_state(), history);
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(a),
+                        Some(LnbVoltage::Voltage15V)
+                    );
                     assert_eq!(state.registry_state(), LnbElectricalState::safe());
                     assert!(!state.has_public_voltage_demand());
                     assert_eq!(state.drop_leak_recorded(), dropped);
@@ -7291,11 +7279,11 @@ mod frontend_root_reopen_tests {
                             }
                             _ => {}
                         }
-                        let history = service
+                        let candidate = service
                             .registry()
                             .lnb_runtime(crate::registry::LnbRuntimeId(10001))
                             .unwrap()
-                            .backend_committed_state();
+                            .registry_state();
                         let shared = Arc::new(Mutex::new(service));
                         let query = |request| {
                             ObjectMethodUseCase::execute_query_after_live(
@@ -7344,8 +7332,8 @@ mod frontend_root_reopen_tests {
                                 .registry()
                                 .lnb_runtime(crate::registry::LnbRuntimeId(10001))
                                 .unwrap()
-                                .backend_committed_state(),
-                            history
+                                .registry_state(),
+                            candidate
                         );
                         if operation == 1 && !last_close {
                             let assert_unconfirmed = || {
@@ -7523,11 +7511,6 @@ mod frontend_root_reopen_tests {
                             };
                             assert!(matches!(result, Err(HalError::Unsupported(_))));
                         }
-                        let history = service
-                            .registry()
-                            .lnb_runtime(a)
-                            .unwrap()
-                            .backend_committed_state();
                         let candidate = service.registry().lnb_runtime(a).unwrap().registry_state();
                         let runtime = Arc::new(Mutex::new(service));
                         let drop_at = |after| {
@@ -7577,7 +7560,10 @@ mod frontend_root_reopen_tests {
                         drop_at(true);
                         let mut guard = runtime.lock().unwrap();
                         let peer_lnb = guard.registry().lnb_runtime(b).unwrap();
-                        assert_eq!(peer_lnb.backend_committed_state().voltage, LnbVoltage::None);
+                        assert_eq!(
+                            guard.registry().lnb_committed_rail_voltage(b),
+                            Some(LnbVoltage::None)
+                        );
                         assert!(!peer_lnb.has_public_voltage_demand());
                         let prepared = if fixed {
                             assert!(guard.registry_mut_for_test().retain_frontend_fixed_power_lease(FrontendRuntimeId(2), b).unwrap().is_new());
@@ -7592,7 +7578,10 @@ mod frontend_root_reopen_tests {
                         let peer_lnb = guard.registry().lnb_runtime(b).unwrap();
                         assert_eq!(peer_lnb.registry_state().voltage, expected_voltage);
                         let own = guard.registry().lnb_runtime(a).unwrap();
-                        assert_eq!(own.backend_committed_state(), history);
+                        assert_eq!(
+                            guard.registry().lnb_committed_rail_voltage(a),
+                            Some(expected_voltage)
+                        );
                         assert_eq!(own.registry_state(), candidate);
                         assert!(!own.has_public_voltage_demand());
                         assert_eq!(
@@ -7724,13 +7713,8 @@ mod frontend_root_reopen_tests {
                     .finish_lnb_close(a, prepared, LnbBackendApplyOutcome::Applied)
                     .unwrap();
                 assert_eq!(
-                    guard
-                        .registry()
-                        .lnb_runtime(b)
-                        .unwrap()
-                        .backend_committed_state()
-                        .voltage,
-                    LnbVoltage::Voltage15V
+                    guard.registry().lnb_committed_rail_voltage(b),
+                    Some(LnbVoltage::Voltage15V)
                 );
             }
         }
@@ -7796,7 +7780,8 @@ mod frontend_root_reopen_tests {
                         guard.registry().frontend_fixed_power_lnb(frontend_id),
                         Some(lnb_id)
                     );
-                    assert_eq!(lnb.backend_committed_state(), target);
+                    assert_eq!(lnb.registry_state(), target);
+                    assert_eq!(guard.registry().lnb_committed_rail_voltage(lnb_id), None);
                     assert_eq!(lnb.generation(), 1);
                     assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
                     assert!(lnb.drop_leak_recorded());
@@ -7839,7 +7824,10 @@ mod frontend_root_reopen_tests {
                     .unwrap();
                 let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
                 assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
-                assert_eq!(lnb.backend_committed_state(), LnbElectricalState::safe());
+                assert_eq!(
+                    guard.registry().lnb_committed_rail_voltage(lnb_id),
+                    Some(LnbVoltage::None)
+                );
                 assert_eq!(lnb.generation(), 2);
                 assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
                 assert!(lnb.drop_leak_recorded());

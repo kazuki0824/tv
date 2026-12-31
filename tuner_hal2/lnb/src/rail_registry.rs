@@ -1010,7 +1010,7 @@ impl LnbRailRegistry {
             if let Some(runtime) = self.runtime_mut(id) {
                 // 適用前の再openだけを取消す。物理結果不明などの隔離は残す。
                 if runtime.state() == crate::LnbRuntimeState::Open {
-                    runtime.commit_logical_close();
+                    runtime.commit_close();
                 }
             }
         }
@@ -1303,7 +1303,6 @@ mod tests {
                         + u64::from(outcome == LnbBackendApplyOutcome::Applied)
                 );
                 assert_eq!(runtime.registry_state().voltage, expected);
-                assert_eq!(runtime.backend_committed_state().voltage, expected);
                 assert_eq!(
                     runtime.public_voltage_demand(),
                     (expected != LnbVoltage::None).then_some(expected)
@@ -1350,7 +1349,6 @@ mod tests {
                 let runtime = rails.runtime(LNB_1).unwrap();
                 assert_eq!(runtime.generation(), 1 + u64::from(target == requested));
                 assert_eq!(runtime.registry_state().voltage, requested);
-                assert_eq!(runtime.backend_committed_state().voltage, requested);
                 assert_eq!(
                     runtime.public_voltage_demand(),
                     (requested != LnbVoltage::None).then_some(requested)
@@ -1404,10 +1402,6 @@ mod tests {
                         }
                     );
                     assert_eq!(runtime.registry_state(), LnbElectricalState::safe());
-                    assert_eq!(
-                        runtime.backend_committed_state(),
-                        LnbElectricalState::safe()
-                    );
                     assert_eq!(runtime.drop_leak_recorded(), dropped);
                     assert!(!runtime.has_public_voltage_demand());
                     assert!(!runtime.callback_registered());
@@ -1508,7 +1502,6 @@ mod tests {
                         let before = (
                             runtime.generation(),
                             runtime.registry_state(),
-                            runtime.backend_committed_state(),
                             runtime.last_failure().cloned(),
                         );
                         let recovery = rails.prepare_fixed_power_off(LNB_1, frontend).unwrap();
@@ -1531,11 +1524,11 @@ mod tests {
                             (
                                 runtime.generation(),
                                 runtime.registry_state(),
-                                runtime.backend_committed_state(),
                                 runtime.last_failure().cloned()
                             ),
                             before
                         );
+                        assert_eq!(rails.rail_committed_voltage(LNB_1), None);
                         let applied = outcome == LnbBackendApplyOutcome::Applied;
                         assert_eq!(
                             rails.finish_state_apply(LNB_1, recovery, outcome).is_ok(),
@@ -1660,10 +1653,7 @@ mod tests {
                     assert_eq!(runtime.state(), LnbRuntimeState::Open);
                     assert_eq!(runtime.generation(), generation);
                     assert_eq!(runtime.registry_state(), LnbElectricalState::safe());
-                    assert_eq!(
-                        runtime.backend_committed_state(),
-                        LnbElectricalState::safe()
-                    );
+                    assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
                     assert_eq!(
                         rails
                             .close_requires_backend_io(LNB_1, LnbLifecycleReason::OwnerLoss)
@@ -2893,7 +2883,7 @@ mod tests {
                 }
                 let old_state = rails.runtime(LNB_1).unwrap().state();
                 let old_voltage = rails.rail_committed_voltage(LNB_1);
-                let old_backend = rails.runtime(LNB_1).unwrap().backend_committed_state();
+                let old_candidate = rails.runtime(LNB_1).unwrap().registry_state();
                 let acquisition = rails
                     .retain_fixed_power_lease(FrontendRuntimeId(1), LNB_1)
                     .unwrap()
@@ -2927,8 +2917,8 @@ mod tests {
                         rollback.unwrap();
                         assert_eq!(rails.runtime(LNB_1).unwrap().state(), old_state);
                         assert_eq!(
-                            rails.runtime(LNB_1).unwrap().backend_committed_state(),
-                            old_backend
+                            rails.runtime(LNB_1).unwrap().registry_state(),
+                            old_candidate
                         );
                         assert_eq!(rails.rail_committed_voltage(LNB_1), old_voltage);
                         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(1)), None);
@@ -3277,7 +3267,7 @@ mod tests {
                                     )
                                     .is_err());
                             }
-                            let before = rails.runtime(LNB_1).unwrap().backend_committed_state();
+                            let before = rails.rail_committed_voltage(LNB_1);
                             let failure = rails.runtime(LNB_1).unwrap().last_failure().cloned();
                             let logical = peer_same_rail || own_public || own_fixed_remains;
                             assert_eq!(
@@ -3305,7 +3295,7 @@ mod tests {
                                     LnbVoltage::Voltage15V
                                 }
                             );
-                            assert_eq!(state.backend_committed_state(), before);
+                            assert_eq!(rails.rail_committed_voltage(LNB_1), before);
                             assert_eq!(state.last_failure(), failure.as_ref());
                             assert_eq!(state.has_public_voltage_demand(), own_public);
                             assert_eq!(
@@ -3477,10 +3467,7 @@ mod tests {
                     LnbFailureKind::DropWithoutClose
                 );
             }
-            assert_eq!(
-                rails.runtime(LNB_1).unwrap().backend_committed_state(),
-                LnbElectricalState::safe()
-            );
+            assert_eq!(rails.rail_committed_voltage(LNB_1), Some(LnbVoltage::None));
         }
     }
 
@@ -3503,8 +3490,8 @@ mod tests {
         let released = rails.runtime(LNB_1).unwrap();
         assert!(released.has_released_drop_leak());
         assert_eq!(
-            released.backend_committed_state().voltage,
-            LnbVoltage::Voltage15V
+            rails.rail_committed_voltage(LNB_1),
+            Some(LnbVoltage::Voltage15V)
         );
         assert_eq!(
             rails.runtime(LNB_2).unwrap().public_voltage_demand(),
@@ -3583,10 +3570,7 @@ mod tests {
                             .runtime(LnbRuntimeId(peer))
                             .unwrap()
                             .public_voltage_demand();
-                        let local_before = rails
-                            .runtime(LnbRuntimeId(id))
-                            .unwrap()
-                            .backend_committed_state();
+                        let rail_before = rails.rail_committed_voltage(LnbRuntimeId(id));
                         let reason = if dropped & bit(id) != 0 {
                             LnbLifecycleReason::OwnerLoss
                         } else {
@@ -3607,13 +3591,7 @@ mod tests {
                                     LnbBackendApplyOutcome::Indeterminate
                                 )
                                 .is_err());
-                            assert_eq!(
-                                rails
-                                    .runtime(LnbRuntimeId(id))
-                                    .unwrap()
-                                    .backend_committed_state(),
-                                local_before
-                            );
+                            assert_eq!(rails.rail_committed_voltage(LnbRuntimeId(id)), None);
                             assert_eq!(
                                 rails
                                     .runtime(LnbRuntimeId(id))
@@ -3650,13 +3628,19 @@ mod tests {
                         );
                         assert!(!state.has_public_voltage_demand());
                         assert_eq!(
-                            state.backend_committed_state(),
+                            rails.rail_committed_voltage(LnbRuntimeId(id)),
                             if io_required {
-                                LnbElectricalState::safe()
+                                Some(LnbVoltage::None)
                             } else {
-                                local_before
+                                rail_before
                             }
                         );
+                        if io_required {
+                            assert_eq!(
+                                rails.committed_voltages.get(&key("rail")),
+                                Some(&CommittedRailVoltage::Applied(LnbVoltage::None))
+                            );
+                        }
                         assert_eq!(
                             rails
                                 .runtime(LnbRuntimeId(peer))
@@ -3682,7 +3666,7 @@ mod tests {
                 }
                 request_15v(&mut rails, 1);
                 request_15v(&mut rails, 2);
-                let target = rails.runtime(LNB_1).unwrap().backend_committed_state();
+                let target = POWER_15V;
                 let unknown = rails.prepare_state_apply(LNB_1, target, true).unwrap();
                 assert!(rails
                     .finish_state_apply(LNB_1, unknown, LnbBackendApplyOutcome::Indeterminate)
@@ -3854,8 +3838,8 @@ mod tests {
                 Some(LnbVoltage::Voltage15V)
             );
             assert_eq!(
-                runtime.backend_committed_state().voltage,
-                LnbVoltage::Voltage15V
+                target.rail_committed_voltage(LNB_1),
+                foreign_physical.then_some(LnbVoltage::Voltage15V)
             );
             assert!(runtime.last_failure().is_none());
             target
@@ -3864,12 +3848,12 @@ mod tests {
             let closed = target.runtime(LNB_1).unwrap();
             assert_eq!(closed.state(), LnbRuntimeState::Closed);
             assert_eq!(
-                closed.backend_committed_state().voltage,
-                if foreign_physical {
+                target.rail_committed_voltage(LNB_1),
+                Some(if foreign_physical {
                     LnbVoltage::Voltage15V
                 } else {
                     LnbVoltage::None
-                }
+                })
             );
             assert!(!closed.has_public_voltage_demand());
             if foreign_physical {
@@ -4041,10 +4025,7 @@ mod tests {
                 Some(LnbVoltage::Voltage15V)
             );
             assert_eq!(runtime.registry_state().voltage, LnbVoltage::Voltage15V);
-            assert_eq!(
-                runtime.backend_committed_state().voltage,
-                LnbVoltage::Voltage15V
-            );
+            assert_eq!(target.rail_committed_voltage(LNB_1), None);
             assert!(runtime.last_failure().is_none());
             assert_eq!(
                 target
@@ -4057,14 +4038,7 @@ mod tests {
                 target.runtime(LNB_1).unwrap().public_voltage_demand(),
                 Some(expected)
             );
-            assert_eq!(
-                target
-                    .runtime(LNB_1)
-                    .unwrap()
-                    .backend_committed_state()
-                    .voltage,
-                expected
-            );
+            assert_eq!(target.rail_committed_voltage(LNB_1), Some(expected));
             if foreign_11v {
                 assert_eq!(
                     target.runtime(LNB_2).unwrap().public_voltage_demand(),
@@ -4587,10 +4561,7 @@ mod tests {
         rails
             .finish_state_apply(LNB_2, off, LnbBackendApplyOutcome::Applied)
             .unwrap();
-        assert_eq!(
-            rails.runtime(LNB_2).unwrap().backend_committed_state(),
-            LnbElectricalState::safe()
-        );
+        assert_eq!(rails.rail_committed_voltage(LNB_2), Some(LnbVoltage::None));
         assert_eq!(rails.fixed_power_lnb(FrontendRuntimeId(3)), Some(LNB_3));
         assert!(!rails.rail_has_fixed_power_demand(LNB_1));
         assert!(!rails.rail_has_fixed_power_demand(LNB_2));
@@ -4905,16 +4876,8 @@ mod tests {
                 .unwrap();
             assert_eq!(rails.rail_committed_voltage(first), Some(LnbVoltage::None));
             assert_eq!(
-                rails
-                    .runtime(first)
-                    .unwrap()
-                    .backend_committed_state()
-                    .voltage,
-                if first_powered {
-                    LnbVoltage::Voltage15V
-                } else {
-                    LnbVoltage::None
-                }
+                rails.runtime(first).unwrap().registry_state(),
+                LnbElectricalState::safe()
             );
             let close = rails
                 .prepare_close(first, LnbLifecycleReason::OwnerLoss)
@@ -4972,7 +4935,7 @@ mod tests {
                     assert_eq!(runtime.generation(), generation);
                     assert_eq!(runtime.last_failure(), failure_before.as_ref());
                     assert_eq!(runtime.public_voltage_demand(), Some(voltage));
-                    assert_eq!(runtime.backend_committed_state().voltage, voltage);
+                    assert_eq!(runtime.registry_state().voltage, voltage);
                     assert_eq!(
                         rails.runtime(last).unwrap().public_voltage_demand(),
                         Some(voltage)
@@ -5136,8 +5099,8 @@ mod tests {
             assert_eq!(closed.state(), LnbRuntimeState::Closed);
             assert_eq!(closed.registry_state(), LnbElectricalState::safe());
             assert_eq!(
-                closed.backend_committed_state().voltage,
-                LnbVoltage::Voltage15V
+                registry.rail_committed_voltage(LNB_1),
+                Some(LnbVoltage::Voltage15V)
             );
             assert!(!closed.has_public_voltage_demand());
             assert_eq!(
@@ -5166,8 +5129,8 @@ mod tests {
                 .finish_close(LNB_2, physical, LnbBackendApplyOutcome::Applied)
                 .unwrap();
             assert_eq!(
-                registry.runtime(LNB_2).unwrap().backend_committed_state(),
-                LnbElectricalState::safe()
+                registry.rail_committed_voltage(LNB_2),
+                Some(LnbVoltage::None)
             );
         }
     }

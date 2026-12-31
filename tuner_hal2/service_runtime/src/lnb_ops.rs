@@ -1632,8 +1632,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let runtime = service.registry().lnb_runtime(lnb_id).unwrap();
                 assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
                 assert_eq!(
-                    runtime.backend_committed_state().voltage,
-                    LnbVoltage::Voltage15V
+                    service.registry().lnb_committed_rail_voltage(lnb_id),
+                    Some(LnbVoltage::Voltage15V)
                 );
                 assert_eq!(
                     runtime.last_failure().unwrap().kind,
@@ -1985,7 +1985,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
         assert_eq!(lnb.state(), LnbRuntimeState::Open);
         assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
-        assert_eq!(lnb.backend_committed_state(), LnbElectricalState::safe());
+        assert_eq!(
+            guard.registry().lnb_committed_rail_voltage(lnb_id),
+            Some(LnbVoltage::None)
+        );
         assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
     }
 
@@ -2251,8 +2254,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             assert_eq!(lnb.state(), LnbRuntimeState::Open);
             assert_eq!(lnb.registry_state().voltage, LnbVoltage::Voltage15V);
             assert_eq!(
-                lnb.backend_committed_state().voltage,
-                LnbVoltage::Voltage15V
+                runtime.registry().lnb_committed_rail_voltage(lnb_id),
+                Some(LnbVoltage::Voltage15V)
             );
             let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
             FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
@@ -2267,8 +2270,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
             assert_eq!(lnb.state(), LnbRuntimeState::Open);
             assert_eq!(
-                lnb.backend_committed_state().voltage,
-                LnbVoltage::Voltage15V
+                guard.registry().lnb_committed_rail_voltage(lnb_id),
+                Some(LnbVoltage::Voltage15V)
             );
             assert_eq!(
                 guard
@@ -3871,10 +3874,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 assert_eq!(registry.lnb_registry().rail_reference_count(a), Some(1));
                 let last = registry.lnb_runtime(b).unwrap();
                 assert_eq!(last.state(), LnbRuntimeState::Quarantined);
-                assert_eq!(
-                    last.backend_committed_state().voltage,
-                    LnbVoltage::Voltage15V
-                );
+                assert_eq!(registry.lnb_committed_rail_voltage(b), None);
                 assert_eq!(last.generation(), 1);
                 assert_eq!(
                     last.last_failure().unwrap().kind,
@@ -3906,7 +3906,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 assert_eq!(registry.lnb_registry().rail_reference_count(b), Some(0));
                 let last = registry.lnb_runtime(b).unwrap();
                 assert_eq!(last.state(), LnbRuntimeState::Open);
-                assert_eq!(last.backend_committed_state(), LnbElectricalState::safe());
+                assert_eq!(
+                    registry.lnb_committed_rail_voltage(b),
+                    Some(LnbVoltage::None)
+                );
                 assert_eq!(last.generation(), 2);
             }
         }
@@ -3976,10 +3979,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     registry.lnb_runtime(b).unwrap().state(),
                     LnbRuntimeState::Open
                 );
-                assert_eq!(
-                    registry.lnb_runtime(b).unwrap().backend_committed_state(),
-                    target
-                );
+                assert_eq!(registry.lnb_committed_rail_voltage(b), Some(target.voltage));
                 assert_eq!(registry.lnb_runtime(b).unwrap().generation(), 1);
             }
         }
@@ -4027,15 +4027,19 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 assert_eq!(first.state(), LnbRuntimeState::Closed);
                 assert!(!first.has_public_voltage_demand());
                 assert_eq!(
-                    first.backend_committed_state().voltage,
-                    LnbVoltage::Voltage15V
+                    guard
+                        .registry()
+                        .lnb_committed_rail_voltage(LnbRuntimeId(first_id)),
+                    Some(LnbVoltage::Voltage15V)
                 );
                 assert_eq!(last.state(), LnbRuntimeState::Open);
                 assert_eq!(last.public_voltage_demand(), Some(LnbVoltage::Voltage15V));
                 assert_eq!(last.registry_state().voltage, LnbVoltage::Voltage15V);
                 assert_eq!(
-                    last.backend_committed_state().voltage,
-                    LnbVoltage::Voltage15V
+                    guard
+                        .registry()
+                        .lnb_committed_rail_voltage(LnbRuntimeId(last_id)),
+                    Some(LnbVoltage::Voltage15V)
                 );
             }
             let authority =
@@ -4070,8 +4074,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .lnb_runtime(LnbRuntimeId(first_id))
                 .unwrap();
             assert_eq!(
-                first.backend_committed_state().voltage,
-                LnbVoltage::Voltage15V
+                guard
+                    .registry()
+                    .lnb_committed_rail_voltage(LnbRuntimeId(first_id)),
+                Some(LnbVoltage::None)
             );
             assert_eq!(first.registry_state(), LnbElectricalState::safe());
             guard
@@ -4101,8 +4107,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .unwrap();
                 assert_eq!(first.registry_state().voltage, LnbVoltage::None);
                 assert_eq!(
-                    first.backend_committed_state().voltage,
-                    LnbVoltage::Voltage15V
+                    guard
+                        .registry()
+                        .lnb_committed_rail_voltage(LnbRuntimeId(first_id)),
+                    Some(LnbVoltage::None)
                 );
                 assert!(!first.has_public_voltage_demand());
             }
@@ -4150,8 +4158,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         assert_eq!(source.state(), LnbRuntimeState::Open);
         assert_eq!(source.registry_state().voltage, LnbVoltage::Voltage15V);
         assert_eq!(
-            source.backend_committed_state().voltage,
-            LnbVoltage::Voltage15V
+            runtime
+                .registry()
+                .lnb_committed_rail_voltage(LnbRuntimeId(10002)),
+            Some(LnbVoltage::Voltage15V)
         );
     }
 

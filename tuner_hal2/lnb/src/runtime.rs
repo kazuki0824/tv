@@ -100,7 +100,6 @@ pub struct LnbRuntime {
     lnb_id: LnbRuntimeId,
     state: LnbRuntimeState,
     registry_state: LnbElectricalState,
-    backend_committed_state: Option<LnbElectricalState>,
     public_voltage_requested: Option<LnbVoltage>,
     callback_registered: bool,
     generation: u64,
@@ -116,7 +115,6 @@ impl LnbRuntime {
             lnb_id,
             state: LnbRuntimeState::Open,
             registry_state: safe,
-            backend_committed_state: None,
             public_voltage_requested: None,
             callback_registered: false,
             generation: 0,
@@ -137,11 +135,6 @@ impl LnbRuntime {
     }
     pub fn registry_state(&self) -> LnbElectricalState {
         self.registry_state
-    }
-    /// 最後の実適用値。未適用時の表示上の初期値は物理OFFの確定証跡ではない。
-    pub fn backend_committed_state(&self) -> LnbElectricalState {
-        self.backend_committed_state
-            .unwrap_or_else(LnbElectricalState::safe)
     }
 
     pub fn public_voltage_demand(&self) -> Option<LnbVoltage> {
@@ -176,12 +169,12 @@ impl LnbRuntime {
     }
 
     /// 公開の需要解除が完了済みで、物理結果不明のない漏れ隔離。
-    /// backend確定値や制御候補は共有レールの過去の証跡であり、需要の正本ではない。
+    /// 制御候補は需要や物理レール確定値の正本ではない。
     pub(crate) fn has_released_drop_leak(&self) -> bool {
         self.has_only_drop_leak() && self.public_voltage_requested.is_none()
     }
 
-    /// 他の需要が残る論理固定給電解放では、物理確定値と公開制御の証跡を保つ。
+    /// 他の需要が残る論理固定給電解放では、レール確定値と公開需要を変更しない。
     pub(crate) fn release_logical_fixed_power(&mut self) {
         if self.public_voltage_requested.is_none()
             && (matches!(
@@ -241,7 +234,6 @@ impl LnbRuntime {
         generation: u64,
         public_voltage: bool,
     ) {
-        self.backend_committed_state = Some(state);
         self.registry_state = state;
         self.generation = generation;
         if public_voltage {
@@ -373,15 +365,9 @@ impl LnbRuntime {
         }
     }
 
-    /// backend確認済みcloseをallocationや追加I/Oなしで完了する。
-    pub(crate) fn commit_successful_close(&mut self) {
-        self.backend_committed_state = Some(LnbElectricalState::safe());
-        self.commit_logical_close();
-    }
-
-    /// 他のendpointがレールを使用中なら電圧の確定値を捏造せず、このendpointだけを閉じる。
-    pub(crate) fn commit_logical_close(&mut self) {
-        // endpointの制御候補は安全値に戻す。物理レールの最後の実適用証跡は別に残す。
+    /// 物理レールの確定値を変更せず、端子の閉鎖だけを確定する。
+    pub(crate) fn commit_close(&mut self) {
+        // 端子の制御候補は安全値に戻し、レールの確定値は所有者だけが更新する。
         self.registry_state = LnbElectricalState::safe();
         self.public_voltage_requested = None;
         self.callback_registered = false;

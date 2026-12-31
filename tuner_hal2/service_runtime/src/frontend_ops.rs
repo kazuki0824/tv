@@ -1800,7 +1800,10 @@ mod fixed_power_begin_tests {
             let guard = runtime.lock().unwrap();
             let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
             assert_eq!(lnb.registry_state().voltage, voltage);
-            assert_eq!(lnb.backend_committed_state().voltage, voltage);
+            assert_eq!(
+                guard.registry().lnb_committed_rail_voltage(lnb_id),
+                Some(voltage)
+            );
             assert_eq!(lnb.public_voltage_demand(), Some(voltage));
             assert_eq!(lnb.state(), LnbRuntimeState::Open);
             assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
@@ -1859,7 +1862,6 @@ mod fixed_power_begin_tests {
                         lnb.state(),
                         lnb.generation(),
                         lnb.registry_state(),
-                        lnb.backend_committed_state(),
                         lnb.last_failure().cloned(),
                     )
                 };
@@ -1898,6 +1900,10 @@ mod fixed_power_begin_tests {
                     );
                     assert_eq!(
                         guard.registry().lnb_committed_rail_voltage(b),
+                        Some(LnbVoltage::Voltage15V)
+                    );
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(a),
                         Some(LnbVoltage::Voltage15V)
                     );
                     assert_eq!(snapshot(&guard, a), before_a);
@@ -3332,11 +3338,11 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                     );
                 }
                 let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
-                // 論理解放で制御候補だけ失効。物理証跡の15Vは保持するので再入の対照は残る。
+                // 論理解放後、最後の別端子のOFFだけが物理レールを確定する。
                 assert_eq!(lnb.registry_state().voltage, LnbVoltage::None);
                 assert_eq!(
-                    lnb.backend_committed_state().voltage,
-                    LnbVoltage::Voltage15V
+                    guard.registry().lnb_committed_rail_voltage(lnb_id),
+                    Some(LnbVoltage::None)
                 );
                 assert_eq!(
                     guard
@@ -3349,8 +3355,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                 );
             }
             if let Some(position) = non_voltage_operation {
-                // Aはcloseしていないので古いendpoint確定値は残る。BのOFF後は
-                // tone/position候補も現在の需要なしから導出し、15Vを復活させない。
+                // 別端子のOFF後は現在の需要なしを維持し、15Vを復活させない。
                 let mut guard = runtime.lock().unwrap();
                 let result = if position {
                     guard
@@ -3371,8 +3376,8 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                 let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
                 assert_eq!(lnb.registry_state().voltage, LnbVoltage::None);
                 assert_eq!(
-                    lnb.backend_committed_state().voltage,
-                    LnbVoltage::Voltage15V
+                    guard.registry().lnb_committed_rail_voltage(lnb_id),
+                    Some(LnbVoltage::None)
                 );
                 assert!(!lnb.has_public_voltage_demand());
                 continue;
