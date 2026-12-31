@@ -3318,10 +3318,8 @@ mod tests {
             .lock()
             .unwrap()
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(crate::RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap()
     }
 

@@ -988,6 +988,7 @@ mod tests {
     use super::*;
     use maleicacid_tuner_hal2_binder_adapter::{AidlObjectGeneration, AidlObjectId};
     use maleicacid_tuner_hal2_demux::{AvDataId, AvMediaEventDescriptor, AvMediaEventMetadata};
+    use maleicacid_tuner_hal2_service_runtime::RootOpenRequest;
 
     #[test]
     fn deferred_callback_wake_failure_preserves_first_error_and_distinct_diagnostic() {
@@ -996,7 +997,6 @@ mod tests {
         };
         use binder::{BinderFeatures, Interface};
         use maleicacid_tuner_hal2_demux::{FilterOpenType, OpenFilterRequest};
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct SilentFilterCallback;
@@ -1058,10 +1058,8 @@ mod tests {
                             .lock()
                             .unwrap()
                             .root_open_txn()
-                            .open_demux_root_object(AidlMethodCall::PublicApi {
-                                object: AidlObjectKind::Tuner,
-                                api: AidlApi::TunerOpenDemux,
-                            })
+                            .open_root_object(RootOpenRequest::Demux)
+                            .map(|(entry, _)| entry)
                             .unwrap();
                         let callback = BnFilterCallback::new_binder(
                             SilentFilterCallback,
@@ -1277,7 +1275,6 @@ mod tests {
         use maleicacid_tuner_hal2_demux::{
             AvHandleReleaseDescriptor, FilterOpenType, OpenFilterRequest,
         };
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         fn av_recovery_count(error: &HalError) -> usize {
@@ -1332,10 +1329,8 @@ mod tests {
                         .lock()
                         .unwrap()
                         .root_open_txn()
-                        .open_demux_root_object(AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenDemux,
-                        })
+                        .open_root_object(RootOpenRequest::Demux)
+                        .map(|(entry, _)| entry)
                         .unwrap();
                     let demux_id = i32::try_from(
                         runtime
