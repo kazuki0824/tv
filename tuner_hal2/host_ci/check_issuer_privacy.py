@@ -238,7 +238,7 @@ METHOD_PROBE = r"""
 mod issuer_privacy_probe {
     use crate::object_close_txn::{
         ObjectCleanupExecutionFence, ObjectArtifactCleanupCommand, ObjectArtifactCleanupKind,
-        ObjectRuntimeCleanupCommand, ObjectRuntimeCleanupKind,
+        ObjectRuntimeCleanupCommand,
     };
     use crate::RuntimeObjectEntry;
     use crate::object_domain_cleanup::{ObjectDomainCleanupCommand, ObjectDomainCleanupKind};
@@ -308,7 +308,7 @@ mod issuer_privacy_probe {
 
     fn forbidden_runtime_cleanup(fence: ObjectCleanupExecutionFence) {
         let _ = ObjectRuntimeCleanupCommand::new(
-            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister, Vec::new(), fence,
+            Vec::new(), fence,
         );
     }
 
@@ -472,7 +472,7 @@ def check_probes(copied, target, crate):
                 "LockedScanReplacement": {"runtime", "guard"},
                 "ReservedFixedPowerBegin": {"runtime", "reservation"},
                 "ObjectArtifactCleanupCommand": {"fence", "target"},
-                "ObjectRuntimeCleanupCommand": {"fence", "kind", "entries"},
+                "ObjectRuntimeCleanupCommand": {"fence", "entries"},
                 "CloseCleanupAuthority": {"owner", "object_id", "generation", "key"},
                 "ObjectCloseUseCasePlan": {"authority", "cascade_entries", "domain_cleanup_step", "artifact_cleanup_commands"},
                 "ObjectCloseCleanupAttempt": {"completion", "cascade_entries", "domain_cleanup_step", "artifact_cleanup_commands", "domain_cleanup_command"},
@@ -480,10 +480,10 @@ def check_probes(copied, target, crate):
                 "CloseCleanupAttemptCompletion": {"identity", "cleanup_result"},
                 "QuarantineCleanupReport": {"owner", "object_id", "generation", "report"},
                 "ObjectDomainCleanupCommand": {"fence", "object_kind", "cleanup_kind"},
-                "PreparedLnbControlTxn": {"lnb_key", "runtime_apply", "backend", "reuse_confirmed_voltage"},
-                "CompletedLnbControlTxn": {"lnb_key", "runtime_apply", "backend_result", "failure_diagnostic"},
-                "PreparedLnbLifecycleClose": {"lnb_key", "runtime_close", "backend"},
-                "ExecutedLnbLifecycleClose": {"lnb_key", "runtime_close", "backend_result", "failure_diagnostic"},
+                "PreparedLnbControlTxn": {"runtime_apply", "backend", "reuse_confirmed_voltage"},
+                "CompletedLnbControlTxn": {"runtime_apply", "backend_result", "failure_diagnostic"},
+                "PreparedLnbLifecycleClose": {"runtime_close", "backend"},
+                "ExecutedLnbLifecycleClose": {"runtime_close", "backend_result", "failure_diagnostic"},
                 "FilterCallbackDeliveryPermit": {"origin", "gate", "object_id", "object_generation", "filter_id"},
                 "FilterEventDeliverySnapshot": {"origin", "object_id", "generation", "filter_id", "delivery_generation", "delivery"},
             },

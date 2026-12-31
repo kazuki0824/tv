@@ -782,7 +782,12 @@ pub(crate) fn parse_pes_header_at_boundary(
         });
     }
     if bytes.len() < 9 {
-        return PesHeaderParseStatus::Incomplete;
+        // 次PUSIで宣言長全体が到着済みと確定した場合だけ、短い固定欄を棄却する。
+        return if end_of_packet && reached_short_pes_length(bytes) {
+            PesHeaderParseStatus::Malformed(PesHeaderError::PacketLength)
+        } else {
+            PesHeaderParseStatus::Incomplete
+        };
     }
     let flags1 = bytes[6];
     let flags2 = bytes[7];
@@ -910,6 +915,9 @@ pub enum PesDropReason {
 impl PesDropReason {
     pub(crate) fn invalidates_timestamp(self) -> bool {
         self.counts_against_delivery()
+            // 宣言長だけが短く本文を持たない旧PESでは、従来の時刻対応を保持する。
+            // 終端で確定した他の構文異常は旧AUとの連結を許さない。
+            || matches!(self, Self::MalformedBufferedPes(cause) if cause != PesHeaderError::PacketLength)
             || matches!(
                 self,
                 Self::InterruptedPes {
@@ -1032,18 +1040,42 @@ impl PesAssembler {
             // private data直後の短い本文では、次PUSIでヘッダー確認範囲が確定する。
             if self.pid == Some(pid) {
                 if let Some(header) = self.next_header.as_ref() {
-                    if let PesHeaderParseStatus::Complete(summary) =
-                        parse_pes_header_at_boundary(header, true)
-                    {
-                        if let Some(header) = self.next_header.take() {
-                            out.extend(self.promote_next_header(pid, header, summary, out.len()));
+                    match parse_pes_header_at_boundary(header, true) {
+                        PesHeaderParseStatus::Complete(summary) => {
+                            if let Some(header) = self.next_header.take() {
+                                out.extend(self.promote_next_header(
+                                    pid,
+                                    header,
+                                    summary,
+                                    out.len(),
+                                ));
+                            }
                         }
+                        PesHeaderParseStatus::Malformed(cause) => {
+                            self.reset_with_drop(
+                                PesDropReason::MalformedNextPes {
+                                    cause,
+                                    discarded_pts_90khz: self
+                                        .header_summary
+                                        .and_then(|pes| pes.pts_90khz),
+                                },
+                                out.len(),
+                            );
+                        }
+                        PesHeaderParseStatus::Incomplete => {}
                     }
                 } else if self.header_summary.is_none() {
-                    if let PesHeaderParseStatus::Complete(summary) =
-                        parse_pes_header_at_boundary(&self.buf, true)
-                    {
-                        self.header_summary = Some(summary);
+                    match parse_pes_header_at_boundary(&self.buf, true) {
+                        PesHeaderParseStatus::Complete(summary) => {
+                            self.header_summary = Some(summary)
+                        }
+                        PesHeaderParseStatus::Malformed(cause) => {
+                            self.reset_with_drop(
+                                PesDropReason::MalformedBufferedPes(cause),
+                                out.len(),
+                            );
+                        }
+                        PesHeaderParseStatus::Incomplete => {}
                     }
                 }
             }
