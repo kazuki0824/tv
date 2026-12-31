@@ -18,7 +18,8 @@ use maleicacid_tuner_hal2_demux::{
     RECORD_SC_TYPE_SC_HEVC, RECORD_SC_TYPE_SC_VVC,
 };
 use maleicacid_tuner_hal2_service_runtime::{
-    CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport, ClassifiedWorkerTerminalResult,
+    collect_filter_callback_av_recovery_result, CallbackDeliveryFailurePhase,
+    CallbackDeliveryFailureReport, ClassifiedWorkerTerminalResult,
     FilterCallbackCompletionRejection, FilterCallbackDeferError,
     FilterCallbackDeliveryDiagnosticPhase, FilterCallbackDeliveryDiagnosticRecord,
     FilterCallbackDispatchPlan, FilterEventDelivery, FilterEventDeliverySnapshot,
@@ -108,7 +109,7 @@ fn release_undelivered_media(
     context: Option<&SharedAidlServiceContext>,
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
     batch: &[FilterEventDeliverySnapshot],
-    recorded_error: Option<HalError>,
+    mut recorded_error: Option<HalError>,
 ) -> Result<(), HalError> {
     let Some(media) = batch
         .iter()
@@ -118,11 +119,7 @@ fn release_undelivered_media(
     };
     let result = (|| {
         let mut service = TunerServiceRuntime::lock_shared(runtime, "未配送AVの返却")?;
-        let mut failures = FirstErrorCollector::new();
-        for snapshot in batch {
-            failures.push_result(service.discard_undelivered_filter_media(snapshot));
-        }
-        failures.into_result()
+        service.discard_undelivered_filter_media_batch(batch)
     })();
     // 配送失敗とは別に、回収自体が失敗した場合だけ記録する。service lockは解放済み。
     let release_result = match result {
@@ -146,8 +143,9 @@ fn release_undelivered_media(
             error,
         ),
     };
-    // 配送側が既に失敗している場合は従来の先着エラーを維持する。
-    recorded_error.map_or(release_result, Err)
+    // 配送側の先頭エラーと独立して実際の回収失敗を保持する。
+    collect_filter_callback_av_recovery_result(release_result, &mut recorded_error);
+    recorded_error.map_or(Ok(()), Err)
 }
 
 // 保留処理の先頭エラーは状態lock内で確定済み。移管先の起床失敗は別の後処理失敗として保持する。
@@ -721,7 +719,8 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
         runtime: &Arc<Mutex<TunerServiceRuntime>>,
         snapshots: Vec<FilterEventDeliverySnapshot>,
     ) -> Result<(), HalError> {
-        let mut failures = FirstErrorCollector::new();
+        let mut failure = None;
+        let mut collect = |result| collect_filter_callback_av_recovery_result(result, &mut failure);
         let mut pending: VecDeque<_> = snapshots.into();
         while let Some(snapshot) = pending.pop_front() {
             let handle = AidlObjectHandle::new(
@@ -744,7 +743,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 }
                 Ok(FilterCallbackDispatchPlan::Deferred) => continue,
                 Ok(FilterCallbackDispatchPlan::Stale) => {
-                    failures.push_result(settle_undelivered_callbacks(
+                    collect(settle_undelivered_callbacks(
                         context.as_ref(),
                         runtime,
                         batch,
@@ -753,7 +752,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     continue;
                 }
                 Err(error) => {
-                    failures.push_result(settle_undelivered_callbacks(
+                    collect(settle_undelivered_callbacks(
                         context.as_ref(),
                         runtime,
                         batch,
@@ -767,7 +766,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 match TunerServiceRuntime::begin_filter_callback_delivery(runtime, &batch[0]) {
                     Ok(Some(permit)) => permit,
                     Ok(None) => {
-                        failures.push_result(retry_current_callback_batch(
+                        collect(retry_current_callback_batch(
                             context.as_ref(),
                             runtime,
                             handle,
@@ -784,7 +783,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                             CallbackDeliveryFailurePhase::RuntimePolicySkip,
                             primary,
                         );
-                        failures.push_result(settle_undelivered_callbacks(
+                        collect(settle_undelivered_callbacks(
                             context.as_ref(),
                             runtime,
                             batch,
@@ -794,11 +793,11 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     }
                 };
             let Some(context) = context else {
-                failures.push_error(HalError::internal(
+                collect(Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "AIDL service context is not available for filter callback delivery",
-                ));
-                failures.push_result(fail_before_callback_call(
+                )));
+                collect(fail_before_callback_call(
                     None,
                     runtime,
                     handle,
@@ -819,14 +818,14 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             let callback = match callback {
                 Ok(callback) => callback,
                 Err(primary) => {
-                    failures.push_result(finish_filter_callback_delivery_failure(
+                    collect(finish_filter_callback_delivery_failure(
                         Some(&context),
                         runtime,
                         handle,
                         CallbackDeliveryFailurePhase::CallbackArtifactLookup,
                         primary,
                     ));
-                    failures.push_result(fail_before_callback_call(
+                    collect(fail_before_callback_call(
                         Some(&context),
                         runtime,
                         handle,
@@ -861,13 +860,13 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                     Err(primary) => {
                         // 独立したMedia/Recordの変換失敗は従来の項目別回収契約を維持する。
                         // まとめて扱う必要があるのはバイト長通知だけ。
-                        failures.push_result(release_undelivered_media(
+                        collect(release_undelivered_media(
                             Some(&context),
                             runtime,
                             std::slice::from_ref(snapshot),
                             None,
                         ));
-                        failures.push_result(finish_filter_callback_delivery_failure(
+                        collect(finish_filter_callback_delivery_failure(
                             Some(&context),
                             runtime,
                             handle,
@@ -880,14 +879,14 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 true
             });
             if let Some(primary) = required_failure {
-                failures.push_result(finish_filter_callback_delivery_failure(
+                collect(finish_filter_callback_delivery_failure(
                     Some(&context),
                     runtime,
                     handle,
                     CallbackDeliveryFailurePhase::EventConversion,
                     primary,
                 ));
-                failures.push_result(fail_before_callback_call(
+                collect(fail_before_callback_call(
                     Some(&context),
                     runtime,
                     handle,
@@ -911,7 +910,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 Ok(true) => {}
                 Ok(false) => {
                     drop(permit);
-                    failures.push_result(retry_current_callback_batch(
+                    collect(retry_current_callback_batch(
                         Some(&context),
                         runtime,
                         handle,
@@ -928,7 +927,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         CallbackDeliveryFailurePhase::RuntimePolicySkip,
                         primary,
                     );
-                    failures.push_result(settle_undelivered_callbacks(
+                    collect(settle_undelivered_callbacks(
                         Some(&context),
                         runtime,
                         batch,
@@ -950,7 +949,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             if let Err(error) = delivery_result {
                 let primary =
                     HalError::callback_failed(operation, format!("binder failure: {error:?}"));
-                failures.push_result(finish_filter_callback_delivery_failure(
+                collect(finish_filter_callback_delivery_failure(
                     Some(&context),
                     runtime,
                     handle,
@@ -970,7 +969,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         .map_err(finish_rejected_issuer_callback)
                 });
                 if let Err(error) = commit_result {
-                    failures.push_result(finish_filter_callback_delivery_failure(
+                    collect(finish_filter_callback_delivery_failure(
                         Some(&context),
                         runtime,
                         handle,
@@ -980,7 +979,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                 }
             }
         }
-        failures.into_result()
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -1267,6 +1266,255 @@ mod tests {
                 operation: "未配送AVの返却"
             },
         );
+    }
+
+    #[test]
+    fn projected_av_batch_keeps_later_recovery_failure_in_delivery_and_diagnostics() {
+        use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::IFilterCallback::{
+            BnFilterCallback, IFilterCallback,
+        };
+        use binder::{BinderFeatures, Interface};
+        use maleicacid_tuner_hal2_demux::{
+            AvHandleReleaseDescriptor, FilterOpenType, OpenFilterRequest,
+        };
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn av_recovery_count(error: &HalError) -> usize {
+            match error {
+                HalError::AvBackingFailure { .. } => 1,
+                HalError::ComposedFailure {
+                    primary, cleanup, ..
+                } => av_recovery_count(primary) + av_recovery_count(cleanup),
+                _ => 0,
+            }
+        }
+        fn check_av_recovery(error: &HalError, expected: &HalError, missing: bool) {
+            fn actual(error: &HalError) -> Option<&HalError> {
+                match error {
+                    HalError::AvBackingFailure { .. } => Some(error),
+                    HalError::ComposedFailure {
+                        primary, cleanup, ..
+                    } => actual(primary).or_else(|| actual(cleanup)),
+                    _ => None,
+                }
+            }
+            assert_eq!(actual(error), missing.then_some(expected));
+            assert_eq!(av_recovery_count(error), usize::from(missing));
+        }
+
+        struct PesProbe(Arc<AtomicUsize>);
+        impl Interface for PesProbe {}
+        impl IFilterCallback for PesProbe {
+            fn onFilterEvent(&self, events: &[DemuxFilterEvent]) -> binder::Result<()> {
+                self.0.fetch_add(
+                    events
+                        .iter()
+                        .filter(|event| matches!(event, DemuxFilterEvent::Pes(_)))
+                        .count(),
+                    Ordering::Relaxed,
+                );
+                Ok(())
+            }
+
+            fn onFilterStatus(&self, _status: DemuxFilterStatus) -> binder::Result<()> {
+                Ok(())
+            }
+        }
+
+        for replan in [false, true] {
+            for fault in 0..3 {
+                for missing in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+                    let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                    let context =
+                        AidlServiceContext::from_shared_runtime_for_test(Arc::clone(&runtime));
+                    let demux = runtime
+                        .lock()
+                        .unwrap()
+                        .root_open_txn()
+                        .open_demux_root_object(AidlMethodCall::PublicApi {
+                            object: AidlObjectKind::Tuner,
+                            api: AidlApi::TunerOpenDemux,
+                        })
+                        .unwrap();
+                    let demux_id = i32::try_from(
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .runtime_object_diagnostic_snapshots()
+                            .into_iter()
+                            .find(|entry| entry.object_id() == demux.object_id())
+                            .unwrap()
+                            .public_runtime_id()
+                            .0,
+                    )
+                    .unwrap();
+                    let calls = Arc::new(AtomicUsize::new(0));
+                    let callback = BnFilterCallback::new_binder(
+                        PesProbe(Arc::clone(&calls)),
+                        BinderFeatures::default(),
+                    );
+                    let open = |open_type| {
+                        crate::child_object_open::open_filter_child_for_owner_object_with_request_builder(
+                        &context, AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation()),
+                        || Ok(OpenFilterRequest { open_type, buffer_size: 4096, callback_present: true }), &callback,
+                    ).unwrap()
+                    };
+                    let audio = open(FilterOpenType::TsAudio);
+                    let healthy = open(FilterOpenType::TsPes);
+                    let audio_id = audio.getId().unwrap();
+                    let healthy_id = healthy.getId().unwrap();
+                    let snapshots = runtime
+                        .lock()
+                        .unwrap()
+                        .project_callback_audio_batch_for_test(demux_id, audio_id, healthy_id);
+                    let (mut media, healthy_events): (Vec<_>, Vec<_>) = snapshots
+                        .into_iter()
+                        .partition(|snapshot| snapshot.filter_id() == audio_id);
+                    media.retain(|snapshot| {
+                        matches!(snapshot.event(), FilterEventDelivery::Media(_))
+                    });
+                    assert_eq!(media.len(), 4);
+                    assert!(media
+                        .windows(2)
+                        .all(|pair| pair[0].immediately_precedes(&pair[1])));
+                    let handle = AidlObjectHandle::new(
+                        AidlObjectKind::Filter,
+                        media[0].object_id(),
+                        media[0].generation(),
+                    );
+                    if replan {
+                        assert!(matches!(
+                            plan_current_callback_batch(
+                                Some(&context),
+                                &runtime,
+                                handle,
+                                &mut media
+                            )
+                            .unwrap(),
+                            FilterCallbackDispatchPlan::Ready
+                                | FilterCallbackDispatchPlan::StartId(_)
+                        ));
+                    }
+                    {
+                        let mut service = runtime.lock().unwrap();
+                        for (index, snapshot) in media.iter().enumerate() {
+                            if missing == Some(index)
+                                || (missing == Some(4) && matches!(index, 0 | 3))
+                            {
+                                let FilterEventDelivery::Media(event) = snapshot.event() else {
+                                    panic!("実Media配送票であること");
+                                };
+                                service
+                                    .release_filter_av_handle_for_any_lifecycle(
+                                        handle.object_id(),
+                                        handle.generation(),
+                                        AvHandleReleaseDescriptor::Empty,
+                                        event.data_id.0,
+                                    )
+                                    .unwrap();
+                            }
+                        }
+                        match fault {
+                            0 => {
+                                service
+                                    .unregister_aidl_object_after_registration_failure_for_test(
+                                        handle.object_id(),
+                                        handle.generation(),
+                                    )
+                                    .unwrap();
+                            }
+                            1 => service.substitute_filter_registry_owner_for_test(
+                                audio_id,
+                                Some(i32::MAX),
+                            ),
+                            _ => service.substitute_filter_registry_owner_for_test(audio_id, None),
+                        }
+                    }
+                    let error = if replan {
+                        let mut pending = VecDeque::from(healthy_events);
+                        let result = retry_current_callback_batch(
+                            Some(&context),
+                            &runtime,
+                            handle,
+                            media,
+                            &mut pending,
+                        );
+                        dispatch_filter_event_snapshots(&context, pending.into()).unwrap();
+                        result.unwrap_err()
+                    } else {
+                        media.extend(healthy_events);
+                        dispatch_filter_event_snapshots(&context, media).unwrap_err()
+                    };
+                    let expected_av = HalError::AvBackingFailure {
+                        filter_id: Some(audio_id),
+                    };
+                    check_av_recovery(&error, &expected_av, missing.is_some());
+                    let expected_primary = match fault {
+                        0 => HalError::invalid_state(
+                            maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+                            "未配送AVのobjectがありません",
+                        ),
+                        1 => HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "live filter demux is missing",
+                        ),
+                        _ => HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "live filter registry entry is missing during callback delivery",
+                        ),
+                    };
+                    assert_eq!(error.primary_error(), &expected_primary);
+                    let diagnostics = context
+                        .filter_callback_delivery_diagnostic_snapshot()
+                        .unwrap();
+                    let records = diagnostics.records();
+                    // 診断記録後のunhealthy化も実失敗し得る。既存の会計診断は残し、
+                    // AV回収失敗はその手前の既存診断に一度だけ保持する。
+                    let expected_count = match fault {
+                        0 => 2,
+                        1 => 4,
+                        _ => 2 + 2 * usize::from(missing.is_some()),
+                    };
+                    assert_eq!(records.len(), expected_count);
+                    assert_eq!(records[0].error.primary_error(), &expected_primary);
+                    if fault == 0 {
+                        check_av_recovery(&records[0].error, &expected_av, missing.is_some());
+                    } else if fault == 1 {
+                        check_av_recovery(&records[2].error, &expected_av, missing.is_some());
+                    } else if missing.is_some() {
+                        assert_eq!(records[2].error, expected_av);
+                    }
+                    assert_eq!(
+                        records
+                            .iter()
+                            .map(|record| av_recovery_count(&record.error))
+                            .sum::<usize>(),
+                        usize::from(missing.is_some())
+                    );
+                    for (index, record) in records.iter().enumerate() {
+                        assert_eq!(record.object_id, handle.object_id());
+                        assert_eq!(record.generation, handle.generation());
+                        assert_eq!(
+                            record.phase,
+                            if index % 2 == 0 {
+                                FilterCallbackDeliveryDiagnosticPhase::CallbackRegistryAccounting
+                            } else {
+                                FilterCallbackDeliveryDiagnosticPhase::RuntimeCallbackAccounting
+                            }
+                        );
+                    }
+                    assert_eq!(
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .active_av_allocations_for_test(demux_id, audio_id),
+                        0
+                    );
+                    assert_eq!(calls.load(Ordering::Relaxed), 1);
+                }
+            }
+        }
     }
 
     #[test]

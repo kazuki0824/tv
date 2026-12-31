@@ -6662,14 +6662,13 @@ mod tests {
                     let before = demux.filter_snapshot(72).unwrap();
                     let before_generation = demux.filter_delivery_generation(72).unwrap();
                     let before_pending_id = demux.pending_filter_start_id(72).unwrap();
-                    let next = FilterPipelineConfig {
-                        tpid: Some(if changed { 301 } else { 300 }),
-                        ..config
+                    let next = FilterConfig {
+                        open_type: FilterOpenType::TsRaw,
+                        tpid: if changed { 301 } else { 300 },
+                        kind: FilterConfigKind::TsRaw,
                     };
-                    let (txn, result) = FilterConfigureTxn::new(72).configure(
-                        &mut demux,
-                        PipelineOpenKind::Raw,
-                        next.clone(),
+                    let (report, result) = demux.configure_filter_runtime_with_typed_request(
+                        FilterRuntimeConfigureRequest::new(72, next.clone()),
                     );
                     if exhausted {
                         assert_eq!(
@@ -6677,10 +6676,17 @@ mod tests {
                             DemuxRuntimeErrorKind::GenerationExhausted
                         );
                         assert_eq!(
-                            txn.outcome(),
+                            report.outcome(),
                             Some(FilterConfigureOutcome::Failed {
-                                failed_step: FilterConfigureStep::Commit
+                                failed_step: FilterConfigureStep::ValidateSettings
                             })
+                        );
+                        assert_eq!(
+                            report.steps(),
+                            &[
+                                FilterConfigureStep::ValidateState,
+                                FilterConfigureStep::ValidateSettings,
+                            ]
                         );
                         assert_eq!(demux.filter_snapshot(72).unwrap(), before);
                         assert_eq!(
@@ -6696,17 +6702,29 @@ mod tests {
                             .unwrap()));
                         assert_eq!(demux.read_filter_fmq_bytes_for_test(72).unwrap(), packet);
                     } else {
+                        let expected = if changed {
+                            FilterConfigureOutcome::Committed
+                        } else {
+                            FilterConfigureOutcome::Noop
+                        };
+                        assert_eq!(result.unwrap(), expected);
+                        assert_eq!(report.outcome(), Some(expected));
                         assert_eq!(
-                            result.unwrap(),
-                            if changed {
-                                FilterConfigureOutcome::Committed
-                            } else {
-                                FilterConfigureOutcome::Noop
-                            }
+                            report.steps(),
+                            &[
+                                FilterConfigureStep::ValidateState,
+                                FilterConfigureStep::ValidateSettings,
+                                if changed {
+                                    FilterConfigureStep::ApplySoftDemuxConfig
+                                } else {
+                                    FilterConfigureStep::ValidateCallbackDelivery
+                                },
+                                FilterConfigureStep::Commit,
+                            ]
                         );
                         assert_eq!(
                             demux.filter_snapshot(72).unwrap().pipeline_config,
-                            Some(next)
+                            Some(next.pipeline_config())
                         );
                         assert_eq!(
                             demux.pending_filter_start_id(72).unwrap(),

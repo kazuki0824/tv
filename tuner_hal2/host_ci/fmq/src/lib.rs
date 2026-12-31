@@ -54,6 +54,7 @@ pub struct FmqQueue {
     capacity: usize,
     bytes: QueueBytes,
     wake_failures_remaining: AtomicUsize,
+    writes_until_failure: AtomicUsize,
 }
 
 impl FmqQueue {
@@ -70,6 +71,7 @@ impl FmqQueue {
             capacity: num_bytes,
             bytes,
             wake_failures_remaining: AtomicUsize::new(0),
+            writes_until_failure: AtomicUsize::new(0),
         })
     }
 
@@ -86,6 +88,14 @@ impl FmqQueue {
     }
 
     pub fn write_checked(&self, data: &[u8]) -> Result<usize, FmqQueueError> {
+        if self.writes_until_failure.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |remaining| (remaining > 0).then(|| remaining - 1),
+        ) == Ok(1)
+        {
+            return Err(FmqQueueError::NativeWriteFailed);
+        }
         let mut bytes = self
             .bytes
             .lock()
@@ -107,6 +117,11 @@ impl FmqQueue {
 
     pub fn current_fill(&self) -> Result<usize, FmqQueueError> {
         self.available_to_read_result()
+    }
+
+    // host試験用。指定回目の実書込みだけを失敗させ、容量照会・既存dataは維持する。
+    pub fn host_ci_fail_write_on_attempt(&self, attempt: usize) {
+        self.writes_until_failure.store(attempt, Ordering::Release);
     }
 
     // host試験用。対象queueだけのEventFlag wake失敗を注入し、payloadは維持する。

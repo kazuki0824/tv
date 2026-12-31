@@ -780,6 +780,11 @@ impl QueueRuntime {
         self.wake(event_mask)
     }
 
+    #[cfg(all(not(target_os = "android"), feature = "test-playback-fmq"))]
+    pub(super) fn fail_write_on_attempt_for_test(&self, attempt: usize) {
+        self.queue.host_ci_fail_write_on_attempt(attempt);
+    }
+
     #[cfg(all(test, not(target_os = "android")))]
     pub(crate) fn fail_next_wakes_for_test(&self, count: usize) {
         self.queue.host_ci_fail_next_wakes(count);

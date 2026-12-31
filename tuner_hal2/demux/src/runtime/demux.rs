@@ -2945,6 +2945,19 @@ impl DemuxRuntime {
         Ok(vec![drained])
     }
 
+    #[cfg(all(not(target_os = "android"), feature = "test-playback-fmq"))]
+    pub fn fail_filter_fmq_write_on_attempt_for_test(
+        &self,
+        filter_id: i32,
+        attempt: usize,
+    ) -> Result<(), DemuxRuntimeError> {
+        self.filter_queue_runtimes
+            .get(&filter_id)
+            .ok_or(DemuxRuntimeError::queue_missing(filter_id))?
+            .fail_write_on_attempt_for_test(attempt);
+        Ok(())
+    }
+
     // 実FMQのread pointerを進める試験用読取り。mirrorではない。
     #[cfg(any(test, feature = "test-playback-fmq"))]
     pub fn read_filter_fmq_bytes_for_test(

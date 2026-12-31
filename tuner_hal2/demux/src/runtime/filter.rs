@@ -859,7 +859,7 @@ impl FilterRuntime {
     pub fn mark_failed(&mut self) {
         self.audio_timestamp_association.reset();
         self.video_timestamp_association.reset();
-        self.pending_start_id = None;
+        // 確定済み通知は失敗後も配送可能な場合があり、その通知に先行するIDを保持する。
         self.state = FilterRuntimeState::Failed;
         self.delivery_not_before = None;
     }
@@ -884,7 +884,7 @@ impl FilterRuntime {
         Ok(())
     }
 
-    // 未通知の再設定はデータ/入力境界で失効させない。失敗または配送確定だけで消費する。
+    // 未通知の再設定はデータ/入力境界やproducer失敗で消費しない。配送確定または次の再設定で更新する。
     pub(crate) const fn pending_start_id(&self) -> Option<i32> {
         match self.pending_start_id {
             Some(id) => Some(id.value()),

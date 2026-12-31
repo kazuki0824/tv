@@ -708,6 +708,21 @@ impl TunerServiceRuntime {
         self.release_filter_av_allocation(filter_id, descriptor, av_data_id)
     }
 
+    /// 未配送通知を全件精算し、先頭の主因と実際のAV回収副因を保持する。
+    pub fn discard_undelivered_filter_media_batch(
+        &mut self,
+        snapshots: &[crate::FilterEventDeliverySnapshot],
+    ) -> Result<(), HalError> {
+        let mut failure = None;
+        for snapshot in snapshots {
+            super::collect_filter_callback_av_recovery_result(
+                self.discard_undelivered_filter_media(snapshot),
+                &mut failure,
+            );
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
     pub fn discard_undelivered_filter_media(
         &mut self,
         snapshot: &crate::FilterEventDeliverySnapshot,

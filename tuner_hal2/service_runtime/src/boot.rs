@@ -1405,6 +1405,31 @@ impl CallbackArtifactResetCommand {
     }
 }
 
+/// 先頭の主因と既報の診断精算を保ち、最初の実AV回収失敗を追加する。
+pub fn collect_filter_callback_av_recovery_result(
+    result: Result<(), HalError>,
+    first: &mut Option<HalError>,
+) {
+    let Err(error) = result else {
+        return;
+    };
+    let Some(primary) = first.take() else {
+        *first = Some(error);
+        return;
+    };
+    // 既存の診断精算を保持し、既に実回収失敗があれば二重の副因を作らない。
+    *first = Some(match first_av_recovery_error(&error) {
+        Some(cleanup) if first_av_recovery_error(&primary).is_none() => {
+            compose_primary_cleanup_failure(
+                "Filter通知の一括処理で後片付けにも失敗しました",
+                primary,
+                cleanup.clone(),
+            )
+        }
+        _ => primary,
+    });
+}
+
 // 投影自体の失敗と、投影せず精算したときだけ生じた失敗を区別する。
 enum FilterProjectionFailure {
     Projection(HalError),
@@ -1421,20 +1446,36 @@ impl FilterProjectionFailure {
             *first = Some(error);
             return;
         };
-        // 既に実際の副因があれば先着順を維持する。別票の投影失敗だけでは副因を作らない。
+        // 主因自体がAV回収失敗、または既に実際の副因を持つ場合は先着順を維持する。
+        // 別票の主処理失敗だけでは副因を作らない。
         let cleanup = if settlement {
             Some(error)
         } else {
             first_filter_callback_cleanup_error(&error).cloned()
         };
         *first = Some(match cleanup {
-            Some(cleanup) if primary.cleanup_error().is_none() => compose_primary_cleanup_failure(
-                "Filter通知の一括処理で後片付けにも失敗しました",
-                primary,
-                cleanup,
-            ),
+            Some(cleanup)
+                if primary.cleanup_error().is_none()
+                    && !matches!(primary.primary_error(), HalError::AvBackingFailure { .. }) =>
+            {
+                compose_primary_cleanup_failure(
+                    "Filter通知の一括処理で後片付けにも失敗しました",
+                    primary,
+                    cleanup,
+                )
+            }
             _ => primary,
         });
+    }
+}
+
+fn first_av_recovery_error(error: &HalError) -> Option<&HalError> {
+    match error {
+        HalError::AvBackingFailure { .. } => Some(error),
+        HalError::ComposedFailure {
+            primary, cleanup, ..
+        } => first_av_recovery_error(primary).or_else(|| first_av_recovery_error(cleanup)),
+        _ => None,
     }
 }
 
@@ -2106,6 +2147,58 @@ impl TunerServiceRuntime {
     }
 }
 
+#[cfg(any(test, feature = "aidl-service-test-support"))]
+fn packet_with_payload(pid: u16, payload_unit_start: bool, payload: &[u8]) -> [u8; TS_PACKET_SIZE] {
+    let mut packet = [0xffu8; TS_PACKET_SIZE];
+    packet[0] = 0x47;
+    packet[1] = ((pid >> 8) as u8) & 0x1f;
+    if payload_unit_start {
+        packet[1] |= 0x40;
+    }
+    packet[2] = pid as u8;
+    let adaptation_len = TS_PACKET_SIZE - 5 - payload.len();
+    packet[3] = 0x30;
+    packet[4] = adaptation_len as u8;
+    if adaptation_len > 0 {
+        packet[5] = 0;
+    }
+    let payload_offset = 5 + adaptation_len;
+    packet[payload_offset..payload_offset + payload.len()].copy_from_slice(payload);
+    packet
+}
+
+#[cfg(any(test, feature = "aidl-service-test-support"))]
+fn push_and_project(
+    runtime: &mut TunerServiceRuntime,
+    demux_id: i32,
+    packet: &[u8; TS_PACKET_SIZE],
+) -> (PipelineReport, Vec<FilterEventDeliverySnapshot>) {
+    use maleicacid_tuner_hal2_demux::ValidatedPacketIngressRequest;
+    let validated = ValidatedTsPacket::validate(packet).expect("test TS packet is valid");
+    let mut report = runtime
+        .registry
+        .demux_runtime_mut(DemuxRuntimeId(demux_id))
+        .expect("test demux runtime exists")
+        .push_validated_ts_packet_from_typed_request(ValidatedPacketIngressRequest::new(
+            &validated,
+            TsInputOrigin::frontend(1),
+        ));
+    let snapshots = runtime
+        .filter_event_delivery_snapshots(std::slice::from_mut(&mut report), &mut BTreeSet::new())
+        .expect("試験のfilter event投影は成功する必要があります");
+    (report, snapshots)
+}
+
+#[cfg(any(test, feature = "aidl-service-test-support"))]
+fn callback_test_audio_pes() -> Vec<u8> {
+    // 48kHz AAC-LCの13byte ADTSを4個、PTS=90000の同じPESへ格納する。
+    let mut pes = vec![0, 0, 1, 0xc0, 0, 60, 0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21];
+    for _ in 0..4 {
+        pes.extend_from_slice(&[0xff, 0xf8, 0x4c, 0x80, 1, 0xa0, 0, 0, 0, 1, 2, 3, 4]);
+    }
+    pes
+}
+
 #[cfg(test)]
 mod raw_filter_event_projection_tests {
     use super::*;
@@ -2113,29 +2206,6 @@ mod raw_filter_event_projection_tests {
         FilterConfigKind, FilterStatusEvent, PesSettings, PipelineGeneratedEvent, SectionCondition,
         SectionConditionKind, ValidatedPacketIngressRequest,
     };
-
-    fn packet_with_payload(
-        pid: u16,
-        payload_unit_start: bool,
-        payload: &[u8],
-    ) -> [u8; TS_PACKET_SIZE] {
-        let mut packet = [0xffu8; TS_PACKET_SIZE];
-        packet[0] = 0x47;
-        packet[1] = ((pid >> 8) as u8) & 0x1f;
-        if payload_unit_start {
-            packet[1] |= 0x40;
-        }
-        packet[2] = pid as u8;
-        let adaptation_len = TS_PACKET_SIZE - 5 - payload.len();
-        packet[3] = 0x30;
-        packet[4] = adaptation_len as u8;
-        if adaptation_len > 0 {
-            packet[5] = 0;
-        }
-        let payload_offset = 5 + adaptation_len;
-        packet[payload_offset..payload_offset + payload.len()].copy_from_slice(payload);
-        packet
-    }
 
     #[test]
     fn final_reference_record_survives_until_runtime_cleanup() {
@@ -2206,10 +2276,20 @@ mod raw_filter_event_projection_tests {
     }
 
     fn configured_raw_filter_in(
+        runtime: TunerServiceRuntime,
+        open_type: FilterOpenType,
+        pid: i32,
+        kind: FilterConfigKind,
+    ) -> (TunerServiceRuntime, i32, i32) {
+        configured_raw_filter_in_with_capacity(runtime, open_type, pid, kind, 4096)
+    }
+
+    fn configured_raw_filter_in_with_capacity(
         mut runtime: TunerServiceRuntime,
         open_type: FilterOpenType,
         pid: i32,
         kind: FilterConfigKind,
+        buffer_size: i32,
     ) -> (TunerServiceRuntime, i32, i32) {
         let demux = runtime
             .transact_allocate_demux_runtime()
@@ -2223,7 +2303,7 @@ mod raw_filter_event_projection_tests {
                 filter.id.0,
                 &OpenFilterRequest {
                     open_type,
-                    buffer_size: 4096,
+                    buffer_size,
                     callback_present: true,
                 },
             )
@@ -2272,29 +2352,6 @@ mod raw_filter_event_projection_tests {
             })
             .expect("test filter object registration succeeds");
         (runtime, demux.id.0, filter.id.0)
-    }
-
-    fn push_and_project(
-        runtime: &mut TunerServiceRuntime,
-        demux_id: i32,
-        packet: &[u8; TS_PACKET_SIZE],
-    ) -> (PipelineReport, Vec<FilterEventDeliverySnapshot>) {
-        let validated = ValidatedTsPacket::validate(packet).expect("test TS packet is valid");
-        let mut report = runtime
-            .registry
-            .demux_runtime_mut(DemuxRuntimeId(demux_id))
-            .expect("test demux runtime exists")
-            .push_validated_ts_packet_from_typed_request(ValidatedPacketIngressRequest::new(
-                &validated,
-                TsInputOrigin::frontend(1),
-            ));
-        let snapshots = runtime
-            .filter_event_delivery_snapshots(
-                std::slice::from_mut(&mut report),
-                &mut BTreeSet::new(),
-            )
-            .expect("試験のfilter event投影は成功する必要があります");
-        (report, snapshots)
     }
 
     fn assert_data_ready_without_typed_event(snapshots: &[FilterEventDeliverySnapshot]) {
@@ -2858,15 +2915,6 @@ mod raw_filter_event_projection_tests {
                 s.filter_id == filter_id && s.event().clone() == FilterEventDelivery::StartId(id)
             })
             .unwrap()
-    }
-
-    fn callback_test_audio_pes() -> Vec<u8> {
-        // 48kHz AAC-LCの13byte ADTSを4個、PTS=90000の同じPESへ格納する。
-        let mut pes = vec![0, 0, 1, 0xc0, 0, 60, 0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21];
-        for _ in 0..4 {
-            pes.extend_from_slice(&[0xff, 0xf8, 0x4c, 0x80, 1, 0xa0, 0, 0, 0, 1, 2, 3, 4]);
-        }
-        pes
     }
 
     #[cfg(feature = "test-playback-fmq")]
@@ -4211,6 +4259,173 @@ mod raw_filter_event_projection_tests {
                     );
                 } else {
                     assert_eq!(error.cleanup_error(), None);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn projected_av_batch_recovery_retains_later_actual_failure() {
+        use crate::registry::FilterRegistryEntry;
+        use maleicacid_tuner_hal2_demux::{AvHandleReleaseDescriptor, AvSettings};
+
+        let packet = packet_with_payload(0x100, true, &callback_test_audio_pes());
+        for replan in [false, true] {
+            for fault in 0..3 {
+                for missing in [None, Some(0), Some(1), Some(2), Some(3), Some(4)] {
+                    let (mut service, demux_id, audio) = configured_raw_filter(
+                        FilterOpenType::TsAudio,
+                        0x100,
+                        FilterConfigKind::TsAv(AvSettings {
+                            is_passthrough: false,
+                            is_secure_memory: false,
+                        }),
+                    );
+                    let healthy = add_callback_test_filter(
+                        &mut service,
+                        demux_id,
+                        &callback_test_config(false, false),
+                        None,
+                    );
+                    let (_, snapshots) = push_and_project(&mut service, demux_id, &packet);
+                    let (mut media, healthy_events): (Vec<_>, Vec<_>) = snapshots
+                        .into_iter()
+                        .filter(|snapshot| snapshot.has_callback_order())
+                        .partition(|snapshot| snapshot.filter_id() == audio);
+                    media.retain(|snapshot| {
+                        matches!(snapshot.event(), FilterEventDelivery::Media(_))
+                    });
+                    assert_eq!(media.len(), 4);
+                    assert!(media
+                        .windows(2)
+                        .all(|pair| pair[0].immediately_precedes(&pair[1])));
+                    let object = media[0].object_id();
+                    let generation = media[0].generation();
+                    if replan {
+                        // 初回の投影・計画は正常に成立する。
+                        assert!(matches!(
+                            service.plan_filter_callback_dispatch(&media[0]).unwrap(),
+                            FilterCallbackDispatchPlan::Ready
+                                | FilterCallbackDispatchPlan::StartId(_)
+                        ));
+                    }
+                    // 全位置の単独欠損に加え、最初と最後の2件を欠損させる。
+                    for (index, snapshot) in media.iter().enumerate() {
+                        if missing == Some(index) || (missing == Some(4) && matches!(index, 0 | 3))
+                        {
+                            let FilterEventDelivery::Media(event) = snapshot.event() else {
+                                panic!("音声PESの実配送票を取得すること");
+                            };
+                            service
+                                .release_filter_av_handle_for_any_lifecycle(
+                                    object,
+                                    generation,
+                                    AvHandleReleaseDescriptor::Empty,
+                                    event.data_id.0,
+                                )
+                                .unwrap();
+                        }
+                    }
+                    let removed_object = if fault == 0 {
+                        Some(service.object_table.remove(object, generation).unwrap())
+                    } else {
+                        None
+                    };
+                    let removed_filter = if fault != 0 {
+                        Some(
+                            service
+                                .registry
+                                .unregister_filter(FilterRuntimeId(audio))
+                                .unwrap(),
+                        )
+                    } else {
+                        None
+                    };
+                    if fault == 1 {
+                        service
+                            .registry
+                            .register_filter(FilterRegistryEntry {
+                                id: FilterRuntimeId(audio),
+                                owner_demux_id: i32::MAX,
+                            })
+                            .unwrap();
+                    }
+                    let plan = service.plan_filter_callback_dispatch(&media[0]);
+                    let prior = match plan {
+                        Ok(FilterCallbackDispatchPlan::Stale) if fault == 0 => None,
+                        Err(error) if fault != 0 => Some(error),
+                        other => panic!("期待しない計画結果: {other:?}"),
+                    };
+                    let result = service.discard_undelivered_filter_media_batch(&media);
+                    let recovery_error = result.err();
+                    let expected_av = HalError::AvBackingFailure {
+                        filter_id: Some(audio),
+                    };
+                    match fault {
+                        0 | 1 => {
+                            let primary = HalError::invalid_state(
+                                HalInvalidStateKind::InvalidLifecycle,
+                                if fault == 0 {
+                                    "未配送AVのobjectがありません"
+                                } else {
+                                    "owner demux runtimeが見つかりません"
+                                },
+                            );
+                            let error = recovery_error.as_ref().unwrap();
+                            assert_eq!(error.primary_error(), &primary);
+                            assert_eq!(error.cleanup_error(), missing.map(|_| &expected_av));
+                        }
+                        _ => assert_eq!(recovery_error, missing.map(|_| expected_av.clone())),
+                    }
+                    let mut result = prior.clone();
+                    collect_filter_callback_av_recovery_result(
+                        recovery_error.map_or(Ok(()), Err),
+                        &mut result,
+                    );
+                    if let Some(expected) = prior {
+                        let error = result.unwrap();
+                        assert_eq!(error.primary_error(), &expected);
+                        assert_eq!(error.cleanup_error(), missing.map(|_| &expected_av));
+                    } else if let Some(error) = result {
+                        assert_eq!(error.cleanup_error(), missing.map(|_| &expected_av));
+                    } else {
+                        panic!("object欠損は主因を保持すること");
+                    }
+                    assert_eq!(
+                        service
+                            .registry
+                            .demux_runtime(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .av_flow_diagnostic_snapshot(audio)
+                            .unwrap()
+                            .active_event_local,
+                        0
+                    );
+                    // 障害側の登録だけを戻し、正常側の通知が配送できることを確認する。
+                    if let Some(entry) = removed_object {
+                        service.object_table.insert(entry).unwrap();
+                    }
+                    if let Some(entry) = removed_filter {
+                        if fault == 1 {
+                            service
+                                .registry
+                                .unregister_filter(FilterRuntimeId(audio))
+                                .unwrap();
+                        }
+                        service.registry.register_filter(entry).unwrap();
+                    }
+                    let runtime = Arc::new(Mutex::new(service));
+                    let mut healthy_count = 0;
+                    for event in &healthy_events {
+                        if event.filter_id() == healthy
+                            && matches!(event.event(), FilterEventDelivery::Pes { .. })
+                        {
+                            deliver_current_for_test(&runtime, event);
+                            healthy_count += 1;
+                        }
+                    }
+                    assert_eq!(healthy_count, 1);
                 }
             }
         }
@@ -7441,6 +7656,246 @@ mod raw_filter_event_projection_tests {
                                 b_bytes
                             }
                         );
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(not(target_os = "android"), feature = "test-playback-fmq"))]
+    #[test]
+    fn later_fmq_failure_preserves_start_id_before_committed_notices() {
+        use maleicacid_tuner_hal2_demux::FilterRuntimeState;
+        let raw = FilterConfig {
+            open_type: FilterOpenType::TsRaw,
+            tpid: 0x100,
+            kind: FilterConfigKind::TsRaw,
+        };
+        for config in [
+            callback_test_config(false, false),
+            callback_test_config(true, false),
+            raw,
+        ] {
+            let section = config.open_type == FilterOpenType::TsSection;
+            let raw = config.open_type == FilterOpenType::TsRaw;
+            let (a, a_bytes) = callback_test_data(section, false);
+            let (b, b_bytes) = callback_test_data(section, true);
+            for depth in 0..=3 {
+                for playback in [false, true] {
+                    for split in [false, true] {
+                        for (cc_a, cc_b) in [(0, 1), (15, 0), (0, 2)] {
+                            // 0:通常、1:二回目のNativeWriteFailed、2:二回目の容量不足。
+                            for fault in 0..=2 {
+                                // 0:初回、1:再開後未通知ID、2:再開後ID確定済み。
+                                for history in 0..=2 {
+                                    let first_len =
+                                        if raw { TS_PACKET_SIZE } else { a_bytes.len() };
+                                    let (mut service, demux_id, filter_id) =
+                                        configured_raw_filter_in_with_capacity(
+                                            TunerServiceRuntime::new(),
+                                            config.open_type,
+                                            config.tpid,
+                                            config.kind.clone(),
+                                            (if fault == 2 { first_len } else { 4096 }) as i32,
+                                        );
+                                    attach_test_raw_chain(
+                                        &mut service,
+                                        demux_id,
+                                        filter_id,
+                                        config.tpid,
+                                        depth,
+                                    );
+                                    let playback_dvr = playback.then(|| {
+                                        open_callback_test_playback(&mut service, demux_id)
+                                    });
+                                    let runtime = Arc::new(Mutex::new(service));
+                                    let mut first = packet_with_payload(0x100, true, &a);
+                                    first[3] |= cc_a;
+                                    let mut second = packet_with_payload(0x100, true, &b);
+                                    second[3] |= cc_b;
+                                    let input = |packets: &[[u8; TS_PACKET_SIZE]]| {
+                                        if let Some((dvr_id, object_id)) = playback_dvr {
+                                            runtime
+                                                .lock()
+                                                .unwrap()
+                                                .registry
+                                                .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                                                .unwrap()
+                                                .write_playback_dvr_queue_bytes_for_test(
+                                                    dvr_id,
+                                                    &packets.concat(),
+                                                )
+                                                .unwrap();
+                                            TunerServiceRuntime::consume_playback_dvr_for_object(
+                                                &runtime,
+                                                object_id,
+                                                AidlObjectGeneration(1),
+                                            )
+                                            .unwrap()
+                                            .snapshots
+                                        } else {
+                                            let mut service = runtime.lock().unwrap();
+                                            let mut reports = packets.iter().map(|packet| {
+                                                let validated = ValidatedTsPacket::validate(packet).unwrap();
+                                                service.registry.demux_runtime_mut(DemuxRuntimeId(demux_id)).unwrap()
+                                                    .push_validated_ts_packet_from_typed_request(ValidatedPacketIngressRequest::new(
+                                                        &validated, TsInputOrigin::frontend(1),
+                                                    ))
+                                            }).collect::<Vec<_>>();
+                                            service
+                                                .filter_event_delivery_snapshots(
+                                                    &mut reports,
+                                                    &mut BTreeSet::new(),
+                                                )
+                                                .unwrap()
+                                        }
+                                    };
+                                    if history != 0 {
+                                        restart_callback_test_filter(
+                                            &mut runtime.lock().unwrap(),
+                                            filter_id,
+                                            &config,
+                                        );
+                                    }
+                                    if history == 2 {
+                                        // 実入力によりIDを一度確定し、実FMQを読み取って対照の空き容量を揃える。
+                                        let mut prior = packet_with_payload(0x100, true, &a);
+                                        prior[3] |= (cc_a + 15) & 15;
+                                        let notices = input(&[prior]);
+                                        complete_callback_for_test(
+                                            &runtime,
+                                            start_id_snapshot(&notices, filter_id, 1),
+                                        );
+                                        for notice in notices.iter().filter(|notice| {
+                                            !matches!(
+                                                notice.event(),
+                                                FilterEventDelivery::StartId(_)
+                                            )
+                                        }) {
+                                            complete_callback_for_test(&runtime, notice);
+                                        }
+                                        assert_eq!(
+                                            runtime
+                                                .lock()
+                                                .unwrap()
+                                                .registry
+                                                .demux_runtime(DemuxRuntimeId(demux_id))
+                                                .unwrap()
+                                                .read_filter_fmq_bytes_for_test(filter_id)
+                                                .unwrap()
+                                                .len(),
+                                            first_len
+                                        );
+                                    }
+                                    if fault == 1 {
+                                        runtime
+                                            .lock()
+                                            .unwrap()
+                                            .registry
+                                            .demux_runtime(DemuxRuntimeId(demux_id))
+                                            .unwrap()
+                                            .fail_filter_fmq_write_on_attempt_for_test(filter_id, 2)
+                                            .unwrap();
+                                    }
+                                    let snapshots = if split {
+                                        let mut snapshots = input(&[first]);
+                                        snapshots.extend(input(&[second]));
+                                        snapshots
+                                    } else {
+                                        input(&[first, second])
+                                    };
+                                    let expected_first =
+                                        if raw { first.to_vec() } else { a_bytes.clone() };
+                                    let second_bytes = if raw {
+                                        second.to_vec()
+                                    } else {
+                                        b_bytes.clone()
+                                    };
+                                    {
+                                        let service = runtime.lock().unwrap();
+                                        let demux = service
+                                            .registry
+                                            .demux_runtime(DemuxRuntimeId(demux_id))
+                                            .unwrap();
+                                        assert_eq!(
+                                            demux.filter_snapshot(filter_id).unwrap().state,
+                                            if fault == 1 {
+                                                FilterRuntimeState::Failed
+                                            } else {
+                                                FilterRuntimeState::Started
+                                            }
+                                        );
+                                        assert_eq!(
+                                            demux
+                                                .read_filter_fmq_bytes_for_test(filter_id)
+                                                .unwrap(),
+                                            if fault == 0 {
+                                                [expected_first, second_bytes].concat()
+                                            } else {
+                                                expected_first
+                                            }
+                                        );
+                                    }
+                                    let notices = snapshots
+                                        .iter()
+                                        .filter(|snapshot| snapshot.filter_id() == filter_id)
+                                        .collect::<Vec<_>>();
+                                    let expected_id = history == 1;
+                                    let data = notices
+                                        .iter()
+                                        .filter(|snapshot| match snapshot.event() {
+                                            FilterEventDelivery::Pes { .. }
+                                            | FilterEventDelivery::Section { .. } => !raw,
+                                            FilterEventDelivery::Status(
+                                                FilterStatusEvent::DataReady,
+                                            ) => raw,
+                                            _ => false,
+                                        })
+                                        .copied()
+                                        .collect::<Vec<_>>();
+                                    assert!(!data.is_empty());
+                                    if expected_id {
+                                        // 一括・分割とも、先行dataの開始前に未通知IDを要求する。
+                                        assert!(TunerServiceRuntime::begin_filter_callback_delivery(&runtime, data[0]).unwrap().is_none(),
+                                            "未通知IDを追い越した: {config:?} depth={depth} playback={playback} split={split} cc={cc_a}/{cc_b} fault={fault}");
+                                        let id = start_id_snapshot(&snapshots, filter_id, 1);
+                                        complete_callback_for_test(&runtime, id);
+                                        assert!(
+                                            TunerServiceRuntime::begin_filter_callback_delivery(
+                                                &runtime, id
+                                            )
+                                            .unwrap()
+                                            .is_none()
+                                        );
+                                    } else {
+                                        assert!(!notices.iter().any(|snapshot| matches!(
+                                            snapshot.event(),
+                                            FilterEventDelivery::StartId(_)
+                                        )));
+                                    }
+                                    // 旧IDが確定したら先行通知だけでなく、全正常通知を順番通りに配送する。
+                                    for notice in notices {
+                                        if !matches!(
+                                            notice.event(),
+                                            FilterEventDelivery::StartId(_)
+                                        ) {
+                                            complete_callback_for_test(&runtime, notice);
+                                        }
+                                    }
+                                    assert_eq!(
+                                        runtime
+                                            .lock()
+                                            .unwrap()
+                                            .registry
+                                            .demux_runtime(DemuxRuntimeId(demux_id))
+                                            .unwrap()
+                                            .pending_filter_start_id(filter_id)
+                                            .unwrap(),
+                                        None
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -11378,6 +11833,73 @@ impl TunerServiceRuntime {
         generation: AidlObjectGeneration,
     ) -> Result<RuntimeObjectEntry, RuntimeObjectTableError> {
         self.object_table.remove(object_id, generation)
+    }
+
+    #[cfg(feature = "aidl-service-test-support")]
+    pub fn project_callback_audio_batch_for_test(
+        &mut self,
+        demux_id: i32,
+        audio_id: i32,
+        healthy_id: i32,
+    ) -> Vec<FilterEventDeliverySnapshot> {
+        use maleicacid_tuner_hal2_demux::{AvSettings, FilterConfigKind, PesSettings};
+        for config in [
+            (
+                audio_id,
+                FilterOpenType::TsAudio,
+                FilterConfigKind::TsAv(AvSettings {
+                    is_passthrough: false,
+                    is_secure_memory: false,
+                }),
+            ),
+            (
+                healthy_id,
+                FilterOpenType::TsPes,
+                FilterConfigKind::TsPes(PesSettings {
+                    stream_id: 0xffff,
+                    raw: false,
+                }),
+            ),
+        ] {
+            self.configure_filter_runtime_request(
+                config.0,
+                FilterConfig {
+                    open_type: config.1,
+                    tpid: 0x100,
+                    kind: config.2,
+                },
+            )
+            .unwrap();
+            self.transact_start_filter_runtime(config.0).unwrap();
+        }
+        let packet = packet_with_payload(0x100, true, &callback_test_audio_pes());
+        push_and_project(self, demux_id, &packet).1
+    }
+
+    #[cfg(feature = "aidl-service-test-support")]
+    pub fn substitute_filter_registry_owner_for_test(
+        &mut self,
+        filter_id: i32,
+        owner_demux_id: Option<i32>,
+    ) {
+        let mut entry = self
+            .registry
+            .unregister_filter(FilterRuntimeId(filter_id))
+            .unwrap();
+        if let Some(owner_demux_id) = owner_demux_id {
+            entry.owner_demux_id = owner_demux_id;
+            self.registry.register_filter(entry).unwrap();
+        }
+    }
+
+    #[cfg(feature = "aidl-service-test-support")]
+    pub fn active_av_allocations_for_test(&self, demux_id: i32, filter_id: i32) -> usize {
+        self.registry
+            .demux_runtime(DemuxRuntimeId(demux_id))
+            .unwrap()
+            .av_flow_diagnostic_snapshot(filter_id)
+            .unwrap()
+            .active_event_local
     }
 
     #[cfg(feature = "aidl-service-test-support")]
