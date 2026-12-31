@@ -330,18 +330,17 @@ impl TunerServiceRuntime {
             for (filter_id, previous, threshold, snapshot) in demux.take_av_flow_shortage_samples()
             {
                 // 同一report内の診断はfilterの正本PIDを保持している。
-                let pid = report
-                    .observations()
-                    .diagnostics
-                    .iter()
-                    .find_map(|diagnostic| match diagnostic {
-                        PipelineDiagnostic::AvSharedBackingFailure {
-                            pid,
-                            filter_id: reported_id,
-                            ..
-                        } if *reported_id == filter_id => Some(*pid),
-                        _ => None,
-                    });
+                let pid =
+                    report.observations().diagnostics.iter().find_map(
+                        |diagnostic| match diagnostic {
+                            PipelineDiagnostic::AvSharedBackingFailure {
+                                pid,
+                                filter_id: reported_id,
+                                ..
+                            } if *reported_id == filter_id => Some(*pid),
+                            _ => None,
+                        },
+                    );
                 log::warn!(
                     "HAL_AV_FLOW kind=allocation_failed demux={} generation={} pid={:?} filter={} shortage={} crossed_threshold={} previous_threshold={} delivered={} released={} discarded={} event_local={} active_bytes={}",
                     demux_id, demux_generation, pid, filter_id,
