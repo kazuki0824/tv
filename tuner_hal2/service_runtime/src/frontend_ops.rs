@@ -50,9 +50,6 @@ pub(crate) enum FrontendOperationEvent {
         notifier: FrontendScanNotifier,
         notification: FrontendScanNotification,
     },
-    ScanContinuationEnd {
-        notifier: FrontendScanNotifier,
-    },
     StreamIdList {
         stream_ids: Vec<i32>,
     },
@@ -502,11 +499,6 @@ impl FrontendTuneScanTxn {
                 notifier,
                 notification,
             } => notifier(frontend_id, operation_generation, notification),
-            FrontendOperationEvent::ScanContinuationEnd { notifier } => notifier(
-                frontend_id,
-                operation_generation,
-                FrontendScanNotification::End,
-            ),
             FrontendOperationEvent::StreamIdList { .. } => {
                 return Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -663,6 +655,40 @@ impl FrontendTuneScanTxn {
         }
     }
 
+    fn fixed_power_is_confirmed(runtime: &TunerServiceRuntime, lnb_id: LnbRuntimeId) -> bool {
+        runtime.registry().lnb_committed_rail_voltage(lnb_id)
+            == Some(maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V)
+            && runtime.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
+                lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
+                    && lnb.registry_state().voltage
+                        == maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
+            })
+    }
+
+    // 開始・再入を確定する状態lock内でだけ、準備後に失われた給電を拒否する。
+    // 開始予約が残る間はlease寿命を変更できない。未確定時の再適用は開始処理では行わない。
+    pub(crate) fn validate_fixed_power_before_begin(
+        runtime: &TunerServiceRuntime,
+        entry: &crate::registry::FrontendRegistryEntry,
+    ) -> Result<(), HalError> {
+        if entry.satellite_power_topology != SatellitePowerTopology::InternalFixed15V {
+            return Ok(());
+        }
+        let registry = runtime.registry();
+        if registry.lnb_for_frontend(entry.id).is_some_and(|lnb| {
+            registry.frontend_fixed_power_lnb(entry.id) == Some(lnb.id)
+                && registry.fixed_power_begin_pending(entry.id)
+                && Self::fixed_power_is_confirmed(runtime, lnb.id)
+        }) {
+            Ok(())
+        } else {
+            Err(HalError::invalid_state(
+                maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+                "frontend fixed-power preparation is no longer confirmed",
+            ))
+        }
+    }
+
     pub(crate) fn ensure_frontend_fixed_power_for_object(
         runtime: &SharedFrontendRuntime,
         object_id: AidlObjectId,
@@ -757,13 +783,7 @@ impl FrontendTuneScanTxn {
                 // 物理状態が既知のdrop隔離は、未確定の電圧適用とは区別する。
                 let already_applied = (!newly_retained.is_new()
                     || !guard.registry().lnb_rail_is_shared(lnb_id))
-                    && guard.registry().lnb_committed_rail_voltage(lnb_id)
-                        == Some(maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V)
-                    && guard.registry().lnb_runtime(lnb_id).is_some_and(|lnb| {
-                        lnb.state() == maleicacid_tuner_hal2_lnb::LnbRuntimeState::Open
-                            && lnb.registry_state().voltage
-                                == maleicacid_tuner_hal2_lnb::LnbVoltage::Voltage15V
-                    });
+                    && Self::fixed_power_is_confirmed(&guard, lnb_id);
                 if already_applied {
                     let reservation = guard
                         .registry_mut()

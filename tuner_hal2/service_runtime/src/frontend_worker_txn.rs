@@ -5374,6 +5374,7 @@ fn finish_committed_tune_replacement(
                 "frontend replacement fence changed before old worker exit",
             ));
         }
+        FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, &transition.entry)?;
         let plan = FrontendBackendTunePlan::new(
             frontend_id,
             generation,
@@ -5585,6 +5586,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
         FrontendRuntimeId(frontend_id),
     )?;
     let entry = guard.validate_frontend_request_for_id(frontend_id, &request)?;
+    FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, &entry)?;
     if guard
         .frontend_txn()
         .is_stable_locked_tune_reentry(frontend_id, &request)?
@@ -6245,8 +6247,9 @@ fn finish_committed_scan_replacement(
                     runtime,
                     frontend_id,
                     generation,
-                    FrontendOperationEvent::ScanContinuationEnd {
+                    FrontendOperationEvent::Scan {
                         notifier: transition.scan_notifier,
+                        notification: FrontendScanNotification::End,
                     },
                 )
                 .map(|_| ())
@@ -6259,6 +6262,7 @@ fn finish_committed_scan_replacement(
                 Some(continuation),
             );
         }
+        FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, &transition.entry)?;
         let first_candidate = transition.candidates.first().cloned().ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -6478,6 +6482,9 @@ fn start_frontend_backend_scan_session_worker_impl(
         let is_locked_continuation = frontend.is_locked_scan_continuation(&scan_request);
         // 継続ENDは物理探索を行わない。現世代の判定からfenceまで状態ロックを維持する。
         if is_locked_continuation || fixed_power.is_some() {
+            if !is_locked_continuation {
+                FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, &entry)?;
+            }
             let candidates =
                 guard.scan_candidates_for_frontend_entry(&entry, &scan_request.1, scan_mode)?;
             let running_scan_generation = frontend
@@ -11115,7 +11122,7 @@ mod scan_contract_tests {
         assert!(
             matches!(&outcome, FrontendWorkerStopOutcome::Completed {generation:12,result:Err(recorded),..} if recorded==&error)
         );
-        // 公開回収票には診断証跡を含めない。操作結果を書き換えても発行前の診断は保たれる。
+        // 公開回収結果には診断記録の変更権限を持たせない。結果を書き換えても既存診断は保たれる。
         if let FrontendWorkerStopOutcome::Completed { result, .. } = &mut outcome {
             *result = Ok(());
         }
@@ -11961,6 +11968,404 @@ mod scan_contract_tests {
                 }
             }
         }
+    }
+
+    fn fail_peer_voltage_for_test(runtime: &SharedRuntime, peer: &crate::RuntimeObjectEntry) {
+        use crate::object_method_use_case::ObjectMethodUseCase;
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, LnbVoltageRequest};
+        let result = ObjectMethodUseCase::execute_shared_after_live(
+            runtime,
+            peer.object_id(),
+            peer.generation(),
+            AidlObjectKind::Lnb,
+            || {
+                Ok::<_, HalError>((
+                    AidlMethodCall::LnbSetVoltage(LnbVoltageRequest::Voltage15V),
+                    LnbVoltageRequest::Voltage15V,
+                ))
+            },
+            |shared, token, request| {
+                crate::lnb_ops::apply_lnb_voltage_object_use_case(
+                    shared,
+                    peer.object_id(),
+                    peer.generation(),
+                    request,
+                    token,
+                )
+            },
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn power_preparation_rechecks_shared_rail_before_scan_or_locked_tune() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
+        use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId, AFTER_LNB_PHYSICAL_IO};
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
+
+        for shared in [true, false] {
+            for kind in [FrontendWorkerKind::Scan, FrontendWorkerKind::Tune] {
+                let frontend_id = FrontendRuntimeId(1);
+                let lnb_id = LnbRuntimeId(10001);
+                let mut service = power_profile_pair_runtime_on_device(
+                    LnbRegistryProfile::Px4Device15VOnly,
+                    "/dev/null",
+                    "/dev/zero",
+                    if shared { "test-lnb" } else { "another-lnb" },
+                );
+                let object =
+                    open_frontend_with_fixed_15v_for_test(&mut service, frontend_id, lnb_id, None);
+                let peer = crate::tests::open_lnb(&mut service, 10002);
+                let request = fixed_power_isdbs_request(Some(0x4010));
+                let (release_tx, release_rx) = mpsc::channel();
+                let (old_generation, release) = if kind == FrontendWorkerKind::Tune {
+                    let generation = crate::tests::commit_tune_for_test(
+                        &mut service,
+                        frontend_id.0,
+                        request.clone(),
+                    );
+                    let mut txn = service.frontend_txn();
+                    txn.record_frontend_signal_state(
+                        frontend_id.0,
+                        generation,
+                        FrontendSignalState::Locked,
+                    )
+                    .unwrap();
+                    txn.record_frontend_tune_lock_qualified(frontend_id.0, generation)
+                        .unwrap();
+                    crate::tests::start_frontend_worker_fixture(
+                        &mut service,
+                        frontend_id.0,
+                        kind,
+                        generation,
+                        move |_| {
+                            release_rx.recv().unwrap();
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    assert!(service
+                        .frontend_txn()
+                        .is_stable_locked_tune_reentry(frontend_id.0, &request)
+                        .unwrap());
+                    (generation, Some(release_tx))
+                } else {
+                    (0, None)
+                };
+                let runtime = Arc::new(Mutex::new(service));
+                let failure_runtime = runtime.clone();
+                // 物理gate解放直後、開始側が最終状態lockを取る前に別端子の実ioctlを失敗させる。
+                AFTER_LNB_PHYSICAL_IO.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        fail_peer_voltage_for_test(&failure_runtime, &peer);
+                        assert_eq!(
+                            failure_runtime
+                                .lock()
+                                .unwrap()
+                                .registry()
+                                .lnb_committed_rail_voltage(lnb_id),
+                            if shared {
+                                None
+                            } else {
+                                Some(LnbVoltage::Voltage15V)
+                            }
+                        );
+                    }));
+                });
+                let (notify_tx, notify_rx) = mpsc::channel();
+                let result = match kind {
+                    FrontendWorkerKind::Tune => begin_frontend_tune(
+                        &runtime,
+                        object.object_id(),
+                        object.generation(),
+                        request,
+                        Arc::new(move |_, generation, notification| {
+                            assert_eq!(notification, FrontendTuneNotification::Locked);
+                            notify_tx.send(generation).unwrap();
+                            Ok(())
+                        }),
+                    ),
+                    FrontendWorkerKind::Scan => begin_auto_scan_for_test(
+                        &runtime,
+                        object.object_id(),
+                        object.generation(),
+                        request,
+                        Arc::new(move |_, generation, _| {
+                            notify_tx.send(generation).unwrap();
+                            Ok(())
+                        }),
+                    ),
+                };
+                {
+                    let guard = runtime.lock().unwrap();
+                    assert_eq!(
+                        guard
+                            .query()
+                            .frontend_runtime_generation(frontend_id)
+                            .unwrap(),
+                        old_generation + u64::from(!shared && kind == FrontendWorkerKind::Scan)
+                    );
+                    assert!(!guard.registry().fixed_power_begin_pending(frontend_id));
+                }
+                if shared {
+                    assert!(
+                        matches!(result, Err(ObjectMethodUseCaseBuildError::Runtime(ref error))
+                        if matches!(error.primary_error(), HalError::InvalidState { .. })),
+                        "{result:?}"
+                    );
+                    assert!(notify_rx.try_recv().is_err());
+                } else {
+                    assert!(result.is_ok(), "{result:?}");
+                    if kind == FrontendWorkerKind::Tune {
+                        assert_eq!(notify_rx.try_recv().unwrap(), old_generation);
+                        assert!(notify_rx.try_recv().is_err());
+                    }
+                }
+                if let Some(release) = release {
+                    release.send(()).unwrap();
+                }
+                // 未確認の実波結果ではなく、開始受付結果・世代・通知を検証した。
+                let _cleanup = close_frontend_workers_and_live_data(
+                    runtime,
+                    frontend_id.0,
+                    FrontendWorkerCancelReason::FrontendClosing,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn power_replacement_rechecks_shared_rail_after_fence_and_old_worker_reap() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
+        use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
+
+        for shared in [true, false] {
+            for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                let frontend_id = FrontendRuntimeId(1);
+                let lnb_id = LnbRuntimeId(10001);
+                let mut service = power_profile_pair_runtime_on_device(
+                    LnbRegistryProfile::Px4Device15VOnly,
+                    "/dev/null",
+                    "/dev/zero",
+                    if shared { "test-lnb" } else { "another-lnb" },
+                );
+                let object =
+                    open_frontend_with_fixed_15v_for_test(&mut service, frontend_id, lnb_id, None);
+                let peer = crate::tests::open_lnb(&mut service, 10002);
+                let mut request = fixed_power_isdbs_request(Some(0x4010));
+                let old_generation = crate::tests::commit_tune_for_test(
+                    &mut service,
+                    frontend_id.0,
+                    request.clone(),
+                );
+                request.frequency = 1_087_840_000;
+                let (cancel_tx, cancel_rx) = mpsc::channel();
+                let (release_tx, release_rx) = mpsc::channel();
+                crate::tests::start_frontend_worker_fixture(
+                    &mut service,
+                    frontend_id.0,
+                    FrontendWorkerKind::Tune,
+                    old_generation,
+                    move |ctx| {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !ctx.cancel_pending() {
+                            assert!(Instant::now() < deadline);
+                            std::thread::yield_now();
+                        }
+                        cancel_tx.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let begin_runtime = runtime.clone();
+                let (notify_tx, notify_rx) = mpsc::channel();
+                let (worker_resume_tx, worker_resume_rx) = mpsc::channel();
+                let (worker_cancelled_tx, worker_cancelled_rx) = mpsc::channel();
+                let begin = std::thread::spawn(move || {
+                    if !shared {
+                        // 独立レールでは開始が受理されても、新workerの実機失敗が
+                        // 先に給電を解放しないよう開始時点の証跡まで待機させる。
+                        START_WORKER_TEST_BARRIER.with(|barrier| {
+                            *barrier.borrow_mut() = Some((worker_resume_rx, worker_cancelled_tx));
+                        });
+                    }
+                    match kind {
+                        FrontendWorkerKind::Tune => begin_frontend_tune(
+                            &begin_runtime,
+                            object.object_id(),
+                            object.generation(),
+                            request,
+                            Arc::new(move |_, _, notification| {
+                                notify_tx
+                                    .send(notification == FrontendTuneNotification::Locked)
+                                    .unwrap();
+                                Ok(())
+                            }),
+                        ),
+                        FrontendWorkerKind::Scan => begin_auto_scan_for_test(
+                            &begin_runtime,
+                            object.object_id(),
+                            object.generation(),
+                            request,
+                            Arc::new(move |_, _, notification| {
+                                notify_tx
+                                    .send(notification == FrontendScanNotification::Locked)
+                                    .unwrap();
+                                Ok(())
+                            }),
+                        ),
+                    }
+                });
+                cancel_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                {
+                    let guard = runtime.lock().unwrap();
+                    assert_eq!(
+                        guard
+                            .query()
+                            .frontend_runtime_generation(frontend_id)
+                            .unwrap(),
+                        old_generation + 1
+                    );
+                    assert!(guard.registry().fixed_power_begin_pending(frontend_id));
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(lnb_id),
+                        Some(LnbVoltage::Voltage15V)
+                    );
+                }
+                fail_peer_voltage_for_test(&runtime, &peer);
+                release_tx.send(()).unwrap();
+                let result = begin.join().unwrap();
+                let mut guard = runtime.lock().unwrap();
+                assert_eq!(
+                    guard
+                        .query()
+                        .frontend_runtime_generation(frontend_id)
+                        .unwrap(),
+                    old_generation + 1
+                );
+                assert!(!guard.registry().fixed_power_begin_pending(frontend_id));
+                if shared {
+                    assert!(
+                        matches!(result, Err(ObjectMethodUseCaseBuildError::Runtime(ref error))
+                        if matches!(error.primary_error(), HalError::InvalidState { .. })),
+                        "{result:?}"
+                    );
+                    assert!(!guard
+                        .frontend_txn()
+                        .is_frontend_worker_running_for_generation(
+                            frontend_id.0,
+                            kind,
+                            old_generation + 1
+                        ));
+                    assert!(!guard
+                        .frontend_txn()
+                        .has_frontend_cleanup_obligations(frontend_id, None));
+                    assert!(notify_rx.try_recv().is_err());
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend_id),
+                        Some(lnb_id)
+                    );
+                    assert_eq!(guard.registry().lnb_committed_rail_voltage(lnb_id), None);
+                } else {
+                    assert!(result.is_ok(), "{result:?}");
+                    assert_eq!(
+                        guard.registry().lnb_committed_rail_voltage(lnb_id),
+                        Some(LnbVoltage::Voltage15V)
+                    );
+                }
+                drop(guard);
+                if !shared {
+                    worker_resume_tx.send(()).unwrap();
+                    assert!(!worker_cancelled_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .unwrap());
+                }
+                let _cleanup = close_frontend_workers_and_live_data(
+                    runtime,
+                    frontend_id.0,
+                    FrontendWorkerCancelReason::FrontendClosing,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn locked_scan_continuation_does_not_require_confirmed_rail() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        let mut service = power_profile_pair_runtime_on_device(
+            LnbRegistryProfile::Px4Device15VOnly,
+            "/dev/null",
+            "/dev/zero",
+            "test-lnb",
+        );
+        let object = open_frontend_with_fixed_15v_for_test(&mut service, frontend_id, lnb_id, None);
+        let peer = crate::tests::open_lnb(&mut service, 10002);
+        let request = fixed_power_isdbs_request(Some(0x4010));
+        let generation = crate::tests::commit_single_candidate_auto_scan_for_test(
+            &mut service,
+            frontend_id.0,
+            &request,
+        );
+        service
+            .frontend_txn()
+            .mark_frontend_scan_session_locked_reported(frontend_id.0, generation)
+            .unwrap();
+        let runtime = Arc::new(Mutex::new(service));
+        fail_peer_voltage_for_test(&runtime, &peer);
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .registry()
+                .lnb_committed_rail_voltage(lnb_id),
+            None
+        );
+        let (notify_tx, notify_rx) = mpsc::channel();
+        begin_auto_scan_for_test(
+            &runtime,
+            object.object_id(),
+            object.generation(),
+            request,
+            Arc::new(move |_, generation, notification| {
+                notify_tx.send((generation, notification)).unwrap();
+                Ok(())
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            notify_rx.try_recv().unwrap(),
+            (generation + 1, FrontendScanNotification::End)
+        );
+        assert!(notify_rx.try_recv().is_err());
+        let mut guard = runtime.lock().unwrap();
+        assert_eq!(
+            guard
+                .query()
+                .frontend_runtime_generation(frontend_id)
+                .unwrap(),
+            generation + 1
+        );
+        assert!(!guard
+            .frontend_txn()
+            .is_frontend_worker_running_for_generation(
+                frontend_id.0,
+                FrontendWorkerKind::Scan,
+                generation + 1,
+            ));
+        assert!(!guard.registry().fixed_power_begin_pending(frontend_id));
+        assert_eq!(
+            guard.registry().frontend_fixed_power_lnb(frontend_id),
+            Some(lnb_id)
+        );
+        assert_eq!(guard.registry().lnb_committed_rail_voltage(lnb_id), None);
     }
 
     #[test]

@@ -168,7 +168,7 @@ pub enum FrontendWorkerStopOutcome {
 }
 
 impl FrontendWorkerStopOutcome {
-    // 回収不能時の既存保管値へ結果だけを引継ぐ。診断証跡は発行元に閉じる。
+    // 回収不能時の既存保管値へ結果だけを引継ぐ。この引継ぎでは診断を記録しない。
     fn share_for_recovery(&self) -> Self {
         match self {
             Self::NotRunning => Self::NotRunning,
@@ -955,8 +955,8 @@ impl FrontendWorkerTerminal<'_> {
         &self.completion
     }
 
-    // 終端受付は実worker結果を変更できず、失敗だけを追加できる。
-    // 回収結果と診断票のすり替えを防ぎ、同じ結果をjoin/reaperへ渡す。
+    // 終端受付では実workerの結果を置換せず、受付失敗だけを合成する。
+    // 操作終端診断には受付失敗も含め、公開結果は回収側へ引き継ぐ。
     pub fn record_terminal_acceptance_failure(&mut self, error: HalError) {
         // 公開済みの物理回収証跡は取消さない。別処理が既にこの証跡でレールを
         // 解放していても、後段障害だけで回収義務を復活させない。
@@ -984,7 +984,7 @@ impl FrontendWorkerTerminal<'_> {
     }
 
     /// 固定給電OFFの失敗はサービスの既存専用診断に記録済み。
-    /// 操作終端の診断証跡には触れず、公開結果だけに失敗を追加する。
+    /// 操作終端診断用の障害情報は変更せず、公開結果だけに失敗を追加する。
     pub fn record_fixed_power_release_failure(&mut self, error: HalError) {
         self.append_terminal_failure(error);
     }
@@ -1495,7 +1495,7 @@ impl FrontendWorkerRegistry {
                         .map(|reason| WorkerExit::StopRequested(reason.to_worker_stop_reason()))
                         .unwrap_or(WorkerExit::Normal),
                     Err(poison) => {
-                        // 既受理の物理回収と診断票は保ったまま、後段の障害だけを追加する。
+                        // 既受理の物理回収を取り消さず、後段障害を操作終端診断と公開結果に追加する。
                         terminal.record_terminal_acceptance_failure(HalError::LockPoisoned(poison));
                         WorkerExit::RuntimeFailure(WorkerFailureDomain::Signal.runtime_failure_kind())
                     }

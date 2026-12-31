@@ -705,6 +705,175 @@ mod tests {
     }
 
     #[test]
+    fn voltage_readiness_is_unconfirmed_until_same_voltage_completion_is_accepted() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
+        use crate::object_method_use_case::{
+            ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType,
+            ObjectFrontendStatusValue, ObjectMethodUseCase, ObjectQueryRequest,
+            ObjectQueryResponse,
+        };
+        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
+        use std::sync::{Arc, Mutex};
+
+        for (request, stable_value, fixed) in [
+            (
+                LnbVoltageRequest::Voltage11V,
+                ObjectFrontendStatusValue::LnbVoltage11V,
+                false,
+            ),
+            (
+                LnbVoltageRequest::Voltage15V,
+                ObjectFrontendStatusValue::LnbVoltage15V,
+                false,
+            ),
+            (
+                LnbVoltageRequest::Voltage15V,
+                ObjectFrontendStatusValue::LnbVoltage15V,
+                true,
+            ),
+        ] {
+            for (shared, target) in [(true, 1), (true, 2), (false, 1)] {
+                for retain_fd in [
+                    #[cfg(feature = "test-px4-session")]
+                    true,
+                    false,
+                ] {
+                    let a = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+                    let b = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+                    let mut service = power_profile_pair_runtime_on_device(
+                        LnbRegistryProfile::EarthPt1FixedLnb,
+                        a.frontend_path().to_str().unwrap(),
+                        b.frontend_path().to_str().unwrap(),
+                        if shared { "test-lnb" } else { "another-lnb" },
+                    );
+                    let frontends = [1, 2].map(|id| {
+                        service
+                            .root_open_txn()
+                            .open_frontend_root_object_for_id(
+                                id,
+                                AidlMethodCall::PublicApi {
+                                    object: AidlObjectKind::Tuner,
+                                    api: AidlApi::TunerOpenFrontendById,
+                                },
+                            )
+                            .unwrap()
+                    });
+                    crate::tests::open_lnb(&mut service, 10001);
+                    crate::tests::open_lnb(&mut service, 10002);
+                    #[cfg(feature = "test-px4-session")]
+                    if retain_fd {
+                        confirm_public_voltage_for_test(
+                            &mut service,
+                            LnbRuntimeId(10001),
+                            request,
+                            true,
+                        )
+                        .unwrap();
+                    }
+                    if !retain_fd {
+                        crate::tests::apply_public_voltage_for_test(&mut service, 10001, request);
+                    }
+                    let id = LnbRuntimeId(10000 + target);
+                    if fixed {
+                        assert!(service
+                            .registry_mut_for_test()
+                            .retain_frontend_fixed_power_lease(FrontendRuntimeId(target), id,)
+                            .unwrap()
+                            .is_new());
+                    }
+                    let runtime = Arc::new(Mutex::new(service));
+                    let check = |unconfirmed: bool| {
+                        for (n, frontend) in frontends.iter().enumerate() {
+                            let affected = shared || n == 0;
+                            let unavailable = affected && unconfirmed;
+                            let expected = if affected {
+                                stable_value.clone()
+                            } else {
+                                ObjectFrontendStatusValue::LnbVoltageNone
+                            };
+                            let query = |request| {
+                                ObjectMethodUseCase::execute_query_after_live(
+                                    &runtime,
+                                    frontend.object_id(),
+                                    frontend.generation(),
+                                    AidlObjectKind::Frontend,
+                                    request,
+                                )
+                            };
+                            let value = query(ObjectQueryRequest::FrontendGetStatus {
+                                status_types: vec![ObjectFrontendStatusType::LnbVoltage],
+                            });
+                            if unavailable {
+                                assert!(
+                                    matches!(value, Err(HalError::Unsupported(_))),
+                                    "{value:?}"
+                                );
+                            } else {
+                                assert!(
+                                    matches!(value, Ok(ObjectQueryResponse::FrontendStatus(ref values))
+                                    if values == &vec![expected]),
+                                    "{value:?}"
+                                );
+                            }
+                            assert!(matches!(
+                                query(ObjectQueryRequest::FrontendGetFrontendStatusReadiness {
+                                    status_types: vec![ObjectFrontendStatusType::LnbVoltage],
+                                }),
+                                Ok(ObjectQueryResponse::FrontendStatusReadiness(ref values)) if values == &vec![
+                                    if unavailable { ObjectFrontendStatusReadinessValue::Unavailable }
+                                    else { ObjectFrontendStatusReadinessValue::Stable }
+                                ]
+                            ));
+                        }
+                    };
+                    check(false);
+                    let authority = runtime
+                        .lock()
+                        .unwrap()
+                        .registry()
+                        .lnb_physical_io_authority(id)
+                        .unwrap();
+                    authority
+                        .execute(|permit| {
+                            let prepared = {
+                                let mut guard = runtime.lock().unwrap();
+                                if fixed {
+                                    guard.lnb_control_txn().prepare_internal_fixed_15v(id)?
+                                } else {
+                                    guard.lnb_control_txn().prepare_voltage(id.0, request)?
+                                }
+                            };
+                            check(true);
+                            let completed = prepared.execute(&permit);
+                            assert_eq!(
+                                completed.backend_result(),
+                                if retain_fd {
+                                    LnbBackendApplyOutcome::Applied
+                                } else {
+                                    LnbBackendApplyOutcome::Indeterminate
+                                }
+                            );
+                            // 同値再利用でも完了票の受理前はレール確定値を公開しない。
+                            check(true);
+                            assert_eq!(
+                                runtime
+                                    .lock()
+                                    .unwrap()
+                                    .lnb_control_txn()
+                                    .finish(completed)
+                                    .is_ok(),
+                                retain_fd
+                            );
+                            check(!retain_fd);
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
     #[cfg(feature = "test-px4-session")]
     fn retained_fd_reuses_only_the_exact_confirmed_voltage() {
         use maleicacid_tuner_hal2_lnb::LnbRuntimeState;

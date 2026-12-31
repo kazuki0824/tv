@@ -952,9 +952,8 @@ impl ObjectCloseCleanupAttempt {
             close_attempt: Some(completion.key),
         };
         let mut report = ObjectCleanupExecutionReport::new();
-        let (before_domain, after_domain): (Vec<_>, Vec<_>) = artifact_cleanup_commands
-            .into_iter()
-            .partition(|target| {
+        let (before_domain, after_domain): (Vec<_>, Vec<_>) =
+            artifact_cleanup_commands.into_iter().partition(|target| {
                 target.kind == ObjectArtifactCleanupKind::OwnerCallbackRegistration
             });
         for command in before_domain {
@@ -1300,10 +1299,7 @@ fn artifact_cleanup_commands_for_close_plan(
             } else {
                 ObjectArtifactCleanupKind::DescendantCallbackRegistration
             };
-            commands.push(ObjectArtifactCleanupTarget::new(
-                cleanup_kind,
-                entry,
-            ));
+            commands.push(ObjectArtifactCleanupTarget::new(cleanup_kind, entry));
         }
         if entry.object_kind == AidlObjectKind::Dvr {
             commands.push(ObjectArtifactCleanupTarget::new(

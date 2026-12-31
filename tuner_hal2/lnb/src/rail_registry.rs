@@ -408,7 +408,9 @@ impl LnbRailRegistry {
     }
 
     pub fn physical_key(&self, id: LnbRuntimeId) -> Option<&LnbPhysicalRailKey> {
-        self.endpoints.get(&id).map(|endpoint| &endpoint.physical_key)
+        self.endpoints
+            .get(&id)
+            .map(|endpoint| &endpoint.physical_key)
     }
 
     pub fn fixed_power_lease_count(&self, id: LnbRuntimeId) -> Option<usize> {
@@ -444,7 +446,8 @@ impl LnbRailRegistry {
     ) -> bool {
         self.rail_endpoints(id).any(|(candidate, endpoint)| {
             Some(*candidate) != exclude
-                && endpoint.runtime
+                && endpoint
+                    .runtime
                     .public_voltage_demand()
                     .is_some_and(|requested| requested != voltage)
         })
@@ -613,7 +616,8 @@ impl LnbRailRegistry {
             prepared,
             outcome,
         };
-        if !self.runtime(id)
+        if !self
+            .runtime(id)
             .is_some_and(|runtime| prepared.matches_runtime(runtime))
         {
             return Err(rejected(prepared));
@@ -639,8 +643,7 @@ impl LnbRailRegistry {
             return Err(rejected(prepared));
         };
         let runtime = &mut endpoint.runtime;
-        let Some(voltage) = self.committed_voltages.get_mut(&endpoint.physical_key)
-        else {
+        let Some(voltage) = self.committed_voltages.get_mut(&endpoint.physical_key) else {
             return Err(rejected(prepared));
         };
         let result = finish_lnb_state_apply(runtime, prepared, outcome);
@@ -679,15 +682,11 @@ impl LnbRailRegistry {
             return;
         };
         let key = &endpoint.physical_key;
-        for lease in self
-            .fixed_power_leases
-            .values_mut()
-            .filter(|lease| {
-                self.endpoints
-                    .get(&lease.lnb_id)
-                    .is_some_and(|endpoint| &endpoint.physical_key == key)
-            })
-        {
+        for lease in self.fixed_power_leases.values_mut().filter(|lease| {
+            self.endpoints
+                .get(&lease.lnb_id)
+                .is_some_and(|endpoint| &endpoint.physical_key == key)
+        }) {
             lease.rollback_available = false;
         }
     }
@@ -745,7 +744,8 @@ impl LnbRailRegistry {
                     | crate::LnbRuntimeState::Closing { logical: true }
             ) || runtime.has_only_drop_leak())
             && !runtime.has_public_voltage_demand()
-            && self.physical_key(id)
+            && self
+                .physical_key(id)
                 .and_then(|key| self.committed_voltages.get(key))
                 == Some(&CommittedRailVoltage::Applied(crate::LnbVoltage::None)))
     }
@@ -819,8 +819,7 @@ impl LnbRailRegistry {
             return Err(rejected(prepared));
         };
         let runtime = &mut endpoint.runtime;
-        let Some(voltage) = self.committed_voltages.get_mut(&endpoint.physical_key)
-        else {
+        let Some(voltage) = self.committed_voltages.get_mut(&endpoint.physical_key) else {
             return Err(rejected(prepared));
         };
         let physical_close = prepared.requires_backend_io();
@@ -974,8 +973,7 @@ impl LnbRailRegistry {
                 }))
             }
             LnbBackendApplyOutcome::Indeterminate => {
-                let Some(voltage) = self.committed_voltages.get_mut(&endpoint.physical_key)
-                else {
+                let Some(voltage) = self.committed_voltages.get_mut(&endpoint.physical_key) else {
                     return Err(rejected(prepared));
                 };
                 *voltage = CommittedRailVoltage::Unknown;
