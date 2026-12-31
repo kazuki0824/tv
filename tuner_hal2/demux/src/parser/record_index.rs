@@ -5,7 +5,8 @@
 use super::bitstream::{nal_to_rbsp, BitReader};
 use crate::packet_pipeline::{PacketPid, ValidatedTsPacket};
 use crate::ts_core::{
-    is_pes_stream_id, parse_pes_header_at_boundary, PesHeaderParseStatus, PesHeaderSummary,
+    is_pes_stream_id, parse_pes_header_at_boundary, PesHeaderError, PesHeaderParseStatus,
+    PesHeaderSummary,
 };
 use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 
@@ -70,6 +71,7 @@ struct RecordPayload<'a> {
     offset: u64,
     pts: Option<i64>,
     held_body: Option<PositionedByte>,
+    malformed: Option<PesHeaderError>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -168,23 +170,29 @@ impl RecordEventState {
         recoverable_missed_payload: bool,
         sc_index_type: i32,
         configured_sc_mask: i32,
-    ) {
+    ) -> Option<PesHeaderError> {
         self.prepare_input(origin, false);
+        let mut malformed = None;
         if confirmed_pusi_boundary {
             // 次のPUSIは終端の証拠だけに使う。既録画本文から確定する索引も保持する。
             let index_start_codes = sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_mask != 0;
-            if let Some(body) = self.complete_pending_header_at_boundary(index_start_codes) {
-                if let Some(pending) = self.pending_start_index.as_mut() {
-                    pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
+            match self.complete_pending_header_at_boundary(index_start_codes) {
+                Ok(Some(body)) => {
+                    if let Some(pending) = self.pending_start_index.as_mut() {
+                        pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
+                    }
+                    self.ready_sc_indexes =
+                        self.scan_start_codes(body, sc_index_type, configured_sc_mask);
                 }
-                self.ready_sc_indexes =
-                    self.scan_start_codes(body, sc_index_type, configured_sc_mask);
+                Ok(None) => {}
+                Err(reason) => malformed = Some(reason),
             }
         }
         self.last_input_committed = false;
         if !recoverable_missed_payload {
             self.reset_payload_state();
         }
+        malformed
     }
 
     pub(crate) fn take_ready_sc_indexes(
@@ -262,6 +270,7 @@ impl RecordEventState {
             offset: payload_offset + start as u64,
             pts,
             held_body: None,
+            malformed: None,
         };
         match &mut self.payload_state {
             PayloadState::Raw => body(0, payload.len(), None),
@@ -328,10 +337,13 @@ impl RecordEventState {
                         }
                         body(0, 0, None)
                     }
-                    PesHeaderParseStatus::Malformed(_) => {
+                    PesHeaderParseStatus::Malformed(reason) => {
                         self.reset_sc_state();
                         self.payload_state = PayloadState::Rejected;
-                        body(0, 0, None)
+                        RecordPayload {
+                            malformed: Some(reason),
+                            ..body(0, 0, None)
+                        }
                     }
                     PesHeaderParseStatus::Complete(summary) => {
                         let end = summary.expected_len.unwrap_or(input.len()).min(input.len());
@@ -419,7 +431,7 @@ impl RecordEventState {
     fn complete_pending_header_at_boundary(
         &mut self,
         index_start_codes: bool,
-    ) -> Option<RecordPayload<'static>> {
+    ) -> Result<Option<RecordPayload<'static>>, PesHeaderError> {
         let PayloadState::Header {
             bytes,
             last_offset,
@@ -427,11 +439,16 @@ impl RecordEventState {
             ..
         } = &self.payload_state
         else {
-            return None;
+            return Ok(None);
         };
-        let PesHeaderParseStatus::Complete(summary) = parse_pes_header_at_boundary(bytes, true)
-        else {
-            return None;
+        let summary = match parse_pes_header_at_boundary(bytes, true) {
+            PesHeaderParseStatus::Complete(summary) => summary,
+            PesHeaderParseStatus::Incomplete => return Ok(None),
+            PesHeaderParseStatus::Malformed(reason) => {
+                self.reset_sc_state();
+                self.payload_state = PayloadState::Rejected;
+                return Err(reason);
+            }
         };
         let continuous_video = *previous_video_stream_id == Some(summary.stream_id);
         let end = bytes.len();
@@ -446,9 +463,10 @@ impl RecordEventState {
                     value,
                     offset: *last_offset,
                 }),
+            malformed: None,
         };
         self.apply_pes_summary(summary, end, continuous_video, &body, index_start_codes);
-        Some(body)
+        Ok(Some(body))
     }
 
     fn scan_start_codes(
@@ -676,6 +694,7 @@ fn build_ts_record_event_data(
         configured_sc_index_mask_bits,
         record_state,
     )
+    .0
     .into_iter()
     .next()
 }
@@ -687,7 +706,7 @@ pub(crate) fn build_ts_record_event_data_from_validated(
     sc_index_type: i32,
     configured_sc_index_mask_bits: i32,
     record_state: &mut RecordEventState,
-) -> Vec<TsRecordEventData> {
+) -> (Vec<TsRecordEventData>, Vec<PesHeaderError>) {
     let packet_view = validated_packet.view();
     // 出力末尾まで表現可能な場合だけpacket内の位置を導出する。
     if packet_view.transport_error_indicator()
@@ -695,24 +714,32 @@ pub(crate) fn build_ts_record_event_data_from_validated(
             .checked_add(TS_PACKET_SIZE as u64)
             .is_none()
     {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let packet_payload = packet_view.payload().unwrap_or(&[]);
     // PUSIはTSヘッダーの観測値だが、実payloadがない場合はPESの開始・終端を確定しない。
     let payload_unit_start = packet_view.payload_unit_start() && !packet_payload.is_empty();
     let mut events = Vec::new();
+    let mut malformed = Vec::new();
     let index_start_codes =
         sc_index_type != RECORD_SC_TYPE_NONE && configured_sc_index_mask_bits != 0;
     let mut previous_sc_indexes = Vec::new();
     if payload_unit_start && !packet_view.discontinuity_indicator() {
         // 次PUSIの暗号化状態によらず、前の平文PESの終端を確定する。
-        if let Some(body) = record_state.complete_pending_header_at_boundary(index_start_codes) {
-            if let Some(mut pending) = record_state.take_pending_start_index() {
-                pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
-                events.push(pending);
+        match record_state.complete_pending_header_at_boundary(index_start_codes) {
+            Ok(Some(body)) => {
+                if let Some(mut pending) = record_state.take_pending_start_index() {
+                    pending.pts = body.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT);
+                    events.push(pending);
+                }
+                previous_sc_indexes = record_state.scan_start_codes(
+                    body,
+                    sc_index_type,
+                    configured_sc_index_mask_bits,
+                );
             }
-            previous_sc_indexes =
-                record_state.scan_start_codes(body, sc_index_type, configured_sc_index_mask_bits);
+            Ok(None) => {}
+            Err(reason) => malformed.push(reason),
         }
     }
     if payload_unit_start
@@ -785,6 +812,7 @@ pub(crate) fn build_ts_record_event_data_from_validated(
             payload_offset,
             index_start_codes,
         );
+        malformed.extend(es_payload.malformed);
         (
             es_payload.pts.unwrap_or(RECORD_INDEX_PTS_ABSENT),
             record_state.scan_start_codes(es_payload, sc_index_type, configured_sc_index_mask_bits),
@@ -834,7 +862,7 @@ pub(crate) fn build_ts_record_event_data_from_validated(
         }
     }
     events.sort_unstable_by_key(|event| event.byte_number);
-    events
+    (events, malformed)
 }
 
 fn sc_record_event_data(
@@ -1485,7 +1513,8 @@ mod validated_packet_boundary_tests {
             &mut state,
         );
 
-        assert_eq!(event.len(), 1);
+        assert_eq!(event.0.len(), 1);
+        assert!(event.1.is_empty());
     }
 
     #[test]

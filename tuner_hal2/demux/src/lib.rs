@@ -7763,6 +7763,484 @@ mod tests {
         );
     }
 
+    fn start_repeated_length_filter(
+        demux: &mut DemuxRuntime,
+        id: i32,
+        kind: FilterOpenType,
+        pid: i32,
+        raw: bool,
+    ) -> FilterConfig {
+        let config = FilterConfig {
+            open_type: kind,
+            tpid: pid,
+            kind: if kind == FilterOpenType::TsSection {
+                FilterConfigKind::TsSection {
+                    check_crc: true,
+                    repeat: true,
+                    raw,
+                    length_field_bits: 12,
+                    condition: crate::config::SectionRuntimeConfig::match_all_repeat().condition,
+                }
+            } else {
+                FilterConfigKind::TsPes(PesSettings {
+                    stream_id: PES_STREAM_ID_WILDCARD,
+                    raw,
+                })
+            },
+        };
+        demux
+            .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
+                id,
+                &OpenFilterRequest {
+                    open_type: kind,
+                    buffer_size: 4096,
+                    callback_present: true,
+                },
+                64,
+            ))
+            .unwrap();
+        demux
+            .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                id,
+                config.clone(),
+            ))
+            .1
+            .unwrap();
+        demux.start_filter_runtime(id).unwrap();
+        config
+    }
+
+    fn length_notifications(orders: &[FilterCallbackOrder], id: i32) -> Vec<usize> {
+        orders
+            .iter()
+            .filter(|order| order.filter_id() == id)
+            .filter_map(|order| match order.event() {
+                FilterCallbackEvent::Section { data_length, .. }
+                | FilterCallbackEvent::Pes { data_length, .. } => Some(*data_length),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn commit_length_test_notifications(demux: &mut DemuxRuntime, orders: &[FilterCallbackOrder]) {
+        for order in orders {
+            let id = order.filter_id();
+            if let FilterCallbackOrderPlan::StartId(start) =
+                demux.plan_filter_callback_order(order).unwrap()
+            {
+                let mut permit = demux
+                    .filter_start_callback_admission(&start)
+                    .unwrap()
+                    .unwrap()
+                    .acquire()
+                    .unwrap()
+                    .unwrap();
+                assert!(demux
+                    .begin_callback_delivery_call(id, &mut permit, &[])
+                    .unwrap());
+                demux.commit_callback_delivery(id, permit).unwrap();
+            }
+            assert!(matches!(
+                demux.plan_filter_callback_order(order).unwrap(),
+                FilterCallbackOrderPlan::Ready
+            ));
+            let mut permit = demux
+                .filter_callback_admission(order)
+                .unwrap()
+                .unwrap()
+                .acquire()
+                .unwrap()
+                .unwrap();
+            assert!(demux
+                .begin_callback_delivery_call(id, &mut permit, &[order])
+                .unwrap());
+            demux.commit_callback_delivery(id, permit).unwrap();
+        }
+    }
+
+    #[test]
+    fn ready_length_batch_is_extracted_before_next_payload() {
+        length_batch_before_next_payload(false);
+    }
+
+    #[test]
+    fn raw_section_pes_have_no_typed_pending_limit() {
+        length_batch_before_next_payload(true);
+    }
+
+    fn length_batch_before_next_payload(raw: bool) {
+        let id = 74;
+        let pat = section_table_test_pat(1, 0);
+        let pes = vec![0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3];
+        for (kind, pid, data, payload) in [
+            (
+                FilterOpenType::TsSection,
+                0,
+                pat.clone(),
+                [&[0][..], &pat].concat(),
+            ),
+            (FilterOpenType::TsPes, 0x100, pes.clone(), pes),
+        ] {
+            for depth in [0, 1, 3] {
+                for time_hint in [false, true] {
+                    for poll_first in [false, true] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        start_repeated_length_filter(&mut demux, id, kind, pid, raw);
+                        for layer in 0..depth {
+                            connect_raw_source_for_stop_test(
+                                &mut demux,
+                                id - layer - 1,
+                                id - layer,
+                                pid,
+                            );
+                        }
+                        demux
+                            .set_filter_delay_hint(
+                                id,
+                                if time_hint {
+                                    FilterDelayHint::TimeDelayMs(60_000)
+                                } else {
+                                    FilterDelayHint::DataSizeDelayBytes(65 * data.len())
+                                },
+                            )
+                            .unwrap();
+                        let mut delivered = 0;
+                        for index in 0..66 {
+                            let mut expected = Vec::new();
+                            if index == 64 && !raw {
+                                demux
+                                    .set_filter_delay_hint(
+                                        id,
+                                        if time_hint {
+                                            FilterDelayHint::TimeDelayMs(1)
+                                        } else {
+                                            FilterDelayHint::DataSizeDelayBytes(64 * data.len())
+                                        },
+                                    )
+                                    .unwrap();
+                                if time_hint && !raw {
+                                    let deadline = demux.next_filter_delivery_deadline().unwrap();
+                                    thread::sleep(
+                                        deadline
+                                            .saturating_duration_since(std::time::Instant::now())
+                                            + Duration::from_millis(1),
+                                    );
+                                }
+                                if !raw {
+                                    expected = vec![data.len(); 64];
+                                }
+                                if poll_first {
+                                    let orders = demux
+                                        .take_ready_filter_callback_report()
+                                        .unwrap()
+                                        .take_callback_orders();
+                                    assert_eq!(length_notifications(&orders, id), expected);
+                                    commit_length_test_notifications(&mut demux, &orders);
+                                    delivered += expected.len();
+                                    expected.clear();
+                                }
+                            }
+                            let packet =
+                                exact_pes_ts(pid as u16, (index & 15) as u8, true, false, &payload);
+                            let mut report = demux
+                                .push_ts_packet_from_origin(&packet, TsInputOrigin::frontend(1));
+                            assert!(report.diagnostics.is_empty(), "kind={kind:?} raw={raw} depth={depth} time={time_hint} poll={poll_first} index={index}: {:?}", report.diagnostics);
+                            let orders = report.take_callback_orders();
+                            let lengths = length_notifications(&orders, id);
+                            if time_hint && !raw && index >= 64 {
+                                assert!(lengths.len() >= expected.len());
+                                assert!(lengths.iter().all(|length| *length == data.len()));
+                                assert!(delivered + lengths.len() <= index + 1);
+                            } else {
+                                assert_eq!(lengths, expected);
+                            }
+                            delivered += lengths.len();
+                            assert!(orders.iter().any(|order| order.filter_id() == id
+                                && matches!(
+                                    order.event(),
+                                    FilterCallbackEvent::Status(FilterStatusEvent::DataReady)
+                                )));
+                            commit_length_test_notifications(&mut demux, &orders);
+                            assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), data);
+                            for layer in 0..depth {
+                                assert_eq!(
+                                    demux
+                                        .read_filter_fmq_bytes_for_test(id - layer - 1)
+                                        .unwrap(),
+                                    packet
+                                );
+                            }
+                            assert_eq!(
+                                demux.filter_snapshot(id).unwrap().state,
+                                FilterRuntimeState::Started
+                            );
+                        }
+                        if !raw {
+                            demux
+                                .set_filter_delay_hint(
+                                    id,
+                                    if time_hint {
+                                        FilterDelayHint::TimeDelayMs(0)
+                                    } else {
+                                        FilterDelayHint::DataSizeDelayBytes(0)
+                                    },
+                                )
+                                .unwrap();
+                            let orders = demux
+                                .take_ready_filter_callback_report()
+                                .unwrap()
+                                .take_callback_orders();
+                            let lengths = length_notifications(&orders, id);
+                            assert!(lengths.iter().all(|length| *length == data.len()));
+                            delivered += lengths.len();
+                            assert_eq!(delivered, 66);
+                            commit_length_test_notifications(&mut demux, &orders);
+                        } else {
+                            assert_eq!(delivered, 0);
+                            // 即時通知したFMQ確定履歴はrollback照合に必要だが、通知期限はない。
+                            assert_eq!(
+                                demux.filter_snapshot(id).unwrap().queued_bytes,
+                                66 * data.len()
+                            );
+                            let before = demux.filter_snapshot(id).unwrap();
+                            assert_eq!(demux.next_filter_delivery_deadline(), None);
+                            assert!(length_notifications(
+                                &demux
+                                    .take_ready_filter_callback_report()
+                                    .unwrap()
+                                    .take_callback_orders(),
+                                id
+                            )
+                            .is_empty());
+                            assert_eq!(demux.filter_snapshot(id).unwrap(), before);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_pes_fmq_failure_delivers_only_committed_prefix_and_preserves_other_filter() {
+        let id = 74;
+        let first = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
+        let mut second = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x01, 17, 0x8e];
+        second.extend_from_slice(&[0x55; 15]);
+        second.push(0);
+        let third = vec![0, 0, 1, 0xe0, 0, 8, 0x80, 0, 0, 1, 2, 3, 4, 5];
+        let packets = [first, second, third];
+        #[cfg(not(target_os = "android"))]
+        let failure_positions = [None, Some(1), Some(2), Some(3)];
+        #[cfg(target_os = "android")]
+        let failure_positions: [Option<usize>; 1] = [None];
+        for raw in [false, true] {
+            for depth in [0, 1, 3] {
+                for delay in [false, true] {
+                    for fail_at in failure_positions {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        let config = start_repeated_length_filter(
+                            &mut demux,
+                            id,
+                            FilterOpenType::TsPes,
+                            0x100,
+                            raw,
+                        );
+                        start_repeated_length_filter(
+                            &mut demux,
+                            id + 1,
+                            FilterOpenType::TsPes,
+                            0x100,
+                            false,
+                        );
+                        for layer in 0..depth {
+                            connect_raw_source_for_stop_test(
+                                &mut demux,
+                                id - layer - 1,
+                                id - layer,
+                                0x100,
+                            );
+                        }
+                        demux.stop_filter_runtime(id).unwrap();
+                        demux
+                            .configure_filter_runtime_with_typed_request(
+                                FilterRuntimeConfigureRequest::new(id, config),
+                            )
+                            .1
+                            .unwrap();
+                        demux.start_filter_runtime(id).unwrap();
+                        if delay {
+                            demux
+                                .set_filter_delay_hint(
+                                    id,
+                                    FilterDelayHint::DataSizeDelayBytes(4096),
+                                )
+                                .unwrap();
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        if let Some(at) = fail_at {
+                            demux
+                                .fail_filter_fmq_write_on_attempt_for_test(id, at)
+                                .unwrap();
+                        }
+                        let mut lengths = Vec::new();
+                        let mut sibling = Vec::new();
+                        let expected_delivered = fail_at.map_or(3, |at| at - 1);
+                        for (cc, packet) in packets.iter().enumerate() {
+                            let mut report = demux.push_ts_packet_from_origin(
+                                &exact_pes_ts(0x100, cc as u8, true, false, packet),
+                                TsInputOrigin::frontend(1),
+                            );
+                            let orders = report.take_callback_orders();
+                            lengths.extend(length_notifications(&orders, id));
+                            sibling.extend(length_notifications(&orders, id + 1));
+                            commit_length_test_notifications(&mut demux, &orders);
+                        }
+                        assert_eq!(sibling, [10, 26, 14]);
+                        assert_eq!(
+                            demux.read_filter_fmq_bytes_for_test(id).unwrap(),
+                            packets[..expected_delivered].concat(),
+                            "raw={raw} depth={depth} delay={delay} fail={fail_at:?}"
+                        );
+                        let expected_lengths = if raw || (delay && fail_at.is_none()) {
+                            vec![]
+                        } else {
+                            packets[..expected_delivered].iter().map(Vec::len).collect()
+                        };
+                        assert_eq!(lengths, expected_lengths);
+                        if fail_at.is_some() {
+                            assert_eq!(
+                                demux.filter_snapshot(id).unwrap().state,
+                                FilterRuntimeState::Failed
+                            );
+                        } else {
+                            assert_eq!(
+                                demux.filter_snapshot(id).unwrap().state,
+                                FilterRuntimeState::Started
+                            );
+                        }
+                        let poll = demux
+                            .take_ready_filter_callback_report()
+                            .unwrap()
+                            .take_callback_orders();
+                        assert!(length_notifications(&poll, id).is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_pes_prefix_receipts_are_invalidated_by_data_boundary_and_record_is_written_once() {
+        let id = 73;
+        let first = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
+        let mut second = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x01, 17, 0x8e];
+        second.extend_from_slice(&[0x55; 15]);
+        second.push(0);
+        let third = vec![0, 0, 1, 0xe0, 0, 8, 0x80, 0, 0, 1, 2, 3, 4, 5];
+        let packets = [first, second, third];
+        #[cfg(not(target_os = "android"))]
+        let failure_positions = [None, Some(1), Some(2), Some(3)];
+        #[cfg(target_os = "android")]
+        let failure_positions: [Option<usize>; 1] = [None];
+        for fail_at in failure_positions {
+            let mut demux = record_index_demux(
+                None,
+                DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                RECORD_SC_TYPE_NONE,
+                0,
+            );
+            let config =
+                start_repeated_length_filter(&mut demux, id, FilterOpenType::TsPes, 0x100, false);
+            connect_raw_source_for_stop_test(&mut demux, 72, id, 0x100);
+            // Recordは直結とRaw下流の両方から同一DVRへ到達する。
+            let record = 76;
+            demux
+                .register_filter(open_filter_runtime_with_queue(
+                    record,
+                    1,
+                    FilterOpenType::TsRecord,
+                    None,
+                ))
+                .unwrap();
+            demux
+                .configure_filter_runtime(
+                    record,
+                    FilterPipelineConfig {
+                        tpid: Some(0x100),
+                        raw: false,
+                        record_index: Some(RecordIndexSettings {
+                            ts_index_mask: DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                            sc_index_type: RECORD_SC_TYPE_NONE,
+                            sc_index_mask: 0,
+                        }),
+                    },
+                )
+                .unwrap();
+            demux.set_filter_source_non_null(record, 72).1.unwrap();
+            demux.attach_dvr_filter(75, record).unwrap();
+            demux.start_filter_runtime(record).unwrap();
+            demux.stop_filter_runtime(id).unwrap();
+            demux
+                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                    id, config,
+                ))
+                .1
+                .unwrap();
+            demux.start_filter_runtime(id).unwrap();
+            #[cfg(not(target_os = "android"))]
+            if let Some(at) = fail_at {
+                demux
+                    .fail_filter_fmq_write_on_attempt_for_test(id, at)
+                    .unwrap();
+            }
+            let mut input = Vec::new();
+            let mut orders = Vec::new();
+            for (cc, packet) in packets.iter().enumerate() {
+                let ts = exact_pes_ts(0x100, cc as u8, true, false, packet);
+                input.extend_from_slice(&ts);
+                orders.extend(
+                    demux
+                        .push_ts_packet_from_origin(&ts, TsInputOrigin::frontend(1))
+                        .take_callback_orders()
+                        .into_iter()
+                        .filter(|order| order.filter_id() == id),
+                );
+            }
+            let expected_count = fail_at.map_or(3, |at| at - 1);
+            assert_eq!(
+                length_notifications(&orders, id),
+                packets[..expected_count]
+                    .iter()
+                    .map(Vec::len)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(orders.is_empty(), expected_count == 0);
+            if let Some(order) = orders.first() {
+                assert!(matches!(
+                    demux.plan_filter_callback_order(order).unwrap(),
+                    FilterCallbackOrderPlan::StartId(_)
+                ));
+            }
+            assert_eq!(
+                demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                input
+            );
+            // Failedではflush不可という既存ライフサイクルを変更せずcloseを使う。
+            if fail_at.is_none() {
+                demux.flush_filter_runtime(id).unwrap();
+                assert!(demux.read_filter_fmq_bytes_for_test(id).unwrap().is_empty());
+            } else {
+                demux.remove_filter(id).unwrap();
+            }
+            for order in &orders {
+                assert!(matches!(
+                    demux.plan_filter_callback_order(order).unwrap(),
+                    FilterCallbackOrderPlan::Stale
+                ));
+            }
+        }
+    }
+
     #[test]
     fn push_ts_packet_enqueues_raw_filter_queue_payload_for_delay_gating() {
         let mut demux = DemuxRuntime::new(1, 1);
@@ -11539,6 +12017,205 @@ mod tests {
         }
     }
 
+    #[test]
+    fn record_only_pes_rejection_reports_pid_and_reason_once_without_losing_ts() {
+        let valid = |pts| {
+            let body = [0, 0, 1, 0xb3, 0x55];
+            let mut pes = vec![0, 0, 1, 0xe0, 0, 14, 0x80, 0x88, 6];
+            pes.extend_from_slice(&pts_field(pts));
+            pes.push(0x21);
+            pes.extend_from_slice(&body);
+            pes
+        };
+        let before = valid(7);
+        let after = valid(8);
+        for (offset, mask, reason) in [
+            (14, 1, PesHeaderError::OptionalFields),
+            (11, 1, PesHeaderError::InvalidPts),
+            (6, 0x80, PesHeaderError::FixedFlags),
+        ] {
+            let mut malformed = valid(7);
+            malformed[offset] ^= mask;
+            for split in std::iter::once(None).chain((1..malformed.len()).map(Some)) {
+                for playback in [false, true] {
+                    for sc_enabled in [false, true] {
+                        let mut demux = record_index_demux(
+                            None,
+                            DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                            if sc_enabled {
+                                RECORD_SC_TYPE_SC
+                            } else {
+                                RECORD_SC_TYPE_NONE
+                            },
+                            if sc_enabled { 1 << 3 } else { 0 },
+                        );
+                        if playback {
+                            start_record_test_playback(&mut demux, 76);
+                        }
+                        let mut input = vec![exact_pes_ts(0x100, 0, true, false, &before)];
+                        if let Some(split) = split {
+                            input.push(exact_pes_ts(0x100, 1, true, false, &malformed[..split]));
+                            input.push(exact_pes_ts(0x100, 2, false, false, &malformed[split..]));
+                        } else {
+                            input.push(exact_pes_ts(0x100, 1, true, false, &malformed));
+                        }
+                        // 棄却後の続きに開始符号があっても同じPESを再解析しない。
+                        input.push(exact_pes_ts(
+                            0x100,
+                            input.len() as u8,
+                            false,
+                            false,
+                            &[0, 0, 1, 0xb3, 0x55],
+                        ));
+                        input.push(exact_pes_ts(0x100, input.len() as u8, true, false, &after));
+                        let mut starts = Vec::new();
+                        let mut sc = Vec::new();
+                        let mut errors = Vec::new();
+                        for packet in &input {
+                            let report = if playback {
+                                demux
+                                    .write_playback_dvr_queue_bytes_for_test(76, packet)
+                                    .unwrap();
+                                let mut reports = demux
+                                    .consume_playback_dvr_queue_for_test(76)
+                                    .unwrap()
+                                    .packet_reports;
+                                assert_eq!(reports.len(), 1);
+                                reports.pop().unwrap()
+                            } else {
+                                demux.push_ts_packet_from_origin(packet, TsInputOrigin::frontend(1))
+                            };
+                            for diagnostic in report.diagnostics {
+                                if let PipelineDiagnostic::RecordIndexPesHeaderRejected {
+                                    pid,
+                                    filter_id,
+                                    reason,
+                                } = diagnostic
+                                {
+                                    assert_eq!(pid.to_i32_for_aidl_boundary(), 0x100);
+                                    assert_eq!(filter_id, 74);
+                                    assert_eq!(
+                                        diagnostic.pid_context().to_i32_for_aidl_boundary(),
+                                        Some(0x100)
+                                    );
+                                    errors.push(reason);
+                                }
+                            }
+                            for event in report.generated_events {
+                                if let PipelineGeneratedEvent::RecordIndex {
+                                    filter_id: 74,
+                                    data,
+                                } = event
+                                {
+                                    if data.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START {
+                                        starts.push(data.pts);
+                                    } else if data.sc_index_mask_bits != 0 {
+                                        sc.push(data.pts);
+                                    }
+                                }
+                            }
+                        }
+                        assert_eq!(starts, [7, -1, 8]);
+                        assert_eq!(errors, [reason], "split={split:?} playback={playback}");
+                        assert_eq!(sc, if sc_enabled { vec![7, 8] } else { vec![] });
+                        assert_eq!(
+                            demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                            input.concat()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn record_only_boundary_reports_prior_rejection_even_when_next_input_is_not_recorded() {
+        for malformed in [false, true] {
+            // 無界かつ空本文のみ許可するPES。次PUSIで空本文を確定した後に
+            // private_dataの開始符号を検査する（それ以前には棄却理由が確定しない）。
+            let mut optional = pts_field(7).to_vec();
+            optional.push(0xbe);
+            let mut private = [0x55; 16];
+            if malformed {
+                private[..3].copy_from_slice(&[0, 0, 1]);
+            }
+            optional.extend_from_slice(&private);
+            optional.extend_from_slice(&[0x80, 0x80, 0x60, 0]);
+            let mut pes = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x81, optional.len() as u8];
+            pes.extend_from_slice(&optional);
+            let first = exact_pes_ts(0x100, 0, true, false, &pes);
+            let mut next = video_sequence_pes(8);
+            // 今回の未commit payloadの異常は解析診断の対象にしない。
+            next[6] = 0;
+            let next = exact_pes_ts(0x100, 1, true, false, &next);
+            let valid = exact_pes_ts(0x100, 2, true, false, &video_sequence_pes(9));
+            for fault in 0..=2 {
+                let mut demux = record_index_demux_with_capacity(
+                    None,
+                    DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                    RECORD_SC_TYPE_NONE,
+                    0,
+                    if fault == 1 { 188 } else { 8192 },
+                );
+                if fault == 2 {
+                    connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
+                }
+                let first_report =
+                    demux.push_ts_packet_from_origin(&first, TsInputOrigin::frontend(1));
+                assert!(!first_report.diagnostics.iter().any(|diagnostic| matches!(
+                    diagnostic,
+                    PipelineDiagnostic::RecordIndexPesHeaderRejected { .. }
+                )));
+                if fault == 2 {
+                    demux.stop_filter_runtime(72).unwrap();
+                }
+                let next_report =
+                    demux.push_ts_packet_from_origin(&next, TsInputOrigin::frontend(1));
+                let reasons = next_report
+                    .diagnostics
+                    .iter()
+                    .filter_map(|diagnostic| match diagnostic {
+                        PipelineDiagnostic::RecordIndexPesHeaderRejected {
+                            filter_id: 74,
+                            pid,
+                            reason,
+                        } if pid.to_i32_for_aidl_boundary() == 0x100 => Some(*reason),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                let mut expected: Vec<_> = malformed
+                    .then_some(PesHeaderError::OptionalFields)
+                    .into_iter()
+                    .collect();
+                if fault == 0 {
+                    expected.push(PesHeaderError::FixedFlags);
+                }
+                assert_eq!(reasons, expected, "malformed={malformed} fault={fault}");
+                assert_eq!(
+                    demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                    if fault == 0 {
+                        [first, next].concat()
+                    } else {
+                        first.to_vec()
+                    }
+                );
+                if fault == 2 {
+                    demux.start_filter_runtime(72).unwrap();
+                }
+                let final_report =
+                    demux.push_ts_packet_from_origin(&valid, TsInputOrigin::frontend(1));
+                assert!(!final_report.diagnostics.iter().any(|diagnostic| matches!(
+                    diagnostic,
+                    PipelineDiagnostic::RecordIndexPesHeaderRejected { .. }
+                )));
+                assert_eq!(
+                    demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                    valid
+                );
+            }
+        }
+    }
+
     fn assert_shared_pes_validation_all_splits(pes: &[u8], invalid: bool) {
         for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
             for prior in [false, true] {
@@ -11576,6 +12253,7 @@ mod tests {
         let mut packets = Vec::new();
         let mut indices = Vec::new();
         let mut optional_error = false;
+        let mut record_errors = 0;
         for ts in &input {
             let report = demux.push_ts_packet_from_origin(ts, origin);
             for event in report.generated_events {
@@ -11592,6 +12270,18 @@ mod tests {
                     _ => {}
                 }
             }
+            record_errors += report
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    matches!(
+                        diagnostic,
+                        PipelineDiagnostic::RecordIndexPesHeaderRejected {
+                            filter_id: 74, reason: PesHeaderError::OptionalFields, pid,
+                        } if pid.to_i32_for_aidl_boundary() == 0x100
+                    )
+                })
+                .count();
             optional_error |= report.diagnostics.iter().any(|diagnostic| {
                 matches!(
                     diagnostic,
@@ -11623,6 +12313,7 @@ mod tests {
             expected.concat()
         );
         assert_eq!(optional_error, invalid);
+        assert_eq!(record_errors, usize::from(invalid));
         let starts: Vec<_> = indices
             .iter()
             .filter(|index| index.ts_index_mask == DEMUX_TS_INDEX_PAYLOAD_UNIT_START)

@@ -9526,6 +9526,77 @@ mod raw_filter_event_projection_tests {
     }
 
     #[test]
+    fn record_index_pes_rejection_uses_existing_bounded_history() {
+        use maleicacid_tuner_hal2_demux::{PesHeaderError, RecordIndexSettings};
+        use maleicacid_tuner_hal2_domain_request::DvrDataFormat;
+        let (mut runtime, demux_id, filter_id) = configured_raw_filter(
+            FilterOpenType::TsRecord,
+            0x100,
+            FilterConfigKind::TsRecord(RecordIndexSettings {
+                ts_index_mask: maleicacid_tuner_hal2_demux::DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                sc_index_type: maleicacid_tuner_hal2_demux::RECORD_SC_TYPE_SC,
+                sc_index_mask: 1 << 3,
+            }),
+        );
+        let dvr = runtime.allocate_dvr_runtime(demux_id).unwrap().id.0;
+        runtime
+            .register_demux_dvr_runtime(
+                demux_id,
+                dvr,
+                &OpenDvrRequest {
+                    kind: DvrOpenKind::Record,
+                    buffer_size: 4096,
+                },
+                true,
+            )
+            .unwrap();
+        runtime
+            .configure_dvr_runtime_request(
+                dvr,
+                DvrConfigureRequest {
+                    kind: DvrConfigureKind::Record,
+                    status_mask: 0,
+                    low_threshold_bytes: 0,
+                    high_threshold_bytes: TS_PACKET_SIZE as i64,
+                    data_format: DvrDataFormat::Ts,
+                    packet_size: TS_PACKET_SIZE as i64,
+                },
+            )
+            .unwrap();
+        runtime.attach_dvr_filter(dvr, filter_id).unwrap();
+        runtime.transact_start_dvr_runtime(dvr).unwrap();
+        runtime.packet_pipeline_diagnostics = BoundedDiagnosticStore::new(1);
+        for (cc, trick, fixed) in [(0, 0x20, 0x80), (1, 0x21, 0x80), (2, 0x21, 0)] {
+            let pes = [
+                0, 0, 1, 0xe0, 0, 14, fixed, 0x88, 6, 0x21, 0, 1, 0, 15, trick, 0, 0, 1, 0xb3, 0x55,
+            ];
+            let mut packet = packet_with_payload(0x100, true, &pes);
+            packet[3] |= cc;
+            let (report, _) = push_and_project(&mut runtime, demux_id, &packet);
+            runtime.record_packet_pipeline_diagnostics(
+                demux_id,
+                1,
+                &report,
+                ValidatedTsPacket::validate(&packet).ok(),
+            );
+        }
+        let history = runtime.packet_pipeline_diagnostics();
+        assert_eq!(history.dropped_count(), 1);
+        assert_eq!(history.records().len(), 1);
+        let record = &history.records()[0];
+        assert_eq!((record.demux_id, record.demux_generation), (demux_id, 1));
+        assert!(matches!(record.diagnostic,
+            PipelineDiagnostic::RecordIndexPesHeaderRejected {
+                pid, filter_id: id, reason: PesHeaderError::FixedFlags,
+            } if id == filter_id && pid.to_i32_for_aidl_boundary() == 0x100
+        ));
+        assert_eq!(
+            runtime.packet_delivery_failure_totals(),
+            crate::diagnostics::PacketDeliveryFailureTotals::default()
+        );
+    }
+
+    #[test]
     fn packet_drop_diagnostics_retain_generation_and_bounded_loss_count() {
         let mut runtime = TunerServiceRuntime::new();
         runtime.packet_pipeline_diagnostics = BoundedDiagnosticStore::new(2);

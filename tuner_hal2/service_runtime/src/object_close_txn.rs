@@ -2589,9 +2589,9 @@ pub(crate) fn finish_simulated_public_close(
     };
     // Binder実体・通知workerのないpublic runtime試験でも、callback登録簿は実所有者で解除する。
     for command in attempt.artifact_cleanup_commands {
-        if command.kind != ObjectCloseArtifactCleanupKind::DvrStatusNotifier {
+        if command.kind != ObjectArtifactCleanupKind::DvrStatusNotifier {
             runtime.finish_object_close_callback_cleanup_outcome(
-                ObjectArtifactCleanupCommand::from_close(command, fence.clone()),
+                ObjectArtifactCleanupCommand::new(command, fence.clone()),
                 Ok(crate::CallbackArtifactCleanupResult::Cleared),
             )?;
         }

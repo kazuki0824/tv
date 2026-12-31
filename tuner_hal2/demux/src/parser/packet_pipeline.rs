@@ -10,7 +10,7 @@ use crate::parser::record_index::{
     build_ts_record_event_data_from_validated, RecordEventState, TsRecordEventData,
 };
 use crate::runtime::DemuxRuntimeError;
-use crate::ts_core::PesDropReason;
+use crate::ts_core::{PesDropReason, PesHeaderError};
 use maleicacid_tuner_hal2_common::{
     HalError, TransportStreamPid, TsPacketCompletionBuffer, TS_PACKET_SIZE,
 };
@@ -780,6 +780,11 @@ pub enum PipelineDiagnostic {
         drop_generation: u64,
         boundary: Option<PesDropBoundary>,
     },
+    RecordIndexPesHeaderRejected {
+        pid: PacketPid,
+        filter_id: i32,
+        reason: PesHeaderError,
+    },
     ResidualBytesDrop,
     SourceFilterValidationFailure {
         pid: PacketPid,
@@ -885,6 +890,7 @@ impl PipelineDiagnostic {
             | Self::SectionGenerationOverflow { pid, .. }
             | Self::PesGenerationOverflow { pid, .. }
             | Self::PesAssemblerDrop { pid, .. }
+            | Self::RecordIndexPesHeaderRejected { pid, .. }
             | Self::SourceFilterValidationFailure { pid, .. }
             | Self::SourceFilterDescramblePolicyFailure { pid, .. } => {
                 PipelineDiagnosticPidContext::Present(*pid)
@@ -1728,22 +1734,25 @@ impl PacketPipeline {
         byte_number: u64,
         origin: crate::TsInputOrigin,
         mode: RecordIndexCommitMode,
-    ) -> Vec<PipelineGeneratedEvent> {
+    ) -> (Vec<PipelineGeneratedEvent>, Vec<PipelineDiagnostic>) {
         let Some(settings) = self.record_index_settings.get(&filter_id) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let state = self.record_event_states.entry(filter_id).or_default();
         let duplicate = matches!(mode, RecordIndexCommitMode::Duplicate { .. });
         let duplicate_already_committed = duplicate && state.duplicate_already_committed(origin);
         state.note_committed_origin(origin, duplicate);
-        let mut data = match mode {
+        let (mut data, malformed) = match mode {
             RecordIndexCommitMode::Duplicate { .. } if duplicate_already_committed => {
                 state.note_committed_retransmission(packet.view().scrambling_control());
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
             RecordIndexCommitMode::ResetAndAdvance => {
                 state.reset_partial_state();
-                state.take_pending_start_index().into_iter().collect()
+                (
+                    state.take_pending_start_index().into_iter().collect(),
+                    Vec::new(),
+                )
             }
             _ => {
                 if matches!(
@@ -1770,30 +1779,49 @@ impl PacketPipeline {
             data.extend(ready_sc);
             data.sort_unstable_by_key(|event| event.byte_number);
         }
-        data.into_iter()
-            .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
-            .collect()
+        let diagnostics = malformed
+            .into_iter()
+            .map(|reason| PipelineDiagnostic::RecordIndexPesHeaderRejected {
+                pid: packet.pid(),
+                filter_id,
+                reason,
+            })
+            .collect();
+        (
+            data.into_iter()
+                .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
+                .collect(),
+            diagnostics,
+        )
     }
 
     pub(crate) fn note_uncommitted_record_input(
         &mut self,
         filter_id: i32,
+        pid: PacketPid,
         origin: crate::TsInputOrigin,
         confirmed_pusi_boundary: bool,
         recoverable_missed_payload: bool,
-    ) {
+    ) -> Option<PipelineDiagnostic> {
         if let (Some(state), Some(settings)) = (
             self.record_event_states.get_mut(&filter_id),
             self.record_index_settings.get(&filter_id),
         ) {
-            state.note_uncommitted_input(
-                origin,
-                confirmed_pusi_boundary,
-                recoverable_missed_payload,
-                settings.sc_index_type,
-                settings.sc_index_mask,
-            );
+            return state
+                .note_uncommitted_input(
+                    origin,
+                    confirmed_pusi_boundary,
+                    recoverable_missed_payload,
+                    settings.sc_index_type,
+                    settings.sc_index_mask,
+                )
+                .map(|reason| PipelineDiagnostic::RecordIndexPesHeaderRejected {
+                    pid,
+                    filter_id,
+                    reason,
+                });
         }
+        None
     }
 
     pub(crate) fn reset_record_input_boundary(&mut self, filter_id: i32) {
@@ -3534,6 +3562,7 @@ mod keyless_scrambled_policy_tests {
                 crate::TsInputOrigin::frontend(1),
                 RecordIndexCommitMode::Parse,
             )
+            .0
             .into_iter()
             .next();
         assert!(matches!(

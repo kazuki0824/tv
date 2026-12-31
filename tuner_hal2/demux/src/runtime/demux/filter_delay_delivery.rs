@@ -1,5 +1,5 @@
 use super::{DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind};
-use crate::packet_pipeline::{PipelineGeneratedEvent, PipelineOpenKind};
+use crate::packet_pipeline::PipelineGeneratedEvent;
 use crate::FilterCallbackOrder;
 use maleicacid_tuner_hal2_common::FirstErrorCollector;
 
@@ -151,9 +151,9 @@ impl DemuxRuntime {
         self.filters
             .values()
             .filter_map(|filter| {
-                // Raw TSのDataReady/statusはFMQ確定と同時に通知され、遅延保留に置かれない。
+                // Raw TS/Section/PESのstatusはFMQ確定と同時に通知され、遅延保留に置かれない。
                 // 空の取得でqueued_bytesを消費しないため、Rawだけの期限から再起床しない。
-                if !filter.state().is_started() || filter.open_kind() == PipelineOpenKind::Raw {
+                if !filter.state().is_started() || filter.has_immediate_payload_notifications() {
                     return None;
                 }
                 let snapshot = filter.snapshot();

@@ -365,6 +365,15 @@ impl FilterRuntime {
     pub fn av_backing_present(&self) -> bool {
         self.av_backing_present
     }
+    pub(super) fn has_immediate_payload_notifications(&self) -> bool {
+        self.open_kind == PipelineOpenKind::Raw
+            || (self.raw
+                && matches!(
+                    self.open_kind,
+                    PipelineOpenKind::Section | PipelineOpenKind::Pes
+                ))
+    }
+
     pub(crate) fn delivery_readiness(&self) -> FilterDelayReadiness {
         self.delay_hints.delivery_readiness(
             self.delivery_not_before
@@ -943,7 +952,7 @@ impl FilterRuntime {
         self.last_watermark_status = current.last_watermark_status;
     }
 
-    pub(super) fn has_queued_payload_for_rollback(&self) -> bool {
+    pub(super) fn has_queued_payload(&self) -> bool {
         self.queued_bytes != 0
     }
 
@@ -956,7 +965,7 @@ impl FilterRuntime {
     // 現行の未配送batch accountingを引き継ぎ、異なるhintでの混在は拒否する。
     pub(super) fn reconcile_pending_delivery_for_rollback(&mut self, current: &Self) -> bool {
         // Rawのpayload accountingは即時通知済みFMQにも残る。遅延保留の混在ではない。
-        let raw = self.open_kind == PipelineOpenKind::Raw;
+        let raw = self.has_immediate_payload_notifications();
         let changed_hint = self.delay_hints != current.delay_hints;
         if !raw && current.queued_bytes != 0 && changed_hint {
             return false;

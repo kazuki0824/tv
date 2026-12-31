@@ -2160,7 +2160,7 @@ impl DemuxRuntime {
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
             if current.state() != FilterRuntimeState::Open
                 || current.is_callback_unhealthy()
-                || current.has_queued_payload_for_rollback()
+                || current.has_queued_payload()
                 || position.changed_since(None)
             {
                 return Err(DemuxRuntimeError::invalid_state(*id));
@@ -2946,7 +2946,7 @@ impl DemuxRuntime {
         Ok(vec![drained])
     }
 
-    #[cfg(all(not(target_os = "android"), feature = "test-playback-fmq"))]
+    #[cfg(all(not(target_os = "android"), any(test, feature = "test-playback-fmq")))]
     pub fn fail_filter_fmq_write_on_attempt_for_test(
         &self,
         filter_id: i32,
@@ -5901,12 +5901,15 @@ impl DemuxRuntime {
                     record_index_plan.insert(filter_id, (origin, record_mode));
                 }
                 PipelineOpenKind::Record if misses_current && !forwarded => {
-                    pipeline.note_uncommitted_record_input(
-                        filter_id,
-                        origin,
-                        record_mode == RecordIndexCommitMode::ParseAtConfirmedPusi,
-                        recoverable_missed_payload,
-                    );
+                    report
+                        .diagnostics
+                        .extend(pipeline.note_uncommitted_record_input(
+                            filter_id,
+                            validated.pid(),
+                            origin,
+                            record_mode == RecordIndexCommitMode::ParseAtConfirmedPusi,
+                            recoverable_missed_payload,
+                        ));
                 }
                 _ => {}
             }
@@ -5947,6 +5950,15 @@ impl DemuxRuntime {
             // 時計基準は上流のstop確定時に失効済み。未配送のPCRは観測しない。
             // 観測だけの下流originについて配送の診断やeventは公開しない。
             let mut skipped = PipelineReport::default();
+            // 今回の未配送入力ではなく、既録画PESを終端で検査した解析診断だけを返す。
+            skipped
+                .diagnostics
+                .extend(report.diagnostics.into_iter().filter(|diagnostic| {
+                    matches!(
+                        diagnostic,
+                        PipelineDiagnostic::RecordIndexPesHeaderRejected { .. }
+                    )
+                }));
             self.propagate_raw_source_input(
                 ValidatedPacketIngressRequest {
                     validated,
@@ -6671,15 +6683,16 @@ impl DemuxRuntime {
                 RecordIndexCommitMode::Duplicate { .. } => false,
             };
             if missed_boundary && !committed_permits.contains_key(filter_id) {
-                self.pipeline.note_uncommitted_record_input(
+                diagnostics.extend(self.pipeline.note_uncommitted_record_input(
                     *filter_id,
+                    pid,
                     *origin,
                     *mode == RecordIndexCommitMode::ParseAtConfirmedPusi,
                     matches!(
                         mode,
                         RecordIndexCommitMode::ParseAtConfirmedPusi | RecordIndexCommitMode::Parse
                     ) && packet.view().payload().is_some(),
-                );
+                ));
             }
         }
 
@@ -6699,13 +6712,15 @@ impl DemuxRuntime {
                 }
             };
             let (origin, mode) = record_index_plan[&filter_id];
-            let events = self.pipeline.record_index_events_after_record_commit(
-                filter_id,
-                packet,
-                byte_number,
-                origin,
-                mode,
-            );
+            let (events, parse_diagnostics) =
+                self.pipeline.record_index_events_after_record_commit(
+                    filter_id,
+                    packet,
+                    byte_number,
+                    origin,
+                    mode,
+                );
+            diagnostics.extend(parse_diagnostics);
             let has_index = !events.is_empty();
             if !self.finish_filter_producer_commit(
                 pid,
@@ -6889,14 +6904,16 @@ impl DemuxRuntime {
                     filter_id,
                     pid,
                     bytes,
+                    raw,
                     ..
-                } => (*filter_id, *pid, Some(bytes.clone()), true),
+                } => (*filter_id, *pid, Some(bytes.clone()), !raw),
                 PipelineGeneratedEvent::PesPacketReady {
                     filter_id,
                     pid,
                     packet,
+                    raw,
                     ..
-                } => (*filter_id, *pid, Some(packet.raw_bytes.clone()), true),
+                } => (*filter_id, *pid, Some(packet.raw_bytes.clone()), !raw),
                 PipelineGeneratedEvent::AvMedia { filter_id, .. } => {
                     (*filter_id, packet_pid, None, true)
                 }
@@ -6908,6 +6925,37 @@ impl DemuxRuntime {
                     continue;
                 }
             };
+            // 同一入力の途中で失敗したFilterへ追加payloadを入れない。
+            if payload.is_some()
+                && self
+                    .filters
+                    .get(&filter_id)
+                    .is_some_and(|filter| !filter.state().is_started())
+            {
+                continue;
+            }
+            if payload.is_some()
+                && callback_event
+                && self
+                    .filters
+                    .get(&filter_id)
+                    .is_some_and(FilterRuntime::has_queued_payload)
+            {
+                // 下流への入力でも、既に配送可能な長さ通知は次の書込み前に取り出す。
+                match self.take_ready_filter_events_for(filter_id) {
+                    Ok(mut pending) => committed_events.append(&mut pending),
+                    Err(error) => {
+                        let error =
+                            error.with_isolation_result(self.quarantine_filter_runtime(filter_id));
+                        diagnostics.push(
+                            PipelineDiagnostic::filter_queue_payload_delivery_failure(
+                                pid, filter_id, error,
+                            ),
+                        );
+                        continue;
+                    }
+                }
+            }
             if payload.is_some() {
                 let uses_filter_fmq_for_payload = match self.filters.get(&filter_id) {
                     Some(filter) => filter.uses_filter_fmq_for_payload(),
@@ -7011,6 +7059,27 @@ impl DemuxRuntime {
                         filter_id,
                         error.runtime_error(),
                     ));
+                    // 書込み失敗でFailedになっても、先にFMQへ確定した長さ通知は配送する。
+                    if callback_event
+                        && self
+                            .filters
+                            .get(&filter_id)
+                            .is_some_and(|filter| filter.state() == FilterRuntimeState::Failed)
+                    {
+                        match self.take_committed_filter_events_for(filter_id) {
+                            Ok(mut pending) => committed_events.append(&mut pending),
+                            Err(error) => {
+                                let error = error.with_isolation_result(
+                                    self.quarantine_filter_runtime(filter_id),
+                                );
+                                diagnostics.push(
+                                    PipelineDiagnostic::filter_queue_payload_delivery_failure(
+                                        pid, filter_id, error,
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     continue;
                 }
             };
@@ -7257,6 +7326,17 @@ impl DemuxRuntime {
         {
             return Ok(Vec::new());
         }
+        self.take_committed_filter_events_for(filter_id)
+    }
+
+    fn take_committed_filter_events_for(
+        &mut self,
+        filter_id: i32,
+    ) -> Result<Vec<PipelineGeneratedEvent>, DemuxRuntimeError> {
+        let filter = self
+            .filters
+            .get_mut(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
         let pending = self
             .filter_producer_gates
             .get(&filter_id)
