@@ -12118,14 +12118,19 @@ mod scan_contract_tests {
                         {
                             let guard = runtime.lock().unwrap();
                             let frontend = guard.registry().frontend_runtime(frontend_id).unwrap();
-                            assert_eq!(
-                                frontend.active_scan_session().unwrap().generation(),
-                                previous_generation
-                            );
-                            assert_eq!(
-                                frontend.active_scan_session().unwrap().phase(),
-                                FrontendScanPhase::LockedReported
-                            );
+                            if advance_count == 0 {
+                                assert_eq!(
+                                    frontend.active_scan_session().unwrap().generation(),
+                                    previous_generation
+                                );
+                                assert_eq!(
+                                    frontend.active_scan_session().unwrap().phase(),
+                                    FrontendScanPhase::LockedReported
+                                );
+                            } else {
+                                // 次々世代へのfenceで旧継続待ちは失効する。
+                                assert!(frontend.active_scan_session().is_none());
+                            }
                             assert_eq!(frontend.snapshot(), before);
                             assert_eq!(
                                 guard.registry().frontend_fixed_power_lnb(frontend_id),

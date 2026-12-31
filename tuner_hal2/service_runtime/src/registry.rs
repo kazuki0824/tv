@@ -20,8 +20,8 @@ use crate::descrambler_session::{
 use crate::diagnostics::{DescramblerDiagnosticKind, DescramblerDiagnosticRecord};
 use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 use maleicacid_tuner_hal2_common::{
-    FrontendBackendKind, FrontendDevicePath, FrontendSystem, HalError, HalInternalKind,
-    HalInvalidArgumentKind, HalInvalidStateKind, ANDROID15_TRM_RESOURCE_ID_MAX,
+    device_path_has_valid_bytes, FrontendBackendKind, FrontendDevicePath, FrontendSystem, HalError,
+    HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind, ANDROID15_TRM_RESOURCE_ID_MAX,
 };
 pub use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbPhysicalRailKey, LnbRuntimeId};
 use maleicacid_tuner_hal2_demux::{
@@ -737,7 +737,10 @@ impl RuntimeRegistry {
         &self,
         entry: &FrontendRegistryEntry,
     ) -> Result<Option<FrontendControlFd>, RegistryCommitError> {
-        if !entry.probe_capability_is_consistent() {
+        // 制御nodeが開けない表現なら、共有レールの先頭端点になる前に候補を拒否する。
+        if !device_path_has_valid_bytes(&entry.device_path)
+            || !entry.probe_capability_is_consistent()
+        {
             return Err(RegistryCommitError::InvalidFrontendCapability { id: entry.id });
         }
         let mut shared_control_fd = None;
@@ -1248,8 +1251,11 @@ impl RuntimeRegistry {
         self.lnb_registry.rails.record_drop_leak(id)
     }
 
-    pub(crate) fn validate_lnb_diseqc(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
-        self.lnb_registry.rails.validate_diseqc(id)
+    pub(crate) fn validate_lnb_diseqc_lifetime(
+        &self,
+        id: LnbRuntimeId,
+    ) -> Result<(), LnbFailureRecord> {
+        self.lnb_registry.rails.validate_diseqc_lifetime(id)
     }
 
     pub(crate) fn lnb_physical_key(&self, id: LnbRuntimeId) -> Option<&LnbPhysicalRailKey> {

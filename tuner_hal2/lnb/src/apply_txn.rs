@@ -108,7 +108,12 @@ impl PreparedLnbStateApply {
         runtime.owner_identity() == &self.owner_identity
             && runtime.lnb_id() == self.lnb_id
             && runtime.generation() == self.expected_generation
-            && runtime.state() == LnbRuntimeState::Applying
+            && runtime.state()
+                == if self.recovery.is_some() {
+                    LnbRuntimeState::RecoveringFixedPowerOff
+                } else {
+                    LnbRuntimeState::Applying
+                }
     }
 
     pub const fn lnb_id(&self) -> i32 {

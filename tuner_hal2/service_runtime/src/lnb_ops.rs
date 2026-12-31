@@ -67,7 +67,7 @@ impl TunerServiceRuntime {
             return Err(crate::boot::lnb_txn::missing_lnb_error());
         }
         self.registry()
-            .validate_lnb_diseqc(lnb_key)
+            .validate_lnb_diseqc_lifetime(lnb_key)
             .map_err(crate::boot::lnb_txn::map_lnb_failure)?;
         if payload.is_empty() {
             return Err(HalError::invalid_argument(
@@ -535,7 +535,17 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
 
+        #[derive(Clone, Copy, Debug)]
+        enum Phase {
+            Open,
+            Applying,
+            Quarantined,
+            Recovering,
+            Closing,
+        }
+
         let id = LnbRuntimeId(10001);
+        let frontend = FrontendRuntimeId(1);
         let unsupported = HalError::Unsupported("DiSEqC is unavailable for this LNB profile");
         for profile in [
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -547,30 +557,117 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             let object_id = object.object_id();
             let generation = object.generation();
             let authority = service.registry().lnb_physical_io_authority(id).unwrap();
-            for close_started in [false, true] {
-                let close = close_started.then(|| {
-                    service
-                        .lnb_mutation_context()
-                        .prepare_lnb_lifecycle_close(id, LnbLifecycleReason::PublicClose)
-                        .unwrap()
-                });
+            let runtime = Arc::new(Mutex::new(service));
+            for phase in [
+                Phase::Open,
+                Phase::Applying,
+                Phase::Open,
+                Phase::Quarantined,
+                Phase::Recovering,
+                Phase::Open,
+                Phase::Applying,
+                Phase::Closing,
+            ] {
+                if profile == LnbRegistryProfile::NoPower
+                    && matches!(phase, Phase::Quarantined | Phase::Recovering)
+                {
+                    // 給電非対応のため固定給電の隔離回収は発生しない。
+                    continue;
+                }
                 let observe = |service: &TunerServiceRuntime| {
                     let lnb = service.registry().lnb_runtime(id).unwrap();
                     (
                         lnb.state(),
                         lnb.generation(),
                         lnb.public_voltage_demand(),
+                        lnb.registry_state(),
+                        lnb.last_failure().cloned(),
                         service.registry().lnb_committed_rail_voltage(id),
                         service.diagnostics().len(),
                     )
                 };
-                let before = observe(&service);
-                let runtime = Arc::new(Mutex::new(service));
                 let (done, completed) = mpsc::channel();
                 let check_runtime = Arc::clone(&runtime);
                 let results = std::thread::scope(|scope| {
                     let result = authority
                         .execute(|_| {
+                            let (applying, close, before) = {
+                                let mut service = runtime.lock().unwrap();
+                                if matches!(phase, Phase::Quarantined) {
+                                    // 公開給電を解除後、内部固定給電の安全状態復帰を結果不明にする。
+                                    crate::tests::apply_public_voltage_for_test(
+                                        &mut service,
+                                        id.0,
+                                        LnbVoltageRequest::None,
+                                    );
+                                    assert!(service
+                                        .registry_mut_for_test()
+                                        .retain_frontend_fixed_power_lease(frontend, id)
+                                        .unwrap()
+                                        .is_new());
+                                    let on = service
+                                        .lnb_control_txn()
+                                        .prepare_internal_fixed_15v(id)
+                                        .unwrap();
+                                    service
+                                        .lnb_control_txn()
+                                        .finish(
+                                            on.complete_for_test(LnbBackendApplyOutcome::Applied),
+                                        )
+                                        .unwrap();
+                                    let off = service
+                                        .lnb_control_txn()
+                                        .prepare_internal_fixed_off(id, frontend)
+                                        .unwrap();
+                                    assert!(service
+                                        .lnb_control_txn()
+                                        .finish(off.complete_for_test(
+                                            LnbBackendApplyOutcome::Indeterminate
+                                        ))
+                                        .is_err());
+                                }
+                                let applying = match phase {
+                                    Phase::Applying => Some(
+                                        service
+                                            .lnb_control_txn()
+                                            .prepare_voltage(
+                                                id.0,
+                                                if profile == LnbRegistryProfile::NoPower {
+                                                    LnbVoltageRequest::None
+                                                } else {
+                                                    LnbVoltageRequest::Voltage15V
+                                                },
+                                            )
+                                            .unwrap(),
+                                    ),
+                                    Phase::Recovering => Some(
+                                        service
+                                            .lnb_control_txn()
+                                            .prepare_internal_fixed_off(id, frontend)
+                                            .unwrap(),
+                                    ),
+                                    _ => None,
+                                };
+                                let close = matches!(phase, Phase::Closing).then(|| {
+                                    service
+                                        .lnb_mutation_context()
+                                        .prepare_lnb_lifecycle_close(
+                                            id,
+                                            LnbLifecycleReason::PublicClose,
+                                        )
+                                        .unwrap()
+                                });
+                                let before = observe(&service);
+                                (applying, close, before)
+                            };
+                            let expected_state = match phase {
+                                Phase::Open => LnbRuntimeState::Open,
+                                Phase::Applying => LnbRuntimeState::Applying,
+                                Phase::Quarantined => LnbRuntimeState::Quarantined,
+                                Phase::Recovering => LnbRuntimeState::RecoveringFixedPowerOff,
+                                Phase::Closing => LnbRuntimeState::Closing { logical: false },
+                            };
+                            assert_eq!(before.0, expected_state, "{profile:?}/{phase:?}");
                             let worker = scope.spawn(move || {
                                 let errors = [0, 2, 65].map(|size| {
                                     let result = ObjectMethodUseCase::execute_shared_after_live(
@@ -593,36 +690,46 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                                     );
                                     match result {
                                         Err(ObjectMethodUseCaseBuildError::Runtime(error)) => error,
-                                        other => panic!("unexpected DiSEqC result {other:?}"),
+                                        other => panic!("予期しないDiSEqC応答: {other:?}"),
                                     }
                                 });
                                 done.send(errors).unwrap();
                             });
-                            // timeout時も排他を解放してからworkerを回収する。
-                            Ok((completed.recv_timeout(Duration::from_secs(2)), worker))
+                            // 完了通知を待つ間は状態ロックを持たない。
+                            let errors = completed.recv_timeout(Duration::from_secs(2));
+                            let mut service = runtime.lock().unwrap();
+                            assert_eq!(observe(&service), before);
+                            // timeout時も物理gateを解放してからworkerを回収する。
+                            if let Some(applying) = applying {
+                                service
+                                    .lnb_control_txn()
+                                    .finish(
+                                        applying.complete_for_test(LnbBackendApplyOutcome::Applied),
+                                    )
+                                    .unwrap();
+                            }
+                            if let Some(close) = close {
+                                service
+                                    .lnb_mutation_context()
+                                    .finish_lnb_lifecycle_close(
+                                        close.complete_for_test(LnbBackendApplyOutcome::Applied),
+                                    )
+                                    .unwrap();
+                            }
+                            Ok((errors, worker))
                         })
                         .unwrap();
                     result.1.join().unwrap();
                     result.0.unwrap()
                 });
-                if close_started {
-                    assert!(results
-                        .iter()
-                        .all(|error| matches!(error, HalError::InvalidState { .. })));
-                } else {
+                if matches!(phase, Phase::Open | Phase::Applying) {
                     assert!(matches!(results[0], HalError::InvalidArgument { .. }));
                     assert_eq!(results[1], unsupported);
                     assert_eq!(results[2], unsupported);
-                }
-                service = Arc::try_unwrap(runtime).ok().unwrap().into_inner().unwrap();
-                assert_eq!(observe(&service), before);
-                if let Some(close) = close {
-                    service
-                        .lnb_mutation_context()
-                        .finish_lnb_lifecycle_close(
-                            close.complete_for_test(LnbBackendApplyOutcome::Applied),
-                        )
-                        .unwrap();
+                } else {
+                    assert!(results
+                        .iter()
+                        .all(|error| matches!(error, HalError::InvalidState { .. })));
                 }
             }
         }

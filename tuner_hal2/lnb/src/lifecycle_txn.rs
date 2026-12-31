@@ -600,7 +600,7 @@ mod tests {
                     .result
                     .unwrap_err();
                 assert_eq!(error.kind, LnbFailureKind::InvalidState);
-                assert_eq!(runtime.state(), LnbRuntimeState::Applying);
+                assert_eq!(runtime.state(), LnbRuntimeState::RecoveringFixedPowerOff);
                 assert_eq!(runtime.last_failure(), failure.as_ref());
                 assert_eq!(runtime.generation(), 1);
                 assert_eq!(runtime.backend_committed_state(), target);

@@ -1169,7 +1169,7 @@ versioned `SupportedDeviceCapabilityCatalog` のpx4 / earth_pt1項目は、公�
 | `setSatellitePosition(position)` | AIDLの有効列挙値 | 対応表でbackend実処理が確認された値だけを適用して成功する。有効だが対象backendで未対応の値は副作用なしの`UNAVAILABLE`。成功扱いの無処理は禁止 | 検証からbackend適用、準備済み変更の確定・取消しまでの手順は0-S-3Bの`LnbControlTxn`、永続状態・世代・失敗・隔離・物理I/O直列化は0-S-2の`LnbRegistry`を正本とする |
 | `sendDiseqcMessage(message)` | 非空byte列。実処理可能なbackendでは宣言済み上限内とし、Android 14 CTSが使う2バイト要求を能力対応時は受理できる | 対応表でDiSEqC実処理が確認されたbackendだけ全byteを送信し、送信完了後に成功する。有効だが対象backendで未対応なら副作用なしの`UNAVAILABLE`。送信していないmessageのcallback echoは禁止 | 一時送信固有契約として、`LnbRegistry`の同一物理I/O権限を取得して送信し、部分送信を成功にせず、送信開始後に実状態不明なら`LnbRegistry`で当該LNBを隔離する。未対応判定だけなら状態不変 |
 
-閉鎖開始後は全操作を`INVALID_STATE`とする。不明な列挙値、空メッセージ、またはDiSEqC実処理を宣言したbackendの上限を超えるメッセージは`INVALID_ARGUMENT`とする。DiSEqC未対応backendでは、上限検証以前に有効な非空messageを副作用なしの`UNAVAILABLE`とする。2バイトを長さだけで拒否してはならない。妥当だが個別profileで非対応のoperation / valueは`UNAVAILABLE`とする。`aidl_baseline_eligible=false`はCTS baseline適合分類であり、endpoint全体の公開可否を単独では決めない。
+閉鎖開始後は全操作を`INVALID_STATE`とする。不明な列挙値、空メッセージ、またはDiSEqC実処理を宣言したbackendの上限を超えるメッセージは`INVALID_ARGUMENT`とする。DiSEqC未対応backendでは、上限検証以前に有効な非空messageを副作用なしの`UNAVAILABLE`とする。未対応判定だけなら物理I/O権限を待たず、通常の電圧適用中も閉鎖状態とみなさない。隔離後の固定給電OFF回収中は安全状態の確定前なので寿命確認で拒否し、実送信の準備には適用中・回収中のいずれも使用しない。2バイトを長さだけで拒否してはならない。妥当だが個別profileで非対応のoperation / valueは`UNAVAILABLE`とする。`aidl_baseline_eligible=false`はCTS baseline適合分類であり、endpoint全体の公開可否を単独では決めない。
 
 
 

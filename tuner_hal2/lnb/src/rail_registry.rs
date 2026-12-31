@@ -424,7 +424,8 @@ impl LnbRailRegistry {
             self.runtimes
                 .get(&candidate)
                 .is_some_and(|runtime| match runtime.state() {
-                    crate::LnbRuntimeState::Applying => true,
+                    crate::LnbRuntimeState::Applying
+                    | crate::LnbRuntimeState::RecoveringFixedPowerOff => true,
                     crate::LnbRuntimeState::Closing { logical } => !logical,
                     _ => false,
                 })
@@ -484,7 +485,9 @@ impl LnbRailRegistry {
             self.runtimes.get(&candidate).is_some_and(|runtime| {
                 matches!(
                     runtime.state(),
-                    crate::LnbRuntimeState::Applying | crate::LnbRuntimeState::Closing { .. }
+                    crate::LnbRuntimeState::Applying
+                        | crate::LnbRuntimeState::RecoveringFixedPowerOff
+                        | crate::LnbRuntimeState::Closing { .. }
                 )
             })
         })
@@ -874,12 +877,25 @@ impl LnbRailRegistry {
         runtime.record_unclosed_drop().map(|_| ())
     }
 
+    /// 未対応応答は実送信を開始しないため、通常の電圧適用中も公開寿命内とする。
+    pub fn validate_diseqc_lifetime(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
+        if !self.runtimes.get(&id).is_some_and(|runtime| {
+            matches!(
+                runtime.state(),
+                crate::LnbRuntimeState::Open | crate::LnbRuntimeState::Applying
+            )
+        }) {
+            return Err(Self::missing_runtime_failure(id));
+        }
+        Ok(())
+    }
+
     pub fn validate_diseqc(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
         let runtime = self
             .runtimes
             .get(&id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        // 自endpointの生存確認だけを入力・profile検査より先に行う。
+        // 実送信の準備は通常の適用中・隔離回収中も受け付けない。
         if runtime.state() != crate::LnbRuntimeState::Open {
             return Err(Self::missing_runtime_failure(id));
         }
@@ -2723,6 +2739,9 @@ mod tests {
                 FixedPowerLeaseRelease::RequiresOff(lnb)
             );
             let off = rails.prepare_fixed_power_off(lnb, frontend).unwrap();
+            assert!(rails.validate_diseqc_lifetime(lnb).is_ok());
+            assert!(rails.prepare_diseqc(lnb).is_err());
+            assert!(rails.prepare_diseqc(LNB_2).is_err());
             let failure = LnbFailureKind::BackendApplyFailed;
             let outcome = if rejected {
                 LnbBackendApplyOutcome::Rejected(failure)
@@ -2748,6 +2767,16 @@ mod tests {
                 FixedPowerLeaseRelease::RequiresOff(lnb)
             );
             let retry = rails.prepare_fixed_power_off(lnb, frontend).unwrap();
+            assert_eq!(
+                rails.runtime(lnb).unwrap().state(),
+                LnbRuntimeState::RecoveringFixedPowerOff
+            );
+            assert!(rails.validate_diseqc_lifetime(lnb).is_err());
+            assert!(rails.validate_diseqc_lifetime(LNB_2).is_ok());
+            assert!(rails.prepare_diseqc(lnb).is_err());
+            assert!(rails.prepare_diseqc(LNB_2).is_err());
+            assert!(rails.release_fixed_power_lease(frontend).is_err());
+            assert_eq!(rails.rail_committed_voltage(LNB_2), None);
             rails
                 .finish_state_apply(LNB_1, retry, LnbBackendApplyOutcome::Applied)
                 .unwrap();

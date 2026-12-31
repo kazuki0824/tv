@@ -6,6 +6,7 @@ use crate::{LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbLifecycleReason
 pub enum LnbRuntimeState {
     Open,
     Applying,
+    RecoveringFixedPowerOff,
     Closing { logical: bool },
     Failed,
     Closed,
@@ -217,7 +218,9 @@ impl LnbRuntime {
     pub fn set_callback_registered(&mut self, registered: bool) {
         if matches!(
             self.state,
-            LnbRuntimeState::Open | LnbRuntimeState::Applying
+            LnbRuntimeState::Open
+                | LnbRuntimeState::Applying
+                | LnbRuntimeState::RecoveringFixedPowerOff
         ) {
             self.callback_registered = registered;
         }
@@ -339,7 +342,7 @@ impl LnbRuntime {
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
             })?;
-        self.state = LnbRuntimeState::Applying;
+        self.state = LnbRuntimeState::RecoveringFixedPowerOff;
         Ok(record)
     }
 
@@ -489,7 +492,9 @@ impl LnbRuntime {
         }
         if matches!(
             self.state,
-            LnbRuntimeState::Applying | LnbRuntimeState::Closing { .. }
+            LnbRuntimeState::Applying
+                | LnbRuntimeState::RecoveringFixedPowerOff
+                | LnbRuntimeState::Closing { .. }
         ) {
             return Err(LnbFailureRecord {
                 lnb_id: self.lnb_id,

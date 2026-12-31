@@ -395,8 +395,14 @@ pub enum FrontendBackendKind {
     LinuxDvb,
 }
 
+/// OSに渡せない空パスとNULを含むパスを除外する。実在性やアクセス権の確認は行わない。
+pub fn device_path_has_valid_bytes(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    !bytes.is_empty() && !bytes.contains(&0)
+}
+
 /// 起動時に取得した物理基板の識別子。表示名ではなく機器種別と非損失パスで照合する。
-/// 空の物理パスは構築できない。
+/// 空またはNULを含む物理パスは構築できない。
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_common::{FrontendBackendKind, LnbPhysicalRailKey};
 /// let _ = LnbPhysicalRailKey { backend: FrontendBackendKind::LinuxDvb, physical_device_identity: std::path::PathBuf::new() };
@@ -409,7 +415,7 @@ pub struct LnbPhysicalRailKey {
 
 impl LnbPhysicalRailKey {
     pub fn new(backend: FrontendBackendKind, physical_device_identity: PathBuf) -> Option<Self> {
-        if physical_device_identity.as_os_str().is_empty() {
+        if !device_path_has_valid_bytes(&physical_device_identity) {
             return None;
         }
         Some(Self {

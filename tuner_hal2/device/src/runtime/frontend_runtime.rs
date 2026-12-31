@@ -495,7 +495,15 @@ impl FrontendRuntime {
     }
 
     pub fn fence_for_worker_replacement(&mut self, generation: u64) -> Result<(), HalError> {
+        let previous_generation = self.generation;
+        let can_continue = previous_generation.checked_add(1) == Some(generation)
+            && self.active_scan_session().is_some_and(|session| {
+                self.has_locked_scan_continuation(previous_generation, session.scan_request())
+            });
         self.commit_generation(generation)?;
+        if !can_continue {
+            self.discard_locked_scan_continuation();
+        }
         self.terminal_event_min_generation = generation;
         self.clear_live_reader_descriptor();
         self.active_tune_request = None;
@@ -760,6 +768,7 @@ impl FrontendRuntime {
     }
 
     pub fn clear_live_reader_and_mark_idle(&mut self) {
+        self.discard_locked_scan_continuation();
         self.clear_live_reader_descriptor();
         self.active_tune_request = None;
         self.set_signal_state(FrontendSignalState::Unknown);
@@ -1334,11 +1343,23 @@ impl FrontendRuntime {
         Ok(next)
     }
 
+    // 継続待ちだけを破棄する。確定済みの終了・取消し・失敗履歴は保持する。
+    fn discard_locked_scan_continuation(&mut self) {
+        if self
+            .active_scan_session()
+            .is_some_and(|session| session.phase() == FrontendScanPhase::LockedReported)
+        {
+            self.scan_session = None;
+        }
+    }
+
     pub(crate) fn mark_tuning(&mut self, generation: u64) {
+        self.discard_locked_scan_continuation();
         self.terminal_event_min_generation = generation;
         self.state = FrontendRuntimeState::Tuning { generation };
     }
     pub(crate) fn mark_scanning(&mut self, generation: u64) {
+        self.discard_locked_scan_continuation();
         self.terminal_event_min_generation = generation;
         self.state = FrontendRuntimeState::Scanning { generation };
     }
@@ -1346,6 +1367,7 @@ impl FrontendRuntime {
         self.state = FrontendRuntimeState::Idle;
     }
     pub(crate) fn mark_closing(&mut self) {
+        self.discard_locked_scan_continuation();
         self.state = FrontendRuntimeState::Closing;
     }
     pub(crate) fn set_live_reader_descriptor(&mut self, reader: FrontendLiveReaderDescriptor) {
@@ -1355,6 +1377,7 @@ impl FrontendRuntime {
         self.live_reader_descriptor = None;
     }
     pub(crate) fn mark_failed(&mut self, error: HalError) {
+        self.discard_locked_scan_continuation();
         self.last_error = Some(error);
         self.state = FrontendRuntimeState::Failed;
     }
@@ -2120,8 +2143,16 @@ mod tests {
                             )
                             .unwrap();
                         if matches!(boundary, Boundary::IdleReader) {
-                            // 状態とreaderの条件が互いに代替できないことも検証する。
+                            // 状態とreaderを独立に検査するため、試験内だけで旧状態を再現する。
                             runtime.mark_idle();
+                            let mut locked = FrontendScanSession::start(
+                                1,
+                                scan_request.clone(),
+                                vec![request.clone()],
+                            )
+                            .unwrap();
+                            locked.mark_locked_reported().unwrap();
+                            runtime.scan_session = Some(locked);
                         }
                     }
                 }
@@ -2192,6 +2223,114 @@ mod tests {
                 } else {
                     assert_eq!(runtime.snapshot(), before);
                 }
+            }
+        }
+        // 実際に旧継続を失った後、Idle復帰や次の世代fenceで復活しないことを照合する。
+        for transition in [Boundary::Closing, Boundary::Failed, Boundary::IdleReader] {
+            for restore_idle in [false, true] {
+                let mut current = test_runtime(7, FrontendBackendKind::Px4CharDevice);
+                current.fence_for_worker_replacement(1).unwrap();
+                current
+                    .begin_scan_session(1, scan_request.clone(), vec![request.clone()])
+                    .unwrap();
+                current.mark_scan_session_locked_reported(1).unwrap();
+                match transition {
+                    Boundary::Closing => current.clear_live_reader_and_mark_closing(),
+                    Boundary::Failed => current
+                        .mark_worker_stop_pending_failure(
+                            1,
+                            HalError::Unsupported("worker cleanup failure"),
+                        )
+                        .unwrap(),
+                    _ => current.clear_live_reader_and_mark_idle(),
+                }
+                if restore_idle {
+                    current.clear_live_reader_and_mark_idle();
+                    let before = current.snapshot();
+                    assert!(!current.is_locked_scan_continuation(&scan_request));
+                    assert!(current
+                        .complete_locked_scan_continuation(
+                            2,
+                            scan_request.clone(),
+                            vec![request.clone()]
+                        )
+                        .is_err());
+                    assert_eq!(current.snapshot(), before);
+                }
+                current.fence_for_worker_replacement(2).unwrap();
+                let before = current.snapshot();
+                assert!(
+                    current
+                        .complete_locked_scan_continuation_after_fence(
+                            2,
+                            scan_request.clone(),
+                            vec![request.clone()]
+                        )
+                        .is_err(),
+                    "{transition:?} {restore_idle}"
+                );
+                assert_eq!(current.snapshot(), before);
+            }
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum TuneEnd {
+            NoSignal,
+            SubmitRejected,
+            Stop,
+        }
+        for fenced_install in [false, true] {
+            for end in [TuneEnd::NoSignal, TuneEnd::SubmitRejected, TuneEnd::Stop] {
+                let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
+                runtime.fence_for_worker_replacement(1).unwrap();
+                runtime
+                    .begin_scan_session(1, scan_request.clone(), vec![request.clone()])
+                    .unwrap();
+                runtime.mark_scan_session_locked_reported(1).unwrap();
+                let reader = FrontendLiveReaderDescriptor::px4_from_control_fd(
+                    7,
+                    FrontendDevicePath::new("/dev/px4video0"),
+                );
+                if fenced_install {
+                    runtime.fence_for_worker_replacement(2).unwrap();
+                    runtime
+                        .install_live_reader_for_fenced_worker_generation(
+                            2,
+                            reader,
+                            FrontendWorkerKind::Tune,
+                        )
+                        .unwrap();
+                } else {
+                    runtime
+                        .install_live_reader_for_worker_generation(
+                            2,
+                            reader,
+                            FrontendWorkerKind::Tune,
+                        )
+                        .unwrap();
+                }
+                match end {
+                    TuneEnd::NoSignal => runtime.mark_tune_no_signal(2).unwrap(),
+                    TuneEnd::SubmitRejected => runtime
+                        .mark_tune_submit_rejected_after_boundary(
+                            2,
+                            HalError::Unsupported("tune submission failure"),
+                        )
+                        .unwrap(),
+                    TuneEnd::Stop => runtime.clear_live_reader_and_mark_idle(),
+                }
+                let before = runtime.snapshot();
+                assert!(
+                    runtime
+                        .complete_locked_scan_continuation_after_fence(
+                            2,
+                            scan_request.clone(),
+                            vec![request.clone()]
+                        )
+                        .is_err(),
+                    "{fenced_install} {end:?}"
+                );
+                assert_eq!(runtime.snapshot(), before);
             }
         }
     }

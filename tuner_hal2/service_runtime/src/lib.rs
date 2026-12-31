@@ -1916,41 +1916,133 @@ mod tests {
                         );
                     }
                     // 給電トポロジが未確認なら、satellite frontendを公開しない。
-                    // 空のパスからも識別子は生成されず、既存の識別子なしの経路で拒否する。
+                    // 空またはNULを含むパスから識別子は生成できない。いずれも同じ識別子なしの経路で拒否する。
+                    let missing = maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(
+                        backend,
+                        PathBuf::new(),
+                    );
+                    assert!(missing.is_none());
+                    assert!(maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(
+                        backend,
+                        "/sys/invalid\0board".into()
+                    )
+                    .is_none());
                     let valid_probes = probes.clone();
-                    for key in [
-                        None,
-                        maleicacid_tuner_hal2_common::LnbPhysicalRailKey::new(
-                            backend,
-                            PathBuf::new(),
-                        ),
-                    ] {
-                        assert!(key.is_none());
-                        for probe in &mut probes {
-                            if let FrontendProbeOutcome::Available {
-                                lnb_physical_key, ..
+                    for probe in &mut probes {
+                        if let FrontendProbeOutcome::Available {
+                            lnb_physical_key, ..
+                        } = probe
+                        {
+                            *lnb_physical_key = missing.clone();
+                        }
+                    }
+                    service = TunerServiceRuntime::new();
+                    assert_eq!(
+                        service.boot_from_probe_results(probes.clone()),
+                        ServiceBootOutcome::Degraded
+                    );
+                    assert!(service.query().frontend_ids().is_empty());
+                    assert!(service.query().lnb_ids().is_empty());
+                    assert_eq!(service.diagnostics().len(), 2);
+                    // 不適合候補は採番を消費せず、正しい再登録で欠番を作らない。
+                    service = TunerServiceRuntime::new();
+                    assert_eq!(
+                        service.boot_from_probe_results(probes.into_iter().chain(valid_probes)),
+                        ServiceBootOutcome::Degraded
+                    );
+                    assert_eq!(service.query().lnb_ids(), [0, 1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn probe_rejects_invalid_control_paths_without_affecting_valid_rail_endpoints() {
+        use crate::diagnostics::StartupDiagnosticRecord;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        for (backend, powered_profile, first_id) in [
+            (
+                FrontendBackendKind::LinuxDvb,
+                LnbRegistryProfile::EarthPt1FixedLnb,
+                2_000_001,
+            ),
+            (
+                FrontendBackendKind::Px4CharDevice,
+                LnbRegistryProfile::Px4Device15VOnly,
+                1_010_001,
+            ),
+        ] {
+            let second_id = first_id + 10;
+            for (system, profile) in [
+                (FrontendSystem::IsdbS, Some(powered_profile)),
+                (FrontendSystem::IsdbS, Some(LnbRegistryProfile::NoPower)),
+                (FrontendSystem::IsdbT, None),
+            ] {
+                let probes = [first_id, second_id].map(|id| {
+                    let probe = available(id, backend, system, "/dev/null", profile);
+                    if profile == Some(powered_profile) {
+                        probe_with_rail_key(probe, "/sys/devices/shared")
+                    } else {
+                        probe
+                    }
+                });
+                for bad_path in [PathBuf::new(), PathBuf::from("/dev/invalid\0node")] {
+                    // 非UTF-8の制御パスも、probeで得た事実は失わず登録する。
+                    let non_utf8 = PathBuf::from(OsString::from_vec(b"/dev/\xff".to_vec()));
+                    for valid_path in [PathBuf::from("/dev/null"), non_utf8] {
+                        let mut probes = probes.clone();
+                        for (probe, path) in probes.iter_mut().zip([&bad_path, &valid_path]) {
+                            let FrontendProbeOutcome::Available {
+                                path: device_path,
+                                capability,
+                                ..
                             } = probe
-                            {
-                                *lnb_physical_key = key.clone();
+                            else {
+                                panic!("availableで構築した試験候補がありません");
+                            };
+                            *device_path = path.clone();
+                            if backend == FrontendBackendKind::LinuxDvb && path == &valid_path {
+                                capability.exclusive_group_id += 1;
                             }
                         }
-                        service = TunerServiceRuntime::new();
-                        assert_eq!(
-                            service.boot_from_probe_results(probes.clone()),
-                            ServiceBootOutcome::Degraded
-                        );
-                        assert!(service.query().frontend_ids().is_empty());
-                        assert!(service.query().lnb_ids().is_empty());
-                        assert_eq!(service.diagnostics().len(), 2);
-                        // 不適合候補は採番を消費せず、正しい再登録で欠番を作らない。
-                        service = TunerServiceRuntime::new();
-                        assert_eq!(
-                            service.boot_from_probe_results(
-                                probes.iter().cloned().chain(valid_probes.clone())
-                            ),
-                            ServiceBootOutcome::Degraded
-                        );
-                        assert_eq!(service.query().lnb_ids(), [0, 1]);
+                        for reverse in [false, true] {
+                            let mut probes = probes.clone();
+                            if reverse {
+                                probes.reverse();
+                            }
+                            let mut service = TunerServiceRuntime::new();
+                            assert_eq!(
+                                service.boot_from_probe_results(probes),
+                                ServiceBootOutcome::Degraded
+                            );
+                            assert_eq!(service.query().frontend_ids(), [second_id]);
+                            assert!(service.query().lnb_for_frontend_id(first_id).is_none());
+                            assert_eq!(
+                                service.diagnostics(),
+                                [StartupDiagnosticRecord::capability_suppressed(
+                                    backend,
+                                    bad_path.clone(),
+                                    CapabilitySuppressionReason::InvalidCapabilityProfile
+                                )]
+                            );
+                            if profile == Some(powered_profile) {
+                                assert_eq!(service.query().lnb_ids(), [0]);
+                                let lnb =
+                                    service.query().lnb_for_frontend_id(second_id).unwrap().id;
+                                let control = service.registry().lnb_control_frontend(lnb).unwrap();
+                                assert_eq!(control.id, FrontendRuntimeId(second_id));
+                                assert_eq!(control.device_path, valid_path);
+                                // 機器I/Oを発生させず、実際に給電要求を準備・確定できることを確認する。
+                                acquire_probe_fixed_15v(
+                                    &mut service,
+                                    FrontendRuntimeId(second_id),
+                                    lnb,
+                                );
+                            } else {
+                                assert!(service.query().lnb_ids().is_empty());
+                            }
+                        }
                     }
                 }
             }
@@ -2123,6 +2215,7 @@ mod tests {
                 ];
                 if same_backend && backends[a] == FrontendBackendKind::LinuxDvb {
                     let FrontendProbeOutcome::Available { capability, .. } = &mut probes[1] else {
+                        // probes[1]はavailableで生成し、キー設定はvariantを変更しない。
                         unreachable!()
                     };
                     capability.exclusive_group_id += 1;
@@ -2175,6 +2268,7 @@ mod tests {
                     lnb_physical_key, ..
                 } = &mut probes[1]
                 else {
+                    // probes[1]はavailableで生成し、キー設定とcapability変更はvariantを変更しない。
                     unreachable!()
                 };
                 let wrong_backend = backends[1 - ixs[1]];

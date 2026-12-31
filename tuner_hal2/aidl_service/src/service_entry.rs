@@ -1251,6 +1251,10 @@ mod tests {
         ] {
             assert_ne!(lnb_board_key(profile, &a), lnb_board_key(profile, &b));
             assert!(lnb_board_key(profile, std::path::Path::new("")).is_none());
+            assert!(
+                lnb_board_key(profile, std::path::Path::new("/sys/devices/invalid\0board"))
+                    .is_none()
+            );
         }
         assert!(lnb_board_key(LnbRegistryProfile::NoPower, &a).is_none());
     }

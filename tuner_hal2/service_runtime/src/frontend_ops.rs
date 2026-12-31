@@ -1630,6 +1630,7 @@ mod fixed_power_begin_tests {
     use maleicacid_tuner_hal2_common::{
         FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest,
     };
+    use maleicacid_tuner_hal2_control_core::{WorkerFailureDomain, WorkerStopReason};
     use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
     use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
     use maleicacid_tuner_hal2_lnb::{
@@ -2172,7 +2173,22 @@ mod fixed_power_begin_tests {
                             )
                         };
                         resume_tx.send(()).unwrap();
-                        let _ = ticket.complete();
+                        let outcome = ticket.complete();
+                        assert!(
+                            matches!(&outcome, FrontendWorkerStopOutcome::Completed {
+                                frontend_id, kind: completed_kind, generation: completed_generation,
+                                exit: WorkerExit::RuntimeFailure(failure_kind), result, cleanup_result, ..
+                            } if *frontend_id == id.0 && *completed_kind == kind
+                                && *completed_generation == generation
+                                && *failure_kind == WorkerFailureDomain::Backend.runtime_failure_kind()
+                                && *result == Err(HalError::Unsupported("worker operation failure"))
+                                && *cleanup_result == if cleanup_succeeded {
+                                    Ok(())
+                                } else {
+                                    Err(HalError::Unsupported("worker cleanup failure"))
+                                }),
+                            "{outcome:?}"
+                        );
                     }
                 }
             }
@@ -2295,6 +2311,7 @@ mod fixed_power_begin_tests {
                             let foreign_generation =
                                 generation + u64::from(!foreign_same_generation);
                             let (foreign_tx, foreign_rx) = mpsc::channel();
+                            let (resume_tx, resume_rx) = mpsc::channel();
                             let terminal_target = target.clone();
                             crate::tests::start_frontend_worker_terminal_fixture(
                                 &mut foreign, id.0, kind, foreign_generation,
@@ -2306,20 +2323,43 @@ mod fixed_power_begin_tests {
                                 move |terminal| {
                                     foreign_tx.send(FrontendTuneScanTxn::accept_worker_terminal_from_worker(
                                         &terminal_target, &terminal).unwrap()).unwrap();
-                                    },
+                                    resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                },
                             ).unwrap();
                             assert_eq!(
                                 foreign_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                                 FrontendWorkerTerminalEventAcceptance::DiscardedStale
                             );
-                            foreign
-                                .frontend_txn()
-                                .request_worker_stop_for_join(
-                                    id.0,
-                                    kind,
-                                    FrontendWorkerCancelReason::FrontendClosing,
-                                )
-                                .complete();
+                            let ticket = foreign.frontend_txn().request_worker_stop_for_join(
+                                id.0,
+                                kind,
+                                FrontendWorkerCancelReason::FrontendClosing,
+                            );
+                            resume_tx.send(()).unwrap();
+                            let outcome = ticket.complete();
+                            assert!(
+                                matches!(&outcome, FrontendWorkerStopOutcome::Completed {
+                                    frontend_id, kind: completed_kind, generation: completed_generation,
+                                    exit, result, cleanup_result, ..
+                                } if *frontend_id == id.0 && *completed_kind == kind
+                                    && *completed_generation == foreign_generation
+                                    && *exit == if operation_failed {
+                                        WorkerExit::RuntimeFailure(WorkerFailureDomain::Backend.runtime_failure_kind())
+                                    } else {
+                                        WorkerExit::StopRequested(WorkerStopReason::OwnerLoss)
+                                    }
+                                    && *result == if operation_failed {
+                                        Err(HalError::Unsupported("foreign terminal failure"))
+                                    } else {
+                                        Ok(())
+                                    }
+                                    && *cleanup_result == if cleanup_failed {
+                                        Err(HalError::Unsupported("foreign cleanup failure"))
+                                    } else {
+                                        Ok(())
+                                    }),
+                                "{outcome:?}"
+                            );
                             assert_unchanged();
                             assert!(target
                                 .lock()
@@ -2344,6 +2384,15 @@ mod fixed_power_begin_tests {
                         );
                         assert_unchanged();
                         let outcome = ticket.complete();
+                        assert!(
+                            matches!(&outcome, FrontendWorkerStopOutcome::Completed {
+                            frontend_id, kind: completed_kind, generation: completed_generation,
+                            exit: WorkerExit::StopRequested(WorkerStopReason::OwnerLoss),
+                            result: Ok(()), cleanup_result: Ok(()), ..
+                        } if *frontend_id == id.0 && *completed_kind == kind
+                            && *completed_generation == generation),
+                            "{outcome:?}"
+                        );
                         let event =
                             FrontendWorkerTerminalEvent::from_stop_outcome(&outcome).unwrap();
                         assert_eq!(
@@ -3450,7 +3499,13 @@ mod fixed_power_begin_tests {
                     )
                     .complete();
                 assert!(
-                    matches!(outcome, FrontendWorkerStopOutcome::Completed { cleanup_result, .. } if cleanup_result.is_err() == cleanup_failed)
+                    matches!(&outcome, FrontendWorkerStopOutcome::Completed {
+                        frontend_id: completed_id, kind: completed_kind, generation: 0,
+                        exit: WorkerExit::Normal | WorkerExit::StopRequested(WorkerStopReason::Reconfigure),
+                        result: Ok(()), cleanup_result, ..
+                    } if *completed_id == frontend_id.0 && *completed_kind == kind
+                        && *cleanup_result == if cleanup_failed { Err(error.clone()) } else { Ok(()) }),
+                    "{outcome:?}"
                 );
                 let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
                 let result = FrontendTuneScanTxn::finish_fixed_power_after_begin(
