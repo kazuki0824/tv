@@ -2249,58 +2249,84 @@ mod tests {
 
     #[test]
     fn px4_off_retry_does_not_accept_driver_noop_after_gpio_failure() {
-        // pinned px4_device.cの最後のOFFはGPIO失敗時も端子フラグとカウントを更新する。
-        // 初回のGPIO書込み自体は失敗、次回ioctlは同値判定で成功する。
-        let control = FrontendControlFd::new(
-            FrontendBackendKind::Px4CharDevice,
-            FrontendDevicePath::new("/dev/null"),
-        );
-        let mut fd = None;
-        let mut driver_enabled = false;
-        let mut gpio_writes = 0;
-        let error = HalError::IoctlFailed {
-            backend: "px4",
-            path: None,
-            op: "PTX_DISABLE_LNB_POWER",
-            errno: 5,
-        };
-        assert_eq!(
-            control.apply_voltage(
+        // 採用px4_device.cではON失敗時の端子フラグはfalseのまま、
+        // 最後のOFF失敗時は端子フラグとカウントを更新する。
+        // どちらの順序でも次の同値OFFはGPIOを書き込まず成功を返す。
+        for on_succeeds in [false, true] {
+            let control = FrontendControlFd::new(
                 FrontendBackendKind::Px4CharDevice,
-                &FrontendDevicePath::new("/dev/null"),
-                FrontendLnbVoltage::Voltage15V,
-                || Ok(File::open("/dev/null").unwrap()),
-                |file| {
-                    fd = Some(file.as_raw_fd());
-                    driver_enabled = true;
-                    gpio_writes += 1;
-                    Ok(())
+                FrontendDevicePath::new("/dev/null"),
+            );
+            let mut fd = None;
+            let mut driver_enabled = false;
+            let mut gpio_writes = 0;
+            let error = HalError::IoctlFailed {
+                backend: "px4",
+                path: None,
+                op: if on_succeeds {
+                    "PTX_DISABLE_LNB_POWER"
+                } else {
+                    "PTX_ENABLE_LNB_POWER"
                 },
-            ),
-            FrontendBackendLnbApplyOutcome::Applied
-        );
-        for _ in 0..3 {
+                errno: 5,
+            };
             assert_eq!(
                 control.apply_voltage(
                     FrontendBackendKind::Px4CharDevice,
                     &FrontendDevicePath::new("/dev/null"),
-                    FrontendLnbVoltage::None,
-                    || panic!("OFF retry must not reopen the powered device"),
+                    FrontendLnbVoltage::Voltage15V,
+                    || Ok(File::open("/dev/null").unwrap()),
                     |file| {
-                        assert_eq!(Some(file.as_raw_fd()), fd);
-                        if driver_enabled {
-                            gpio_writes += 1;
-                            driver_enabled = false;
-                            Err(error.clone())
-                        } else {
+                        fd = Some(file.as_raw_fd());
+                        gpio_writes += 1;
+                        if on_succeeds {
+                            driver_enabled = true;
                             Ok(())
+                        } else {
+                            Err(error.clone())
                         }
                     },
                 ),
-                FrontendBackendLnbApplyOutcome::Indeterminate(error.clone())
+                if on_succeeds {
+                    FrontendBackendLnbApplyOutcome::Applied
+                } else {
+                    FrontendBackendLnbApplyOutcome::Indeterminate(error.clone())
+                }
             );
-            assert!(control.lock().unwrap().retained_power.is_some());
-            assert_eq!(gpio_writes, 2);
+            assert!(control.has_retained_power().unwrap());
+            assert_eq!(gpio_writes, 1);
+            for _ in 0..3 {
+                assert_eq!(
+                    control.apply_voltage(
+                        FrontendBackendKind::Px4CharDevice,
+                        &FrontendDevicePath::new("/dev/null"),
+                        FrontendLnbVoltage::None,
+                        || panic!("OFF再要求時に制御FDを開き直してはならない"),
+                        |file| {
+                            assert_eq!(Some(file.as_raw_fd()), fd);
+                            if driver_enabled {
+                                gpio_writes += 1;
+                                driver_enabled = false;
+                                Err(error.clone())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    ),
+                    FrontendBackendLnbApplyOutcome::Indeterminate(error.clone())
+                );
+                assert!(control.has_retained_power().unwrap());
+                assert_eq!(
+                    control
+                        .lock()
+                        .unwrap()
+                        .retained_power
+                        .as_ref()
+                        .map(|file| file.as_raw_fd()),
+                    fd
+                );
+                assert_eq!(gpio_writes, if on_succeeds { 2 } else { 1 });
+            }
         }
     }
 

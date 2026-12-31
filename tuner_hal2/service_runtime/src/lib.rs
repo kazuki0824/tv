@@ -164,6 +164,14 @@ pub enum ServiceState {
     ServiceCritical,
 }
 
+#[cfg(all(test, feature = "test-px4-session"))]
+mod dvb_test_adapter {
+    pub(crate) use maleicacid_tuner_hal2_device::dvb::DvbTestAdapter;
+}
+#[cfg(all(test, not(feature = "test-px4-session")))]
+#[path = "../../device/src/dvb/test_adapter.rs"]
+mod dvb_test_adapter;
+
 #[cfg(test)]
 mod tests {
     use super::*;

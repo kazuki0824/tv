@@ -4901,7 +4901,11 @@ mod backend_submit_terminal_policy_tests {
                     id: FrontendRuntimeId(frontend_id),
                     backend,
                     system: FrontendSystem::IsdbT,
-                    path: "/unused-delayed-submit-test".into(),
+                    path: match backend {
+                        FrontendBackendKind::LinuxDvb =>
+                            "/unused-delayed-submit-test/frontend0".into(),
+                        FrontendBackendKind::Px4CharDevice => "/unused-delayed-submit-test".into(),
+                    },
                     lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
@@ -8247,6 +8251,7 @@ mod scan_contract_tests {
     fn open_stop_kind_test_frontend(
         runtime: &SharedRuntime,
         frontend_id: i32,
+        dvb_adapter: &crate::dvb_test_adapter::DvbTestAdapter,
     ) -> (AidlObjectId, AidlObjectGeneration) {
         use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
         let mut service = runtime.lock().unwrap();
@@ -8255,7 +8260,7 @@ mod scan_contract_tests {
                 id: FrontendRuntimeId(frontend_id),
                 backend: FrontendBackendKind::LinuxDvb,
                 system: FrontendSystem::IsdbT,
-                path: "/dev/null".into(),
+                path: dvb_adapter.frontend_path(),
                 lnb_physical_key: None,
                 lnb_profile: None,
                 satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
@@ -8295,13 +8300,15 @@ mod scan_contract_tests {
 
     #[test]
     fn full_replacement_queue_does_not_prepare_demux_rollback() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
         let frontend_id = 1_000_014;
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        let (object_id, object_generation) = open_stop_kind_test_frontend(&runtime, frontend_id);
+        let (object_id, object_generation) =
+            open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
         let control = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        open_stop_kind_test_frontend(&control, frontend_id);
+        open_stop_kind_test_frontend(&control, frontend_id, &dvb_adapter);
         let expected_tokens = control
             .lock()
             .unwrap()
@@ -8447,9 +8454,11 @@ mod scan_contract_tests {
         commit_during_stop: bool,
         terminal_stage: Option<StopKindTerminalStage>,
     ) {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = 1_000_014;
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        let (object_id, object_generation) = open_stop_kind_test_frontend(&runtime, frontend_id);
+        let (object_id, object_generation) =
+            open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
         let stop_runtime = Arc::clone(&runtime);
         let stop =
             move || stop_operation_for_test(&stop_runtime, object_id, object_generation, requested);
@@ -8893,6 +8902,7 @@ mod scan_contract_tests {
 
     #[test]
     fn stop_tune_preserves_workerless_scan_continuation_end() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         for (stop_kind, before_delivery) in [
             (None, false),
             (Some(FrontendWorkerKind::Tune), true),
@@ -8902,9 +8912,9 @@ mod scan_contract_tests {
             let frontend_id = 1_000_014;
             let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
             let (object_id, object_generation) =
-                open_stop_kind_test_frontend(&runtime, frontend_id);
+                open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
             let control = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-            open_stop_kind_test_frontend(&control, frontend_id);
+            open_stop_kind_test_frontend(&control, frontend_id, &dvb_adapter);
             let expected_tokens = control
                 .lock()
                 .unwrap()
@@ -9064,12 +9074,13 @@ mod scan_contract_tests {
 
     #[test]
     fn initial_tune_reserves_kind_before_publication() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
         for stop_before_publication in [false, true] {
             let frontend_id = 7;
             let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
             let (object_id, object_generation) =
-                open_stop_kind_test_frontend(&runtime, frontend_id);
+                open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
             let (entered_tx, entered_rx) = mpsc::channel();
             let (resume_tx, resume_rx) = mpsc::channel();
             let (published_tx, published_rx) = mpsc::channel();
@@ -9254,6 +9265,7 @@ mod scan_contract_tests {
         static TEARDOWN: std::cell::RefCell<Option<Teardown>> = const { std::cell::RefCell::new(None) };
     }
     fn check_replacement_reaps_old_worker_outside_service_lock(deadline_expires: bool) {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
         use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
@@ -9313,7 +9325,7 @@ mod scan_contract_tests {
                         } else {
                             let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
                             let (object_id, object_generation) =
-                                open_stop_kind_test_frontend(&runtime, frontend_id);
+                                open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
                             (runtime, object_id, object_generation)
                         };
                         let (body_tx, body_rx) = mpsc::channel();
@@ -9540,6 +9552,7 @@ mod scan_contract_tests {
 
     #[test]
     fn pending_replacement_is_cancelled_only_by_matching_stop() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         for (replacement, other) in [
             (FrontendWorkerKind::Tune, FrontendWorkerKind::Scan),
             (FrontendWorkerKind::Scan, FrontendWorkerKind::Tune),
@@ -9547,7 +9560,7 @@ mod scan_contract_tests {
             let frontend_id = 1_000_015;
             let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
             let (object_id, object_generation) =
-                open_stop_kind_test_frontend(&runtime, frontend_id);
+                open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
             let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
             let (before, reservation) = {
                 let mut guard = runtime.lock().unwrap();
@@ -10221,11 +10234,12 @@ mod scan_contract_tests {
 
     #[test]
     fn frontend_close_deadline_retains_thread_local_teardown() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use crate::tests::start_frontend_worker_fixture;
         for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
             let frontend_id = 1_000_015;
             let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-            open_stop_kind_test_frontend(&runtime, frontend_id);
+            open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
             runtime
                 .lock()
                 .unwrap()
@@ -12053,9 +12067,7 @@ mod scan_contract_tests {
 
     #[test]
     fn locked_scan_continuation_releases_fixed_power_after_normal_reap_without_retry() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::{
-            runtime_with_lnb, runtime_with_lnb_on_device, shared_power_profile_runtime,
-        };
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::frontend_power_profile_runtime;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbRuntimeState, LnbVoltage};
@@ -12076,14 +12088,9 @@ mod scan_contract_tests {
                 {
                     let frontend_id = FrontendRuntimeId(1);
                     let lnb_id = LnbRuntimeId(10001);
-                    let mut service = if shared {
-                        shared_power_profile_runtime(profile)
-                    } else if prior_off_rejected {
-                        // open失敗で明示拒否を再現し、物理結果が不明の隔離とは区別する。
-                        runtime_with_lnb_on_device(profile, "/dev/null/missing")
-                    } else {
-                        runtime_with_lnb(profile)
-                    };
+                    // open失敗で明示拒否を再現し、物理結果が不明の隔離とは区別する。
+                    let (mut service, _adapter) =
+                        frontend_power_profile_runtime(profile, shared, prior_off_rejected);
                     let object = open_frontend_with_fixed_15v_for_test(
                         &mut service,
                         frontend_id,
@@ -12363,7 +12370,7 @@ mod scan_contract_tests {
 
     #[test]
     fn fresh_fixed_power_begin_waits_for_scan_continuation_reap_before_acquisition() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::frontend_power_profile_runtime;
         use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId, AFTER_LNB_PHYSICAL_IO};
         use maleicacid_tuner_hal2_lnb::LnbVoltage;
@@ -12377,7 +12384,8 @@ mod scan_contract_tests {
                 for (pending, timeout) in [(true, true), (true, false), (false, false)] {
                     let frontend_id = FrontendRuntimeId(1);
                     let lnb_id = LnbRuntimeId(10001);
-                    let mut service = runtime_with_lnb(profile);
+                    let (mut service, _adapter) =
+                        frontend_power_profile_runtime(profile, false, false);
                     service.set_worker_reaper_deadline_for_test(if timeout { 300 } else { 5_000 });
                     let object = open_frontend_with_fixed_15v_for_test(
                         &mut service,
@@ -12648,9 +12656,7 @@ mod scan_contract_tests {
 
     #[test]
     fn scan_continuation_racing_fixed_power_preparation_releases_only_its_lease() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::{
-            runtime_with_lnb, shared_power_profile_runtime,
-        };
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::frontend_power_profile_runtime;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
@@ -12676,11 +12682,8 @@ mod scan_contract_tests {
                 ] {
                     let frontend_id = FrontendRuntimeId(1);
                     let lnb_id = LnbRuntimeId(10001);
-                    let mut service = if shared {
-                        shared_power_profile_runtime(profile)
-                    } else {
-                        runtime_with_lnb(profile)
-                    };
+                    let (mut service, _adapter) =
+                        frontend_power_profile_runtime(profile, shared, false);
                     let object = open_frontend_with_fixed_15v_for_test(
                         &mut service,
                         frontend_id,
@@ -13030,7 +13033,7 @@ mod scan_contract_tests {
 
     #[test]
     fn busy_fixed_power_begin_distinguishes_old_worker_cleanup_from_lease_lifetime() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::frontend_power_profile_runtime;
         use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
@@ -13052,7 +13055,8 @@ mod scan_contract_tests {
                     for public_voltage in [false, true] {
                         // None: 未受理、Some(false): 回収失敗、Some(true): 正常回収済み。
                         for old_cleanup in [None, Some(false), Some(true)] {
-                            let mut service = runtime_with_lnb(profile);
+                            let (mut service, _adapter) =
+                                frontend_power_profile_runtime(profile, false, false);
                             // 正常な旧lease解放は公開15Vを使い、実機I/Oを要しない。
                             let object = open_frontend_with_fixed_15v_for_test(
                                 &mut service,
@@ -13239,10 +13243,7 @@ mod scan_contract_tests {
         new_lease: Option<FixedPowerContinuationOrder>,
     ) {
         use crate::frontend_ops::FIXED_POWER_AFTER_BEGIN_SETTLEMENT;
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::{
-            power_profile_pair_runtime_on_device, runtime_with_lnb, runtime_with_lnb_on_device,
-            shared_power_profile_runtime,
-        };
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::frontend_power_profile_runtime;
         use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use crate::{LnbBackendFailureClass, StartupDiagnosticRecord};
@@ -13272,18 +13273,9 @@ mod scan_contract_tests {
                     }
                     let frontend_id = FrontendRuntimeId(1);
                     let lnb_id = LnbRuntimeId(10001);
-                    let mut service = match (prior_rejected.is_some(), shared) {
-                        // 存在しないデバイスのopen失敗は明示拒否であり、15Vの確定済み状態を維持する。
-                        (true, true) => power_profile_pair_runtime_on_device(
-                            profile,
-                            "/dev/null/missing",
-                            "/dev/null/missing",
-                            "test-lnb",
-                        ),
-                        (true, false) => runtime_with_lnb_on_device(profile, "/dev/null/missing"),
-                        (false, true) => shared_power_profile_runtime(profile),
-                        (false, false) => runtime_with_lnb(profile),
-                    };
+                    // 存在しないデバイスのopen失敗は明示拒否であり、15Vの確定済み状態を維持する。
+                    let (mut service, _adapter) =
+                        frontend_power_profile_runtime(profile, shared, prior_rejected.is_some());
                     let object = open_frontend_with_fixed_15v_for_test(
                         &mut service,
                         frontend_id,
@@ -13741,7 +13733,7 @@ mod scan_contract_tests {
 
     #[test]
     fn stopped_locked_scan_does_not_continue_the_old_session() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::frontend_power_profile_runtime;
         use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
@@ -13755,11 +13747,12 @@ mod scan_contract_tests {
             (false, Some(LnbVoltageRequest::Voltage11V)),
             (true, Some(LnbVoltageRequest::Voltage11V)),
         ] {
-            let mut service = runtime_with_lnb(if voltage.is_some() {
+            let profile = if voltage.is_some() {
                 LnbRegistryProfile::EarthPt1FixedLnb
             } else {
                 LnbRegistryProfile::NoPower
-            });
+            };
+            let (mut service, _adapter) = frontend_power_profile_runtime(profile, false, false);
             let object = service
                 .root_open_txn()
                 .open_frontend_root_object_for_id(

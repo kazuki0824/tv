@@ -473,6 +473,7 @@ rust_test {
     srcs: [
         "device/src/lib.rs",
         "device/src/dvb/mod.rs",
+        "device/src/dvb/test_adapter.rs",
         "device/src/dvb/abi.rs",
         "device/src/dvb/tune_mapping.rs",
         "device/src/dvb/explicit_scan.rs",
@@ -592,6 +593,7 @@ rust_test {
     crate_root: "service_runtime/src/lib.rs",
     srcs: [
         "service_runtime/src/lib.rs",
+        "device/src/dvb/test_adapter.rs",
         "service_runtime/src/failure_injection_tests.rs",
         "service_runtime/src/boot.rs",
         "service_runtime/src/boot/query_api.rs",

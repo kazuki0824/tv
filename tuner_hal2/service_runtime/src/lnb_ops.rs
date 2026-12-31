@@ -522,11 +522,54 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         );
     }
 
+    fn public_lnb_control_error_for_test(
+        runtime: &crate::lnb_ops::SharedLnbRuntime,
+        object_id: maleicacid_tuner_hal2_domain_request::AidlObjectId,
+        generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
+        method: maleicacid_tuner_hal2_domain_request::AidlMethodCall,
+    ) -> HalError {
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, AidlObjectKind};
+        let result = ObjectMethodUseCase::execute_shared_after_live(
+            runtime,
+            object_id,
+            generation,
+            AidlObjectKind::Lnb,
+            || Ok::<_, HalError>((method.clone(), method)),
+            |runtime, dispatch, method| match method {
+                AidlMethodCall::LnbSendDiseqc(payload) => {
+                    crate::lnb_ops::send_lnb_diseqc_object_use_case(
+                        runtime, object_id, generation, payload, dispatch,
+                    )
+                }
+                AidlMethodCall::LnbSetTone(request) => {
+                    crate::lnb_ops::apply_lnb_tone_object_use_case(
+                        runtime, object_id, generation, request, dispatch,
+                    )
+                }
+                AidlMethodCall::LnbSetSatellitePosition(request) => {
+                    crate::lnb_ops::apply_lnb_satellite_position_object_use_case(
+                        runtime, object_id, generation, request, dispatch,
+                    )
+                }
+                AidlMethodCall::LnbSetVoltage(request) => {
+                    crate::lnb_ops::apply_lnb_voltage_object_use_case(
+                        runtime, object_id, generation, request, dispatch,
+                    )
+                }
+                other => panic!("試験対象外の公開操作: {other:?}"),
+            },
+        );
+        match result {
+            Err(ObjectMethodUseCaseBuildError::Runtime(error)) => error,
+            other => panic!("予期しないLNB応答: {other:?}"),
+        }
+    }
+
     #[test]
     fn unsupported_lnb_controls_do_not_wait_for_physical_gate() {
-        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use maleicacid_tuner_hal2_domain_request::{
-            AidlMethodCall, AidlObjectKind, LnbSetSatellitePositionRequest, LnbToneRequest,
+            AidlMethodCall, LnbSetSatellitePositionRequest, LnbToneRequest,
         };
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason};
         use std::sync::{mpsc, Arc, Mutex};
@@ -695,38 +738,17 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                                         LnbVoltageRequest::Voltage15V,
                                     ));
                                 }
-                                let errors = requests.into_iter().map(|method| {
-                                    let result = ObjectMethodUseCase::execute_shared_after_live(
-                                        &check_runtime,
-                                        object_id,
-                                        generation,
-                                        AidlObjectKind::Lnb,
-                                        || Ok::<_, HalError>((method.clone(), method)),
-                                        |runtime, dispatch, method| match method {
-                                            AidlMethodCall::LnbSendDiseqc(payload) =>
-                                                crate::lnb_ops::send_lnb_diseqc_object_use_case(
-                                                    runtime, object_id, generation, payload, dispatch,
-                                                ),
-                                            AidlMethodCall::LnbSetTone(request) =>
-                                                crate::lnb_ops::apply_lnb_tone_object_use_case(
-                                                    runtime, object_id, generation, request, dispatch,
-                                                ),
-                                            AidlMethodCall::LnbSetSatellitePosition(request) =>
-                                                crate::lnb_ops::apply_lnb_satellite_position_object_use_case(
-                                                    runtime, object_id, generation, request, dispatch,
-                                                ),
-                                            AidlMethodCall::LnbSetVoltage(request) =>
-                                                crate::lnb_ops::apply_lnb_voltage_object_use_case(
-                                                    runtime, object_id, generation, request, dispatch,
-                                                ),
-                                            other => panic!("試験対象外の公開操作: {other:?}"),
-                                        },
-                                    );
-                                    match result {
-                                        Err(ObjectMethodUseCaseBuildError::Runtime(error)) => error,
-                                        other => panic!("予期しないLNB応答: {other:?}"),
-                                    }
-                                }).collect::<Vec<_>>();
+                                let errors = requests
+                                    .into_iter()
+                                    .map(|method| {
+                                        public_lnb_control_error_for_test(
+                                            &check_runtime,
+                                            object_id,
+                                            generation,
+                                            method,
+                                        )
+                                    })
+                                    .collect::<Vec<_>>();
                                 done.send(errors).unwrap();
                             });
                             // 完了通知を待つ間は状態ロックを持たない。
@@ -790,6 +812,114 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     assert!(results
                         .iter()
                         .all(|error| matches!(error, HalError::InvalidState { .. })));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_control_prioritizes_own_public_voltage_quarantine_only() {
+        use maleicacid_tuner_hal2_domain_request::{
+            AidlMethodCall, LnbSetSatellitePositionRequest, LnbToneRequest,
+        };
+        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
+        use std::sync::{Arc, Mutex};
+
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            let mut service = distinct_nodes_on_shared_rail(profile);
+            let failed = LnbRuntimeId(10001);
+            let objects = [10001, 10002, 10003].map(|id| crate::tests::open_lnb(&mut service, id));
+            // 自端子の公開15V適用で物理結果不明になった場合も、固定OFF失敗と同じ寿命判定を使う。
+            let apply = service
+                .lnb_control_txn()
+                .prepare_voltage(failed.0, LnbVoltageRequest::Voltage15V)
+                .unwrap();
+            assert!(service
+                .lnb_control_txn()
+                .finish(apply.complete_for_test(LnbBackendApplyOutcome::Indeterminate))
+                .is_err());
+            assert_eq!(
+                service.registry().lnb_runtime(failed).unwrap().state(),
+                LnbRuntimeState::Quarantined
+            );
+            let runtime = Arc::new(Mutex::new(service));
+            let observe = |service: &TunerServiceRuntime, id| {
+                let lnb = service.registry().lnb_runtime(id).unwrap();
+                (
+                    lnb.state(),
+                    lnb.generation(),
+                    lnb.registry_state(),
+                    lnb.public_voltage_demand(),
+                    lnb.last_failure().cloned(),
+                    service.registry().lnb_committed_rail_voltage(id),
+                    service.diagnostics().len(),
+                )
+            };
+            for (id, object) in [10001, 10002, 10003].into_iter().zip(objects) {
+                let id = LnbRuntimeId(id);
+                let mut requests = vec![
+                    (
+                        AidlMethodCall::LnbSetTone(LnbToneRequest::None),
+                        Some("LNB tone is unavailable for this fixed profile"),
+                    ),
+                    (
+                        AidlMethodCall::LnbSetTone(LnbToneRequest::Continuous),
+                        Some("LNB tone is unavailable for this fixed profile"),
+                    ),
+                    (
+                        AidlMethodCall::LnbSendDiseqc(vec![0, 0]),
+                        Some("DiSEqC is unavailable for this LNB profile"),
+                    ),
+                ];
+                // AIDL LnbPositionのUNDEFINED/A/Bはそれぞれ0/1/2。
+                requests.extend([0, 1, 2].map(|position| {
+                    (
+                        AidlMethodCall::LnbSetSatellitePosition(LnbSetSatellitePositionRequest {
+                            position,
+                        }),
+                        Some("LNB satellite position is unavailable for this fixed profile"),
+                    )
+                }));
+                if profile == LnbRegistryProfile::Px4Device15VOnly {
+                    requests.push((
+                        AidlMethodCall::LnbSetVoltage(LnbVoltageRequest::Voltage11V),
+                        Some("LNB voltage is unavailable for this fixed profile"),
+                    ));
+                }
+                if id == failed {
+                    // 対応電圧も自身の隔離中は物理I/O前に拒否する。
+                    requests.extend(
+                        [LnbVoltageRequest::None, LnbVoltageRequest::Voltage15V]
+                            .map(|voltage| (AidlMethodCall::LnbSetVoltage(voltage), None)),
+                    );
+                    if profile == LnbRegistryProfile::EarthPt1FixedLnb {
+                        requests.push((
+                            AidlMethodCall::LnbSetVoltage(LnbVoltageRequest::Voltage11V),
+                            None,
+                        ));
+                    }
+                }
+                for (method, expected) in requests {
+                    let before = {
+                        let service = runtime.lock().unwrap();
+                        (observe(&service, id), observe(&service, failed))
+                    };
+                    let error = public_lnb_control_error_for_test(
+                        &runtime,
+                        object.object_id(),
+                        object.generation(),
+                        method,
+                    );
+                    if id == failed {
+                        assert!(matches!(error, HalError::InvalidState { .. }));
+                    } else {
+                        assert_eq!(error, HalError::Unsupported(expected.unwrap()));
+                    }
+                    let service = runtime.lock().unwrap();
+                    assert_eq!((observe(&service, id), observe(&service, failed)), before);
                 }
             }
         }
@@ -2279,6 +2409,34 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     pub(crate) fn shared_power_profile_runtime(profile: LnbRegistryProfile) -> TunerServiceRuntime {
         power_profile_pair_runtime_on_device(profile, "/dev/null", "/dev/null", "test-lnb")
+    }
+
+    // scan/tuneのdescriptor生成まで進む試験専用。DVBでも正規node名で実際の
+    // /dev/nullへのI/Oを行い、明示open拒否は同じENOTDIRの前提を維持する。
+    pub(crate) fn frontend_power_profile_runtime(
+        profile: LnbRegistryProfile,
+        shared: bool,
+        unavailable: bool,
+    ) -> (
+        TunerServiceRuntime,
+        Option<crate::dvb_test_adapter::DvbTestAdapter>,
+    ) {
+        let dvb = profile == LnbRegistryProfile::EarthPt1FixedLnb;
+        let adapter = (dvb && !unavailable)
+            .then(|| crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null"));
+        let path = adapter.as_ref().map(|adapter| adapter.frontend_path());
+        let control = match (path.as_ref(), unavailable, dvb) {
+            (Some(path), _, _) => path.to_str().unwrap(),
+            (None, true, true) => "/dev/null/frontend0",
+            (None, true, false) => "/dev/null/missing",
+            _ => "/dev/null",
+        };
+        let runtime = if shared {
+            power_profile_pair_runtime_on_device(profile, control, control, "test-lnb")
+        } else {
+            runtime_with_lnb_on_device(profile, control)
+        };
+        (runtime, adapter)
     }
 
     // 同一control nodeのaliasは排他グループも共有する。別nodeにはbackendのタグを

@@ -1488,7 +1488,7 @@ mod terminal_tests {
                 id: FrontendRuntimeId(1),
                 backend: FrontendBackendKind::LinuxDvb,
                 system: FrontendSystem::IsdbT,
-                device_path: "/dev/null".into(),
+                device_path: "/dev/dvb/adapter0/frontend0".into(),
                 capability: FrontendCapabilitySnapshot {
                     scalar: FrontendScalarCapability {
                         min_frequency_hz: 473_142_857,
@@ -1969,13 +1969,22 @@ mod fixed_power_begin_tests {
     fn fixed_power_reentry_fixture(
         profile: LnbRegistryProfile,
         shared: bool,
+        dvb_adapter: &crate::dvb_test_adapter::DvbTestAdapter,
     ) -> (TunerServiceRuntime, RuntimeObjectEntry) {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::{
+            power_profile_pair_runtime_on_device, runtime_with_lnb_on_device,
+        };
 
-        let mut service = if shared {
-            shared_power_profile_runtime(profile)
+        let path = dvb_adapter.frontend_path();
+        let control = if profile == LnbRegistryProfile::EarthPt1FixedLnb {
+            path.to_str().unwrap()
         } else {
-            runtime_with_lnb(profile)
+            "/dev/null"
+        };
+        let mut service = if shared {
+            power_profile_pair_runtime_on_device(profile, control, control, "test-lnb")
+        } else {
+            runtime_with_lnb_on_device(profile, control)
         };
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
@@ -1986,6 +1995,7 @@ mod fixed_power_begin_tests {
 
     #[test]
     fn foreign_fixed_power_tickets_can_be_retried_by_their_issuer() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use maleicacid_tuner_hal2_lnb::{
             FixedPowerLeaseRelease, LnbLifecycleReason, LnbRuntimeState,
         };
@@ -1995,8 +2005,8 @@ mod fixed_power_begin_tests {
             LnbRegistryProfile::EarthPt1FixedLnb,
             LnbRegistryProfile::Px4Device15VOnly,
         ] {
-            let (mut issuer, _) = fixed_power_reentry_fixture(profile, false);
-            let (mut receiver, _) = fixed_power_reentry_fixture(profile, false);
+            let (mut issuer, _) = fixed_power_reentry_fixture(profile, false, &dvb_adapter);
+            let (mut receiver, _) = fixed_power_reentry_fixture(profile, false, &dvb_adapter);
             let first = issuer
                 .registry_mut()
                 .reserve_fixed_power_begin(frontend)
@@ -2129,6 +2139,7 @@ mod fixed_power_begin_tests {
 
     #[test]
     fn issued_worker_completion_controls_fixed_power_release() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
@@ -2144,7 +2155,8 @@ mod fixed_power_begin_tests {
             for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
                 for public_voltage in [false, true] {
                     for cleanup_succeeded in [false, true] {
-                        let (mut service, _) = fixed_power_reentry_fixture(profile, false);
+                        let (mut service, _) =
+                            fixed_power_reentry_fixture(profile, false, &dvb_adapter);
                         if public_voltage {
                             crate::tests::apply_public_voltage_for_test(
                                 &mut service,
@@ -2256,6 +2268,7 @@ mod fixed_power_begin_tests {
 
     #[test]
     fn foreign_worker_terminal_context_cannot_change_fixed_power_or_frontend_state() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use std::sync::{mpsc, Arc, Mutex};
@@ -2269,7 +2282,8 @@ mod fixed_power_begin_tests {
             for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
                 for public_voltage in [false, true] {
                     for foreign_same_generation in [false, true] {
-                        let (mut target, _) = fixed_power_reentry_fixture(profile, false);
+                        let (mut target, _) =
+                            fixed_power_reentry_fixture(profile, false, &dvb_adapter);
                         if public_voltage {
                             crate::tests::apply_public_voltage_for_test(
                                 &mut target,
@@ -2366,7 +2380,8 @@ mod fixed_power_begin_tests {
                         for (operation_failed, cleanup_failed) in
                             [(false, false), (true, false), (true, true)]
                         {
-                            let (mut foreign, _) = fixed_power_reentry_fixture(profile, false);
+                            let (mut foreign, _) =
+                                fixed_power_reentry_fixture(profile, false, &dvb_adapter);
                             let foreign_generation =
                                 generation + u64::from(!foreign_same_generation);
                             let (foreign_tx, foreign_rx) = mpsc::channel();
@@ -2751,6 +2766,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
 
     #[test]
     fn committed_scan_continuation_preserves_acceptance_and_reservation_errors() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
         use std::sync::{Arc, Mutex};
 
@@ -2804,6 +2820,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             _ => fixed_power_reentry_fixture(
                                 profile,
                                 matches!(pairing, Pairing::SharedRailPeer),
+                                &dvb_adapter,
                             ),
                         };
                         if public_voltage {
@@ -2831,7 +2848,8 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             Pairing::OtherServiceReservation
                                 | Pairing::OtherServiceWithoutReservation
                         ) {
-                            let (other, _) = fixed_power_reentry_fixture(profile, false);
+                            let (other, _) =
+                                fixed_power_reentry_fixture(profile, false, &dvb_adapter);
                             Arc::new(Mutex::new(other))
                         } else {
                             Arc::clone(&runtime)
@@ -2951,8 +2969,9 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
 
     #[test]
     fn completed_lnb_close_releases_assignment_while_peer_applies() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let (mut service, _) =
-            fixed_power_reentry_fixture(LnbRegistryProfile::Px4Device15VOnly, true);
+            fixed_power_reentry_fixture(LnbRegistryProfile::Px4Device15VOnly, true, &dvb_adapter);
         let frontend = FrontendRuntimeId(1);
         let own = LnbRuntimeId(10001);
         let peer = LnbRuntimeId(10002);
@@ -3013,6 +3032,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
 
     #[test]
     fn shared_rail_stable_tune_reentry_reuses_existing_fixed_lease() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use maleicacid_tuner_hal2_device::FrontendSignalState;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{LnbFailureKind, LnbLifecycleReason};
@@ -3045,7 +3065,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
             ]
             .map(|(shared, peer)| (profile, shared, peer))
         }) {
-            let (mut service, object) = fixed_power_reentry_fixture(profile, shared);
+            let (mut service, object) = fixed_power_reentry_fixture(profile, shared, &dvb_adapter);
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let request = isdbs_tune_request();
@@ -3206,6 +3226,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
 
     #[test]
     fn shared_rail_other_id_off_or_close_invalidates_fixed_begin_shortcut() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use std::sync::{Arc, Mutex};
 
@@ -3215,8 +3236,11 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
             (false, Some(false)),
             (true, Some(true)),
         ] {
-            let (mut service, object) =
-                fixed_power_reentry_fixture(LnbRegistryProfile::Px4Device15VOnly, true);
+            let (mut service, object) = fixed_power_reentry_fixture(
+                LnbRegistryProfile::Px4Device15VOnly,
+                true,
+                &dvb_adapter,
+            );
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let other_id = LnbRuntimeId(10002);
