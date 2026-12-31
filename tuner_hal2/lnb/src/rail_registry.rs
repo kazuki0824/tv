@@ -287,7 +287,7 @@ struct RailEndpoint {
 #[derive(Debug, Default)]
 pub struct LnbRailRegistry {
     endpoints: BTreeMap<LnbRuntimeId, RailEndpoint>,
-    // endpointの適用履歴とは別に、物理レール自身の最後の確定電圧を一つだけ保持する。
+    // 物理レールごとの最後の確定電圧をここだけで保持する。
     committed_voltages: BTreeMap<LnbPhysicalRailKey, CommittedRailVoltage>,
     fixed_power_leases: BTreeMap<FrontendRuntimeId, FixedPowerLease>,
 }
