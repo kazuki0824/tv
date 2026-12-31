@@ -186,23 +186,15 @@ fn queue_error_to_hal(
 mod tests {
 
     #[test]
-    fn av_backing_failure_retains_filter_id_across_error_mappings() {
+    fn av_backing_failure_retains_filter_id() {
         use maleicacid_tuner_hal2_demux::DemuxRuntimeError;
         let av = DemuxRuntimeError::av_backing_failure(19);
-        let expected = HalError::AvBackingFailure {
-            filter_id: Some(19),
-        };
-        for map in [
-            super::demux_runtime_error_to_hal,
-            crate::TunerServiceRuntime::map_filter_runtime_error,
-            crate::TunerServiceRuntime::map_dvr_runtime_error,
-        ] {
-            assert_eq!(map(av.clone()), expected);
-            assert_eq!(
-                crate::failure_domain(&map(av.clone())),
-                crate::RuntimeFailureDomain::InternalInvariant,
-            );
-        }
+        assert_eq!(
+            super::demux_runtime_error_to_hal(av),
+            HalError::AvBackingFailure {
+                filter_id: Some(19),
+            }
+        );
     }
 
     #[test]

@@ -12379,6 +12379,151 @@ mod tests {
         }
     }
 
+    fn assert_shared_pes_validation_with_empty_body(
+        mut pes: Vec<u8>,
+        invalid: bool,
+        empty_invalid: bool,
+    ) {
+        assert_shared_pes_validation_all_splits(&pes, invalid);
+        let payload_offset = 9 + usize::from(pes[8]);
+        pes.truncate(payload_offset);
+        pes[4..6].copy_from_slice(&((payload_offset - 6) as u16).to_be_bytes());
+        for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {
+            for prior in [false, true] {
+                assert_shared_pes_validation(&pes, split, prior, empty_invalid, false);
+            }
+        }
+    }
+
+    #[test]
+    fn mpeg2_ps_unknown_candidates_respect_video_bound() {
+        // 原ESが不明でも、video_bound=0の映像は空本文だけに使用できる。
+        for (stream_id, extension) in [(0xbd, None), (0xfd, Some(0x40)), (0xfd, None)] {
+            for video in [
+                &[0xe0, 0xe0, 2][..],
+                &[0xb9, 0xe0, 2],
+                &[0xb7, 0xc0, 0x10, 0xb6, 0xe0, 2],
+                &[0xb7, 0xc0, 0x1f, 0xb6, 0xe0, 2],
+            ] {
+                for p_std in [None, Some([0x40, 8])] {
+                    let mut pes = system_header_pes(stream_id, &[video], true, extension, p_std);
+                    pes[40] &= 0xe0;
+                    assert_shared_pes_validation_with_empty_body(pes, true, false);
+                }
+                let pes = system_header_pes(stream_id, &[video], true, extension, Some([0x60, 1]));
+                assert_shared_pes_validation_all_splits(&pes, false);
+
+                for (other, p_std, invalid) in [
+                    ([0xbd, 0xc0, 0], None, true),
+                    ([0xbd, 0xc0, 4], None, false),
+                    ([0xbd, 0xc0, 4], Some([0x40, 8]), true),
+                    ([0xbd, 0xc0, 8], Some([0x40, 8]), false),
+                ] {
+                    for entries in [[video, other.as_slice()], [other.as_slice(), video]] {
+                        let mut pes =
+                            system_header_pes(stream_id, &entries, true, extension, p_std);
+                        pes[40] &= 0xe0;
+                        if invalid {
+                            assert_shared_pes_validation_with_empty_body(pes, true, false);
+                        } else {
+                            assert_shared_pes_validation_all_splits(&pes, false);
+                        }
+                    }
+                }
+            }
+
+            // FD一括指定は補助映像以外も覆う。原形式が明示されなければ制約を推定しない。
+            let mut pes = system_header_pes(
+                stream_id,
+                &[&[0xfd, 0xc0, 80]],
+                true,
+                extension,
+                Some([0x40, 71]),
+            );
+            pes[39] |= 1;
+            pes[40] &= 0xe0;
+            assert_shared_pes_validation_all_splits(&pes, false);
+            let mut pes = system_header_pes(
+                stream_id,
+                &[&[0xb9, 0xe0, 10]],
+                false,
+                extension,
+                Some([0x40, 71]),
+            );
+            pes[39] |= 1;
+            pes[40] &= 0xe0;
+            assert_shared_pes_validation_all_splits(&pes, false);
+        }
+    }
+
+    #[test]
+    fn mpeg2_ps_unknown_candidates_respect_csps_audio_capacity() {
+        // 音声の宣言上限80自体は許容。実容量はCSPSの絶対上限以下でなければならない。
+        for (stream_id, extension) in [(0xbd, None), (0xfd, Some(0x40)), (0xfd, None)] {
+            for audio_id in [0xc0, 0xb8] {
+                let audio = [audio_id, 0xc0, 80];
+                for (csps, p_std, invalid) in [
+                    (true, None, false),
+                    (true, Some([0x40, 70]), false),
+                    (true, Some([0x40, 71]), true),
+                    (false, Some([0x40, 71]), false),
+                ] {
+                    let mut pes = system_header_pes(stream_id, &[&audio], true, extension, p_std);
+                    pes[39] = (pes[39] & !1) | u8::from(csps);
+                    if invalid {
+                        // 音声しか候補がなければ、空本文でも明示された実容量が矛盾する。
+                        assert_shared_pes_validation_with_empty_body(pes, true, true);
+                    } else {
+                        assert_shared_pes_validation_all_splits(&pes, false);
+                    }
+                }
+                for (other, invalid) in [
+                    ([0xbd, 0xc0, 70], true),
+                    ([0xbd, 0xc0, 80], false),
+                    ([0xfd, 0xc0, 80], false),
+                ] {
+                    for entries in [
+                        [audio.as_slice(), other.as_slice()],
+                        [other.as_slice(), audio.as_slice()],
+                    ] {
+                        let mut pes = system_header_pes(
+                            stream_id,
+                            &entries,
+                            true,
+                            extension,
+                            Some([0x40, 71]),
+                        );
+                        pes[39] |= 1;
+                        assert_shared_pes_validation_all_splits(&pes, invalid);
+                    }
+                }
+
+                // 音声容量と映像の存在制約を同時に満たせる候補が必要。
+                let video = [0xe0, 0xe0, 10];
+                let ample = [0xbd, 0xc0, 80];
+                for (entries, video_active, invalid) in [
+                    (vec![audio.as_slice(), video.as_slice()], false, true),
+                    (vec![audio.as_slice(), video.as_slice()], true, false),
+                    (
+                        vec![audio.as_slice(), video.as_slice(), ample.as_slice()],
+                        false,
+                        false,
+                    ),
+                ] {
+                    let mut pes =
+                        system_header_pes(stream_id, &entries, true, extension, Some([0x40, 71]));
+                    pes[39] |= 1;
+                    pes[40] = (pes[40] & 0xe0) | u8::from(video_active);
+                    if invalid {
+                        assert_shared_pes_validation_with_empty_body(pes, true, false);
+                    } else {
+                        assert_shared_pes_validation_all_splits(&pes, false);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn mpeg2_ps_zero_buffer_capacity_distinguishes_empty_and_nonempty_es() {
         let mpeg2 = [0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 0, 0, 7, 0xf8];

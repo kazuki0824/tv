@@ -1191,6 +1191,10 @@ impl TunerServiceRuntime {
                             ),
                         )
                     }
+                    maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                    | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure => {
+                        super::demux_runtime_error_to_hal(err.primary_error())
+                    }
                     maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed => {
                         HalError::cleanup_failed("filter source boundaryを巻き戻せません", format_source_boundary_report(diagnostic_id, &report))
                     }
@@ -1259,6 +1263,10 @@ impl TunerServiceRuntime {
                                 format_source_boundary_report(diagnostic_id, &report)
                             ),
                         )
+                    }
+                    maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                    | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure => {
+                        super::demux_runtime_error_to_hal(err.primary_error())
                     }
                     maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed => {
                         HalError::cleanup_failed("filter source boundaryを巻き戻せません", format_source_boundary_report(diagnostic_id, &report))

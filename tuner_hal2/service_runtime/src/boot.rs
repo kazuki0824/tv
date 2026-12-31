@@ -3123,6 +3123,296 @@ mod raw_filter_event_projection_tests {
 
     #[cfg(feature = "test-playback-fmq")]
     #[test]
+    fn source_boundary_diagnostic_preserves_downstream_gate_poison() {
+        use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use maleicacid_tuner_hal2_demux::{
+            AvSettings, DemuxRuntimeError, DemuxRuntimeErrorKind, FilterSourceConnectRequest,
+            FilterSourceDisconnectRequest, QueueRuntimeError, QueueRuntimeErrorKind,
+            QueueRuntimeLockKind, SourceBoundaryOutcome, SourceBoundaryStep,
+        };
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, FilterSetDataSourceRequest};
+
+        for disconnect in [false, true] {
+            for fault in 0..5 {
+                if disconnect && fault == 3 {
+                    continue;
+                }
+                let setup = || {
+                    let (mut service, demux_id, leaf) = configured_raw_filter(
+                        if fault == 4 {
+                            FilterOpenType::TsAudio
+                        } else {
+                            FilterOpenType::TsPes
+                        },
+                        0x100,
+                        if fault == 4 {
+                            FilterConfigKind::TsAv(AvSettings {
+                                is_passthrough: false,
+                                is_secure_memory: false,
+                            })
+                        } else {
+                            FilterConfigKind::TsPes(PesSettings {
+                                stream_id: 0xe0,
+                                raw: false,
+                            })
+                        },
+                    );
+                    let (top, sink) = attach_test_raw_chain(
+                        &mut service,
+                        demux_id,
+                        leaf,
+                        0x100,
+                        usize::from(disconnect) + usize::from(fault != 4),
+                    );
+                    let sink = if fault == 4 { leaf } else { sink.unwrap() };
+                    let source = if disconnect {
+                        top
+                    } else {
+                        let source = service.allocate_filter_runtime(demux_id).unwrap().id.0;
+                        service
+                            .register_demux_filter_runtime(
+                                demux_id,
+                                source,
+                                &OpenFilterRequest {
+                                    open_type: FilterOpenType::TsRaw,
+                                    buffer_size: 4096,
+                                    callback_present: false,
+                                },
+                            )
+                            .unwrap();
+                        service
+                            .configure_filter_runtime_request(
+                                source,
+                                FilterConfig {
+                                    open_type: FilterOpenType::TsRaw,
+                                    tpid: if fault == 3 { 0x101 } else { 0x100 },
+                                    kind: FilterConfigKind::TsRaw,
+                                },
+                            )
+                            .unwrap();
+                        source
+                    };
+                    // AIDLの公開入口を通すため、同一Demux所有の生存objectを登録する。
+                    for filter_id in [sink, source] {
+                        if filter_id == leaf {
+                            continue;
+                        }
+                        service
+                            .object_table
+                            .insert(RuntimeObjectEntry {
+                                last_reference_ended: false,
+                                object_kind: AidlObjectKind::Filter,
+                                object_id: AidlObjectId(20_000 + i64::from(filter_id)),
+                                generation: AidlObjectGeneration(1),
+                                ledger_id: LedgerId(i64::from(filter_id)),
+                                ledger_generation: LedgerGeneration(1),
+                                owner: RuntimeOwnerRelation::Demux {
+                                    demux: AidlObjectId(10_000 + i64::from(demux_id)),
+                                    generation: AidlObjectGeneration(1),
+                                },
+                                lifecycle: RuntimeObjectLifecycle::Live,
+                            })
+                            .unwrap();
+                    }
+                    service.transact_stop_filter_runtime(sink).unwrap();
+                    let demux = service
+                        .registry
+                        .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                        .unwrap();
+                    match fault {
+                        1 => demux.poison_filter_producer_gate_for_test(leaf),
+                        2 => demux.close_filter_producer_gate_for_test(leaf),
+                        4 => assert!(demux.remove_filter_av_backing_for_test(leaf)),
+                        _ => {}
+                    }
+                    (service, demux_id, leaf, sink, source)
+                };
+                let (mut direct, demux_id, leaf, sink, source) = setup();
+                let demux = direct
+                    .registry
+                    .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                    .unwrap();
+                let (direct_report, direct_result) = if disconnect {
+                    demux.disconnect_filter_source_from_typed_request(
+                        FilterSourceDisconnectRequest::new(sink),
+                    )
+                } else {
+                    let (report, result) = demux.set_filter_source_non_null_from_typed_request(
+                        FilterSourceConnectRequest::new(sink, source),
+                    );
+                    (report, result.map(|_| ()))
+                };
+                let (service, public_demux, public_leaf, public_sink, public_source) = setup();
+                assert_eq!(
+                    (public_demux, public_leaf, public_sink, public_source),
+                    (demux_id, leaf, sink, source)
+                );
+                let runtime = Arc::new(Mutex::new(service));
+                let sink_object = AidlObjectId(20_000 + i64::from(sink));
+                let source_object = AidlObjectId(20_000 + i64::from(source));
+                let generation = AidlObjectGeneration(1);
+                let result = ObjectMethodUseCase::execute_after_live(
+                    &runtime,
+                    sink_object,
+                    generation,
+                    AidlObjectKind::Filter,
+                    || -> Result<_, HalError> {
+                        Ok((
+                            if disconnect {
+                                AidlMethodCall::FilterSetDataSourceToDemuxInput
+                            } else {
+                                AidlMethodCall::FilterSetDataSource(FilterSetDataSourceRequest {
+                                    source_filter_id: source_object.0,
+                                    source_filter_generation: generation.0,
+                                })
+                            },
+                            (),
+                        ))
+                    },
+                    |service, dispatch, ()| {
+                        if disconnect {
+                            service.disconnect_filter_data_source_for_object(
+                                sink_object,
+                                generation,
+                                dispatch,
+                            )
+                        } else {
+                            service
+                                .set_filter_data_source_for_object(
+                                    sink_object,
+                                    generation,
+                                    source_object,
+                                    generation,
+                                    dispatch,
+                                )
+                                .map(|_| ())
+                        }
+                    },
+                );
+                let service = runtime.lock().unwrap();
+                let diagnostics = service.demux_transaction_diagnostics();
+                let public_snapshot = service
+                    .registry
+                    .demux_runtime(DemuxRuntimeId(demux_id))
+                    .unwrap()
+                    .filter_snapshot(sink)
+                    .unwrap();
+                let direct_snapshot = demux.filter_snapshot(sink).unwrap();
+                assert_eq!(public_snapshot.source, direct_snapshot.source);
+                assert_eq!(
+                    public_snapshot.source_relation_generation,
+                    direct_snapshot.source_relation_generation
+                );
+                assert_eq!(public_snapshot.state, direct_snapshot.state);
+                if fault == 0 {
+                    direct_result.unwrap();
+                    result.unwrap();
+                    assert!(diagnostics.records().is_empty());
+                    continue;
+                }
+                let direct_error = direct_result.unwrap_err();
+                let ObjectMethodUseCaseBuildError::Runtime(public_error) = result.unwrap_err()
+                else {
+                    panic!("公開Filter操作の失敗を保持すること");
+                };
+                let [DemuxTransactionDiagnosticRecord::SourceBoundary {
+                    demux_id: recorded_demux,
+                    sink_filter_id,
+                    source_filter_id,
+                    report,
+                    error,
+                    ..
+                }] = diagnostics.records()
+                else {
+                    panic!("source boundary失敗の型付き診断を1件記録すること");
+                };
+                assert_eq!(
+                    (*recorded_demux, *sink_filter_id, *source_filter_id),
+                    (demux_id, sink, (!disconnect).then_some(source))
+                );
+                assert_eq!(&direct_report, report);
+                assert_eq!(&public_error, error);
+                if fault == 1 {
+                    let assert_poison = |failure: &DemuxRuntimeError, hal: &HalError| {
+                        assert_eq!(failure.id, Some(leaf));
+                        let DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(
+                            QueueRuntimeError {
+                                kind:
+                                    QueueRuntimeErrorKind::GateLockPoisoned {
+                                        lock: QueueRuntimeLockKind::FilterProducerDrainGateData,
+                                        poison_count,
+                                        counter_saturated,
+                                        producer_release,
+                                        drain_rollback,
+                                    },
+                                ..
+                            },
+                        ) = failure.kind
+                        else {
+                            panic!("実際のgate汚染を保持すること");
+                        };
+                        assert!(poison_count > 0);
+                        assert_eq!(
+                            *hal,
+                            HalError::FilterGateLockPoisoned {
+                                filter_id: Some(leaf),
+                                poison_count,
+                                counter_saturated,
+                                producer_release,
+                                drain_rollback,
+                            }
+                        );
+                    };
+                    assert_poison(&direct_error, error.primary_error());
+                    assert_poison(
+                        direct_error.isolation_error().unwrap(),
+                        error.cleanup_error().unwrap(),
+                    );
+                    assert!(error.cleanup_error().unwrap().cleanup_error().is_none());
+                    assert!(matches!(
+                        report.outcome(),
+                        SourceBoundaryOutcome::Isolated {
+                            step: SourceBoundaryStep::StreamBoundary,
+                            ..
+                        }
+                    ));
+                } else {
+                    assert!(direct_error.isolation_error().is_none());
+                    assert!(error.cleanup_error().is_none());
+                    if fault == 2 {
+                        assert!(matches!(error, HalError::Internal { .. }));
+                    } else if fault == 4 {
+                        assert_eq!(
+                            error,
+                            &HalError::AvBackingFailure {
+                                filter_id: Some(leaf)
+                            }
+                        );
+                        assert_eq!(direct_error.kind, DemuxRuntimeErrorKind::AvBackingFailure);
+                        assert!(matches!(
+                            report.outcome(),
+                            SourceBoundaryOutcome::Failed {
+                                step: SourceBoundaryStep::ValidateQueue,
+                                ..
+                            }
+                        ));
+                    } else {
+                        assert!(matches!(error, HalError::InvalidArgument { .. }));
+                        assert!(matches!(
+                            report.outcome(),
+                            SourceBoundaryOutcome::Failed {
+                                step: SourceBoundaryStep::ValidatePid,
+                                ..
+                            }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
     fn flush_diagnostic_preserves_actual_downstream_isolation_failure() {
         use maleicacid_tuner_hal2_demux::{
             FilterRuntimeOperationOutcome, FilterRuntimeOperationStep,

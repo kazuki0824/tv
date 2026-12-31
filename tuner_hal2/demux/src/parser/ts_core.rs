@@ -199,7 +199,7 @@ struct SystemHeaderStreamBounds {
     audio: Option<u32>,
     video: Option<u32>,
     known_coding: [Option<u32>; KnownStreamCoding::COUNT],
-    non_ancillary: Option<u32>,
+    non_audio_video: Option<u32>,
     video_bound_nonzero: bool,
     csps: bool,
 }
@@ -367,11 +367,15 @@ fn validated_pack_header(field: &[u8]) -> Option<PackHeaderSummary> {
         // ES番号の一致を仮定しないため、該当し得る指定の最大値を同一PES内で照合する。
         // §2.4.3.8: これらの原PSのpacketはTSではancillary_streamに収容される。
         // 表2-22注7のF9もTS専用なので、直接収容するESの候補には含めない。
-        if !matches!(
-            stream_id,
-            0xbc | 0xbe | 0xbf | 0xf0 | 0xf1 | 0xf2 | 0xf9 | 0xff
-        ) {
-            bounds.non_ancillary = bounds.non_ancillary.max(Some(bound.bytes));
+        if !audio
+            && !video
+            && !auxiliary_video
+            && !matches!(
+                stream_id,
+                0xbc | 0xbe | 0xbf | 0xf0 | 0xf1 | 0xf2 | 0xf9 | 0xff
+            )
+        {
+            bounds.non_audio_video = bounds.non_audio_video.max(Some(bound.bytes));
         }
         if audio {
             bounds.audio = bounds.audio.max(Some(bound.bytes));
@@ -667,8 +671,31 @@ fn parse_pes_optional_fields(
             } else if video {
                 bounds.video
             } else {
-                // 種別不明の場合は元ESを推定せず、直接収容し得る指定の最大値だけで照合する。
-                bounds.non_ancillary
+                // 原ESを特定せず、各候補に適用される制約を満たせる最大実容量で照合する。
+                // §2.7.9のCSPS音声実容量上限は宣言上限の妥当性とは区別する。
+                let audio = bounds.audio.map(|bytes| {
+                    if bounds.csps {
+                        bytes.min(MAX_CSPS_AUDIO_BUFFER_BYTES)
+                    } else {
+                        bytes
+                    }
+                });
+                let nonvideo = bounds.non_audio_video.max(audio);
+                let video = bounds
+                    .video
+                    .max(bounds.known_coding[KnownStreamCoding::AuxiliaryVideo as usize]);
+                let applicable = nonvideo.max(video);
+                // §2.5.3.6: video_bound=0の映像候補は空本文だけに使用できる。
+                // 非映像候補と映像候補の最大を取る前に、本文を許せる容量を確定する。
+                if !bounds.video_bound_nonzero {
+                    requires_empty_payload |= !nonvideo.is_some_and(|max_bytes| {
+                        max_bytes != 0
+                            && pes_buffer
+                                .as_ref()
+                                .map_or(true, |buffer| buffer.bytes <= max_bytes)
+                    });
+                }
+                applicable
             };
             if (audio || video || pes_buffer.is_some())
                 && !applicable.is_some_and(|max_bytes| {
