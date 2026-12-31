@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::fd::IntoRawFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 type QueueBytes = Arc<Mutex<VecDeque<u8>>>;
@@ -55,6 +55,7 @@ pub struct FmqQueue {
     bytes: QueueBytes,
     wake_failures_remaining: AtomicUsize,
     writes_until_failure: AtomicUsize,
+    fail_next_clear: AtomicBool,
 }
 
 impl FmqQueue {
@@ -72,6 +73,7 @@ impl FmqQueue {
             bytes,
             wake_failures_remaining: AtomicUsize::new(0),
             writes_until_failure: AtomicUsize::new(0),
+            fail_next_clear: AtomicBool::new(false),
         })
     }
 
@@ -108,6 +110,9 @@ impl FmqQueue {
     }
 
     pub fn clear(&self) -> Result<(), FmqQueueError> {
+        if self.fail_next_clear.swap(false, Ordering::AcqRel) {
+            return Err(FmqQueueError::NativeClearReadFailed);
+        }
         self.bytes
             .lock()
             .map_err(|_| FmqQueueError::NativeClearReadFailed)?
@@ -117,6 +122,11 @@ impl FmqQueue {
 
     pub fn current_fill(&self) -> Result<usize, FmqQueueError> {
         self.available_to_read_result()
+    }
+
+    // host試験用。次のclearだけを失敗させ、既存dataとread positionは維持する。
+    pub fn host_ci_fail_next_clear(&self) {
+        self.fail_next_clear.store(true, Ordering::Release);
     }
 
     // host試験用。指定回目の実書込みだけを失敗させ、容量照会・既存dataは維持する。

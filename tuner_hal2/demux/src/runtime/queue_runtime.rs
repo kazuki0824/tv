@@ -660,7 +660,7 @@ impl QueueRuntime {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-playback-fmq"))]
     pub(super) fn poison_dvr_epoch_for_test(&self) {
         let protocol = self.dvr_epoch.as_ref().unwrap();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -778,6 +778,11 @@ impl QueueRuntime {
             return Ok(());
         }
         self.wake(event_mask)
+    }
+
+    #[cfg(all(not(target_os = "android"), any(test, feature = "test-playback-fmq")))]
+    pub(super) fn fail_next_clear_for_test(&self) {
+        self.queue.host_ci_fail_next_clear();
     }
 
     #[cfg(all(not(target_os = "android"), any(test, feature = "test-playback-fmq")))]
