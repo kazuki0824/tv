@@ -76,7 +76,7 @@ mod issuer_privacy_probe {
 
     fn forbidden_domain_command(fence: ObjectCleanupExecutionFence) {
         let _ = ObjectDomainCleanupCommand {
-            fence, object_kind: AidlObjectKind::Lnb,
+            fence,
             cleanup_kind: ObjectDomainCleanupKind::Lnb,
         };
     }
@@ -301,7 +301,7 @@ mod issuer_privacy_probe {
 
     fn forbidden_drop(table: &RuntimeObjectTable) {
         let _ = ObjectDomainCleanupCommand::new(
-            table, AidlObjectKind::Lnb, AidlObjectId(1), AidlObjectGeneration(1),
+            table, AidlObjectId(1), AidlObjectGeneration(1),
             ObjectDomainCleanupKind::LnbDropLeakRecord,
         );
     }
@@ -479,7 +479,7 @@ def check_probes(copied, target, crate):
                 "ObjectDropLeakQuarantinePlan": {"owner", "object_id", "generation", "cascade_entries", "artifact_cleanup_commands", "domain_cleanup_command"},
                 "CloseCleanupAttemptCompletion": {"identity", "cleanup_result"},
                 "QuarantineCleanupReport": {"owner", "object_id", "generation", "report"},
-                "ObjectDomainCleanupCommand": {"fence", "object_kind", "cleanup_kind"},
+                "ObjectDomainCleanupCommand": {"fence", "cleanup_kind"},
                 "PreparedLnbControlTxn": {"runtime_apply", "backend", "reuse_confirmed_voltage"},
                 "CompletedLnbControlTxn": {"runtime_apply", "backend_result", "failure_diagnostic"},
                 "PreparedLnbLifecycleClose": {"runtime_close", "backend"},
