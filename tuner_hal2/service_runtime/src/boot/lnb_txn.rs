@@ -322,25 +322,31 @@ pub(crate) fn map_lnb_failure(record: LnbFailureRecord) -> HalError {
     }
 }
 
-fn runtime_voltage(request: LnbVoltageRequest) -> RuntimeLnbVoltage {
-    match request {
-        LnbVoltageRequest::None => RuntimeLnbVoltage::None,
-        LnbVoltageRequest::Voltage11V => RuntimeLnbVoltage::Voltage11V,
-        LnbVoltageRequest::Voltage15V => RuntimeLnbVoltage::Voltage15V,
-    }
-}
-
 pub(crate) fn validate_voltage_for_profile(
     profile: LnbRegistryProfile,
     request: LnbVoltageRequest,
 ) -> Result<RuntimeLnbVoltage, HalError> {
     match (profile, request) {
-        (_, LnbVoltageRequest::None)
-        | (LnbRegistryProfile::EarthPt1FixedLnb, LnbVoltageRequest::Voltage11V)
-        | (LnbRegistryProfile::EarthPt1FixedLnb, LnbVoltageRequest::Voltage15V)
-        | (LnbRegistryProfile::Px4Device15VOnly, LnbVoltageRequest::Voltage15V) => {
-            Ok(runtime_voltage(request))
+        (_, LnbVoltageRequest::None) => Ok(RuntimeLnbVoltage::None),
+        (LnbRegistryProfile::EarthPt1FixedLnb, LnbVoltageRequest::Voltage11V) => {
+            Ok(RuntimeLnbVoltage::Voltage11V)
         }
+        (LnbRegistryProfile::EarthPt1FixedLnb, LnbVoltageRequest::Voltage15V)
+        | (LnbRegistryProfile::Px4Device15VOnly, LnbVoltageRequest::Voltage15V) => {
+            Ok(RuntimeLnbVoltage::Voltage15V)
+        }
+        (
+            _,
+            LnbVoltageRequest::Voltage5V
+            | LnbVoltageRequest::Voltage12V
+            | LnbVoltageRequest::Voltage13V
+            | LnbVoltageRequest::Voltage14V
+            | LnbVoltageRequest::Voltage18V
+            | LnbVoltageRequest::Voltage19V,
+        ) => Err(HalError::unsupported_detail(
+            "lnb.voltage",
+            "known LNB voltage is unavailable in the product profile",
+        )),
         (LnbRegistryProfile::Px4Device15VOnly, LnbVoltageRequest::Voltage11V)
         | (LnbRegistryProfile::NoPower, LnbVoltageRequest::Voltage11V)
         | (LnbRegistryProfile::NoPower, LnbVoltageRequest::Voltage15V) => Err(

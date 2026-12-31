@@ -172,6 +172,17 @@ impl FrontendWorkerTerminalEvent {
                 worker_diagnostic_owned: false,
             }),
             FrontendWorkerStopOutcome::StopRequestFailed {
+                error:
+                    HalError::WorkerCleanupFailed {
+                        kind:
+                            maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Superseded
+                            | maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Executing
+                            | maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Quarantined
+                            | maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Completed,
+                    },
+                ..
+            } => None,
+            FrontendWorkerStopOutcome::StopRequestFailed {
                 frontend_id,
                 kind,
                 generation,
@@ -1578,6 +1589,95 @@ mod terminal_tests {
             after_diagnostics.record_failure_count(),
             before_diagnostics.record_failure_count()
         );
+    }
+
+    #[test]
+    fn refused_cleanup_authorities_do_not_become_current_worker_terminals() {
+        use maleicacid_tuner_hal2_common::WorkerCleanupFailureKind;
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for refusal in [
+                WorkerCleanupFailureKind::Executing,
+                WorkerCleanupFailureKind::Quarantined,
+                WorkerCleanupFailureKind::Completed,
+            ] {
+                let mut runtime = runtime_with_frontend_generation(7);
+                if kind == FrontendWorkerKind::Scan {
+                    crate::tests::commit_single_candidate_auto_scan_for_test(
+                        &mut runtime,
+                        1,
+                        &FrontendTuneRequest {
+                            system: FrontendSystem::IsdbT,
+                            frequency: 473_142_857,
+                            end_frequency: None,
+                            stream_id: None,
+                            stream_id_kind: None,
+                            bandwidth_hz: Some(6_000_000),
+                            symbol_rate: None,
+                            isdbt_layer_settings: Vec::new(),
+                            partial_reception: maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                        },
+                    );
+                }
+                let before = runtime.query().frontend_runtime_snapshot(1).unwrap();
+                assert!(matches!(
+                    (kind, &before.state),
+                    (
+                        FrontendWorkerKind::Tune,
+                        FrontendRuntimeState::Tuning { .. }
+                    ) | (
+                        FrontendWorkerKind::Scan,
+                        FrontendRuntimeState::Scanning { .. }
+                    )
+                ));
+                let error = HalError::WorkerCleanupFailed { kind: refusal };
+                let rejected = FrontendWorkerStopOutcome::StopRequestFailed {
+                    frontend_id: 1,
+                    kind,
+                    generation: before.generation,
+                    reason: FrontendWorkerCancelReason::FrontendClosing,
+                    error: error.clone(),
+                };
+                let before_diagnostics = runtime.frontend_worker_cleanup_diagnostics().unwrap();
+                // 製品と同じ外形からの受理入口を通しても、実終端・状態変更は発生しない。
+                if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(&rejected) {
+                    FrontendWorkerTerminationUseCase::accept_worker_terminal(&mut runtime, event)
+                        .unwrap();
+                }
+                let after_diagnostics = runtime.frontend_worker_cleanup_diagnostics().unwrap();
+                assert_eq!(
+                    after_diagnostics.records().len(),
+                    before_diagnostics.records().len()
+                );
+                assert_eq!(
+                    runtime.query().frontend_runtime_snapshot(1).unwrap(),
+                    before
+                );
+                assert!(FrontendWorkerTerminalEvent::from_stop_outcome(&rejected).is_none());
+
+                // 同じエラー型を本体が返した実終端は拒否扱いしない。
+                let completed = FrontendWorkerStopOutcome::Completed {
+                    frontend_id: 1,
+                    kind,
+                    generation: before.generation,
+                    exit: WorkerExit::RuntimeFailure(
+                        WorkerFailureDomain::Backend.runtime_failure_kind(),
+                    ),
+                    result: Err(error.clone()),
+                    cleanup_result: Ok(()),
+                };
+                let event = FrontendWorkerTerminalEvent::from_stop_outcome(&completed).unwrap();
+                assert_eq!(
+                    event.terminal_result(),
+                    &WorkerTerminalResult::RuntimeFailure(error)
+                );
+                FrontendWorkerTerminationUseCase::accept_worker_terminal(&mut runtime, event)
+                    .unwrap();
+                assert_eq!(
+                    runtime.query().frontend_runtime_snapshot(1).unwrap().state,
+                    FrontendRuntimeState::Failed
+                );
+            }
+        }
     }
 
     #[test]

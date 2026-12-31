@@ -102,52 +102,27 @@ struct FrontendDiagnosticDestination {
 }
 
 impl FrontendDiagnosticDestination {
-    fn record(&self, diagnostic: FrontendWorkerDiagnostic) -> Result<(), HalError> {
-        (self.writer.0)(self.frontend_id, self.kind, self.generation, diagnostic)
-    }
-}
-
-// 内部完了結果が一回の診断受理証跡を所有する。記録は発行元だけが行う。
-#[derive(Debug, Default, Eq, PartialEq)]
-struct FrontendWorkerDiagnosticReceipt(OnceLock<()>);
-
-impl FrontendWorkerDiagnosticReceipt {
-    fn record_once(
-        &self,
-        destination: Option<&FrontendDiagnosticDestination>,
-        diagnostic: FrontendWorkerDiagnostic,
-    ) {
-        if let Some(destination) = destination {
-            if self.0.set(()).is_ok() && destination.record(diagnostic).is_err() {
-                // 既存sinkが記録失敗回数を保持する。物理回収結果は変更しない。
-            }
-        }
+    fn record(&self, diagnostic: FrontendWorkerDiagnostic) {
+        // 既存sinkが記録失敗回数を保持する。物理回収結果は変更しない。
+        let _diagnostic_result =
+            (self.writer.0)(self.frontend_id, self.kind, self.generation, diagnostic);
     }
 
-    fn record_operation(
-        &self,
-        destination: Option<&FrontendDiagnosticDestination>,
-        result: &Result<(), HalError>,
-        exit: WorkerExit,
-    ) {
+    fn record_operation(&self, result: &Result<(), HalError>, exit: WorkerExit) {
         if exit == WorkerExit::PanicOrJoinFailure {
-            self.record_once(destination, FrontendWorkerDiagnostic::PanicOrJoinFailure);
+            self.record(FrontendWorkerDiagnostic::PanicOrJoinFailure);
         } else if let Err(error) = result {
-            self.record_once(
-                destination,
-                FrontendWorkerDiagnostic::OperationFailure(error.clone()),
-            );
+            self.record(FrontendWorkerDiagnostic::OperationFailure(error.clone()));
         }
     }
 }
 
 /// 操作結果とは独立した物理後片付けの証跡を既存の終端結果で運ぶ。
 #[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub struct FrontendWorkerCompletion {
     pub result: Result<(), HalError>,
     pub cleanup_result: Result<(), HalError>,
-    // 実終端の診断受付証跡は内部完了値に保持し、公開回収値には含めない。
-    terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt,
 }
 
 impl FrontendWorkerCompletion {
@@ -155,7 +130,6 @@ impl FrontendWorkerCompletion {
         Self {
             result,
             cleanup_result,
-            terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt::default(),
         }
     }
 }
@@ -257,11 +231,7 @@ impl FrontendWorkerStopOutcome {
                     kind: *kind,
                     generation: *generation,
                 };
-                FrontendWorkerDiagnosticReceipt::default().record_operation(
-                    Some(&destination),
-                    result,
-                    *exit,
-                );
+                destination.record_operation(result, *exit);
             }
         }
     }
@@ -455,6 +425,7 @@ enum FrontendWorkerStopTicketKind {
         frontend_id: i32,
         kind: FrontendWorkerKind,
         generation: u64,
+        reason: FrontendWorkerCancelReason,
         authority: WorkerCleanupAuthority<FrontendWorkerCleanup>,
     },
 }
@@ -482,8 +453,24 @@ fn cleanup_authority_failure(
     frontend_id: i32,
     kind: FrontendWorkerKind,
     generation: u64,
+    reason: FrontendWorkerCancelReason,
     error: HalError,
 ) -> FrontendWorkerStopOutcome {
+    // 権限の拒否は実worker終端ではなく、停止要求結果に残す。
+    if matches!(
+        error,
+        HalError::WorkerCleanupFailed {
+            kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Superseded,
+        }
+    ) {
+        return FrontendWorkerStopOutcome::StopRequestFailed {
+            frontend_id,
+            kind,
+            generation,
+            reason,
+            error,
+        };
+    }
     let exit = if matches!(
         error,
         HalError::WorkerCleanupFailed {
@@ -513,6 +500,7 @@ impl FrontendWorkerStopTicket {
             kind,
             generation,
             authority,
+            ..
         } = self.kind
         else {
             return Err(HalError::internal(
@@ -607,6 +595,7 @@ impl FrontendWorkerStopTicket {
             frontend_id,
             kind,
             generation,
+            reason,
             authority,
         } = self.kind
         else {
@@ -700,6 +689,7 @@ impl FrontendWorkerStopTicket {
                     frontend_id,
                     kind,
                     generation,
+                    reason,
                     authority,
                 },
             }),
@@ -732,6 +722,7 @@ impl FrontendWorkerStopTicket {
                 frontend_id,
                 kind,
                 generation,
+                reason,
                 authority,
             } => {
                 let failure = match authority.execute(FrontendWorkerCleanup::complete) {
@@ -742,7 +733,8 @@ impl FrontendWorkerStopTicket {
                     ),
                     Err(error) => error,
                 };
-                let outcome = cleanup_authority_failure(frontend_id, kind, generation, failure);
+                let outcome =
+                    cleanup_authority_failure(frontend_id, kind, generation, reason, failure);
                 outcome.record_cleanup_authority_failure(self.diagnostic_writer.as_ref());
                 outcome
             }
@@ -774,22 +766,25 @@ impl FrontendWorkerStopTicket {
                 frontend_id,
                 kind,
                 generation,
+                reason,
                 authority,
             } => match authority.execute(FrontendWorkerCleanup::try_complete) {
                 Ok(WorkerCleanupRun::Completed(outcome)) => {
                     FrontendWorkerStopPoll::Completed(outcome)
                 }
                 Ok(WorkerCleanupRun::Pending(authority)) => FrontendWorkerStopPoll::Pending(Self {
-                    diagnostic_writer: diagnostic_writer.clone(),
+                    diagnostic_writer,
                     kind: FrontendWorkerStopTicketKind::Retained {
                         frontend_id,
                         kind,
                         generation,
+                        reason,
                         authority,
                     },
                 }),
                 Err(error) => {
-                    let outcome = cleanup_authority_failure(frontend_id, kind, generation, error);
+                    let outcome =
+                        cleanup_authority_failure(frontend_id, kind, generation, reason, error);
                     outcome.record_cleanup_authority_failure(diagnostic_writer.as_ref());
                     FrontendWorkerStopPoll::Completed(outcome)
                 }
@@ -876,31 +871,38 @@ pub struct FrontendWorkerContext {
 /// }
 /// ```
 ///
-/// ```compile_fail,E0616
+/// ```compile_fail,E0609
 /// use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
 /// fn skip_diagnostic(terminal: &FrontendWorkerTerminal<'_>) {
 ///     let _ = &terminal.completion().terminal_diagnostic_receipt;
 /// }
 /// ```
 ///
-/// ```compile_fail,E0599
+/// ```compile_fail,E0639
+/// use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
+/// fn fabricated_completion() -> FrontendWorkerCompletion {
+///     FrontendWorkerCompletion { result: Ok(()), cleanup_result: Ok(()) }
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
 /// use maleicacid_tuner_hal2_device::{FrontendWorkerCompletion, FrontendWorkerTerminal};
 /// fn clone_completion(terminal: &FrontendWorkerTerminal<'_>) {
-///     let _: FrontendWorkerCompletion = FrontendWorkerCompletion::clone(terminal.completion());
+///     let _: FrontendWorkerCompletion = <FrontendWorkerCompletion as Clone>::clone(terminal.completion());
 /// }
 /// ```
 ///
 /// ```compile_fail,E0599
 /// use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
 /// fn skip_diagnostic_from_result(terminal: &mut FrontendWorkerTerminal<'_>) {
-///     terminal.completion().record_terminal_diagnostic_once().unwrap();
+///     terminal.completion().record_terminal_diagnostic_once(|| Ok(())).unwrap();
 /// }
 /// ```
 ///
-/// ```compile_fail,E0599
+/// ```compile_fail,E0277
 /// use maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome;
 /// fn clone_outcome(outcome: &FrontendWorkerStopOutcome) {
-///     let _: FrontendWorkerStopOutcome = FrontendWorkerStopOutcome::clone(outcome);
+///     let _: FrontendWorkerStopOutcome = <FrontendWorkerStopOutcome as Clone>::clone(outcome);
 /// }
 /// ```
 ///
@@ -919,14 +921,14 @@ pub struct FrontendWorkerContext {
 /// ```compile_fail,E0599
 /// use maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome;
 /// fn skip_diagnostic(outcome: &mut FrontendWorkerStopOutcome) {
-///     outcome.record_terminal_diagnostic_once().unwrap();
+///     outcome.record_terminal_diagnostic_once(|| Ok(())).unwrap();
 /// }
 /// ```
 ///
 /// ```compile_fail,E0599
 /// use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
 /// fn skip_diagnostic(terminal: &mut FrontendWorkerTerminal<'_>) {
-///     terminal.record_terminal_diagnostic_once().unwrap();
+///     terminal.record_terminal_diagnostic_once(|| Ok(())).unwrap();
 /// }
 /// ```
 ///
@@ -1183,11 +1185,9 @@ impl FrontendWorkerSlot {
             }
         }
         if synthetic || new_operation_failure {
-            completion.terminal_diagnostic_receipt.record_operation(
-                self.diagnostic_destination.as_ref(),
-                &completion.result,
-                exit,
-            );
+            if let Some(destination) = &self.diagnostic_destination {
+                destination.record_operation(&completion.result, exit);
+            }
         }
         (completion, exit)
     }
@@ -1355,6 +1355,7 @@ impl FrontendWorkerRegistry {
                     frontend_id: key.frontend_id,
                     kind: key.kind,
                     generation,
+                    reason,
                     authority,
                 },
             },
@@ -1506,10 +1507,8 @@ impl FrontendWorkerRegistry {
             worker_stop_phase.store(FrontendStopPhase::TerminalHandoff as u8, Ordering::Release);
             let _diagnostic_result = writeln!(std::io::stderr(), "frontend stop phase=terminal_handoff frontend_id={frontend_id} kind={kind:?} generation={generation} result={result:?}");
             // 終端受付も完了した実結果だけを発行前に診断する。panicなら回収側がJoinを記録する。
-            if let Some(error) = terminal.operation_failure {
-                completion.terminal_diagnostic_receipt.record_once(
-                    worker_diagnostic_destination.as_ref(), FrontendWorkerDiagnostic::OperationFailure(error),
-                );
+            if let (Some(destination), Some(error)) = (worker_diagnostic_destination.as_ref(), terminal.operation_failure) {
+                destination.record(FrontendWorkerDiagnostic::OperationFailure(error));
             }
             Ok((completion, exit))
         })
@@ -1624,6 +1623,7 @@ impl FrontendWorkerRegistry {
             kind,
             generation,
             authority,
+            ..
         } = &ticket.kind
         else {
             let (frontend_id, kind, generation) = match &ticket.kind {
@@ -1911,7 +1911,6 @@ mod tests {
                     FrontendWorkerCompletion {
                         result: Err(error),
                         cleanup_result: Ok(()),
-                        terminal_diagnostic_receipt: FrontendWorkerDiagnosticReceipt::default(),
                     }
                 })
                 .unwrap();
@@ -2154,11 +2153,111 @@ mod tests {
                 frontend_id: 7,
                 kind: FrontendWorkerKind::Tune,
                 generation: 1,
+                reason: FrontendWorkerCancelReason::StopRequested,
                 authority: newer_authority,
             },
         };
         assert_eq!(newer.complete(), FrontendWorkerStopOutcome::NotRunning);
         assert!(!registry.has_cleanup_obligations());
+    }
+
+    #[test]
+    fn cleanup_issue_refusals_follow_real_owner_phase_without_running_callback() {
+        use maleicacid_tuner_hal2_common::WorkerCleanupFailureKind;
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for cleanup_failed in [false, true] {
+                let mut registry = FrontendWorkerRegistry::default();
+                let (started, starting) = mpsc::channel();
+                let (release_worker, wait_worker) = mpsc::channel();
+                registry
+                    .start(7, kind, 12, move |_| {
+                        started.send(()).unwrap();
+                        wait_worker.recv().unwrap();
+                        FrontendWorkerCompletion::new(
+                            Ok(()),
+                            if cleanup_failed {
+                                Err(HalError::Unsupported("実worker後片付け失敗"))
+                            } else {
+                                Ok(())
+                            },
+                        )
+                    })
+                    .unwrap();
+                starting.recv_timeout(Duration::from_secs(2)).unwrap();
+                let current = registry.request_stop_for_join(
+                    7,
+                    kind,
+                    FrontendWorkerCancelReason::StopRequested,
+                );
+                let FrontendWorkerStopTicketKind::Retained { authority, .. } = current.kind else {
+                    panic!("現行回収権限が必要");
+                };
+                let (executing, executing_rx) = mpsc::channel();
+                let (release_cleanup, wait_cleanup) = mpsc::channel();
+                let runner = std::thread::spawn(move || {
+                    authority.execute(|cleanup| {
+                        // 自動的にExecutingに遷移した時点で実回収処理だけを一時停止する。
+                        executing.send(()).unwrap();
+                        wait_cleanup.recv().unwrap();
+                        cleanup.complete()
+                    })
+                });
+                executing_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let executing_outcome = registry
+                    .request_stop_for_join(7, kind, FrontendWorkerCancelReason::FrontendClosing)
+                    .complete();
+                assert!(matches!(
+                    executing_outcome,
+                    FrontendWorkerStopOutcome::StopRequestFailed {
+                        frontend_id: 7,
+                        generation: 12,
+                        reason: FrontendWorkerCancelReason::FrontendClosing,
+                        error: HalError::WorkerCleanupFailed {
+                            kind: WorkerCleanupFailureKind::Executing
+                        },
+                        ..
+                    }
+                ));
+                // request_stop_for_joinのretain相当。この直後に現行権限が完了する競合を固定する。
+                assert!(registry.cleanup[0].2.is_pending());
+                release_worker.send(()).unwrap();
+                release_cleanup.send(()).unwrap();
+                let WorkerCleanupRun::Completed(outcome) = runner.join().unwrap().unwrap() else {
+                    panic!("現行回収処理の完了が必要");
+                };
+                assert!(
+                    matches!(&outcome, FrontendWorkerStopOutcome::Completed { result: Ok(()), cleanup_result, .. } if cleanup_result.is_err() == cleanup_failed)
+                );
+                let expected = if cleanup_failed {
+                    WorkerCleanupFailureKind::Quarantined
+                } else {
+                    WorkerCleanupFailureKind::Completed
+                };
+                let refusal = if cleanup_failed {
+                    registry
+                        .request_stop_for_join(7, kind, FrontendWorkerCancelReason::FrontendClosing)
+                        .complete()
+                } else {
+                    // retain時のpending観測からissueまでに現行回収が成功した場合の実発行入口。
+                    let (key, generation, owner) = &registry.cleanup[0];
+                    registry
+                        .issue_cleanup(
+                            *key,
+                            *generation,
+                            FrontendWorkerCancelReason::FrontendClosing,
+                            owner,
+                        )
+                        .complete()
+                };
+                assert!(
+                    matches!(refusal, FrontendWorkerStopOutcome::StopRequestFailed {
+                    frontend_id: 7, generation: 12, reason: FrontendWorkerCancelReason::FrontendClosing,
+                    error: HalError::WorkerCleanupFailed { kind }, ..
+                } if kind == expected)
+                );
+                assert_eq!(registry.has_cleanup_obligations(), cleanup_failed);
+            }
+        }
     }
 
     #[test]

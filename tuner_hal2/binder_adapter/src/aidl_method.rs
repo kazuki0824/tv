@@ -189,15 +189,13 @@ pub fn build_lnb_voltage_request(voltage: LnbVoltage) -> Result<LnbVoltageReques
         LnbVoltage::NONE => Ok(LnbVoltageRequest::None),
         LnbVoltage::VOLTAGE_11V => Ok(LnbVoltageRequest::Voltage11V),
         LnbVoltage::VOLTAGE_15V => Ok(LnbVoltageRequest::Voltage15V),
-        LnbVoltage::VOLTAGE_5V
-        | LnbVoltage::VOLTAGE_12V
-        | LnbVoltage::VOLTAGE_13V
-        | LnbVoltage::VOLTAGE_14V
-        | LnbVoltage::VOLTAGE_18V
-        | LnbVoltage::VOLTAGE_19V => Err(HalError::unsupported_detail(
-            "lnb.voltage",
-            "known LNB voltage is unavailable in the product profile",
-        )),
+        // 既知の列挙値をすべて保持し、対象端子の寿命と製品能力の判定はサービス側で行う。
+        LnbVoltage::VOLTAGE_5V => Ok(LnbVoltageRequest::Voltage5V),
+        LnbVoltage::VOLTAGE_12V => Ok(LnbVoltageRequest::Voltage12V),
+        LnbVoltage::VOLTAGE_13V => Ok(LnbVoltageRequest::Voltage13V),
+        LnbVoltage::VOLTAGE_14V => Ok(LnbVoltageRequest::Voltage14V),
+        LnbVoltage::VOLTAGE_18V => Ok(LnbVoltageRequest::Voltage18V),
+        LnbVoltage::VOLTAGE_19V => Ok(LnbVoltageRequest::Voltage19V),
         _ => Err(invalid("LNB voltage contains a reserved enum value")),
     }
 }
@@ -452,11 +450,20 @@ mod tests {
     }
 
     #[test]
-    fn known_unavailable_lnb_voltage_is_not_invalid_argument() {
-        assert!(matches!(
-            build_lnb_voltage_request(LnbVoltage::VOLTAGE_18V),
-            Err(HalError::UnsupportedDetail { .. })
-        ));
+    fn known_lnb_voltage_values_reach_service_but_unknown_values_are_invalid() {
+        for (voltage, request) in [
+            (LnbVoltage::NONE, LnbVoltageRequest::None),
+            (LnbVoltage::VOLTAGE_5V, LnbVoltageRequest::Voltage5V),
+            (LnbVoltage::VOLTAGE_11V, LnbVoltageRequest::Voltage11V),
+            (LnbVoltage::VOLTAGE_12V, LnbVoltageRequest::Voltage12V),
+            (LnbVoltage::VOLTAGE_13V, LnbVoltageRequest::Voltage13V),
+            (LnbVoltage::VOLTAGE_14V, LnbVoltageRequest::Voltage14V),
+            (LnbVoltage::VOLTAGE_15V, LnbVoltageRequest::Voltage15V),
+            (LnbVoltage::VOLTAGE_18V, LnbVoltageRequest::Voltage18V),
+            (LnbVoltage::VOLTAGE_19V, LnbVoltageRequest::Voltage19V),
+        ] {
+            assert_eq!(build_lnb_voltage_request(voltage), Ok(request));
+        }
         assert!(matches!(
             build_lnb_voltage_request(LnbVoltage(99)),
             Err(HalError::InvalidArgument { .. })

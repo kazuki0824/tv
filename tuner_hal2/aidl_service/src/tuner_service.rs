@@ -692,6 +692,143 @@ mod tests {
     use maleicacid_tuner_hal2_service_runtime::{ObjectMethodUseCase, RuntimeOwnerRelation};
 
     #[test]
+    fn known_lnb_voltage_enums_use_physical_lifetime_before_profile_rejection() {
+        use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::Result::Result as TunerResult;
+        use maleicacid_tuner_hal2_common::LnbPhysicalRailKey;
+        use maleicacid_tuner_hal2_service_runtime::{
+            FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
+            FrontendScalarCapability, LnbBackendFailureClass, LnbRegistryProfile,
+            RuntimeObjectLifecycleSnapshot, SatellitePowerTopology, ServiceBootOutcome,
+            StartupDiagnosticRecord,
+        };
+
+        let directory =
+            std::env::temp_dir().join(format!("tuner-lnb-voltage-enums-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let device_path = directory.join("frontend0");
+        // 実機を使わずopenは成立し、機器ioctlだけが失敗する制御nodeを用意する。
+        std::fs::File::create(&device_path).unwrap();
+        let unsupported_voltages = [
+            LnbVoltage::VOLTAGE_5V,
+            LnbVoltage::VOLTAGE_12V,
+            LnbVoltage::VOLTAGE_13V,
+            LnbVoltage::VOLTAGE_14V,
+            LnbVoltage::VOLTAGE_18V,
+            LnbVoltage::VOLTAGE_19V,
+        ];
+
+        for (backend, profile, id, group) in [
+            (
+                FrontendBackendKind::LinuxDvb,
+                LnbRegistryProfile::EarthPt1FixedLnb,
+                2_000_001,
+                0x2000_0000,
+            ),
+            (
+                FrontendBackendKind::Px4CharDevice,
+                LnbRegistryProfile::Px4Device15VOnly,
+                1_010_001,
+                0x1000_0000,
+            ),
+        ] {
+            let mut runtime = TunerServiceRuntime::new();
+            assert_eq!(
+                runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
+                    id: FrontendRuntimeId(id),
+                    backend,
+                    system: FrontendSystem::IsdbS,
+                    path: device_path.clone(),
+                    lnb_physical_key: LnbPhysicalRailKey::new(backend, device_path.clone()),
+                    lnb_profile: Some(profile),
+                    satellite_power_topology: SatellitePowerTopology::InternalFixed15V,
+                    capability: FrontendCapabilitySnapshot {
+                        scalar: FrontendScalarCapability {
+                            min_frequency_hz: 1_049_480_000,
+                            max_frequency_hz: 2_053_000_000,
+                            min_symbol_rate: 28_860_000,
+                            max_symbol_rate: 28_860_000,
+                            acquire_range_hz: 0,
+                        },
+                        exclusive_group_id: group,
+                        isdbt_segment: None,
+                    },
+                }]),
+                ServiceBootOutcome::Ready
+            );
+            let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(runtime);
+            let lnb_ids = service.getLnbIds().unwrap();
+            assert_eq!(lnb_ids.len(), 1);
+            let lnb = service.openLnbById(lnb_ids[0]).unwrap();
+            for voltage in unsupported_voltages {
+                assert_eq!(
+                    lnb.setVoltage(voltage)
+                        .unwrap_err()
+                        .service_specific_error(),
+                    TunerResult::UNAVAILABLE.0
+                );
+            }
+            assert_eq!(
+                lnb.setVoltage(LnbVoltage(99))
+                    .unwrap_err()
+                    .service_specific_error(),
+                TunerResult::INVALID_ARGUMENT.0
+            );
+            // 公開15Vの実適用失敗で物理状態だけを隔離し、公開ILnbはLiveを保持する。
+            assert_eq!(
+                lnb.setVoltage(LnbVoltage::VOLTAGE_15V)
+                    .unwrap_err()
+                    .service_specific_error(),
+                TunerResult::UNKNOWN_ERROR.0
+            );
+            let (objects_before, diagnostics_before) = {
+                let runtime = service.lock_runtime().unwrap();
+                (
+                    runtime.runtime_object_diagnostic_snapshots(),
+                    runtime.startup_diagnostic_snapshot(),
+                )
+            };
+            assert_eq!(objects_before.len(), 1);
+            assert_eq!(
+                objects_before[0].lifecycle(),
+                RuntimeObjectLifecycleSnapshot::Live
+            );
+            assert!(diagnostics_before
+                .records()
+                .iter()
+                .any(|diagnostic| matches!(
+                    diagnostic,
+                    StartupDiagnosticRecord::LnbBackendFailure { record }
+                        if record.class == LnbBackendFailureClass::Indeterminate
+                            && record.lnb_id == lnb_ids[0]
+                )));
+            for voltage in unsupported_voltages.into_iter().chain([
+                LnbVoltage::NONE,
+                LnbVoltage::VOLTAGE_11V,
+                LnbVoltage::VOLTAGE_15V,
+            ]) {
+                assert_eq!(
+                    lnb.setVoltage(voltage)
+                        .unwrap_err()
+                        .service_specific_error(),
+                    TunerResult::INVALID_STATE.0
+                );
+            }
+            let runtime = service.lock_runtime().unwrap();
+            assert_eq!(
+                runtime.runtime_object_diagnostic_snapshots(),
+                objects_before
+            );
+            let diagnostics_after = runtime.startup_diagnostic_snapshot();
+            assert_eq!(diagnostics_after.records(), diagnostics_before.records());
+            assert_eq!(
+                diagnostics_after.dropped_count(),
+                diagnostics_before.dropped_count()
+            );
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn binder_dump_writes_the_canonical_snapshot_after_unlocking() {
         struct UnlockedWriter {
             runtime: crate::service_context::SharedTunerRuntime,

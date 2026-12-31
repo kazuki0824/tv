@@ -578,6 +578,15 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         }
     }
 
+    const KNOWN_UNAVAILABLE_VOLTAGES: [LnbVoltageRequest; 6] = [
+        LnbVoltageRequest::Voltage5V,
+        LnbVoltageRequest::Voltage12V,
+        LnbVoltageRequest::Voltage13V,
+        LnbVoltageRequest::Voltage14V,
+        LnbVoltageRequest::Voltage18V,
+        LnbVoltageRequest::Voltage19V,
+    ];
+
     #[test]
     fn unsupported_lnb_controls_do_not_wait_for_physical_gate() {
         use maleicacid_tuner_hal2_domain_request::{
@@ -750,6 +759,9 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                                         LnbVoltageRequest::Voltage15V,
                                     ));
                                 }
+                                requests.extend(
+                                    KNOWN_UNAVAILABLE_VOLTAGES.map(AidlMethodCall::LnbSetVoltage),
+                                );
                                 let errors = requests
                                     .into_iter()
                                     .map(|method| {
@@ -812,11 +824,22 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             )
                         );
                     }
-                    for error in &results[7..] {
+                    let product_unavailable_start =
+                        results.len() - KNOWN_UNAVAILABLE_VOLTAGES.len();
+                    for error in &results[7..product_unavailable_start] {
                         assert_eq!(
                             *error,
                             HalError::Unsupported(
                                 "LNB voltage is unavailable for this fixed profile"
+                            )
+                        );
+                    }
+                    for error in &results[product_unavailable_start..] {
+                        assert_eq!(
+                            *error,
+                            HalError::unsupported_detail(
+                                "lnb.voltage",
+                                "known LNB voltage is unavailable in the product profile",
                             )
                         );
                     }
@@ -875,15 +898,21 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 let mut requests = vec![
                     (
                         AidlMethodCall::LnbSetTone(LnbToneRequest::None),
-                        Some("LNB tone is unavailable for this fixed profile"),
+                        Some(HalError::Unsupported(
+                            "LNB tone is unavailable for this fixed profile",
+                        )),
                     ),
                     (
                         AidlMethodCall::LnbSetTone(LnbToneRequest::Continuous),
-                        Some("LNB tone is unavailable for this fixed profile"),
+                        Some(HalError::Unsupported(
+                            "LNB tone is unavailable for this fixed profile",
+                        )),
                     ),
                     (
                         AidlMethodCall::LnbSendDiseqc(vec![0, 0]),
-                        Some("DiSEqC is unavailable for this LNB profile"),
+                        Some(HalError::Unsupported(
+                            "DiSEqC is unavailable for this LNB profile",
+                        )),
                     ),
                 ];
                 // AIDL LnbPositionのUNDEFINED/A/Bはそれぞれ0/1/2。
@@ -892,15 +921,28 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         AidlMethodCall::LnbSetSatellitePosition(LnbSetSatellitePositionRequest {
                             position,
                         }),
-                        Some("LNB satellite position is unavailable for this fixed profile"),
+                        Some(HalError::Unsupported(
+                            "LNB satellite position is unavailable for this fixed profile",
+                        )),
                     )
                 }));
                 if profile == LnbRegistryProfile::Px4Device15VOnly {
                     requests.push((
                         AidlMethodCall::LnbSetVoltage(LnbVoltageRequest::Voltage11V),
-                        Some("LNB voltage is unavailable for this fixed profile"),
+                        Some(HalError::Unsupported(
+                            "LNB voltage is unavailable for this fixed profile",
+                        )),
                     ));
                 }
+                requests.extend(KNOWN_UNAVAILABLE_VOLTAGES.map(|voltage| {
+                    (
+                        AidlMethodCall::LnbSetVoltage(voltage),
+                        Some(HalError::unsupported_detail(
+                            "lnb.voltage",
+                            "known LNB voltage is unavailable in the product profile",
+                        )),
+                    )
+                }));
                 if id == failed {
                     // 対応電圧も自身の隔離中は物理I/O前に拒否する。
                     requests.extend(
@@ -928,7 +970,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     if id == failed {
                         assert!(matches!(error, HalError::InvalidState { .. }));
                     } else {
-                        assert_eq!(error, HalError::Unsupported(expected.unwrap()));
+                        assert_eq!(error, expected.unwrap());
                     }
                     let service = runtime.lock().unwrap();
                     assert_eq!((observe(&service, id), observe(&service, failed)), before);

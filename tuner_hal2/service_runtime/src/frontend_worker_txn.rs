@@ -11219,6 +11219,233 @@ mod scan_contract_tests {
     }
 
     #[test]
+    fn pending_stop_poll_keeps_bound_terminal_diagnostic_until_completion() {
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for failure in [false, true] {
+                for immediate in [false, true] {
+                    for checks in [0, 1, 3] {
+                        let service = TunerServiceRuntime::new();
+                        let mut registry = frontend_worker_registry_with_diagnostics(
+                            service.frontend_worker_cleanup_diagnostic_sink(),
+                        );
+                        let expected = if failure {
+                            Err(HalError::Unsupported("実worker操作障害"))
+                        } else {
+                            Ok(())
+                        };
+                        let operation = expected.clone();
+                        let (ready_tx, ready_rx) = mpsc::channel();
+                        let (release_tx, release_rx) = mpsc::channel();
+                        start_registry_worker_fixture(&mut registry, 16, kind, 12, move |_| {
+                            ready_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                            FrontendWorkerCompletion::new(operation, Ok(()))
+                        })
+                        .unwrap();
+                        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        let mut ticket = registry.request_stop_for_join(
+                            16,
+                            kind,
+                            FrontendWorkerCancelReason::StopRequested,
+                        );
+                        for _ in 0..checks {
+                            let poll = if immediate {
+                                ticket.try_complete_immediate()
+                            } else {
+                                ticket.try_complete()
+                            };
+                            let FrontendWorkerStopPoll::Pending(pending) = poll else {
+                                panic!("worker解放前の回収は保留される");
+                            };
+                            ticket = pending;
+                            assert!(registry.has_cleanup_obligations());
+                            assert!(service
+                                .frontend_worker_cleanup_diagnostics()
+                                .unwrap()
+                                .records()
+                                .is_empty());
+                        }
+                        release_tx.send(()).unwrap();
+                        let outcome = ticket.complete();
+                        assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
+                            result, cleanup_result: Ok(()), ..
+                        } if result == expected));
+                        assert!(!registry.has_cleanup_obligations());
+                        let diagnostics = service.frontend_worker_cleanup_diagnostics().unwrap();
+                        assert_eq!(diagnostics.records().len(), usize::from(failure));
+                        if failure {
+                            assert_eq!(
+                                diagnostics.records()[0].public_error(),
+                                expected.as_ref().err()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn superseded_stop_tickets_do_not_record_nonexistent_worker_terminals() {
+        use maleicacid_tuner_hal2_common::WorkerCleanupFailureKind;
+        let stale_error = HalError::WorkerCleanupFailed {
+            kind: WorkerCleanupFailureKind::Superseded,
+        };
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for operation_failed in [false, true] {
+                for cleanup_failed in [false, true] {
+                    for (old_count, old_before_current) in
+                        [(0, false), (1, false), (1, true), (2, false), (2, true)]
+                    {
+                        for poll in [false, true] {
+                            let service = TunerServiceRuntime::new();
+                            let mut registry = frontend_worker_registry_with_diagnostics(
+                                service.frontend_worker_cleanup_diagnostic_sink(),
+                            );
+                            let operation = if operation_failed {
+                                Err(HalError::Unsupported("実worker操作失敗"))
+                            } else {
+                                Ok(())
+                            };
+                            let cleanup = if cleanup_failed {
+                                Err(HalError::Unsupported("実worker後片付け失敗"))
+                            } else {
+                                Ok(())
+                            };
+                            let worker_operation = operation.clone();
+                            let worker_cleanup = cleanup.clone();
+                            let (started_tx, started_rx) = mpsc::channel();
+                            let (release_tx, release_rx) = mpsc::channel();
+                            start_registry_worker_fixture(&mut registry, 16, kind, 12, move |_| {
+                                started_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                                FrontendWorkerCompletion::new(worker_operation, worker_cleanup)
+                            })
+                            .unwrap();
+                            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            let mut old = [
+                                FrontendWorkerCancelReason::FrontendClosing,
+                                FrontendWorkerCancelReason::SupersededByNewRequest,
+                            ]
+                            .into_iter()
+                            .take(old_count)
+                            .map(|reason| {
+                                (reason, registry.request_stop_for_join(16, kind, reason))
+                            })
+                            .collect::<Vec<_>>();
+                            let current = registry.request_stop_for_join(
+                                16,
+                                kind,
+                                FrontendWorkerCancelReason::StopRequested,
+                            );
+
+                            let reject_old = |tickets: &mut Vec<(
+                                FrontendWorkerCancelReason,
+                                FrontendWorkerStopTicket,
+                            )>| {
+                                for (issued_reason, ticket) in tickets.drain(..) {
+                                    let outcome = if poll {
+                                        let FrontendWorkerStopPoll::Completed(outcome) =
+                                            ticket.try_complete()
+                                        else {
+                                            panic!("失効票は保留にならない");
+                                        };
+                                        outcome
+                                    } else {
+                                        ticket.complete()
+                                    };
+                                    assert!(
+                                        matches!(&outcome, FrontendWorkerStopOutcome::StopRequestFailed {
+                                            generation: 12, reason, error, ..
+                                        } if error == &stale_error && reason == &issued_reason)
+                                    );
+                                    assert!(FrontendWorkerTerminalEvent::from_stop_outcome(
+                                        &outcome
+                                    )
+                                    .is_none());
+                                }
+                            };
+                            let diagnostic_count = || {
+                                service
+                                    .frontend_worker_cleanup_diagnostics()
+                                    .unwrap()
+                                    .records()
+                                    .iter()
+                                    .filter(|record| {
+                                        record.kind()
+                                            == FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
+                                    })
+                                    .count()
+                            };
+                            if old_before_current {
+                                reject_old(&mut old);
+                                assert_eq!(diagnostic_count(), 0);
+                                assert!(registry.has_cleanup_obligations());
+                            }
+                            release_tx.send(()).unwrap();
+                            assert!(current
+                                .wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
+                                .unwrap());
+                            let outcome = if poll {
+                                let FrontendWorkerStopPoll::Completed(outcome) =
+                                    current.try_complete()
+                                else {
+                                    panic!("完了済みの現行票は保留にならない");
+                                };
+                                outcome
+                            } else {
+                                current.complete()
+                            };
+                            assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
+                                    generation: 12, result, cleanup_result, ..
+                                } if result == operation && cleanup_result == cleanup));
+                            assert_eq!(registry.has_cleanup_obligations(), cleanup_failed);
+                            assert_eq!(diagnostic_count(), usize::from(operation_failed));
+                            if !old_before_current {
+                                reject_old(&mut old);
+                                assert_eq!(diagnostic_count(), usize::from(operation_failed));
+                            }
+                            let snapshot = service.frontend_worker_cleanup_diagnostics().unwrap();
+                            if operation_failed {
+                                assert_eq!(
+                                    snapshot.records()[0].public_error(),
+                                    operation.as_ref().err()
+                                );
+                            }
+                            assert_eq!(snapshot.record_failure_count(), 0);
+                        }
+                    }
+                }
+            }
+        }
+
+        // worker自身が同じ型の操作失敗を返したときは、失効票の拒否とは区別する。
+        let service = TunerServiceRuntime::new();
+        let mut registry = frontend_worker_registry_with_diagnostics(
+            service.frontend_worker_cleanup_diagnostic_sink(),
+        );
+        let worker_error = stale_error.clone();
+        start_registry_worker_fixture(&mut registry, 16, FrontendWorkerKind::Tune, 12, move |_| {
+            FrontendWorkerCompletion::new(Err(worker_error), Ok(()))
+        })
+        .unwrap();
+        let outcome = registry
+            .request_stop_for_join(
+                16,
+                FrontendWorkerKind::Tune,
+                FrontendWorkerCancelReason::StopRequested,
+            )
+            .complete();
+        assert!(matches!(&outcome, FrontendWorkerStopOutcome::Completed {
+            result: Err(error), cleanup_result: Ok(()), ..
+        } if error == &stale_error));
+        assert!(FrontendWorkerTerminalEvent::from_stop_outcome(&outcome).is_some());
+        let snapshot = service.frontend_worker_cleanup_diagnostics().unwrap();
+        assert_eq!(snapshot.records().len(), 1);
+        assert_eq!(snapshot.records()[0].public_error(), Some(&stale_error));
+    }
+
+    #[test]
     fn panic_after_worker_body_records_actual_final_terminal_once() {
         for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
             for body_failure in [false, true] {
