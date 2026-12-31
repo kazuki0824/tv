@@ -947,11 +947,11 @@ impl ObjectCloseCleanupAttempt {
             close_attempt: Some(completion.key),
         };
         let mut report = ObjectCleanupExecutionReport::new();
-        let (before_domain, after_domain): (Vec<_>, Vec<_>) =
-            artifact_cleanup_commands.into_iter().partition(|target| {
-                target.kind == ObjectArtifactCleanupKind::OwnerCallbackRegistration
-            });
-        for command in before_domain {
+        // 通常close計画ではowner callbackは高々1件で先頭にあり、再照合のretainも順序を保つ。
+        let mut artifact_cleanup_commands = artifact_cleanup_commands.into_iter().peekable();
+        if let Some(command) = artifact_cleanup_commands
+            .next_if(|target| target.kind == ObjectArtifactCleanupKind::OwnerCallbackRegistration)
+        {
             report.push(
                 ObjectArtifactCleanupCommand::new(command, fence.clone())
                     .execute_outcome_with(artifact_executor),
@@ -964,18 +964,15 @@ impl ObjectCloseCleanupAttempt {
                 outcome,
             ));
         }
-        for command in after_domain {
+        for command in artifact_cleanup_commands {
             report.push(
                 ObjectArtifactCleanupCommand::new(command, fence.clone())
                     .execute_outcome_with(artifact_executor),
             );
         }
         report.push(
-            ObjectRuntimeCleanupCommand::new(
-                cascade_entries,
-                fence,
-            )
-            .execute_outcome_with(runtime_executor),
+            ObjectRuntimeCleanupCommand::new(cascade_entries, fence)
+                .execute_outcome_with(runtime_executor),
         );
         (
             CloseCleanupAttemptCompletion {
@@ -1272,6 +1269,7 @@ fn artifact_cleanup_commands_for_close_plan(
     target: &RuntimeObjectEntry,
     entries: &[RuntimeObjectEntry],
 ) -> Vec<ObjectArtifactCleanupTarget> {
+    // 通常closeのowner callbackは登録済みなら先頭の1件とし、後続に子孫とDVRの回収を並べる。
     let mut commands = Vec::new();
     if entry_has_callback_registration(runtime, target) {
         commands.push(ObjectArtifactCleanupTarget::new(
@@ -4185,6 +4183,55 @@ mod frontend_root_reopen_tests {
                     )
                     .unwrap()
                 };
+                // 計画時のartifact対象・順序とdomainの挿入位置を、実行後の全報告と照合する。
+                let expected_order = |attempt: &ObjectCloseCleanupAttempt| {
+                    let mut order = attempt
+                        .artifact_cleanup_commands
+                        .iter()
+                        .map(|target| {
+                            (
+                                ObjectCleanupExecutionKind::Artifact(target.kind),
+                                Some(target.object_id),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(domain) = &attempt.domain_cleanup_command {
+                        let owner_count = order
+                            .iter()
+                            .filter(|(kind, _)| {
+                                *kind
+                                    == ObjectCleanupExecutionKind::Artifact(
+                                        ObjectArtifactCleanupKind::OwnerCallbackRegistration,
+                                    )
+                            })
+                            .count();
+                        assert!(owner_count <= 1);
+                        order.insert(
+                            owner_count,
+                            (
+                                ObjectCleanupExecutionKind::Domain(domain.cleanup_kind()),
+                                Some(root.object_id()),
+                            ),
+                        );
+                    }
+                    order.push((
+                        ObjectCleanupExecutionKind::Runtime(
+                            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister,
+                        ),
+                        None,
+                    ));
+                    order
+                };
+                let assert_order = |report: &ObjectCleanupExecutionReport, expected| {
+                    assert_eq!(
+                        report
+                            .outcomes()
+                            .iter()
+                            .map(|outcome| (outcome.execution_kind(), outcome.object_id()))
+                            .collect::<Vec<_>>(),
+                        expected,
+                    );
+                };
                 let fail_id = fail_one_callback.then_some(callback_entries[0].object_id());
                 let (a, b) = {
                     let mut service = runtime.lock().unwrap();
@@ -4199,12 +4246,14 @@ mod frontend_root_reopen_tests {
                 };
                 let mut artifacts_b =
                     CloseRecheckExecutor::new(Arc::clone(&runtime), true, fail_id);
+                let order_b = expected_order(&b);
                 let (completion_b, report_b) = b.execute_cleanup_report_with_executor(
                     &mut CloseRecheckExecutor::new(Arc::clone(&runtime), true, None),
                     &mut CloseRecheckExecutor::new(Arc::clone(&runtime), true, None),
                     &mut artifacts_b,
                 );
                 assert!(report_b.first_error().is_some());
+                assert_order(&report_b, order_b);
                 assert_eq!(artifacts_b.callback_calls.len(), callback_entries.len());
                 assert_eq!(artifacts_b.notifier_calls.len(), notifier_entries.len());
 
@@ -4229,11 +4278,13 @@ mod frontend_root_reopen_tests {
                     a.begin_cleanup_attempt(&mut service).unwrap()
                 };
                 let mut artifacts_a = CloseRecheckExecutor::new(Arc::clone(&runtime), false, None);
+                let order_a = expected_order(&attempt_a);
                 let (completion_a, report_a) = attempt_a.execute_cleanup_report_with_executor(
                     &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
                     &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
                     &mut artifacts_a,
                 );
+                assert_order(&report_a, order_a);
                 assert_eq!(
                     artifacts_a
                         .callback_calls

@@ -11982,6 +11982,95 @@ mod scan_contract_tests {
             },
         );
         assert!(result.is_err());
+        // 非対応値などI/O前の拒否では、独立レールの電圧まで未確定にはならない。
+        assert_eq!(
+            runtime
+                .lock()
+                .unwrap()
+                .registry()
+                .lnb_committed_rail_voltage(crate::registry::LnbRuntimeId(10002)),
+            None
+        );
+    }
+
+    fn assert_fixed_power_fixture_close(
+        runtime: SharedRuntime,
+        frontend_id: FrontendRuntimeId,
+        lnb_id: crate::registry::LnbRuntimeId,
+        public_voltage: bool,
+    ) {
+        use maleicacid_tuner_hal2_lnb::{
+            LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbRuntimeState, LnbVoltage,
+        };
+        let result = close_frontend_workers_and_live_data(
+            runtime.clone(),
+            frontend_id.0,
+            FrontendWorkerCancelReason::FrontendClosing,
+        );
+        let mut guard = runtime.lock().unwrap();
+        assert!(!guard
+            .frontend_txn()
+            .has_frontend_cleanup_obligations(frontend_id, None));
+        let record = guard.frontend_worker_cleanup_diagnostics().unwrap();
+        let close = record.records().last().unwrap();
+        assert_eq!(
+            close.kind(),
+            FrontendWorkerCleanupDiagnosticKind::FrontendClose
+        );
+        assert_eq!(close.frontend_id(), frontend_id.0);
+        assert_eq!(close.public_error(), result.as_ref().err());
+        let steps = close.report().outcomes();
+        assert_eq!(steps.len(), 4, "{steps:?}");
+        // worker完了順によって停止記録は前後するが、両workerと共通後始末は成功必須。
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            assert!(steps.iter().any(|step| matches!(
+                step,
+                FrontendWorkerCleanupStepOutcome::StopWorker { worker_kind, result: Ok(()), .. }
+                    if *worker_kind == kind
+            )));
+        }
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            FrontendWorkerCleanupStepOutcome::RecordScanCancelled { result: Ok(()), .. }
+        )));
+        assert!(steps.iter().any(|step| matches!(
+            step,
+            FrontendWorkerCleanupStepOutcome::CloseLiveDataAndUnbind { result: Ok(()), .. }
+        )));
+        let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
+        if public_voltage {
+            // 公開需要を保つ論理解放は機器OFF不要なので後始末は正常に完了する。
+            assert_eq!(result, Ok(()));
+            assert_eq!(lnb.state(), LnbRuntimeState::Open);
+            assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+            assert_eq!(
+                guard.registry().lnb_committed_rail_voltage(lnb_id),
+                Some(LnbVoltage::Voltage15V)
+            );
+        } else {
+            // 代用nodeは物理OFFを拒否する。worker回収の失敗をこれと取り違えない。
+            let failure = LnbFailureRecord {
+                lnb_id: lnb_id.0,
+                kind: LnbFailureKind::BackendApplyFailed,
+                step: LnbFailureStep::ApplyBackend,
+            };
+            assert_eq!(
+                result,
+                Err(crate::boot::lnb_txn::map_lnb_failure(failure.clone()))
+            );
+            assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+            assert_eq!(lnb.last_failure(), Some(&failure));
+            assert_eq!(
+                guard.registry().frontend_fixed_power_lnb(frontend_id),
+                Some(lnb_id)
+            );
+            assert_eq!(guard.registry().lnb_committed_rail_voltage(lnb_id), None);
+            assert!(guard.startup_diagnostic_snapshot().records().iter().any(|entry| {
+                matches!(entry, crate::StartupDiagnosticRecord::LnbBackendFailure { record }
+                    if record.lnb_id == lnb_id.0 && record.class == crate::LnbBackendFailureClass::Indeterminate
+                    && matches!(record.error, HalError::IoctlFailed { errno: 25, .. }))
+            }));
+        }
     }
 
     #[test]
@@ -11991,7 +12080,7 @@ mod scan_contract_tests {
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId, AFTER_LNB_PHYSICAL_IO};
         use maleicacid_tuner_hal2_lnb::LnbVoltage;
 
-        for shared in [true, false] {
+        for (shared, public_voltage) in [(true, false), (false, false), (false, true)] {
             for kind in [FrontendWorkerKind::Scan, FrontendWorkerKind::Tune] {
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
@@ -12001,8 +12090,12 @@ mod scan_contract_tests {
                     "/dev/zero",
                     if shared { "test-lnb" } else { "another-lnb" },
                 );
-                let object =
-                    open_frontend_with_fixed_15v_for_test(&mut service, frontend_id, lnb_id, None);
+                let object = open_frontend_with_fixed_15v_for_test(
+                    &mut service,
+                    frontend_id,
+                    lnb_id,
+                    public_voltage.then_some(lnb_id),
+                );
                 let peer = crate::tests::open_lnb(&mut service, 10002);
                 let request = fixed_power_isdbs_request(Some(0x4010));
                 let (release_tx, release_rx) = mpsc::channel();
@@ -12113,11 +12206,7 @@ mod scan_contract_tests {
                     release.send(()).unwrap();
                 }
                 // 未確認の実波結果ではなく、開始受付結果・世代・通知を検証した。
-                let _cleanup = close_frontend_workers_and_live_data(
-                    runtime,
-                    frontend_id.0,
-                    FrontendWorkerCancelReason::FrontendClosing,
-                );
+                assert_fixed_power_fixture_close(runtime, frontend_id, lnb_id, public_voltage);
             }
         }
     }
@@ -12129,7 +12218,7 @@ mod scan_contract_tests {
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_lnb::LnbVoltage;
 
-        for shared in [true, false] {
+        for (shared, public_voltage) in [(true, false), (false, false), (false, true)] {
             for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
@@ -12139,8 +12228,12 @@ mod scan_contract_tests {
                     "/dev/zero",
                     if shared { "test-lnb" } else { "another-lnb" },
                 );
-                let object =
-                    open_frontend_with_fixed_15v_for_test(&mut service, frontend_id, lnb_id, None);
+                let object = open_frontend_with_fixed_15v_for_test(
+                    &mut service,
+                    frontend_id,
+                    lnb_id,
+                    public_voltage.then_some(lnb_id),
+                );
                 let peer = crate::tests::open_lnb(&mut service, 10002);
                 let mut request = fixed_power_isdbs_request(Some(0x4010));
                 let old_generation = crate::tests::commit_tune_for_test(
@@ -12272,11 +12365,7 @@ mod scan_contract_tests {
                         .recv_timeout(Duration::from_secs(2))
                         .unwrap());
                 }
-                let _cleanup = close_frontend_workers_and_live_data(
-                    runtime,
-                    frontend_id.0,
-                    FrontendWorkerCancelReason::FrontendClosing,
-                );
+                assert_fixed_power_fixture_close(runtime, frontend_id, lnb_id, public_voltage);
             }
         }
     }
