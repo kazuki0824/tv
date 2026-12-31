@@ -1115,7 +1115,7 @@ mod tests {
                         FrontendWorkerCancelReason::FrontendClosing,
                     )
                 };
-                let mut outcome = ticket.complete();
+                let outcome = ticket.complete();
                 if cleanup_fail {
                     // 最初の回収票で失敗が確定したため、再発行時は同じ隔離義務を返す。
                     assert!(
@@ -1127,11 +1127,6 @@ mod tests {
                     } if owner_generation == generation)
                     );
                     let guard = runtime.lock().unwrap();
-                    crate::frontend_worker_txn::record_reaped_frontend_operation_failure(
-                        &guard,
-                        &mut outcome,
-                    )
-                    .unwrap();
                     assert_eq!(
                         guard.frontend_worker_cleanup_diagnostics().unwrap().records().iter()
                             .filter(|record| {
@@ -1150,9 +1145,7 @@ mod tests {
     #[test]
     fn frontend_worker_post_acceptance_cancel_poison_keeps_cleanup_and_records_once() {
         use crate::frontend_ops::{FrontendTuneScanTxn, FrontendWorkerTerminalEventAcceptance};
-        use crate::frontend_worker_txn::{
-            record_reaped_frontend_operation_failure, FrontendWorkerCleanupDiagnosticKind,
-        };
+        use crate::frontend_worker_txn::FrontendWorkerCleanupDiagnosticKind;
         use maleicacid_tuner_hal2_common::RuntimeLockKind;
         use maleicacid_tuner_hal2_control_core::{WorkerExit, WorkerFailureDomain};
         use maleicacid_tuner_hal2_device::{
@@ -1248,7 +1241,7 @@ mod tests {
                         assert!(std::time::Instant::now() < deadline);
                         std::thread::yield_now();
                     };
-                    let mut outcome = ticket.complete();
+                    let outcome = ticket.complete();
                     match &outcome {
                         FrontendWorkerStopOutcome::Completed {
                             result,
@@ -1286,8 +1279,6 @@ mod tests {
                             .has_frontend_cleanup_obligations(FrontendRuntimeId(ID), None),
                         poison && !accepted
                     );
-                    record_reaped_frontend_operation_failure(&guard, &mut outcome).unwrap();
-                    record_reaped_frontend_operation_failure(&guard, &mut outcome).unwrap();
                     let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
                     let terminal_diagnostics = diagnostics
                         .records()
@@ -1800,13 +1791,19 @@ mod tests {
             ("/dev/dvb/adapter3/frontendx", None),
         ] {
             let mut runtime = TunerServiceRuntime::new();
-            runtime.boot_from_probe_results([available(
+            let outcome = runtime.boot_from_probe_results([available(
                 ID,
                 FrontendBackendKind::LinuxDvb,
                 FrontendSystem::IsdbT,
                 node,
                 None,
             )]);
+            let Some(expected) = expected else {
+                assert_eq!(outcome, ServiceBootOutcome::Degraded);
+                assert!(runtime.query().frontend_ids().is_empty());
+                continue;
+            };
+            assert_eq!(outcome, ServiceBootOutcome::Ready);
             let generation = runtime
                 .frontend_txn()
                 .prepare_frontend_worker_generation(ID, kind)
@@ -1814,34 +1811,20 @@ mod tests {
             let result = runtime
                 .frontend_txn()
                 .install_frontend_live_reader_descriptor_for_generation(ID, kind, generation);
-            if let Some(expected) = expected {
-                result.unwrap();
-                let reader = runtime
-                    .registry()
-                    .frontend_runtime(FrontendRuntimeId(ID))
-                    .unwrap()
-                    .live_reader_descriptor()
-                    .unwrap();
-                match &reader.kind {
-                    maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptorKind::DvbDvrDevice { dvr_path } => {
-                        assert_eq!(dvr_path.display(), expected);
-                    }
-                    other => panic!("unexpected reader kind: {other:?}"),
+            result.unwrap();
+            let reader = runtime
+                .registry()
+                .frontend_runtime(FrontendRuntimeId(ID))
+                .unwrap()
+                .live_reader_descriptor()
+                .unwrap();
+            match &reader.kind {
+                maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptorKind::DvbDvrDevice {
+                    dvr_path,
+                } => {
+                    assert_eq!(dvr_path.display(), expected);
                 }
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(HalError::Internal {
-                        kind: maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                        ..
-                    })
-                ));
-                assert!(runtime
-                    .registry()
-                    .frontend_runtime(FrontendRuntimeId(ID))
-                    .unwrap()
-                    .live_reader_descriptor()
-                    .is_none());
+                other => panic!("unexpected reader kind: {other:?}"),
             }
         }
     }
@@ -2182,12 +2165,29 @@ mod tests {
                         probe
                     }
                 });
-                for bad_path in [PathBuf::new(), PathBuf::from("/dev/invalid\0node")] {
-                    // 非UTF-8の制御パスも、probeで得た事実は失わず登録する。
-                    let non_utf8 = PathBuf::from(OsString::from_vec(b"/dev/\xff".to_vec()));
-                    for valid_path in [PathBuf::from("/dev/null"), non_utf8] {
+                let mut bad_paths = vec![PathBuf::new(), PathBuf::from("/dev/invalid\0node")];
+                let non_utf8 = PathBuf::from(OsString::from_vec(b"/dev/\xff".to_vec()));
+                let valid_paths = if backend == FrontendBackendKind::LinuxDvb {
+                    bad_paths.extend(
+                        [
+                            "/dev/dvb/adapter0/frontend",
+                            "/dev/dvb/adapter0/frontend4294967296",
+                        ]
+                        .map(PathBuf::from),
+                    );
+                    [
+                        PathBuf::from("/dev/dvb/adapter1/frontend0"),
+                        non_utf8.join("frontend0"),
+                    ]
+                } else {
+                    // PX4のnode名にはDVBの命名条件を課さない。
+                    [PathBuf::from("/dev/null"), non_utf8]
+                };
+                for bad_path in bad_paths {
+                    // 非UTF-8の親パスもprobeで得た事実を失わず登録する。
+                    for valid_path in &valid_paths {
                         let mut probes = probes.clone();
-                        for (probe, path) in probes.iter_mut().zip([&bad_path, &valid_path]) {
+                        for (probe, path) in probes.iter_mut().zip([&bad_path, valid_path]) {
                             let FrontendProbeOutcome::Available {
                                 path: device_path,
                                 capability,
@@ -2197,7 +2197,7 @@ mod tests {
                                 panic!("availableで構築した試験候補がありません");
                             };
                             *device_path = path.clone();
-                            if backend == FrontendBackendKind::LinuxDvb && path == &valid_path {
+                            if backend == FrontendBackendKind::LinuxDvb && path == valid_path {
                                 capability.exclusive_group_id += 1;
                             }
                         }
@@ -2227,7 +2227,7 @@ mod tests {
                                     service.query().lnb_for_frontend_id(second_id).unwrap().id;
                                 let control = service.registry().lnb_control_frontend(lnb).unwrap();
                                 assert_eq!(control.id, FrontendRuntimeId(second_id));
-                                assert_eq!(control.device_path, valid_path);
+                                assert_eq!(&control.device_path, valid_path);
                                 // 機器I/Oを発生させず、実際に給電要求を準備・確定できることを確認する。
                                 acquire_probe_fixed_15v(
                                     &mut service,
@@ -2236,6 +2236,33 @@ mod tests {
                                 );
                             } else {
                                 assert!(service.query().lnb_ids().is_empty());
+                            }
+                            if backend == FrontendBackendKind::LinuxDvb {
+                                // 正常端子の選局時に、非UTF-8の親パスを含めDVRの対応を維持する。
+                                let kind = maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune;
+                                let generation = service
+                                    .frontend_txn()
+                                    .prepare_frontend_worker_generation(second_id, kind)
+                                    .unwrap();
+                                service
+                                    .frontend_txn()
+                                    .install_frontend_live_reader_descriptor_for_generation(
+                                        second_id, kind, generation,
+                                    )
+                                    .unwrap();
+                                let reader = service
+                                    .registry()
+                                    .frontend_runtime(FrontendRuntimeId(second_id))
+                                    .unwrap()
+                                    .live_reader_descriptor()
+                                    .unwrap();
+                                assert_eq!(reader.frontend_id, second_id);
+                                assert_eq!(
+                                    reader.kind,
+                                    maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptorKind::DvbDvrDevice {
+                                        dvr_path: FrontendDevicePath::new(valid_path.with_file_name("dvr0")),
+                                    },
+                                );
                             }
                         }
                     }
@@ -2779,9 +2806,9 @@ mod tests {
                                     let backend = backends[i];
                                     let (system, profile) = modes[i];
                                     let name = if same_node || i == 0 {
-                                        "/dev/node-a"
+                                        "/dev/node-a/frontend0"
                                     } else {
-                                        "/dev/node-b"
+                                        "/dev/node-b/frontend0"
                                     };
                                     let mut probe =
                                         available(i as i32, backend, system, name, profile);
@@ -2883,7 +2910,7 @@ mod tests {
                 } else {
                     None
                 };
-                let good = available(1, backend, system, "/dev/node", profile);
+                let good = available(1, backend, system, "/dev/node/frontend0", profile);
                 for change in general
                     .into_iter()
                     .chain(if system == FrontendSystem::IsdbT {

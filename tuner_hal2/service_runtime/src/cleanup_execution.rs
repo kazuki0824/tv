@@ -178,3 +178,62 @@ impl<TRecord> Default for SharedCleanupDiagnostics<TRecord> {
         Self::new(DEFAULT_DIAGNOSTIC_STORE_LIMIT)
     }
 }
+
+#[cfg(test)]
+mod frontend_diagnostic_tests {
+    use super::*;
+    use crate::frontend_worker_txn::{
+        frontend_worker_registry_with_diagnostics, start_registry_worker_fixture,
+        SharedFrontendWorkerCleanupDiagnostics,
+    };
+    use maleicacid_tuner_hal2_device::{
+        FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerKind,
+        FrontendWorkerStopOutcome,
+    };
+
+    #[test]
+    fn worker_terminal_sink_poison_counts_actual_failure_without_breaking_cleanup() {
+        let sink = SharedFrontendWorkerCleanupDiagnostics::default();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = sink.records.lock().unwrap();
+            panic!("既存診断sinkの汚染を注入");
+        }))
+        .is_err());
+        let mut registry = frontend_worker_registry_with_diagnostics(sink.clone());
+        let mut expected_record_failures = 0;
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for failure in [false, true] {
+                let result = if failure {
+                    Err(HalError::Unsupported("実workerの操作失敗"))
+                } else {
+                    Ok(())
+                };
+                let worker_result = result.clone();
+                start_registry_worker_fixture(&mut registry, 15, kind, 12, move |_| {
+                    FrontendWorkerCompletion::new(worker_result, Ok(()))
+                })
+                .unwrap();
+                let outcome = registry
+                    .request_stop_for_join(15, kind, FrontendWorkerCancelReason::StopRequested)
+                    .complete();
+                assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
+                    result: actual, cleanup_result: Ok(()), ..
+                } if actual == result));
+                assert!(!registry.has_cleanup_obligations());
+                expected_record_failures += u64::from(failure);
+                assert_eq!(
+                    sink.record_failure_count.load(Ordering::Relaxed),
+                    expected_record_failures
+                );
+                let repeated = registry
+                    .request_stop_for_join(15, kind, FrontendWorkerCancelReason::StopRequested)
+                    .complete();
+                assert_eq!(repeated, FrontendWorkerStopOutcome::NotRunning);
+                assert_eq!(
+                    sink.record_failure_count.load(Ordering::Relaxed),
+                    expected_record_failures
+                );
+            }
+        }
+    }
+}

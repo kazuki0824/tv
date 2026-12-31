@@ -21,7 +21,7 @@ pub use runtime::{
     FrontendTerminalEvent, FrontendTerminalEventKind, FrontendTerminalEventReason,
     FrontendTmccPartialReceptionObservation, FrontendTmccTsidListObservation,
     FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerContext,
-    FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStartError,
+    FrontendWorkerDiagnostic, FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStartError,
     FrontendWorkerStopOutcome, FrontendWorkerStopPoll, FrontendWorkerStopTicket,
     FrontendWorkerSubmitWait, FrontendWorkerTerminal, PreparedFrontendLivePump,
     Px4ChannelApplyResult,

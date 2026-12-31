@@ -739,6 +739,11 @@ impl RuntimeRegistry {
     ) -> Result<Option<FrontendControlFd>, RegistryCommitError> {
         // 制御nodeが開けない表現なら、共有レールの先頭端点になる前に候補を拒否する。
         if !device_path_has_valid_bytes(&entry.device_path)
+            || (entry.backend == FrontendBackendKind::LinuxDvb
+                && maleicacid_tuner_hal2_device::dvb::dvr_path_for_frontend_path(
+                    &entry.device_path,
+                )
+                .is_none())
             || !entry.probe_capability_is_consistent()
         {
             return Err(RegistryCommitError::InvalidFrontendCapability { id: entry.id });

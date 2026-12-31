@@ -8,13 +8,11 @@ use super::{
     PipelineBoundaryReason, StreamBoundaryReport, TunerServiceRuntime,
 };
 #[cfg(test)]
-use crate::frontend_ops::{FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance};
+use crate::frontend_ops::FrontendWorkerTerminalEvent;
 #[cfg(test)]
 use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCase;
 #[cfg(test)]
-use crate::frontend_worker_txn::{
-    record_reaped_frontend_operation_failure, take_registry_completed_fixture,
-};
+use crate::frontend_worker_txn::take_registry_completed_fixture;
 use maleicacid_tuner_hal2_common::{FrontendRuntimeId, FrontendScanRequest};
 use maleicacid_tuner_hal2_demux::{
     DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest,
@@ -581,18 +579,13 @@ impl<'a> FrontendTxn<'a> {
                 "frontend worker is already running",
             ));
         }
-        if let Some(mut outcome @ FrontendWorkerStopOutcome::Completed { result: Err(_), .. }) =
+        if let Some(outcome @ FrontendWorkerStopOutcome::Completed { result: Err(_), .. }) =
             take_registry_completed_fixture(&mut self.runtime.frontend_workers, frontend_id, kind)
         {
             // 終端受理済み・旧世代の操作結果は現行状態に再適用しない。
             // 物理回収の未完義務は引き続きworker registryが所有する。
-            if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(&mut outcome) {
-                let acceptance =
-                    FrontendWorkerTerminationUseCase::accept_worker_terminal(self.runtime, event)?;
-                if acceptance == FrontendWorkerTerminalEventAcceptance::DiscardedStale {
-                    let _diagnostic_result =
-                        record_reaped_frontend_operation_failure(self.runtime, &mut outcome);
-                }
+            if let Some(event) = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome) {
+                FrontendWorkerTerminationUseCase::accept_worker_terminal(self.runtime, event)?;
             }
         }
         self.prepare_frontend_worker_replacement_generation(frontend_id)

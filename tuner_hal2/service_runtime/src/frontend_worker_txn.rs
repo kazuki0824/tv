@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
@@ -37,9 +38,9 @@ use maleicacid_tuner_hal2_device::{
     FrontendRuntimeState, FrontendScanPhase, FrontendSignalState,
     FrontendTmccPartialReceptionObservation, FrontendTmccTsidListObservation,
     FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerContext,
-    FrontendWorkerKind, FrontendWorkerStartError, FrontendWorkerStopOutcome,
-    FrontendWorkerStopPoll, FrontendWorkerStopTicket, FrontendWorkerTerminal,
-    PreparedFrontendLivePump,
+    FrontendWorkerDiagnostic, FrontendWorkerKind, FrontendWorkerStartError,
+    FrontendWorkerStopOutcome, FrontendWorkerStopPoll, FrontendWorkerStopTicket,
+    FrontendWorkerTerminal, PreparedFrontendLivePump,
 };
 #[cfg(test)]
 use maleicacid_tuner_hal2_device::{FrontendRuntimeSnapshot, FrontendWorkerRegistry};
@@ -161,7 +162,7 @@ fn finish_frontend_worker_execution(
     match FrontendTuneScanTxn::accept_worker_terminal_from_worker(runtime, terminal) {
         Err(error) => terminal.record_terminal_acceptance_failure(error),
         Ok(FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(error)) => {
-            terminal.record_fixed_power_release_failure(error);
+            terminal.record_fixed_power_release_failure(error)
         }
         Ok(_) => {}
     }
@@ -517,7 +518,10 @@ impl FrontendWorkerReaperJob {
                     ))
                 {
                     // 記録失敗も既存storeのrecord_failure_countに残る。
-                    eprintln!("frontend reaper diagnostic record failed: {record_error}");
+                    let _diagnostic_result = writeln!(
+                        std::io::stderr(),
+                        "frontend reaper diagnostic record failed: {record_error}"
+                    );
                 }
             }
             // jobは実行権限だけを持つ。失敗時もregistryの未完義務は保持される。
@@ -1002,7 +1006,10 @@ fn frontend_replacement_failure_job(
                 completion_public_error.clone(),
             ) {
                 // 診断ストアが保持する失敗counterとは独立に、errorも観測可能に残す。
-                eprintln!("frontend reaper終了診断の記録に失敗しました: {error:?}");
+                let _diagnostic_result = writeln!(
+                    std::io::stderr(),
+                    "frontend reaper終了診断の記録に失敗しました: {error:?}"
+                );
             }
         }),
     }
@@ -1688,7 +1695,7 @@ pub type SharedFrontendWorkerCleanupDiagnostics =
     SharedCleanupDiagnostics<FrontendWorkerCleanupDiagnosticRecord>;
 
 pub(crate) fn record_frontend_worker_terminal_failure(
-    runtime: &TunerServiceRuntime,
+    sink: &SharedFrontendWorkerCleanupDiagnostics,
     frontend_id: i32,
     worker_kind: FrontendWorkerKind,
     generation: u64,
@@ -1704,14 +1711,12 @@ pub(crate) fn record_frontend_worker_terminal_failure(
         category,
         result: Err(error.clone()),
     });
-    runtime.frontend_worker_cleanup_diagnostic_sink().record(
-        FrontendWorkerCleanupDiagnosticRecord::new(
-            FrontendWorkerCleanupDiagnosticKind::WorkerTerminal,
-            target,
-            report,
-            Some(error),
-        ),
-    )
+    sink.record(FrontendWorkerCleanupDiagnosticRecord::new(
+        FrontendWorkerCleanupDiagnosticKind::WorkerTerminal,
+        target,
+        report,
+        Some(error),
+    ))
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -1786,6 +1791,39 @@ pub(crate) fn record_deferred_fixed_power_release_failure(
             None,
         ),
     );
+}
+
+// Registry発行時にサービス自身の診断先を接続する。終端受付では変更できない。
+pub(crate) fn frontend_worker_registry_with_diagnostics(
+    sink: SharedFrontendWorkerCleanupDiagnostics,
+) -> maleicacid_tuner_hal2_device::FrontendWorkerRegistry {
+    maleicacid_tuner_hal2_device::FrontendWorkerRegistry::with_diagnostic_writer(
+        move |frontend_id, kind, generation, diagnostic| {
+            let terminal = match diagnostic {
+                FrontendWorkerDiagnostic::OperationFailure(error) => {
+                    crate::worker_runtime::WorkerTerminalResult::<()>::RuntimeFailure(error)
+                }
+                FrontendWorkerDiagnostic::PanicOrJoinFailure => {
+                    crate::worker_runtime::WorkerTerminalResult::PanicOrJoinFailure
+                }
+            };
+            let Some((category, error)) = WorkerFailureClassifier::classify_terminal(
+                terminal,
+                "frontend worker panicked or could not be joined",
+            )
+            .into_failure() else {
+                return Ok(());
+            };
+            record_frontend_worker_terminal_failure(
+                &sink,
+                frontend_id,
+                kind,
+                generation,
+                category,
+                error,
+            )
+        },
+    )
 }
 
 type BoundDemuxGenerationSnapshot = Vec<(crate::registry::DemuxRuntimeId, u64)>;
@@ -3302,7 +3340,7 @@ pub(crate) fn take_registry_completed_fixture(
 }
 
 #[cfg(test)]
-fn start_registry_worker_fixture<F, R>(
+pub(crate) fn start_registry_worker_fixture<F, R>(
     registry: &mut maleicacid_tuner_hal2_device::FrontendWorkerRegistry,
     frontend_id: i32,
     kind: FrontendWorkerKind,
@@ -4296,6 +4334,25 @@ mod px4_stop_before_join_tests {
                 .count();
             assert_eq!(terminal_count, usize::from(operation_failed));
         };
+        // 終端受付の通知はworkerの最終returnより先に届く。回収票を取得せず、
+        // 実終端の診断が発行元で完了したことを待ってから回収前の記録を検査する。
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut guard = runtime.lock().unwrap();
+            if !guard
+                .frontend_txn()
+                .is_frontend_worker_running_for_generation(
+                    frontend_id.0,
+                    FrontendWorkerKind::Tune,
+                    generation,
+                )
+            {
+                break;
+            }
+            drop(guard);
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
         {
             let guard = runtime.lock().unwrap();
             let after = guard
@@ -4415,7 +4472,9 @@ mod px4_stop_before_join_tests {
         for stop_after_start in [false, true] {
             for panic in [false, true] {
                 let service = TunerServiceRuntime::new();
-                let mut workers = FrontendWorkerRegistry::default();
+                let mut workers = frontend_worker_registry_with_diagnostics(
+                    service.frontend_worker_cleanup_diagnostic_sink(),
+                );
                 let (entered_tx, entered_rx) = mpsc::channel();
                 start_registry_worker_fixture(
                     &mut workers,
@@ -4484,7 +4543,7 @@ mod px4_stop_before_join_tests {
                 .unwrap();
                 entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
-                let mut outcome = if stop_after_start {
+                let outcome = if stop_after_start {
                     workers
                         .request_stop_for_join(
                             1,
@@ -4531,8 +4590,6 @@ mod px4_stop_before_join_tests {
                     "{outcome:?}"
                 );
                 assert_eq!(workers.has_cleanup_obligations(), panic);
-                record_reaped_frontend_operation_failure(&service, &mut outcome).unwrap();
-                record_reaped_frontend_operation_failure(&service, &mut outcome).unwrap();
                 let snapshot = service.frontend_worker_cleanup_diagnostics().unwrap();
                 assert_eq!(snapshot.records().len(), 1);
                 let record = &snapshot.records()[0];
@@ -5431,27 +5488,6 @@ fn first_reaped_worker_generation(
         .find_map(|(_, outcome)| frontend_worker_stop_outcome_generation(outcome))
 }
 
-pub(crate) fn record_reaped_frontend_operation_failure(
-    runtime: &TunerServiceRuntime,
-    outcome: &mut FrontendWorkerStopOutcome,
-) -> Result<(), HalError> {
-    if !matches!(
-        outcome,
-        FrontendWorkerStopOutcome::Completed { result: Err(_), .. }
-    ) {
-        return Ok(());
-    }
-    if let Some(mut event) = FrontendWorkerTerminalEvent::from_stop_outcome(outcome) {
-        let failure = WorkerFailureClassifier::classify_terminal(
-            event.terminal_result().clone(),
-            "frontend worker completed with operation failure",
-        )
-        .into_failure();
-        return event.record_terminal_failure(runtime, failure.as_ref());
-    }
-    Ok(())
-}
-
 fn accept_frontend_worker_terminal_outcomes(
     runtime: &SharedRuntime,
     outcomes: &mut [(FrontendWorkerKind, FrontendWorkerStopOutcome)],
@@ -5484,20 +5520,6 @@ fn accept_frontend_worker_terminal_outcomes(
                     )
                 },
             );
-            // 回収票で受領した完了結果は、closeの世代fenceで旧世代になっても操作障害の証跡を残す。
-            // 通常の旧世代通知の受理や現世代stateは変更しない。
-            if matches!(
-                acceptance,
-                Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale)
-            ) && matches!(
-                outcome,
-                FrontendWorkerStopOutcome::Completed { result: Err(_), .. }
-            ) {
-                let _diagnostic_result =
-                    lock_runtime(runtime, "record frontend worker operation failure").and_then(
-                        |guard| record_reaped_frontend_operation_failure(&guard, outcome),
-                    );
-            }
             failures.push_result(acceptance.map(|_| ()));
         }
     }
@@ -5656,7 +5678,10 @@ fn handle_frontend_worker_reaper_deadline(
         Some(public_error),
     );
     if let Err(error) = record_frontend_cleanup_diagnostic(&diagnostic_sink, record) {
-        eprintln!("frontend reaper期限診断の記録に失敗しました: {error:?}");
+        let _diagnostic_result = writeln!(
+            std::io::stderr(),
+            "frontend reaper期限診断の記録に失敗しました: {error:?}"
+        );
     }
 }
 
@@ -7481,16 +7506,11 @@ fn stop_frontend_object_without_join(
     let worker_generation = ticket.worker_generation();
     let tickets = FrontendWorkerReaperTicketGroup::new(vec![(kind, ticket)]);
     let tickets = match tickets.try_complete_immediate() {
-        Ok(mut outcomes) => {
+        Ok(outcomes) => {
             if let Some(error) = outcomes
                 .iter()
                 .find_map(|(_, outcome)| frontend_worker_stop_failure(outcome))
             {
-                // 回収結果による隔離と操作終端を分離する。旧世代の操作診断を残す。
-                for (_, outcome) in &mut outcomes {
-                    let _diagnostic_result =
-                        record_reaped_frontend_operation_failure(&guard, outcome);
-                }
                 let public_error = match crate::object_close_txn::quarantine_object_cascade(
                     &mut guard,
                     object_id,
@@ -9257,8 +9277,11 @@ mod scan_contract_tests {
     struct Teardown(mpsc::Sender<()>, mpsc::Receiver<()>);
     impl Drop for Teardown {
         fn drop(&mut self) {
-            self.0.send(()).unwrap();
-            self.1.recv().unwrap();
+            // 試験の失敗・期限切れで観測側が消滅しても、TLS破棄中にpanicしない。
+            // 同期の成立は試験本体で検査する。通知できた場合だけ解放を待つ。
+            if self.0.send(()).is_ok() {
+                let _ = self.1.recv();
+            }
         }
     }
     thread_local! {
@@ -9826,6 +9849,7 @@ mod scan_contract_tests {
 
     #[test]
     fn product_stop_tune_recovers_after_deadline_without_second_client_request() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use crate::object_method_use_case::ObjectMethodUseCase;
         use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
         let frontend_id = 1_000_013;
@@ -9837,7 +9861,7 @@ mod scan_contract_tests {
                     id: FrontendRuntimeId(frontend_id),
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
-                    path: "/dev/null".into(),
+                    path: dvb_adapter.frontend_path(),
                     lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
@@ -10077,6 +10101,7 @@ mod scan_contract_tests {
 
     #[test]
     fn frontend_close_keeps_demux_relation_until_worker_exit() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = 1_000_003;
         let mut capability = crate::CapabilitySnapshot::product_default();
         capability.worker_io_deadline_ms = 20;
@@ -10091,7 +10116,7 @@ mod scan_contract_tests {
                     id: FrontendRuntimeId(frontend_id),
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
-                    path: "/dev/null".into(),
+                    path: dvb_adapter.frontend_path(),
                     lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
@@ -10315,6 +10340,7 @@ mod scan_contract_tests {
 
     #[test]
     fn frontend_close_deadline_preserves_pending_worker_and_demux_binding() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = 1_000_006;
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let (demux_id, started_rx, cancel_seen_rx, release_tx) = {
@@ -10324,7 +10350,7 @@ mod scan_contract_tests {
                     id: FrontendRuntimeId(frontend_id),
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
-                    path: "/dev/null".into(),
+                    path: dvb_adapter.frontend_path(),
                     lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
@@ -10473,6 +10499,7 @@ mod scan_contract_tests {
 
     #[test]
     fn frontend_close_waits_beyond_individual_io_deadline_for_worker_exit() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = 1_000_004;
         let mut capability = crate::CapabilitySnapshot::product_default();
         capability.worker_io_deadline_ms = 1;
@@ -10487,7 +10514,7 @@ mod scan_contract_tests {
                     id: FrontendRuntimeId(frontend_id),
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
-                    path: "/dev/null".into(),
+                    path: dvb_adapter.frontend_path(),
                     lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
@@ -11192,13 +11219,71 @@ mod scan_contract_tests {
     }
 
     #[test]
+    fn panic_after_worker_body_records_actual_final_terminal_once() {
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for body_failure in [false, true] {
+                let service = TunerServiceRuntime::new();
+                let mut registry = frontend_worker_registry_with_diagnostics(
+                    service.frontend_worker_cleanup_diagnostic_sink(),
+                );
+                let original = HalError::Unsupported("既存worker本体失敗");
+                let result = if body_failure {
+                    Err(original.clone())
+                } else {
+                    Ok(())
+                };
+                let (entered_tx, entered_rx) = mpsc::channel();
+                start_registry_worker_terminal_fixture(
+                    &mut registry,
+                    16,
+                    kind,
+                    12,
+                    move |_| FrontendWorkerCompletion::new(result, Ok(())),
+                    move |_| {
+                        entered_tx.send(()).unwrap();
+                        panic!("実worker終端受付のpanicを注入");
+                    },
+                )
+                .unwrap();
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                let outcome = registry
+                    .request_stop_for_join(16, kind, FrontendWorkerCancelReason::StopRequested)
+                    .complete();
+                assert!(matches!(
+                    outcome,
+                    FrontendWorkerStopOutcome::Completed {
+                        exit: maleicacid_tuner_hal2_control_core::WorkerExit::PanicOrJoinFailure,
+                        result: Err(_),
+                        cleanup_result: Err(_),
+                        ..
+                    }
+                ));
+                assert!(registry.has_cleanup_obligations());
+                // 本体が失敗していても終端受付がpanicした実終端分類はJoinであり、一度だけ記録する。
+                let snapshot = service.frontend_worker_cleanup_diagnostics().unwrap();
+                assert_eq!(snapshot.records().len(), 1);
+                assert!(matches!(
+                    &snapshot.records()[0].report().outcomes()[0],
+                    FrontendWorkerCleanupStepOutcome::WorkerTerminal {
+                        category: WorkerFailureCategory::Join,
+                        result: Err(_),
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn pending_terminal_failure_reaches_existing_diagnostic_snapshot() {
         let service = TunerServiceRuntime::new();
         let error = HalError::WorkerLockPoisoned {
             owner: "frontend",
             lock: maleicacid_tuner_hal2_common::WorkerLockKind::Result,
         };
-        let mut registry = maleicacid_tuner_hal2_device::FrontendWorkerRegistry::default();
+        let mut registry = frontend_worker_registry_with_diagnostics(
+            service.frontend_worker_cleanup_diagnostic_sink(),
+        );
         let worker_error = error.clone();
         start_registry_worker_fixture(&mut registry, 16, FrontendWorkerKind::Tune, 12, move |_| {
             Err(worker_error)
@@ -11214,8 +11299,11 @@ mod scan_contract_tests {
         assert!(
             matches!(&outcome, FrontendWorkerStopOutcome::Completed {generation:12,result:Err(recorded),..} if recorded==&error)
         );
-        record_reaped_frontend_operation_failure(&service, &mut outcome).unwrap();
-        let mut repeated = registry
+        // 公開回収票には診断証跡を含めない。操作結果を書き換えても発行前の診断は保たれる。
+        if let FrontendWorkerStopOutcome::Completed { result, .. } = &mut outcome {
+            *result = Ok(());
+        }
+        let repeated = registry
             .request_stop_for_join(
                 16,
                 FrontendWorkerKind::Tune,
@@ -11232,8 +11320,6 @@ mod scan_contract_tests {
                 ..
             }
         ));
-        record_reaped_frontend_operation_failure(&service, &mut repeated).unwrap();
-        record_reaped_frontend_operation_failure(&service, &mut outcome).unwrap();
         let snapshot = service.frontend_worker_cleanup_diagnostics().unwrap();
         assert_eq!(snapshot.records().len(), 1);
         assert_eq!(snapshot.dropped_count(), 0);
@@ -14111,6 +14197,7 @@ mod scan_contract_tests {
 
     #[test]
     fn replacement_failure_records_delayed_backend_submit_terminal() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use maleicacid_tuner_hal2_device::{BackendTuneStep, FrontendWorkerRegistry};
 
         let frontend_id = 1_000_015;
@@ -14122,7 +14209,7 @@ mod scan_contract_tests {
                     id: FrontendRuntimeId(frontend_id),
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
-                    path: "/dev/null".into(),
+                    path: dvb_adapter.frontend_path(),
                     lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
@@ -14280,7 +14367,7 @@ mod scan_contract_tests {
 
     #[test]
     fn reaper_accepts_completed_ticket_while_second_worker_is_blocked() {
-        use maleicacid_tuner_hal2_device::FrontendWorkerRegistry;
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = 1_000_014;
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let generation = {
@@ -14290,7 +14377,7 @@ mod scan_contract_tests {
                     id: FrontendRuntimeId(frontend_id),
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
-                    path: "/dev/null".into(),
+                    path: dvb_adapter.frontend_path(),
                     lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
@@ -14317,7 +14404,12 @@ mod scan_contract_tests {
                 .unwrap()
                 .generation
         };
-        let mut registry = FrontendWorkerRegistry::default();
+        let mut registry = frontend_worker_registry_with_diagnostics(
+            runtime
+                .lock()
+                .unwrap()
+                .frontend_worker_cleanup_diagnostic_sink(),
+        );
         let (tune_started_tx, tune_started_rx) = mpsc::channel();
         start_registry_worker_fixture(
             &mut registry,
@@ -14442,8 +14534,7 @@ mod scan_contract_tests {
 
     #[test]
     fn synchronous_frontend_close_rechecks_later_finished_scan_at_deadline() {
-        use maleicacid_tuner_hal2_device::FrontendWorkerRegistry;
-
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = 1_000_018;
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let generation = {
@@ -14453,7 +14544,7 @@ mod scan_contract_tests {
                     id: FrontendRuntimeId(frontend_id),
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
-                    path: "/dev/null".into(),
+                    path: dvb_adapter.frontend_path(),
                     lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
@@ -14480,7 +14571,12 @@ mod scan_contract_tests {
                 .unwrap()
                 .generation
         };
-        let mut registry = FrontendWorkerRegistry::default();
+        let mut registry = frontend_worker_registry_with_diagnostics(
+            runtime
+                .lock()
+                .unwrap()
+                .frontend_worker_cleanup_diagnostic_sink(),
+        );
         let (tune_started_tx, tune_started_rx) = mpsc::channel();
         let (tune_release_tx, tune_release_rx) = mpsc::channel();
         start_registry_worker_fixture(
@@ -14587,8 +14683,7 @@ mod scan_contract_tests {
 
     #[test]
     fn later_worker_completion_during_first_wait_is_accepted_at_first_deadline() {
-        use maleicacid_tuner_hal2_device::FrontendWorkerRegistry;
-
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = 1_000_017;
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let generation = {
@@ -14598,7 +14693,7 @@ mod scan_contract_tests {
                     id: FrontendRuntimeId(frontend_id),
                     backend: FrontendBackendKind::LinuxDvb,
                     system: FrontendSystem::IsdbT,
-                    path: "/dev/null".into(),
+                    path: dvb_adapter.frontend_path(),
                     lnb_physical_key: None,
                     lnb_profile: None,
                     satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
@@ -14625,7 +14720,12 @@ mod scan_contract_tests {
                 .unwrap()
                 .generation
         };
-        let mut registry = FrontendWorkerRegistry::default();
+        let mut registry = frontend_worker_registry_with_diagnostics(
+            runtime
+                .lock()
+                .unwrap()
+                .frontend_worker_cleanup_diagnostic_sink(),
+        );
         let (scan_started_tx, scan_started_rx) = mpsc::channel();
         let (scan_release_tx, scan_release_rx) = mpsc::channel();
         start_registry_worker_fixture(

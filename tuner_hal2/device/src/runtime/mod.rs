@@ -26,7 +26,7 @@ pub use frontend_runtime::{
 };
 pub use frontend_worker::{
     FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerContext,
-    FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStartError,
+    FrontendWorkerDiagnostic, FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStartError,
     FrontendWorkerStopOutcome, FrontendWorkerStopPoll, FrontendWorkerStopTicket,
     FrontendWorkerSubmitWait, FrontendWorkerTerminal,
 };

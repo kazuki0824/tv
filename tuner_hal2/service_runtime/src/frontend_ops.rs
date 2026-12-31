@@ -65,24 +65,17 @@ pub(crate) enum FrontendOperationEventAcceptance {
     DiscardedStale,
 }
 
-// 終端診断は実際の完了受付・回収結果からだけ確定する。読取り用の結果は権限を持たない。
-enum FrontendWorkerDiagnosticSource<'a, 'worker> {
-    Worker(&'a mut FrontendWorkerTerminal<'worker>),
-    Stop(&'a mut FrontendWorkerStopOutcome),
-    #[cfg(test)]
-    Test,
-}
-
-pub(crate) struct FrontendWorkerTerminalEvent<'a, 'worker> {
+pub(crate) struct FrontendWorkerTerminalEvent {
     frontend_id: i32,
     owner_generation: u64,
     worker_kind: FrontendWorkerKind,
     terminal_result: WorkerTerminalResult<()>,
     cleanup_succeeded: bool,
-    diagnostic_source: FrontendWorkerDiagnosticSource<'a, 'worker>,
+    // 実workerの操作診断は発行元が所有する。停止要求などの擬似終端はここで記録する。
+    worker_diagnostic_owned: bool,
 }
 
-impl<'a, 'worker> FrontendWorkerTerminalEvent<'a, 'worker> {
+impl FrontendWorkerTerminalEvent {
     #[cfg(test)]
     pub(crate) fn new(
         frontend_id: i32,
@@ -97,11 +90,11 @@ impl<'a, 'worker> FrontendWorkerTerminalEvent<'a, 'worker> {
             worker_kind,
             terminal_result,
             cleanup_succeeded,
-            diagnostic_source: FrontendWorkerDiagnosticSource::Test,
+            worker_diagnostic_owned: false,
         }
     }
 
-    fn from_worker_completion(terminal: &'a mut FrontendWorkerTerminal<'worker>) -> Self {
+    fn from_worker_completion(terminal: &FrontendWorkerTerminal<'_>) -> Self {
         let ctx = terminal.context();
         let completion = terminal.completion();
         Self {
@@ -114,43 +107,29 @@ impl<'a, 'worker> FrontendWorkerTerminalEvent<'a, 'worker> {
                 Err(error) => WorkerTerminalResult::RuntimeFailure(error.clone()),
             },
             cleanup_succeeded: completion.cleanup_result.is_ok(),
-            diagnostic_source: FrontendWorkerDiagnosticSource::Worker(terminal),
+            worker_diagnostic_owned: true,
         }
     }
 
     pub(crate) fn record_terminal_failure(
-        &mut self,
+        &self,
         runtime: &TunerServiceRuntime,
         failure: Option<&(WorkerFailureCategory, HalError)>,
     ) -> Result<(), HalError> {
-        // 正常終端では診断を記録しない。後段の取消理由取得で初めて失敗した場合は
-        // 同じ票を使って回収時に記録する。
+        if self.worker_diagnostic_owned {
+            return Ok(());
+        }
         let Some((category, error)) = failure else {
             return Ok(());
         };
-        let frontend_id = self.frontend_id;
-        let owner_generation = self.owner_generation;
-        let worker_kind = self.worker_kind;
-        let record = || {
-            record_frontend_worker_terminal_failure(
-                runtime,
-                frontend_id,
-                worker_kind,
-                owner_generation,
-                *category,
-                error.clone(),
-            )
-        };
-        match &mut self.diagnostic_source {
-            FrontendWorkerDiagnosticSource::Worker(terminal) => {
-                terminal.record_terminal_diagnostic_once(record)
-            }
-            FrontendWorkerDiagnosticSource::Stop(outcome) => {
-                outcome.record_terminal_diagnostic_once(record)
-            }
-            #[cfg(test)]
-            FrontendWorkerDiagnosticSource::Test => record(),
-        }
+        record_frontend_worker_terminal_failure(
+            &runtime.frontend_worker_cleanup_diagnostic_sink(),
+            self.frontend_id,
+            self.worker_kind,
+            self.owner_generation,
+            *category,
+            error.clone(),
+        )
     }
 
     pub(crate) const fn frontend_id(&self) -> i32 {
@@ -173,7 +152,7 @@ impl<'a, 'worker> FrontendWorkerTerminalEvent<'a, 'worker> {
         &self.terminal_result
     }
 
-    pub(crate) fn from_stop_outcome(outcome: &'a mut FrontendWorkerStopOutcome) -> Option<Self> {
+    pub(crate) fn from_stop_outcome(outcome: &FrontendWorkerStopOutcome) -> Option<Self> {
         match outcome {
             FrontendWorkerStopOutcome::NotRunning => None,
             FrontendWorkerStopOutcome::BackendSubmitFailed {
@@ -190,7 +169,7 @@ impl<'a, 'worker> FrontendWorkerTerminalEvent<'a, 'worker> {
                     Err(error) => WorkerTerminalResult::RuntimeFailure(error),
                 },
                 cleanup_succeeded: failure.cleanup_result().is_ok(),
-                diagnostic_source: FrontendWorkerDiagnosticSource::Stop(outcome),
+                worker_diagnostic_owned: false,
             }),
             FrontendWorkerStopOutcome::StopRequestFailed {
                 frontend_id,
@@ -204,7 +183,7 @@ impl<'a, 'worker> FrontendWorkerTerminalEvent<'a, 'worker> {
                 worker_kind: *kind,
                 terminal_result: WorkerTerminalResult::RuntimeFailure(error.clone()),
                 cleanup_succeeded: false,
-                diagnostic_source: FrontendWorkerDiagnosticSource::Stop(outcome),
+                worker_diagnostic_owned: false,
             }),
             FrontendWorkerStopOutcome::Completed {
                 frontend_id,
@@ -225,7 +204,7 @@ impl<'a, 'worker> FrontendWorkerTerminalEvent<'a, 'worker> {
                     (_, Ok(())) => WorkerTerminalResult::Normal(()),
                 },
                 cleanup_succeeded: cleanup_result.is_ok(),
-                diagnostic_source: FrontendWorkerDiagnosticSource::Stop(outcome),
+                worker_diagnostic_owned: true,
             }),
         }
     }
@@ -572,7 +551,7 @@ impl FrontendTuneScanTxn {
     #[cfg(test)]
     pub(crate) fn accept_worker_terminal(
         runtime: &SharedFrontendRuntime,
-        event: FrontendWorkerTerminalEvent<'_, '_>,
+        event: FrontendWorkerTerminalEvent,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
         // 実workerを生成しない既存の操作状態fixture専用。製品の終端受付からは到達しない。
         let frontend_id = FrontendRuntimeId(event.frontend_id());
@@ -636,7 +615,7 @@ impl FrontendTuneScanTxn {
 
     fn accept_worker_terminal_locked(
         guard: &mut TunerServiceRuntime,
-        event: FrontendWorkerTerminalEvent<'_, '_>,
+        event: FrontendWorkerTerminalEvent,
     ) -> Result<
         (
             FrontendWorkerTerminalEventAcceptance,
@@ -1623,16 +1602,15 @@ mod terminal_tests {
             ),
         ];
         for (exit, result, terminal) in cases {
-            let mut outcome = FrontendWorkerStopOutcome::Completed {
+            let outcome = FrontendWorkerStopOutcome::Completed {
                 frontend_id: 1,
                 kind: FrontendWorkerKind::Tune,
                 generation: 7,
                 exit,
                 cleanup_result: result.clone(),
                 result,
-                terminal_diagnostic_receipt: Default::default(),
             };
-            let event = FrontendWorkerTerminalEvent::from_stop_outcome(&mut outcome).unwrap();
+            let event = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome).unwrap();
             assert_eq!(event.frontend_id(), 1);
             assert_eq!(event.owner_generation(), 7);
             assert_eq!(event.terminal_result(), &terminal);
@@ -2456,7 +2434,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             FrontendWorkerTerminalEventAcceptance::DiscardedStale
                         );
                         assert_unchanged();
-                        let mut outcome = ticket.complete();
+                        let outcome = ticket.complete();
                         assert!(
                             matches!(&outcome, FrontendWorkerStopOutcome::Completed {
                             frontend_id, kind: completed_kind, generation: completed_generation,
@@ -2467,7 +2445,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             "{outcome:?}"
                         );
                         let event =
-                            FrontendWorkerTerminalEvent::from_stop_outcome(&mut outcome).unwrap();
+                            FrontendWorkerTerminalEvent::from_stop_outcome(&outcome).unwrap();
                         assert_eq!(
                             FrontendWorkerTerminationUseCase::accept_worker_terminal(
                                 &mut target.lock().unwrap(),
@@ -3424,8 +3402,11 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
         struct Teardown(mpsc::Sender<()>, mpsc::Receiver<()>);
         impl Drop for Teardown {
             fn drop(&mut self) {
-                self.0.send(()).unwrap();
-                self.1.recv().unwrap();
+                // 試験の失敗・期限切れで観測側が消滅しても、TLS破棄中にpanicしない。
+                // 同期の成立は試験本体で検査する。通知できた場合だけ解放を待つ。
+                if self.0.send(()).is_ok() {
+                    let _ = self.1.recv();
+                }
             }
         }
         thread_local! {

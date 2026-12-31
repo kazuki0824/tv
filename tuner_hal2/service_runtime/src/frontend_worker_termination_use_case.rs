@@ -20,7 +20,7 @@ pub struct FrontendWorkerTerminationUseCase;
 impl FrontendWorkerTerminationUseCase {
     pub(crate) fn accept_worker_terminal(
         runtime: &mut TunerServiceRuntime,
-        mut event: FrontendWorkerTerminalEvent<'_, '_>,
+        event: FrontendWorkerTerminalEvent,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
         let snapshot = runtime
             .query()

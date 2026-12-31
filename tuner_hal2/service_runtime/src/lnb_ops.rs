@@ -130,6 +130,12 @@ fn lock_shared_lnb_runtime(
     )
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static LNB_VOLTAGE_PREVALIDATED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        std::cell::RefCell::new(None);
+}
+
 pub fn apply_lnb_voltage_object_use_case(
     runtime: SharedLnbRuntime,
     object_id: AidlObjectId,
@@ -155,6 +161,12 @@ pub fn apply_lnb_voltage_object_use_case(
             .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
         (lnb_id, authority)
     };
+    #[cfg(test)]
+    LNB_VOLTAGE_PREVALIDATED.with(|slot| {
+        if let Some(sender) = slot.borrow_mut().take() {
+            sender.send(()).unwrap();
+        }
+    });
     authority.execute(|permit| {
         let prepared = {
             let mut guard = lock_shared_lnb_runtime(&runtime)?;
@@ -928,8 +940,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     #[test]
     fn supported_lnb_voltage_waits_and_revalidates_after_peer_gate() {
         use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
+        use crate::{LnbBackendFailureClass, RuntimeObjectLifecycle, StartupDiagnosticRecord};
+        use maleicacid_tuner_hal2_common::HalInvalidStateKind;
         use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, AidlObjectKind};
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason};
+        use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
 
@@ -937,84 +952,142 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             LnbRegistryProfile::EarthPt1FixedLnb,
             LnbRegistryProfile::Px4Device15VOnly,
         ] {
-            let mut service = distinct_nodes_on_shared_rail(profile);
-            let id = LnbRuntimeId(10001);
-            let peer = LnbRuntimeId(10002);
-            let object = crate::tests::open_lnb(&mut service, id.0);
-            let object_id = object.object_id();
-            let generation = object.generation();
-            let authority = service.registry().lnb_physical_io_authority(peer).unwrap();
-            let runtime = Arc::new(Mutex::new(service));
-            let request = LnbVoltageRequest::Voltage15V;
-            let (started, entering) = mpsc::channel();
-            let (done, completed) = mpsc::channel();
-            std::thread::scope(|scope| {
-                let worker = authority
-                    .execute(|_| {
-                        let check_runtime = Arc::clone(&runtime);
-                        let worker = scope.spawn(move || {
-                            let result = ObjectMethodUseCase::execute_shared_after_live(
-                                &check_runtime,
-                                object_id,
-                                generation,
-                                AidlObjectKind::Lnb,
-                                || {
-                                    Ok::<_, HalError>((
-                                        AidlMethodCall::LnbSetVoltage(request),
-                                        request,
-                                    ))
-                                },
-                                |runtime, dispatch, request| {
-                                    started.send(()).unwrap();
-                                    crate::lnb_ops::apply_lnb_voltage_object_use_case(
-                                        runtime, object_id, generation, request, dispatch,
+            for (close_public, close_physical) in [(false, false), (true, false), (false, true)] {
+                let mut service = distinct_nodes_on_shared_rail(profile);
+                let id = LnbRuntimeId(10001);
+                let peer = LnbRuntimeId(10002);
+                let object = crate::tests::open_lnb(&mut service, id.0);
+                let object_id = object.object_id();
+                let generation = object.generation();
+                let authority = service.registry().lnb_physical_io_authority(peer).unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let request = LnbVoltageRequest::Voltage15V;
+                let (prevalidated, entering) = mpsc::channel();
+                let (done, completed) = mpsc::channel();
+                std::thread::scope(|scope| {
+                    let (worker, early, physical_generation) = authority
+                        .execute(|_| {
+                            let check_runtime = Arc::clone(&runtime);
+                            let worker = scope.spawn(move || {
+                                super::LNB_VOLTAGE_PREVALIDATED.with(|slot| {
+                                    *slot.borrow_mut() = Some(prevalidated);
+                                });
+                                let result = ObjectMethodUseCase::execute_shared_after_live(
+                                    &check_runtime,
+                                    object_id,
+                                    generation,
+                                    AidlObjectKind::Lnb,
+                                    || {
+                                        Ok::<_, HalError>((
+                                            AidlMethodCall::LnbSetVoltage(request),
+                                            request,
+                                        ))
+                                    },
+                                    |runtime, dispatch, request| {
+                                        crate::lnb_ops::apply_lnb_voltage_object_use_case(
+                                            runtime, object_id, generation, request, dispatch,
+                                        )
+                                    },
+                                );
+                                done.send(result).unwrap();
+                            });
+                            entering.recv_timeout(Duration::from_secs(2)).unwrap();
+                            let early = completed.recv_timeout(Duration::from_millis(100));
+                            let mut service = runtime.lock().unwrap();
+                            let initial_generation =
+                                service.registry().lnb_runtime(id).unwrap().generation();
+                            if close_public {
+                                // 事前検証通過後に公開寿命だけを閉鎖開始し、機器側はOpenに保つ。
+                                let _close = service
+                                    .begin_close_cascade_with_owned_lnbs(
+                                        object_id,
+                                        generation,
+                                        CleanupStep::ReleaseBackend,
                                     )
-                                },
-                            );
-                            done.send(result).unwrap();
-                        });
-                        entering.recv_timeout(Duration::from_secs(2)).unwrap();
-                        let early = completed.recv_timeout(Duration::from_millis(100));
-                        let mut service = runtime.lock().unwrap();
-                        // 同じレールのI/O権限を保持している間に対象endpointの物理closeを確定する。
-                        // gate解放後の実適用は旧の公開寿命を使ってはならない。
-                        let close = service
-                            .lnb_mutation_context()
-                            .prepare_lnb_lifecycle_close(id, LnbLifecycleReason::PublicClose)
-                            .unwrap();
-                        service
-                            .lnb_mutation_context()
-                            .finish_lnb_lifecycle_close(
-                                close.complete_for_test(LnbBackendApplyOutcome::Applied),
-                            )
-                            .unwrap();
-                        Ok((
-                            worker,
-                            early,
-                            service.registry().lnb_runtime(id).unwrap().generation(),
-                        ))
-                    })
-                    .unwrap();
-                let result = if let Ok(result) = worker.1 {
-                    // 不正にgateを迂回した場合もロックを解放してからスレッドを回収する。
-                    worker.0.join().unwrap();
-                    panic!("対応電圧はgate解放前に返ってはいけない: {result:?}");
-                } else {
-                    worker.0.join().unwrap();
-                    completed.recv_timeout(Duration::from_secs(2)).unwrap()
-                };
-                assert!(matches!(
-                    result,
-                    Err(ObjectMethodUseCaseBuildError::Runtime(
-                        HalError::InvalidState { .. }
-                    ))
-                ));
-                let service = runtime.lock().unwrap();
-                let lnb = service.registry().lnb_runtime(id).unwrap();
-                assert_eq!(lnb.state(), LnbRuntimeState::Closed);
-                assert_eq!(lnb.generation(), worker.2);
-                assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
-            });
+                                    .unwrap();
+                                assert!(matches!(
+                                    service.object_table().entry(object_id).unwrap().lifecycle,
+                                    RuntimeObjectLifecycle::Closing { .. }
+                                ));
+                            } else if close_physical {
+                                // 公開側はLiveのまま、従来の機器側寿命の再検証も確認する。
+                                let close = service
+                                    .lnb_mutation_context()
+                                    .prepare_lnb_lifecycle_close(
+                                        id,
+                                        LnbLifecycleReason::PublicClose,
+                                    )
+                                    .unwrap();
+                                service
+                                    .lnb_mutation_context()
+                                    .finish_lnb_lifecycle_close(
+                                        close.complete_for_test(LnbBackendApplyOutcome::Applied),
+                                    )
+                                    .unwrap();
+                                assert_eq!(
+                                    service.object_table().entry(object_id).unwrap().lifecycle,
+                                    RuntimeObjectLifecycle::Live
+                                );
+                            }
+                            let lnb = service.registry().lnb_runtime(id).unwrap();
+                            let expected_state = if close_physical {
+                                LnbRuntimeState::Closed
+                            } else {
+                                LnbRuntimeState::Open
+                            };
+                            assert_eq!(lnb.state(), expected_state);
+                            assert_eq!(lnb.generation(), initial_generation);
+                            assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
+                            assert!(lnb.last_failure().is_none());
+                            Ok((worker, early, lnb.generation()))
+                        })
+                        .unwrap();
+                    worker.join().unwrap();
+                    assert_eq!(early.unwrap_err(), mpsc::RecvTimeoutError::Timeout);
+                    let result = completed.recv_timeout(Duration::from_secs(2)).unwrap();
+                    let service = runtime.lock().unwrap();
+                    let lnb = service.registry().lnb_runtime(id).unwrap();
+                    if close_public || close_physical {
+                        assert!(matches!(
+                            result,
+                            Err(ObjectMethodUseCaseBuildError::Runtime(
+                                HalError::InvalidState {
+                                    kind: HalInvalidStateKind::InvalidLifecycle,
+                                    ..
+                                }
+                            ))
+                        ));
+                        assert_eq!(
+                            lnb.state(),
+                            if close_physical {
+                                LnbRuntimeState::Closed
+                            } else {
+                                LnbRuntimeState::Open
+                            },
+                        );
+                        assert_eq!(lnb.generation(), physical_generation);
+                        assert!(lnb.last_failure().is_none());
+                        assert!(service.diagnostics().is_empty());
+                    } else {
+                        // 模擬機器では電圧ioctlが実際に失敗するため、I/O到達を型付き失敗で確認する。
+                        assert!(matches!(
+                            result,
+                            Err(ObjectMethodUseCaseBuildError::Runtime(
+                                HalError::Internal { .. }
+                            ))
+                        ));
+                        assert_eq!(lnb.state(), LnbRuntimeState::Quarantined);
+                        assert!(service.diagnostics().iter().any(|diagnostic| matches!(
+                            diagnostic,
+                            StartupDiagnosticRecord::LnbBackendFailure { record }
+                                if record.lnb_id == id.0
+                                    && record.class == LnbBackendFailureClass::Indeterminate
+                        )));
+                    }
+                    assert_eq!(lnb.registry_state(), LnbElectricalState::safe());
+                    assert_eq!(lnb.public_voltage_demand(), None);
+                });
+            }
         }
     }
 
@@ -2937,18 +3010,17 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         service
     }
 
-    #[cfg(feature = "test-px4-session")]
     fn distinct_nodes_on_shared_rail_with_readers(
         profile: LnbRegistryProfile,
     ) -> (
         TunerServiceRuntime,
-        Option<[maleicacid_tuner_hal2_device::dvb::DvbTestAdapter; 3]>,
+        Option<[crate::dvb_test_adapter::DvbTestAdapter; 3]>,
     ) {
         if profile != LnbRegistryProfile::EarthPt1FixedLnb {
             return (distinct_nodes_on_shared_rail(profile), None);
         }
         let adapters = ["/dev/null", "/dev/zero", "/dev/full"]
-            .map(maleicacid_tuner_hal2_device::dvb::DvbTestAdapter::new);
+            .map(crate::dvb_test_adapter::DvbTestAdapter::new);
         let paths = adapters.each_ref().map(|adapter| adapter.frontend_path());
         let service = distinct_nodes_on_shared_rail_at(
             profile,
@@ -2976,10 +3048,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         ] {
             // 未受付、回収失敗、回収成功の正規終端受付を比較する。別レールでは未回収も無関係。
             for (peer, cleanup) in [(2, None), (2, Some(false)), (2, Some(true)), (3, None)] {
-                #[cfg(feature = "test-px4-session")]
                 let (mut service, _adapters) = distinct_nodes_on_shared_rail_with_readers(profile);
-                #[cfg(not(feature = "test-px4-session"))]
-                let mut service = distinct_nodes_on_shared_rail(profile);
                 let a = LnbRuntimeId(10001);
                 let b = LnbRuntimeId(10000 + peer);
                 let frontend = FrontendRuntimeId(peer);
@@ -3577,7 +3646,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         crate::frontend_ops::SharedFrontendRuntime,
         maleicacid_tuner_hal2_device::FrontendControlFd,
         Box<dyn std::io::Read + Send>,
-        Option<[maleicacid_tuner_hal2_device::dvb::DvbTestAdapter; 3]>,
+        Option<[crate::dvb_test_adapter::DvbTestAdapter; 3]>,
     ) {
         use crate::frontend_ops::FrontendTuneScanTxn;
         use std::sync::{Arc, Mutex};

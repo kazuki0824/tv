@@ -2076,6 +2076,11 @@ impl TunerServiceRuntime {
     }
 
     fn from_capability_snapshot(capability_snapshot: CapabilitySnapshot) -> Self {
+        let frontend_worker_cleanup_diagnostics = SharedFrontendWorkerCleanupDiagnostics::default();
+        let frontend_workers =
+            crate::frontend_worker_txn::frontend_worker_registry_with_diagnostics(
+                frontend_worker_cleanup_diagnostics.clone(),
+            );
         Self {
             state: ServiceState::Booting,
             failure_state: ServiceFailureState {
@@ -2101,14 +2106,14 @@ impl TunerServiceRuntime {
             packet_pipeline_diagnostics: BoundedDiagnosticStore::default(),
             packet_delivery_failure_totals: Default::default(),
             object_cleanup_diagnostics: SharedObjectCleanupDiagnostics::default(),
-            frontend_worker_cleanup_diagnostics: SharedFrontendWorkerCleanupDiagnostics::default(),
+            frontend_worker_cleanup_diagnostics,
             next_demux_transaction_diagnostic_id: 1,
             demux_transaction_diagnostic_id_saturation_reported: false,
             callback_artifact_runtime_split_diagnostics:
                 SharedCallbackArtifactRuntimeSplitDiagnostics::default(),
             filter_event_dispatcher: None,
             callback_registry: RuntimeCallbackRegistry::default(),
-            frontend_workers: FrontendWorkerRegistry::default(),
+            frontend_workers,
             playback_consume_txns: BTreeMap::new(),
             frontend_worker_reaper: None,
             frontend_current_max: BTreeMap::new(),
@@ -3734,7 +3739,10 @@ impl TunerServiceRuntime {
         }
         let diagnostic_clear_result = diagnostic_clear_failures.into_result();
         self.callback_registry = RuntimeCallbackRegistry::default();
-        self.frontend_workers = FrontendWorkerRegistry::default();
+        self.frontend_workers =
+            crate::frontend_worker_txn::frontend_worker_registry_with_diagnostics(
+                self.frontend_worker_cleanup_diagnostics.clone(),
+            );
         self.frontend_current_max.clear();
         self.next_aidl_generation = 0;
         self.next_aidl_object_id = 0;
