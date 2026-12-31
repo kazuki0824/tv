@@ -194,13 +194,8 @@ impl FrontendControlFd {
 
     /// 同一control FDの給電用参照の有無だけを返す。電圧の確定値は管理しない。
     pub fn has_retained_power(&self) -> Result<bool, HalError> {
-        let state = self.lock()?;
-        Ok(state.retained_power.as_ref().is_some_and(|retained| {
-            state
-                .file
-                .upgrade()
-                .is_some_and(|file| Arc::ptr_eq(&file, retained))
-        }))
+        // retained_powerの強参照がある間、open()は同じfileを返し続ける。
+        Ok(self.lock()?.retained_power.is_some())
     }
 
     fn apply_voltage(

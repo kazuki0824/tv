@@ -114,7 +114,7 @@ METHOD_PROBE = r"""
 mod issuer_privacy_probe {
     use crate::object_close_txn::{
         ObjectCleanupExecutionFence, ObjectArtifactCleanupCommand, ObjectArtifactCleanupKind,
-        ObjectCloseArtifactCleanupCommand, ObjectRuntimeCleanupCommand, ObjectRuntimeCleanupKind,
+        ObjectRuntimeCleanupCommand, ObjectRuntimeCleanupKind,
     };
     use crate::RuntimeObjectEntry;
     use crate::object_domain_cleanup::{ObjectDomainCleanupCommand, ObjectDomainCleanupKind};
@@ -188,16 +188,16 @@ mod issuer_privacy_probe {
         );
     }
 
-    fn forbidden_artifact_cleanup(fence: ObjectCleanupExecutionFence, entry: &RuntimeObjectEntry) {
-        let _ = ObjectArtifactCleanupCommand::new(
-            ObjectArtifactCleanupKind::OwnerCallbackRegistration, entry, CleanupStep::StopWorker, fence,
-        );
+    fn forbidden_artifact_cleanup(fence: ObjectCleanupExecutionFence) {
+        // targetの値が存在してもpeer moduleには実行票の発行を許可しない。
+        fn unavailable<T>() -> T { loop {} }
+        let _ = ObjectArtifactCleanupCommand::new(unavailable(), fence);
     }
 
-    fn forbidden_close_artifact_cleanup(
-        fence: ObjectCleanupExecutionFence, command: ObjectCloseArtifactCleanupCommand,
-    ) {
-        let _ = ObjectArtifactCleanupCommand::from_close(command, fence);
+    fn forbidden_artifact_target(entry: &RuntimeObjectEntry) {
+        let _ = crate::object_close_txn::ObjectArtifactCleanupTarget::new(
+            ObjectArtifactCleanupKind::OwnerCallbackRegistration, entry,
+        );
     }
 }
 """
@@ -243,7 +243,7 @@ mod issuer_access_privacy_probe {
     }
 
     fn forbidden_artifact_cleanup_command_write(mut command: ObjectArtifactCleanupCommand) {
-        command.generation = AidlObjectGeneration(2);
+        command.target.generation = AidlObjectGeneration(2);
     }
 
     fn forbidden_runtime_cleanup_command_write(mut command: ObjectRuntimeCleanupCommand) {
@@ -327,7 +327,7 @@ def main():
         "CommittedScanContinuation": {"runtime", "frontend_id", "generation", "lease", "inherited_release"},
         "LockedScanReplacement": {"runtime", "guard"},
         "ReservedFixedPowerBegin": {"runtime", "reservation"},
-        "ObjectArtifactCleanupCommand": {"fence", "kind", "object_kind", "object_id", "generation", "step", "owner_callback_cleanup_command"},
+        "ObjectArtifactCleanupCommand": {"fence", "target"},
         "ObjectRuntimeCleanupCommand": {"fence", "kind", "entries"},
         "CloseCleanupAuthority": {"owner", "object_id", "generation", "key"},
         "ObjectCloseUseCasePlan": {"authority", "cascade_entries", "domain_cleanup_step", "artifact_cleanup_commands"},
@@ -355,7 +355,7 @@ def main():
             + result.stderr
         )
     result, errors = compile_probe(METHOD_PROBE)
-    expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "from_close", "new", "new", "new", "new", "register_verified_frontend", "register_verified_lnb", "reserved"]
+    expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "new", "new", "new", "register_verified_frontend", "register_verified_lnb", "reserved"]
     actual_methods = sorted(
         match.group(1) for error in errors
         if (error.get("code") or {}).get("code") == "E0624"
@@ -376,9 +376,15 @@ def main():
         and any("accept_worker_terminal_from_worker(runtime, event, terminal)" in line["text"]
                 for span in error["spans"] for line in span["text"])
     ]
+    private_target = [
+        error["message"] for error in errors
+        if (error.get("code") or {}).get("code") == "E0603"
+        and "ObjectArtifactCleanupTarget" in error["message"]
+    ]
     if (result.returncode == 0
+            or len(private_target) != 1
             or len(actual_terminal_mismatch) != 1
-            or len(errors) != len(expected_methods) + len(expected_raw_assignment) + 1
+            or len(errors) != len(expected_methods) + len(expected_raw_assignment) + 2
             or actual_methods != expected_methods
             or actual_raw_assignment != expected_raw_assignment):
         raise SystemExit(
@@ -388,7 +394,7 @@ def main():
         )
     result, errors = compile_probe(ACCESS_PROBE)
     expected_private_access = [
-        ("E0616", "field `generation` of struct `object_close_txn::ObjectArtifactCleanupCommand` is private"),
+        ("E0616", "field `target` of struct `object_close_txn::ObjectArtifactCleanupCommand` is private"),
         ("E0616", "field `entries` of struct `object_close_txn::ObjectRuntimeCleanupCommand` is private"),
         ("E0616", "field `generation` of struct `object_close_txn::CloseCleanupAuthority` is private"),
         ("E0616", "field `cascade_entries` of struct `object_close_txn::ObjectCloseUseCasePlan` is private"),

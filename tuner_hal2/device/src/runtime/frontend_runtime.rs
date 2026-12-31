@@ -211,7 +211,6 @@ pub struct FrontendRuntimeSnapshot {
 #[derive(Debug)]
 pub struct FrontendRuntime {
     frontend_id: i32,
-    backend_kind: FrontendBackendKind,
     frontend_control_fd: FrontendControlFd,
     state: FrontendRuntimeState,
     generation: u64,
@@ -244,7 +243,6 @@ impl FrontendRuntime {
     pub fn new_with_frontend_control_fd(frontend_id: i32, control_fd: FrontendControlFd) -> Self {
         Self {
             frontend_id,
-            backend_kind: control_fd.backend(),
             frontend_control_fd: control_fd,
             state: FrontendRuntimeState::Idle,
             generation: 0,
@@ -282,7 +280,7 @@ impl FrontendRuntime {
         self.frontend_id
     }
     pub fn backend_kind(&self) -> FrontendBackendKind {
-        self.backend_kind
+        self.frontend_control_fd.backend()
     }
     pub fn state(&self) -> FrontendRuntimeState {
         self.state
@@ -601,15 +599,15 @@ impl FrontendRuntime {
         primary_error: HalError,
         rollback_failure: Option<BackendTuneRollbackFailure>,
     ) -> Result<(), HalError> {
-        if generation != self.generation || backend != self.backend_kind {
+        if generation != self.generation || backend != self.backend_kind() {
             let failure = FrontendDiagnosticWriteFailure::BackendFailureTargetMismatch {
                 frontend_id: self.frontend_id,
                 requested_generation: generation,
                 runtime_generation: self.generation,
                 requested_backend: backend,
-                runtime_backend: self.backend_kind,
+                runtime_backend: self.backend_kind(),
             };
-            match self.backend_kind {
+            match self.backend_kind() {
                 FrontendBackendKind::Px4CharDevice => {
                     self.px4_backend_failure_diagnostic_record_failure_count = self
                         .px4_backend_failure_diagnostic_record_failure_count
@@ -651,7 +649,7 @@ impl FrontendRuntime {
         if failure.generation > self.generation {
             return self.record_backend_failure_diagnostic_context(
                 failure.generation,
-                self.backend_kind,
+                self.backend_kind(),
                 failure.step,
                 failure.error,
                 failure.rollback_failure,
@@ -661,7 +659,7 @@ impl FrontendRuntime {
         self.store_backend_failure_diagnostic(FrontendBackendFailureDiagnostic {
             frontend_id: self.frontend_id,
             generation: failure.generation,
-            backend: self.backend_kind,
+            backend: self.backend_kind(),
             step: failure.step,
             primary_error: failure.error,
             rollback_failure: failure.rollback_failure,

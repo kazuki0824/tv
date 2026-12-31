@@ -29,10 +29,6 @@ use maleicacid_tuner_hal2_common::{
     FrontendScanMode, FrontendScanRequest, FrontendSystem, FrontendTuneRequest, HalError,
     HalInternalKind, HalInvalidStateKind, LnbRuntimeId,
 };
-#[cfg(test)]
-use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
-#[cfg(test)]
-use maleicacid_tuner_hal2_device::FrontendRuntimeSnapshot;
 use maleicacid_tuner_hal2_device::{
     FrontendBackendSession, FrontendBackendSubmitFailure, FrontendBackendTunePlan,
     FrontendLivePumpJoinOutcome, FrontendLivePumpOwner, FrontendLivePumpPrepareFailure,
@@ -1141,9 +1137,6 @@ fn wait_for_replacement_on_reaper(
     }
 }
 
-#[cfg(test)]
-type DemuxRollbackTokenList = Vec<(crate::registry::DemuxRuntimeId, DemuxRuntimeRollbackToken)>;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrontendWorkerCleanupDiagnosticKind {
     WorkerTerminal,
@@ -1833,38 +1826,11 @@ struct PreparedFrontendConsumerSnapshot {
     demux_generations: BoundDemuxGenerationSnapshot,
 }
 
-#[cfg(test)]
-struct FrontendWorkerReplacementTicket {
-    object_id: AidlObjectId,
-    object_generation: AidlObjectGeneration,
-    frontend_id: i32,
-    kind: FrontendWorkerKind,
-    stopped_worker_generation: Option<u64>,
-    new_worker_generation: u64,
-    frontend_snapshot: FrontendRuntimeSnapshot,
-    demux_rollback_tokens: DemuxRollbackTokenList,
-    bound_demux_generations: BoundDemuxGenerationSnapshot,
-    stop_ticket: FrontendWorkerStopTicket,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FrontendWorkerReplacementRollbackContext {
     worker_kind: FrontendWorkerKind,
     stopped_worker_generation: Option<u64>,
     new_worker_generation: u64,
-}
-
-#[cfg(test)]
-struct FrontendWorkerStopObjectTicket {
-    object_id: AidlObjectId,
-    object_generation: AidlObjectGeneration,
-    frontend_id: i32,
-    kind: FrontendWorkerKind,
-    reason: FrontendWorkerCancelReason,
-    worker_generation: Option<u64>,
-    frontend_snapshot: FrontendRuntimeSnapshot,
-    bound_demux_generations: BoundDemuxGenerationSnapshot,
-    stop_ticket: FrontendWorkerStopTicket,
 }
 
 fn ensure_frontend_ticket_still_targets_object(
@@ -1894,18 +1860,6 @@ fn frontend_worker_stop_outcome_generation(outcome: &FrontendWorkerStopOutcome) 
     }
 }
 
-#[cfg(test)]
-fn bound_demux_generation_snapshot(
-    tokens: &DemuxRollbackTokenList,
-) -> BoundDemuxGenerationSnapshot {
-    let mut generations = tokens
-        .iter()
-        .map(|(demux_id, token)| (*demux_id, token.generation()))
-        .collect::<Vec<_>>();
-    generations.sort();
-    generations
-}
-
 fn current_bound_demux_generation_snapshot(
     guard: &TunerServiceRuntime,
     frontend_id: i32,
@@ -1928,286 +1882,6 @@ fn bound_demux_generations_are_fenced_at_or_after(
             None => true,
         }
     })
-}
-
-#[cfg(test)]
-fn ensure_frontend_join_snapshot_still_matches(
-    guard: &TunerServiceRuntime,
-    frontend_id: i32,
-    expected_frontend: &FrontendRuntimeSnapshot,
-    expected_demux_generations: &BoundDemuxGenerationSnapshot,
-) -> Result<(), HalError> {
-    let current_frontend = guard.query().frontend_runtime_snapshot(frontend_id)?;
-    if current_frontend.generation != expected_frontend.generation
-        || current_frontend.live_reader_descriptor != expected_frontend.live_reader_descriptor
-        || current_frontend.scan_session != expected_frontend.scan_session
-    {
-        return Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "frontend worker ticket runtime snapshot changed during external join",
-        ));
-    }
-    let current_demux_generations = current_bound_demux_generation_snapshot(guard, frontend_id)?;
-    if current_demux_generations != *expected_demux_generations {
-        return Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "frontend worker ticket bound demux snapshot changed during external join",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-fn complete_frontend_worker_replacement_ticket<'a>(
-    runtime: &'a SharedRuntime,
-    ticket: FrontendWorkerReplacementTicket,
-    cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
-    diagnostic_kind: FrontendWorkerCleanupDiagnosticKind,
-    context: &'static str,
-) -> Result<
-    (
-        MutexGuard<'a, TunerServiceRuntime>,
-        i32,
-        u64,
-        FrontendWorkerStopOutcome,
-        FrontendRuntimeSnapshot,
-        DemuxRollbackTokenList,
-    ),
-    HalError,
-> {
-    let FrontendWorkerReplacementTicket {
-        object_id,
-        object_generation,
-        frontend_id,
-        kind,
-        stopped_worker_generation,
-        new_worker_generation,
-        frontend_snapshot,
-        demux_rollback_tokens,
-        bound_demux_generations,
-        stop_ticket,
-    } = ticket;
-    let stop_outcome = stop_ticket.complete();
-    let target = FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation);
-    let record_stop_outcome_for_failure = |primary: HalError| -> HalError {
-        match record_frontend_worker_replacement_stop_diagnostic(
-            cleanup_diagnostic_sink.clone(),
-            diagnostic_kind,
-            target,
-            kind,
-            &stop_outcome,
-            None,
-            Some((stopped_worker_generation, new_worker_generation, primary.clone())),
-        ) {
-            Ok(()) => primary,
-            Err(record_error) => compose_frontend_worker_cleanup_record_failure(
-                "frontend worker replacement stop diagnostic record failed after replacement failure",
-                primary,
-                record_error,
-            ),
-        }
-    };
-    if let Some(error) = frontend_worker_stop_failure(&stop_outcome) {
-        return Err(record_stop_outcome_for_failure(error));
-    }
-    let guard = match lock_runtime(runtime, context) {
-        Ok(guard) => guard,
-        Err(error) => return Err(record_stop_outcome_for_failure(error)),
-    };
-    if let Err(error) = ensure_frontend_ticket_still_targets_object(
-        &guard,
-        object_id,
-        object_generation,
-        frontend_id,
-    ) {
-        return Err(record_stop_outcome_for_failure(error));
-    }
-    if let Err(error) = ensure_frontend_join_snapshot_still_matches(
-        &guard,
-        frontend_id,
-        &frontend_snapshot,
-        &bound_demux_generations,
-    ) {
-        return Err(record_stop_outcome_for_failure(error));
-    }
-    if frontend_worker_stop_outcome_generation(&stop_outcome) != stopped_worker_generation {
-        return Err(record_stop_outcome_for_failure(HalError::internal(
-            HalInternalKind::InvariantViolation,
-            "frontend worker replacement ticket generation mismatch",
-        )));
-    }
-    if !matches!(stop_outcome, FrontendWorkerStopOutcome::NotRunning) {
-        match &stop_outcome {
-            FrontendWorkerStopOutcome::Completed {
-                kind: outcome_kind, ..
-            } => {
-                if *outcome_kind != kind {
-                    return Err(record_stop_outcome_for_failure(HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "frontend worker replacement ticket kind mismatch",
-                    )));
-                }
-            }
-            FrontendWorkerStopOutcome::NotRunning
-            | FrontendWorkerStopOutcome::BackendSubmitFailed { .. }
-            | FrontendWorkerStopOutcome::StopRequestFailed { .. } => {}
-        }
-    }
-    Ok((
-        guard,
-        frontend_id,
-        new_worker_generation,
-        stop_outcome,
-        frontend_snapshot,
-        demux_rollback_tokens,
-    ))
-}
-
-#[cfg(test)]
-fn prepare_frontend_worker_stop_object_ticket(
-    runtime: &mut TunerServiceRuntime,
-    object_id: AidlObjectId,
-    object_generation: AidlObjectGeneration,
-    kind: FrontendWorkerKind,
-    reason: FrontendWorkerCancelReason,
-) -> Result<FrontendWorkerStopObjectTicket, HalError> {
-    let (frontend_id, _) =
-        resolve_frontend_object_for_method(runtime, object_id, object_generation)?;
-    let frontend_snapshot = runtime.query().frontend_runtime_snapshot(frontend_id)?;
-    let demux_rollback_tokens = runtime.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
-    let bound_demux_generations = bound_demux_generation_snapshot(&demux_rollback_tokens);
-    let stop_ticket =
-        runtime
-            .frontend_txn()
-            .request_worker_stop_for_join(frontend_id, kind, reason);
-    let worker_generation = stop_ticket.worker_generation();
-    Ok(FrontendWorkerStopObjectTicket {
-        object_id,
-        object_generation,
-        frontend_id,
-        kind,
-        reason,
-        worker_generation,
-        frontend_snapshot,
-        bound_demux_generations,
-        stop_ticket,
-    })
-}
-
-#[cfg(test)]
-fn complete_frontend_worker_stop_object_ticket<'a>(
-    runtime: &'a SharedRuntime,
-    ticket: FrontendWorkerStopObjectTicket,
-    cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
-    diagnostic_kind: FrontendWorkerCleanupDiagnosticKind,
-    context: &'static str,
-) -> Result<
-    (
-        MutexGuard<'a, TunerServiceRuntime>,
-        i32,
-        FrontendWorkerCancelReason,
-        FrontendWorkerStopOutcome,
-    ),
-    HalError,
-> {
-    let FrontendWorkerStopObjectTicket {
-        object_id,
-        object_generation,
-        frontend_id,
-        kind,
-        reason,
-        worker_generation,
-        frontend_snapshot,
-        bound_demux_generations,
-        stop_ticket,
-    } = ticket;
-    let stop_outcome = stop_ticket.complete();
-    let target = FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation);
-    let record_stop_outcome_for_failure =
-        |primary: HalError, include_complete_step: bool| -> HalError {
-            let mut report = FrontendWorkerCleanupExecutionReport::new();
-            report.push(FrontendWorkerCleanupStepOutcome::stop_worker(
-                target,
-                kind,
-                frontend_worker_stop_outcome_generation(&stop_outcome),
-                frontend_worker_stop_result_from_outcome(&stop_outcome),
-            ));
-            if include_complete_step {
-                report.push(FrontendWorkerCleanupStepOutcome::complete_stop_object(
-                    target,
-                    kind,
-                    frontend_worker_stop_outcome_generation(&stop_outcome),
-                    Err(primary.clone()),
-                ));
-            }
-            let record = FrontendWorkerCleanupDiagnosticRecord::new(
-                diagnostic_kind,
-                target,
-                report,
-                Some(primary.clone()),
-            );
-            match cleanup_diagnostic_sink.record(record) {
-                Ok(()) => primary,
-                Err(record_error) => compose_frontend_worker_cleanup_record_failure(
-                    "frontend worker stop object diagnostic record failed after stop failure",
-                    primary,
-                    record_error,
-                ),
-            }
-        };
-    if let Some(error) = frontend_worker_stop_failure(&stop_outcome) {
-        return Err(record_stop_outcome_for_failure(error, false));
-    }
-    let guard = match lock_runtime(runtime, context) {
-        Ok(guard) => guard,
-        Err(error) => return Err(record_stop_outcome_for_failure(error, true)),
-    };
-    if let Err(error) = ensure_frontend_ticket_still_targets_object(
-        &guard,
-        object_id,
-        object_generation,
-        frontend_id,
-    ) {
-        return Err(record_stop_outcome_for_failure(error, true));
-    }
-    if let Err(error) = ensure_frontend_join_snapshot_still_matches(
-        &guard,
-        frontend_id,
-        &frontend_snapshot,
-        &bound_demux_generations,
-    ) {
-        return Err(record_stop_outcome_for_failure(error, true));
-    }
-    if frontend_worker_stop_outcome_generation(&stop_outcome) != worker_generation {
-        return Err(record_stop_outcome_for_failure(
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend worker stop ticket generation mismatch",
-            ),
-            true,
-        ));
-    }
-    if !matches!(stop_outcome, FrontendWorkerStopOutcome::NotRunning) {
-        match &stop_outcome {
-            FrontendWorkerStopOutcome::Completed {
-                kind: outcome_kind, ..
-            } => {
-                if *outcome_kind != kind {
-                    return Err(record_stop_outcome_for_failure(
-                        HalError::internal(
-                            HalInternalKind::InvariantViolation,
-                            "frontend worker stop ticket kind mismatch",
-                        ),
-                        true,
-                    ));
-                }
-            }
-            FrontendWorkerStopOutcome::NotRunning
-            | FrontendWorkerStopOutcome::BackendSubmitFailed { .. }
-            | FrontendWorkerStopOutcome::StopRequestFailed { .. } => {}
-        }
-    }
-    Ok((guard, frontend_id, reason, stop_outcome))
 }
 
 #[derive(Debug)]
@@ -2464,63 +2138,6 @@ fn compose_frontend_worker_cleanup_finish_result(
             record_error,
         )),
     }
-}
-
-#[cfg(test)]
-fn build_frontend_worker_replacement_stop_report(
-    target: FrontendWorkerCleanupTarget,
-    worker_kind: FrontendWorkerKind,
-    stop_outcome: &FrontendWorkerStopOutcome,
-    scan_cancel_result: Option<Result<(), HalError>>,
-) -> FrontendWorkerCleanupExecutionReport {
-    let mut report = FrontendWorkerCleanupExecutionReport::new();
-    report.push(FrontendWorkerCleanupStepOutcome::stop_worker(
-        target,
-        worker_kind,
-        frontend_worker_stop_outcome_generation(stop_outcome),
-        frontend_worker_stop_result_from_outcome(stop_outcome),
-    ));
-    if let Some(scan_cancel_result) = scan_cancel_result {
-        report.push(FrontendWorkerCleanupStepOutcome::record_scan_cancelled(
-            target,
-            frontend_worker_stop_outcome_generation(stop_outcome),
-            scan_cancel_result,
-        ));
-    }
-    report
-}
-
-#[cfg(test)]
-fn record_frontend_worker_replacement_stop_diagnostic(
-    sink: SharedFrontendWorkerCleanupDiagnostics,
-    kind: FrontendWorkerCleanupDiagnosticKind,
-    target: FrontendWorkerCleanupTarget,
-    worker_kind: FrontendWorkerKind,
-    stop_outcome: &FrontendWorkerStopOutcome,
-    scan_cancel_result: Option<Result<(), HalError>>,
-    post_stop_failure: Option<(Option<u64>, u64, HalError)>,
-) -> Result<(), HalError> {
-    let mut report = build_frontend_worker_replacement_stop_report(
-        target,
-        worker_kind,
-        stop_outcome,
-        scan_cancel_result,
-    );
-    let public_error =
-        if let Some((stopped_generation, new_generation, primary)) = post_stop_failure {
-            report.push(FrontendWorkerCleanupStepOutcome::complete_replacement(
-                target,
-                worker_kind,
-                stopped_generation,
-                new_generation,
-                Err(primary.clone()),
-            ));
-            Some(primary)
-        } else {
-            report.clone().into_result().err()
-        };
-    let record = FrontendWorkerCleanupDiagnosticRecord::new(kind, target, report, public_error);
-    sink.record(record)
 }
 
 fn resolve_frontend_object_for_method(
@@ -5820,15 +5437,11 @@ fn finish_committed_tune_replacement(
                 FrontendWorkerCancelReason::StopRequested,
             );
             drop(guard);
-            let cleanup = cleanup.complete();
-            return match frontend_worker_stop_failure(&cleanup) {
-                Some(cleanup_error) => Err(compose_primary_cleanup_failure(
-                    "frontend backend preparation cleanup failed after tune worker start failure",
-                    error,
-                    cleanup_error,
-                )),
-                None => Err(error),
-            };
+            return fail_after_cleanup(
+                "frontend backend preparation cleanup failed after tune worker start failure",
+                error,
+                frontend_worker_stop_result_from_outcome(&cleanup.complete()),
+            );
         }
         if let Err(commit_error) = guard.frontend_txn().commit_frontend_tune_after_fence(
             frontend_id,
@@ -5850,15 +5463,11 @@ fn finish_committed_tune_replacement(
                 FrontendWorkerCancelReason::StopRequested,
             );
             drop(guard);
-            let cleanup = cleanup.complete();
-            let mut error = commit_error;
-            if let Some(cleanup_error) = frontend_worker_stop_failure(&cleanup) {
-                error = compose_primary_cleanup_failure(
-                    "frontend backend preparation cleanup failed after tune commit failure",
-                    error,
-                    cleanup_error,
-                );
-            }
+            let mut error = maleicacid_tuner_hal2_common::finish_cleanup_after_primary_failure(
+                "frontend backend preparation cleanup failed after tune commit failure",
+                commit_error,
+                frontend_worker_stop_result_from_outcome(&cleanup.complete()),
+            );
             if let Some(activation_error) = activation_error {
                 error = compose_primary_cleanup_failure(
                     "frontend tune worker abort failed after commit failure",
@@ -5868,29 +5477,23 @@ fn finish_committed_tune_replacement(
             }
             return Err(error);
         }
-        match activation_sender.send(FrontendTuneWorkerActivation::Run) {
-            Ok(()) => {
-                if let Some(reservation) = reservation.take() {
-                    reaper
-                        .release_replacement_reservation(reservation)
-                        .map_err(|error| {
-                            guard.mark_service_critical();
-                            error
-                        })?;
-                }
-                Ok(())
-            }
-            Err(error) => match error.0 {
-                FrontendTuneWorkerActivation::Run => Err(HalError::internal(
+        activation_sender
+            .send(FrontendTuneWorkerActivation::Run)
+            .map_err(|_| {
+                HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "バックエンド起動前にフロントエンド選局ワーカーが終了しました",
-                )),
-                FrontendTuneWorkerActivation::Abort => Err(HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "フロントエンド選局ワーカーから想定外の中止起動通知が返されました",
-                )),
-            },
+                )
+            })?;
+        if let Some(reservation) = reservation.take() {
+            reaper
+                .release_replacement_reservation(reservation)
+                .map_err(|error| {
+                    guard.mark_service_critical();
+                    error
+                })?;
         }
+        Ok(())
     })();
     #[cfg(test)]
     if let Some((entered, resume)) =
@@ -6732,15 +6335,11 @@ fn finish_committed_scan_replacement(
                 FrontendWorkerCancelReason::StopRequested,
             );
             drop(guard);
-            let cleanup = cleanup.complete();
-            return match frontend_worker_stop_failure(&cleanup) {
-                Some(cleanup_error) => Err(compose_primary_cleanup_failure(
-                    "frontend backend preparation cleanup failed after scan worker start failure",
-                    error,
-                    cleanup_error,
-                )),
-                None => Err(error),
-            };
+            return fail_after_cleanup(
+                "frontend backend preparation cleanup failed after scan worker start failure",
+                error,
+                frontend_worker_stop_result_from_outcome(&cleanup.complete()),
+            );
         }
         if let Err(commit_error) = guard.frontend_txn().commit_frontend_scan_after_fence(
             frontend_id,
@@ -6763,15 +6362,11 @@ fn finish_committed_scan_replacement(
                 FrontendWorkerCancelReason::StopRequested,
             );
             drop(guard);
-            let cleanup = cleanup.complete();
-            let mut error = commit_error;
-            if let Some(cleanup_error) = frontend_worker_stop_failure(&cleanup) {
-                error = compose_primary_cleanup_failure(
-                    "frontend backend preparation cleanup failed after scan commit failure",
-                    error,
-                    cleanup_error,
-                );
-            }
+            let mut error = maleicacid_tuner_hal2_common::finish_cleanup_after_primary_failure(
+                "frontend backend preparation cleanup failed after scan commit failure",
+                commit_error,
+                frontend_worker_stop_result_from_outcome(&cleanup.complete()),
+            );
             if let Some(activation_error) = activation_error {
                 error = compose_primary_cleanup_failure(
                     "frontend scan worker abort failed after commit failure",
@@ -6781,29 +6376,23 @@ fn finish_committed_scan_replacement(
             }
             return Err(error);
         }
-        match activation_sender.send(FrontendScanWorkerActivation::Run) {
-            Ok(()) => {
-                if let Some(reservation) = reservation.take() {
-                    reaper
-                        .release_replacement_reservation(reservation)
-                        .map_err(|error| {
-                            guard.mark_service_critical();
-                            error
-                        })?;
-                }
-                Ok(())
-            }
-            Err(error) => match error.0 {
-                FrontendScanWorkerActivation::Run => Err(HalError::internal(
+        activation_sender
+            .send(FrontendScanWorkerActivation::Run)
+            .map_err(|_| {
+                HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "バックエンド起動前にフロントエンド走査ワーカーが終了しました",
-                )),
-                FrontendScanWorkerActivation::Abort => Err(HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "フロントエンド走査ワーカーから想定外の中止起動通知が返されました",
-                )),
-            },
+                )
+            })?;
+        if let Some(reservation) = reservation.take() {
+            reaper
+                .release_replacement_reservation(reservation)
+                .map_err(|error| {
+                    guard.mark_service_critical();
+                    error
+                })?;
         }
+        Ok(())
     })();
     if let Err(cleanup) = terminal_acceptance_result {
         result = match result {

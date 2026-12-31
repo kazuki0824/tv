@@ -307,6 +307,12 @@ impl CommittedRailVoltage {
     }
 }
 
+#[derive(Debug)]
+struct RailEndpoint {
+    runtime: LnbRuntime,
+    physical_key: LnbPhysicalRailKey,
+}
+
 /// LnbRegistryの永続電気状態・レール需要を保持する所有部分。
 ///
 /// 単独runtimeの外部呼出元は、レールの給電を残すclose票を作成できない。
@@ -331,8 +337,7 @@ impl CommittedRailVoltage {
 /// ```
 #[derive(Debug, Default)]
 pub struct LnbRailRegistry {
-    runtimes: BTreeMap<LnbRuntimeId, LnbRuntime>,
-    physical_keys: BTreeMap<LnbRuntimeId, LnbPhysicalRailKey>,
+    endpoints: BTreeMap<LnbRuntimeId, RailEndpoint>,
     // endpointの適用履歴とは別に、物理レール自身の最後の確定電圧を一つだけ保持する。
     committed_voltages: BTreeMap<LnbPhysicalRailKey, CommittedRailVoltage>,
     fixed_power_leases: BTreeMap<FrontendRuntimeId, FixedPowerLease>,
@@ -340,29 +345,39 @@ pub struct LnbRailRegistry {
 
 impl LnbRailRegistry {
     pub fn clear(&mut self) {
-        self.runtimes.clear();
-        self.physical_keys.clear();
+        self.endpoints.clear();
         self.committed_voltages.clear();
         self.fixed_power_leases.clear();
     }
 
     pub fn runtime(&self, id: LnbRuntimeId) -> Option<&LnbRuntime> {
-        self.runtimes.get(&id)
+        self.endpoints.get(&id).map(|endpoint| &endpoint.runtime)
+    }
+
+    fn runtime_mut(&mut self, id: LnbRuntimeId) -> Option<&mut LnbRuntime> {
+        self.endpoints
+            .get_mut(&id)
+            .map(|endpoint| &mut endpoint.runtime)
     }
 
     pub fn first_endpoint_on_key(&self, key: &LnbPhysicalRailKey) -> Option<LnbRuntimeId> {
-        self.physical_keys
+        self.endpoints
             .iter()
-            .find_map(|(id, candidate)| (candidate == key).then_some(*id))
+            .find_map(|(id, endpoint)| (&endpoint.physical_key == key).then_some(*id))
     }
 
     pub fn rail_endpoint_ids(&self, id: LnbRuntimeId) -> impl Iterator<Item = LnbRuntimeId> + '_ {
-        let key = self.physical_keys.get(&id);
-        self.physical_keys
+        self.rail_endpoints(id).map(|(candidate, _)| *candidate)
+    }
+
+    fn rail_endpoints(
+        &self,
+        id: LnbRuntimeId,
+    ) -> impl Iterator<Item = (&LnbRuntimeId, &RailEndpoint)> + '_ {
+        let key = self.physical_key(id);
+        self.endpoints
             .iter()
-            .filter_map(move |(candidate, candidate_key)| {
-                (Some(candidate_key) == key).then_some(*candidate)
-            })
+            .filter(move |(_, endpoint)| Some(&endpoint.physical_key) == key)
     }
 
     pub fn register_endpoint(
@@ -370,14 +385,19 @@ impl LnbRailRegistry {
         id: LnbRuntimeId,
         physical_key: LnbPhysicalRailKey,
     ) -> bool {
-        if self.runtimes.contains_key(&id) {
+        if self.endpoints.contains_key(&id) {
             return false;
         }
         self.committed_voltages
             .entry(physical_key.clone())
             .or_insert_with(|| CommittedRailVoltage::InitialOff(BTreeSet::new()));
-        self.physical_keys.insert(id, physical_key);
-        self.runtimes.insert(id, LnbRuntime::new(id.0));
+        self.endpoints.insert(
+            id,
+            RailEndpoint {
+                runtime: LnbRuntime::new(id.0),
+                physical_key,
+            },
+        );
         true
     }
 
@@ -388,11 +408,11 @@ impl LnbRailRegistry {
     }
 
     pub fn physical_key(&self, id: LnbRuntimeId) -> Option<&LnbPhysicalRailKey> {
-        self.physical_keys.get(&id)
+        self.endpoints.get(&id).map(|endpoint| &endpoint.physical_key)
     }
 
     pub fn fixed_power_lease_count(&self, id: LnbRuntimeId) -> Option<usize> {
-        self.physical_keys.get(&id)?;
+        self.physical_key(id)?;
         Some(
             self.fixed_power_leases
                 .values()
@@ -406,23 +426,14 @@ impl LnbRailRegistry {
         id: LnbRuntimeId,
         exclude: Option<LnbRuntimeId>,
     ) -> bool {
-        let Some(key) = self.physical_keys.get(&id) else {
-            return false;
-        };
-        self.physical_keys.iter().any(|(candidate, candidate_key)| {
-            candidate_key == key
-                && Some(*candidate) != exclude
-                && self
-                    .runtimes
-                    .get(candidate)
-                    .is_some_and(LnbRuntime::has_public_voltage_demand)
+        self.rail_endpoints(id).any(|(candidate, endpoint)| {
+            Some(*candidate) != exclude && endpoint.runtime.has_public_voltage_demand()
         })
     }
 
     fn same_rail(&self, a: LnbRuntimeId, b: LnbRuntimeId) -> bool {
-        self.physical_keys
-            .get(&a)
-            .is_some_and(|key| self.physical_keys.get(&b) == Some(key))
+        self.physical_key(a)
+            .is_some_and(|key| self.physical_key(b) == Some(key))
     }
 
     fn rail_has_incompatible_public_voltage(
@@ -431,10 +442,9 @@ impl LnbRailRegistry {
         exclude: Option<LnbRuntimeId>,
         voltage: crate::LnbVoltage,
     ) -> bool {
-        self.runtimes.iter().any(|(candidate, runtime)| {
+        self.rail_endpoints(id).any(|(candidate, endpoint)| {
             Some(*candidate) != exclude
-                && self.same_rail(id, *candidate)
-                && runtime
+                && endpoint.runtime
                     .public_voltage_demand()
                     .is_some_and(|requested| requested != voltage)
         })
@@ -448,19 +458,18 @@ impl LnbRailRegistry {
 
     /// 物理状態が未確定または適用途中なら、要求値も過去の履歴も返さない。
     pub fn rail_committed_voltage(&self, id: LnbRuntimeId) -> Option<crate::LnbVoltage> {
-        if self.rail_endpoint_ids(id).any(|candidate| {
-            self.runtimes
-                .get(&candidate)
-                .is_some_and(|runtime| match runtime.state() {
-                    crate::LnbRuntimeState::Applying
-                    | crate::LnbRuntimeState::RecoveringFixedPowerOff => true,
-                    crate::LnbRuntimeState::Closing { logical } => !logical,
-                    _ => false,
-                })
-        }) {
+        if self
+            .rail_endpoints(id)
+            .any(|(_, endpoint)| match endpoint.runtime.state() {
+                crate::LnbRuntimeState::Applying
+                | crate::LnbRuntimeState::RecoveringFixedPowerOff => true,
+                crate::LnbRuntimeState::Closing { logical } => !logical,
+                _ => false,
+            })
+        {
             return None;
         }
-        match self.committed_voltages.get(self.physical_keys.get(&id)?)? {
+        match self.committed_voltages.get(self.physical_key(id)?)? {
             CommittedRailVoltage::InitialOff(_) => Some(crate::LnbVoltage::None),
             CommittedRailVoltage::Applied(voltage) => Some(*voltage),
             CommittedRailVoltage::Unknown => None,
@@ -469,8 +478,7 @@ impl LnbRailRegistry {
 
     fn has_initial_off_recovery(&self, id: LnbRuntimeId, owner: InitialOffRecoveryOwner) -> bool {
         matches!(
-            self.physical_keys
-                .get(&id)
+            self.physical_key(id)
                 .and_then(|key| self.committed_voltages.get(key)),
             Some(CommittedRailVoltage::InitialOff(owners)) if owners.contains(&owner)
         )
@@ -480,19 +488,16 @@ impl LnbRailRegistry {
         if self.rail_has_fixed_power_demand(id) {
             return crate::LnbVoltage::Voltage15V;
         }
-        self.runtimes
-            .iter()
-            .filter(|(candidate, _)| self.same_rail(id, **candidate))
-            .find_map(|(_, runtime)| runtime.public_voltage_demand())
+        self.rail_endpoints(id)
+            .find_map(|(_, endpoint)| endpoint.runtime.public_voltage_demand())
             .unwrap_or(crate::LnbVoltage::None)
     }
 
     fn other_endpoint_has_unreleased_quarantine(&self, id: LnbRuntimeId) -> bool {
-        self.runtimes.iter().any(|(candidate, runtime)| {
+        self.rail_endpoints(id).any(|(candidate, endpoint)| {
             *candidate != id
-                && self.same_rail(id, *candidate)
-                && runtime.state() == crate::LnbRuntimeState::Quarantined
-                && (!runtime.has_released_drop_leak()
+                && endpoint.runtime.state() == crate::LnbRuntimeState::Quarantined
+                && (!endpoint.runtime.has_released_drop_leak()
                     || self
                         .fixed_power_leases
                         .values()
@@ -501,23 +506,19 @@ impl LnbRailRegistry {
     }
 
     pub fn rail_is_shared(&self, id: LnbRuntimeId) -> bool {
-        self.physical_keys
-            .keys()
-            .any(|candidate| *candidate != id && self.same_rail(id, *candidate))
+        self.rail_endpoint_ids(id).any(|candidate| candidate != id)
     }
 
     // 物理I/O gateで直列化される操作の途中状態を既存runtimeから照合する。
     // 同じレールの別の準備・需要変更で、既存のbackend確定条件を上書きしない。
     fn rail_has_pending_electrical_change(&self, id: LnbRuntimeId) -> bool {
-        self.rail_endpoint_ids(id).any(|candidate| {
-            self.runtimes.get(&candidate).is_some_and(|runtime| {
-                matches!(
-                    runtime.state(),
-                    crate::LnbRuntimeState::Applying
-                        | crate::LnbRuntimeState::RecoveringFixedPowerOff
-                        | crate::LnbRuntimeState::Closing { .. }
-                )
-            })
+        self.rail_endpoints(id).any(|(_, endpoint)| {
+            matches!(
+                endpoint.runtime.state(),
+                crate::LnbRuntimeState::Applying
+                    | crate::LnbRuntimeState::RecoveringFixedPowerOff
+                    | crate::LnbRuntimeState::Closing { .. }
+            )
         })
     }
 
@@ -563,8 +564,7 @@ impl LnbRailRegistry {
             return Err(Self::missing_runtime_failure(id));
         }
         let runtime = self
-            .runtimes
-            .get_mut(&id)
+            .runtime_mut(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         if public_voltage {
             prepare_public_lnb_voltage_apply(runtime, target)
@@ -589,8 +589,7 @@ impl LnbRailRegistry {
             .owner_identity
             .clone();
         let runtime = self
-            .runtimes
-            .get_mut(&id)
+            .runtime_mut(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         let mut prepared = match runtime.state() {
             crate::LnbRuntimeState::Quarantined => prepare_fixed_power_off_recovery(runtime),
@@ -614,9 +613,7 @@ impl LnbRailRegistry {
             prepared,
             outcome,
         };
-        if !self
-            .runtimes
-            .get(&id)
+        if !self.runtime(id)
             .is_some_and(|runtime| prepared.matches_runtime(runtime))
         {
             return Err(rejected(prepared));
@@ -638,13 +635,11 @@ impl LnbRailRegistry {
         } else {
             None
         };
-        let Some(runtime) = self.runtimes.get_mut(&id) else {
+        let Some(endpoint) = self.endpoints.get_mut(&id) else {
             return Err(rejected(prepared));
         };
-        let Some(voltage) = self
-            .physical_keys
-            .get(&id)
-            .and_then(|key| self.committed_voltages.get_mut(key))
+        let runtime = &mut endpoint.runtime;
+        let Some(voltage) = self.committed_voltages.get_mut(&endpoint.physical_key)
         else {
             return Err(rejected(prepared));
         };
@@ -680,13 +675,18 @@ impl LnbRailRegistry {
     }
 
     fn invalidate_rail_acquisitions(&mut self, id: LnbRuntimeId) {
-        let Some(key) = self.physical_keys.get(&id) else {
+        let Some(endpoint) = self.endpoints.get(&id) else {
             return;
         };
+        let key = &endpoint.physical_key;
         for lease in self
             .fixed_power_leases
             .values_mut()
-            .filter(|lease| self.physical_keys.get(&lease.lnb_id) == Some(key))
+            .filter(|lease| {
+                self.endpoints
+                    .get(&lease.lnb_id)
+                    .is_some_and(|endpoint| &endpoint.physical_key == key)
+            })
         {
             lease.rollback_available = false;
         }
@@ -708,7 +708,7 @@ impl LnbRailRegistry {
     }
 
     fn close_retains_shared_rail(&self, id: LnbRuntimeId) -> Result<bool, LnbFailureRecord> {
-        if !self.physical_keys.contains_key(&id)
+        if !self.endpoints.contains_key(&id)
             || self
                 .fixed_power_leases
                 .values()
@@ -726,8 +726,7 @@ impl LnbRailRegistry {
         reason: LnbLifecycleReason,
     ) -> Result<bool, LnbFailureRecord> {
         let runtime = self
-            .runtimes
-            .get(&id)
+            .runtime(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         if self.close_retains_shared_rail(id)? {
             // 初回OFFが拒否された回収元では、まだ給電を確定していない別のleaseを
@@ -746,9 +745,7 @@ impl LnbRailRegistry {
                     | crate::LnbRuntimeState::Closing { logical: true }
             ) || runtime.has_only_drop_leak())
             && !runtime.has_public_voltage_demand()
-            && self
-                .physical_keys
-                .get(&id)
+            && self.physical_key(id)
                 .and_then(|key| self.committed_voltages.get(key))
                 == Some(&CommittedRailVoltage::Applied(crate::LnbVoltage::None)))
     }
@@ -760,8 +757,7 @@ impl LnbRailRegistry {
         reason: LnbLifecycleReason,
     ) -> Result<bool, LnbFailureRecord> {
         let runtime = self
-            .runtimes
-            .get(&id)
+            .runtime(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         Ok(runtime.state() != crate::LnbRuntimeState::Closed
             && !self.close_can_be_logical(id, reason)?)
@@ -774,8 +770,7 @@ impl LnbRailRegistry {
         reason: LnbLifecycleReason,
     ) -> Result<bool, LnbFailureRecord> {
         let runtime = self
-            .runtimes
-            .get(&id)
+            .runtime(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         if runtime.state() != crate::LnbRuntimeState::Quarantined {
             return Ok(false);
@@ -795,8 +790,7 @@ impl LnbRailRegistry {
         }
         let logical_close = self.close_can_be_logical(id, reason)?;
         let runtime = self
-            .runtimes
-            .get_mut(&id)
+            .runtime_mut(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         prepare_lnb_close_for_rail(runtime, reason, logical_close)
     }
@@ -812,9 +806,7 @@ impl LnbRailRegistry {
             prepared,
             outcome,
         };
-        if !self
-            .runtimes
-            .get(&id)
+        if !self.runtime(id)
             .is_some_and(|runtime| prepared.matches_runtime(runtime))
             || (prepared.is_logical_close()
                 && self.close_can_be_logical(id, prepared.reason()) != Ok(true))
@@ -823,13 +815,11 @@ impl LnbRailRegistry {
         {
             return Err(rejected(prepared));
         }
-        let Some(runtime) = self.runtimes.get_mut(&id) else {
+        let Some(endpoint) = self.endpoints.get_mut(&id) else {
             return Err(rejected(prepared));
         };
-        let Some(voltage) = self
-            .physical_keys
-            .get(&id)
-            .and_then(|key| self.committed_voltages.get_mut(key))
+        let runtime = &mut endpoint.runtime;
+        let Some(voltage) = self.committed_voltages.get_mut(&endpoint.physical_key)
         else {
             return Err(rejected(prepared));
         };
@@ -862,8 +852,7 @@ impl LnbRailRegistry {
 
     pub fn reopen(&mut self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
         let runtime = self
-            .runtimes
-            .get_mut(&id)
+            .runtime_mut(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         runtime.reopen_after_public_open()?;
         // 公開openが成功したendpointは固定給電の一時再openではなくなる。
@@ -883,8 +872,7 @@ impl LnbRailRegistry {
         registered: bool,
     ) -> Result<(), LnbFailureRecord> {
         let runtime = self
-            .runtimes
-            .get_mut(&id)
+            .runtime_mut(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         if runtime.state() != crate::LnbRuntimeState::Open {
             return Err(LnbFailureRecord {
@@ -899,15 +887,14 @@ impl LnbRailRegistry {
 
     pub fn record_drop_leak(&mut self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
         let runtime = self
-            .runtimes
-            .get_mut(&id)
+            .runtime_mut(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         runtime.record_unclosed_drop().map(|_| ())
     }
 
     /// 公開制御の非対応判定では物理I/Oを開始しないため、通常の電圧適用中も公開寿命内とする。
     pub fn validate_control_lifetime(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
-        if !self.runtimes.get(&id).is_some_and(|runtime| {
+        if !self.runtime(id).is_some_and(|runtime| {
             matches!(
                 runtime.state(),
                 crate::LnbRuntimeState::Open | crate::LnbRuntimeState::Applying
@@ -920,8 +907,7 @@ impl LnbRailRegistry {
 
     pub fn validate_diseqc(&self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
         let runtime = self
-            .runtimes
-            .get(&id)
+            .runtime(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         // 実送信の準備は通常の適用中・隔離回収中も受け付けない。
         if runtime.state() != crate::LnbRuntimeState::Open {
@@ -942,8 +928,7 @@ impl LnbRailRegistry {
             return Err(Self::missing_runtime_failure(id));
         }
         let runtime = self
-            .runtimes
-            .get_mut(&id)
+            .runtime_mut(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
         runtime.begin_apply()?;
         Ok(PreparedLnbDiseqcCompletion {
@@ -964,9 +949,10 @@ impl LnbRailRegistry {
             prepared,
             outcome,
         };
-        let Some(runtime) = self.runtimes.get_mut(&id) else {
+        let Some(endpoint) = self.endpoints.get_mut(&id) else {
             return Err(rejected(prepared));
         };
+        let runtime = &mut endpoint.runtime;
         if id != prepared.lnb_id
             || runtime.owner_identity() != &prepared.owner_identity
             || runtime.generation() != prepared.generation
@@ -988,10 +974,7 @@ impl LnbRailRegistry {
                 }))
             }
             LnbBackendApplyOutcome::Indeterminate => {
-                let Some(voltage) = self
-                    .physical_keys
-                    .get(&id)
-                    .and_then(|key| self.committed_voltages.get_mut(key))
+                let Some(voltage) = self.committed_voltages.get_mut(&endpoint.physical_key)
                 else {
                     return Err(rejected(prepared));
                 };
@@ -1041,14 +1024,13 @@ impl LnbRailRegistry {
             ));
         }
         self.ensure_rail_demand_change_allowed(lnb_id)?;
-        if !self.physical_keys.contains_key(&lnb_id) {
-            return Err(HalError::internal(
+        let runtime = self.runtime(lnb_id).ok_or_else(|| {
+            HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "LNB physical rail key is missing while retaining a lease",
-            ));
-        }
-        let runtime = self.runtimes.get(&lnb_id);
-        if !runtime.is_some_and(LnbRuntime::can_take_fixed_power_lease) {
+            )
+        })?;
+        if !runtime.can_take_fixed_power_lease() {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "LNB cannot accept a new fixed-power cleanup obligation",
@@ -1058,8 +1040,7 @@ impl LnbRailRegistry {
         // 取消可能な一時再openが確定していない間、同じendpointの別取得は受理しない。
         if self.fixed_power_leases.values().any(|lease| {
             lease.lnb_id == lnb_id
-                && (runtime
-                    .is_some_and(|runtime| runtime.state() == crate::LnbRuntimeState::Closed)
+                && (runtime.state() == crate::LnbRuntimeState::Closed
                     || (lease.reopened_closed && lease.rollback_available))
         }) {
             return Err(HalError::invalid_state(
@@ -1123,12 +1104,16 @@ impl LnbRailRegistry {
                     "fixed-power lease missing",
                 )
             })?;
-        let runtime = self.runtimes.get_mut(&id).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "fixed-power LNB runtime missing",
-            )
-        })?;
+        let runtime = self
+            .endpoints
+            .get_mut(&id)
+            .map(|endpoint| &mut endpoint.runtime)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "fixed-power LNB runtime missing",
+                )
+            })?;
         let was_closed = runtime.state() == crate::LnbRuntimeState::Closed;
         runtime.reopen_after_public_open().map_err(|_| {
             HalError::invalid_state(
@@ -1155,7 +1140,7 @@ impl LnbRailRegistry {
             return Err((error, acquisition));
         }
         if reopened_closed {
-            if let Some(runtime) = self.runtimes.get_mut(&id) {
+            if let Some(runtime) = self.runtime_mut(id) {
                 // 適用前の再openだけを取消す。物理結果不明などの隔離は残す。
                 if runtime.state() == crate::LnbRuntimeState::Open {
                     runtime.commit_logical_close();
@@ -1293,7 +1278,7 @@ impl LnbRailRegistry {
             return Ok(FixedPowerLeaseRelease::RequiresOff(lnb_id));
         }
         let state_is_safe = self.rail_committed_voltage(lnb_id) == Some(crate::LnbVoltage::None)
-            && self.runtimes.get(&lnb_id).is_some_and(|runtime| {
+            && self.runtime(lnb_id).is_some_and(|runtime| {
                 matches!(
                     runtime.state(),
                     crate::LnbRuntimeState::Open | crate::LnbRuntimeState::Closed
@@ -1332,7 +1317,7 @@ impl LnbRailRegistry {
                 .values()
                 .any(|lease| lease.lnb_id == lnb_id)
             {
-                if let Some(runtime) = self.runtimes.get_mut(&lnb_id) {
+                if let Some(runtime) = self.runtime_mut(lnb_id) {
                     runtime.release_logical_fixed_power();
                 }
             }
@@ -1393,6 +1378,49 @@ mod tests {
         registry
             .finish_state_apply(id, prepared, LnbBackendApplyOutcome::Applied)
             .unwrap();
+    }
+
+    #[test]
+    fn endpoint_registration_preserves_order_rail_identity_and_old_completion_fence() {
+        let mut rails = LnbRailRegistry::default();
+        let shared = key("shared");
+        let separate = key("separate");
+        assert!(rails.register_endpoint(LNB_2, shared.clone()));
+        assert!(rails.register_endpoint(LNB_1, shared.clone()));
+        assert!(rails.register_endpoint(LNB_3, separate.clone()));
+        assert!(!rails.register_endpoint(LNB_1, separate.clone()));
+        assert_eq!(rails.physical_key(LNB_1), Some(&shared));
+        assert_eq!(rails.first_endpoint_on_key(&shared), Some(LNB_1));
+        assert_eq!(
+            rails.rail_endpoint_ids(LNB_2).collect::<Vec<_>>(),
+            vec![LNB_1, LNB_2]
+        );
+        assert_eq!(rails.rail_endpoint_ids(LNB_4).count(), 0);
+        assert_eq!(rails.rail_committed_voltage(LNB_4), None);
+        request_15v(&mut rails, LNB_2.0);
+        assert_eq!(
+            rails.rail_committed_voltage(LNB_1),
+            Some(LnbVoltage::Voltage15V)
+        );
+        assert_eq!(rails.rail_committed_voltage(LNB_3), Some(LnbVoltage::None));
+
+        let old = rails.prepare_state_apply(LNB_3, POWER_15V, true).unwrap();
+        rails.clear();
+        assert!(rails.register_endpoint(LNB_3, shared.clone()));
+        assert_eq!(rails.first_endpoint_on_key(&separate), None);
+        let current = rails.prepare_state_apply(LNB_3, POWER_15V, true).unwrap();
+        assert!(matches!(
+            rails.finish_state_apply(LNB_3, old, LnbBackendApplyOutcome::Indeterminate),
+            Err(LnbCompletionFailure::Rejected { .. })
+        ));
+        assert_eq!(rails.rail_committed_voltage(LNB_3), None);
+        rails
+            .finish_state_apply(LNB_3, current, LnbBackendApplyOutcome::Applied)
+            .unwrap();
+        assert_eq!(
+            rails.rail_committed_voltage(LNB_3),
+            Some(LnbVoltage::Voltage15V)
+        );
     }
 
     #[test]

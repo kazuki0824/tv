@@ -322,7 +322,8 @@ pub(crate) struct FixedPowerReleaseEvidence {
 
 #[derive(Debug)]
 struct FixedPowerReleaseState {
-    lease: FixedPowerLeaseIdentity,
+    // 新規lease取得時に状態全体を同じregistry借用内で置換する。
+    // leaseの識別子はLnbRailRegistryが正本で、発行済み証跡だけがその寿命を保持する。
     // 同一Frontendの再取得時、旧操作の遅着終端を新leaseへ適用しない。
     acquired_after: Option<u64>,
     evidence: Option<FixedPowerReleaseEvidence>,
@@ -1324,16 +1325,6 @@ impl RuntimeRegistry {
             .rails
             .retain_fixed_power_lease(frontend_id, lnb_id)?;
         if acquisition.is_new() {
-            let lease = self
-                .lnb_registry
-                .rails
-                .fixed_power_lease_identity(frontend_id)
-                .ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "fixed-power lease missing after acquisition",
-                    )
-                })?;
             let acquired_after = self
                 .lnb_registry
                 .fixed_power_release
@@ -1346,7 +1337,6 @@ impl RuntimeRegistry {
             self.lnb_registry.fixed_power_release.insert(
                 frontend_id,
                 FixedPowerReleaseState {
-                    lease,
                     acquired_after,
                     evidence: None,
                 },
@@ -1425,8 +1415,9 @@ impl RuntimeRegistry {
         self.lnb_registry
             .fixed_power_release
             .get(&id)
-            .filter(|state| state.lease == identity)
-            .and_then(|state| state.evidence.clone())
+            .and_then(|state| state.evidence.as_ref())
+            .filter(|proof| proof.lease == identity)
+            .cloned()
     }
 
     /// Frontendの正規操作経路だけが発行する変更票を消費する。
@@ -1446,11 +1437,10 @@ impl RuntimeRegistry {
         }
         let begin_pending = self.fixed_power_begin_pending(id);
         let state = self.lnb_registry.fixed_power_release.get_mut(&id)?;
-        if lease != state.lease
-            || state
-                .evidence
-                .as_ref()
-                .is_some_and(|current| current.generation > generation)
+        if state
+            .evidence
+            .as_ref()
+            .is_some_and(|current| current.lease != lease || current.generation > generation)
         {
             return None;
         }
