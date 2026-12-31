@@ -229,7 +229,7 @@ mod tests {
             .frontend(FrontendRuntimeId(frontend_id))
             .unwrap();
         let plan = maleicacid_tuner_hal2_device::FrontendBackendTunePlan::new(
-            frontend_id,
+            FrontendRuntimeId(frontend_id),
             generation,
             entry.backend,
             FrontendDevicePath::new(entry.device_path.clone()),
@@ -267,11 +267,14 @@ mod tests {
     ) -> u64 {
         let mut txn = service.frontend_txn();
         let generation = txn
-            .prepare_frontend_worker_replacement_generation(frontend_id)
+            .prepare_frontend_worker_replacement_generation(FrontendRuntimeId(frontend_id))
             .unwrap();
-        txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
-            .unwrap();
-        txn.commit_frontend_tune_after_fence(frontend_id, generation, request)
+        txn.fence_frontend_worker_replacement_generation(
+            FrontendRuntimeId(frontend_id),
+            generation,
+        )
+        .unwrap();
+        txn.commit_frontend_tune_after_fence(FrontendRuntimeId(frontend_id), generation, request)
             .unwrap();
         generation
     }
@@ -283,12 +286,15 @@ mod tests {
     ) -> u64 {
         let mut txn = service.frontend_txn();
         let generation = txn
-            .prepare_frontend_worker_replacement_generation(frontend_id)
+            .prepare_frontend_worker_replacement_generation(FrontendRuntimeId(frontend_id))
             .unwrap();
-        txn.fence_frontend_worker_replacement_generation(frontend_id, generation)
-            .unwrap();
+        txn.fence_frontend_worker_replacement_generation(
+            FrontendRuntimeId(frontend_id),
+            generation,
+        )
+        .unwrap();
         txn.commit_frontend_scan_after_fence(
-            frontend_id,
+            FrontendRuntimeId(frontend_id),
             generation,
             (
                 maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
@@ -570,14 +576,20 @@ mod tests {
         request: maleicacid_tuner_hal2_common::FrontendTuneRequest,
     ) -> Result<(), HalError> {
         let mut txn = service.frontend_txn();
-        txn.fence_frontend_worker_replacement_generation(frontend_id, generation)?;
+        txn.fence_frontend_worker_replacement_generation(
+            FrontendRuntimeId(frontend_id),
+            generation,
+        )?;
         match kind {
-            maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune => {
-                txn.commit_frontend_tune_after_fence(frontend_id, generation, request)
-            }
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune => txn
+                .commit_frontend_tune_after_fence(
+                    FrontendRuntimeId(frontend_id),
+                    generation,
+                    request,
+                ),
             maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan => txn
                 .commit_frontend_scan_after_fence(
-                    frontend_id,
+                    FrontendRuntimeId(frontend_id),
                     generation,
                     (
                         maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
@@ -658,7 +670,7 @@ mod tests {
             None,
         )]);
         assert!(px4
-            .validate_frontend_request_for_id(1_000_000, &request)
+            .validate_frontend_request_for_id(FrontendRuntimeId(1_000_000), &request)
             .is_ok());
 
         let mut earth_pt1 = TunerServiceRuntime::new();
@@ -670,7 +682,7 @@ mod tests {
             None,
         )]);
         assert!(matches!(
-            earth_pt1.validate_frontend_request_for_id(1_000_000, &request),
+            earth_pt1.validate_frontend_request_for_id(FrontendRuntimeId(1_000_000), &request),
             Err(HalError::UnsupportedDetail {
                 feature: "isdbt.partialReceptionFlag",
                 ..
@@ -705,7 +717,7 @@ mod tests {
         let generation = runtime
             .frontend_txn()
             .prepare_frontend_worker_generation(
-                2_000_001,
+                FrontendRuntimeId(2_000_001),
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
             )
             .unwrap();
@@ -726,7 +738,7 @@ mod tests {
         let mut rejected = accepted;
         rejected.symbol_rate = Some(28_859_999);
         let error = runtime
-            .validate_frontend_request_for_id(2_000_001, &rejected)
+            .validate_frontend_request_for_id(FrontendRuntimeId(2_000_001), &rejected)
             .unwrap_err();
         assert_eq!(
             error.invalid_argument_kind(),
@@ -869,7 +881,7 @@ mod tests {
         let generation = runtime
             .frontend_txn()
             .prepare_frontend_worker_generation(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
             )
             .expect("prepare must observe advertised runtime");
@@ -899,7 +911,7 @@ mod tests {
         let generation = runtime
             .frontend_txn()
             .prepare_frontend_worker_generation(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
             )
             .unwrap();
@@ -928,7 +940,7 @@ mod tests {
         let mut next_generation = None;
         for _ in 0..100 {
             match runtime.frontend_txn().prepare_frontend_worker_generation(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
             ) {
                 Ok(value) => {
@@ -986,7 +998,7 @@ mod tests {
                     )]);
                     let generation = guard
                         .frontend_txn()
-                        .prepare_frontend_worker_generation(1_000_000, kind)
+                        .prepare_frontend_worker_generation(FrontendRuntimeId(1_000_000), kind)
                         .unwrap();
                     commit_frontend_worker_fixture(
                         &mut guard,
@@ -1025,7 +1037,10 @@ mod tests {
                     if stale {
                         guard
                             .frontend_txn()
-                            .fence_frontend_worker_replacement_generation(1_000_000, generation + 1)
+                            .fence_frontend_worker_replacement_generation(
+                                FrontendRuntimeId(1_000_000),
+                                generation + 1,
+                            )
                             .unwrap();
                     }
                     generation
@@ -1053,7 +1068,10 @@ mod tests {
                     if fence_after_accept {
                         guard
                             .frontend_txn()
-                            .fence_frontend_worker_replacement_generation(1_000_000, generation + 1)
+                            .fence_frontend_worker_replacement_generation(
+                                FrontendRuntimeId(1_000_000),
+                                generation + 1,
+                            )
                             .unwrap();
                     }
                     guard.query().frontend_runtime_snapshot(1_000_000).unwrap()
@@ -1064,7 +1082,7 @@ mod tests {
                         .lock()
                         .unwrap()
                         .frontend_txn()
-                        .prepare_frontend_worker_generation(1_000_000, kind)
+                        .prepare_frontend_worker_generation(FrontendRuntimeId(1_000_000), kind)
                     {
                         Ok(value) => {
                             next = Some(value);
@@ -1090,7 +1108,7 @@ mod tests {
                             }).count(), 1
                     );
                     guard.frontend_txn().request_worker_stop_for_join(
-                        1_000_000,
+                        FrontendRuntimeId(1_000_000),
                         kind,
                         FrontendWorkerCancelReason::FrontendClosing,
                     )
@@ -1150,7 +1168,7 @@ mod tests {
                         )]);
                         let generation = guard
                             .frontend_txn()
-                            .prepare_frontend_worker_generation(ID, kind)
+                            .prepare_frontend_worker_generation(FrontendRuntimeId(ID), kind)
                             .unwrap();
                         commit_frontend_worker_fixture(
                             &mut guard,
@@ -1192,10 +1210,14 @@ mod tests {
                         let mut guard = runtime.lock().unwrap();
                         if !guard
                             .frontend_txn()
-                            .is_frontend_worker_running_for_generation(ID, kind, generation)
+                            .is_frontend_worker_running_for_generation(
+                                FrontendRuntimeId(ID),
+                                kind,
+                                generation,
+                            )
                         {
                             break guard.frontend_txn().request_worker_stop_for_join(
-                                ID,
+                                FrontendRuntimeId(ID),
                                 kind,
                                 FrontendWorkerCancelReason::FrontendClosing,
                             );
@@ -1275,7 +1297,7 @@ mod tests {
         let generation = runtime
             .frontend_txn()
             .prepare_frontend_worker_generation(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
             )
             .unwrap();
@@ -1313,7 +1335,7 @@ mod tests {
 
         let reserved_generation = runtime
             .frontend_txn()
-            .prepare_frontend_worker_replacement_generation(1_000_000)
+            .prepare_frontend_worker_replacement_generation(FrontendRuntimeId(1_000_000))
             .unwrap();
         assert_eq!(reserved_generation, generation + 1);
         assert_eq!(
@@ -1328,7 +1350,7 @@ mod tests {
 
         let outcome = crate::frontend_worker_txn::request_tune_worker_replacement_stop(
             &mut runtime,
-            1_000_000,
+            FrontendRuntimeId(1_000_000),
         )
         .complete();
 
@@ -1364,7 +1386,7 @@ mod tests {
         let generation = runtime
             .frontend_txn()
             .prepare_frontend_worker_generation(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
             )
             .unwrap();
@@ -1389,7 +1411,7 @@ mod tests {
 
         runtime
             .frontend_txn()
-            .clear_frontend_live_reader_descriptor_and_idle(1_000_000)
+            .clear_frontend_live_reader_descriptor_and_idle(FrontendRuntimeId(1_000_000))
             .unwrap();
         let frontend = runtime
             .registry()
@@ -1416,7 +1438,7 @@ mod tests {
         let generation = runtime
             .frontend_txn()
             .prepare_frontend_worker_generation(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
             )
             .unwrap();
@@ -1431,7 +1453,7 @@ mod tests {
         runtime
             .frontend_txn()
             .cancel_frontend_scan_session(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 generation,
                 maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::StopRequested,
             )
@@ -1483,7 +1505,7 @@ mod tests {
             let tune_generation = guard
                 .frontend_txn()
                 .prepare_frontend_worker_generation(
-                    1_000_000,
+                    FrontendRuntimeId(1_000_000),
                     maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
                 )
                 .unwrap();
@@ -1516,18 +1538,21 @@ mod tests {
             let scan_generation = guard
                 .frontend_txn()
                 .prepare_frontend_worker_generation(
-                    1_000_000,
+                    FrontendRuntimeId(1_000_000),
                     maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
                 )
                 .unwrap();
             guard
                 .frontend_txn()
-                .fence_frontend_worker_replacement_generation(1_000_000, scan_generation)
+                .fence_frontend_worker_replacement_generation(
+                    FrontendRuntimeId(1_000_000),
+                    scan_generation,
+                )
                 .unwrap();
             guard
                 .frontend_txn()
                 .commit_frontend_scan_after_fence(
-                    1_000_000,
+                    FrontendRuntimeId(1_000_000),
                     scan_generation,
                     (
                         maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
@@ -1556,7 +1581,7 @@ mod tests {
 
         crate::frontend_worker_txn::close_frontend_workers_and_live_data(
             Arc::clone(&runtime),
-            1_000_000,
+            FrontendRuntimeId(1_000_000),
             maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::FrontendClosing,
         )
         .unwrap();
@@ -1633,7 +1658,7 @@ mod tests {
             let generation = guard
                 .frontend_txn()
                 .prepare_frontend_worker_generation(
-                    1_000_000,
+                    FrontendRuntimeId(1_000_000),
                     maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
                 )
                 .unwrap();
@@ -1678,7 +1703,7 @@ mod tests {
         let close = std::thread::spawn(move || {
             crate::frontend_worker_txn::close_frontend_workers_and_live_data(
                 close_runtime,
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::FrontendClosing,
             )
         });
@@ -1765,7 +1790,7 @@ mod tests {
             assert_eq!(outcome, ServiceBootOutcome::Ready);
             let generation = runtime
                 .frontend_txn()
-                .prepare_frontend_worker_generation(ID, kind)
+                .prepare_frontend_worker_generation(FrontendRuntimeId(ID), kind)
                 .unwrap();
             let result = commit_frontend_worker_fixture(
                 &mut runtime,
@@ -1839,7 +1864,9 @@ mod tests {
         )]);
 
         assert_eq!(outcome, ServiceBootOutcome::Ready);
-        let frontend = runtime.frontend_entry(2_000_001).unwrap();
+        let frontend = runtime
+            .frontend_entry(FrontendRuntimeId(2_000_001))
+            .unwrap();
         assert_eq!(
             frontend.lnb_profile,
             Some(LnbRegistryProfile::EarthPt1FixedLnb)
@@ -2201,7 +2228,7 @@ mod tests {
                             assert_eq!(service.query().frontend_ids(), [second_id]);
                             assert_eq!(
                                 service
-                                    .frontend_entry(second_id)
+                                    .frontend_entry(FrontendRuntimeId(second_id))
                                     .unwrap()
                                     .device_path
                                     .as_os_str(),
@@ -2243,7 +2270,10 @@ mod tests {
                                 let kind = maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune;
                                 let generation = service
                                     .frontend_txn()
-                                    .prepare_frontend_worker_generation(second_id, kind)
+                                    .prepare_frontend_worker_generation(
+                                        FrontendRuntimeId(second_id),
+                                        kind,
+                                    )
                                     .unwrap();
                                 commit_frontend_worker_fixture(&mut service, second_id, generation, kind, if system == FrontendSystem::IsdbS {
                     maleicacid_tuner_hal2_common::FrontendTuneRequest {
@@ -2972,7 +3002,10 @@ mod tests {
                 )]),
                 ServiceBootOutcome::Ready
             );
-            let first = service.frontend_entry(first_id).unwrap().clone();
+            let first = service
+                .frontend_entry(FrontendRuntimeId(first_id))
+                .unwrap()
+                .clone();
             let mut registry = RuntimeRegistry::default();
             registry
                 .register_probe_candidate(first.clone(), Some(key("rail")))
@@ -3226,7 +3259,7 @@ mod tests {
             ServiceBootOutcome::Degraded
         );
         assert!(service.query().lnb_for_frontend_id(1).is_none());
-        assert!(service.frontend_entry(1).is_none());
+        assert!(service.frontend_entry(FrontendRuntimeId(1)).is_none());
         let frontend_ids = service.query().frontend_ids();
         assert!(!frontend_ids.is_empty());
         assert_eq!(service.query().lnb_ids().len(), frontend_ids.len());
@@ -3408,7 +3441,7 @@ mod tests {
         let reader = Box::new(std::io::Cursor::new(stream));
         let mut owner = crate::start_frontend_demux_live_pump_from_reader(
             Arc::clone(&runtime),
-            1_000_000,
+            FrontendRuntimeId(1_000_000),
             0,
             reader,
             maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptor::dvb_dvr_device(
@@ -4566,7 +4599,7 @@ mod tests {
 
         runtime
             .push_frontend_ts_packet_to_bound_demuxes(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 &scrambled_payload_packet(200),
                 &crate::descrambler_key_table::DescramblerPacketKeys::default(),
             )
@@ -4651,7 +4684,7 @@ mod tests {
 
         runtime
             .push_frontend_ts_packet_to_bound_demuxes(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 &scrambled_payload_packet(200),
                 &crate::descrambler_key_table::DescramblerPacketKeys::default(),
             )
@@ -4686,7 +4719,7 @@ mod tests {
         packet[1] |= 0x80;
         runtime
             .push_frontend_ts_packet_to_bound_demuxes(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 &packet,
                 &crate::descrambler_key_table::DescramblerPacketKeys::default(),
             )
@@ -4738,7 +4771,7 @@ mod tests {
 
         runtime
             .push_frontend_ts_packet_to_bound_demuxes(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 &scrambled_payload_packet(200),
                 &crate::descrambler_key_table::DescramblerPacketKeys::default(),
             )
@@ -4814,7 +4847,7 @@ mod tests {
             .snapshot_descrambler_packet_keys(requests);
         let reports = runtime
             .push_frontend_ts_packet_to_bound_demuxes(
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 &encrypted_scrambled_payload_packet(200, &key_slot),
                 &packet_keys,
             )
@@ -4841,7 +4874,11 @@ mod tests {
         let mut packet = encrypted_scrambled_payload_packet(200, &key_slot);
         packet[3] = (packet[3] & 0xf0) | 2;
         runtime
-            .push_frontend_ts_packet_to_bound_demuxes(1_000_000, &packet, &packet_keys)
+            .push_frontend_ts_packet_to_bound_demuxes(
+                FrontendRuntimeId(1_000_000),
+                &packet,
+                &packet_keys,
+            )
             .unwrap();
         let history = runtime.packet_pipeline_diagnostics();
         let record = history
@@ -4873,7 +4910,11 @@ mod tests {
         );
         packet[3] = 0x93;
         let reports = runtime
-            .push_frontend_ts_packet_to_bound_demuxes(1_000_000, &packet, &packet_keys)
+            .push_frontend_ts_packet_to_bound_demuxes(
+                FrontendRuntimeId(1_000_000),
+                &packet,
+                &packet_keys,
+            )
             .unwrap();
         let boundary = reports[0]
             .diagnostics
@@ -4984,7 +5025,7 @@ mod tests {
         let kind = maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune;
         let generation = runtime
             .frontend_txn()
-            .prepare_frontend_worker_generation(frontend_id, kind)
+            .prepare_frontend_worker_generation(FrontendRuntimeId(frontend_id), kind)
             .unwrap();
         commit_frontend_worker_fixture(
             &mut runtime,
@@ -4996,7 +5037,7 @@ mod tests {
         .unwrap();
         let descriptor = runtime
             .query()
-            .frontend_live_reader_descriptor_for_live_pump(frontend_id)
+            .frontend_live_reader_descriptor_for_live_pump(FrontendRuntimeId(frontend_id))
             .unwrap()
             .unwrap();
         // descriptor取得後・pump生成前の最後のDemux切断。
@@ -5008,7 +5049,7 @@ mod tests {
         let (send, packets) = mpsc::channel();
         let mut owner = start_frontend_demux_live_pump_from_reader(
             Arc::clone(&runtime),
-            frontend_id,
+            FrontendRuntimeId(frontend_id),
             generation,
             Box::new(GatedReader { entered, packets }),
             descriptor.clone(),
@@ -5063,12 +5104,15 @@ mod tests {
                 .unwrap();
             guard
                 .frontend_txn()
-                .fence_frontend_worker_replacement_generation(frontend_id, generation + 1)
+                .fence_frontend_worker_replacement_generation(
+                    FrontendRuntimeId(frontend_id),
+                    generation + 1,
+                )
                 .unwrap();
             guard
                 .frontend_txn()
                 .commit_frontend_tune_after_fence(
-                    frontend_id,
+                    FrontendRuntimeId(frontend_id),
                     generation + 1,
                     isdbt_request(473_142_857),
                 )
@@ -5094,7 +5138,7 @@ mod tests {
         assert!(report.reached_eof);
         let mut current = FrontendDemuxPacketSink::new(
             Arc::clone(&runtime),
-            frontend_id,
+            FrontendRuntimeId(frontend_id),
             generation + 1,
             Arc::new(DispatchCount(Arc::clone(&wakes))),
         );
@@ -5160,7 +5204,7 @@ mod tests {
         let runtime = Arc::new(Mutex::new(runtime));
         let mut sink = FrontendDemuxPacketSink::new(
             Arc::clone(&runtime),
-            1_000_000,
+            FrontendRuntimeId(1_000_000),
             0,
             Arc::new(NoopFilterEventDispatcher),
         );

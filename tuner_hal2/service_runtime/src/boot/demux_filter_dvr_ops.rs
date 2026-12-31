@@ -164,13 +164,13 @@ impl DemuxFrontendSourceTxn {
 
     pub(crate) const fn unbind(
         demux_id: i32,
-        expected_frontend_id: i32,
+        expected_frontend_id: FrontendRuntimeId,
         reason: PipelineBoundaryReason,
     ) -> Self {
         Self {
             demux_id: DemuxRuntimeId(demux_id),
             mutation: DemuxFrontendSourceMutation::Unbind {
-                expected_frontend_id: FrontendRuntimeId(expected_frontend_id),
+                expected_frontend_id,
                 reason,
             },
         }
@@ -1493,7 +1493,7 @@ mod demux_frontend_source_diagnostic_tests {
         assert!(matches!(
             DemuxFrontendSourceTxn::unbind(
                 demux_id.0,
-                1_000_000,
+                FrontendRuntimeId(1_000_000),
                 PipelineBoundaryReason::FrontendClose,
             )
             .execute(&mut runtime),

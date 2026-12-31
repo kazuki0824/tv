@@ -41,20 +41,20 @@ pub enum FrontendWorkerCancelReason {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct FrontendWorkerKey {
-    pub frontend_id: i32,
+    pub frontend_id: FrontendRuntimeId,
     pub kind: FrontendWorkerKind,
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum FrontendWorkerStartError {
     AlreadyRunning {
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
     },
     #[cfg(test)]
     CompletedFailurePending {
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
         exit: WorkerExit,
@@ -64,7 +64,7 @@ pub enum FrontendWorkerStartError {
         error: HalError,
     },
     PreparedSubmitUnavailable {
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
     },
@@ -77,7 +77,7 @@ pub enum FrontendWorkerDiagnostic {
     PanicOrJoinFailure,
 }
 
-type FrontendDiagnosticWrite = dyn Fn(i32, FrontendWorkerKind, u64, FrontendWorkerDiagnostic) -> Result<(), HalError>
+type FrontendDiagnosticWrite = dyn Fn(FrontendRuntimeId, FrontendWorkerKind, u64, FrontendWorkerDiagnostic) -> Result<(), HalError>
     + Send
     + Sync;
 
@@ -96,7 +96,7 @@ impl std::fmt::Debug for FrontendDiagnosticWriter {
 #[derive(Clone, Debug)]
 struct FrontendDiagnosticDestination {
     writer: FrontendDiagnosticWriter,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     kind: FrontendWorkerKind,
     generation: u64,
 }
@@ -144,21 +144,21 @@ impl From<Result<(), HalError>> for FrontendWorkerCompletion {
 #[derive(Debug, Eq, PartialEq)]
 pub enum FrontendWorkerStopOutcome {
     BackendSubmitFailed {
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
         failure: FrontendBackendSubmitFailure,
     },
     NotRunning,
     StopRequestFailed {
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
         reason: FrontendWorkerCancelReason,
         error: HalError,
     },
     Completed {
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
         exit: WorkerExit,
@@ -215,7 +215,7 @@ impl FrontendWorkerStopOutcome {
     }
 
     fn backend_submit_completion(
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
         result: Result<(), FrontendBackendSubmitFailure>,
@@ -241,7 +241,7 @@ impl FrontendWorkerStopOutcome {
 
 #[derive(Debug)]
 struct FrontendWorkerDetachedJoin {
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     kind: FrontendWorkerKind,
     generation: u64,
     slot: FrontendWorkerSlot,
@@ -290,7 +290,7 @@ impl FrontendWorkerDetachedJoin {
             .wait_until_finished(deadline)?;
         if !finished {
             let phase = self.slot.stop_phase.load(Ordering::Acquire);
-            let _diagnostic_result = writeln!(std::io::stderr(), "frontend stop phase=deadline last_phase={phase} frontend_id={} kind={:?} generation={} obligation=pending", self.frontend_id, self.kind, self.generation);
+            let _diagnostic_result = writeln!(std::io::stderr(), "frontend stop phase=deadline last_phase={phase} frontend_id={} kind={:?} generation={} obligation=pending", self.frontend_id.0, self.kind, self.generation);
         }
         Ok(finished)
     }
@@ -298,7 +298,7 @@ impl FrontendWorkerDetachedJoin {
 
 #[derive(Debug)]
 struct FrontendBackendSubmitDetachedJoin {
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     kind: FrontendWorkerKind,
     generation: u64,
     ticket: FrontendBackendSubmitTicket,
@@ -400,7 +400,7 @@ impl FrontendWorkerCleanup {
 enum FrontendWorkerStopTicketKind {
     Immediate(FrontendWorkerStopOutcome),
     Retained {
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
         reason: FrontendWorkerCancelReason,
@@ -428,7 +428,7 @@ pub enum FrontendWorkerSubmitWait {
 }
 
 fn cleanup_authority_failure(
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     kind: FrontendWorkerKind,
     generation: u64,
     reason: FrontendWorkerCancelReason,
@@ -770,7 +770,7 @@ enum FrontendStopPhase {
 /// ```
 #[derive(Clone, Debug)]
 pub struct FrontendWorkerContext {
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     kind: FrontendWorkerKind,
     generation: u64,
     control: WorkerContext,
@@ -963,7 +963,7 @@ impl FrontendWorkerContext {
         self.quarantined_live_pump.get_or_init(|| (session, pump));
     }
 
-    pub fn frontend_id(&self) -> i32 {
+    pub fn frontend_id(&self) -> FrontendRuntimeId {
         self.frontend_id
     }
     pub fn kind(&self) -> FrontendWorkerKind {
@@ -1005,7 +1005,7 @@ impl FrontendWorkerContext {
         let _diagnostic_result = writeln!(
             std::io::stderr(),
             "frontend stop phase={phase} frontend_id={} kind={:?} generation={}",
-            self.frontend_id,
+            self.frontend_id.0,
             self.kind,
             self.generation
         );
@@ -1028,7 +1028,7 @@ impl FrontendWorkerContext {
             Ordering::Release,
         );
         let _diagnostic_result = writeln!(std::io::stderr(), "frontend stop phase=backend_stop_returned frontend_id={} kind={:?} generation={} elapsed_us={} result={:?}",
-            self.frontend_id, self.kind, self.generation, started.elapsed().as_micros(), result);
+            self.frontend_id.0, self.kind, self.generation, started.elapsed().as_micros(), result);
         result
     }
 
@@ -1188,7 +1188,12 @@ pub struct FrontendWorkerRegistry {
 impl FrontendWorkerRegistry {
     /// サービスの既存診断先をslot・回収票の発行に先立って固定する。
     pub fn with_diagnostic_writer(
-        writer: impl Fn(i32, FrontendWorkerKind, u64, FrontendWorkerDiagnostic) -> Result<(), HalError>
+        writer: impl Fn(
+                FrontendRuntimeId,
+                FrontendWorkerKind,
+                u64,
+                FrontendWorkerDiagnostic,
+            ) -> Result<(), HalError>
             + Send
             + Sync
             + 'static,
@@ -1211,8 +1216,7 @@ impl FrontendWorkerRegistry {
         kind: Option<FrontendWorkerKind>,
     ) -> bool {
         let matches = |key: &FrontendWorkerKey| {
-            FrontendRuntimeId(key.frontend_id) == frontend_id
-                && kind.map_or(true, |kind| key.kind == kind)
+            key.frontend_id == frontend_id && kind.map_or(true, |kind| key.kind == kind)
         };
         self.cleanup
             .iter()
@@ -1246,13 +1250,15 @@ impl FrontendWorkerRegistry {
         proven_generation: Option<u64>,
     ) -> bool {
         // detached/隔離回収義務はいかなる世代の証跡でも上書きしない。
-        if self.cleanup.iter().any(|(key, _, owner)| {
-            FrontendRuntimeId(key.frontend_id) == frontend_id && owner.is_pending()
-        }) {
+        if self
+            .cleanup
+            .iter()
+            .any(|(key, _, owner)| key.frontend_id == frontend_id && owner.is_pending())
+        {
             return true;
         }
         self.slots.iter().any(|(key, slot)| {
-            if FrontendRuntimeId(key.frontend_id) != frontend_id {
+            if key.frontend_id != frontend_id {
                 return false;
             }
             if slot.quarantined_live_pump.get().is_some() {
@@ -1329,7 +1335,7 @@ impl FrontendWorkerRegistry {
     #[cfg(test)]
     pub(super) fn retain_backend_submit_cleanup(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
         ticket: FrontendBackendSubmitTicket,
@@ -1355,7 +1361,7 @@ impl FrontendWorkerRegistry {
 
     fn start_after_cleanup_gate<F, R, G>(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
         job: F,
@@ -1432,7 +1438,7 @@ impl FrontendWorkerRegistry {
             let completion = terminal.completion;
             let result = &completion.result;
             worker_stop_phase.store(FrontendStopPhase::TerminalHandoff as u8, Ordering::Release);
-            let _diagnostic_result = writeln!(std::io::stderr(), "frontend stop phase=terminal_handoff frontend_id={frontend_id} kind={kind:?} generation={generation} result={result:?}");
+            let _diagnostic_result = writeln!(std::io::stderr(), "frontend stop phase=terminal_handoff frontend_id={} kind={kind:?} generation={generation} result={result:?}", frontend_id.0);
             // 終端受付も完了した実結果だけを発行前に診断する。panicなら回収側がJoinを記録する。
             if let (Some(destination), Some(error)) = (worker_diagnostic_destination.as_ref(), terminal.operation_failure) {
                 destination.record(FrontendWorkerDiagnostic::OperationFailure(error));
@@ -1461,7 +1467,7 @@ impl FrontendWorkerRegistry {
     #[cfg(test)]
     pub fn start<F, R>(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
         job: F,
@@ -1639,7 +1645,7 @@ impl FrontendWorkerRegistry {
 
     pub fn request_stop_for_join(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         reason: FrontendWorkerCancelReason,
     ) -> FrontendWorkerStopTicket {
@@ -1703,7 +1709,7 @@ impl FrontendWorkerRegistry {
     #[cfg(test)]
     pub fn take_completed(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
     ) -> Option<FrontendWorkerStopOutcome> {
         let key = FrontendWorkerKey { frontend_id, kind };
@@ -1738,7 +1744,7 @@ impl FrontendWorkerRegistry {
 
     pub fn running_generation(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
     ) -> Option<u64> {
         let key = FrontendWorkerKey { frontend_id, kind };
@@ -1794,17 +1800,24 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let mut registry = FrontendWorkerRegistry::default();
         registry
-            .start(1, FrontendWorkerKind::Tune, 2, move |_| {
-                TEARDOWN.with(|slot| *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx)));
-                Ok(())
-            })
+            .start(
+                FrontendRuntimeId(1),
+                FrontendWorkerKind::Tune,
+                2,
+                move |_| {
+                    TEARDOWN
+                        .with(|slot| *slot.borrow_mut() = Some(Teardown(entered_tx, release_rx)));
+                    Ok(())
+                },
+            )
             .unwrap();
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let query = std::thread::spawn(move || {
-            let result = registry.running_generation(1, FrontendWorkerKind::Tune);
+            let result =
+                registry.running_generation(FrontendRuntimeId(1), FrontendWorkerKind::Tune);
             result_tx.send(result).unwrap();
             registry
         });
@@ -1815,7 +1828,7 @@ mod tests {
         assert!(matches!(
             registry
                 .request_stop_for_join(
-                    1,
+                    FrontendRuntimeId(1),
                     FrontendWorkerKind::Tune,
                     FrontendWorkerCancelReason::StopRequested
                 )
@@ -1834,17 +1847,22 @@ mod tests {
             let primary = HalError::Unsupported("worker body failure");
             let error = primary.clone();
             registry
-                .start(1, FrontendWorkerKind::Tune, 1, move |_| {
-                    FrontendWorkerCompletion {
+                .start(
+                    FrontendRuntimeId(1),
+                    FrontendWorkerKind::Tune,
+                    1,
+                    move |_| FrontendWorkerCompletion {
                         result: Err(error),
                         cleanup_result: Ok(()),
-                    }
-                })
+                    },
+                )
                 .unwrap();
             let outcome = if collect {
                 let deadline = std::time::Instant::now() + Duration::from_secs(1);
                 loop {
-                    if let Some(outcome) = registry.take_completed(1, FrontendWorkerKind::Tune) {
+                    if let Some(outcome) =
+                        registry.take_completed(FrontendRuntimeId(1), FrontendWorkerKind::Tune)
+                    {
                         break outcome;
                     }
                     assert!(std::time::Instant::now() < deadline);
@@ -1853,7 +1871,7 @@ mod tests {
             } else {
                 registry
                     .request_stop_for_join(
-                        1,
+                        FrontendRuntimeId(1),
                         FrontendWorkerKind::Tune,
                         FrontendWorkerCancelReason::FrontendClosing,
                     )
@@ -1864,7 +1882,12 @@ mod tests {
             );
             assert!(!registry.has_cleanup_obligations());
             assert!(registry
-                .start(1, FrontendWorkerKind::Tune, 2, |_| Ok(()))
+                .start(
+                    FrontendRuntimeId(1),
+                    FrontendWorkerKind::Tune,
+                    2,
+                    |_| Ok(())
+                )
                 .is_ok());
         }
     }
@@ -1874,7 +1897,7 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         registry
             .start(
-                1,
+                FrontendRuntimeId(1),
                 FrontendWorkerKind::Tune,
                 1,
                 |_| -> Result<(), HalError> { panic!("join result unknown") },
@@ -1882,7 +1905,9 @@ mod tests {
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         loop {
-            if let Some(outcome) = registry.take_completed(1, FrontendWorkerKind::Tune) {
+            if let Some(outcome) =
+                registry.take_completed(FrontendRuntimeId(1), FrontendWorkerKind::Tune)
+            {
                 assert!(matches!(
                     outcome,
                     FrontendWorkerStopOutcome::Completed {
@@ -1898,7 +1923,12 @@ mod tests {
         }
         assert!(registry.has_cleanup_obligations());
         assert!(registry
-            .start(1, FrontendWorkerKind::Tune, 2, |_| Ok(()))
+            .start(
+                FrontendRuntimeId(1),
+                FrontendWorkerKind::Tune,
+                2,
+                |_| Ok(())
+            )
             .is_err());
     }
 
@@ -1907,14 +1937,19 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (done, wait) = std::sync::mpsc::channel();
         registry
-            .start(7, FrontendWorkerKind::Tune, 3, move |context| {
-                wait.recv().unwrap();
-                context.cancel_reason()?;
-                Ok(())
-            })
+            .start(
+                FrontendRuntimeId(7),
+                FrontendWorkerKind::Tune,
+                3,
+                move |context| {
+                    wait.recv().unwrap();
+                    context.cancel_reason()?;
+                    Ok(())
+                },
+            )
             .unwrap();
         let key = FrontendWorkerKey {
-            frontend_id: 7,
+            frontend_id: FrontendRuntimeId(7),
             kind: FrontendWorkerKind::Tune,
         };
         let reason = Arc::clone(&registry.slots.get(&key).unwrap().cancel_reason);
@@ -1925,7 +1960,7 @@ mod tests {
         for _ in 0..2 {
             let outcome = registry
                 .request_stop_for_join(
-                    7,
+                    FrontendRuntimeId(7),
                     FrontendWorkerKind::Tune,
                     FrontendWorkerCancelReason::StopRequested,
                 )
@@ -1960,7 +1995,7 @@ mod tests {
             FrontendSystem,
         };
         FrontendBackendTunePlan::new(
-            7,
+            FrontendRuntimeId(7),
             generation,
             FrontendBackendKind::LinuxDvb,
             FrontendDevicePath::new("/unused-submit-test"),
@@ -2007,7 +2042,7 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
             .is_err());
         let cancellation = registry.request_stop_for_join(
-            7,
+            FrontendRuntimeId(7),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -2038,7 +2073,9 @@ mod tests {
             .unwrap();
         assert_eq!(started_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
         for _ in 0..100 {
-            if let Some(outcome) = registry.take_completed(7, FrontendWorkerKind::Tune) {
+            if let Some(outcome) =
+                registry.take_completed(FrontendRuntimeId(7), FrontendWorkerKind::Tune)
+            {
                 assert!(matches!(
                     outcome,
                     FrontendWorkerStopOutcome::Completed { result: Ok(()), .. }
@@ -2058,7 +2095,7 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
             .unwrap();
         let key = FrontendWorkerKey {
-            frontend_id: 7,
+            frontend_id: FrontendRuntimeId(7),
             kind: FrontendWorkerKind::Tune,
         };
         let (_, generation, owner) = registry
@@ -2077,7 +2114,7 @@ mod tests {
         let newer = FrontendWorkerStopTicket {
             diagnostic_writer: None,
             kind: FrontendWorkerStopTicketKind::Retained {
-                frontend_id: 7,
+                frontend_id: FrontendRuntimeId(7),
                 kind: FrontendWorkerKind::Tune,
                 generation: 1,
                 reason: FrontendWorkerCancelReason::StopRequested,
@@ -2122,7 +2159,7 @@ mod tests {
                             let (started_tx, started_rx) = mpsc::channel();
                             let (release_tx, release_rx) = mpsc::channel();
                             registry
-                                .start(7, kind, 12, move |_| {
+                                .start(FrontendRuntimeId(7), kind, 12, move |_| {
                                     started_tx.send(()).unwrap();
                                     release_rx.recv().unwrap();
                                     assert!(!interrupted, "実worker panic");
@@ -2131,7 +2168,7 @@ mod tests {
                                 .unwrap();
                             started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                             let mut ticket = registry.request_stop_for_join(
-                                7,
+                                FrontendRuntimeId(7),
                                 kind,
                                 FrontendWorkerCancelReason::StopRequested,
                             );
@@ -2185,7 +2222,7 @@ mod tests {
                                     kind: WorkerCleanupFailureKind::Interrupted,
                                 };
                                 assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
-                                    frontend_id: 7, kind: returned_kind, generation: 12,
+                                    frontend_id: FrontendRuntimeId(7), kind: returned_kind, generation: 12,
                                     exit: WorkerExit::PanicOrJoinFailure,
                                     result: Err(ref primary), cleanup_result: Err(ref cleanup),
                                 } if returned_kind == kind && primary == &error && cleanup == &error));
@@ -2193,7 +2230,7 @@ mod tests {
                                 assert!(matches!(
                                     registry
                                         .request_stop_for_join(
-                                            7,
+                                            FrontendRuntimeId(7),
                                             kind,
                                             FrontendWorkerCancelReason::FrontendClosing
                                         )
@@ -2208,12 +2245,12 @@ mod tests {
                                 assert_eq!(attempts.load(Ordering::Relaxed), 2);
                                 assert!(matches!(
                                     recorded.lock().unwrap().as_slice(),
-                                    [(7, actual_kind, 12, FrontendWorkerDiagnostic::PanicOrJoinFailure)]
+                                    [(FrontendRuntimeId(7), actual_kind, 12, FrontendWorkerDiagnostic::PanicOrJoinFailure)]
                                     if *actual_kind == kind
                                 ));
                             } else {
                                 assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
-                                    frontend_id: 7, kind: returned_kind, generation: 12,
+                                    frontend_id: FrontendRuntimeId(7), kind: returned_kind, generation: 12,
                                     result: Ok(()), cleanup_result: Ok(()), ..
                                 } if returned_kind == kind));
                                 assert!(!registry.has_cleanup_obligations());
@@ -2235,7 +2272,7 @@ mod tests {
                 let (started, starting) = mpsc::channel();
                 let (release_worker, wait_worker) = mpsc::channel();
                 registry
-                    .start(7, kind, 12, move |_| {
+                    .start(FrontendRuntimeId(7), kind, 12, move |_| {
                         started.send(()).unwrap();
                         wait_worker.recv().unwrap();
                         FrontendWorkerCompletion::new(
@@ -2250,7 +2287,7 @@ mod tests {
                     .unwrap();
                 starting.recv_timeout(Duration::from_secs(2)).unwrap();
                 let current = registry.request_stop_for_join(
-                    7,
+                    FrontendRuntimeId(7),
                     kind,
                     FrontendWorkerCancelReason::StopRequested,
                 );
@@ -2269,12 +2306,16 @@ mod tests {
                 });
                 executing_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 let executing_outcome = registry
-                    .request_stop_for_join(7, kind, FrontendWorkerCancelReason::FrontendClosing)
+                    .request_stop_for_join(
+                        FrontendRuntimeId(7),
+                        kind,
+                        FrontendWorkerCancelReason::FrontendClosing,
+                    )
                     .complete();
                 assert!(matches!(
                     executing_outcome,
                     FrontendWorkerStopOutcome::StopRequestFailed {
-                        frontend_id: 7,
+                        frontend_id: FrontendRuntimeId(7),
                         generation: 12,
                         reason: FrontendWorkerCancelReason::FrontendClosing,
                         error: HalError::WorkerCleanupFailed {
@@ -2300,7 +2341,11 @@ mod tests {
                 };
                 let refusal = if cleanup_failed {
                     registry
-                        .request_stop_for_join(7, kind, FrontendWorkerCancelReason::FrontendClosing)
+                        .request_stop_for_join(
+                            FrontendRuntimeId(7),
+                            kind,
+                            FrontendWorkerCancelReason::FrontendClosing,
+                        )
                         .complete()
                 } else {
                     // retain時のpending観測からissueまでに現行回収が成功した場合の実発行入口。
@@ -2316,7 +2361,7 @@ mod tests {
                 };
                 assert!(
                     matches!(refusal, FrontendWorkerStopOutcome::StopRequestFailed {
-                    frontend_id: 7, generation: 12, reason: FrontendWorkerCancelReason::FrontendClosing,
+                    frontend_id: FrontendRuntimeId(7), generation: 12, reason: FrontendWorkerCancelReason::FrontendClosing,
                     error: HalError::WorkerCleanupFailed { kind }, ..
                 } if kind == expected)
                 );
@@ -2332,12 +2377,17 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
             .unwrap();
         assert!(matches!(
-            registry.start(7, FrontendWorkerKind::Tune, 1, |_| Ok(())),
+            registry.start(
+                FrontendRuntimeId(7),
+                FrontendWorkerKind::Tune,
+                1,
+                |_| Ok(())
+            ),
             Err(FrontendWorkerStartError::AlreadyRunning { generation: 1, .. })
         ));
         std::mem::forget(ticket);
         let cleanup = registry.request_stop_for_join(
-            7,
+            FrontendRuntimeId(7),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -2350,13 +2400,18 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (started_tx, started_rx) = mpsc::channel();
         registry
-            .start(7, FrontendWorkerKind::Tune, 1, move |ctx| {
-                started_tx.send(()).unwrap();
-                while !ctx.cancel_requested() {
-                    ctx.wait_until(Some(std::time::Instant::now() + Duration::from_millis(10)));
-                }
-                Ok(())
-            })
+            .start(
+                FrontendRuntimeId(7),
+                FrontendWorkerKind::Tune,
+                1,
+                move |ctx| {
+                    started_tx.send(()).unwrap();
+                    while !ctx.cancel_requested() {
+                        ctx.wait_until(Some(std::time::Instant::now() + Duration::from_millis(10)));
+                    }
+                    Ok(())
+                },
+            )
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 
@@ -2369,7 +2424,7 @@ mod tests {
         ));
 
         let cleanup = registry.request_stop_for_join(
-            7,
+            FrontendRuntimeId(7),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -2385,7 +2440,7 @@ mod tests {
             }
         ));
         let prepared_cleanup = registry.request_stop_for_join(
-            7,
+            FrontendRuntimeId(7),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -2403,7 +2458,7 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
             .unwrap();
         let cancellation = registry.request_stop_for_join(
-            7,
+            FrontendRuntimeId(7),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -2437,7 +2492,7 @@ mod tests {
         assert!(matches!(
             registry
                 .request_stop_for_join(
-                    7,
+                    FrontendRuntimeId(7),
                     FrontendWorkerKind::Tune,
                     FrontendWorkerCancelReason::StopRequested
                 )
@@ -2480,13 +2535,18 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (ready_tx, ready_rx) = mpsc::channel();
         registry
-            .start(7, FrontendWorkerKind::Tune, 1, move |ctx| {
-                ready_tx.send(()).unwrap();
-                while !ctx.cancel_requested() {
-                    ctx.wait_until(None);
-                }
-                Ok(())
-            })
+            .start(
+                FrontendRuntimeId(7),
+                FrontendWorkerKind::Tune,
+                1,
+                move |ctx| {
+                    ready_tx.send(()).unwrap();
+                    while !ctx.cancel_requested() {
+                        ctx.wait_until(None);
+                    }
+                    Ok(())
+                },
+            )
             .unwrap();
         ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let submit = registry
@@ -2494,7 +2554,7 @@ mod tests {
             .unwrap();
         drop(submit);
         let stop = registry.request_stop_for_join(
-            7,
+            FrontendRuntimeId(7),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -2507,7 +2567,7 @@ mod tests {
         ));
         assert!(registry.has_cleanup_obligations());
         let submit_stop = registry.request_stop_for_join(
-            7,
+            FrontendRuntimeId(7),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -2528,28 +2588,33 @@ mod tests {
             let (return_tx, return_rx) = mpsc::channel();
             let (terminal_tx, terminal_rx) = mpsc::channel();
             registry
-                .start(7, FrontendWorkerKind::Tune, 42, move |ctx| {
-                    ctx_tx.send(ctx.clone()).unwrap();
-                    while !ctx.cancel_requested() {
-                        ctx.wait_until(None);
-                    }
-                    let result = ctx.observe_backend_stop(|| {
-                        entered_tx.send(()).unwrap();
-                        stop_rx.recv().unwrap();
-                        if fail {
-                            Err(HalError::cleanup_failed("backend停止", "注入失敗"))
-                        } else {
-                            Ok(())
+                .start(
+                    FrontendRuntimeId(7),
+                    FrontendWorkerKind::Tune,
+                    42,
+                    move |ctx| {
+                        ctx_tx.send(ctx.clone()).unwrap();
+                        while !ctx.cancel_requested() {
+                            ctx.wait_until(None);
                         }
-                    });
-                    return_tx.send(()).unwrap();
-                    terminal_rx.recv().unwrap();
-                    result
-                })
+                        let result = ctx.observe_backend_stop(|| {
+                            entered_tx.send(()).unwrap();
+                            stop_rx.recv().unwrap();
+                            if fail {
+                                Err(HalError::cleanup_failed("backend停止", "注入失敗"))
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        return_tx.send(()).unwrap();
+                        terminal_rx.recv().unwrap();
+                        result
+                    },
+                )
                 .unwrap();
             let ctx = ctx_rx.recv_timeout(Duration::from_secs(1)).unwrap();
             let ticket = registry.request_stop_for_join(
-                7,
+                FrontendRuntimeId(7),
                 FrontendWorkerKind::Tune,
                 FrontendWorkerCancelReason::StopRequested,
             );
@@ -2563,7 +2628,9 @@ mod tests {
             );
             assert!(registry.has_cleanup_obligations());
             assert!(matches!(
-                registry.start(7, FrontendWorkerKind::Tune, 43, |_| Ok(())),
+                registry.start(FrontendRuntimeId(7), FrontendWorkerKind::Tune, 43, |_| Ok(
+                    ()
+                )),
                 Err(FrontendWorkerStartError::AlreadyRunning { .. })
             ));
             stop_tx.send(()).unwrap();
@@ -2590,21 +2657,31 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (tx, rx) = mpsc::channel();
         registry
-            .start(7, FrontendWorkerKind::Tune, 1, move |ctx| {
-                tx.send(ctx.generation()).unwrap();
-                while !ctx.cancel_requested() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                Ok(())
-            })
+            .start(
+                FrontendRuntimeId(7),
+                FrontendWorkerKind::Tune,
+                1,
+                move |ctx| {
+                    tx.send(ctx.generation()).unwrap();
+                    while !ctx.cancel_requested() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                },
+            )
             .unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), 1);
         assert!(matches!(
-            registry.start(7, FrontendWorkerKind::Tune, 2, |_| Ok(())),
+            registry.start(
+                FrontendRuntimeId(7),
+                FrontendWorkerKind::Tune,
+                2,
+                |_| Ok(())
+            ),
             Err(FrontendWorkerStartError::AlreadyRunning { generation: 1, .. })
         ));
         let ticket = registry.request_stop_for_join(
-            7,
+            FrontendRuntimeId(7),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -2626,18 +2703,23 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let (reason_tx, reason_rx) = mpsc::channel();
         registry
-            .start(10, FrontendWorkerKind::Scan, 5, move |ctx| {
-                started_tx.send(()).unwrap();
-                while !ctx.cancel_requested() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                reason_tx.send(ctx.cancel_reason().unwrap()).unwrap();
-                Ok(())
-            })
+            .start(
+                FrontendRuntimeId(10),
+                FrontendWorkerKind::Scan,
+                5,
+                move |ctx| {
+                    started_tx.send(()).unwrap();
+                    while !ctx.cancel_requested() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    reason_tx.send(ctx.cancel_reason().unwrap()).unwrap();
+                    Ok(())
+                },
+            )
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         let ticket = registry.request_stop_for_join(
-            10,
+            FrontendRuntimeId(10),
             FrontendWorkerKind::Scan,
             FrontendWorkerCancelReason::SupersededByNewRequest,
         );
@@ -2661,15 +2743,20 @@ mod tests {
     fn completed_worker_result_is_reported_and_slot_removed() {
         let mut registry = FrontendWorkerRegistry::default();
         registry
-            .start(8, FrontendWorkerKind::Scan, 3, |_| Ok(()))
+            .start(
+                FrontendRuntimeId(8),
+                FrontendWorkerKind::Scan,
+                3,
+                |_| Ok(()),
+            )
             .unwrap();
         for _ in 0..100 {
             if registry
-                .take_completed(8, FrontendWorkerKind::Scan)
+                .take_completed(FrontendRuntimeId(8), FrontendWorkerKind::Scan)
                 .is_some()
             {
                 assert!(registry
-                    .running_generation(8, FrontendWorkerKind::Scan)
+                    .running_generation(FrontendRuntimeId(8), FrontendWorkerKind::Scan)
                     .is_none());
                 return;
             }
@@ -2682,7 +2769,7 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         registry
             .start(
-                9,
+                FrontendRuntimeId(9),
                 FrontendWorkerKind::Tune,
                 4,
                 |_| -> Result<(), HalError> {
@@ -2695,11 +2782,11 @@ mod tests {
             .unwrap();
         for _ in 0..100 {
             if let Some(FrontendWorkerStopOutcome::Completed { result, .. }) =
-                registry.take_completed(9, FrontendWorkerKind::Tune)
+                registry.take_completed(FrontendRuntimeId(9), FrontendWorkerKind::Tune)
             {
                 assert!(result.is_err());
                 assert!(registry
-                    .running_generation(9, FrontendWorkerKind::Tune)
+                    .running_generation(FrontendRuntimeId(9), FrontendWorkerKind::Tune)
                     .is_none());
                 return;
             }
@@ -2713,23 +2800,28 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (started_tx, started_rx) = mpsc::channel();
         registry
-            .start(12, FrontendWorkerKind::Scan, 8, move |ctx| {
-                started_tx.send(()).unwrap();
-                while !ctx.cancel_requested() {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                assert_eq!(
-                    ctx.cancel_reason().unwrap(),
-                    Some(FrontendWorkerCancelReason::SupersededByNewRequest)
-                );
-                Ok(())
-            })
+            .start(
+                FrontendRuntimeId(12),
+                FrontendWorkerKind::Scan,
+                8,
+                move |ctx| {
+                    started_tx.send(()).unwrap();
+                    while !ctx.cancel_requested() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert_eq!(
+                        ctx.cancel_reason().unwrap(),
+                        Some(FrontendWorkerCancelReason::SupersededByNewRequest)
+                    );
+                    Ok(())
+                },
+            )
             .unwrap();
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(matches!(
             registry
                 .request_stop_for_join(
-                    12,
+                    FrontendRuntimeId(12),
                     FrontendWorkerKind::Scan,
                     FrontendWorkerCancelReason::SupersededByNewRequest
                 )
@@ -2741,7 +2833,9 @@ mod tests {
             }
         ));
         assert!(matches!(
-            registry.start(12, FrontendWorkerKind::Scan, 9, |_| Ok(())),
+            registry.start(FrontendRuntimeId(12), FrontendWorkerKind::Scan, 9, |_| Ok(
+                ()
+            )),
             Ok(())
         ));
     }
@@ -2813,7 +2907,7 @@ mod tests {
                         !expected_cleanup
                     );
                     let ticket = registry.request_stop_for_join(
-                        frontend_id.0,
+                        frontend_id,
                         kind,
                         FrontendWorkerCancelReason::FrontendClosing,
                     );
@@ -2916,7 +3010,7 @@ mod tests {
                     let worker_failure = failure.clone();
                     registry
                         .start_after_cleanup_gate(
-                            id.0,
+                            id,
                             kind,
                             1,
                             move |context| {
@@ -2942,13 +3036,13 @@ mod tests {
                     assert!(registry.owns_frontend_worker_context(&context));
                     assert!(registry.has_frontend_cleanup_obligations(id, None));
                     let mut foreign = FrontendWorkerRegistry::default();
-                    foreign.start(id.0, kind, 1, |_| Ok(())).unwrap();
+                    foreign.start(id, kind, 1, |_| Ok(())).unwrap();
                     assert!(!foreign.owns_frontend_worker_context(&context));
                     assert!(foreign.has_frontend_cleanup_obligations(id, None));
                     assert!(matches!(
                         foreign
                             .request_stop_for_join(
-                                id.0,
+                                id,
                                 kind,
                                 FrontendWorkerCancelReason::FrontendClosing
                             )
@@ -2966,7 +3060,7 @@ mod tests {
                     );
                     assert!(registry.has_uncollected_frontend_cleanup(id, None));
                     let ticket = registry.request_stop_for_join(
-                        id.0,
+                        id,
                         kind,
                         FrontendWorkerCancelReason::FrontendClosing,
                     );
@@ -2987,14 +3081,14 @@ mod tests {
                         !cleanup_succeeded
                     );
                     if cleanup_succeeded {
-                        registry.start(id.0, kind, 2, |_| Ok(())).unwrap();
+                        registry.start(id, kind, 2, |_| Ok(())).unwrap();
                         assert!(!registry.owns_frontend_worker_context(&context));
                         assert!(registry.has_frontend_cleanup_obligations(id, Some(1)));
                         assert!(registry.has_frontend_cleanup_obligations(id, None));
                         assert!(matches!(
                             registry
                                 .request_stop_for_join(
-                                    id.0,
+                                    id,
                                     kind,
                                     FrontendWorkerCancelReason::FrontendClosing
                                 )
@@ -3015,7 +3109,7 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         registry
             .start(
-                13,
+                FrontendRuntimeId(13),
                 FrontendWorkerKind::Tune,
                 9,
                 |_| -> Result<(), HalError> {
@@ -3029,7 +3123,7 @@ mod tests {
         for _ in 0..100 {
             registry.clear_finished();
             if let Some(FrontendWorkerStopOutcome::Completed { result, .. }) =
-                registry.take_completed(13, FrontendWorkerKind::Tune)
+                registry.take_completed(FrontendRuntimeId(13), FrontendWorkerKind::Tune)
             {
                 assert!(result.is_err());
                 return;
@@ -3043,7 +3137,7 @@ mod tests {
     fn missing_worker_result_is_not_converted_to_success() {
         let mut registry = FrontendWorkerRegistry::default();
         let key = FrontendWorkerKey {
-            frontend_id: 14,
+            frontend_id: FrontendRuntimeId(14),
             kind: FrontendWorkerKind::Tune,
         };
         registry.slots.insert(
@@ -3073,7 +3167,7 @@ mod tests {
 
         match registry
             .request_stop_for_join(
-                14,
+                FrontendRuntimeId(14),
                 FrontendWorkerKind::Tune,
                 FrontendWorkerCancelReason::StopRequested,
             )
@@ -3092,7 +3186,7 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         registry
             .start(
-                16,
+                FrontendRuntimeId(16),
                 FrontendWorkerKind::Tune,
                 12,
                 |_| -> Result<(), HalError> {
@@ -3105,10 +3199,12 @@ mod tests {
             .unwrap();
         for _ in 0..100 {
             if matches!(
-                registry.start(16, FrontendWorkerKind::Tune, 13, |_| Ok(())),
+                registry.start(FrontendRuntimeId(16), FrontendWorkerKind::Tune, 13, |_| Ok(
+                    ()
+                )),
                 Err(FrontendWorkerStartError::CompletedFailurePending { generation: 12, .. })
             ) {
-                match registry.take_completed(16, FrontendWorkerKind::Tune) {
+                match registry.take_completed(FrontendRuntimeId(16), FrontendWorkerKind::Tune) {
                     Some(FrontendWorkerStopOutcome::Completed { result, .. }) => {
                         assert!(result.is_err());
                         return;
@@ -3131,7 +3227,7 @@ mod tests {
         let exit = owner_failure_exit(&error);
         registry.slots.insert(
             FrontendWorkerKey {
-                frontend_id: 16,
+                frontend_id: FrontendRuntimeId(16),
                 kind: FrontendWorkerKind::Tune,
             },
             FrontendWorkerSlot {
@@ -3149,9 +3245,11 @@ mod tests {
             },
         );
         assert_eq!(
-            registry.start(16, FrontendWorkerKind::Tune, 13, |_| Ok(())),
+            registry.start(FrontendRuntimeId(16), FrontendWorkerKind::Tune, 13, |_| Ok(
+                ()
+            )),
             Err(FrontendWorkerStartError::CompletedFailurePending {
-                frontend_id: 16,
+                frontend_id: FrontendRuntimeId(16),
                 kind: FrontendWorkerKind::Tune,
                 generation: 12,
                 exit,
@@ -3159,9 +3257,9 @@ mod tests {
             })
         );
         assert_eq!(
-            registry.take_completed(16, FrontendWorkerKind::Tune),
+            registry.take_completed(FrontendRuntimeId(16), FrontendWorkerKind::Tune),
             Some(FrontendWorkerStopOutcome::Completed {
-                frontend_id: 16,
+                frontend_id: FrontendRuntimeId(16),
                 kind: FrontendWorkerKind::Tune,
                 generation: 12,
                 exit,
@@ -3176,7 +3274,7 @@ mod tests {
         for poll in [false, true] {
             let mut registry = FrontendWorkerRegistry::default();
             let key = FrontendWorkerKey {
-                frontend_id: 16,
+                frontend_id: FrontendRuntimeId(16),
                 kind: FrontendWorkerKind::Tune,
             };
             let error = HalError::cleanup_failed("backend停止", "deviceがまだ動作中です");
@@ -3197,7 +3295,7 @@ mod tests {
                 },
             );
             let ticket = registry.request_stop_for_join(
-                16,
+                FrontendRuntimeId(16),
                 FrontendWorkerKind::Tune,
                 FrontendWorkerCancelReason::StopRequested,
             );
@@ -3214,13 +3312,15 @@ mod tests {
             );
             assert!(registry.has_cleanup_obligations());
             assert!(matches!(
-                registry.start(16, FrontendWorkerKind::Tune, 13, |_| Ok(())),
+                registry.start(FrontendRuntimeId(16), FrontendWorkerKind::Tune, 13, |_| Ok(
+                    ()
+                )),
                 Err(FrontendWorkerStartError::AlreadyRunning { generation: 12, .. })
             ));
             assert!(matches!(
                 registry
                     .request_stop_for_join(
-                        16,
+                        FrontendRuntimeId(16),
                         FrontendWorkerKind::Tune,
                         FrontendWorkerCancelReason::StopRequested
                     )
@@ -3242,15 +3342,20 @@ mod tests {
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             registry
-                .start(21, FrontendWorkerKind::Tune, 5, move |_| {
-                    started_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    Ok(())
-                })
+                .start(
+                    FrontendRuntimeId(21),
+                    FrontendWorkerKind::Tune,
+                    5,
+                    move |_| {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(())
+                    },
+                )
                 .unwrap();
             started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
             let first = registry.request_stop_for_join(
-                21,
+                FrontendRuntimeId(21),
                 FrontendWorkerKind::Tune,
                 FrontendWorkerCancelReason::StopRequested,
             );
@@ -3261,11 +3366,13 @@ mod tests {
             }
             assert!(registry.has_cleanup_obligations());
             assert!(matches!(
-                registry.start(21, FrontendWorkerKind::Tune, 6, |_| Ok(())),
+                registry.start(FrontendRuntimeId(21), FrontendWorkerKind::Tune, 6, |_| Ok(
+                    ()
+                )),
                 Err(FrontendWorkerStartError::AlreadyRunning { generation: 5, .. })
             ));
             let next = registry.request_stop_for_join(
-                21,
+                FrontendRuntimeId(21),
                 FrontendWorkerKind::Tune,
                 FrontendWorkerCancelReason::StopRequested,
             );

@@ -13,9 +13,9 @@ use maleicacid_tuner_hal2_common::os_abi::{
 };
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, device_node_path_has_valid_bytes, FrontendBackendKind,
-    FrontendDevicePath, FrontendIsdbtPartialReceptionRequirement, FrontendSystem,
-    FrontendTuneRequest, HalError, HalErrorDetail, HalInternalKind, HalInvalidArgumentKind,
-    PoisonTrackedMutex, RuntimeLockKind,
+    FrontendDevicePath, FrontendIsdbtPartialReceptionRequirement, FrontendRuntimeId,
+    FrontendSystem, FrontendTuneRequest, HalError, HalErrorDetail, HalInternalKind,
+    HalInvalidArgumentKind, PoisonTrackedMutex, RuntimeLockKind,
 };
 
 use super::reader::{FrontendLiveReaderDescriptor, FrontendLiveReaderDescriptorKind};
@@ -268,7 +268,7 @@ impl FrontendControlFdState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrontendBackendTunePlan {
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     generation: u64,
     backend: FrontendBackendKind,
     device_path: FrontendDevicePath,
@@ -277,12 +277,12 @@ pub struct FrontendBackendTunePlan {
 }
 
 impl FrontendBackendTunePlan {
-    pub(super) fn worker_identity(&self) -> (i32, u64) {
+    pub(super) fn worker_identity(&self) -> (FrontendRuntimeId, u64) {
         (self.frontend_id, self.generation)
     }
 
     pub fn new(
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         backend: FrontendBackendKind,
         device_path: FrontendDevicePath,
@@ -298,7 +298,7 @@ impl FrontendBackendTunePlan {
         }
     }
 
-    pub fn frontend_id(&self) -> i32 {
+    pub fn frontend_id(&self) -> FrontendRuntimeId {
         self.frontend_id
     }
 
@@ -1311,7 +1311,6 @@ fn dvb_lnb_voltage_mode(voltage: FrontendLnbVoltage) -> Result<u32, HalError> {
 }
 
 fn initial_signal_state_from_observation(
-    _frontend_id: i32,
     result: Result<FrontendSignalState, HalError>,
 ) -> FrontendSignalState {
     match result {
@@ -1583,10 +1582,8 @@ impl BackendTuneOps for FrontendBackendTuneExecutor {
     }
 
     fn read_initial_status(&mut self) -> Result<(), HalError> {
-        self.initial_signal_state = initial_signal_state_from_observation(
-            self.plan.frontend_id,
-            self.initial_signal_state_after_submit(),
-        );
+        self.initial_signal_state =
+            initial_signal_state_from_observation(self.initial_signal_state_after_submit());
         Ok(())
     }
 
@@ -1855,7 +1852,7 @@ mod tests {
             partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
         FrontendBackendTunePlan::new(
-            10,
+            FrontendRuntimeId(10),
             1,
             backend,
             FrontendDevicePath::new("/dev/null"),
@@ -1877,7 +1874,7 @@ mod tests {
         ] {
             let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
             let mut first = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
-            first.frontend_id = 1;
+            first.frontend_id = FrontendRuntimeId(1);
             let worker = FrontendBackendTuneExecutor::open(first, None).unwrap();
             let shared_fd = worker.file_fd().unwrap();
             // 同じnodeの他論理Frontendは、未束縛でも束縛済みでも物理open/ioctlへ進まない。
@@ -2562,14 +2559,21 @@ mod tests {
         reading.recv_timeout(Duration::from_secs(1)).unwrap();
         let mut registry = FrontendWorkerRegistry::default();
         registry
-            .start(1, FrontendWorkerKind::Tune, 7, move |context| {
-                context.quarantine_failed_live_pump(session, pump);
-                Err(HalError::Unsupported("STOP失敗を注入"))
-            })
+            .start(
+                FrontendRuntimeId(1),
+                FrontendWorkerKind::Tune,
+                7,
+                move |context| {
+                    context.quarantine_failed_live_pump(session, pump);
+                    Err(HalError::Unsupported("STOP失敗を注入"))
+                },
+            )
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         let outcome = loop {
-            if let Some(result) = registry.take_completed(1, FrontendWorkerKind::Tune) {
+            if let Some(result) =
+                registry.take_completed(FrontendRuntimeId(1), FrontendWorkerKind::Tune)
+            {
                 break result;
             }
             assert!(
@@ -2584,7 +2588,12 @@ mod tests {
         ));
         assert!(registry.has_cleanup_obligations());
         assert!(registry
-            .start(1, FrontendWorkerKind::Tune, 8, |_| Ok(()))
+            .start(
+                FrontendRuntimeId(1),
+                FrontendWorkerKind::Tune,
+                8,
+                |_| Ok(())
+            )
             .is_err());
         assert_eq!(
             peer.read(&mut [0]).unwrap_err().kind(),
@@ -2592,7 +2601,7 @@ mod tests {
         );
         let outcome = registry
             .request_stop_for_join(
-                1,
+                FrontendRuntimeId(1),
                 FrontendWorkerKind::Tune,
                 FrontendWorkerCancelReason::StopRequested,
             )
@@ -2626,7 +2635,8 @@ mod tests {
             (FrontendBackendKind::LinuxDvb, BackendTuneStep::ApplyChannel),
         ] {
             let mut executor = fresh_tune_executor(backend);
-            let mut txn = BackendTuneTxn::new(10, 1, executor.plan.request.clone());
+            let mut txn =
+                BackendTuneTxn::new(FrontendRuntimeId(10), 1, executor.plan.request.clone());
             // /dev/nullは機器要求をENOTTYで拒否する。不要なSTOPがあれば巻戻しも失敗する。
             match txn.apply(&mut executor) {
                 BackendTuneOutcome::Failed {
@@ -3247,13 +3257,13 @@ mod tests {
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
         let plan = FrontendBackendTunePlan::new(
-            7,
+            FrontendRuntimeId(7),
             41,
             FrontendBackendKind::LinuxDvb,
             FrontendDevicePath::new("/dev/dvb/adapter0/frontend0"),
             request.clone(),
         );
-        assert_eq!(plan.frontend_id, 7);
+        assert_eq!(plan.frontend_id, FrontendRuntimeId(7));
         assert_eq!(plan.generation, 41);
         assert_eq!(plan.backend, FrontendBackendKind::LinuxDvb);
         assert_eq!(plan.device_path.display(), "/dev/dvb/adapter0/frontend0");
@@ -3275,7 +3285,7 @@ mod tests {
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
         let plan = FrontendBackendTunePlan::new(
-            8,
+            FrontendRuntimeId(8),
             42,
             FrontendBackendKind::Px4CharDevice,
             FrontendDevicePath::new("/dev/px4video0"),
@@ -3300,7 +3310,7 @@ mod tests {
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
         let plan = FrontendBackendTunePlan::new(
-            9,
+            FrontendRuntimeId(9),
             55,
             FrontendBackendKind::LinuxDvb,
             FrontendDevicePath::new("/dev/dvb/adapter0/frontend0"),
@@ -3328,7 +3338,7 @@ mod tests {
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
         let plan = FrontendBackendTunePlan::new(
-            10,
+            FrontendRuntimeId(10),
             77,
             FrontendBackendKind::LinuxDvb,
             FrontendDevicePath::new("/dev/dvb/adapter0/frontend0"),
@@ -3510,12 +3520,16 @@ mod tests {
         })
         .unwrap();
         let mut registry = FrontendWorkerRegistry::default();
-        let first =
-            registry.retain_backend_submit_cleanup(1, FrontendWorkerKind::Tune, 101, ticket);
+        let first = registry.retain_backend_submit_cleanup(
+            FrontendRuntimeId(1),
+            FrontendWorkerKind::Tune,
+            101,
+            ticket,
+        );
         std::mem::forget(first);
         assert!(registry.has_cleanup_obligations());
         let next = registry.request_stop_for_join(
-            1,
+            FrontendRuntimeId(1),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -3553,8 +3567,12 @@ mod tests {
         let failure = expected.clone();
         let ticket = FrontendBackendSubmitTicket::start_with(102, move || Err(failure)).unwrap();
         let mut registry = FrontendWorkerRegistry::default();
-        let ticket =
-            registry.retain_backend_submit_cleanup(1, FrontendWorkerKind::Tune, 102, ticket);
+        let ticket = registry.retain_backend_submit_cleanup(
+            FrontendRuntimeId(1),
+            FrontendWorkerKind::Tune,
+            102,
+            ticket,
+        );
         assert!(
             matches!(ticket.complete(), FrontendWorkerStopOutcome::BackendSubmitFailed { failure, .. } if failure == expected)
         );
@@ -3562,7 +3580,7 @@ mod tests {
         assert!(matches!(
             registry
                 .request_stop_for_join(
-                    1,
+                    FrontendRuntimeId(1),
                     FrontendWorkerKind::Tune,
                     FrontendWorkerCancelReason::StopRequested
                 )
@@ -3578,15 +3596,12 @@ mod tests {
 
     #[test]
     fn dvb_initial_status_observation_failure_falls_back_to_unknown_signal() {
-        let state = initial_signal_state_from_observation(
-            9,
-            Err(HalError::IoctlFailed {
-                backend: "dvb",
-                path: None,
-                op: "FE_READ_STATUS",
-                errno: 5,
-            }),
-        );
+        let state = initial_signal_state_from_observation(Err(HalError::IoctlFailed {
+            backend: "dvb",
+            path: None,
+            op: "FE_READ_STATUS",
+            errno: 5,
+        }));
         assert_eq!(state, FrontendSignalState::Unknown);
     }
 

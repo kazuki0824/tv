@@ -24,7 +24,8 @@ impl FrontendWorkerTerminationUseCase {
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
         let snapshot = runtime
             .query()
-            .frontend_runtime_snapshot(event.frontend_id())?;
+            .frontend_runtime(event.frontend_id())?
+            .snapshot();
         if snapshot.generation != event.owner_generation() {
             return Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale);
         }

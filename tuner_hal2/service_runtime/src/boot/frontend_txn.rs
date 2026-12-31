@@ -26,7 +26,7 @@ use maleicacid_tuner_hal2_device::{
 impl TunerServiceRuntime {
     pub(crate) fn mark_frontend_scan_session_callback_failed(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
         self.frontend_txn()
@@ -35,13 +35,13 @@ impl TunerServiceRuntime {
 
     fn transact_record_live_pump_progress(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         progress: std::sync::Arc<FrontendLivePumpProgress>,
     ) -> Result<(), HalError> {
         let runtime = self
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -53,14 +53,14 @@ impl TunerServiceRuntime {
 
     fn transact_record_live_pump_report(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         report: FrontendLivePumpReport,
         cancel_reason: Option<FrontendWorkerCancelReason>,
     ) -> Result<(), HalError> {
         let runtime = self
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -72,11 +72,11 @@ impl TunerServiceRuntime {
 
     fn transact_stop_frontend_live_data_and_unbind(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
         let runtime = self
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -92,12 +92,11 @@ impl TunerServiceRuntime {
 
     fn transact_close_frontend_live_data_and_unbind(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        let frontend_key = crate::registry::FrontendRuntimeId(frontend_id);
         let runtime = self
             .registry
-            .frontend_runtime_mut(frontend_key)
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -113,13 +112,13 @@ impl TunerServiceRuntime {
 
     fn transact_cancel_frontend_scan_session(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         reason: FrontendWorkerCancelReason,
     ) -> Result<(), HalError> {
         let runtime = self
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -131,12 +130,12 @@ impl TunerServiceRuntime {
 
     fn transact_advance_frontend_scan_session_after_candidate(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<bool, HalError> {
         let runtime = self
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -151,12 +150,12 @@ impl TunerServiceRuntime {
 
     fn transact_mark_frontend_scan_session_locked_reported(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
         let runtime = self
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -171,14 +170,14 @@ impl TunerServiceRuntime {
 
     fn transact_mark_frontend_tune_worker_failed(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         error: HalError,
     ) -> Result<(), HalError> {
         {
             let runtime = self
                 .registry
-                .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+                .frontend_runtime_mut(frontend_id)
                 .ok_or_else(|| {
                     HalError::internal(
                         HalInternalKind::InvariantViolation,
@@ -188,18 +187,18 @@ impl TunerServiceRuntime {
             runtime.mark_tune_worker_failed(generation, error)?;
         }
         self.registry
-            .quarantine_bound_demuxes_for_frontend(crate::registry::FrontendRuntimeId(frontend_id));
+            .quarantine_bound_demuxes_for_frontend(frontend_id);
         Ok(())
     }
 
     fn transact_mark_frontend_tune_no_signal(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
         let runtime = self
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -214,13 +213,13 @@ impl TunerServiceRuntime {
 
     fn transact_mark_frontend_scan_session_backend_failed(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
         {
             let runtime = self
                 .registry
-                .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+                .frontend_runtime_mut(frontend_id)
                 .ok_or_else(|| {
                     HalError::internal(
                         HalInternalKind::InvariantViolation,
@@ -230,19 +229,19 @@ impl TunerServiceRuntime {
             runtime.mark_scan_session_backend_failed(generation)?;
         }
         self.registry
-            .quarantine_bound_demuxes_for_frontend(crate::registry::FrontendRuntimeId(frontend_id));
+            .quarantine_bound_demuxes_for_frontend(frontend_id);
         Ok(())
     }
 
     fn transact_mark_frontend_scan_submit_rejected_after_boundary(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         error: HalError,
     ) -> Result<(), HalError> {
         let runtime = self
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -256,12 +255,12 @@ impl TunerServiceRuntime {
 impl FrontendTxn<'_> {
     pub(crate) fn record_completed_frontend_backend_submit_failure(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         failure: FrontendBackendSubmitFailure,
     ) -> Result<(), HalError> {
         self.runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -273,14 +272,13 @@ impl FrontendTxn<'_> {
 
     pub(crate) fn record_completed_frontend_scan_submit_failure(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         failure: FrontendBackendSubmitFailure,
     ) -> Result<(), HalError> {
-        let frontend_key = crate::registry::FrontendRuntimeId(frontend_id);
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(frontend_key)
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -298,17 +296,16 @@ impl FrontendTxn<'_> {
 
     pub(crate) fn record_frontend_backend_failure_diagnostic(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         step: Option<BackendTuneStep>,
         primary_error: HalError,
         rollback_failure: Option<BackendTuneRollbackFailure>,
     ) -> Result<(), HalError> {
-        let frontend_key = crate::registry::FrontendRuntimeId(frontend_id);
         let backend = self
             .runtime
             .registry
-            .frontend(frontend_key)
+            .frontend(frontend_id)
             .map(|entry| entry.backend)
             .ok_or_else(|| {
                 HalError::internal(
@@ -318,7 +315,7 @@ impl FrontendTxn<'_> {
             })?;
         self.runtime
             .registry
-            .frontend_runtime_mut(frontend_key)
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -348,14 +345,13 @@ impl TunerServiceRuntime {
 impl<'a> FrontendTxn<'a> {
     pub(crate) fn is_stable_locked_tune_reentry(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         request: &FrontendTuneRequest,
     ) -> Result<bool, HalError> {
-        let frontend_key = crate::registry::FrontendRuntimeId(frontend_id);
         let snapshot = self
             .runtime
             .registry
-            .frontend_runtime(frontend_key)
+            .frontend_runtime(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -384,7 +380,7 @@ impl<'a> FrontendTxn<'a> {
         Ok(self
             .runtime
             .registry
-            .frontend_bound_demux_ids(frontend_key)
+            .frontend_bound_demux_ids(frontend_id)
             .into_iter()
             .all(|demux_id| {
                 self.runtime
@@ -442,14 +438,14 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn record_frontend_signal_state(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         signal_state: FrontendSignalState,
     ) -> Result<(), HalError> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -461,14 +457,14 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn record_frontend_stream_id_list(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         stream_ids: Vec<i32>,
     ) -> Result<(), HalError> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -480,13 +476,13 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn record_frontend_tune_lock_qualified(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -498,7 +494,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn record_live_pump_progress(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         progress: std::sync::Arc<FrontendLivePumpProgress>,
     ) -> Result<(), HalError> {
@@ -508,7 +504,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn record_live_pump_report(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         report: FrontendLivePumpReport,
         cancel_reason: Option<FrontendWorkerCancelReason>,
@@ -524,7 +520,7 @@ impl<'a> FrontendTxn<'a> {
     #[cfg(test)]
     pub(crate) fn prepare_frontend_worker_generation(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
     ) -> Result<u64, HalError> {
         // 試験用の単一ワーカー準備では稼働中の置換を許可しない。
@@ -554,7 +550,7 @@ impl<'a> FrontendTxn<'a> {
     #[cfg(test)]
     pub(crate) fn is_frontend_worker_running_for_generation(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         generation: u64,
     ) -> bool {
@@ -566,12 +562,12 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn prepare_frontend_worker_replacement_generation(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<u64, HalError> {
         // 置換前の回収は既存停止票へ移し、共通ロック内では世代だけを計算する。
         self.runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -583,13 +579,13 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn fence_frontend_worker_replacement_generation(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -620,14 +616,14 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn commit_frontend_tune_after_fence(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         request: FrontendTuneRequest,
     ) -> Result<(), HalError> {
         let entry = self
             .runtime
             .registry
-            .frontend(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend(frontend_id)
             .cloned()
             .ok_or_else(|| {
                 HalError::internal(
@@ -639,7 +635,7 @@ impl<'a> FrontendTxn<'a> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -651,7 +647,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn commit_frontend_scan_after_fence(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
@@ -659,7 +655,7 @@ impl<'a> FrontendTxn<'a> {
         let entry = self
             .runtime
             .registry
-            .frontend(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend(frontend_id)
             .cloned()
             .ok_or_else(|| {
                 HalError::internal(
@@ -671,7 +667,7 @@ impl<'a> FrontendTxn<'a> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -683,7 +679,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn record_frontend_backend_activation_failure_after_commit(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         error: HalError,
         backend_stopped: bool,
@@ -701,7 +697,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn record_frontend_backend_activation_failure_after_commit_context(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         error: HalError,
         backend_stopped: bool,
@@ -709,11 +705,10 @@ impl<'a> FrontendTxn<'a> {
         diagnostic_primary_error: HalError,
         rollback_failure: Option<BackendTuneRollbackFailure>,
     ) -> Result<(), HalError> {
-        let frontend_key = crate::registry::FrontendRuntimeId(frontend_id);
         let backend = self
             .runtime
             .registry
-            .frontend(frontend_key)
+            .frontend(frontend_id)
             .map(|entry| entry.backend)
             .ok_or_else(|| {
                 HalError::internal(
@@ -724,7 +719,7 @@ impl<'a> FrontendTxn<'a> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(frontend_key)
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -769,12 +764,12 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn clear_frontend_live_reader_descriptor_and_idle(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<(), HalError> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -787,7 +782,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn stop_frontend_live_data_and_unbind(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
         self.runtime
             .transact_stop_frontend_live_data_and_unbind(frontend_id)
@@ -795,7 +790,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn close_frontend_live_data_and_unbind(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
         self.runtime
             .transact_close_frontend_live_data_and_unbind(frontend_id)
@@ -803,7 +798,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn cancel_frontend_scan_session(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         reason: FrontendWorkerCancelReason,
     ) -> Result<(), HalError> {
@@ -813,7 +808,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn advance_frontend_scan_session_after_candidate(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<bool, HalError> {
         self.runtime
@@ -822,7 +817,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn mark_frontend_scan_session_locked_reported(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
         self.runtime
@@ -831,7 +826,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn complete_locked_frontend_scan_continuation_after_fence(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
@@ -839,7 +834,7 @@ impl<'a> FrontendTxn<'a> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -851,7 +846,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn mark_frontend_tune_worker_failed(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         error: HalError,
     ) -> Result<(), HalError> {
@@ -861,7 +856,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn mark_frontend_tune_no_signal(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
         self.runtime
@@ -870,7 +865,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn mark_frontend_scan_session_backend_failed(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
         self.runtime
@@ -879,7 +874,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn mark_frontend_scan_submit_rejected_after_boundary(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         error: HalError,
     ) -> Result<(), HalError> {
@@ -893,13 +888,13 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn mark_frontend_scan_session_callback_failed(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
         let runtime = self
             .runtime
             .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
+            .frontend_runtime_mut(frontend_id)
             .ok_or_else(|| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -953,7 +948,7 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn request_worker_stop_for_join(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         kind: FrontendWorkerKind,
         reason: FrontendWorkerCancelReason,
     ) -> FrontendWorkerStopTicket {
@@ -971,7 +966,7 @@ impl<'a> FrontendTxn<'a> {
         let control_fd = self
             .runtime
             .registry
-            .frontend_runtime(crate::registry::FrontendRuntimeId(plan.frontend_id()))
+            .frontend_runtime(plan.frontend_id())
             .map(maleicacid_tuner_hal2_device::FrontendRuntime::frontend_control_fd)
             .ok_or_else(|| {
                 HalError::invalid_state(
@@ -1005,7 +1000,7 @@ mod backend_submit_control_fd_tests {
         ] {
             for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
                 let plan = FrontendBackendTunePlan::new(
-                    123,
+                    FrontendRuntimeId(123),
                     1,
                     backend,
                     FrontendDevicePath::new("/dev/null"),
@@ -1035,7 +1030,7 @@ mod backend_submit_control_fd_tests {
                     runtime
                         .frontend_txn()
                         .request_worker_stop_for_join(
-                            123,
+                            FrontendRuntimeId(123),
                             kind,
                             FrontendWorkerCancelReason::StopRequested,
                         )

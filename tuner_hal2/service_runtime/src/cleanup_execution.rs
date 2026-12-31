@@ -186,6 +186,7 @@ mod frontend_diagnostic_tests {
         frontend_worker_registry_with_diagnostics, start_registry_worker_fixture,
         SharedFrontendWorkerCleanupDiagnostics,
     };
+    use maleicacid_tuner_hal2_common::FrontendRuntimeId;
     use maleicacid_tuner_hal2_device::{
         FrontendWorkerCancelReason, FrontendWorkerCompletion, FrontendWorkerKind,
         FrontendWorkerStopOutcome,
@@ -209,12 +210,20 @@ mod frontend_diagnostic_tests {
                     Ok(())
                 };
                 let worker_result = result.clone();
-                start_registry_worker_fixture(&mut registry, 15, kind, 12, move |_| {
-                    FrontendWorkerCompletion::new(worker_result, Ok(()))
-                })
+                start_registry_worker_fixture(
+                    &mut registry,
+                    FrontendRuntimeId(15),
+                    kind,
+                    12,
+                    move |_| FrontendWorkerCompletion::new(worker_result, Ok(())),
+                )
                 .unwrap();
                 let outcome = registry
-                    .request_stop_for_join(15, kind, FrontendWorkerCancelReason::StopRequested)
+                    .request_stop_for_join(
+                        FrontendRuntimeId(15),
+                        kind,
+                        FrontendWorkerCancelReason::StopRequested,
+                    )
                     .complete();
                 assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
                     result: actual, cleanup_result: Ok(()), ..
@@ -226,7 +235,11 @@ mod frontend_diagnostic_tests {
                     expected_record_failures
                 );
                 let repeated = registry
-                    .request_stop_for_join(15, kind, FrontendWorkerCancelReason::StopRequested)
+                    .request_stop_for_join(
+                        FrontendRuntimeId(15),
+                        kind,
+                        FrontendWorkerCancelReason::StopRequested,
+                    )
                     .complete();
                 assert_eq!(repeated, FrontendWorkerStopOutcome::NotRunning);
                 assert_eq!(

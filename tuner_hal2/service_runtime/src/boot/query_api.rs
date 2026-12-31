@@ -223,10 +223,9 @@ impl TunerServiceRuntime {
 
     pub(crate) fn prepare_bound_demux_runtime_rollback_tokens(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<(DemuxRuntimeId, DemuxRuntimeRollbackToken)>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_key);
+        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
         let mut tokens = Vec::with_capacity(demux_ids.len());
         for demux_id in demux_ids {
             let demux = self.registry.demux_runtime_mut(demux_id).ok_or_else(|| {
@@ -247,7 +246,10 @@ impl TunerServiceRuntime {
         Ok(tokens)
     }
 
-    pub(crate) fn frontend_entry(&self, id: i32) -> Option<crate::registry::FrontendRegistryEntry> {
+    pub(crate) fn frontend_entry(
+        &self,
+        id: FrontendRuntimeId,
+    ) -> Option<crate::registry::FrontendRegistryEntry> {
         self.query().frontend_entry(id)
     }
 
@@ -571,8 +573,11 @@ impl<'a> RuntimeQuery<'a> {
             .collect()
     }
 
-    pub(crate) fn frontend_entry(&self, id: i32) -> Option<crate::registry::FrontendRegistryEntry> {
-        self.registry.frontend(FrontendRuntimeId(id)).cloned()
+    pub(crate) fn frontend_entry(
+        &self,
+        id: FrontendRuntimeId,
+    ) -> Option<crate::registry::FrontendRegistryEntry> {
+        self.registry.frontend(id).cloned()
     }
 
     pub(crate) fn frontend_entry_for_aidl_object(
@@ -583,7 +588,7 @@ impl<'a> RuntimeQuery<'a> {
         let public_id = self
             .public_runtime_id_for_aidl_object(object_id, generation, AidlObjectKind::Frontend)
             .map_err(RuntimeObjectQueryError::into_hal_for_object_method)?;
-        self.frontend_entry(public_id)
+        self.frontend_entry(FrontendRuntimeId(public_id))
             .ok_or_else(|| HalError::Unsupported("frontend runtime entry is not available"))
     }
 
@@ -691,30 +696,26 @@ impl<'a> RuntimeQuery<'a> {
 
     pub(crate) fn frontend_live_reader_descriptor_for_live_pump(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Option<FrontendLiveReaderDescriptor>, HalError> {
-        let frontend_key = crate::registry::FrontendRuntimeId(frontend_id);
-        if self.registry.frontend(frontend_key).is_none() {
+        if self.registry.frontend(frontend_id).is_none() {
             return Err(HalError::Unsupported(
                 "frontend id is not available for live pump",
             ));
         }
         if self
             .registry
-            .frontend_bound_demux_ids(frontend_key)
+            .frontend_bound_demux_ids(frontend_id)
             .is_empty()
         {
             return Ok(None);
         }
-        let runtime = self
-            .registry
-            .frontend_runtime(frontend_key)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.registry.frontend_runtime(frontend_id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend runtime is missing for advertised frontend",
+            )
+        })?;
         runtime
             .live_reader_descriptor()
             .cloned()
@@ -860,14 +861,13 @@ impl<'a> RuntimeQuery<'a> {
 
     pub(crate) fn frontend_demux_delivery_targets(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<DemuxRuntimeId>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        if self.registry.frontend(frontend_key).is_none() {
+        if self.registry.frontend(frontend_id).is_none() {
             return Err(HalError::Unsupported(
                 "frontend id is not available for live TS delivery",
             ));
         }
-        Ok(self.registry.frontend_bound_demux_ids(frontend_key))
+        Ok(self.registry.frontend_bound_demux_ids(frontend_id))
     }
 }

@@ -1,4 +1,4 @@
-use maleicacid_tuner_hal2_common::{FrontendTuneRequest, HalError};
+use maleicacid_tuner_hal2_common::{FrontendRuntimeId, FrontendTuneRequest, HalError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BackendTuneStep {
@@ -50,7 +50,7 @@ impl BackendTuneRollbackReport {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BackendTuneCommit {
-    pub frontend_id: i32,
+    pub frontend_id: FrontendRuntimeId,
     pub generation: u64,
     pub request: FrontendTuneRequest,
     completed_steps: Vec<BackendTuneStep>,
@@ -100,19 +100,27 @@ pub trait BackendTuneOps {
 
 #[cfg(test)]
 trait TuneWorkerStart {
-    fn start_tune_worker(&mut self, frontend_id: i32, generation: u64) -> Result<(), HalError>;
+    fn start_tune_worker(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+    ) -> Result<(), HalError>;
 }
 
 #[derive(Debug)]
 pub struct BackendTuneTxn {
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     generation: u64,
     request: FrontendTuneRequest,
     completed_steps: Vec<BackendTuneStep>,
 }
 
 impl BackendTuneTxn {
-    pub fn new(frontend_id: i32, generation: u64, request: FrontendTuneRequest) -> Self {
+    pub fn new(
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+        request: FrontendTuneRequest,
+    ) -> Self {
         Self {
             frontend_id,
             generation,
@@ -345,7 +353,11 @@ struct FrontendTuneTxn {
 
 #[cfg(test)]
 impl FrontendTuneTxn {
-    pub(crate) fn new(frontend_id: i32, generation: u64, request: FrontendTuneRequest) -> Self {
+    pub(crate) fn new(
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+        request: FrontendTuneRequest,
+    ) -> Self {
         Self {
             backend: BackendTuneTxn::new(frontend_id, generation, request),
         }
@@ -457,7 +469,7 @@ mod tests {
     impl TuneWorkerStart for FakeWorker {
         fn start_tune_worker(
             &mut self,
-            _frontend_id: i32,
+            _frontend_id: FrontendRuntimeId,
             _generation: u64,
         ) -> Result<(), HalError> {
             if self.fail {
@@ -490,7 +502,7 @@ mod tests {
     #[test]
     fn backend_tune_commit_records_typed_steps() {
         let mut backend = FakeBackend::default();
-        let mut txn = BackendTuneTxn::new(10, 1, request());
+        let mut txn = BackendTuneTxn::new(FrontendRuntimeId(10), 1, request());
         let outcome = txn.apply(&mut backend);
         assert_eq!(
             backend.calls,
@@ -526,7 +538,7 @@ mod tests {
             defer_streaming_start: true,
             ..Default::default()
         };
-        let mut txn = BackendTuneTxn::new(10, 1, request());
+        let mut txn = BackendTuneTxn::new(FrontendRuntimeId(10), 1, request());
         let outcome = txn.apply(&mut backend);
         assert_eq!(
             backend.calls,
@@ -556,7 +568,7 @@ mod tests {
             fail_step: Some(BackendTuneStep::ApplyChannel),
             ..Default::default()
         };
-        let mut txn = BackendTuneTxn::new(10, 1, request());
+        let mut txn = BackendTuneTxn::new(FrontendRuntimeId(10), 1, request());
         let outcome = txn.apply(&mut backend);
         match outcome {
             BackendTuneOutcome::Failed { step, rollback, .. } => {
@@ -580,7 +592,7 @@ mod tests {
             fail_step: Some(BackendTuneStep::ReadInitialStatus),
             ..Default::default()
         };
-        let mut txn = BackendTuneTxn::new(10, 1, request());
+        let mut txn = BackendTuneTxn::new(FrontendRuntimeId(10), 1, request());
         let outcome = txn.apply(&mut backend);
         assert!(matches!(
             outcome,
@@ -611,7 +623,7 @@ mod tests {
             fail_rollback: Some(BackendTuneRollbackStep::RollbackRestorePreviousState),
             ..Default::default()
         };
-        let mut txn = BackendTuneTxn::new(10, 1, request());
+        let mut txn = BackendTuneTxn::new(FrontendRuntimeId(10), 1, request());
         let outcome = txn.apply(&mut backend);
         match outcome {
             BackendTuneOutcome::RollbackFailed { rollback, .. } => {
@@ -631,7 +643,7 @@ mod tests {
             fail: true,
             started: false,
         };
-        let mut txn = FrontendTuneTxn::new(10, 1, request());
+        let mut txn = FrontendTuneTxn::new(FrontendRuntimeId(10), 1, request());
         let outcome = txn.apply(&mut backend, &mut worker);
         match outcome {
             FrontendTuneOutcome::WorkerStartFailed { rollback, .. } => {

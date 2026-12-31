@@ -187,7 +187,10 @@ impl RootOpenTxn<'_> {
         &mut self,
         frontend_id: i32,
     ) -> Result<RuntimeObjectEntry, HalError> {
-        let Some(frontend) = self.runtime.frontend_entry(frontend_id) else {
+        let Some(frontend) = self
+            .runtime
+            .frontend_entry(maleicacid_tuner_hal2_common::FrontendRuntimeId(frontend_id))
+        else {
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
                 "frontend id is not published by the capability snapshot",

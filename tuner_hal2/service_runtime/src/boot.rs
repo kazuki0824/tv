@@ -198,7 +198,7 @@ fn live_reader_descriptor_for_frontend_entry(
 #[derive(Clone)]
 pub struct FrontendDemuxPacketSink {
     runtime: Arc<Mutex<TunerServiceRuntime>>,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     frontend_generation: u64,
     dispatcher: Arc<dyn FilterEventDispatcher>,
 }
@@ -275,7 +275,7 @@ impl fmt::Debug for FilterEventDispatcherHandle {
 impl FrontendDemuxPacketSink {
     pub fn new(
         runtime: Arc<Mutex<TunerServiceRuntime>>,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         frontend_generation: u64,
         dispatcher: Arc<dyn FilterEventDispatcher>,
     ) -> Self {
@@ -287,7 +287,7 @@ impl FrontendDemuxPacketSink {
         }
     }
 
-    pub fn frontend_id(&self) -> i32 {
+    pub fn frontend_id(&self) -> FrontendRuntimeId {
         self.frontend_id
     }
 }
@@ -299,7 +299,7 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
                 self.runtime.as_ref(),
                 "frontend TS packet配送中にservice runtimeのロックが汚染されました",
             )?;
-            let frontend_key = FrontendRuntimeId(self.frontend_id);
+            let frontend_key = self.frontend_id;
             let current = runtime
                 .registry
                 .frontend_runtime(frontend_key)
@@ -315,7 +315,7 @@ impl FrontendLivePacketSink for FrontendDemuxPacketSink {
             }
             let requests = runtime
                 .registry
-                .descrambler_key_refresh_requests_for_frontend(FrontendRuntimeId(self.frontend_id));
+                .descrambler_key_refresh_requests_for_frontend(self.frontend_id);
             let packet_keys = runtime.registry.snapshot_descrambler_packet_keys(requests);
             let reports = runtime.push_frontend_ts_packet_to_bound_demuxes(
                 self.frontend_id,
@@ -434,7 +434,7 @@ fn descrambler_pid_claim_error_to_hal(error: DescramblerPidClaimError) -> HalErr
 
 fn frontend_demux_live_packet_sink(
     runtime: &Arc<Mutex<TunerServiceRuntime>>,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     frontend_generation: u64,
 ) -> Result<Box<dyn FrontendLivePacketSink>, HalError> {
     let dispatcher = {
@@ -455,7 +455,7 @@ fn frontend_demux_live_packet_sink(
 
 pub fn start_frontend_demux_live_pump_from_reader(
     runtime: Arc<Mutex<TunerServiceRuntime>>,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     frontend_generation: u64,
     reader: Box<dyn Read + Send>,
     descriptor: maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptor,
@@ -466,7 +466,7 @@ pub fn start_frontend_demux_live_pump_from_reader(
 
 pub(crate) fn prepare_frontend_demux_live_pump_from_reader(
     runtime: Arc<Mutex<TunerServiceRuntime>>,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     caller: &maleicacid_tuner_hal2_device::FrontendWorkerContext,
     reader: Box<dyn Read + Send>,
     descriptor: maleicacid_tuner_hal2_device::FrontendLiveReaderDescriptor,
@@ -1859,7 +1859,7 @@ mod raw_filter_event_projection_tests {
                 packet[3] |= cc;
                 let mut delivered = runtime
                     .push_frontend_ts_packet_to_bound_demuxes(
-                        frontend_id,
+                        FrontendRuntimeId(frontend_id),
                         &packet,
                         &DescramblerPacketKeys::default(),
                     )
@@ -2237,10 +2237,9 @@ impl TunerServiceRuntime {
 
     pub(crate) fn try_begin_frontend_demux_start(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Option<crate::registry::FrontendDemuxStartGuard>, HalError> {
-        self.registry
-            .try_begin_frontend_demux_start(crate::registry::FrontendRuntimeId(frontend_id))
+        self.registry.try_begin_frontend_demux_start(frontend_id)
     }
 
     pub(crate) fn registry_mut(&mut self) -> &mut RuntimeRegistry {
@@ -3317,9 +3316,10 @@ impl TunerServiceRuntime {
                         }
                     },
                 );
-                if let Err(error) =
-                    self.mark_frontend_scan_session_callback_failed(frontend_id, scan_generation)
-                {
+                if let Err(error) = self.mark_frontend_scan_session_callback_failed(
+                    FrontendRuntimeId(frontend_id),
+                    scan_generation,
+                ) {
                     self.record_frontend_callback_delivery_diagnostic(
                         FrontendCallbackDeliveryDiagnosticRecord::scan_session_accounting(
                             owner_id,

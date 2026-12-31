@@ -767,13 +767,13 @@ fn frontend_scan_end_artifact_lookup_failure_records_lookup_diagnostic_only() {
     let scan_generation = runtime
         .frontend_txn()
         .prepare_frontend_worker_generation(
-            94_007,
+            FrontendRuntimeId(94_007),
             maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
         )
         .unwrap();
     runtime
         .frontend_txn()
-        .fence_frontend_worker_replacement_generation(94_007, scan_generation)
+        .fence_frontend_worker_replacement_generation(FrontendRuntimeId(94_007), scan_generation)
         .unwrap();
     let request = FrontendTuneRequest {
         system: FrontendSystem::IsdbT,
@@ -789,7 +789,7 @@ fn frontend_scan_end_artifact_lookup_failure_records_lookup_diagnostic_only() {
     runtime
         .frontend_txn()
         .commit_frontend_scan_after_fence(
-            94_007,
+            FrontendRuntimeId(94_007),
             scan_generation,
             (
                 maleicacid_tuner_hal2_common::FrontendScanMode::Auto,

@@ -204,7 +204,7 @@ impl TunerServiceRuntime {
                 Ok(RootQueryResponse::FrontendIds(query.frontend_ids()))
             }
             RootQueryRequest::FrontendInfo { frontend_id } => query
-                .frontend_entry(frontend_id)
+                .frontend_entry(maleicacid_tuner_hal2_common::FrontendRuntimeId(frontend_id))
                 .map(RootFrontendInfoSnapshot::from)
                 .map(RootQueryResponse::FrontendInfo)
                 .ok_or_else(|| {

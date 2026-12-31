@@ -2,8 +2,9 @@ use crate::registry::{FrontendRegistryEntry, SatellitePowerTopology};
 use crate::TunerServiceRuntime;
 use maleicacid_tuner_hal2_common::{
     is_japan_isdbt_frequency_contract_hz, FrontendBackendKind,
-    FrontendIsdbtPartialReceptionRequirement, FrontendScanMode, FrontendStreamIdKind,
-    FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind, HalInvalidArgumentKind,
+    FrontendIsdbtPartialReceptionRequirement, FrontendRuntimeId, FrontendScanMode,
+    FrontendStreamIdKind, FrontendSystem, FrontendTuneRequest, HalError, HalInternalKind,
+    HalInvalidArgumentKind,
 };
 use maleicacid_tuner_hal2_domain_request::FrontendRequestedSetting;
 
@@ -367,11 +368,11 @@ impl TunerServiceRuntime {
         requested_settings: &[FrontendRequestedSetting],
         scan_mode: Option<FrontendScanMode>,
     ) -> Result<FrontendRegistryEntry, HalError> {
-        let entry = self
-            .frontend_entry(frontend_id)
-            .ok_or(HalError::Unsupported(
-                "frontend runtime entry is not available",
-            ))?;
+        let entry =
+            self.frontend_entry(FrontendRuntimeId(frontend_id))
+                .ok_or(HalError::Unsupported(
+                    "frontend runtime entry is not available",
+                ))?;
         validate_frontend_begin_contract(&entry, request, requested_settings, scan_mode)?;
         validate_frontend_lnb_candidate(self, &entry, request)?;
         Ok(entry)
@@ -379,7 +380,7 @@ impl TunerServiceRuntime {
 
     pub fn validate_frontend_request_for_id(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         request: &FrontendTuneRequest,
     ) -> Result<FrontendRegistryEntry, HalError> {
         let entry = self

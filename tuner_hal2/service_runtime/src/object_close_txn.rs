@@ -3043,7 +3043,7 @@ mod tests {
             .unwrap();
 
         let start_guard = runtime
-            .try_begin_frontend_demux_start(frontend_id)
+            .try_begin_frontend_demux_start(FrontendRuntimeId(frontend_id))
             .unwrap()
             .unwrap();
 
@@ -6841,7 +6841,7 @@ mod frontend_root_reopen_tests {
             drop(retained);
             release_tx.send(()).unwrap();
             let ticket = guard.frontend_txn().request_worker_stop_for_join(
-                peer.0,
+                peer,
                 FrontendWorkerKind::Tune,
                 FrontendWorkerCancelReason::StopRequested,
             );
@@ -6961,7 +6961,7 @@ mod frontend_root_reopen_tests {
             drop(peer_fd);
             release_tx.send(()).unwrap();
             let ticket = guard.frontend_txn().request_worker_stop_for_join(
-                peer.0,
+                peer,
                 FrontendWorkerKind::Tune,
                 FrontendWorkerCancelReason::StopRequested,
             );

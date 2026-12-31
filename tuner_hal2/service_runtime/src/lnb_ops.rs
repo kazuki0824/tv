@@ -1662,7 +1662,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             FrontendTuneScanTxn::accept_worker_terminal(
                 &runtime,
                 FrontendWorkerTerminalEvent::new(
-                    frontend_id.0,
+                    frontend_id,
                     0,
                     FrontendWorkerKind::Tune,
                     WorkerTerminalResult::Normal(()),
@@ -1711,7 +1711,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             );
             guard
                 .frontend_txn()
-                .fence_frontend_worker_replacement_generation(frontend_id.0, 1)
+                .fence_frontend_worker_replacement_generation(frontend_id, 1)
                 .unwrap();
             assert_eq!(
                 guard
@@ -2176,7 +2176,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             Some(&original)
         );
         let ticket = service.frontend_txn().request_worker_stop_for_join(
-            2,
+            FrontendRuntimeId(2),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );
@@ -3070,7 +3070,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     );
                     service
                         .frontend_txn()
-                        .mark_frontend_scan_session_locked_reported(peer, generation)
+                        .mark_frontend_scan_session_locked_reported(
+                            FrontendRuntimeId(peer),
+                            generation,
+                        )
                         .unwrap();
                     generation
                 };
@@ -3187,7 +3190,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     );
                 }
                 let ticket = guard.frontend_txn().request_worker_stop_for_join(
-                    peer,
+                    FrontendRuntimeId(peer),
                     FrontendWorkerKind::Scan,
                     FrontendWorkerCancelReason::FrontendClosing,
                 );
@@ -3207,7 +3210,11 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 };
                 assert_eq!(
                     (frontend_id, kind, completed_generation),
-                    (peer, FrontendWorkerKind::Scan, generation)
+                    (
+                        crate::registry::FrontendRuntimeId(peer),
+                        FrontendWorkerKind::Scan,
+                        generation
+                    )
                 );
                 let expected = if cleanup == Some(false) {
                     Err(HalError::Unsupported("injected scan cleanup failure"))

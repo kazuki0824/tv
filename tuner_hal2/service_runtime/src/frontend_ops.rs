@@ -63,7 +63,7 @@ pub(crate) enum FrontendOperationEventAcceptance {
 }
 
 pub(crate) struct FrontendWorkerTerminalEvent {
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
     owner_generation: u64,
     worker_kind: FrontendWorkerKind,
     terminal_result: WorkerTerminalResult<()>,
@@ -75,7 +75,7 @@ pub(crate) struct FrontendWorkerTerminalEvent {
 impl FrontendWorkerTerminalEvent {
     #[cfg(test)]
     pub(crate) fn new(
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         owner_generation: u64,
         worker_kind: FrontendWorkerKind,
         terminal_result: WorkerTerminalResult<()>,
@@ -129,7 +129,7 @@ impl FrontendWorkerTerminalEvent {
         )
     }
 
-    pub(crate) const fn frontend_id(&self) -> i32 {
+    pub(crate) const fn frontend_id(&self) -> FrontendRuntimeId {
         self.frontend_id
     }
 
@@ -456,7 +456,7 @@ impl FrontendTuneScanTxn {
 
     pub(crate) fn accept_operation_event(
         runtime: &SharedFrontendRuntime,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         operation_generation: u64,
         event: FrontendOperationEvent,
     ) -> Result<FrontendOperationEventAcceptance, HalError> {
@@ -465,11 +465,7 @@ impl FrontendTuneScanTxn {
                 runtime.as_ref(),
                 "TMCC stream ID受付中にservice runtimeのロックが汚染されました",
             )?;
-            if guard
-                .query()
-                .frontend_runtime_generation(FrontendRuntimeId(frontend_id))?
-                != operation_generation
-            {
+            if guard.query().frontend_runtime_generation(frontend_id)? != operation_generation {
                 return Ok(FrontendOperationEventAcceptance::DiscardedStale);
             }
             guard.frontend_txn().record_frontend_stream_id_list(
@@ -485,7 +481,7 @@ impl FrontendTuneScanTxn {
             "frontend操作event検証中にservice runtimeのロックが汚染されました",
         )?
         .query()
-        .frontend_runtime_generation(FrontendRuntimeId(frontend_id))?
+        .frontend_runtime_generation(frontend_id)?
             == operation_generation;
         if !is_current {
             return Ok(FrontendOperationEventAcceptance::DiscardedStale);
@@ -494,11 +490,11 @@ impl FrontendTuneScanTxn {
             FrontendOperationEvent::Tune {
                 notifier,
                 notification,
-            } => notifier(frontend_id, operation_generation, notification),
+            } => notifier(frontend_id.0, operation_generation, notification),
             FrontendOperationEvent::Scan {
                 notifier,
                 notification,
-            } => notifier(frontend_id, operation_generation, notification),
+            } => notifier(frontend_id.0, operation_generation, notification),
             FrontendOperationEvent::StreamIdList { .. } => {
                 return Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
@@ -525,7 +521,7 @@ impl FrontendTuneScanTxn {
         event: FrontendWorkerTerminalEvent,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
         // 実workerを生成しない既存の操作状態fixture専用。製品の終端受付からは到達しない。
-        let frontend_id = FrontendRuntimeId(event.frontend_id());
+        let frontend_id = event.frontend_id();
         let (acceptance, pending_release, sink) = {
             let mut guard = TunerServiceRuntime::lock_shared(runtime.as_ref(), "test terminal")?;
             let (acceptance, pending_release) =
@@ -549,7 +545,7 @@ impl FrontendTuneScanTxn {
         runtime: &SharedFrontendRuntime,
         terminal: &mut FrontendWorkerTerminal<'_>,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
-        let frontend_id = FrontendRuntimeId(terminal.context().frontend_id());
+        let frontend_id = terminal.context().frontend_id();
         let cleanup_succeeded = terminal.completion().cleanup_result.is_ok();
         let (acceptance, pending_release, sink) = {
             let mut guard = TunerServiceRuntime::lock_shared(
@@ -594,7 +590,7 @@ impl FrontendTuneScanTxn {
         ),
         HalError,
     > {
-        let frontend_id = FrontendRuntimeId(event.frontend_id());
+        let frontend_id = event.frontend_id();
         let generation = event.owner_generation();
         let cleanup_succeeded = event.cleanup_succeeded;
         let acceptance = FrontendWorkerTerminationUseCase::accept_worker_terminal(guard, event)?;
@@ -912,7 +908,7 @@ impl FrontendTuneScanTxn {
 
     pub(crate) fn complete_locked_scan_continuation(
         locked: &mut LockedScanReplacement<'_>,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         generation: u64,
         scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
@@ -922,7 +918,7 @@ impl FrontendTuneScanTxn {
         let runtime = &mut **locked;
         let previous_generation = runtime
             .query()
-            .frontend_runtime(FrontendRuntimeId(frontend_id))?
+            .frontend_runtime(frontend_id)?
             .active_scan_session()
             .map(|session| session.generation());
         runtime
@@ -933,7 +929,6 @@ impl FrontendTuneScanTxn {
                 scan_request,
                 candidates,
             )?;
-        let frontend_id = FrontendRuntimeId(frontend_id);
         let inherited_release = previous_generation.is_some_and(|previous_generation| {
             update_fixed_power_release(
                 runtime,
@@ -1484,7 +1479,7 @@ mod terminal_tests {
 
         let acceptance = FrontendTuneScanTxn::accept_operation_event(
             &shared,
-            1,
+            FrontendRuntimeId(1),
             6,
             FrontendOperationEvent::Tune {
                 notifier,
@@ -1516,7 +1511,7 @@ mod terminal_tests {
         let acceptance = FrontendTuneScanTxn::accept_worker_terminal(
             &shared,
             FrontendWorkerTerminalEvent::new(
-                1,
+                FrontendRuntimeId(1),
                 6,
                 FrontendWorkerKind::Tune,
                 WorkerTerminalResult::RuntimeFailure(HalError::cleanup_failed(
@@ -1596,7 +1591,7 @@ mod terminal_tests {
                 ));
                 let error = HalError::WorkerCleanupFailed { kind: refusal };
                 let rejected = FrontendWorkerStopOutcome::StopRequestFailed {
-                    frontend_id: 1,
+                    frontend_id: FrontendRuntimeId(1),
                     kind,
                     generation: before.generation,
                     reason: FrontendWorkerCancelReason::FrontendClosing,
@@ -1621,7 +1616,7 @@ mod terminal_tests {
 
                 // 同じエラー型を本体が返した実終端は拒否扱いしない。
                 let completed = FrontendWorkerStopOutcome::Completed {
-                    frontend_id: 1,
+                    frontend_id: FrontendRuntimeId(1),
                     kind,
                     generation: before.generation,
                     exit: WorkerExit::RuntimeFailure(
@@ -1668,7 +1663,7 @@ mod terminal_tests {
         ];
         for (exit, result, terminal) in cases {
             let outcome = FrontendWorkerStopOutcome::Completed {
-                frontend_id: 1,
+                frontend_id: FrontendRuntimeId(1),
                 kind: FrontendWorkerKind::Tune,
                 generation: 7,
                 exit,
@@ -1676,7 +1671,7 @@ mod terminal_tests {
                 result,
             };
             let event = FrontendWorkerTerminalEvent::from_stop_outcome(&outcome).unwrap();
-            assert_eq!(event.frontend_id(), 1);
+            assert_eq!(event.frontend_id(), FrontendRuntimeId(1));
             assert_eq!(event.owner_generation(), 7);
             assert_eq!(event.terminal_result(), &terminal);
         }
@@ -2282,7 +2277,7 @@ mod fixed_power_begin_tests {
                                 }
                             );
                             guard.frontend_txn().request_worker_stop_for_join(
-                                id.0,
+                                id,
                                 kind,
                                 FrontendWorkerCancelReason::FrontendClosing,
                             )
@@ -2293,7 +2288,7 @@ mod fixed_power_begin_tests {
                             matches!(&outcome, FrontendWorkerStopOutcome::Completed {
                                 frontend_id, kind: completed_kind, generation: completed_generation,
                                 exit: WorkerExit::RuntimeFailure(failure_kind), result, cleanup_result, ..
-                            } if *frontend_id == id.0 && *completed_kind == kind
+                            } if *frontend_id == id && *completed_kind == kind
                                 && *completed_generation == generation
                                 && *failure_kind == WorkerFailureDomain::Backend.runtime_failure_kind()
                                 && *result == Err(HalError::Unsupported("worker operation failure"))
@@ -2338,27 +2333,25 @@ mod fixed_power_begin_tests {
                         let generation = {
                             let mut txn = target.frontend_txn();
                             let generation = txn
-                                .prepare_frontend_worker_replacement_generation(id.0)
+                                .prepare_frontend_worker_replacement_generation(id)
                                 .unwrap();
-                            txn.fence_frontend_worker_replacement_generation(id.0, generation)
+                            txn.fence_frontend_worker_replacement_generation(id, generation)
                                 .unwrap();
                             let request = isdbs_tune_request();
                             match kind {
                                 FrontendWorkerKind::Tune => txn
-                                    .commit_frontend_tune_after_fence(id.0, generation, request)
+                                    .commit_frontend_tune_after_fence(id, generation, request)
                                     .unwrap(),
                                 FrontendWorkerKind::Scan => {
                                     txn.commit_frontend_scan_after_fence(
-                                        id.0,
+                                        id,
                                         generation,
                                         (FrontendScanMode::Auto, request.clone()),
                                         vec![request],
                                     )
                                     .unwrap();
-                                    txn.mark_frontend_scan_session_locked_reported(
-                                        id.0, generation,
-                                    )
-                                    .unwrap();
+                                    txn.mark_frontend_scan_session_locked_reported(id, generation)
+                                        .unwrap();
                                 }
                             }
                             generation
@@ -2448,7 +2441,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                                 FrontendWorkerTerminalEventAcceptance::DiscardedStale
                             );
                             let ticket = foreign.frontend_txn().request_worker_stop_for_join(
-                                id.0,
+                                id,
                                 kind,
                                 FrontendWorkerCancelReason::FrontendClosing,
                             );
@@ -2458,7 +2451,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                                 matches!(&outcome, FrontendWorkerStopOutcome::Completed {
                                     frontend_id, kind: completed_kind, generation: completed_generation,
                                     exit, result, cleanup_result, ..
-                                } if *frontend_id == id.0 && *completed_kind == kind
+                                } if *frontend_id == id && *completed_kind == kind
                                     && *completed_generation == foreign_generation
                                     && *exit == if operation_failed {
                                         WorkerExit::RuntimeFailure(WorkerFailureDomain::Backend.runtime_failure_kind())
@@ -2490,7 +2483,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             .unwrap()
                             .frontend_txn()
                             .request_worker_stop_for_join(
-                                id.0,
+                                id,
                                 kind,
                                 FrontendWorkerCancelReason::FrontendClosing,
                             );
@@ -2506,7 +2499,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             frontend_id, kind: completed_kind, generation: completed_generation,
                             exit: WorkerExit::StopRequested(WorkerStopReason::OwnerLoss),
                             result: Ok(()), cleanup_result: Ok(()), ..
-                        } if *frontend_id == id.0 && *completed_kind == kind
+                        } if *frontend_id == id && *completed_kind == kind
                             && *completed_generation == generation),
                             "{outcome:?}"
                         );
@@ -2560,13 +2553,13 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
             let begin = registry.reserve_fixed_power_begin(frontend).unwrap();
             service
                 .frontend_txn()
-                .fence_frontend_worker_replacement_generation(frontend.0, 1)
+                .fence_frontend_worker_replacement_generation(frontend, 1)
                 .unwrap();
             let old =
                 update_fixed_power_release(&mut service, frontend, 1, Action::Terminal).unwrap();
             service
                 .frontend_txn()
-                .fence_frontend_worker_replacement_generation(frontend.0, 2)
+                .fence_frontend_worker_replacement_generation(frontend, 2)
                 .unwrap();
             let current = update_fixed_power_release(
                 &mut service,
@@ -2652,7 +2645,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                 .is_none());
                 service
                     .frontend_txn()
-                    .fence_frontend_worker_replacement_generation(frontend.0, 3)
+                    .fence_frontend_worker_replacement_generation(frontend, 3)
                     .unwrap();
                 let attempted = update_fixed_power_release(
                     &mut service,
@@ -2717,7 +2710,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
             .is_none());
             service
                 .frontend_txn()
-                .fence_frontend_worker_replacement_generation(frontend.0, generation + 1)
+                .fence_frontend_worker_replacement_generation(frontend, generation + 1)
                 .unwrap();
             // fenceの後に取得した寿命へ、さらに古いscanの回収を適用しない。
             assert!(update_fixed_power_release(
@@ -2740,11 +2733,11 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
             // より古い操作の証跡を新scanの証跡で更新する。
             service
                 .frontend_txn()
-                .fence_frontend_worker_replacement_generation(frontend.0, generation + 2)
+                .fence_frontend_worker_replacement_generation(frontend, generation + 2)
                 .unwrap();
             service
                 .frontend_txn()
-                .fence_frontend_worker_replacement_generation(frontend.0, generation + 3)
+                .fence_frontend_worker_replacement_generation(frontend, generation + 3)
                 .unwrap();
             let proof = update_fixed_power_release(
                 &mut service,
@@ -2770,27 +2763,27 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
         let scan_request = (FrontendScanMode::Auto, tune_request.clone());
         let mut txn = service.frontend_txn();
         let locked_generation = txn
-            .prepare_frontend_worker_replacement_generation(frontend_id.0)
+            .prepare_frontend_worker_replacement_generation(frontend_id)
             .unwrap();
-        txn.fence_frontend_worker_replacement_generation(frontend_id.0, locked_generation)
+        txn.fence_frontend_worker_replacement_generation(frontend_id, locked_generation)
             .unwrap();
         txn.commit_frontend_scan_after_fence(
-            frontend_id.0,
+            frontend_id,
             locked_generation,
             scan_request.clone(),
             vec![tune_request.clone()],
         )
         .unwrap();
-        txn.mark_frontend_scan_session_locked_reported(frontend_id.0, locked_generation)
+        txn.mark_frontend_scan_session_locked_reported(frontend_id, locked_generation)
             .unwrap();
         let continuation_generation = txn
-            .prepare_frontend_worker_replacement_generation(frontend_id.0)
+            .prepare_frontend_worker_replacement_generation(frontend_id)
             .unwrap();
-        txn.fence_frontend_worker_replacement_generation(frontend_id.0, continuation_generation)
+        txn.fence_frontend_worker_replacement_generation(frontend_id, continuation_generation)
             .unwrap();
         let continuation = FrontendTuneScanTxn::complete_locked_scan_continuation(
             &mut service,
-            frontend_id.0,
+            frontend_id,
             continuation_generation,
             scan_request,
             vec![tune_request],
@@ -3125,19 +3118,19 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
             let request = isdbs_tune_request();
             service
                 .frontend_txn()
-                .fence_frontend_worker_replacement_generation(frontend_id.0, 1)
+                .fence_frontend_worker_replacement_generation(frontend_id, 1)
                 .unwrap();
             service
                 .frontend_txn()
-                .commit_frontend_tune_after_fence(frontend_id.0, 1, request.clone())
+                .commit_frontend_tune_after_fence(frontend_id, 1, request.clone())
                 .unwrap();
             service
                 .frontend_txn()
-                .record_frontend_signal_state(frontend_id.0, 1, FrontendSignalState::Locked)
+                .record_frontend_signal_state(frontend_id, 1, FrontendSignalState::Locked)
                 .unwrap();
             service
                 .frontend_txn()
-                .record_frontend_tune_lock_qualified(frontend_id.0, 1)
+                .record_frontend_tune_lock_qualified(frontend_id, 1)
                 .unwrap();
             let (started_tx, started_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
@@ -3156,7 +3149,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
             started_rx.recv().unwrap();
             assert!(service
                 .frontend_txn()
-                .is_stable_locked_tune_reentry(frontend_id.0, &request)
+                .is_stable_locked_tune_reentry(frontend_id, &request)
                 .unwrap());
             if peer != Peer::Unopened {
                 crate::tests::open_lnb(&mut service, 10002);
@@ -3262,7 +3255,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                 Some(lnb_id)
             );
             let ticket = guard.frontend_txn().request_worker_stop_for_join(
-                frontend_id.0,
+                frontend_id,
                 FrontendWorkerKind::Tune,
                 FrontendWorkerCancelReason::StopRequested,
             );
@@ -3426,7 +3419,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                     FrontendTuneScanTxn::accept_worker_terminal(
                         &worker_runtime,
                         FrontendWorkerTerminalEvent::new(
-                            frontend_id.0,
+                            frontend_id,
                             0,
                             kind,
                             WorkerTerminalResult::Normal(()),
@@ -3454,7 +3447,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                 let mut guard = runtime.lock().unwrap();
                 assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
                 guard.frontend_txn().request_worker_stop_for_join(
-                    frontend_id.0,
+                    frontend_id,
                     kind,
                     FrontendWorkerCancelReason::StopRequested,
                 )
@@ -3512,7 +3505,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             FrontendTuneScanTxn::accept_worker_terminal(
                                 &worker_runtime,
                                 FrontendWorkerTerminalEvent::new(
-                                    frontend_id.0,
+                                    frontend_id,
                                     0,
                                     kind,
                                     WorkerTerminalResult::Normal(()),
@@ -3558,7 +3551,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                     .unwrap()
                     .frontend_txn()
                     .request_worker_stop_for_join(
-                        frontend_id.0,
+                        frontend_id,
                         kind,
                         FrontendWorkerCancelReason::StopRequested,
                     );
@@ -3627,12 +3620,12 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                 .unwrap();
                 runtime
                     .frontend_txn()
-                    .fence_frontend_worker_replacement_generation(frontend_id.0, 1)
+                    .fence_frontend_worker_replacement_generation(frontend_id, 1)
                     .unwrap();
                 let outcome = runtime
                     .frontend_txn()
                     .request_worker_stop_for_join(
-                        frontend_id.0,
+                        frontend_id,
                         kind,
                         FrontendWorkerCancelReason::SupersededByNewRequest,
                     )
@@ -3642,7 +3635,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                         frontend_id: completed_id, kind: completed_kind, generation: 0,
                         exit: WorkerExit::Normal | WorkerExit::StopRequested(WorkerStopReason::Reconfigure),
                         result: Ok(()), cleanup_result, ..
-                    } if *completed_id == frontend_id.0 && *completed_kind == kind
+                    } if *completed_id == frontend_id && *completed_kind == kind
                         && *cleanup_result == if cleanup_failed { Err(error.clone()) } else { Ok(()) }),
                     "{outcome:?}"
                 );

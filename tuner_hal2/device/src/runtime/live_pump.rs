@@ -596,6 +596,7 @@ fn io_error_to_hal(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maleicacid_tuner_hal2_common::FrontendRuntimeId;
     use std::io::Cursor;
     use std::sync::mpsc;
 
@@ -611,34 +612,41 @@ mod tests {
         let mut registry = FrontendWorkerRegistry::default();
         let (prepared_tx, prepared_rx) = mpsc::channel();
         registry
-            .start(1, FrontendWorkerKind::Tune, 1, move |ctx| {
-                let prepared = FrontendLivePumpOwner::prepare(
-                    descriptor(),
-                    Box::new(reader),
-                    Box::new(sink),
-                    &ctx,
-                )
-                .map_err(FrontendLivePumpPrepareFailure::into_error)?
-                .ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "試験用の準備済みライブTSポンプが取消されました",
+            .start(
+                FrontendRuntimeId(1),
+                FrontendWorkerKind::Tune,
+                1,
+                move |ctx| {
+                    let prepared = FrontendLivePumpOwner::prepare(
+                        descriptor(),
+                        Box::new(reader),
+                        Box::new(sink),
+                        &ctx,
                     )
-                })?;
-                prepared_tx.send(prepared).map_err(|_| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "試験用の準備済みライブTSポンプを返却できませんでした",
-                    )
-                })
-            })
+                    .map_err(FrontendLivePumpPrepareFailure::into_error)?
+                    .ok_or_else(|| {
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "試験用の準備済みライブTSポンプが取消されました",
+                        )
+                    })?;
+                    prepared_tx.send(prepared).map_err(|_| {
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "試験用の準備済みライブTSポンプを返却できませんでした",
+                        )
+                    })
+                },
+            )
             .unwrap();
 
         let prepared = prepared_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("準備済みライブTSポンプを受信できませんでした");
         for _ in 0..100 {
-            if let Some(outcome) = registry.take_completed(1, FrontendWorkerKind::Tune) {
+            if let Some(outcome) =
+                registry.take_completed(FrontendRuntimeId(1), FrontendWorkerKind::Tune)
+            {
                 assert!(matches!(
                     outcome,
                     FrontendWorkerStopOutcome::Completed { result: Ok(()), .. }
@@ -721,26 +729,31 @@ mod tests {
         let (result_tx, result_rx) = mpsc::channel();
 
         registry
-            .start(frontend_id, FrontendWorkerKind::Tune, 1, move |ctx| {
-                let prepared = FrontendLivePumpOwner::prepare(
-                    FrontendLiveReaderDescriptor::dvb_dvr_device(
-                        frontend_id,
-                        maleicacid_tuner_hal2_common::FrontendDevicePath::new(
-                            "/dev/dvb/adapter0/dvr9",
+            .start(
+                FrontendRuntimeId(frontend_id),
+                FrontendWorkerKind::Tune,
+                1,
+                move |ctx| {
+                    let prepared = FrontendLivePumpOwner::prepare(
+                        FrontendLiveReaderDescriptor::dvb_dvr_device(
+                            frontend_id,
+                            maleicacid_tuner_hal2_common::FrontendDevicePath::new(
+                                "/dev/dvb/adapter0/dvr9",
+                            ),
                         ),
-                    ),
-                    Box::new(Cursor::new(Vec::<u8>::new())),
-                    Box::new(VecSink::default()),
-                    &ctx,
-                );
-                let report = prepared.map(|owner| owner.is_none());
-                result_tx.send(report).map_err(|_| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "試験用の準備結果を送信できませんでした",
-                    )
-                })
-            })
+                        Box::new(Cursor::new(Vec::<u8>::new())),
+                        Box::new(VecSink::default()),
+                        &ctx,
+                    );
+                    let report = prepared.map(|owner| owner.is_none());
+                    result_tx.send(report).map_err(|_| {
+                        HalError::internal(
+                            HalInternalKind::InvariantViolation,
+                            "試験用の準備結果を送信できませんでした",
+                        )
+                    })
+                },
+            )
             .unwrap();
 
         child_entered_rx
@@ -750,7 +763,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
         let stop_ticket = registry.request_stop_for_join(
-            frontend_id,
+            FrontendRuntimeId(frontend_id),
             FrontendWorkerKind::Tune,
             FrontendWorkerCancelReason::StopRequested,
         );

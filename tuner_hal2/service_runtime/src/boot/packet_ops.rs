@@ -34,15 +34,14 @@ impl TunerServiceRuntime {
 
     pub(crate) fn reset_bound_demuxes_for_frontend_tune_start(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        if self.registry.frontend(frontend_key).is_none() {
+        if self.registry.frontend(frontend_id).is_none() {
             return Err(HalError::Unsupported(
                 "frontend id is not available for tune boundary reset",
             ));
         }
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_key);
+        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
         let mut reports = Vec::with_capacity(demux_ids.len());
         for demux_id in demux_ids {
             let Some(demux_runtime) = self.registry.demux_runtime_mut(demux_id) else {
@@ -66,16 +65,15 @@ impl TunerServiceRuntime {
 
     pub(super) fn reset_and_unbind_bound_demuxes_for_frontend(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         reason: PipelineBoundaryReason,
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        if self.registry.frontend(frontend_key).is_none() {
+        if self.registry.frontend(frontend_id).is_none() {
             return Err(HalError::Unsupported(
                 "frontend id is not available for demux unbind",
             ));
         }
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_key);
+        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
         let mut reports = Vec::with_capacity(demux_ids.len());
         for demux_id in demux_ids {
             reports.push(
@@ -92,14 +90,14 @@ impl TunerServiceRuntime {
 
     pub(crate) fn push_frontend_ts_packet_to_bound_demuxes(
         &mut self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         packet: &[u8; TS_PACKET_SIZE],
         packet_keys: &DescramblerPacketKeys,
     ) -> Result<Vec<PipelineReport>, HalError> {
         let demux_ids = self.query().frontend_demux_delivery_targets(frontend_id)?;
         let frontend_generation = self
             .registry
-            .frontend_runtime(FrontendRuntimeId(frontend_id))
+            .frontend_runtime(frontend_id)
             .map(|runtime| runtime.generation())
             .ok_or_else(|| {
                 HalError::invalid_state(
