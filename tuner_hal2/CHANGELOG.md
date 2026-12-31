@@ -1,3 +1,9 @@
+# 2027-01-01 LNBの物理確定値を一元化し、workerの識別型を統一する（#346）
+
+- 端子別の物理適用履歴の保持・取得・更新を削除し、共有レールの確定値を唯一の正本とする。端子closeの確定処理を一本化し、制御候補、公開需要、寿命、失敗理由を保持する。既存試験を実レール確定・未確定、初期OFFと実適用OFF、需要・候補、論理close、回復の検査へ移す。正本設計と実装の説明を追従する。
+- Frontend workerのslot、開始計画、context、停止票、終端結果、局所回収・service側の照合に既存FrontendRuntimeIdを維持する。実際の選局・走査、bound-demux照会・受信、回収判断へそのまま渡し、公開入力と診断の境界だけで整数変換する。関連の呼出し元と既存試験を追従する。新規状態・回収owner・動作変更は設けない。
+- Rust 1.81のホストworkspace単体試験、通常service_runtime、文書試験、警告禁止のproduction型検査・整形・既存発行元検査で確認する。製品Soong、Android上のBinder試験、実機VTS・実受信は未実行。
+
 # 2027-01-01 ルートopenの入口とLNB・Frontendの識別型を統一する（#346）
 
 - Frontend、Demux（自動／ID指定）、Descramblerの試験専用確定入口4個を削除し、通常構成およびAIDL試験を製品の`open_root_object`へ接続する。要求に対応するAPI種別をRootOpenTxn自身で決め、LNBのID／名前指定や失敗注入試験からも重複するmethod引数を除く。公開ID・種別検証、失敗時の取消し・資源回収、LNB名前指定の空入力・非対応契約は維持する。
