@@ -5166,17 +5166,14 @@ impl DemuxRuntime {
         source_filter_id: i32,
         source_filter_generation: u64,
     ) -> Result<(), DemuxRuntimeError> {
+        // configure/flushの失敗時は上流の隔離が下流を含めて処理する。
         for sink_filter_id in self.source_filter_downstream_ids(source_filter_id) {
-            if let Err(error) = SourceBoundaryTxn::reset_existing_connection(
+            SourceBoundaryTxn::reset_existing_connection(
                 self,
                 sink_filter_id,
                 source_filter_id,
                 Some(source_filter_generation),
-            ) {
-                return Err(
-                    error.with_isolation_result(self.quarantine_filter_runtime(sink_filter_id))
-                );
-            }
+            )?;
         }
         Ok(())
     }

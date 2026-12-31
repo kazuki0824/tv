@@ -14783,17 +14783,112 @@ mod tests {
     }
 
     #[test]
+    fn failed_source_refresh_isolates_downstream_chain_once() {
+        for configure in [false, true] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            let (source, middle, sink, sibling) = (74, 75, 76, 77);
+            let raw = |pid| FilterConfig {
+                open_type: FilterOpenType::TsRaw,
+                tpid: pid,
+                kind: FilterConfigKind::TsRaw,
+            };
+            for id in [source, middle] {
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        id,
+                        1,
+                        FilterOpenType::TsRaw,
+                        None,
+                    ))
+                    .unwrap();
+                if !configure || id != source {
+                    demux
+                        .configure_filter_runtime_with_typed_request(
+                            FilterRuntimeConfigureRequest::new(id, raw(0x100)),
+                        )
+                        .1
+                        .unwrap();
+                }
+            }
+            for id in [sink, sibling] {
+                start_wildcard_pes_filter_for_test(&mut demux, id, 0x100);
+                demux.stop_filter_runtime(id).unwrap();
+            }
+            demux.set_filter_source_non_null(middle, source).1.unwrap();
+            demux.set_filter_source_non_null(sink, middle).1.unwrap();
+            demux.set_filter_source_non_null(sibling, source).1.unwrap();
+            for (id, generation) in [
+                (middle, u64::MAX),
+                (sink, u64::MAX - 1),
+                (sibling, u64::MAX - 1),
+            ] {
+                let mut snapshot = demux.filter_snapshot(id).unwrap();
+                snapshot.source_relation_generation = generation;
+                demux.filter_mut(id).unwrap().restore(snapshot);
+            }
+            let result = if configure {
+                demux
+                    .configure_filter_runtime_with_typed_request(
+                        FilterRuntimeConfigureRequest::new(source, raw(0x100)),
+                    )
+                    .1
+                    .map(|_| ())
+            } else {
+                demux
+                    .execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(source))
+                    .1
+            };
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.primary_error(),
+                DemuxRuntimeError::generation_exhausted(Some(middle))
+            );
+            assert_eq!(
+                error.isolation_error().unwrap().primary_error(),
+                error.primary_error()
+            );
+            assert_eq!(
+                demux.filter_snapshot(source).unwrap().state,
+                FilterRuntimeState::Failed
+            );
+            assert_eq!(
+                demux.filter_snapshot(middle).unwrap().state,
+                FilterRuntimeState::Failed
+            );
+            let leaf = demux.filter_snapshot(sink).unwrap();
+            assert_eq!(leaf.state, FilterRuntimeState::Stopped);
+            assert_eq!(leaf.source_relation_generation, u64::MAX);
+            let sibling = demux.filter_snapshot(sibling).unwrap();
+            assert_eq!(sibling.state, FilterRuntimeState::Stopped);
+            assert_eq!(sibling.source_relation_generation, u64::MAX);
+        }
+    }
+
+    #[test]
     fn flush_distinguishes_source_generation_preparation_and_refresh() {
         for exhaustion_in_prepare in [false, true] {
             let mut demux = DemuxRuntime::new(1, 1);
             let (source, sink) = (74, 75);
             start_wildcard_pes_filter_for_test(&mut demux, sink, 0x100);
-            connect_raw_source_for_stop_test(&mut demux, source, sink, 0x100);
-            demux.stop_filter_runtime(sink).unwrap();
-            demux.stop_filter_runtime(source).unwrap();
             if exhaustion_in_prepare {
-                demux.filter_mut(source).unwrap().set_generation(u64::MAX);
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        source,
+                        u64::MAX,
+                        FilterOpenType::TsRaw,
+                        Some(FilterPipelineConfig {
+                            tpid: Some(0x100),
+                            raw: true,
+                            record_index: None,
+                        }),
+                    ))
+                    .unwrap();
+                demux.stop_filter_runtime(sink).unwrap();
+                demux.set_filter_source_non_null(sink, source).1.unwrap();
             } else {
+                connect_raw_source_for_stop_test(&mut demux, source, sink, 0x100);
+                demux.stop_filter_runtime(sink).unwrap();
+                demux.stop_filter_runtime(source).unwrap();
                 let mut snapshot = demux.filter_snapshot(sink).unwrap();
                 snapshot.source_relation_generation = u64::MAX;
                 demux.filter_mut(sink).unwrap().restore(snapshot);
