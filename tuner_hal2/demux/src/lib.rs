@@ -7815,6 +7815,7 @@ mod tests {
                         repeat[10] |= 1;
                         repeat[11] = 44;
                     } // 拡張値300は有効PCR値ではない。
+                    // 外側のvariantは0..8に限定され、0～7を全て処理済み。
                     _ => unreachable!(),
                 }
                 let mut tail = raw_ts_packet(0x100, 6, &pes[176..]);
