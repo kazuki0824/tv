@@ -9,7 +9,7 @@ pub(super) fn attach_demux_isolation_error(
 ) -> HalError {
     match error.isolation_error() {
         Some(cleanup) => compose_primary_cleanup_failure(
-            "demuxの主処理と隔離後片付けの両方に失敗しました",
+            "demuxの主処理と回収・隔離後片付けの両方に失敗しました",
             primary,
             demux_runtime_error_to_hal(cleanup.clone()),
         ),
@@ -127,21 +127,24 @@ pub(crate) fn demux_runtime_error_to_hal(
                 },
                 |context| queue_error_to_hal(error.id, context),
             ),
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "未配送AV割当を回収できません",
-            ),
+            HalError::AvBackingFailure {
+                filter_id: error.id,
+            },
         ),
         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(
             context,
         ) => queue_error_to_hal(error.id, context),
         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailure
-        | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueCapacityExceeded
-        | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure => {
+        | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueCapacityExceeded => {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "demux runtime queue操作に失敗しました",
             )
+        }
+        maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure => {
+            HalError::AvBackingFailure {
+                filter_id: error.id,
+            }
         }
     };
     attach_demux_isolation_error(primary, error)
@@ -181,6 +184,26 @@ fn queue_error_to_hal(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn av_backing_failure_retains_filter_id_across_error_mappings() {
+        use maleicacid_tuner_hal2_demux::DemuxRuntimeError;
+        let av = DemuxRuntimeError::av_backing_failure(19);
+        let expected = HalError::AvBackingFailure {
+            filter_id: Some(19),
+        };
+        for map in [
+            super::demux_runtime_error_to_hal,
+            crate::TunerServiceRuntime::map_filter_runtime_error,
+            crate::TunerServiceRuntime::map_dvr_runtime_error,
+        ] {
+            assert_eq!(map(av.clone()), expected);
+            assert_eq!(
+                crate::failure_domain(&map(av.clone())),
+                crate::RuntimeFailureDomain::InternalInvariant,
+            );
+        }
+    }
 
     #[test]
     fn epoch_poison_survives_primary_and_cleanup_projection() {

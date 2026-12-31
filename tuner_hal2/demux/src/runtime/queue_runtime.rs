@@ -787,7 +787,7 @@ impl QueueRuntime {
 
     #[cfg(all(test, not(target_os = "android")))]
     pub(crate) fn poison_fmq_bytes_for_test(&self) {
-        self.queue.host_ci_poison_queue_bytes();
+        self.queue.host_ci_poison_bytes_for_test();
     }
 
     pub(crate) fn descriptor_export_handle(&self) -> QueueDescriptorExportHandle {

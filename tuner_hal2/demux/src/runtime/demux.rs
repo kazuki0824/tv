@@ -464,7 +464,7 @@ impl DemuxRuntimeError {
         }
     }
 
-    /// 主因の型・対象を保持し、実際の隔離失敗のみ追加する。
+    /// 主因の型・対象を保持し、実際の回収・隔離後片付け失敗のみ追加する。
     pub(crate) fn with_isolation_result(mut self, isolation: Result<(), Self>) -> Self {
         if let Err(error) = isolation {
             if self.isolation_failure.is_none() {
@@ -2619,11 +2619,19 @@ impl DemuxRuntime {
         &mut self,
         filter_ids: &[i32],
     ) -> Result<(), DemuxRuntimeError> {
-        let mut failures = FirstErrorCollector::new();
+        let mut primary_failures = FirstErrorCollector::new();
+        let mut isolation_failures = FirstErrorCollector::new();
         for filter_id in filter_ids {
-            failures.push_result(self.clear_record_output_boundary(*filter_id));
+            if let Err(error) = self.clear_record_output_boundary(*filter_id) {
+                primary_failures.push_error(error.primary_error());
+                if let Some(isolation) = error.isolation_failure {
+                    isolation_failures.push_error(*isolation);
+                }
+            }
         }
-        failures.into_result()
+        primary_failures
+            .into_result()
+            .map_err(|error| error.with_isolation_result(isolation_failures.into_result()))
     }
 
     #[cfg(test)]
@@ -5407,12 +5415,19 @@ impl DemuxRuntime {
             }
         }
         // 排出済みの通知はgateに戻らない。後段の確定/clearが失敗しても回収する。
+        let mut cleanup_failures = FirstErrorCollector::new();
         for (filter_id, events) in pending_events {
-            failures.push_result(self.discard_undelivered_filter_events(filter_id, events));
+            if let Err(error) = self.discard_undelivered_filter_events(filter_id, events) {
+                if failures.has_error() {
+                    cleanup_failures.push_error(error);
+                } else {
+                    failures.push_error(error);
+                }
+            }
         }
         if let Err(error) = failures.into_result() {
             self.quarantine();
-            return Err(error);
+            return Err(error.with_isolation_result(cleanup_failures.into_result()));
         }
         #[cfg(test)]
         for queue in self.filter_queue_mirror.values_mut() {
@@ -7494,6 +7509,107 @@ mod record_output_boundary_tests {
     }
 
     #[test]
+    fn delayed_projection_preserves_later_actual_av_recovery_error() {
+        for failing_filter in [1, 2] {
+            for remaining in [0, 1] {
+                for missing in [None, Some(0), Some(1), Some(2)] {
+                    if missing.is_some_and(|index| index < remaining) {
+                        continue;
+                    }
+                    for earlier_extraction in [false, true] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        for id in [1, 2] {
+                            register_started_ts_filter(
+                                &mut demux,
+                                id,
+                                FilterOpenType::TsAudio,
+                                0x100,
+                            );
+                            let gate = demux.filter_producer_gates.get(&id).unwrap().clone();
+                            let mut permit = gate.begin_producer().unwrap();
+                            for index in 0..3 {
+                                let AvPayloadDeliveryOutcome::Delivered(descriptor) =
+                                    demux.allocate_filter_av_payload_for_test(id, 13).unwrap()
+                                else {
+                                    panic!("試験用AV割当てに失敗しました");
+                                };
+                                if id == failing_filter && missing == Some(index) {
+                                    assert!(demux
+                                        .filter_av_backings
+                                        .get_mut(&id)
+                                        .unwrap()
+                                        .discard_undelivered_data_id(descriptor.data_id));
+                                }
+                                permit
+                                    .enqueue_event(PipelineGeneratedEvent::AvMedia {
+                                        filter_id: id,
+                                        descriptor,
+                                    })
+                                    .unwrap();
+                            }
+                            permit.commit().unwrap();
+                            if id == failing_filter {
+                                gate.exhaust_callback_orders_after_for_test(remaining);
+                            }
+                        }
+                        if earlier_extraction {
+                            register_started_ts_filter(&mut demux, 3, FilterOpenType::TsPes, 0x101);
+                            demux.close_filter_producer_gate_for_test(3);
+                        }
+                        let (error, mut report) = demux
+                            .take_ready_filter_callback_report()
+                            .unwrap_err()
+                            .into_parts();
+                        let first_is_cleanup = !earlier_extraction && missing == Some(remaining);
+                        assert_eq!(
+                            error.id,
+                            Some(if earlier_extraction {
+                                3
+                            } else {
+                                failing_filter
+                            })
+                        );
+                        if first_is_cleanup {
+                            assert!(matches!(
+                                error.kind,
+                                DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed {
+                                    projection: Some(_)
+                                }
+                            ));
+                            assert!(error.isolation_error().is_none());
+                        } else {
+                            assert_eq!(error.kind, DemuxRuntimeErrorKind::QueueRuntimeFailure);
+                            assert_eq!(
+                                error.isolation_error(),
+                                missing
+                                    .map(|_| DemuxRuntimeError::av_backing_failure(failing_filter))
+                                    .as_ref()
+                            );
+                        }
+                        let orders = report.take_callback_orders();
+                        for (id, expected) in [
+                            (failing_filter, remaining as usize),
+                            (3 - failing_filter, 3),
+                        ] {
+                            assert_eq!(
+                                orders
+                                    .iter()
+                                    .filter(|order| order.filter_id() == id)
+                                    .count(),
+                                expected
+                            );
+                            assert_eq!(
+                                demux.filter_av_active_allocation_count_for_test(id),
+                                Some(expected)
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn unrelated_ts_prepares_each_filter_view_only_once() {
         for open_type in [FilterOpenType::TsSection, FilterOpenType::TsPcr] {
             for count in [1, 8] {
@@ -8315,35 +8431,86 @@ mod undelivered_av_tests {
 
     #[test]
     fn stream_boundary_recovers_earlier_batch_when_later_drain_commit_fails() {
+        #[derive(Clone, Copy, Debug)]
+        enum Fault {
+            None,
+            Drain,
+            #[cfg(not(target_os = "android"))]
+            FmqClear,
+        }
         for deferred in [false, true] {
-            let mut demux = DemuxRuntime::new(1, 1);
-            queue_av_cleanup_batch(&mut demux, 19, deferred, None);
-            demux
-                .register_filter(DemuxRuntime::open_filter_runtime(
-                    20,
-                    1,
-                    PipelineOpenKind::Section,
-                    None,
-                ))
-                .unwrap();
-            let prepared = demux
-                .prepare_stream_boundary(PipelineBoundaryReason::TuneStart)
-                .unwrap();
-            // 先行gateの排出後に2番目のgate確定が失敗する条件。後者はデータを持たない。
-            assert!(demux
-                .filter_producer_gates
-                .get(&20)
-                .unwrap()
-                .close()
-                .unwrap()
-                .is_empty());
-            let error = demux.commit_stream_boundary(prepared).unwrap_err();
-            assert_eq!(error.id, Some(20));
-            assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
-            assert_eq!(
-                demux.filter_av_active_allocation_count_for_test(19),
-                Some(1)
-            );
+            for missing in [None, Some(0), Some(1), Some(2), Some(3)] {
+                for fault in [
+                    Fault::None,
+                    Fault::Drain,
+                    #[cfg(not(target_os = "android"))]
+                    Fault::FmqClear,
+                ] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    queue_av_cleanup_batch(&mut demux, 19, deferred, missing);
+                    demux
+                        .register_filter(DemuxRuntime::open_filter_runtime_from_request(
+                            20,
+                            1,
+                            &OpenFilterRequest {
+                                open_type: FilterOpenType::TsSection,
+                                buffer_size: 4096,
+                                callback_present: true,
+                            },
+                            None,
+                        ))
+                        .unwrap();
+                    let prepared = demux
+                        .prepare_stream_boundary(PipelineBoundaryReason::TuneStart)
+                        .unwrap();
+                    match fault {
+                        Fault::None => {}
+                        Fault::Drain => assert!(demux
+                            .filter_producer_gates
+                            .get(&20)
+                            .unwrap()
+                            .close()
+                            .unwrap()
+                            .is_empty()),
+                        #[cfg(not(target_os = "android"))]
+                        Fault::FmqClear => demux
+                            .filter_queue_runtimes
+                            .get(&20)
+                            .unwrap()
+                            .poison_fmq_bytes_for_test(),
+                    }
+                    let result = demux.commit_stream_boundary(prepared);
+                    if matches!(fault, Fault::None) {
+                        if missing.is_some() {
+                            assert_eq!(
+                                result.unwrap_err(),
+                                DemuxRuntimeError::av_backing_failure(19)
+                            );
+                            assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                        } else {
+                            assert!(result.is_ok());
+                            assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                        }
+                    } else {
+                        let error = result.unwrap_err();
+                        assert_eq!(
+                            error.primary_error(),
+                            DemuxRuntimeError::queue_runtime_failure(20)
+                        );
+                        assert_eq!(
+                            error.isolation_error(),
+                            missing
+                                .map(|_| DemuxRuntimeError::av_backing_failure(19))
+                                .as_ref()
+                        );
+                        assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                    }
+                    assert_eq!(
+                        demux.filter_av_active_allocation_count_for_test(19),
+                        Some(1)
+                    );
+                }
+            }
         }
     }
 

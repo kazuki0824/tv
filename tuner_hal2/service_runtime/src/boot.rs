@@ -1405,6 +1405,48 @@ impl CallbackArtifactResetCommand {
     }
 }
 
+// 投影自体の失敗と、投影せず精算したときだけ生じた失敗を区別する。
+enum FilterProjectionFailure {
+    Projection(HalError),
+    Settlement(HalError),
+}
+
+impl FilterProjectionFailure {
+    fn collect(self, first: &mut Option<HalError>) {
+        let (error, settlement) = match self {
+            Self::Projection(error) => (error, false),
+            Self::Settlement(error) => (error, true),
+        };
+        let Some(primary) = first.take() else {
+            *first = Some(error);
+            return;
+        };
+        // 既に実際の副因があれば先着順を維持する。別票の投影失敗だけでは副因を作らない。
+        let cleanup = if settlement {
+            Some(error)
+        } else {
+            first_filter_callback_cleanup_error(&error).cloned()
+        };
+        *first = Some(match cleanup {
+            Some(cleanup) if primary.cleanup_error().is_none() => compose_primary_cleanup_failure(
+                "Filter通知の一括処理で後片付けにも失敗しました",
+                primary,
+                cleanup,
+            ),
+            _ => primary,
+        });
+    }
+}
+
+fn first_filter_callback_cleanup_error(error: &HalError) -> Option<&HalError> {
+    match error {
+        HalError::ComposedFailure {
+            primary, cleanup, ..
+        } => first_filter_callback_cleanup_error(primary).or(Some(cleanup)),
+        _ => None,
+    }
+}
+
 impl TunerServiceRuntime {
     pub fn plan_callback_artifact_reset_before_boot_use_case(
         &self,
@@ -1422,6 +1464,7 @@ impl TunerServiceRuntime {
                 .iter_mut()
                 .flat_map(PipelineReport::take_callback_orders),
             start_id_snapshot_emitted,
+            None,
         )
     }
 
@@ -1429,19 +1472,21 @@ impl TunerServiceRuntime {
         &mut self,
         orders: impl IntoIterator<Item = maleicacid_tuner_hal2_demux::FilterCallbackOrder>,
         start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, u64, i32)>,
+        mut failure: Option<HalError>,
     ) -> Result<Vec<FilterEventDeliverySnapshot>, FilterCallbackBatchFailure> {
         let mut snapshots = Vec::new();
-        let mut failures = FirstErrorCollector::new();
         for order in orders {
-            failures.push_result(self.project_filter_delivery_snapshot(
+            if let Err(error) = self.project_filter_delivery_snapshot(
                 order,
                 start_id_snapshot_emitted,
                 &mut snapshots,
-            ));
+            ) {
+                error.collect(&mut failure);
+            }
         }
-        match failures.into_result() {
-            Ok(()) => Ok(snapshots),
-            Err(error) => Err(FilterCallbackBatchFailure { error, snapshots }),
+        match failure {
+            None => Ok(snapshots),
+            Some(error) => Err(FilterCallbackBatchFailure { error, snapshots }),
         }
     }
 
@@ -1450,17 +1495,21 @@ impl TunerServiceRuntime {
         order: maleicacid_tuner_hal2_demux::FilterCallbackOrder,
         start_id_snapshot_emitted: &mut BTreeSet<(AidlObjectId, AidlObjectGeneration, u64, i32)>,
         snapshots: &mut Vec<FilterEventDeliverySnapshot>,
-    ) -> Result<(), HalError> {
+    ) -> Result<(), FilterProjectionFailure> {
         let filter_id = order.filter_id();
         let Some(entry) = self
             .object_table
             .active_entry_for_runtime(AidlObjectKind::Filter, LedgerId(i64::from(filter_id)))
         else {
-            return self.settle_unprojected_filter_callback(order);
+            return self
+                .settle_unprojected_filter_callback(order)
+                .map_err(FilterProjectionFailure::Settlement);
         };
         // close開始後もruntimeが残る間は、gateから取り出した未配送Mediaを回収する。
         if !entry.lifecycle.is_live() && !matches!(order.event(), FilterEventDelivery::Media(_)) {
-            return self.settle_unprojected_filter_callback(order);
+            return self
+                .settle_unprojected_filter_callback(order)
+                .map_err(FilterProjectionFailure::Settlement);
         }
         let object_id = entry.object_id;
         let generation = entry.generation;
@@ -1476,7 +1525,8 @@ impl TunerServiceRuntime {
                     "event配送準備中にlive filter registry entryがありません",
                 ),
                 self.settle_unprojected_filter_callback(order),
-            );
+            )
+            .map_err(FilterProjectionFailure::Projection);
         };
         let Some(demux) = self.registry.demux_runtime_mut(demux_id) else {
             return fail_after_cleanup(
@@ -1486,17 +1536,22 @@ impl TunerServiceRuntime {
                     "event配送準備中にlive filter demuxがありません",
                 ),
                 self.settle_unprojected_filter_callback(order),
-            );
+            )
+            .map_err(FilterProjectionFailure::Projection);
         };
         // 登録簿が別の現存gateを指していても、そのgate向けの通知に変換しない。
         if !demux.owns_filter_callback_order(&order) {
-            return self.settle_unprojected_filter_callback(order);
+            return self
+                .settle_unprojected_filter_callback(order)
+                .map_err(FilterProjectionFailure::Settlement);
         }
         let delivery_generation = order.generation();
         if !entry.lifecycle.is_live() {
             return demux
                 .discard_owned_undelivered_media(&order)
-                .map_err(demux_runtime_error_to_hal);
+                .map_err(|error| {
+                    FilterProjectionFailure::Settlement(demux_runtime_error_to_hal(error))
+                });
         }
         let start = match demux.project_filter_callback_start(&order) {
             Ok(start) => start,
@@ -1505,7 +1560,8 @@ impl TunerServiceRuntime {
                     "Filter配送票の投影と未配送精算がともに失敗しました",
                     demux_runtime_error_to_hal(error),
                     self.settle_unprojected_filter_callback(order),
-                );
+                )
+                .map_err(FilterProjectionFailure::Projection);
             }
         };
         if let Some(start) = start {
@@ -3660,11 +3716,6 @@ mod raw_filter_event_projection_tests {
             HalInvalidStateKind::InvalidLifecycle,
             "owner demux runtimeが見つかりません",
         );
-        let backing_missing = HalError::internal(
-            HalInternalKind::InvariantViolation,
-            "demux runtime queue操作に失敗しました",
-        );
-
         for fault in [Fault::None, Fault::MissingObject, Fault::MissingDemux] {
             for backing_removed in [false, true] {
                 // 通常の保留では割当て回収をしないため、deferは失効/登録簿異常のみに限る。
@@ -3674,6 +3725,9 @@ mod raw_filter_event_projection_tests {
                     }
                     let (mut service, demux_id, filter_id) =
                         configured_raw_filter(FilterOpenType::TsAudio, 0x100, config.clone());
+                    let backing_missing = HalError::AvBackingFailure {
+                        filter_id: Some(filter_id),
+                    };
                     let (_, snapshots) = push_and_project(&mut service, demux_id, &packet);
                     let mut media: Vec<_> = snapshots
                         .into_iter()
@@ -3801,8 +3855,9 @@ mod raw_filter_event_projection_tests {
                 .unregister_filter(FilterRuntimeId(filter_id))
                 .unwrap();
             let error = service
-                .project_filter_delivery_snapshot(order, &mut BTreeSet::new(), &mut Vec::new())
-                .unwrap_err();
+                .filter_order_delivery_snapshots([order], &mut BTreeSet::new(), None)
+                .unwrap_err()
+                .error;
             assert_eq!(
                 error.primary_error(),
                 &HalError::internal(
@@ -3810,10 +3865,9 @@ mod raw_filter_event_projection_tests {
                     "event配送準備中にlive filter registry entryがありません"
                 )
             );
-            let backing_missing = HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "demux runtime queue操作に失敗しました",
-            );
+            let backing_missing = HalError::AvBackingFailure {
+                filter_id: Some(filter_id),
+            };
             assert_eq!(
                 error.cleanup_error(),
                 backing_removed.then_some(&backing_missing)
@@ -3867,6 +3921,168 @@ mod raw_filter_event_projection_tests {
                     );
                 } else {
                     assert_eq!(error.cleanup_error(), None);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn callback_batch_retains_later_actual_av_recovery_failure() {
+        use maleicacid_tuner_hal2_demux::{
+            AvHandleReleaseDescriptor, AvHandleReleaseOutcome, AvSettings,
+            FilterAvHandleReleaseRequest,
+        };
+
+        let packet = packet_with_payload(0x100, true, &callback_test_audio_pes());
+        let validated = ValidatedTsPacket::validate(&packet).unwrap();
+        for poll in [false, true] {
+            for earlier_extraction in [false, true] {
+                if earlier_extraction && !poll {
+                    continue;
+                }
+                for missing_object in [false, true] {
+                    for missing in [None, Some(0), Some(1), Some(2), Some(3)] {
+                        let (mut service, demux_id, audio) = configured_raw_filter(
+                            FilterOpenType::TsAudio,
+                            0x100,
+                            FilterConfigKind::TsAv(AvSettings {
+                                is_passthrough: false,
+                                is_secure_memory: false,
+                            }),
+                        );
+                        let healthy = add_callback_test_filter(
+                            &mut service,
+                            demux_id,
+                            &callback_test_config(false, false),
+                            None,
+                        );
+                        let earlier = earlier_extraction.then(|| {
+                            add_callback_test_filter(
+                                &mut service,
+                                demux_id,
+                                &callback_test_config(true, false),
+                                None,
+                            )
+                        });
+                        let demux = service
+                            .registry
+                            .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                            .unwrap();
+                        let mut report = demux.push_validated_ts_packet_from_typed_request(
+                            ValidatedPacketIngressRequest::new(
+                                &validated,
+                                TsInputOrigin::frontend(1),
+                            ),
+                        );
+                        let orders = report.take_callback_orders();
+                        let media_ids: Vec<_> = orders
+                            .iter()
+                            .filter_map(|order| match order.event() {
+                                FilterEventDelivery::Media(descriptor)
+                                    if order.filter_id() == audio =>
+                                {
+                                    Some(descriptor.data_id)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(media_ids.len(), 4);
+                        if let Some(index) = missing {
+                            let data_id = media_ids[index];
+                            assert_eq!(
+                                demux
+                                    .release_filter_av_handle_from_typed_request(
+                                        FilterAvHandleReleaseRequest::new(
+                                            audio,
+                                            AvHandleReleaseDescriptor::Empty,
+                                            data_id.0
+                                        ),
+                                    )
+                                    .unwrap(),
+                                AvHandleReleaseOutcome::AllocationReleased { data_id }
+                            );
+                        }
+                        let mut immediate = Vec::new();
+                        if poll {
+                            for order in orders {
+                                assert!(matches!(demux.defer_filter_callback_order(order).unwrap(),
+                                    maleicacid_tuner_hal2_demux::FilterCallbackDeferOutcome::Deferred));
+                            }
+                            if let Some(id) = earlier {
+                                demux.close_filter_producer_gate_for_test(id);
+                            }
+                        } else {
+                            immediate = orders;
+                        }
+                        if missing_object {
+                            service
+                                .object_table
+                                .remove(
+                                    AidlObjectId(20_000 + i64::from(audio)),
+                                    AidlObjectGeneration(1),
+                                )
+                                .unwrap();
+                        } else {
+                            service
+                                .registry
+                                .unregister_filter(FilterRuntimeId(audio))
+                                .unwrap();
+                        }
+                        let result = if poll {
+                            service
+                                .poll_filter_delay_delivery()
+                                .map(|batch| batch.snapshots)
+                        } else {
+                            service.filter_order_delivery_snapshots(
+                                immediate,
+                                &mut BTreeSet::new(),
+                                None,
+                            )
+                        };
+                        let (error, snapshots) = match result {
+                            Ok(snapshots) => (None, snapshots),
+                            Err(failure) => (Some(failure.error), failure.snapshots),
+                        };
+                        let expected_cleanup = HalError::AvBackingFailure {
+                            filter_id: Some(audio),
+                        };
+                        if earlier_extraction || !missing_object {
+                            let error = error.unwrap();
+                            let expected = HalError::internal(
+                                HalInternalKind::InvariantViolation,
+                                if earlier_extraction {
+                                    "demux runtime queue操作に失敗しました"
+                                } else {
+                                    "event配送準備中にlive filter registry entryがありません"
+                                },
+                            );
+                            assert_eq!(error.primary_error(), &expected);
+                            assert_eq!(error.cleanup_error(), missing.map(|_| &expected_cleanup));
+                        } else {
+                            assert_eq!(error, missing.map(|_| expected_cleanup));
+                        }
+                        assert!(snapshots
+                            .iter()
+                            .all(|snapshot| snapshot.filter_id() == healthy));
+                        assert_eq!(
+                            snapshots
+                                .iter()
+                                .filter(|snapshot| matches!(
+                                    snapshot.event(),
+                                    FilterEventDelivery::Pes { .. }
+                                ))
+                                .count(),
+                            1
+                        );
+                        let flow = service
+                            .registry
+                            .demux_runtime(DemuxRuntimeId(demux_id))
+                            .unwrap()
+                            .av_flow_diagnostic_snapshot(audio)
+                            .unwrap();
+                        assert_eq!(flow.active_event_local, 0);
+                    }
                 }
             }
         }

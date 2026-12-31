@@ -114,6 +114,15 @@ impl FmqQueue {
         self.wake_failures_remaining.store(count, Ordering::Release);
     }
 
+    // 対象queueの実clear処理でロック汚染を返すためのホスト試験専用入口。
+    pub fn host_ci_poison_bytes_for_test(&self) {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self.bytes.lock().unwrap();
+            panic!("ホストFMQを汚染");
+        }))
+        .is_err());
+    }
+
     pub fn wake(&self, _event_mask: u32) -> Result<(), FmqQueueError> {
         if self
             .wake_failures_remaining
@@ -126,15 +135,6 @@ impl FmqQueue {
         } else {
             Ok(())
         }
-    }
-
-    // host試験用。実キューの読み取り失敗を対象queueだけに注入する。
-    pub fn host_ci_poison_queue_bytes(&self) {
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = self.bytes.lock().unwrap();
-            panic!("FMQのバイト列ロックを汚染");
-        }))
-        .is_err());
     }
 
     pub fn available_to_read_result(&self) -> Result<usize, FmqQueueError> {

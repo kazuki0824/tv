@@ -410,6 +410,7 @@ impl TunerServiceRuntime {
             DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
             | DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback { .. }
             | DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { .. }
+            | DemuxRuntimeErrorKind::AvBackingFailure
             | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
             | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
                 super::demux_runtime_error_to_hal(error.primary_error())
@@ -420,8 +421,7 @@ impl TunerServiceRuntime {
             | DemuxRuntimeErrorKind::InvalidDvrFilter
             | DemuxRuntimeErrorKind::QueueMissing
             | DemuxRuntimeErrorKind::QueueRuntimeFailure
-            | DemuxRuntimeErrorKind::QueueCapacityExceeded
-            | DemuxRuntimeErrorKind::AvBackingFailure => HalError::internal(
+            | DemuxRuntimeErrorKind::QueueCapacityExceeded => HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "filter runtime pipeline操作に失敗しました",
             ),
@@ -1459,6 +1459,7 @@ impl TunerServiceRuntime {
             DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
             | DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback { .. }
             | DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { .. }
+            | DemuxRuntimeErrorKind::AvBackingFailure
             | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
             | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
                 super::demux_runtime_error_to_hal(error.primary_error())
@@ -1468,7 +1469,6 @@ impl TunerServiceRuntime {
             | DemuxRuntimeErrorKind::QueueMissing
             | DemuxRuntimeErrorKind::QueueRuntimeFailure
             | DemuxRuntimeErrorKind::QueueCapacityExceeded
-            | DemuxRuntimeErrorKind::AvBackingFailure
             | DemuxRuntimeErrorKind::SourceLifecycle
             | DemuxRuntimeErrorKind::SinkLifecycle
             | DemuxRuntimeErrorKind::InvalidSourceSubtype

@@ -10689,6 +10689,93 @@ mod tests {
     }
 
     #[test]
+    fn record_bulk_boundary_preserves_later_actual_isolation_failure() {
+        let mask = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
+        for remove in [false, true] {
+            for (closed, poisoned) in [
+                (Some(74), None),
+                (None, Some(76)),
+                (Some(74), Some(76)),
+                (Some(76), Some(74)),
+            ] {
+                let mut demux = record_output_test_demux(0, None, mask, RECORD_SC_TYPE_NONE, 0);
+                attach_second_record_test_filter(&mut demux, mask);
+                demux
+                    .register_filter(open_filter_runtime_with_queue(
+                        77,
+                        1,
+                        FilterOpenType::TsRecord,
+                        None,
+                    ))
+                    .unwrap();
+                demux
+                    .configure_filter_runtime(
+                        77,
+                        FilterPipelineConfig {
+                            tpid: Some(0x100),
+                            raw: false,
+                            record_index: Some(RecordIndexSettings {
+                                ts_index_mask: mask,
+                                sc_index_type: RECORD_SC_TYPE_NONE,
+                                sc_index_mask: 0,
+                            }),
+                        },
+                    )
+                    .unwrap();
+                demux.start_filter_runtime(77).unwrap();
+                demux.attach_dvr_filter(75, 77).unwrap();
+                demux
+                    .set_filter_delay_hint(77, FilterDelayHint::DataSizeDelayBytes(376))
+                    .unwrap();
+                let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];
+                let _events =
+                    feed_test_input(&mut demux, None, &record_output_test_ts(4, &pes, None));
+                assert_ne!(demux.filter(77).unwrap().snapshot().queued_bytes, 0);
+                if let Some(id) = closed {
+                    demux.close_filter_producer_gate_for_test(id);
+                }
+                if let Some(id) = poisoned {
+                    demux.poison_filter_producer_gate_for_test(id);
+                }
+                demux.stop_dvr_runtime(75).unwrap();
+                let result = if remove {
+                    demux.remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(75))
+                } else {
+                    demux.flush_dvr_runtime(75)
+                };
+                let error = result.unwrap_err();
+                let primary_id = closed.into_iter().chain(poisoned).min().unwrap();
+                assert_eq!(error.id, Some(primary_id));
+                if closed == Some(primary_id) {
+                    assert_eq!(error.kind, DemuxRuntimeErrorKind::QueueRuntimeFailure);
+                } else {
+                    assert!(matches!(
+                        error.kind,
+                        DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                    ));
+                }
+                if let Some(id) = poisoned {
+                    let isolation = error.isolation_error().unwrap();
+                    assert_eq!(isolation.id, Some(id));
+                    assert!(matches!(
+                        isolation.kind,
+                        DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                    ));
+                    assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                } else {
+                    assert!(error.isolation_error().is_none());
+                    assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                }
+                assert_eq!(
+                    demux.filter(77).unwrap().state(),
+                    FilterRuntimeState::Started
+                );
+                assert_eq!(demux.filter(77).unwrap().snapshot().queued_bytes, 0);
+            }
+        }
+    }
+
+    #[test]
     fn record_continuation_retransmission_preserves_partial_pts_and_start_code() {
         let pes = video_sequence_pes(90_000);
         let mut next_pes = vec![0, 0, 1, 0xe0, 0, 9, 0x80, 0x80, 5];

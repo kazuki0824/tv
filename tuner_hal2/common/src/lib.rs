@@ -658,6 +658,9 @@ pub enum HalError {
         kind: FmqFailureKind,
         object_id: Option<i32>,
     },
+    AvBackingFailure {
+        filter_id: Option<i32>,
+    },
     WorkerCleanupFailed {
         kind: WorkerCleanupFailureKind,
     },
@@ -877,6 +880,9 @@ impl fmt::Display for HalError {
                     f,
                     "FMQ配送に失敗しました: 種別={kind:?} オブジェクトID={object_id:?}"
                 )
+            }
+            HalError::AvBackingFailure { filter_id } => {
+                write!(f, "AV割当の処理に失敗しました: フィルターID={filter_id:?}")
             }
             HalError::WorkerReaperPanicked => {
                 write!(f, "ワーカー回収laneがpanicしました。未完義務を保持して回収器を隔離します")

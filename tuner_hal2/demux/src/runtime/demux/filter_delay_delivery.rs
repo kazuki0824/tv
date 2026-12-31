@@ -1,4 +1,4 @@
-use super::{DemuxRuntime, DemuxRuntimeError};
+use super::{DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind};
 use crate::packet_pipeline::{PipelineGeneratedEvent, PipelineOpenKind};
 use crate::FilterCallbackOrder;
 use maleicacid_tuner_hal2_common::FirstErrorCollector;
@@ -86,6 +86,7 @@ impl DemuxRuntime {
     ) -> Result<FilterDelayReport, FilterDelayReportFailure> {
         let mut report = FilterDelayReport::default();
         let mut failures = FirstErrorCollector::new();
+        let mut cleanup_failures = FirstErrorCollector::new();
         // 各gateは独立する。後続の失敗で既に取得済みの正常な票を捨てない。
         for id in self.ready_deferred_filter_ids() {
             match self.take_deferred_filter_callbacks(id) {
@@ -103,15 +104,43 @@ impl DemuxRuntime {
             if let Err((_, error)) =
                 self.project_committed_filter_callback(event, &mut report.callback_orders)
             {
+                if failures.has_error() {
+                    // 先行する失敗とは別の票でも、実際の回収・隔離失敗を保持する。
+                    match error.kind {
+                        DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { .. }
+                        | DemuxRuntimeErrorKind::AvBackingFailure => {
+                            cleanup_failures.push_error(DemuxRuntimeError::new(
+                                DemuxRuntimeErrorKind::AvBackingFailure,
+                                error.id,
+                            ));
+                        }
+                        _ => {
+                            if let Some(isolation) = error.isolation_error() {
+                                cleanup_failures.push_error(isolation.clone());
+                            }
+                        }
+                    }
+                }
                 failures.push_error(error);
             }
         }
         match failures.into_result() {
             Ok(()) => Ok(report),
-            Err(error) => Err(FilterDelayReportFailure {
-                error,
-                report: Box::new(report),
-            }),
+            Err(error) => {
+                // 最初の失敗が既に回収失敗を含む場合は、その結果を変更しない。
+                let error = if matches!(
+                    error.kind,
+                    DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { .. }
+                ) {
+                    error
+                } else {
+                    error.with_isolation_result(cleanup_failures.into_result())
+                };
+                Err(FilterDelayReportFailure {
+                    error,
+                    report: Box::new(report),
+                })
+            }
         }
     }
 

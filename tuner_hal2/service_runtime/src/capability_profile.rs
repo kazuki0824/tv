@@ -92,6 +92,7 @@ pub fn failure_domain(error: &HalError) -> RuntimeFailureDomain {
             RuntimeFailureDomain::UnsupportedByDesign
         }
         HalError::Internal { .. }
+        | HalError::AvBackingFailure { .. }
         | HalError::QueueEpochLockPoisoned { .. }
         | HalError::LockPoisoned(_)
         | HalError::CleanupDiagnosticLockPoisoned { .. }

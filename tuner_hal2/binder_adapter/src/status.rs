@@ -145,6 +145,7 @@ impl AidlStatusMapper {
             | HalError::CallbackFailed { .. }
             | HalError::FmqFailed { .. }
             | HalError::FmqDeliveryFailed { .. }
+            | HalError::AvBackingFailure { .. }
             | HalError::CapabilitySelectionFailed(_)
             | HalError::EventFlagFailed { .. }
             | HalError::CleanupFailed { .. } => TunerStatusCode::UnknownError,
@@ -260,6 +261,9 @@ mod tests {
         let fmq = HalError::fmq_failed("write", "native failure");
         let event = HalError::event_flag_failed("wake", "native failure");
         let cleanup = HalError::cleanup_failed("filter", "queue clear failed");
+        let av_backing = HalError::AvBackingFailure {
+            filter_id: Some(19),
+        };
         assert_eq!(
             AidlStatusMapper::map_error(&callback),
             TunerStatusCode::UnknownError
@@ -275,6 +279,18 @@ mod tests {
         assert_eq!(
             AidlStatusMapper::map_error(&cleanup),
             TunerStatusCode::UnknownError
+        );
+        assert_eq!(
+            AidlStatusMapper::map_error(&av_backing),
+            TunerStatusCode::UnknownError
+        );
+        assert_eq!(
+            AidlStatusMapper::map_error(&HalError::composed_failure(
+                "filter cleanup",
+                HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, "閉鎖済み"),
+                av_backing,
+            )),
+            TunerStatusCode::InvalidState
         );
     }
 

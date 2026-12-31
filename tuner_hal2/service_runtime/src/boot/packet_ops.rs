@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use super::{
     demux_runtime_error_to_hal, DescrambleFailure, DescramblePacketDecision, DescramblePacketFlow,
     FilterCallbackBatch, FilterCallbackBatchFailure, FilterEventDeliverySnapshot,
-    FirstErrorCollector, FrontendRuntimeId, HalError, HalInvalidStateKind, PipelineBoundaryReason,
-    PipelineReport, StreamBoundaryReport, TsInputOrigin, TsPacketValidationError,
-    TunerServiceRuntime, ValidatedTsPacket, TS_PACKET_SIZE,
+    FrontendRuntimeId, HalError, HalInvalidStateKind, PipelineBoundaryReason, PipelineReport,
+    StreamBoundaryReport, TsInputOrigin, TsPacketValidationError, TunerServiceRuntime,
+    ValidatedTsPacket, TS_PACKET_SIZE,
 };
 use crate::registry::ResolvedDescramblerPacketFlow;
 
@@ -185,31 +185,39 @@ impl TunerServiceRuntime {
     ) -> Result<FilterCallbackBatch, FilterCallbackBatchFailure> {
         let demux_ids = self.registry.demux_ids();
         let mut orders = Vec::new();
-        let mut failures = FirstErrorCollector::new();
+        let mut failure = None;
         for demux_id in &demux_ids {
             let Some(demux_runtime) = self.registry.demux_runtime_mut(*demux_id) else {
-                failures.push_error(HalError::invalid_state(
+                super::FilterProjectionFailure::Projection(HalError::invalid_state(
                     HalInvalidStateKind::InvalidLifecycle,
                     "demux runtime is missing while polling delayed filter events",
-                ));
+                ))
+                .collect(&mut failure);
                 continue;
             };
             match demux_runtime.take_ready_filter_callback_report() {
                 Ok(mut report) => orders.extend(report.take_callback_orders()),
-                Err(failure) => {
-                    let (error, mut report) = failure.into_parts();
-                    failures.push_error(demux_runtime_error_to_hal(error));
+                Err(extraction_failure) => {
+                    let (error, mut report) = extraction_failure.into_parts();
+                    let settlement = matches!(
+                        error.kind,
+                        maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure
+                    );
+                    let error = demux_runtime_error_to_hal(error);
+                    if settlement {
+                        super::FilterProjectionFailure::Settlement(error)
+                    } else {
+                        super::FilterProjectionFailure::Projection(error)
+                    }
+                    .collect(&mut failure);
                     orders.extend(report.take_callback_orders());
                 }
             }
         }
-        let mut snapshots = match self.filter_order_delivery_snapshots(orders, &mut BTreeSet::new())
-        {
-            Ok(snapshots) => snapshots,
-            Err(FilterCallbackBatchFailure { error, snapshots }) => {
-                failures.push_error(error);
-                snapshots
-            }
+        let result = self.filter_order_delivery_snapshots(orders, &mut BTreeSet::new(), failure);
+        let (mut snapshots, failure) = match result {
+            Ok(snapshots) => (snapshots, None),
+            Err(FilterCallbackBatchFailure { error, snapshots }) => (snapshots, Some(error)),
         };
         FilterEventDeliverySnapshot::order_delivery_batch(&mut snapshots);
         let next_deadline = demux_ids
@@ -220,12 +228,12 @@ impl TunerServiceRuntime {
                     .and_then(|demux| demux.next_filter_delivery_deadline())
             })
             .min();
-        match failures.into_result() {
-            Ok(()) => Ok(FilterCallbackBatch {
+        match failure {
+            None => Ok(FilterCallbackBatch {
                 snapshots,
                 next_deadline,
             }),
-            Err(error) => Err(FilterCallbackBatchFailure { error, snapshots }),
+            Some(error) => Err(FilterCallbackBatchFailure { error, snapshots }),
         }
     }
 
