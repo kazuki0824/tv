@@ -160,7 +160,7 @@ jobs:
           adapter = owner("ServiceRuntimeLnbProfileAdapter")
           relation = owner("FrontendLnbRelationTxn")
           adapter_only = {"FrontendBackendLnbApplyPlan", "apply_frontend_backend_lnb_voltage_classified"}
-          device_only = {"apply_frontend_backend_lnb_voltage", "FE_SET_VOLTAGE", "PTXT_SET_LNB_VOLTAGE",
+          device_only = {"FE_SET_VOLTAGE", "PTXT_SET_LNB_VOLTAGE",
                          "PTX_ENABLE_LNB_POWER", "PTX_DISABLE_LNB_POWER", "ptx_enable_lnb_power_scalar"}
           io_symbols = adapter_only | device_only
           assignment_symbols = {"assignment_leases", "commit_lnb_assignment", "release_lnb_assignment"}
