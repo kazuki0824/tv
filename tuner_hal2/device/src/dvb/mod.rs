@@ -11,6 +11,9 @@ pub use tune_mapping::{
 
 /// 選局nodeと同じDVB adapter・frontend番号に対応するDVR nodeを導出する。
 pub fn dvr_path_for_frontend_path(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !maleicacid_tuner_hal2_common::device_node_path_has_valid_bytes(path) {
+        return None;
+    }
     let parent = path.parent()?;
     let index = path.file_name()?.to_str()?.strip_prefix("frontend")?;
     if parent.as_os_str().is_empty()

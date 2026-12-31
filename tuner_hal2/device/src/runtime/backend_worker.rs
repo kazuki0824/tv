@@ -12,9 +12,10 @@ use maleicacid_tuner_hal2_common::os_abi::{
     last_errno, raw_ioctl_noarg, raw_ioctl_ptr, raw_ioctl_word,
 };
 use maleicacid_tuner_hal2_common::{
-    compose_primary_cleanup_failure, FrontendBackendKind, FrontendDevicePath,
-    FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest, HalError,
-    HalErrorDetail, HalInternalKind, HalInvalidArgumentKind, PoisonTrackedMutex, RuntimeLockKind,
+    compose_primary_cleanup_failure, device_node_path_has_valid_bytes, FrontendBackendKind,
+    FrontendDevicePath, FrontendIsdbtPartialReceptionRequirement, FrontendSystem,
+    FrontendTuneRequest, HalError, HalErrorDetail, HalInternalKind, HalInvalidArgumentKind,
+    PoisonTrackedMutex, RuntimeLockKind,
 };
 
 use super::reader::{FrontendLiveReaderDescriptor, FrontendLiveReaderDescriptorKind};
@@ -116,7 +117,11 @@ impl FrontendControlFd {
         backend: FrontendBackendKind,
         path: &FrontendDevicePath,
     ) -> Result<(), HalError> {
-        if self.0.backend == backend && &self.0.device_path == path {
+        if self.0.backend == backend
+            && &self.0.device_path == path
+            && device_node_path_has_valid_bytes(self.0.device_path.as_path())
+            && device_node_path_has_valid_bytes(path.as_path())
+        {
             return Ok(());
         }
         Err(HalError::internal(
@@ -638,7 +643,9 @@ impl FrontendBackendSession {
                 FrontendLiveReaderDescriptorKind::DvbDvrDevice { dvr_path },
             ) => {
                 let expected_path = dvb::dvr_path_for_frontend_path(frontend_path.as_path());
-                if expected_path.as_deref() != Some(dvr_path.as_path()) {
+                if expected_path.as_deref() != Some(dvr_path.as_path())
+                    || !device_node_path_has_valid_bytes(dvr_path.as_path())
+                {
                     return Err(HalError::internal(
                         HalInternalKind::InvariantViolation,
                         format!(
@@ -2002,34 +2009,29 @@ mod tests {
                 let plan = |id, backend, path, voltage| {
                     FrontendBackendLnbApplyPlan::new(id, backend, path, voltage, control.clone())
                 };
-                // 未openの時点から別backend/nodeに所有先を変えられない。
-                assert!(matches!(
-                    apply_frontend_backend_lnb_voltage_classified(&plan(
-                        1,
-                        backend,
-                        missing.clone(),
-                        FrontendLnbVoltage::Voltage15V
-                    )),
-                    FrontendBackendLnbApplyOutcome::Rejected(HalError::Internal {
-                        kind: HalInternalKind::InvariantViolation,
-                        ..
-                    })
-                ));
-                assert!(matches!(
-                    apply_frontend_backend_lnb_voltage_classified(&plan(
-                        2,
-                        other_backend,
-                        path.clone(),
-                        FrontendLnbVoltage::Voltage15V
-                    )),
-                    FrontendBackendLnbApplyOutcome::Rejected(HalError::Internal {
-                        kind: HalInternalKind::InvariantViolation,
-                        ..
-                    })
-                ));
-                for (wrong_backend, wrong_path) in
-                    [(backend, missing.clone()), (other_backend, path.clone())]
-                {
+                // 未openの時点から別backend/nodeおよび生の最終成分が不正なnodeを拒否する。
+                let wrong_nodes = [(backend, missing.clone()), (other_backend, path.clone())]
+                    .into_iter()
+                    .chain(["/", "//", "/.", "/.//.", "/.."].map(|suffix| {
+                        (
+                            backend,
+                            FrontendDevicePath::new(format!("/dev/null{suffix}")),
+                        )
+                    }))
+                    .collect::<Vec<_>>();
+                for (wrong_backend, wrong_path) in wrong_nodes.iter().cloned() {
+                    assert!(matches!(
+                        apply_frontend_backend_lnb_voltage_classified(&plan(
+                            1,
+                            wrong_backend,
+                            wrong_path.clone(),
+                            FrontendLnbVoltage::Voltage15V
+                        )),
+                        FrontendBackendLnbApplyOutcome::Rejected(HalError::Internal {
+                            kind: HalInternalKind::InvariantViolation,
+                            ..
+                        })
+                    ));
                     let mut tune =
                         fresh_tune_plan(wrong_backend).with_frontend_control_fd(control.clone());
                     tune.device_path = wrong_path;
@@ -2059,9 +2061,7 @@ mod tests {
                     FrontendBackendLnbApplyOutcome::Indeterminate(HalError::IoctlFailed { .. })
                 ));
                 let retained = control.lock().unwrap().file.upgrade().unwrap();
-                for (wrong_backend, wrong_path) in
-                    [(backend, missing.clone()), (other_backend, path.clone())]
-                {
+                for (wrong_backend, wrong_path) in wrong_nodes {
                     assert!(matches!(
                         apply_frontend_backend_lnb_voltage_classified(&plan(
                             2,
@@ -3021,6 +3021,30 @@ mod tests {
                 File::open(path.as_path()).unwrap(),
             )
             .unwrap();
+            for suffix in ["/", "//", "/.", "/.//.", "/.."] {
+                let mut raw = adapter
+                    .dvr_path()
+                    .with_file_name(format!("dvr{active}"))
+                    .into_os_string();
+                raw.push(suffix);
+                let descriptor = FrontendLiveReaderDescriptor::dvb_dvr_device(
+                    active,
+                    FrontendDevicePath::new(raw),
+                );
+                assert!(matches!(
+                    session.open_live_reader(&descriptor),
+                    Err(HalError::Internal {
+                        kind: HalInternalKind::InvariantViolation,
+                        ..
+                    })
+                ));
+                let mut raw = path.as_path().as_os_str().to_owned();
+                raw.push(suffix);
+                assert_eq!(
+                    dvb::dvr_path_for_frontend_path(std::path::Path::new(&raw)),
+                    None
+                );
+            }
             for requested in indexes {
                 let descriptor = FrontendLiveReaderDescriptor::dvb_dvr_device(
                     active,

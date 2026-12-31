@@ -401,6 +401,17 @@ pub fn device_path_has_valid_bytes(path: &Path) -> bool {
     !bytes.is_empty() && !bytes.contains(&0)
 }
 
+/// OSに渡す機器nodeの生の最終成分を検査する。Pathの成分正規化で末尾の区切りや点を失わない。
+pub fn device_node_path_has_valid_bytes(path: &Path) -> bool {
+    device_path_has_valid_bytes(path)
+        && path
+            .as_os_str()
+            .as_encoded_bytes()
+            .rsplit(|byte| *byte == b'/')
+            .next()
+            .is_some_and(|last| !last.is_empty() && last != b"." && last != b"..")
+}
+
 /// 起動時に取得した物理基板の識別子。表示名ではなく機器種別と非損失パスで照合する。
 /// 空またはNULを含む物理パスは構築できない。
 /// ```compile_fail
@@ -1011,6 +1022,26 @@ mod tests {
         let mut p = [seed; TS_PACKET_SIZE];
         p[0] = 0x47;
         p
+    }
+
+    #[test]
+    fn device_node_requires_raw_terminal_component_but_board_identity_does_not() {
+        let base = Path::new("/dev/dvb/adapter0/frontend0");
+        assert!(device_node_path_has_valid_bytes(base));
+        for suffix in ["/", "//", "/.", "/.//.", "/.."] {
+            let mut raw = base.as_os_str().to_owned();
+            raw.push(suffix);
+            let path = Path::new(&raw);
+            assert!(!device_node_path_has_valid_bytes(path));
+            assert!(device_path_has_valid_bytes(path));
+            assert!(
+                LnbPhysicalRailKey::new(FrontendBackendKind::LinuxDvb, path.to_path_buf())
+                    .is_some()
+            );
+        }
+        for path in ["", "/", ".", "..", "/dev/invalid\0node"] {
+            assert!(!device_node_path_has_valid_bytes(Path::new(path)));
+        }
     }
 
     #[test]

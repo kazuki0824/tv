@@ -20,8 +20,9 @@ use crate::descrambler_session::{
 use crate::diagnostics::{DescramblerDiagnosticKind, DescramblerDiagnosticRecord};
 use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 use maleicacid_tuner_hal2_common::{
-    device_path_has_valid_bytes, FrontendBackendKind, FrontendDevicePath, FrontendSystem, HalError,
-    HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind, ANDROID15_TRM_RESOURCE_ID_MAX,
+    device_node_path_has_valid_bytes, FrontendBackendKind, FrontendDevicePath, FrontendSystem,
+    HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind,
+    ANDROID15_TRM_RESOURCE_ID_MAX,
 };
 pub use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbPhysicalRailKey, LnbRuntimeId};
 use maleicacid_tuner_hal2_demux::{
@@ -738,14 +739,16 @@ impl RuntimeRegistry {
         entry: &FrontendRegistryEntry,
     ) -> Result<Option<FrontendControlFd>, RegistryCommitError> {
         // 制御nodeが開けない表現なら、共有レールの先頭端点になる前に候補を拒否する。
-        if !device_path_has_valid_bytes(&entry.device_path)
-            || (entry.backend == FrontendBackendKind::LinuxDvb
-                && maleicacid_tuner_hal2_device::dvb::dvr_path_for_frontend_path(
-                    &entry.device_path,
-                )
-                .is_none())
-            || !entry.probe_capability_is_consistent()
-        {
+        let valid_node = match entry.backend {
+            FrontendBackendKind::Px4CharDevice => {
+                device_node_path_has_valid_bytes(&entry.device_path)
+            }
+            FrontendBackendKind::LinuxDvb => {
+                maleicacid_tuner_hal2_device::dvb::dvr_path_for_frontend_path(&entry.device_path)
+                    .is_some()
+            }
+        };
+        if !valid_node || !entry.probe_capability_is_consistent() {
             return Err(RegistryCommitError::InvalidFrontendCapability { id: entry.id });
         }
         let mut shared_control_fd = None;

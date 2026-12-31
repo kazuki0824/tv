@@ -12378,6 +12378,254 @@ mod scan_contract_tests {
         }
     }
 
+    #[cfg(feature = "test-px4-session")]
+    #[test]
+    fn normal_scan_end_fixed_power_failure_is_not_an_operation_failure() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::{
+            frontend_power_profile_runtime, power_profile_pair_runtime_on_device,
+            retain_reader_after_session_close,
+        };
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
+
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+        ] {
+            for (public_voltage, unavailable, peer_reader) in [
+                (false, false, false),
+                (false, true, false),
+                (true, false, false),
+                (false, false, true),
+            ] {
+                if peer_reader && profile != LnbRegistryProfile::Px4Device15VOnly {
+                    continue;
+                }
+                for (notification_failed, operation_failed) in
+                    [(false, false), (true, false), (false, true)]
+                {
+                    for locked in [false, true] {
+                        let frontend_id = FrontendRuntimeId(1);
+                        let lnb_id = LnbRuntimeId(10001);
+                        let (mut service, _adapter) = if peer_reader {
+                            (
+                                power_profile_pair_runtime_on_device(
+                                    profile,
+                                    "/dev/null",
+                                    "/dev/zero",
+                                    "test-lnb",
+                                ),
+                                None,
+                            )
+                        } else {
+                            frontend_power_profile_runtime(profile, false, unavailable)
+                        };
+                        let _object = open_frontend_with_fixed_15v_for_test(
+                            &mut service,
+                            frontend_id,
+                            lnb_id,
+                            public_voltage.then_some(lnb_id),
+                        );
+                        let _reader =
+                            peer_reader.then(|| retain_reader_after_session_close(&service, 2));
+                        let generation = crate::tests::commit_single_candidate_auto_scan_for_test(
+                            &mut service,
+                            frontend_id.0,
+                            &fixed_power_isdbs_request(Some(0x4010)),
+                        );
+                        let runtime = Arc::new(Mutex::new(service));
+                        let worker_runtime = runtime.clone();
+                        let terminal_runtime = runtime.clone();
+                        let (notified_tx, notified_rx) = mpsc::channel();
+                        let (done_tx, done_rx) = mpsc::channel();
+                        let operation_error =
+                            HalError::Unsupported("injected scan operation failure");
+                        let worker_error = operation_error.clone();
+                        // 実機選局/STOPのみfixtureで代替し、最終候補の確定、通知、実worker終端、
+                        // 給電I/O・回収票・診断は製品入口を通す。
+                        crate::tests::start_frontend_worker_terminal_fixture(
+                            &mut runtime.lock().unwrap(),
+                            frontend_id.0,
+                            FrontendWorkerKind::Scan,
+                            generation,
+                            move |ctx| {
+                                let notifier: FrontendScanNotifier =
+                                    Arc::new(move |id, gen, event| {
+                                        assert_eq!(id, frontend_id.0);
+                                        assert_eq!(gen, generation);
+                                        notified_tx.send(event).unwrap();
+                                        if notification_failed {
+                                            Err(HalError::Unsupported("injected callback failure"))
+                                        } else {
+                                            Ok(())
+                                        }
+                                    });
+                                let result = if locked {
+                                    commit_and_deliver_frontend_scan_lock(
+                                        &worker_runtime,
+                                        &notifier,
+                                        ctx.frontend_id(),
+                                        ctx.generation(),
+                                        None,
+                                    )
+                                } else {
+                                    assert!(!worker_runtime
+                                        .lock()
+                                        .unwrap()
+                                        .frontend_txn()
+                                        .advance_frontend_scan_session_after_candidate(
+                                            ctx.frontend_id(),
+                                            ctx.generation()
+                                        )
+                                        .unwrap());
+                                    deliver_committed_scan_notification(
+                                        &worker_runtime,
+                                        &notifier,
+                                        ctx.frontend_id(),
+                                        ctx.generation(),
+                                        FrontendScanNotification::End,
+                                    )
+                                };
+                                frontend_worker_execution_result(
+                                    result.and_then(|()| {
+                                        if operation_failed {
+                                            Err(worker_error)
+                                        } else {
+                                            Ok(())
+                                        }
+                                    }),
+                                    Some(Ok(())),
+                                )
+                            },
+                            move |terminal| {
+                                finish_frontend_worker_execution(&terminal_runtime, terminal);
+                                let completion = terminal.completion();
+                                done_tx
+                                    .send((
+                                        completion.result.clone(),
+                                        completion.cleanup_result.clone(),
+                                    ))
+                                    .unwrap();
+                            },
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            notified_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                            if locked {
+                                FrontendScanNotification::Locked
+                            } else {
+                                FrontendScanNotification::End
+                            }
+                        );
+                        let (result, cleanup) =
+                            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        assert_eq!(cleanup, Ok(()));
+                        assert_eq!(result.is_err(), !public_voltage || operation_failed);
+                        let off_error = if public_voltage {
+                            None
+                        } else {
+                            let error = result.as_ref().unwrap_err();
+                            Some(if operation_failed {
+                                error.cleanup_error().unwrap()
+                            } else {
+                                error
+                            })
+                        };
+                        if operation_failed {
+                            assert_eq!(
+                                result.as_ref().unwrap_err().primary_error(),
+                                &operation_error
+                            );
+                        }
+                        // 実workerの完了結果を回収し、終端の再受付で重複しないことを確認する。
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        loop {
+                            if !runtime
+                                .lock()
+                                .unwrap()
+                                .frontend_txn()
+                                .is_frontend_worker_running_for_generation(
+                                    frontend_id.0,
+                                    FrontendWorkerKind::Scan,
+                                    generation,
+                                )
+                            {
+                                break;
+                            }
+                            assert!(Instant::now() < deadline);
+                            std::thread::yield_now();
+                        }
+                        let ticket = runtime
+                            .lock()
+                            .unwrap()
+                            .frontend_txn()
+                            .request_worker_stop_for_join(
+                                frontend_id.0,
+                                FrontendWorkerKind::Scan,
+                                FrontendWorkerCancelReason::FrontendClosing,
+                            );
+                        let outcome = ticket.complete();
+                        assert!(matches!(&outcome, FrontendWorkerStopOutcome::Completed {
+                            result: reaped, cleanup_result: Ok(()), ..
+                        } if reaped == &result));
+                        accept_frontend_worker_terminal_outcomes(
+                            &runtime,
+                            &mut [(FrontendWorkerKind::Scan, outcome)],
+                        )
+                        .unwrap();
+                        let mut guard = runtime.lock().unwrap();
+                        assert!(!guard
+                            .frontend_txn()
+                            .has_frontend_cleanup_obligations(frontend_id, None));
+                        assert_eq!(
+                            guard
+                                .query()
+                                .frontend_runtime_snapshot(frontend_id.0)
+                                .unwrap()
+                                .state,
+                            FrontendRuntimeState::Idle
+                        );
+                        assert_eq!(
+                            guard.registry().frontend_fixed_power_lnb(frontend_id),
+                            (!public_voltage).then_some(lnb_id)
+                        );
+                        assert_eq!(
+                            guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                            if public_voltage || peer_reader || unavailable {
+                                LnbRuntimeState::Open
+                            } else {
+                                LnbRuntimeState::Quarantined
+                            }
+                        );
+                        let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
+                        let records = diagnostics.records();
+                        let fixed_errors = records.iter().flat_map(|record| {
+                            record.report().outcomes().iter().filter_map(move |step| {
+                                if let FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
+                                    target, operation_generation, result,
+                                } = step {
+                                    assert_eq!(record.kind(), FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease);
+                                    assert_eq!(target.frontend_id(), frontend_id.0);
+                                    assert_eq!(*operation_generation, generation);
+                                    Some(result.as_ref().unwrap_err())
+                                } else { None }
+                            })
+                        }).collect::<Vec<_>>();
+                        assert_eq!(fixed_errors, off_error.into_iter().collect::<Vec<_>>());
+                        assert_eq!(
+                            records
+                                .iter()
+                                .filter(|record| record.kind()
+                                    == FrontendWorkerCleanupDiagnosticKind::WorkerTerminal)
+                                .count(),
+                            usize::from(operation_failed)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn locked_scan_continuation_releases_fixed_power_after_normal_reap_without_retry() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::frontend_power_profile_runtime;

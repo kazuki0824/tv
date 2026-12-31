@@ -493,13 +493,6 @@ impl FrontendTuneScanTxn {
         if !is_current {
             return Ok(FrontendOperationEventAcceptance::DiscardedStale);
         }
-        let release_fixed_power_after_delivery = matches!(
-            &event,
-            FrontendOperationEvent::Scan {
-                notification: FrontendScanNotification::End,
-                ..
-            }
-        );
         let delivery = match event {
             FrontendOperationEvent::Tune {
                 notifier,
@@ -529,33 +522,8 @@ impl FrontendTuneScanTxn {
             // commit済みtune/scan operationを維持し、delivery outcomeを黙って破棄せず明示する。
             FrontendOperationEventAcceptance::AcceptedCallbackFailure
         };
-        if release_fixed_power_after_delivery {
-            let id = FrontendRuntimeId(frontend_id);
-            let evidence = {
-                let mut guard = TunerServiceRuntime::lock_shared(
-                    runtime.as_ref(),
-                    "scan END fixed-power release",
-                )?;
-                if guard.query().frontend_runtime_generation(id)? == operation_generation {
-                    update_fixed_power_release(
-                        &mut guard,
-                        id,
-                        operation_generation,
-                        FixedPowerReleaseAction::Terminal,
-                    )
-                } else {
-                    None
-                }
-            };
-            if let Some(proof) = evidence {
-                Self::release_pending_evidence(
-                    runtime,
-                    id,
-                    proof,
-                    FixedPowerReleaseResultPolicy::Owner,
-                )?;
-            }
-        }
+        // 通常走査のEND後も、固定給電解放は物理回収済みの実worker終端で行う。
+        // OFF失敗を操作本体の失敗へ混ぜず、専用診断と公開結果に接続する。
         Ok(acceptance)
     }
 

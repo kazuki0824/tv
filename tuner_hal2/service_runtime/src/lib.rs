@@ -2183,11 +2183,21 @@ mod tests {
                     // PX4のnode名にはDVBの命名条件を課さない。
                     [PathBuf::from("/dev/null"), non_utf8]
                 };
-                for bad_path in bad_paths {
-                    // 非UTF-8の親パスもprobeで得た事実を失わず登録する。
-                    for valid_path in &valid_paths {
+                // 非UTF-8の親パスもprobeで得た事実を失わず登録する。
+                for valid_path in &valid_paths {
+                    let mut invalid_paths = bad_paths.clone();
+                    invalid_paths.extend(["/", "//", "/.", "/.//.", "/.."].map(|suffix| {
+                        // Path::joinではなく生の文字列へ追記し、末尾表現を保持する。
+                        let mut raw = valid_path.as_os_str().to_owned();
+                        raw.push(suffix);
+                        PathBuf::from(raw)
+                    }));
+                    for bad_path in invalid_paths {
                         let mut probes = probes.clone();
-                        for (probe, path) in probes.iter_mut().zip([&bad_path, valid_path]) {
+                        let mut first_group = None;
+                        for (i, (probe, path)) in
+                            probes.iter_mut().zip([&bad_path, valid_path]).enumerate()
+                        {
                             let FrontendProbeOutcome::Available {
                                 path: device_path,
                                 capability,
@@ -2197,12 +2207,26 @@ mod tests {
                                 panic!("availableで構築した試験候補がありません");
                             };
                             *device_path = path.clone();
-                            if backend == FrontendBackendKind::LinuxDvb && path == valid_path {
+                            if i == 0 {
+                                first_group = Some(capability.exclusive_group_id);
+                            } else if bad_path == *valid_path {
+                                // 正規化で同じnodeに見えても不適合側の登録・FD共有を許さない。
+                                capability.exclusive_group_id = first_group.unwrap();
+                            } else if backend == FrontendBackendKind::LinuxDvb {
                                 capability.exclusive_group_id += 1;
                             }
                         }
-                        for reverse in [false, true] {
+                        for (same_rail, reverse) in
+                            [(true, false), (true, true), (false, false), (false, true)]
+                        {
+                            if profile != Some(powered_profile) && !same_rail {
+                                continue;
+                            }
                             let mut probes = probes.clone();
+                            if !same_rail {
+                                probes[1] =
+                                    probe_with_rail_key(probes[1].clone(), "/sys/devices/other");
+                            }
                             if reverse {
                                 probes.reverse();
                             }
@@ -2212,6 +2236,14 @@ mod tests {
                                 ServiceBootOutcome::Degraded
                             );
                             assert_eq!(service.query().frontend_ids(), [second_id]);
+                            assert_eq!(
+                                service
+                                    .frontend_entry(second_id)
+                                    .unwrap()
+                                    .device_path
+                                    .as_os_str(),
+                                valid_path.as_os_str()
+                            );
                             assert!(service.query().lnb_for_frontend_id(first_id).is_none());
                             assert_eq!(
                                 service.diagnostics(),
@@ -2221,13 +2253,19 @@ mod tests {
                                     CapabilitySuppressionReason::InvalidCapabilityProfile
                                 )]
                             );
+                            let [StartupDiagnosticRecord::CapabilitySuppressed { path, .. }] =
+                                service.diagnostics()
+                            else {
+                                panic!("不適合nodeの診断がありません");
+                            };
+                            assert_eq!(path.as_os_str(), bad_path.as_os_str());
                             if profile == Some(powered_profile) {
                                 assert_eq!(service.query().lnb_ids(), [0]);
                                 let lnb =
                                     service.query().lnb_for_frontend_id(second_id).unwrap().id;
                                 let control = service.registry().lnb_control_frontend(lnb).unwrap();
                                 assert_eq!(control.id, FrontendRuntimeId(second_id));
-                                assert_eq!(&control.device_path, valid_path);
+                                assert_eq!(control.device_path.as_os_str(), valid_path.as_os_str());
                                 // 機器I/Oを発生させず、実際に給電要求を準備・確定できることを確認する。
                                 acquire_probe_fixed_15v(
                                     &mut service,

@@ -959,19 +959,23 @@ impl ObjectCloseUseCasePlan {
                 entry.object_id == authority.object_id && entry.generation == authority.generation
             })
             .map(|entry| entry.object_kind);
-        // 計画発行後に子の通常closeがcallback解除まで成功し、物理回収だけ
-        // pendingになった場合、移管前に完了したcallback解除を再実行しない。
-        if root_kind == Some(AidlObjectKind::Frontend) {
-            artifact_cleanup_commands.retain(|command| {
-                command.kind != ObjectCloseArtifactCleanupKind::LnbOwnerLossCallbackRegistration
-                    || runtime.has_callback_registration(
+        // 計画発行後に別試行が解除済みのcallbackを再度解除しない。
+        // DVR通知workerの回収義務はcallback登録とは独立している。
+        artifact_cleanup_commands.retain(|command| match command.kind {
+            ObjectCloseArtifactCleanupKind::OwnerCallbackRegistration
+            | ObjectCloseArtifactCleanupKind::DescendantCallbackRegistration
+            | ObjectCloseArtifactCleanupKind::LnbOwnerLossCallbackRegistration => {
+                callback_registration_api_for_close_parts(command.object_kind).is_some_and(|api| {
+                    runtime.has_callback_registration(
                         command.object_kind,
                         command.object_id,
                         command.generation,
-                        AidlApi::LnbSetCallback,
+                        api,
                     )
-            });
-        }
+                })
+            }
+            ObjectCloseArtifactCleanupKind::DvrStatusNotifier => true,
+        });
         let domain_cleanup_command = root_kind.and_then(|kind| {
             ObjectDomainCleanupCommand::for_root(
                 ObjectCleanupExecutionFence::new(
@@ -3941,6 +3945,435 @@ mod frontend_root_reopen_tests {
             AidlMethodCall::LnbClose,
         )
         .unwrap()
+    }
+
+    fn register_close_recheck_callback(
+        service: &mut TunerServiceRuntime,
+        entry: &RuntimeObjectEntry,
+    ) {
+        let api = callback_registration_api_for_close_entry(entry).unwrap();
+        let outcome = service.record_callback_artifact_after_owner_ready_use_case(
+            entry.object_kind(),
+            entry.object_id(),
+            entry.generation(),
+            api,
+            Ok(()),
+        );
+        service
+            .finish_callback_registration_after_artifact_result_use_case(outcome, None)
+            .unwrap();
+    }
+
+    struct CloseRecheckExecutor {
+        runtime: Arc<std::sync::Mutex<TunerServiceRuntime>>,
+        fail_later_step: bool,
+        fail_callback: Option<AidlObjectId>,
+        callback_calls: Vec<(
+            ObjectArtifactCleanupKind,
+            AidlObjectId,
+            AidlObjectGeneration,
+        )>,
+        notifier_calls: Vec<(AidlObjectId, AidlObjectGeneration)>,
+    }
+
+    impl CloseRecheckExecutor {
+        fn new(
+            runtime: Arc<std::sync::Mutex<TunerServiceRuntime>>,
+            fail_later_step: bool,
+            fail_callback: Option<AidlObjectId>,
+        ) -> Self {
+            Self {
+                runtime,
+                fail_later_step,
+                fail_callback,
+                callback_calls: Vec::new(),
+                notifier_calls: Vec::new(),
+            }
+        }
+
+        fn execute_callback(
+            &mut self,
+            command: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            let step = command.step();
+            let mut service = self.runtime.lock().unwrap();
+            command.owner_callback_cleanup_command(&service)?;
+            self.callback_calls
+                .push((command.kind(), command.object_id(), command.generation()));
+            let result = if self.fail_callback == Some(command.object_id()) {
+                Err(HalError::cleanup_failed("callback解除", "未解除の対照試験"))
+            } else {
+                Ok(crate::boot::CallbackArtifactCleanupResult::Cleared)
+            };
+            service
+                .finish_object_close_callback_cleanup_outcome(command, result)
+                .map_err(|error| ObjectCloseCleanupFailure::new(step, error))
+        }
+    }
+
+    impl ObjectArtifactCleanupExecutor for CloseRecheckExecutor {
+        fn execute_owner_callback_cleanup(
+            &mut self,
+            command: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            self.execute_callback(command)
+        }
+        fn execute_descendant_callback_cleanup(
+            &mut self,
+            command: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            self.execute_callback(command)
+        }
+        fn execute_lnb_owner_loss_callback_cleanup(
+            &mut self,
+            command: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            self.execute_callback(command)
+        }
+        fn execute_dvr_status_notifier_cleanup(
+            &mut self,
+            command: ObjectArtifactCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            command.validate_execution(&self.runtime.lock().unwrap())?;
+            // このホストfixtureに通知workerはない。登録状況とは独立した停止指示の到達を検証する。
+            self.notifier_calls
+                .push((command.object_id(), command.generation()));
+            Ok(())
+        }
+    }
+
+    impl ObjectDomainCleanupExecutor for CloseRecheckExecutor {
+        fn execute_frontend_cleanup(
+            &mut self,
+            command: ObjectDomainCleanupCommand,
+        ) -> Result<(), HalError> {
+            if self.fail_later_step {
+                return Err(HalError::cleanup_failed(
+                    "domain cleanup",
+                    "別工程保留の注入",
+                ));
+            }
+            crate::FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                Arc::clone(&self.runtime),
+                command,
+                maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::FrontendClosing,
+            )?
+            .cleanup_result
+        }
+        fn execute_lnb_cleanup(
+            &mut self,
+            command: ObjectDomainCleanupCommand,
+        ) -> Result<(), HalError> {
+            if self.fail_later_step {
+                return Err(HalError::cleanup_failed("LNB cleanup", "別工程保留の注入"));
+            }
+            crate::lnb_ops::close_lnb_explicit_after_object_close_begin_use_case(
+                Arc::clone(&self.runtime),
+                command,
+            )
+        }
+        fn execute_lnb_drop_leak_record(
+            &mut self,
+            command: ObjectDomainCleanupCommand,
+        ) -> Result<(), HalError> {
+            crate::record_lnb_drop_leak_after_domain_cleanup_command(
+                Arc::clone(&self.runtime),
+                command,
+            )
+        }
+    }
+
+    impl ObjectCloseRuntimeExecutor for CloseRecheckExecutor {
+        fn execute_runtime_cleanup(
+            &mut self,
+            command: ObjectRuntimeCleanupCommand,
+        ) -> Result<(), ObjectCloseCleanupFailure> {
+            if self.fail_later_step {
+                return Err(ObjectCloseCleanupFailure::new(
+                    CleanupStep::UnregisterRuntime,
+                    HalError::cleanup_failed("runtime解除", "別工程保留の注入"),
+                ));
+            }
+            command.execute(&mut self.runtime.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn previously_issued_close_rechecks_callback_registrations_after_partial_attempt() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use crate::object_method_use_case::ObjectMethodUseCase;
+        use crate::registry::LnbRegistryProfile;
+        use maleicacid_tuner_hal2_demux::{FilterOpenType, OpenFilterRequest};
+        use maleicacid_tuner_hal2_domain_request::{DvrOpenKind, OpenDvrRequest};
+        use std::sync::{Arc, Mutex};
+
+        for (target_kind, profile) in [
+            (
+                AidlObjectKind::Frontend,
+                Some(LnbRegistryProfile::EarthPt1FixedLnb),
+            ),
+            (
+                AidlObjectKind::Frontend,
+                Some(LnbRegistryProfile::Px4Device15VOnly),
+            ),
+            (
+                AidlObjectKind::Lnb,
+                Some(LnbRegistryProfile::EarthPt1FixedLnb),
+            ),
+            (
+                AidlObjectKind::Lnb,
+                Some(LnbRegistryProfile::Px4Device15VOnly),
+            ),
+            (AidlObjectKind::Filter, None),
+            (AidlObjectKind::Dvr, None),
+            (AidlObjectKind::Demux, None),
+        ] {
+            for fail_one_callback in [false, true] {
+                let runtime = Arc::new(Mutex::new(
+                    profile.map_or_else(TunerServiceRuntime::new, shared_power_profile_runtime),
+                ));
+                let (root, callback_entries, notifier_entries, control) = if profile.is_some() {
+                    let mut service = runtime.lock().unwrap();
+                    // 別owner／世代の登録は一切変更されない。
+                    let peer = crate::tests::open_lnb(&mut service, 10002);
+                    let lnb = crate::tests::open_lnb(&mut service, 10001);
+                    // 既存試験と同じ別ownerの給電需要で、実機I/Oではなく共有レールの論理解放を通す。
+                    crate::tests::apply_public_voltage_for_test(
+                        &mut service,
+                        10002,
+                        maleicacid_tuner_hal2_domain_request::LnbVoltageRequest::Voltage15V,
+                    );
+                    let (root, callbacks) = if target_kind == AidlObjectKind::Frontend {
+                        let frontend = service
+                            .root_open_txn()
+                            .open_frontend_root_object_for_id(1, open_method())
+                            .unwrap();
+                        service.set_frontend_lnb(1, 10001).unwrap();
+                        assert!(service
+                            .registry_mut_for_test()
+                            .retain_frontend_fixed_power_lease(
+                                FrontendRuntimeId(1),
+                                crate::registry::LnbRuntimeId(10001),
+                            )
+                            .unwrap()
+                            .is_new());
+                        (frontend.clone(), vec![frontend, lnb])
+                    } else {
+                        (lnb.clone(), vec![lnb])
+                    };
+                    (root, callbacks, Vec::new(), peer)
+                } else {
+                    let open_demux = || {
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .root_open_txn()
+                            .open_demux_root_object(AidlMethodCall::PublicApi {
+                                object: AidlObjectKind::Tuner,
+                                api: AidlApi::TunerOpenDemux,
+                            })
+                            .unwrap()
+                    };
+                    let open_filter = |parent: &RuntimeObjectEntry| {
+                        let request = OpenFilterRequest {
+                            open_type: FilterOpenType::TsRaw,
+                            buffer_size: 4096,
+                            callback_present: true,
+                        };
+                        let entry = ObjectMethodUseCase::execute_after_live(
+                            &runtime,
+                            parent.object_id(),
+                            parent.generation(),
+                            AidlObjectKind::Demux,
+                            || -> Result<_, HalError> {
+                                Ok((
+                                    AidlMethodCall::DemuxOpenFilter(
+                                        RuntimeExecutableRequest::OpenFilter(request.clone()),
+                                    ),
+                                    request.clone(),
+                                ))
+                            },
+                            |runtime, dispatch, request| {
+                                runtime
+                                    .child_open_txn()
+                                    .open_filter_child_runtime_for_demux_object(
+                                        parent.object_id(),
+                                        parent.generation(),
+                                        &request,
+                                        dispatch,
+                                    )
+                            },
+                        )
+                        .unwrap()
+                        .runtime_entry;
+                        runtime
+                            .lock()
+                            .unwrap()
+                            .commit_prepared_child_object(entry.object_id(), entry.generation())
+                            .unwrap();
+                        entry
+                    };
+                    let parent = open_demux();
+                    let filter = open_filter(&parent);
+                    let dvr_request = OpenDvrRequest {
+                        kind: DvrOpenKind::Record,
+                        buffer_size: 188,
+                    };
+                    let dvr = ObjectMethodUseCase::execute_after_live(
+                        &runtime,
+                        parent.object_id(),
+                        parent.generation(),
+                        AidlObjectKind::Demux,
+                        || -> Result<_, HalError> {
+                            Ok((
+                                AidlMethodCall::DemuxOpenDvr(dvr_request.clone()),
+                                dvr_request.clone(),
+                            ))
+                        },
+                        |runtime, dispatch, request| {
+                            runtime
+                                .child_open_txn()
+                                .open_dvr_child_runtime_for_demux_object(
+                                    parent.object_id(),
+                                    parent.generation(),
+                                    request,
+                                    dispatch,
+                                )
+                        },
+                    )
+                    .unwrap()
+                    .runtime_entry;
+                    runtime
+                        .lock()
+                        .unwrap()
+                        .commit_prepared_child_object(dvr.object_id(), dvr.generation())
+                        .unwrap();
+                    match target_kind {
+                        AidlObjectKind::Filter => (filter.clone(), vec![filter], Vec::new(), dvr),
+                        AidlObjectKind::Dvr => (dvr.clone(), vec![dvr], Vec::new(), filter),
+                        AidlObjectKind::Demux => (
+                            parent,
+                            vec![filter, dvr.clone()],
+                            vec![dvr],
+                            open_filter(&open_demux()),
+                        ),
+                        _ => panic!("対象はFilter/DVR/Demuxに限定している"),
+                    }
+                };
+
+                let plan = |service: &mut TunerServiceRuntime| {
+                    let method = match target_kind {
+                        AidlObjectKind::Frontend => AidlMethodCall::FrontendClose,
+                        AidlObjectKind::Lnb => AidlMethodCall::LnbClose,
+                        AidlObjectKind::Demux => AidlMethodCall::DemuxClose,
+                        AidlObjectKind::Filter => AidlMethodCall::FilterClose,
+                        AidlObjectKind::Dvr => AidlMethodCall::DvrClose,
+                        _ => panic!("対象は公開closeに限定している"),
+                    };
+                    close_object_use_case(
+                        service,
+                        root.object_id(),
+                        root.generation(),
+                        target_kind,
+                        method,
+                    )
+                    .unwrap()
+                };
+                let fail_id = fail_one_callback.then_some(callback_entries[0].object_id());
+                let (a, b) = {
+                    let mut service = runtime.lock().unwrap();
+                    for entry in callback_entries.iter().chain(std::iter::once(&control)) {
+                        register_close_recheck_callback(&mut service, entry);
+                    }
+                    let a = plan(&mut service);
+                    let b = plan(&mut service)
+                        .begin_cleanup_attempt(&mut service)
+                        .unwrap();
+                    (a, b)
+                };
+                let mut artifacts_b =
+                    CloseRecheckExecutor::new(Arc::clone(&runtime), true, fail_id);
+                let (completion_b, report_b) = b.execute_cleanup_report_with_executor(
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), true, None),
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), true, None),
+                    &mut artifacts_b,
+                );
+                assert!(report_b.first_error().is_some());
+                assert_eq!(artifacts_b.callback_calls.len(), callback_entries.len());
+                assert_eq!(artifacts_b.notifier_calls.len(), notifier_entries.len());
+
+                let attempt_a = {
+                    let mut service = runtime.lock().unwrap();
+                    assert!(finish_object_close_use_case(&mut service, completion_b).is_err());
+                    assert!(matches!(
+                        service
+                            .object_table()
+                            .entry(root.object_id())
+                            .unwrap()
+                            .lifecycle,
+                        crate::RuntimeObjectLifecycle::CleanupPending { .. }
+                    ));
+                    for entry in &callback_entries {
+                        assert_eq!(
+                            entry_has_callback_registration(&service, entry),
+                            fail_id == Some(entry.object_id())
+                        );
+                    }
+                    assert!(entry_has_callback_registration(&service, &control));
+                    a.begin_cleanup_attempt(&mut service).unwrap()
+                };
+                let mut artifacts_a = CloseRecheckExecutor::new(Arc::clone(&runtime), false, None);
+                let (completion_a, report_a) = attempt_a.execute_cleanup_report_with_executor(
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                    &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
+                    &mut artifacts_a,
+                );
+                assert_eq!(
+                    artifacts_a
+                        .callback_calls
+                        .iter()
+                        .map(|(_, id, _)| *id)
+                        .collect::<Vec<_>>(),
+                    fail_id.into_iter().collect::<Vec<_>>(),
+                    "解除済みcallbackを再解除しない"
+                );
+                assert_eq!(
+                    artifacts_a.notifier_calls,
+                    notifier_entries
+                        .iter()
+                        .map(|entry| (entry.object_id(), entry.generation()))
+                        .collect::<Vec<_>>()
+                );
+                assert!(
+                    report_a.first_error().is_none(),
+                    "{:?}: {:?}",
+                    target_kind,
+                    report_a.first_error()
+                );
+                let mut service = runtime.lock().unwrap();
+                finish_object_close_use_case(&mut service, completion_a).unwrap();
+                assert_eq!(
+                    service
+                        .object_table()
+                        .entry(root.object_id())
+                        .unwrap()
+                        .lifecycle,
+                    crate::RuntimeObjectLifecycle::Closed
+                );
+                for entry in &callback_entries {
+                    assert!(!entry_has_callback_registration(&service, entry));
+                }
+                assert!(entry_has_callback_registration(&service, &control));
+                assert_eq!(
+                    service
+                        .object_table()
+                        .entry(control.object_id())
+                        .unwrap()
+                        .generation(),
+                    control.generation()
+                );
+            }
+        }
     }
 
     #[test]
