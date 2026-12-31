@@ -2663,13 +2663,15 @@ mod continuity_duplicate_tests {
 
     #[test]
     fn rollback_preserves_all_saturated_pipeline_diagnostics() {
-        let mut pipeline = PacketPipeline::default();
-        pipeline.diagnostic_counters = PipelineDiagnosticCounters {
-            malformed_ts_packets: u64::MAX - 1,
-            tei_packets_observed: u64::MAX - 1,
-            duplicate_packets_observed: u64::MAX - 1,
-            continuity_discontinuities_observed: u64::MAX - 1,
-            counter_saturated: false,
+        let mut pipeline = PacketPipeline {
+            diagnostic_counters: PipelineDiagnosticCounters {
+                malformed_ts_packets: u64::MAX - 1,
+                tei_packets_observed: u64::MAX - 1,
+                duplicate_packets_observed: u64::MAX - 1,
+                continuity_discontinuities_observed: u64::MAX - 1,
+                counter_saturated: false,
+            },
+            ..PacketPipeline::default()
         };
         let saved = pipeline.clone();
         for _ in 0..2 {

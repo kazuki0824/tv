@@ -177,7 +177,7 @@ fn producer_commit_diagnostic_retains_real_failure_and_isolation_result() {
             } else {
                 permit.commit()
             };
-            let original = result.clone();
+            let original = result;
             let pid = PacketPid::from_config_pid(ConfigInputPid::validate_tpid(0x123).unwrap());
             let mut diagnostics = Vec::new();
             assert_eq!(
