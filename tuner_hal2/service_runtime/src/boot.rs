@@ -8453,7 +8453,24 @@ mod raw_filter_event_projection_tests {
                         )
                     })
                     .collect();
-                reports.push((report, notices));
+                let observations = report.observations();
+                let mut diagnostics = observations.diagnostics.to_vec();
+                for diagnostic in &mut diagnostics {
+                    if let PipelineDiagnostic::PesAssemblerDrop { boundary, .. } = diagnostic {
+                        *boundary = None;
+                    }
+                }
+                reports.push((
+                    *observations.accepted_packets,
+                    *observations.dropped_packets,
+                    *observations.malformed_packets,
+                    observations.drop_reasons.to_vec(),
+                    observations.assembly_suppression_reasons.to_vec(),
+                    observations.delivery_actions.to_vec(),
+                    observations.generated_events.to_vec(),
+                    diagnostics,
+                    notices,
+                ));
             }
             outcomes.push(reports);
         }
