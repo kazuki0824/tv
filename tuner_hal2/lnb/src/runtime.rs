@@ -304,10 +304,7 @@ impl LnbRuntime {
 
     fn is_indeterminate_backend_failure(record: &LnbFailureRecord) -> bool {
         record.kind == LnbFailureKind::BackendApplyFailed
-            && matches!(
-                record.step,
-                LnbFailureStep::ApplyBackend | LnbFailureStep::SendDiseqc
-            )
+            && record.step == LnbFailureStep::ApplyBackend
     }
 
     fn fixed_power_off_recovery_record(&self) -> Option<&LnbFailureRecord> {
@@ -323,10 +320,7 @@ impl LnbRuntime {
 
     pub(crate) fn can_take_fixed_power_lease(&self) -> bool {
         matches!(self.state, LnbRuntimeState::Open | LnbRuntimeState::Closed)
-            // DiSEqC結果不明からは既存需要の回収だけを許し、新しいleaseは受理しない。
-            || self
-                .fixed_power_off_recovery_record()
-                .is_some_and(|record| record.step != LnbFailureStep::SendDiseqc)
+            || self.fixed_power_off_recovery_record().is_some()
     }
 
     pub(crate) fn begin_fixed_power_off_recovery(
@@ -354,11 +348,6 @@ impl LnbRuntime {
         }
         self.state = LnbRuntimeState::Applying;
         Ok(())
-    }
-
-    /// DiSEqCの確定成功・明示拒否は電気状態を変更せず、既存の適用中状態だけを解放する。
-    pub(crate) fn finish_diseqc_without_electrical_change(&mut self) {
-        self.state = LnbRuntimeState::Open;
     }
 
     pub(crate) fn begin_close(
