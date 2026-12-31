@@ -14,7 +14,7 @@ TISのRobolectricから起動する試験専用実行器は、既存`host_ci/dem
 
 フィルター生成・設定・開始には既存の`FilterRuntimeRegistrationRequest`、`FilterRuntimeConfigureRequest`、`FilterRuntimeOperationRequest`を使う。入力前にfixtureの参照表にある9組のPID／table IDへTS sectionフィルターを作り、raw=false、CRC検査あり、repeatありにする。これは固定受信条件の試験であり、PAT解析による動的フィルター起動の証明にしない。PID／table ID以外の期待サービス情報をHAL実行器へ渡さず、意味解析はTIS側の既存SI解析器に任せる。
 
-ホストで置換するものは既存`host_ci/fmq`のメモリ内キューとOS接続部分だけとする。PID選択、section組立、CRC判定、repeat、キューへの書込み、`PipelineGeneratedEvent::SectionPayloadReady`生成は製品処理を使う。各フィルターの容量は65536 byteとし、全入力後にフィルターと対応するホストキューのbyte列を、そのフィルターのevent payload連結と照合してから出力を成功扱いする。登録順序とfilter IDの対応は実行器が保持し、別フィルターのキューとの比較を防ぐ。メモリ内キューの一致を実FMQ共有メモリ／EventFlagの検証と呼ばない。
+ホストで置換するものは既存`host_ci/fmq`のメモリ内キューとOS接続部分だけとする。PID選択、section組立、CRC判定、repeat、キューへの書込み、`PipelineGeneratedEvent::SectionPayloadReady`生成とコールバック配送票の発行・受理・確定は製品処理を使う。section配送票のFilter ID・通知長・ヘッダー情報を同じ入力の観測結果と件数・順序も含めて突き合わせ、配送票の確認済みpayloadだけを出力する。各フィルターの容量は65536 byteとし、全入力後にフィルターと対応するホストキューのbyte列を、そのフィルターのevent payload連結と照合してから出力を成功扱いする。登録順序とfilter IDの対応は実行器が保持し、別フィルターのキューとの比較を防ぐ。メモリ内キューの一致を実FMQ共有メモリ／EventFlagの検証と呼ばない。
 
 file末尾では`TsPacketCompletionBuffer::drain_for_boundary()`を使用し、未排出の完全packetも同じ入口へ渡す。残ったbyte数を終了報告へ記録し、短いpacketをゼロ埋めしない。元データを切り詰めたり、繰り返し再生によって末尾と先頭を連結したりしない。停止・解放は既存のtyped操作と所有者に従う。新たな製品用owner、公開テストAPI、環境変数による製品の入力切替、TS／SI parserのコピーを作らない。
 
@@ -22,7 +22,7 @@ file末尾では`TsPacketCompletionBuffer::drain_for_boundary()`を使用し、�
 
 同じfixtureを用いるAVC AU/PTSのhost回帰は、既存`demux/src/av/video_timestamp.rs::captured_transport_frames_have_individual_timestamps`を製品parserの正規試験として使用し、TIS側の同workflowから明示実行する。CI接続と入力同一性検査は`../tis/DESIGN_JA.md`の「同一実TSによるAVC AU・PTSホスト回帰」を参照する。AVC解析本体、試験の期待値、`#[ignore]`属性は変更せず、SI section用実行器へAVC責務を追加しない。
 
-HEVC TSのAV配送・初回投入回帰では、同じ実行器の試験専用モードでfixtureのPMTに対応するTsVideo filter（HEVC stream type）を追加する。製品demuxのAV配送処理で得たevent-local backingのdescriptorからoffset/length/PTSを取得し、既存handle/data ID解放APIを通す。ホストでのみdma-buf allocatorをmemfdに置換する。section用の検査はそのまま維持する。AVとsectionの期待値、TISへの入力と投入順の検査は`../tis/DESIGN_JA.md`の「HEVC TSによるAV配送・初回投入のホスト結合試験」を正とする。製品の状態・配送契約・公開API・AV parserは追加・変更しない。
+HEVC TSのAV配送・初回投入回帰では、同じ実行器の試験専用モードでfixtureのPMTに対応するTsVideo filter（HEVC stream type）を追加する。製品demuxのAV配送処理で発行した配送票と観測済みMediaの対応を件数・順序も含めて照合し、配送票のevent-local backingのdescriptorからoffset/length/PTSを取得し、既存handle/data ID解放APIを通す。ホストでのみdma-buf allocatorをmemfdに置換する。section用の検査はそのまま維持する。AVとsectionの期待値、TISへの入力と投入順の検査は`../tis/DESIGN_JA.md`の「HEVC TSによるAV配送・初回投入のホスト結合試験」を正とする。製品の状態・配送契約・公開API・AV parserは追加・変更しない。
 
 ## VTS device agentの実装責務境界
 

@@ -3,10 +3,24 @@ use maleicacid_tuner_hal2_common::{
     HalInvalidStateKind,
 };
 
+pub(super) fn attach_demux_isolation_error(
+    primary: HalError,
+    error: maleicacid_tuner_hal2_demux::DemuxRuntimeError,
+) -> HalError {
+    match error.isolation_error() {
+        Some(cleanup) => compose_primary_cleanup_failure(
+            "demuxの主処理と隔離後片付けの両方に失敗しました",
+            primary,
+            demux_runtime_error_to_hal(cleanup.clone()),
+        ),
+        None => primary,
+    }
+}
+
 pub(crate) fn demux_runtime_error_to_hal(
     error: maleicacid_tuner_hal2_demux::DemuxRuntimeError,
 ) -> HalError {
-    match error.kind {
+    let primary = match error.kind {
         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::GenerationExhausted => {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -129,7 +143,8 @@ pub(crate) fn demux_runtime_error_to_hal(
                 "demux runtime queue操作に失敗しました",
             )
         }
-    }
+    };
+    attach_demux_isolation_error(primary, error)
 }
 
 fn queue_error_to_hal(
@@ -199,13 +214,13 @@ mod tests {
                 poison: primary
             }
         );
-        let error = super::demux_runtime_error_to_hal(DemuxRuntimeError {
-            kind: DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
+        let error = super::demux_runtime_error_to_hal(DemuxRuntimeError::new(
+            DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
                 primary: wrap(primary),
                 rollback: wrap(cleanup),
             },
-            id: Some(7),
-        });
+            Some(7),
+        ));
         assert_eq!(
             error.primary_error(),
             &HalError::QueueEpochLockPoisoned {
@@ -300,7 +315,7 @@ mod tests {
                 DemuxRuntimeErrorKind::SinkLifecycle,
             ] {
                 assert_eq!(
-                    super::demux_runtime_error_to_hal(DemuxRuntimeError { kind, id }),
+                    super::demux_runtime_error_to_hal(DemuxRuntimeError::new(kind, id)),
                     expected,
                     "public projection changed for {kind:?} id={id:?}"
                 );

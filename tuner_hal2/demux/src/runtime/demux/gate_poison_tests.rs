@@ -116,6 +116,7 @@ fn flush_fmq_failure_cancels_drain_before_isolating_filter() {
         report.outcome(),
         Some(FilterRuntimeOperationOutcome::Isolated {
             failed_step: FilterRuntimeOperationStep::QueueClear,
+            cleanup_error: None,
         })
     );
     assert!(gate.is_closed_and_drained().unwrap());
@@ -146,7 +147,7 @@ fn producer_poison_reaches_packet_delivery_diagnostic() {
             ..
         } = diagnostic
         {
-            assert_poison(*error, true);
+            assert_poison(error.clone(), true);
             true
         } else {
             false

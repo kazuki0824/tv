@@ -1,7 +1,8 @@
 use maleicacid_tuner_hal2_demux::{
     DemuxRuntime, DvrFilterLinkRequest, DvrKind, DvrRuntimeConfigureRequest,
-    DvrRuntimeOperationRequest, DvrRuntimeRegistrationRequest, FilterConfig, FilterConfigKind,
-    FilterDelayHint, FilterDelayHintRuntimeRequest, FilterOpenType, FilterRuntimeConfigureRequest,
+    DvrRuntimeOperationRequest, DvrRuntimeRegistrationRequest, FilterCallbackEvent,
+    FilterCallbackOrder, FilterConfig, FilterConfigKind, FilterDelayHint,
+    FilterDelayHintRuntimeRequest, FilterOpenType, FilterRuntimeConfigureRequest,
     FilterRuntimeOperationRequest, FilterRuntimeRegistrationRequest, FilterRuntimeState,
     OpenFilterRequest, PipelineGeneratedEvent, QueueDescriptorQueryError, RecordIndexSettings,
     TsInputOrigin, TsRecordEventData, ValidatedPacketIngressRequest, ValidatedTsPacket,
@@ -109,51 +110,14 @@ fn record_payload_stays_on_dvr_fmq_and_byte_number_follows_dvr_commits() {
         .expect("host FMQ試験registryのロックが汚染されていません");
     let mut demux = configured_record_demux();
     let first = record_packet(0x0100, 0);
-    let first_validated = ValidatedTsPacket::validate(&first).expect("first packet must be valid");
-    let first_report = demux.push_validated_ts_packet_from_typed_request(
-        ValidatedPacketIngressRequest::new(&first_validated, TsInputOrigin::frontend(1)),
-    );
-    assert!(first_report
-        .observations()
-        .generated_events
-        .iter()
-        .any(|event| matches!(
-            event,
-            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data }
-                if data.byte_number == 0
-        )));
-    assert!(first_report
-        .observations()
-        .generated_events
-        .iter()
-        .all(|event| !matches!(
-            event,
-            PipelineGeneratedEvent::FilterStatus { filter_id: 1, .. }
-        )));
+    let first_indexes = record_events(&mut demux, &first);
+    assert_eq!(first_indexes.len(), 1);
+    assert_eq!(first_indexes[0].byte_number, 0);
 
     let second = record_packet(0x0100, 1);
-    let second_validated =
-        ValidatedTsPacket::validate(&second).expect("second packet must be valid");
-    let second_report = demux.push_validated_ts_packet_from_typed_request(
-        ValidatedPacketIngressRequest::new(&second_validated, TsInputOrigin::frontend(1)),
-    );
-    assert!(second_report
-        .observations()
-        .generated_events
-        .iter()
-        .any(|event| matches!(
-            event,
-            PipelineGeneratedEvent::RecordIndex { filter_id: 1, data }
-                if data.byte_number == 188
-        )));
-    assert!(second_report
-        .observations()
-        .generated_events
-        .iter()
-        .all(|event| !matches!(
-            event,
-            PipelineGeneratedEvent::FilterStatus { filter_id: 1, .. }
-        )));
+    let second_indexes = record_events(&mut demux, &second);
+    assert_eq!(second_indexes.len(), 1);
+    assert_eq!(second_indexes[0].byte_number, 188);
 
     let queues = host_ci_queue_snapshots();
     assert_eq!(
@@ -177,17 +141,36 @@ fn record_events(demux: &mut DemuxRuntime, packet: &[u8; 188]) -> Vec<TsRecordEv
     let mut report = demux.push_validated_ts_packet_from_typed_request(
         ValidatedPacketIngressRequest::new(&validated, TsInputOrigin::frontend(1)),
     );
-    let indexes = report
-        .observations()
-        .generated_events
+    let events = report.observations().generated_events;
+    assert!(events.iter().all(|event| !matches!(
+        event,
+        PipelineGeneratedEvent::FilterStatus { filter_id: 1, .. }
+    )));
+    let indexes: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
             PipelineGeneratedEvent::RecordIndex { filter_id: 1, data } => Some(*data),
             _ => None,
         })
         .collect();
-    for order in report.take_callback_orders() {
+    deliver_record_indexes(demux, report.take_callback_orders(), &indexes)
+}
+
+fn deliver_record_indexes(
+    demux: &mut DemuxRuntime,
+    orders: Vec<FilterCallbackOrder>,
+    expected: &[TsRecordEventData],
+) -> Vec<TsRecordEventData> {
+    let mut delivered = Vec::new();
+    for order in orders {
         let id = order.filter_id();
+        assert_eq!(id, 1);
+        let FilterCallbackEvent::RecordIndex(data) = order.event() else {
+            panic!(
+                "録画フィルターに索引以外の通知が届きました: {:?}",
+                order.event()
+            );
+        };
         let mut permit = demux
             .filter_callback_admission(&order)
             .unwrap()
@@ -199,8 +182,11 @@ fn record_events(demux: &mut DemuxRuntime, packet: &[u8; 188]) -> Vec<TsRecordEv
             .begin_callback_delivery_call(id, &mut permit, &[&order])
             .unwrap());
         demux.commit_callback_delivery(id, permit).unwrap();
+        delivered.push(*data);
     }
-    indexes
+    // 位置・PTSを含む全fieldの件数と順序を、実際の配送票と照合する。
+    assert_eq!(delivered, expected);
+    delivered
 }
 
 fn payload_packet(cc: u8, pusi: bool, payload: &[u8]) -> [u8; 188] {
@@ -623,35 +609,7 @@ fn finish_record_delay(demux: &mut DemuxRuntime) -> Vec<TsRecordEventData> {
             _ => None,
         })
         .collect();
-    let orders = report.take_callback_orders();
-    let callback_indexes: Vec<_> = orders
-        .iter()
-        .filter_map(|order| match order.event() {
-            maleicacid_tuner_hal2_demux::FilterCallbackEvent::RecordIndex(data)
-                if order.filter_id() == 1 =>
-            {
-                Some(*data)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(indexes, callback_indexes);
-    for order in &orders {
-        let mut permit = demux
-            .filter_callback_admission(order)
-            .unwrap()
-            .unwrap()
-            .acquire()
-            .unwrap()
-            .unwrap();
-        assert!(demux
-            .begin_callback_delivery_call(order.filter_id(), &mut permit, &[order])
-            .unwrap());
-        demux
-            .commit_callback_delivery(order.filter_id(), permit)
-            .unwrap();
-    }
-    indexes
+    deliver_record_indexes(demux, report.take_callback_orders(), &indexes)
 }
 
 #[test]

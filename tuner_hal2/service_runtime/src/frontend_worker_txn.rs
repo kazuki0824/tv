@@ -7936,12 +7936,34 @@ mod scan_contract_tests {
     }
 
     #[cfg(feature = "test-playback-fmq")]
-    fn rollback_batch_test_runtime(
-        frontend_id: i32,
-    ) -> (SharedRuntime, Vec<crate::registry::DemuxRuntimeId>) {
+    fn register_rollback_batch_section_filter(
+        service: &mut TunerServiceRuntime,
+        demux_id: crate::registry::DemuxRuntimeId,
+        filter_id: i32,
+    ) {
         use maleicacid_tuner_hal2_demux::{
             FilterOpenType, FilterRuntimeRegistrationRequest, OpenFilterRequest,
         };
+        service
+            .registry_mut_for_test()
+            .demux_runtime_mut(demux_id)
+            .unwrap()
+            .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
+                filter_id,
+                &OpenFilterRequest {
+                    open_type: FilterOpenType::TsSection,
+                    buffer_size: 4096,
+                    callback_present: false,
+                },
+                64,
+            ))
+            .unwrap();
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn rollback_batch_test_runtime(
+        frontend_id: i32,
+    ) -> (SharedRuntime, Vec<crate::registry::DemuxRuntimeId>) {
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         open_stop_kind_test_frontend(&runtime, frontend_id);
         let ids = {
@@ -7958,20 +7980,7 @@ mod scan_contract_tests {
             assert_eq!(ids.len(), 3);
             // 発行元の実gateを用いる。Filter IDはDemuxごとに異なる。
             for (index, id) in ids.iter().enumerate() {
-                service
-                    .registry_mut_for_test()
-                    .demux_runtime_mut(*id)
-                    .unwrap()
-                    .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
-                        100 + index as i32,
-                        &OpenFilterRequest {
-                            open_type: FilterOpenType::TsSection,
-                            buffer_size: 4096,
-                            callback_present: false,
-                        },
-                        64,
-                    ))
-                    .unwrap();
+                register_rollback_batch_section_filter(&mut service, *id, 100 + index as i32);
             }
             ids
         };
@@ -7990,6 +7999,43 @@ mod scan_contract_tests {
                     .demux_runtime(*id)
                     .unwrap()
                     .rollback_snapshot_count_for_test()
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn open_rollback_batch_probe_filters(
+        service: &mut TunerServiceRuntime,
+        ids: &[crate::registry::DemuxRuntimeId],
+    ) {
+        // 退避後の未使用Filterは復元で消え、確定では残る。
+        for &id in ids {
+            register_rollback_batch_section_filter(service, id, 200);
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn rollback_batch_probe_filters_present(
+        service: &TunerServiceRuntime,
+        ids: &[crate::registry::DemuxRuntimeId],
+    ) -> Vec<bool> {
+        ids.iter()
+            .map(|id| {
+                match service
+                    .registry()
+                    .demux_runtime(*id)
+                    .unwrap()
+                    .filter_snapshot(200)
+                {
+                    Ok(_) => true,
+                    Err(error) => {
+                        assert_eq!(
+                            error,
+                            maleicacid_tuner_hal2_demux::DemuxRuntimeError::filter_missing(200)
+                        );
+                        false
+                    }
+                }
             })
             .collect()
     }
@@ -8069,6 +8115,7 @@ mod scan_contract_tests {
                             .unwrap();
                     }
                 }
+                open_rollback_batch_probe_filters(&mut service, &ids);
                 let result = if restore {
                     service
                         .frontend_txn()
@@ -8100,6 +8147,14 @@ mod scan_contract_tests {
                 assert_eq!(
                     rollback_batch_counts(&service, &ids),
                     [0, 0, 0],
+                    "restore={restore} failure={failure:?}"
+                );
+                let expected = (0..ids.len())
+                    .map(|index| !restore || failure == Some(index))
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    rollback_batch_probe_filters_present(&service, &ids),
+                    expected,
                     "restore={restore} failure={failure:?}"
                 );
             }
@@ -8136,6 +8191,7 @@ mod scan_contract_tests {
                 assert_eq!(tokens[replaced].demux_id(), replacement.demux_id());
                 assert_eq!(tokens[replaced].sequence(), replacement.sequence());
                 assert_eq!(tokens[replaced].generation(), replacement.generation());
+                open_rollback_batch_probe_filters(&mut service, &ids);
                 let result = if restore {
                     service
                         .frontend_txn()
@@ -8155,11 +8211,23 @@ mod scan_contract_tests {
                 let mut expected = [0, 0, 0];
                 expected[replaced] = 1;
                 assert_eq!(rollback_batch_counts(&service, &ids), expected);
+                let expected_filters = (0..ids.len())
+                    .map(|index| !restore || index == replaced)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    rollback_batch_probe_filters_present(&service, &ids),
+                    expected_filters,
+                    "restore={restore} replaced={replaced}"
+                );
                 service
                     .frontend_txn()
                     .commit_bound_demux_runtime_rollback_tokens(vec![replacement])
                     .unwrap();
                 assert_eq!(rollback_batch_counts(&service, &ids), [0, 0, 0]);
+                assert_eq!(
+                    rollback_batch_probe_filters_present(&service, &ids),
+                    expected_filters
+                );
             }
         }
     }
@@ -8179,6 +8247,12 @@ mod scan_contract_tests {
                     .registry_mut_for_test()
                     .unregister_demux(ids[missing])
                     .unwrap();
+                let remaining: Vec<_> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != ids[missing])
+                    .collect();
+                open_rollback_batch_probe_filters(&mut service, &remaining);
                 let result = if restore {
                     service
                         .frontend_txn()
@@ -8200,12 +8274,12 @@ mod scan_contract_tests {
                 );
                 assert!(error.cleanup_error().is_none());
                 // 元runtimeの保存分は解放済み。残る両発行元も取り残さない。
-                let remaining: Vec<_> = ids
-                    .iter()
-                    .copied()
-                    .filter(|id| *id != ids[missing])
-                    .collect();
                 assert_eq!(rollback_batch_counts(&service, &remaining), [0, 0]);
+                assert_eq!(
+                    rollback_batch_probe_filters_present(&service, &remaining),
+                    [!restore, !restore],
+                    "restore={restore} missing={missing}"
+                );
             }
         }
     }
@@ -8314,11 +8388,21 @@ mod scan_contract_tests {
         assert_eq!(
             actual_tokens
                 .iter()
-                .map(|token| (token.demux_id(), token.generation(), token.sequence()))
+                .map(|token| (
+                    token.demux_id(),
+                    token.generation(),
+                    #[cfg(feature = "test-playback-fmq")]
+                    token.sequence(),
+                ))
                 .collect::<Vec<_>>(),
             expected_tokens
                 .iter()
-                .map(|token| (token.demux_id(), token.generation(), token.sequence()))
+                .map(|token| (
+                    token.demux_id(),
+                    token.generation(),
+                    #[cfg(feature = "test-playback-fmq")]
+                    token.sequence(),
+                ))
                 .collect::<Vec<_>>()
         );
         guard
@@ -8998,11 +9082,21 @@ mod scan_contract_tests {
                 assert_eq!(
                     actual_tokens
                         .iter()
-                        .map(|token| (token.demux_id(), token.generation(), token.sequence()))
+                        .map(|token| (
+                            token.demux_id(),
+                            token.generation(),
+                            #[cfg(feature = "test-playback-fmq")]
+                            token.sequence(),
+                        ))
                         .collect::<Vec<_>>(),
                     expected_tokens
                         .iter()
-                        .map(|token| (token.demux_id(), token.generation(), token.sequence()))
+                        .map(|token| (
+                            token.demux_id(),
+                            token.generation(),
+                            #[cfg(feature = "test-playback-fmq")]
+                            token.sequence(),
+                        ))
                         .collect::<Vec<_>>()
                 );
                 guard

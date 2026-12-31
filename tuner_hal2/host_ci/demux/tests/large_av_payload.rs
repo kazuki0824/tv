@@ -1,10 +1,10 @@
 // 実TSから生成したAV eventを検査する。DMA-BUFのOS境界だけをhost fileで置換する。
 use maleicacid_tuner_hal2_demux::{
     AvSettings, AvStreamKind, AvStreamTypeConfig, DemuxRuntime, FilterAvStreamTypeRuntimeRequest,
-    FilterConfig, FilterConfigKind, FilterOpenType, FilterRuntimeConfigureRequest,
-    FilterRuntimeOperationRequest, FilterRuntimeRegistrationRequest, OpenFilterRequest,
-    PesSettings, PipelineGeneratedEvent, TsInputOrigin, ValidatedPacketIngressRequest,
-    ValidatedTsPacket,
+    FilterCallbackEvent, FilterConfig, FilterConfigKind, FilterOpenType,
+    FilterRuntimeConfigureRequest, FilterRuntimeOperationRequest, FilterRuntimeRegistrationRequest,
+    OpenFilterRequest, PesSettings, PipelineGeneratedEvent, TsInputOrigin,
+    ValidatedPacketIngressRequest, ValidatedTsPacket,
 };
 use std::os::fd::IntoRawFd;
 use std::os::unix::fs::FileExt;
@@ -102,7 +102,24 @@ fn encoded_large_access_unit_reaches_media_event() {
         let mut report = demux.push_validated_ts_packet_from_typed_request(
             ValidatedPacketIngressRequest::new(&packet, TsInputOrigin::frontend(1)),
         );
-        for order in report.take_callback_orders() {
+        let orders = report.take_callback_orders();
+        let mut expected_media =
+            report
+                .observations()
+                .generated_events
+                .iter()
+                .filter_map(|event| {
+                    if let PipelineGeneratedEvent::AvMedia {
+                        filter_id,
+                        descriptor,
+                    } = event
+                    {
+                        Some((*filter_id, descriptor))
+                    } else {
+                        None
+                    }
+                });
+        for order in orders {
             let id = order.filter_id();
             let mut permit = demux
                 .filter_callback_admission(&order)
@@ -115,9 +132,9 @@ fn encoded_large_access_unit_reaches_media_event() {
                 .begin_callback_delivery_call(id, &mut permit, &[&order])
                 .unwrap());
             demux.commit_callback_delivery(id, permit).unwrap();
-        }
-        for event in report.observations().generated_events {
-            if let PipelineGeneratedEvent::AvMedia { descriptor, .. } = event {
+            if let FilterCallbackEvent::Media(descriptor) = order.event() {
+                assert_eq!(id, 1);
+                assert_eq!(expected_media.next(), Some((id, descriptor)));
                 completed += 1;
                 if descriptor.data_length > 1024 * 1024 {
                     assert_eq!(descriptor.offset, 0);
@@ -138,6 +155,10 @@ fn encoded_large_access_unit_reaches_media_event() {
                 }
             }
         }
+        assert!(
+            expected_media.next().is_none(),
+            "観測済みのAV eventの配送票が欠落しています"
+        );
     }
     // 60 frameの末尾は次PES/次AUDが未到着のため2 frameを保留する。
     // 中途の大きなPESで、併設TsPesの破棄が先行AVを失効させてはならない。

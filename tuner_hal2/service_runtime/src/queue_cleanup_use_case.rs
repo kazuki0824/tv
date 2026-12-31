@@ -265,7 +265,7 @@ fn execute_dvr_demux_cleanup_protocol(
         }
         Err(error) => {
             report.succeeded(DvrQueueCleanupStep::Prepare);
-            record_dvr_queue_boundary_failure(&mut report, error);
+            record_dvr_queue_boundary_failure(&mut report, &error);
             report.finish(DvrQueueCleanupOutcome::Isolated {
                 failed_step: error.failed_step(),
             });
@@ -286,7 +286,7 @@ fn execute_dvr_demux_cleanup_protocol(
 
 fn record_dvr_queue_boundary_failure(
     report: &mut DvrQueueCleanupReport,
-    error: DvrQueueCleanupCommitError,
+    error: &DvrQueueCleanupCommitError,
 ) {
     match error.failed_step() {
         DvrQueueCleanupStep::QueueClear => {
@@ -442,11 +442,11 @@ mod tests {
             Ok(()),
             false,
             false,
-            Err(record_error),
+            Err(record_error.clone()),
         );
         assert_eq!(
             first_failure,
-            Some((DvrQueueCleanupStep::RecordIndexReset, record_error))
+            Some((DvrQueueCleanupStep::RecordIndexReset, record_error.clone()))
         );
         assert!(report
             .steps()
@@ -463,7 +463,7 @@ mod tests {
 
         let first_failure = record_dvr_post_commit_demux_results(
             &mut report,
-            Err(runtime_error),
+            Err(runtime_error.clone()),
             true,
             true,
             Ok(false),

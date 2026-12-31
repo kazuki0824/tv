@@ -812,6 +812,11 @@ pub enum PipelineDiagnostic {
         filter_id: i32,
         error: DemuxRuntimeError,
     },
+    FilterQuarantineFailure {
+        pid: PacketPid,
+        filter_id: i32,
+        error: DemuxRuntimeError,
+    },
     /// 書込み済みFilter FMQデータのEventFlag通知が失敗し、再試行待ちになった。
     FilterQueueWakeDeferred {
         pid: PacketPid,
@@ -867,6 +872,7 @@ impl PipelineDiagnostic {
             Self::RecordDvrMirrorFailure { pid, .. }
             | Self::RecordDvrMirrorOverflow { pid, .. }
             | Self::FilterQueuePayloadDeliveryFailure { pid, .. }
+            | Self::FilterQuarantineFailure { pid, .. }
             | Self::FilterQueueWakeDeferred { pid, .. }
             | Self::AvSharedBackingFailure { pid, .. }
             | Self::AvSharedBackingMissing { pid, .. }

@@ -11,14 +11,14 @@ pub struct StreamBoundaryReport {
     pub next_generation: DemuxStreamGeneration,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StreamBoundaryError {
     Prepare(DemuxRuntimeError),
     Commit(DemuxRuntimeError),
 }
 
 impl StreamBoundaryError {
-    pub const fn error(self) -> DemuxRuntimeError {
+    pub fn error(self) -> DemuxRuntimeError {
         match self {
             Self::Prepare(error) | Self::Commit(error) => error,
         }

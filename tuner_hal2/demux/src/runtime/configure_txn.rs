@@ -17,7 +17,7 @@ pub enum FilterConfigureStep {
     ApplySoftDemuxConfig,
     Commit,
     RollbackSoftDemuxConfig,
-    QuarantineOnRollbackFailure,
+    QuarantineAfterConfigFailure,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,7 +32,7 @@ pub enum DvrConfigureStep {
     QuarantineOnRollbackFailure,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FilterConfigureOutcome {
     Committed,
     Noop,
@@ -49,8 +49,7 @@ pub enum FilterConfigureOutcome {
     },
     Quarantined {
         failed_step: FilterConfigureStep,
-        rollback_step: FilterConfigureStep,
-        rollback_error: DemuxRuntimeErrorKind,
+        cleanup_error: Option<DemuxRuntimeError>,
     },
 }
 
@@ -83,8 +82,8 @@ impl FilterConfigureReport {
         &self.steps
     }
 
-    pub const fn outcome(&self) -> Option<FilterConfigureOutcome> {
-        self.outcome
+    pub fn outcome(&self) -> Option<FilterConfigureOutcome> {
+        self.outcome.clone()
     }
 
     pub fn source_boundary_report(&self) -> Option<&SourceBoundaryReport> {
@@ -136,12 +135,12 @@ impl FilterConfigureTxn {
     }
     #[cfg(test)]
     pub(crate) fn outcome(&self) -> Option<FilterConfigureOutcome> {
-        self.outcome
+        self.outcome.clone()
     }
     fn report(&self) -> FilterConfigureReport {
         FilterConfigureReport {
             steps: self.steps.clone(),
-            outcome: self.outcome,
+            outcome: self.outcome.clone(),
             source_boundary_report: self.source_boundary_report.clone(),
         }
     }
@@ -257,7 +256,7 @@ impl FilterConfigureTxn {
                     self.record_step(FilterConfigureStep::QuarantineAfterValidationFailure);
                     self.outcome = Some(FilterConfigureOutcome::QuarantinedBeforeCommit {
                         failed_step: FilterConfigureStep::ValidateCallbackDelivery,
-                        cleanup_error: demux.quarantine_filter_runtime(self.filter_id),
+                        cleanup_error: demux.quarantine_filter_runtime(self.filter_id).err(),
                     });
                     return (self, Err(error));
                 }
@@ -270,7 +269,7 @@ impl FilterConfigureTxn {
             }
             self.record_step(FilterConfigureStep::Commit);
             let outcome = FilterConfigureOutcome::Noop;
-            self.outcome = Some(outcome);
+            self.outcome = Some(outcome.clone());
             return (self, Ok(outcome));
         }
         self.record_step(FilterConfigureStep::ApplySoftDemuxConfig);
@@ -286,28 +285,27 @@ impl FilterConfigureTxn {
                 });
                 return (self, Err(err));
             }
-            demux.quarantine_filter_runtime(self.filter_id);
-            self.record_step(FilterConfigureStep::QuarantineOnRollbackFailure);
+            let err = err.with_isolation_result(demux.quarantine_filter_runtime(self.filter_id));
+            self.record_step(FilterConfigureStep::QuarantineAfterConfigFailure);
             self.outcome = Some(FilterConfigureOutcome::Quarantined {
                 failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
-                rollback_step: FilterConfigureStep::RollbackSoftDemuxConfig,
-                rollback_error: err.kind,
+                cleanup_error: err.isolation_error().cloned(),
             });
             return (self, Err(err));
         }
         if let Err(error) = demux.schedule_filter_start_id_after_reconfigure(self.filter_id) {
-            demux.quarantine_filter_runtime(self.filter_id);
-            self.record_step(FilterConfigureStep::QuarantineOnRollbackFailure);
+            let error =
+                error.with_isolation_result(demux.quarantine_filter_runtime(self.filter_id));
+            self.record_step(FilterConfigureStep::QuarantineAfterConfigFailure);
             self.outcome = Some(FilterConfigureOutcome::Quarantined {
                 failed_step: FilterConfigureStep::Commit,
-                rollback_step: FilterConfigureStep::RollbackSoftDemuxConfig,
-                rollback_error: error.kind,
+                cleanup_error: error.isolation_error().cloned(),
             });
             return (self, Err(error));
         }
         self.record_step(FilterConfigureStep::Commit);
         let outcome = FilterConfigureOutcome::Committed;
-        self.outcome = Some(outcome);
+        self.outcome = Some(outcome.clone());
         (self, Ok(outcome))
     }
 }

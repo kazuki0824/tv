@@ -142,8 +142,13 @@ fn map_demux_frontend_source_failure(
     phase: &'static str,
     error: DemuxRuntimeError,
 ) -> HalError {
-    let diagnostic =
-        DemuxFrontendSourceFailureDiagnostic::capture(runtime, demux_id, frontend_id, phase, error);
+    let diagnostic = DemuxFrontendSourceFailureDiagnostic::capture(
+        runtime,
+        demux_id,
+        frontend_id,
+        phase,
+        error.clone(),
+    );
     let fields = diagnostic.as_log_fields();
     #[cfg(target_os = "android")]
     log::error!("HAL_DEMUX_FRONTEND_SOURCE_FAILURE {fields}");
@@ -1227,7 +1232,7 @@ mod demux_frontend_source_diagnostic_tests {
             demux_id,
             FrontendRuntimeId(1_000_000),
             "prepare",
-            error,
+            error.clone(),
         );
         assert_eq!(diag.phase, "prepare");
         assert_eq!(diag.frontend_id, 1_000_000);

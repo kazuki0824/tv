@@ -524,7 +524,7 @@ impl FilterCallbackDeliveryPermit {
         } = self;
         operation(filter_id, gate).map_err(|rejected| {
             FilterCallbackCompletionRejection::new(
-                demux_runtime_error_to_hal(*rejected.error()),
+                demux_runtime_error_to_hal(rejected.error().clone()),
                 Self {
                     origin,
                     gate: rejected.permit,
@@ -3061,6 +3061,79 @@ mod raw_filter_event_projection_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn flush_diagnostic_preserves_actual_downstream_isolation_failure() {
+        use maleicacid_tuner_hal2_demux::{
+            FilterRuntimeOperationOutcome, FilterRuntimeOperationStep,
+        };
+        for fault in 0..3 {
+            let (mut service, demux_id, sink) = configured_raw_filter(
+                FilterOpenType::TsPes,
+                0x100,
+                FilterConfigKind::TsPes(PesSettings {
+                    stream_id: 0xe0,
+                    raw: false,
+                }),
+            );
+            let (source, _) = attach_test_raw_chain(&mut service, demux_id, sink, 0x100, 1);
+            service.transact_stop_filter_runtime(sink).unwrap();
+            service.transact_stop_filter_runtime(source).unwrap();
+            let demux = service
+                .registry
+                .demux_runtime(DemuxRuntimeId(demux_id))
+                .unwrap();
+            if fault != 0 {
+                demux.close_filter_producer_gate_for_test(source);
+            }
+            if fault == 2 {
+                demux.poison_filter_producer_gate_for_test(sink);
+            }
+            let result =
+                crate::queue_cleanup_use_case::QueueCleanupUseCase::filter(&mut service, source)
+                    .execute();
+            let diagnostics = service.demux_transaction_diagnostics();
+            if fault == 0 {
+                result.unwrap();
+                assert!(diagnostics.records().is_empty());
+                continue;
+            }
+            let public_error = result.unwrap_err();
+            let [DemuxTransactionDiagnosticRecord::FilterRuntimeOperation {
+                filter_id,
+                report,
+                error,
+                ..
+            }] = diagnostics.records()
+            else {
+                panic!("flush失敗診断を1件記録すること")
+            };
+            assert_eq!(*filter_id, source);
+            assert!(matches!(
+                public_error.primary_error(),
+                HalError::Internal { .. }
+            ));
+            let Some(FilterRuntimeOperationOutcome::Isolated {
+                failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
+                cleanup_error,
+            }) = report.outcome()
+            else {
+                panic!("実際の隔離結果を報告すること")
+            };
+            if fault == 1 {
+                assert_eq!(cleanup_error, None);
+                assert!(public_error.cleanup_error().is_none());
+                assert!(error.cleanup_error().is_none());
+            } else {
+                assert_eq!(cleanup_error.unwrap().id, Some(sink));
+                assert_eq!(&public_error, error);
+                assert!(
+                    matches!(error.cleanup_error(), Some(HalError::FilterGateLockPoisoned { filter_id: Some(id), .. }) if *id == sink)
+                );
             }
         }
     }
@@ -8076,10 +8149,7 @@ mod raw_filter_event_projection_tests {
                     PipelineDiagnostic::filter_queue_payload_delivery_failure(
                         pid,
                         filter_id,
-                        DemuxRuntimeError {
-                            kind,
-                            id: Some(filter_id),
-                        },
+                        DemuxRuntimeError::new(kind, Some(filter_id)),
                     ),
                 ]),
                 None,
@@ -8171,10 +8241,7 @@ mod raw_filter_event_projection_tests {
         let failure = PipelineDiagnostic::filter_queue_payload_delivery_failure(
             pid,
             filter_id,
-            DemuxRuntimeError {
-                kind: DemuxRuntimeErrorKind::QueueRuntimeFailure,
-                id: Some(filter_id),
-            },
+            DemuxRuntimeError::new(DemuxRuntimeErrorKind::QueueRuntimeFailure, Some(filter_id)),
         );
         runtime.record_packet_pipeline_diagnostics(
             demux_id,

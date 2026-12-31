@@ -271,7 +271,8 @@ impl SourceBoundaryOperation {
         else {
             let err = DemuxRuntimeError::generation_exhausted(Some(self.sink_filter_id));
             self.record_step(SourceBoundaryStep::Quarantine);
-            demux.quarantine_filter_runtime(self.sink_filter_id);
+            let err =
+                err.with_isolation_result(demux.quarantine_filter_runtime(self.sink_filter_id));
             let outcome = SourceBoundaryOutcome::Isolated {
                 step: SourceBoundaryStep::PrepareRelation,
                 primary_error: err.kind,
@@ -384,7 +385,8 @@ impl SourceBoundaryOperation {
             Ok(reset_report) => self.reset_report = Some(reset_report),
             Err(err) => {
                 self.record_step(SourceBoundaryStep::Quarantine);
-                demux.quarantine_filter_runtime(self.sink_filter_id);
+                let err =
+                    err.with_isolation_result(demux.quarantine_filter_runtime(self.sink_filter_id));
                 let outcome = SourceBoundaryOutcome::Isolated {
                     step: SourceBoundaryStep::StreamBoundary,
                     primary_error: err.kind,
@@ -403,7 +405,8 @@ impl SourceBoundaryOperation {
         );
         if let Err(err) = commit_result {
             self.record_step(SourceBoundaryStep::Quarantine);
-            demux.quarantine_filter_runtime(self.sink_filter_id);
+            let err =
+                err.with_isolation_result(demux.quarantine_filter_runtime(self.sink_filter_id));
             let outcome = SourceBoundaryOutcome::Isolated {
                 step: SourceBoundaryStep::Commit,
                 primary_error: err.kind,

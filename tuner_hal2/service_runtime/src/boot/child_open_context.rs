@@ -120,11 +120,8 @@ pub(crate) fn attach_diagnostic_detail_to_public_error(
             feature,
             detail: existing,
         } => HalError::unsupported_detail(feature, format!("{}; {detail}", existing.detail)),
-        other => compose_primary_cleanup_failure(
-            "demux transaction診断の詳細を二次エラーへ追加しました",
-            other,
-            HalError::internal(HalInternalKind::InvariantViolation, detail),
-        ),
+        // 詳細は既に型付き診断へ保存されている。実際の二次失敗と混同しない。
+        other => other,
     }
 }
 
@@ -342,7 +339,7 @@ impl TunerServiceRuntime {
     }
 
     pub(crate) fn map_filter_runtime_error(error: DemuxRuntimeError) -> HalError {
-        match error.kind {
+        let primary = match error.kind {
             DemuxRuntimeErrorKind::FilterMissing => HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "filter runtimeが見つかりません",
@@ -381,7 +378,7 @@ impl TunerServiceRuntime {
             | DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { .. }
             | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
             | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
-                super::demux_runtime_error_to_hal(error)
+                super::demux_runtime_error_to_hal(error.primary_error())
             }
             DemuxRuntimeErrorKind::PipelineFailed
             | DemuxRuntimeErrorKind::RelationCommitUnknown
@@ -394,7 +391,8 @@ impl TunerServiceRuntime {
                 HalInternalKind::InvariantViolation,
                 "filter runtime pipeline操作に失敗しました",
             ),
-        }
+        };
+        super::demux_error::attach_demux_isolation_error(primary, error)
     }
 
     fn owner_demux_id_for_filter(&self, filter_id: i32) -> Result<i32, HalError> {
@@ -444,14 +442,7 @@ impl TunerServiceRuntime {
                 match report.outcome() {
                     Some(maleicacid_tuner_hal2_demux::FilterConfigureOutcome::Quarantined {
                         ..
-                    }) => Err(compose_primary_cleanup_failure(
-                        "filterの設定と巻き戻しの両方に失敗しました",
-                        primary,
-                        HalError::cleanup_failed(
-                            "filter設定の巻き戻し",
-                            format_filter_configure_report(diagnostic_id, &report),
-                        ),
-                    )),
+                    }) => Err(primary),
                     Some(
                         maleicacid_tuner_hal2_demux::FilterConfigureOutcome::QuarantinedBeforeCommit {
                             cleanup_error: Some(cleanup),
@@ -1171,6 +1162,7 @@ impl TunerServiceRuntime {
                     }
                     _ => HalError::internal(maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation, format_source_boundary_report(diagnostic_id, &report)),
                 };
+                let hal_error = super::demux_error::attach_demux_isolation_error(hal_error, err);
                 self.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::source_boundary(
                         diagnostic_id,
@@ -1242,6 +1234,7 @@ impl TunerServiceRuntime {
                         format_source_boundary_report(diagnostic_id, &report),
                     ),
                 };
+                let hal_error = super::demux_error::attach_demux_isolation_error(hal_error, err);
                 self.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::source_boundary(
                         diagnostic_id,
@@ -1400,7 +1393,7 @@ impl TunerServiceRuntime {
     }
 
     pub(crate) fn map_dvr_runtime_error(error: DemuxRuntimeError) -> HalError {
-        match error.kind {
+        let primary = match error.kind {
             DemuxRuntimeErrorKind::DvrMissing => HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "DVR runtimeが見つかりません",
@@ -1431,7 +1424,7 @@ impl TunerServiceRuntime {
             | DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { .. }
             | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
             | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
-                super::demux_runtime_error_to_hal(error)
+                super::demux_runtime_error_to_hal(error.primary_error())
             }
             DemuxRuntimeErrorKind::PipelineFailed
             | DemuxRuntimeErrorKind::RelationCommitUnknown
@@ -1448,7 +1441,8 @@ impl TunerServiceRuntime {
                 HalInternalKind::InvariantViolation,
                 "DVR runtime操作に失敗しました",
             ),
-        }
+        };
+        super::demux_error::attach_demux_isolation_error(primary, error)
     }
 
     pub(crate) fn transact_configure_dvr_runtime_request(

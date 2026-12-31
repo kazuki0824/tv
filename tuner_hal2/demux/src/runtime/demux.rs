@@ -64,20 +64,20 @@ enum RecordDvrMirrorWriteOutcome {
     Overflow,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum FilterQueuePayloadError {
     Overflow(DemuxRuntimeError),
     Runtime(DemuxRuntimeError),
 }
 
 impl FilterQueuePayloadError {
-    const fn runtime_error(self) -> DemuxRuntimeError {
+    fn runtime_error(self) -> DemuxRuntimeError {
         match self {
             Self::Overflow(error) | Self::Runtime(error) => error,
         }
     }
 
-    const fn is_overflow(self) -> bool {
+    const fn is_overflow(&self) -> bool {
         matches!(self, Self::Overflow(_))
     }
 }
@@ -129,10 +129,11 @@ pub enum DemuxRuntimeErrorKind {
     RelationCommitUnknown,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DemuxRuntimeError {
     pub kind: DemuxRuntimeErrorKind,
     pub id: Option<i32>,
+    isolation_failure: Option<Box<DemuxRuntimeError>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,12 +182,13 @@ pub enum FilterRuntimeOperationStepOutcome {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FilterRuntimeOperationOutcome {
     Committed,
     Noop,
     Isolated {
         failed_step: FilterRuntimeOperationStep,
+        cleanup_error: Option<DemuxRuntimeError>,
     },
     Failed {
         failed_step: FilterRuntimeOperationStep,
@@ -250,8 +252,8 @@ impl FilterRuntimeOperationReport {
         &self.steps
     }
 
-    pub const fn outcome(&self) -> Option<FilterRuntimeOperationOutcome> {
-        self.outcome
+    pub fn outcome(&self) -> Option<FilterRuntimeOperationOutcome> {
+        self.outcome.clone()
     }
 }
 
@@ -299,7 +301,7 @@ pub enum DvrQueueCleanupStep {
     PlaybackDiscardDiagnosticCommit,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DvrQueueCleanupCommitError {
     failed_step: DvrQueueCleanupStep,
     error: DemuxRuntimeError,
@@ -326,15 +328,15 @@ impl DvrQueueCleanupCommitError {
         }
     }
 
-    pub const fn failed_step(self) -> DvrQueueCleanupStep {
+    pub const fn failed_step(&self) -> DvrQueueCleanupStep {
         self.failed_step
     }
 
-    pub const fn error(self) -> DemuxRuntimeError {
-        self.error
+    pub fn error(&self) -> DemuxRuntimeError {
+        self.error.clone()
     }
 
-    pub const fn rollback_failed(self) -> bool {
+    pub const fn rollback_failed(&self) -> bool {
         self.rollback_failed
     }
 }
@@ -452,140 +454,112 @@ pub struct DvrQueueCleanupDemuxOutcome {
 }
 
 impl DemuxRuntimeError {
-    pub const fn filter_missing(filter_id: i32) -> Self {
+    pub const fn new(kind: DemuxRuntimeErrorKind, id: Option<i32>) -> Self {
         Self {
-            kind: DemuxRuntimeErrorKind::FilterMissing,
-            id: Some(filter_id),
+            kind,
+            id,
+            isolation_failure: None,
         }
+    }
+
+    /// 主因の型・対象を保持し、実際の隔離失敗のみ追加する。
+    pub(crate) fn with_isolation_result(mut self, isolation: Result<(), Self>) -> Self {
+        if let Err(error) = isolation {
+            if self.isolation_failure.is_none() {
+                self.isolation_failure = Some(Box::new(error));
+            }
+        }
+        self
+    }
+
+    pub const fn primary_error(&self) -> Self {
+        Self::new(self.kind, self.id)
+    }
+
+    pub fn isolation_error(&self) -> Option<&Self> {
+        self.isolation_failure.as_deref()
+    }
+
+    pub const fn filter_missing(filter_id: i32) -> Self {
+        Self::new(DemuxRuntimeErrorKind::FilterMissing, Some(filter_id))
     }
     pub const fn dvr_missing(dvr_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::DvrMissing,
-            id: Some(dvr_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::DvrMissing, Some(dvr_id))
     }
     pub const fn queue_missing(filter_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::QueueMissing,
-            id: Some(filter_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::QueueMissing, Some(filter_id))
     }
     pub const fn invalid_state(id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::InvalidState,
-            id: Some(id),
-        }
+        Self::new(DemuxRuntimeErrorKind::InvalidState, Some(id))
     }
     pub const fn invalid_dvr_filter(filter_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::InvalidDvrFilter,
-            id: Some(filter_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::InvalidDvrFilter, Some(filter_id))
     }
     pub const fn unsupported_dvr_operation(dvr_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::UnsupportedDvrOperation,
-            id: Some(dvr_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::UnsupportedDvrOperation, Some(dvr_id))
     }
     pub const fn source_lifecycle(filter_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::SourceLifecycle,
-            id: Some(filter_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::SourceLifecycle, Some(filter_id))
     }
     pub const fn sink_lifecycle(filter_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::SinkLifecycle,
-            id: Some(filter_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::SinkLifecycle, Some(filter_id))
     }
     pub const fn invalid_source_subtype(filter_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::InvalidSourceSubtype,
-            id: Some(filter_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::InvalidSourceSubtype, Some(filter_id))
     }
     pub const fn invalid_sink_subtype(filter_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::InvalidSinkSubtype,
-            id: Some(filter_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::InvalidSinkSubtype, Some(filter_id))
     }
     pub const fn self_reference(filter_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::SelfReference,
-            id: Some(filter_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::SelfReference, Some(filter_id))
     }
     pub const fn pid_mismatch(filter_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::PidMismatch,
-            id: Some(filter_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::PidMismatch, Some(filter_id))
     }
     pub const fn pipeline_failed() -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::PipelineFailed,
-            id: None,
-        }
+        Self::new(DemuxRuntimeErrorKind::PipelineFailed, None)
     }
     pub const fn generation_exhausted(id: Option<i32>) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::GenerationExhausted,
-            id,
-        }
+        Self::new(DemuxRuntimeErrorKind::GenerationExhausted, id)
     }
     pub const fn queue_runtime_failure(id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::QueueRuntimeFailure,
-            id: Some(id),
-        }
+        Self::new(DemuxRuntimeErrorKind::QueueRuntimeFailure, Some(id))
     }
     pub const fn queue_runtime_error(id: i32, error: QueueRuntimeError) -> Self {
         match error.kind {
             QueueRuntimeErrorKind::GateLockPoisoned { .. }
             | QueueRuntimeErrorKind::EpochLockPoisoned(_)
-            | QueueRuntimeErrorKind::ReadAvailabilityFailed => Self {
-                kind: DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(error),
-                id: Some(id),
-            },
+            | QueueRuntimeErrorKind::ReadAvailabilityFailed => Self::new(
+                DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(error),
+                Some(id),
+            ),
             _ => Self::queue_runtime_failure(id),
         }
     }
     pub const fn fmq_delivery_failure(id: i32, failure: FmqFailureKind) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::FmqDeliveryFailed(failure),
-            id: Some(id),
-        }
+        Self::new(DemuxRuntimeErrorKind::FmqDeliveryFailed(failure), Some(id))
     }
     pub const fn fmq_delivery_rollback_failed(
         id: i32,
         delivery: FmqFailureKind,
         rollback: QueueRuntimeError,
     ) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { delivery, rollback },
-            id: Some(id),
-        }
+        Self::new(
+            DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { delivery, rollback },
+            Some(id),
+        )
     }
     pub const fn av_backing_failure(id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::AvBackingFailure,
-            id: Some(id),
-        }
+        Self::new(DemuxRuntimeErrorKind::AvBackingFailure, Some(id))
     }
     pub const fn source_boundary_rollback_failed(filter_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed,
-            id: Some(filter_id),
-        }
+        Self::new(
+            DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed,
+            Some(filter_id),
+        )
     }
     pub const fn relation_commit_unknown(dvr_id: i32) -> Self {
-        Self {
-            kind: DemuxRuntimeErrorKind::RelationCommitUnknown,
-            id: Some(dvr_id),
-        }
+        Self::new(DemuxRuntimeErrorKind::RelationCommitUnknown, Some(dvr_id))
     }
 }
 
@@ -675,7 +649,8 @@ impl DemuxRuntimeRollbackToken {
         self.generation
     }
 
-    // 発行回数を比較する診断用の値。別ownerで同じ番号となる場合もある。
+    // 試験で発行回数を比較する値。別ownerで同じ番号となる場合もある。
+    #[cfg(any(test, feature = "test-playback-fmq"))]
     pub const fn sequence(&self) -> u64 {
         self.token_id
     }
@@ -731,7 +706,7 @@ impl FilterCallbackCompletionRejection {
 }
 
 /// 保留拒否時に未配送の順序票を発行元へ返す。
-/// ```compile_fail,E0609
+/// ```compile_fail,E0616
 /// use maleicacid_tuner_hal2_demux::{DemuxRuntime, FilterCallbackOrder};
 /// fn discard(demux: &mut DemuxRuntime, order: FilterCallbackOrder) {
 ///     let _error = demux.defer_filter_callback_order(order).unwrap_err().0;
@@ -1578,6 +1553,7 @@ impl DemuxRuntime {
         validated: &crate::packet_pipeline::ValidatedTsPacket<'_>,
         delivery_filters: &[PipelineFilterView],
         suppression_reasons: &[crate::packet_pipeline::PipelineAssemblySuppressionReason],
+        diagnostics: &mut Vec<PipelineDiagnostic>,
     ) {
         use crate::packet_pipeline::PipelineAssemblySuppressionReason as Suppression;
 
@@ -1625,7 +1601,13 @@ impl DemuxRuntime {
                 | PcrObservationOutcome::Invalidated
                 | PcrObservationOutcome::ClockUnavailable => {}
                 PcrObservationOutcome::StaleGeneration => {
-                    self.quarantine_filter_runtime(filter_id);
+                    if let Err(error) = self.quarantine_filter_runtime(filter_id) {
+                        diagnostics.push(PipelineDiagnostic::FilterQuarantineFailure {
+                            pid: validated.pid(),
+                            filter_id,
+                            error,
+                        });
+                    }
                 }
             }
         }
@@ -1932,13 +1914,10 @@ impl DemuxRuntime {
             })
             .collect::<Result<BTreeMap<_, _>, DemuxRuntimeError>>()?;
         let token_id = self.next_rollback_token_id;
-        self.next_rollback_token_id =
-            self.next_rollback_token_id
-                .checked_add(1)
-                .ok_or(DemuxRuntimeError {
-                    kind: DemuxRuntimeErrorKind::GenerationExhausted,
-                    id: Some(self.demux_id),
-                })?;
+        self.next_rollback_token_id = self
+            .next_rollback_token_id
+            .checked_add(1)
+            .ok_or(DemuxRuntimeError::generation_exhausted(Some(self.demux_id)))?;
         let snapshot = self.snapshot();
         let generation = snapshot.generation();
         let identity = DemuxRollbackIdentity(Arc::new(()));
@@ -2377,8 +2356,7 @@ impl DemuxRuntime {
                 RecordDvrFilterRelationOperation::RemoveFilter,
             );
             if let Err(error) = result {
-                self.quarantine_filter_runtime(filter_id);
-                return Err(error);
+                return Err(error.with_isolation_result(self.quarantine_filter_runtime(filter_id)));
             }
         }
         self.filter_producer_gates.remove(&filter_id);
@@ -2578,13 +2556,13 @@ impl DemuxRuntime {
         // 録画TSはDVRへ書く。Filter側の未配送通知だけを失効し、累積録画位置は維持する。
         let drain = self
             .begin_filter_output_boundary_drain(filter_id)
-            .inspect_err(|_| {
-                self.quarantine_filter_runtime(filter_id);
+            .map_err(|error| {
+                error.with_isolation_result(self.quarantine_filter_runtime(filter_id))
             })?;
         if let Some(drain) = drain {
             if let Err(error) = drain.commit() {
-                self.quarantine_filter_runtime(filter_id);
-                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                    .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
             }
         }
         self.deferred_callback_filters.remove(&filter_id);
@@ -2618,20 +2596,19 @@ impl DemuxRuntime {
             .is_some_and(FilterRuntime::queue_present);
         let mut drain = self
             .begin_filter_output_boundary_drain(filter_id)
-            .inspect_err(|_| {
-                self.quarantine_filter_runtime(filter_id);
+            .map_err(|error| {
+                error.with_isolation_result(self.quarantine_filter_runtime(filter_id))
             })?;
         if queue_present && self.clear_filter_queue_runtime(filter_id).is_err() {
             drop(drain);
-            self.quarantine_filter_runtime(filter_id);
-            return Err(DemuxRuntimeError::queue_runtime_failure(filter_id));
+            return Err(DemuxRuntimeError::queue_runtime_failure(filter_id)
+                .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
         }
         if let Some(active_drain) = drain.as_mut() {
             if let Err(error) = self.discard_filter_drain_events(filter_id, active_drain) {
                 // gateの閉鎖より先に、未確定drain予約を取り消す。
                 drop(drain);
-                self.quarantine_filter_runtime(filter_id);
-                return Err(error);
+                return Err(error.with_isolation_result(self.quarantine_filter_runtime(filter_id)));
             }
         }
         #[cfg(test)]
@@ -2647,8 +2624,8 @@ impl DemuxRuntime {
         }
         if let Some(drain) = drain {
             if let Err(error) = drain.commit() {
-                self.quarantine_filter_runtime(filter_id);
-                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                    .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
             }
         }
         Ok(())
@@ -2750,10 +2727,10 @@ impl DemuxRuntime {
             ))
         })?;
         if available < payload_len {
-            return Err(FilterQueuePayloadError::Overflow(DemuxRuntimeError {
-                kind: DemuxRuntimeErrorKind::QueueCapacityExceeded,
-                id: Some(filter_id),
-            }));
+            return Err(FilterQueuePayloadError::Overflow(DemuxRuntimeError::new(
+                DemuxRuntimeErrorKind::QueueCapacityExceeded,
+                Some(filter_id),
+            )));
         }
         Ok(())
     }
@@ -2795,10 +2772,10 @@ impl DemuxRuntime {
                 Ok(matches!(result.action, FmqDeliveryAction::WakePending))
             }
             FmqDeliveryAction::Overflow => {
-                Err(FilterQueuePayloadError::Overflow(DemuxRuntimeError {
-                    kind: DemuxRuntimeErrorKind::QueueCapacityExceeded,
-                    id: Some(filter_id),
-                }))
+                Err(FilterQueuePayloadError::Overflow(DemuxRuntimeError::new(
+                    DemuxRuntimeErrorKind::QueueCapacityExceeded,
+                    Some(filter_id),
+                )))
             }
             FmqDeliveryAction::RuntimeFailed(failure) => {
                 if let Some(filter) = self.filters.get_mut(&filter_id) {
@@ -3112,13 +3089,13 @@ impl DemuxRuntime {
         let next = match next_generation(current_generation) {
             Ok(next) => next,
             Err(_) => {
-                self.quarantine_filter_runtime(filter_id);
-                return Err(DemuxRuntimeError::generation_exhausted(Some(filter_id)));
+                return Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))
+                    .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
             }
         };
         if av_backing_present && !self.filter_av_backings.contains_key(&filter_id) {
-            self.quarantine_filter_runtime(filter_id);
-            return Err(DemuxRuntimeError::av_backing_failure(filter_id));
+            return Err(DemuxRuntimeError::av_backing_failure(filter_id)
+                .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
         }
         let gate = self
             .filter_producer_gates
@@ -3128,8 +3105,8 @@ impl DemuxRuntime {
         let mut drain = gate
             .begin_drain(FilterDrainBoundary::Reconfigure)
             .map_err(|error| {
-                self.quarantine_filter_runtime(filter_id);
                 DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                    .with_isolation_result(self.quarantine_filter_runtime(filter_id))
             })?;
         if queue_present
             && self
@@ -3140,13 +3117,12 @@ impl DemuxRuntime {
                 .is_err()
         {
             drop(drain);
-            self.quarantine_filter_runtime(filter_id);
-            return Err(DemuxRuntimeError::queue_runtime_failure(filter_id));
+            return Err(DemuxRuntimeError::queue_runtime_failure(filter_id)
+                .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
         }
         if let Err(error) = self.discard_filter_drain_events(filter_id, &mut drain) {
             drop(drain);
-            self.quarantine_filter_runtime(filter_id);
-            return Err(error);
+            return Err(error.with_isolation_result(self.quarantine_filter_runtime(filter_id)));
         }
         if self
             .pipeline
@@ -3164,8 +3140,8 @@ impl DemuxRuntime {
         }
         let Some(filter) = self.filters.get_mut(&filter_id) else {
             drop(drain);
-            self.quarantine_filter_runtime(filter_id);
-            return Err(DemuxRuntimeError::filter_missing(filter_id));
+            return Err(DemuxRuntimeError::filter_missing(filter_id)
+                .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
         };
         filter.configure_with_generation(next, config, pes_stream_id);
         filter.set_section_runtime_config(section_config);
@@ -3206,8 +3182,7 @@ impl DemuxRuntime {
         {
             if let Err(error) = self.reset_raw_filter_boundary(filter_id, current_generation, true)
             {
-                self.quarantine_filter_runtime(filter_id);
-                return Err(error);
+                return Err(error.with_isolation_result(self.quarantine_filter_runtime(filter_id)));
             }
         }
         self.refresh_source_filter_downstreams(filter_id, next)?;
@@ -3670,8 +3645,8 @@ impl DemuxRuntime {
             match next_generation(snapshot.generation) {
                 Ok(next) => Some(next),
                 Err(_) => {
-                    self.quarantine_filter_runtime(filter_id);
-                    return Err(DemuxRuntimeError::generation_exhausted(Some(filter_id)));
+                    return Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))
+                        .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
                 }
             }
         };
@@ -3683,8 +3658,8 @@ impl DemuxRuntime {
         let drain = match gate.begin_drain(FilterDrainBoundary::Flush) {
             Ok(drain) => drain,
             Err(error) => {
-                self.quarantine_filter_runtime(filter_id);
-                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                    .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
             }
         };
         Ok(FilterQueueCleanupPlan {
@@ -3718,8 +3693,7 @@ impl DemuxRuntime {
         if let Err(error) = self.discard_filter_drain_events(filter_id, &mut plan.drain) {
             // 排出に失敗したplanは隔離前に取り消す。元の失敗をそのまま返す。
             drop(plan);
-            self.quarantine_filter_runtime(filter_id);
-            return Err(error);
+            return Err(error.with_isolation_result(self.quarantine_filter_runtime(filter_id)));
         }
         Ok(plan)
     }
@@ -3757,8 +3731,8 @@ impl DemuxRuntime {
             drain,
         } = plan;
         if let Err(error) = drain.commit() {
-            self.quarantine_filter_runtime(filter_id);
-            return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
+            return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
         }
         Ok(CommittedFilterQueueCleanup {
             filter_id,
@@ -3777,8 +3751,9 @@ impl DemuxRuntime {
         if let Err(error) =
             self.reset_raw_filter_boundary(committed.filter_id, previous_generation, true)
         {
-            self.quarantine_filter_runtime(committed.filter_id);
-            return Err(error);
+            return Err(
+                error.with_isolation_result(self.quarantine_filter_runtime(committed.filter_id))
+            );
         }
         let Some(source_filter) = self.filters.get_mut(&committed.filter_id) else {
             return Err(DemuxRuntimeError::filter_missing(committed.filter_id));
@@ -3787,8 +3762,9 @@ impl DemuxRuntime {
         if let Err(error) =
             self.refresh_source_filter_downstreams(committed.filter_id, next_generation)
         {
-            self.quarantine_filter_runtime(committed.filter_id);
-            return Err(error);
+            return Err(
+                error.with_isolation_result(self.quarantine_filter_runtime(committed.filter_id))
+            );
         }
         Ok(true)
     }
@@ -3813,6 +3789,7 @@ impl DemuxRuntime {
                         FilterRuntimeOperationStep::SourceGenerationRefresh,
                         FilterRuntimeOperationOutcome::Isolated {
                             failed_step: FilterRuntimeOperationStep::SourceGenerationRefresh,
+                            cleanup_error: error.isolation_error().cloned(),
                         },
                     ),
                     DemuxRuntimeErrorKind::QueueRuntimeFailure
@@ -3820,6 +3797,7 @@ impl DemuxRuntime {
                         FilterRuntimeOperationStep::ProducerDrainCommit,
                         FilterRuntimeOperationOutcome::Isolated {
                             failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
+                            cleanup_error: error.isolation_error().cloned(),
                         },
                     ),
                     _ => (
@@ -3847,7 +3825,7 @@ impl DemuxRuntime {
             Err(error) => {
                 // planのdrain取消しはgate閉鎖より先。実際の取消し不整合はDropで検出する。
                 drop(plan);
-                self.quarantine_filter_runtime(filter_id);
+                let error = error.with_isolation_result(self.quarantine_filter_runtime(filter_id));
                 report.failed(FilterRuntimeOperationStep::QueueClear, error.kind);
                 report.skipped(
                     FilterRuntimeOperationStep::QueuedPayloadClear,
@@ -3855,6 +3833,7 @@ impl DemuxRuntime {
                 );
                 report.finish(FilterRuntimeOperationOutcome::Isolated {
                     failed_step: FilterRuntimeOperationStep::QueueClear,
+                    cleanup_error: error.isolation_error().cloned(),
                 });
                 return (report, Err(error));
             }
@@ -3866,6 +3845,7 @@ impl DemuxRuntime {
                 report.failed(FilterRuntimeOperationStep::PendingEventDiscard, error.kind);
                 report.finish(FilterRuntimeOperationOutcome::Isolated {
                     failed_step: FilterRuntimeOperationStep::PendingEventDiscard,
+                    cleanup_error: error.isolation_error().cloned(),
                 });
                 return (report, Err(error));
             }
@@ -3893,6 +3873,7 @@ impl DemuxRuntime {
                 report.failed(FilterRuntimeOperationStep::ProducerDrainCommit, error.kind);
                 report.finish(FilterRuntimeOperationOutcome::Isolated {
                     failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
+                    cleanup_error: error.isolation_error().cloned(),
                 });
                 return (report, Err(error));
             }
@@ -3910,6 +3891,7 @@ impl DemuxRuntime {
                 );
                 report.finish(FilterRuntimeOperationOutcome::Isolated {
                     failed_step: FilterRuntimeOperationStep::SourceGenerationRefresh,
+                    cleanup_error: error.isolation_error().cloned(),
                 });
                 return (report, Err(error));
             }
@@ -4403,13 +4385,13 @@ impl DemuxRuntime {
                 return Err(match error.rollback {
                     Some(rollback) => DvrQueueCleanupCommitError::with_rollback_failure(
                         step,
-                        DemuxRuntimeError {
-                            kind: DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
+                        DemuxRuntimeError::new(
+                            DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
                                 primary: error.primary,
                                 rollback,
                             },
-                            id: Some(dvr_id),
-                        },
+                            Some(dvr_id),
+                        ),
                     ),
                     None => DvrQueueCleanupCommitError::new(step, primary),
                 });
@@ -4526,7 +4508,7 @@ impl DemuxRuntime {
     pub(crate) fn flush_dvr_runtime(&mut self, dvr_id: i32) -> Result<(), DemuxRuntimeError> {
         let outcome = self
             .execute_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(dvr_id))
-            .map_err(DvrQueueCleanupCommitError::error)?;
+            .map_err(|error| error.error())?;
         outcome.runtime_state_result?;
         outcome.record_index_reset?;
         Ok(())
@@ -4708,13 +4690,13 @@ impl DemuxRuntime {
             Err(primary) => {
                 if let Err(rollback) = token.abort() {
                     self.quarantine_dvr_runtime(dvr_id);
-                    return Err(DemuxRuntimeError {
-                        kind: DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
+                    return Err(DemuxRuntimeError::new(
+                        DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
                             primary,
                             rollback,
                         },
-                        id: Some(dvr_id),
-                    });
+                        Some(dvr_id),
+                    ));
                 }
                 if let Some(dvr) = self.dvrs.get_mut(&dvr_id) {
                     dvr.mark_failed();
@@ -5162,8 +5144,9 @@ impl DemuxRuntime {
                 source_filter_id,
                 Some(source_filter_generation),
             ) {
-                self.quarantine_filter_runtime(sink_filter_id);
-                return Err(error);
+                return Err(
+                    error.with_isolation_result(self.quarantine_filter_runtime(sink_filter_id))
+                );
             }
         }
         Ok(())
@@ -5180,8 +5163,9 @@ impl DemuxRuntime {
                 source_filter_id,
                 None,
             ) {
-                self.quarantine_filter_runtime(sink_filter_id);
-                return Err(error);
+                return Err(
+                    error.with_isolation_result(self.quarantine_filter_runtime(sink_filter_id))
+                );
             }
         }
         Ok(())
@@ -5431,7 +5415,7 @@ impl DemuxRuntime {
     pub(crate) fn quarantine_filter_runtime(
         &mut self,
         filter_id: i32,
-    ) -> Option<DemuxRuntimeError> {
+    ) -> Result<(), DemuxRuntimeError> {
         let downstream_ids = self.source_filter_downstream_ids(filter_id);
         let source_generation = self.filters.get(&filter_id).map(FilterRuntime::generation);
         let mut failures = FirstErrorCollector::new();
@@ -5462,13 +5446,11 @@ impl DemuxRuntime {
                     Some(source_generation),
                 ) {
                     failures.push_error(error);
-                    if let Some(error) = self.quarantine_filter_runtime(sink_filter_id) {
-                        failures.push_error(error);
-                    }
+                    failures.push_result(self.quarantine_filter_runtime(sink_filter_id));
                 }
             }
         }
-        failures.into_result().err()
+        failures.into_result()
     }
 
     pub(crate) fn quarantine_dvr_runtime(&mut self, dvr_id: i32) {
@@ -5808,6 +5790,7 @@ impl DemuxRuntime {
             validated,
             &delivery_filters,
             &report.assembly_suppression_reasons,
+            &mut report.diagnostics,
         );
         let downstream = self
             .pipeline
@@ -6414,10 +6397,11 @@ impl DemuxRuntime {
                     Ok(offset) => offset,
                     Err(error) => {
                         drop(permit);
-                        self.quarantine_filter_runtime(filter_id);
+                        let isolation = self.quarantine_filter_runtime(filter_id);
                         admission_failures.push((
                             filter_id,
-                            DemuxRuntimeError::queue_runtime_error(filter_id, error),
+                            DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                                .with_isolation_result(isolation),
                         ));
                         continue;
                     }
@@ -6430,10 +6414,11 @@ impl DemuxRuntime {
                     admitted.push((filter_id, permit));
                 } else {
                     drop(permit);
-                    self.quarantine_filter_runtime(filter_id);
+                    let isolation = self.quarantine_filter_runtime(filter_id);
                     admission_failures.push((
                         filter_id,
-                        DemuxRuntimeError::queue_runtime_failure(filter_id),
+                        DemuxRuntimeError::queue_runtime_failure(filter_id)
+                            .with_isolation_result(isolation),
                     ));
                 }
             }
@@ -6462,12 +6447,13 @@ impl DemuxRuntime {
                         {
                             entry.insert(permit);
                         } else if let Err(error) = permit.commit() {
-                            self.quarantine_filter_runtime(filter_id);
+                            let isolation = self.quarantine_filter_runtime(filter_id);
                             diagnostics.push(
                                 PipelineDiagnostic::filter_queue_payload_delivery_failure(
                                     pid,
                                     filter_id,
-                                    DemuxRuntimeError::queue_runtime_error(filter_id, error),
+                                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                                        .with_isolation_result(isolation),
                                 ),
                             );
                         }
@@ -6476,12 +6462,13 @@ impl DemuxRuntime {
                 Ok(RecordDvrMirrorWriteOutcome::Overflow) => {
                     for (filter_id, permit) in admitted {
                         if let Err(error) = permit.commit() {
-                            self.quarantine_filter_runtime(filter_id);
+                            let isolation = self.quarantine_filter_runtime(filter_id);
                             diagnostics.push(
                                 PipelineDiagnostic::filter_queue_payload_delivery_failure(
                                     pid,
                                     filter_id,
-                                    DemuxRuntimeError::queue_runtime_error(filter_id, error),
+                                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                                        .with_isolation_result(isolation),
                                 ),
                             );
                         }
@@ -6493,17 +6480,21 @@ impl DemuxRuntime {
                 Err(error) => {
                     for (filter_id, permit) in admitted {
                         if let Err(error) = permit.commit() {
-                            self.quarantine_filter_runtime(filter_id);
+                            let isolation = self.quarantine_filter_runtime(filter_id);
                             diagnostics.push(
                                 PipelineDiagnostic::filter_queue_payload_delivery_failure(
                                     pid,
                                     filter_id,
-                                    DemuxRuntimeError::queue_runtime_error(filter_id, error),
+                                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                                        .with_isolation_result(isolation),
                                 ),
                             );
                         }
                         diagnostics.push(PipelineDiagnostic::record_dvr_mirror_failure(
-                            pid, filter_id, dvr_id, error,
+                            pid,
+                            filter_id,
+                            dvr_id,
+                            error.clone(),
                         ));
                     }
                 }
@@ -6537,11 +6528,12 @@ impl DemuxRuntime {
                 Ok(byte_number) => byte_number,
                 Err(error) => {
                     drop(permit);
-                    self.quarantine_filter_runtime(filter_id);
+                    let isolation = self.quarantine_filter_runtime(filter_id);
                     diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
                         pid,
                         filter_id,
-                        DemuxRuntimeError::queue_runtime_error(filter_id, error),
+                        DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                            .with_isolation_result(isolation),
                     ));
                     continue;
                 }
@@ -6556,11 +6548,12 @@ impl DemuxRuntime {
             );
             let has_index = !events.is_empty();
             if let Err(error) = permit.commit_record_output(TS_PACKET_SIZE, events) {
-                self.quarantine_filter_runtime(filter_id);
+                let isolation = self.quarantine_filter_runtime(filter_id);
                 diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
                     pid,
                     filter_id,
-                    DemuxRuntimeError::queue_runtime_error(filter_id, error),
+                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                        .with_isolation_result(isolation),
                 ));
                 continue;
             }
@@ -6749,11 +6742,12 @@ impl DemuxRuntime {
                     }
                 };
                 if !uses_filter_fmq_for_payload {
-                    self.quarantine_filter_runtime(filter_id);
+                    let isolation = self.quarantine_filter_runtime(filter_id);
                     diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
                         pid,
                         filter_id,
-                        DemuxRuntimeError::queue_runtime_failure(filter_id),
+                        DemuxRuntimeError::queue_runtime_failure(filter_id)
+                            .with_isolation_result(isolation),
                     ));
                     continue;
                 }
@@ -6855,11 +6849,12 @@ impl DemuxRuntime {
                             ),
                         );
                     }
-                    self.quarantine_filter_runtime(filter_id);
+                    let isolation = self.quarantine_filter_runtime(filter_id);
                     diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
                         pid,
                         filter_id,
-                        DemuxRuntimeError::queue_runtime_error(filter_id, error),
+                        DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                            .with_isolation_result(isolation),
                     ));
                     continue;
                 }
@@ -6868,11 +6863,12 @@ impl DemuxRuntime {
                 Some(event)
             };
             let permit_committed = if let Err(error) = permit.commit() {
-                self.quarantine_filter_runtime(filter_id);
+                let isolation = self.quarantine_filter_runtime(filter_id);
                 diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
                     pid,
                     filter_id,
-                    DemuxRuntimeError::queue_runtime_error(filter_id, error),
+                    DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                        .with_isolation_result(isolation),
                 ));
                 false
             } else if let Some(event) = unqueued_event {
@@ -6888,12 +6884,13 @@ impl DemuxRuntime {
                         .get_mut(&filter_id)
                         .is_some_and(|filter| filter.commit_section_delivery(prepared));
                     if !committed {
-                        self.quarantine_filter_runtime(filter_id);
+                        let isolation = self.quarantine_filter_runtime(filter_id);
                         diagnostics.push(
                             PipelineDiagnostic::filter_queue_payload_delivery_failure(
                                 pid,
                                 filter_id,
-                                DemuxRuntimeError::queue_runtime_failure(filter_id),
+                                DemuxRuntimeError::queue_runtime_failure(filter_id)
+                                    .with_isolation_result(isolation),
                             ),
                         );
                         continue;
@@ -6955,7 +6952,7 @@ impl DemuxRuntime {
             match self.take_deferred_filter_callbacks(id) {
                 Ok(mut ready) => orders.append(&mut ready),
                 Err(error) => {
-                    self.quarantine_filter_runtime(id);
+                    let error = error.with_isolation_result(self.quarantine_filter_runtime(id));
                     diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
                         pid, id, error,
                     ));
@@ -6987,8 +6984,10 @@ impl DemuxRuntime {
             } => {
                 let Some(header) = crate::parse_section_header(bytes, 12) else {
                     let error = DemuxRuntimeError::queue_runtime_failure(*filter_id);
-                    self.quarantine_filter_runtime(*filter_id);
-                    return Err((*filter_id, error));
+                    return Err((
+                        *filter_id,
+                        error.with_isolation_result(self.quarantine_filter_runtime(*filter_id)),
+                    ));
                 };
                 (
                     *filter_id,
@@ -7039,20 +7038,20 @@ impl DemuxRuntime {
             self.discard_undelivered_filter_data_id(id, data_id)
         });
         if let Some(projection) = projection_failure {
-            self.quarantine_filter_runtime(id);
+            let isolation = self.quarantine_filter_runtime(id);
             let primary = projection.map_or_else(
                 || DemuxRuntimeError::filter_missing(id),
                 |error| DemuxRuntimeError::queue_runtime_error(id, error),
             );
             let error = if cleanup.is_err() {
-                DemuxRuntimeError {
-                    kind: DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { projection },
-                    id: Some(id),
-                }
+                DemuxRuntimeError::new(
+                    DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed { projection },
+                    Some(id),
+                )
             } else {
                 primary
             };
-            return Err((id, error));
+            return Err((id, error.with_isolation_result(isolation)));
         }
         cleanup.map_err(|error| (id, error))?;
         Ok(())
@@ -7106,7 +7105,8 @@ impl DemuxRuntime {
             match self.take_ready_filter_events_for(filter_id) {
                 Ok(mut pending) => generated_events.append(&mut pending),
                 Err(error) => {
-                    self.quarantine_filter_runtime(filter_id);
+                    let error =
+                        error.with_isolation_result(self.quarantine_filter_runtime(filter_id));
                     diagnostics.push(PipelineDiagnostic::filter_queue_payload_delivery_failure(
                         packet_pid, filter_id, error,
                     ));
@@ -7316,7 +7316,7 @@ mod record_output_boundary_tests {
                                             filter_id,
                                             error,
                                             ..
-                                        } if *filter_id == failing_filter => Some(*error),
+                                        } if *filter_id == failing_filter => Some(error.clone()),
                                         _ => None,
                                     });
                             (report.take_callback_orders(), error)
@@ -7516,7 +7516,7 @@ mod record_output_boundary_tests {
             .unwrap();
         let gate = demux.filter_producer_gates.get(&74).unwrap().clone();
         let permit = gate.begin_producer().unwrap();
-        demux.quarantine_filter_runtime(74);
+        demux.quarantine_filter_runtime(74).unwrap();
         assert_eq!(
             demux.filter(74).unwrap().state(),
             FilterRuntimeState::Failed
@@ -7892,7 +7892,7 @@ mod undelivered_av_tests {
                     let peer = queue_av_cleanup_batch(&mut demux, 20, deferred, None);
                     let error = DemuxRuntimeError::av_backing_failure(19);
                     let expected = if missing.is_some() {
-                        Err(error)
+                        Err(error.clone())
                     } else {
                         Ok(())
                     };
@@ -8050,6 +8050,7 @@ mod undelivered_av_tests {
                                     Some(FilterRuntimeOperationOutcome::Isolated {
                                         failed_step:
                                             FilterRuntimeOperationStep::PendingEventDiscard,
+                                        cleanup_error: None,
                                     })
                                 );
                             }

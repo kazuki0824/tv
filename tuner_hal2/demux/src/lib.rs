@@ -2824,7 +2824,7 @@ mod tests {
                         }
                     );
                     if newly_quarantined {
-                        let error = *result.unwrap_err().error();
+                        let error = result.unwrap_err().error().clone();
                         assert_eq!(
                             error.kind,
                             DemuxRuntimeErrorKind::InvalidState,
@@ -2839,7 +2839,7 @@ mod tests {
                         );
                     } else if expected_error.is_none() {
                         // 成功した関係変更の確定済みFilter境界は従来どおり戻せない。
-                        let error = *result.unwrap_err().error();
+                        let error = result.unwrap_err().error().clone();
                         assert_eq!(error.kind, DemuxRuntimeErrorKind::InvalidState);
                         assert_eq!(error.id, Some(FILTER_ID));
                         assert_eq!(demux.dvr_snapshot(DVR_ID).unwrap(), live_dvr);
@@ -2958,7 +2958,7 @@ mod tests {
                     remains_attached
                 );
                 if quarantined || remains_attached {
-                    let error = *result.unwrap_err().error();
+                    let error = result.unwrap_err().error().clone();
                     assert_eq!(error.kind, DemuxRuntimeErrorKind::InvalidState);
                     assert_eq!(error.id, Some(DVR_ID));
                     assert_eq!(demux.dvr_snapshot(DVR_ID).unwrap(), live);
@@ -13124,7 +13124,7 @@ mod tests {
                     demux.stop_filter_runtime(74).unwrap();
                     demux.set_filter_source_non_null(74, 83).1.unwrap();
                     demux.start_filter_runtime(74).unwrap();
-                    demux.quarantine_filter_runtime(73);
+                    demux.quarantine_filter_runtime(73).unwrap();
                     assert_eq!(
                         demux.filter(73).unwrap().state(),
                         FilterRuntimeState::Failed
@@ -14680,6 +14680,68 @@ mod tests {
     }
 
     #[test]
+    fn flush_reports_actual_isolation_failure_at_downstream_filter() {
+        for fault in 0..3 {
+            let mut demux = DemuxRuntime::new(1, 1);
+            let (source, sink) = (74, 75);
+            start_wildcard_pes_filter_for_test(&mut demux, sink, 0x100);
+            connect_raw_source_for_stop_test(&mut demux, source, sink, 0x100);
+            demux.stop_filter_runtime(sink).unwrap();
+            demux.stop_filter_runtime(source).unwrap();
+            if fault != 0 {
+                demux.close_filter_producer_gate_for_test(source);
+            }
+            if fault == 2 {
+                demux.poison_filter_producer_gate_for_test(sink);
+            }
+            let (report, result) =
+                demux.execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(source));
+            if fault == 0 {
+                assert_eq!(result, Ok(()));
+                assert_eq!(
+                    report.outcome(),
+                    Some(FilterRuntimeOperationOutcome::Committed)
+                );
+                assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.primary_error(),
+                DemuxRuntimeError::queue_runtime_failure(source)
+            );
+            let Some(FilterRuntimeOperationOutcome::Isolated {
+                failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
+                cleanup_error,
+            }) = report.outcome()
+            else {
+                panic!("実際の隔離結果を報告すること")
+            };
+            assert_eq!(cleanup_error.as_ref(), error.isolation_error());
+            if fault == 1 {
+                assert_eq!(cleanup_error, None);
+                assert_eq!(demux.state(), DemuxRuntimeState::Open);
+            } else {
+                let cleanup = cleanup_error.unwrap();
+                assert_eq!(cleanup.id, Some(sink));
+                assert!(matches!(
+                    cleanup.kind,
+                    DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                ));
+                assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                assert_eq!(
+                    demux.filter_snapshot(sink).unwrap().state,
+                    FilterRuntimeState::Failed
+                );
+            }
+            assert_eq!(
+                demux.filter_snapshot(source).unwrap().state,
+                FilterRuntimeState::Failed
+            );
+        }
+    }
+
+    #[test]
     fn same_settings_reconfigure_reports_only_actual_quarantine_cleanup_failure() {
         let config = FilterConfig {
             open_type: FilterOpenType::TsRaw,
@@ -15972,38 +16034,58 @@ mod tests {
 
     #[test]
     fn filter_configure_txn_does_not_rollback_generation_overflow() {
-        let mut demux = DemuxRuntime::new(1, 1);
-        demux
-            .register_filter(DemuxRuntime::open_filter_runtime(
-                32,
-                u64::MAX,
+        for poisoned in [false, true] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            demux
+                .register_filter(DemuxRuntime::open_filter_runtime(
+                    32,
+                    u64::MAX,
+                    PipelineOpenKind::Raw,
+                    None,
+                ))
+                .unwrap();
+            if poisoned {
+                demux.poison_filter_producer_gate_for_test(32);
+            }
+            let (txn, result) = FilterConfigureTxn::new(32).configure(
+                &mut demux,
                 PipelineOpenKind::Raw,
-                None,
-            ))
-            .unwrap();
-        let (txn, result) = FilterConfigureTxn::new(32).configure(
-            &mut demux,
-            PipelineOpenKind::Raw,
-            FilterPipelineConfig {
-                tpid: Some(100),
-                raw: false,
-                record_index: None,
-            },
-        );
-        assert!(result.is_err());
-        assert_eq!(
-            txn.outcome(),
-            Some(FilterConfigureOutcome::Quarantined {
+                FilterPipelineConfig {
+                    tpid: Some(100),
+                    raw: false,
+                    record_index: None,
+                },
+            );
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.primary_error(),
+                DemuxRuntimeError::generation_exhausted(Some(32))
+            );
+            let Some(FilterConfigureOutcome::Quarantined {
                 failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
-                rollback_step: FilterConfigureStep::RollbackSoftDemuxConfig,
-                rollback_error: DemuxRuntimeErrorKind::GenerationExhausted,
-            })
-        );
-        assert_eq!(
-            demux.filter(32).unwrap().state(),
-            FilterRuntimeState::Failed
-        );
-        assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                cleanup_error,
+            }) = txn.outcome()
+            else {
+                panic!("実際の隔離結果を報告すること");
+            };
+            assert_eq!(cleanup_error.as_ref(), error.isolation_error());
+            if poisoned {
+                let cleanup = cleanup_error.unwrap();
+                assert_eq!(cleanup.id, Some(32));
+                assert!(matches!(
+                    cleanup.kind,
+                    DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                ));
+                assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+            } else {
+                assert_eq!(cleanup_error, None);
+                assert_eq!(demux.state(), DemuxRuntimeState::Open);
+            }
+            assert_eq!(
+                demux.filter(32).unwrap().state(),
+                FilterRuntimeState::Failed
+            );
+        }
     }
 
     #[test]
