@@ -1459,14 +1459,14 @@ mod terminal_tests {
                 satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
             })
             .unwrap();
-        runtime
-            .frontend_txn()
-            .install_frontend_live_reader_descriptor_for_generation(
-                1,
-                FrontendWorkerKind::Tune,
-                generation,
-            )
-            .unwrap();
+        crate::tests::commit_frontend_worker_fixture(
+            &mut runtime,
+            1,
+            generation,
+            FrontendWorkerKind::Tune,
+            crate::tests::isdbt_request(473_142_857),
+        )
+        .unwrap();
         runtime
     }
 

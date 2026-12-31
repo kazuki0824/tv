@@ -4622,14 +4622,14 @@ mod backend_submit_terminal_policy_tests {
                 }]),
                 ServiceBootOutcome::Ready,
             );
-            service
-                .frontend_txn()
-                .install_frontend_live_reader_descriptor_for_generation(
-                    frontend_id,
-                    FrontendWorkerKind::Tune,
-                    1,
-                )
-                .unwrap();
+            crate::tests::commit_frontend_worker_fixture(
+                &mut service,
+                frontend_id,
+                1,
+                FrontendWorkerKind::Tune,
+                crate::tests::isdbt_request(473_142_857),
+            )
+            .unwrap();
             service
                 .frontend_txn()
                 .fence_frontend_worker_replacement_generation(frontend_id, 2)

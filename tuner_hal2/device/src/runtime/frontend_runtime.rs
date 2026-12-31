@@ -9,7 +9,7 @@ use super::tune_txn::{BackendTuneRollbackFailure, BackendTuneStep};
 use super::{
     FrontendLivePumpProgress, FrontendLivePumpProgressSnapshot, FrontendLivePumpReport,
     FrontendLiveReaderDescriptor, FrontendScanPhase, FrontendScanSession,
-    FrontendWorkerCancelReason, FrontendWorkerKind,
+    FrontendWorkerCancelReason,
 };
 
 const FRONTEND_RUNTIME_DIAGNOSTIC_CAPACITY: usize = 64;
@@ -202,7 +202,6 @@ pub struct FrontendRuntimeSnapshot {
     pub scan_session: Option<FrontendScanSession>,
     pub last_error: Option<HalError>,
     pub active_tune_request: Option<FrontendTuneRequest>,
-    pub tune_request_sequence: u64,
     pub signal_state: FrontendSignalState,
     pub stream_id_list: Option<Vec<i32>>,
     pub tune_lock_qualified: bool,
@@ -233,7 +232,6 @@ pub struct FrontendRuntime {
     scan_session: Option<FrontendScanSession>,
     last_error: Option<HalError>,
     active_tune_request: Option<FrontendTuneRequest>,
-    tune_request_sequence: u64,
     signal_state: FrontendSignalState,
     stream_id_list: Option<Vec<i32>>,
     tune_lock_qualified: bool,
@@ -265,7 +263,6 @@ impl FrontendRuntime {
             scan_session: None,
             last_error: None,
             active_tune_request: None,
-            tune_request_sequence: 0,
             signal_state: FrontendSignalState::Unknown,
             stream_id_list: None,
             tune_lock_qualified: false,
@@ -405,7 +402,6 @@ impl FrontendRuntime {
             scan_session: self.scan_session.clone(),
             last_error: self.last_error.clone(),
             active_tune_request: self.active_tune_request.clone(),
-            tune_request_sequence: self.tune_request_sequence,
             signal_state: self.signal_state,
             stream_id_list: self.stream_id_list.clone(),
             tune_lock_qualified: self.tune_lock_qualified,
@@ -456,21 +452,6 @@ impl FrontendRuntime {
             ));
         }
         self.stream_id_list = Some(stream_ids);
-        Ok(())
-    }
-
-    pub fn install_live_reader_for_worker_generation(
-        &mut self,
-        generation: u64,
-        reader: FrontendLiveReaderDescriptor,
-        kind: FrontendWorkerKind,
-    ) -> Result<(), HalError> {
-        self.commit_generation(generation)?;
-        self.set_live_reader_descriptor(reader);
-        match kind {
-            FrontendWorkerKind::Tune => self.mark_tuning(generation),
-            FrontendWorkerKind::Scan => self.mark_scanning(generation),
-        }
         Ok(())
     }
 
@@ -808,57 +789,6 @@ impl FrontendRuntime {
         Ok(())
     }
 
-    pub fn commit_active_tune_request(
-        &mut self,
-        generation: u64,
-        request: FrontendTuneRequest,
-    ) -> Result<(), HalError> {
-        if generation != self.generation {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "active tune request generation must match frontend runtime generation",
-            ));
-        }
-        let next_sequence = self.tune_request_sequence.checked_add(1).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend tune request sequence exhausted",
-            )
-        })?;
-        self.active_tune_request = Some(request);
-        self.tune_request_sequence = next_sequence;
-        Ok(())
-    }
-
-    pub fn commit_stable_tune_reentry(
-        &mut self,
-        generation: u64,
-        request: &FrontendTuneRequest,
-    ) -> Result<u64, HalError> {
-        if !matches!(
-            self.state,
-            FrontendRuntimeState::Tuning {
-                generation: current
-            } if current == generation
-        ) || self.signal_state != FrontendSignalState::Locked
-            || !self.tune_lock_qualified
-            || self.active_tune_request.as_ref() != Some(request)
-        {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "stable tune re-entry snapshot changed before sequence commit",
-            ));
-        }
-        let next_sequence = self.tune_request_sequence.checked_add(1).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend tune request sequence exhausted",
-            )
-        })?;
-        self.tune_request_sequence = next_sequence;
-        Ok(next_sequence)
-    }
-
     fn scan_session_for_current_operation(
         &mut self,
         generation: u64,
@@ -1049,41 +979,6 @@ impl FrontendRuntime {
         Ok(())
     }
 
-    pub fn mark_tune_submit_rejected_after_boundary(
-        &mut self,
-        generation: u64,
-        error: HalError,
-    ) -> Result<(), HalError> {
-        if !self.should_accept_terminal_event(generation) {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "stale tune submission failure generation cannot be recorded",
-            ));
-        }
-        if !matches!(
-            self.state,
-            FrontendRuntimeState::Tuning {
-                generation: current
-            } if current == generation
-        ) {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "tune submission failure requires the active tune generation",
-            ));
-        }
-        self.record_terminal_event(FrontendTerminalEvent {
-            generation,
-            kind: FrontendTerminalEventKind::TuneFailed,
-            reason: FrontendTerminalEventReason::BackendFailure,
-        });
-        self.live_reader_descriptor = None;
-        self.active_tune_request = None;
-        self.set_signal_state(FrontendSignalState::Unknown);
-        self.last_error = Some(error);
-        self.state = FrontendRuntimeState::Idle;
-        Ok(())
-    }
-
     pub fn mark_tune_no_signal(&mut self, generation: u64) -> Result<(), HalError> {
         if !self.should_accept_terminal_event(generation) {
             return Err(HalError::internal(
@@ -1145,36 +1040,6 @@ impl FrontendRuntime {
         self.last_error.as_ref()
     }
 
-    pub fn record_scan_cancelled(
-        &mut self,
-        generation: u64,
-        reason: FrontendWorkerCancelReason,
-    ) -> Result<(), HalError> {
-        if !self.should_accept_terminal_event(generation) {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "stale scan cancellation generation cannot be recorded",
-            ));
-        }
-        if !matches!(
-            self.state,
-            FrontendRuntimeState::Scanning {
-                generation: current
-            } if current == generation
-        ) {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "scan cancellation can only be recorded for the active scan generation",
-            ));
-        }
-        self.record_terminal_event(FrontendTerminalEvent {
-            generation,
-            kind: FrontendTerminalEventKind::ScanCancelled,
-            reason: reason.into(),
-        });
-        Ok(())
-    }
-
     #[cfg(test)]
     fn next_generation(&mut self) -> Result<u64, HalError> {
         let next = self.checked_next_generation()?;
@@ -1215,9 +1080,6 @@ impl FrontendRuntime {
         self.discard_scan_operation();
         self.state = FrontendRuntimeState::Closing;
     }
-    pub(crate) fn set_live_reader_descriptor(&mut self, reader: FrontendLiveReaderDescriptor) {
-        self.live_reader_descriptor = Some(reader);
-    }
     pub(crate) fn clear_live_reader_descriptor(&mut self) {
         self.live_reader_descriptor = None;
     }
@@ -1232,7 +1094,7 @@ impl FrontendRuntime {
 mod tests {
     use super::*;
     use crate::runtime::FrontendLiveReaderDescriptor;
-    use crate::{FrontendScanPhase, FrontendScanTerminalReason};
+    use crate::{FrontendScanPhase, FrontendScanTerminalReason, FrontendWorkerKind};
     use maleicacid_tuner_hal2_common::FrontendDevicePath;
 
     fn test_runtime(frontend_id: i32, backend: FrontendBackendKind) -> FrontendRuntime {
@@ -1246,12 +1108,15 @@ mod tests {
     fn runtime_owns_backend_kind_generation_and_reader() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
         assert_eq!(runtime.backend_kind(), FrontendBackendKind::Px4CharDevice);
-        let generation = runtime.next_generation().unwrap();
-        runtime.mark_tuning(generation);
-        runtime.set_live_reader_descriptor(FrontendLiveReaderDescriptor::px4_from_control_fd(
-            7,
-            FrontendDevicePath::new("/dev/px4video0"),
-        ));
+        let generation = runtime.checked_next_generation().unwrap();
+        runtime.fence_for_worker_replacement(generation).unwrap();
+        runtime
+            .commit_tune_after_fence(
+                generation,
+                scan_notification_test_reader(),
+                test_tune_request(),
+            )
+            .unwrap();
         assert_eq!(runtime.state(), FrontendRuntimeState::Tuning { generation });
         assert!(runtime.live_reader_descriptor().is_some());
     }
@@ -1753,28 +1618,27 @@ mod tests {
                     true,
                 ),
         };
-        runtime.commit_generation(1).unwrap();
-        runtime.mark_tuning(1);
+        runtime.fence_for_worker_replacement(1).unwrap();
         runtime
-            .commit_active_tune_request(1, request.clone())
+            .commit_tune_after_fence(1, scan_notification_test_reader(), request.clone())
             .unwrap();
         runtime
             .record_signal_state(1, FrontendSignalState::Locked)
             .unwrap();
         assert!(!runtime.snapshot().tune_lock_qualified);
-        assert!(runtime.commit_stable_tune_reentry(1, &request).is_err());
 
         runtime.record_tune_lock_qualified(1).unwrap();
         assert!(runtime.snapshot().tune_lock_qualified);
-        assert_eq!(runtime.commit_stable_tune_reentry(1, &request), Ok(2));
 
         runtime
             .record_signal_state(1, FrontendSignalState::NoSignal)
             .unwrap();
         assert!(!runtime.snapshot().tune_lock_qualified);
 
-        runtime.commit_generation(2).unwrap();
-        runtime.mark_tuning(2);
+        runtime.fence_for_worker_replacement(2).unwrap();
+        runtime
+            .commit_tune_after_fence(2, scan_notification_test_reader(), request)
+            .unwrap();
         runtime
             .record_signal_state(2, FrontendSignalState::Locked)
             .unwrap();
@@ -1784,11 +1648,9 @@ mod tests {
 
     #[test]
     fn active_scan_cancel_records_terminal_diagnostic() {
-        let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
-        runtime.commit_generation(1).unwrap();
-        runtime.mark_scanning(1);
+        let (mut runtime, _, _) = scan_notification_test_runtime(true, 1);
         runtime
-            .record_scan_cancelled(1, FrontendWorkerCancelReason::StopRequested)
+            .cancel_scan_session(1, FrontendWorkerCancelReason::StopRequested)
             .unwrap();
         assert_eq!(
             runtime.last_terminal_event(),
@@ -1802,14 +1664,16 @@ mod tests {
 
     #[test]
     fn stale_scan_cancel_is_rejected() {
-        let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
-        runtime.commit_generation(1).unwrap();
-        runtime.mark_scanning(1);
-        runtime.commit_generation(2).unwrap();
-        runtime.mark_scanning(2);
+        let (mut runtime, scan_request, candidates) = scan_notification_test_runtime(true, 1);
+        runtime.fence_for_worker_replacement(2).unwrap();
+        runtime
+            .commit_scan_after_fence(2, scan_notification_test_reader(), scan_request, candidates)
+            .unwrap();
+        let before = runtime.snapshot();
         assert!(runtime
-            .record_scan_cancelled(1, FrontendWorkerCancelReason::StopRequested)
+            .cancel_scan_session(1, FrontendWorkerCancelReason::StopRequested)
             .is_err());
+        assert_eq!(runtime.snapshot(), before);
     }
 
     #[test]
@@ -2025,7 +1889,7 @@ mod tests {
                             .is_err());
                             assert_eq!(runtime.snapshot(), before);
                             // 不正な状態の防御を独立に確認する試験内の注入。
-                            runtime.set_live_reader_descriptor(reader);
+                            runtime.live_reader_descriptor = Some(reader);
                             match kind {
                                 FrontendWorkerKind::Tune => runtime.mark_tuning(generation),
                                 FrontendWorkerKind::Scan => runtime.mark_scanning(generation),
@@ -2182,26 +2046,24 @@ mod tests {
                     7,
                     FrontendDevicePath::new("/dev/px4video0"),
                 );
-                if fenced_install {
-                    runtime.fence_for_worker_replacement(2).unwrap();
-                    runtime
-                        .commit_tune_after_fence(2, reader, request.clone())
-                        .unwrap();
-                } else {
-                    runtime
-                        .install_live_reader_for_worker_generation(
-                            2,
-                            reader,
-                            FrontendWorkerKind::Tune,
-                        )
-                        .unwrap();
+                if !fenced_install {
+                    let before = runtime.snapshot();
+                    assert!(runtime
+                        .commit_tune_after_fence(2, reader.clone(), request.clone())
+                        .is_err());
+                    assert_eq!(runtime.snapshot(), before);
                 }
+                runtime.fence_for_worker_replacement(2).unwrap();
+                runtime
+                    .commit_tune_after_fence(2, reader, request.clone())
+                    .unwrap();
                 match end {
                     TuneEnd::NoSignal => runtime.mark_tune_no_signal(2).unwrap(),
                     TuneEnd::SubmitRejected => runtime
-                        .mark_tune_submit_rejected_after_boundary(
+                        .record_backend_activation_failure_after_commit(
                             2,
                             HalError::Unsupported("tune submission failure"),
+                            true,
                         )
                         .unwrap(),
                     TuneEnd::Stop => runtime.clear_live_reader_and_mark_idle(),
@@ -2222,15 +2084,8 @@ mod tests {
         }
     }
 
-    fn scan_notification_test_runtime(
-        with_reader: bool,
-        count: usize,
-    ) -> (
-        FrontendRuntime,
-        FrontendScanRequest,
-        Vec<FrontendTuneRequest>,
-    ) {
-        let request = FrontendTuneRequest {
+    fn test_tune_request() -> FrontendTuneRequest {
+        FrontendTuneRequest {
             system: maleicacid_tuner_hal2_common::FrontendSystem::IsdbT,
             frequency: 473_142_857,
             end_frequency: None,
@@ -2241,7 +2096,18 @@ mod tests {
             isdbt_layer_settings: Vec::new(),
             partial_reception:
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
-        };
+        }
+    }
+
+    fn scan_notification_test_runtime(
+        with_reader: bool,
+        count: usize,
+    ) -> (
+        FrontendRuntime,
+        FrontendScanRequest,
+        Vec<FrontendTuneRequest>,
+    ) {
+        let request = test_tune_request();
         let scan_request = (
             maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
             request.clone(),
@@ -2684,9 +2550,6 @@ mod tests {
                         assert_scan_notifications_rejected(&mut runtime, 1);
                         let before = runtime.snapshot();
                         assert!(runtime
-                            .record_scan_cancelled(1, FrontendWorkerCancelReason::StopRequested)
-                            .is_err());
-                        assert!(runtime
                             .record_signal_state(1, FrontendSignalState::Locked)
                             .is_err());
                         assert_eq!(runtime.snapshot(), before);
@@ -2827,9 +2690,10 @@ mod tests {
                             runtime.mark_tune_no_signal(1).unwrap();
                         } else {
                             runtime
-                                .mark_tune_submit_rejected_after_boundary(
+                                .record_backend_activation_failure_after_commit(
                                     1,
                                     HalError::Unsupported("submit"),
+                                    true,
                                 )
                                 .unwrap();
                         }

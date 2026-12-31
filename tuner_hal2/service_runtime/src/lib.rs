@@ -551,7 +551,9 @@ mod tests {
         }
     }
 
-    fn isdbt_request(frequency: u64) -> maleicacid_tuner_hal2_common::FrontendTuneRequest {
+    pub(crate) fn isdbt_request(
+        frequency: u64,
+    ) -> maleicacid_tuner_hal2_common::FrontendTuneRequest {
         maleicacid_tuner_hal2_common::FrontendTuneRequest {
             system: FrontendSystem::IsdbT,
             frequency,
@@ -563,6 +565,32 @@ mod tests {
             isdbt_layer_settings: Vec::new(),
             partial_reception:
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
+        }
+    }
+
+    pub(crate) fn commit_frontend_worker_fixture(
+        service: &mut TunerServiceRuntime,
+        frontend_id: i32,
+        generation: u64,
+        kind: maleicacid_tuner_hal2_device::FrontendWorkerKind,
+        request: maleicacid_tuner_hal2_common::FrontendTuneRequest,
+    ) -> Result<(), HalError> {
+        let mut txn = service.frontend_txn();
+        txn.fence_frontend_worker_replacement_generation(frontend_id, generation)?;
+        match kind {
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune => {
+                txn.commit_frontend_tune_after_fence(frontend_id, generation, request)
+            }
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan => txn
+                .commit_frontend_scan_after_fence(
+                    frontend_id,
+                    generation,
+                    (
+                        maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                        request.clone(),
+                    ),
+                    vec![request],
+                ),
         }
     }
 
@@ -687,18 +715,14 @@ mod tests {
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
             )
             .unwrap();
-        runtime
-            .frontend_txn()
-            .install_frontend_live_reader_descriptor_for_generation(
-                2_000_001,
-                maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
-                generation,
-            )
-            .unwrap();
-        runtime
-            .frontend_txn()
-            .commit_frontend_active_tune_request(2_000_001, generation, accepted.clone())
-            .unwrap();
+        commit_frontend_worker_fixture(
+            &mut runtime,
+            2_000_001,
+            generation,
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
+            accepted.clone(),
+        )
+        .unwrap();
         let before = runtime
             .registry()
             .frontend_runtime(FrontendRuntimeId(2_000_001))
@@ -906,14 +930,14 @@ mod tests {
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
             )
             .unwrap();
-        runtime
-            .frontend_txn()
-            .install_frontend_live_reader_descriptor_for_generation(
-                1_000_000,
-                maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
-                generation,
-            )
-            .unwrap();
+        commit_frontend_worker_fixture(
+            &mut runtime,
+            1_000_000,
+            generation,
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
+            isdbt_request(473_142_857),
+        )
+        .unwrap();
         start_frontend_worker_fixture(
             &mut runtime,
             1_000_000,
@@ -991,31 +1015,14 @@ mod tests {
                         .frontend_txn()
                         .prepare_frontend_worker_generation(1_000_000, kind)
                         .unwrap();
-                    if kind == FrontendWorkerKind::Scan {
-                        guard
-                            .frontend_txn()
-                            .fence_frontend_worker_replacement_generation(1_000_000, generation)
-                            .unwrap();
-                        guard
-                            .frontend_txn()
-                            .commit_frontend_scan_after_fence(
-                                1_000_000,
-                                generation,
-                                (
-                                    maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
-                                    isdbt_request(473_142_857),
-                                ),
-                                vec![isdbt_request(473_142_857)],
-                            )
-                            .unwrap();
-                    } else {
-                        guard
-                            .frontend_txn()
-                            .install_frontend_live_reader_descriptor_for_generation(
-                                1_000_000, kind, generation,
-                            )
-                            .unwrap();
-                    }
+                    commit_frontend_worker_fixture(
+                        &mut guard,
+                        1_000_000,
+                        generation,
+                        kind,
+                        isdbt_request(473_142_857),
+                    )
+                    .unwrap();
                     start_frontend_worker_terminal_fixture(
                         &mut guard,
                         1_000_000,
@@ -1172,31 +1179,14 @@ mod tests {
                             .frontend_txn()
                             .prepare_frontend_worker_generation(ID, kind)
                             .unwrap();
-                        if kind == FrontendWorkerKind::Scan {
-                            guard
-                                .frontend_txn()
-                                .fence_frontend_worker_replacement_generation(ID, generation)
-                                .unwrap();
-                            guard
-                                .frontend_txn()
-                                .commit_frontend_scan_after_fence(
-                                    ID,
-                                    generation,
-                                    (
-                                        maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
-                                        isdbt_request(473_142_857),
-                                    ),
-                                    vec![isdbt_request(473_142_857)],
-                                )
-                                .unwrap();
-                        } else {
-                            guard
-                                .frontend_txn()
-                                .install_frontend_live_reader_descriptor_for_generation(
-                                    ID, kind, generation,
-                                )
-                                .unwrap();
-                        }
+                        commit_frontend_worker_fixture(
+                            &mut guard,
+                            ID,
+                            generation,
+                            kind,
+                            isdbt_request(473_142_857),
+                        )
+                        .unwrap();
                         start_frontend_worker_terminal_fixture(
                             &mut guard,
                             ID,
@@ -1316,18 +1306,14 @@ mod tests {
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
             )
             .unwrap();
-        runtime
-            .frontend_txn()
-            .install_frontend_live_reader_descriptor_for_generation(
-                1_000_000,
-                maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
-                generation,
-            )
-            .unwrap();
-        runtime
-            .frontend_txn()
-            .commit_frontend_active_tune_request(1_000_000, generation, request.clone())
-            .unwrap();
+        commit_frontend_worker_fixture(
+            &mut runtime,
+            1_000_000,
+            generation,
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
+            request.clone(),
+        )
+        .unwrap();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         start_frontend_worker_fixture(&mut runtime,
                 1_000_000,
@@ -1409,14 +1395,14 @@ mod tests {
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
             )
             .unwrap();
-        runtime
-            .frontend_txn()
-            .install_frontend_live_reader_descriptor_for_generation(
-                1_000_000,
-                maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
-                generation,
-            )
-            .unwrap();
+        commit_frontend_worker_fixture(
+            &mut runtime,
+            1_000_000,
+            generation,
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
+            isdbt_request(473_142_857),
+        )
+        .unwrap();
         let frontend = runtime
             .registry()
             .frontend_runtime(FrontendRuntimeId(1_000_000))
@@ -1444,7 +1430,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_cancel_records_terminal_event_before_idle() {
+    fn scan_cancel_records_terminal_event_and_idles() {
         let mut runtime = TunerServiceRuntime::new();
         runtime.boot_from_probe_results([available(
             1_000_000,
@@ -1461,19 +1447,18 @@ mod tests {
                 maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
             )
             .unwrap();
+        commit_frontend_worker_fixture(
+            &mut runtime,
+            1_000_000,
+            generation,
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
+            isdbt_request(473_142_857),
+        )
+        .unwrap();
         runtime
             .frontend_txn()
-            .install_frontend_live_reader_descriptor_for_generation(
+            .cancel_frontend_scan_session(
                 1_000_000,
-                maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
-                generation,
-            )
-            .unwrap();
-        runtime
-            .registry_mut_for_test()
-            .frontend_runtime_mut(FrontendRuntimeId(1_000_000))
-            .unwrap()
-            .record_scan_cancelled(
                 generation,
                 maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::StopRequested,
             )
@@ -1490,10 +1475,6 @@ mod tests {
             maleicacid_tuner_hal2_device::FrontendTerminalEventKind::ScanCancelled,
         );
 
-        runtime
-            .frontend_txn()
-            .clear_frontend_live_reader_descriptor_and_idle(1_000_000)
-            .unwrap();
         let frontend = runtime
             .registry()
             .frontend_runtime(FrontendRuntimeId(1_000_000))
@@ -1501,6 +1482,11 @@ mod tests {
         assert_eq!(
             frontend.snapshot().state,
             maleicacid_tuner_hal2_device::FrontendRuntimeState::Idle
+        );
+        assert!(frontend.live_reader_descriptor().is_none());
+        assert_eq!(
+            frontend.active_scan_session().unwrap().phase(),
+            maleicacid_tuner_hal2_device::FrontendScanPhase::Cancelled,
         );
     }
 
@@ -1528,14 +1514,14 @@ mod tests {
                     maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
                 )
                 .unwrap();
-            guard
-                .frontend_txn()
-                .install_frontend_live_reader_descriptor_for_generation(
-                    1_000_000,
-                    maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
-                    tune_generation,
-                )
-                .unwrap();
+            commit_frontend_worker_fixture(
+                &mut guard,
+                1_000_000,
+                tune_generation,
+                maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
+                isdbt_request(473_142_857),
+            )
+            .unwrap();
             let tune_tx = reason_tx.clone();
             start_frontend_worker_fixture(
                 &mut guard,
@@ -1678,14 +1664,14 @@ mod tests {
                     maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
                 )
                 .unwrap();
-            guard
-                .frontend_txn()
-                .install_frontend_live_reader_descriptor_for_generation(
-                    1_000_000,
-                    maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
-                    generation,
-                )
-                .unwrap();
+            commit_frontend_worker_fixture(
+                &mut guard,
+                1_000_000,
+                generation,
+                maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
+                isdbt_request(473_142_857),
+            )
+            .unwrap();
             start_frontend_worker_fixture(
                 &mut guard,
                 1_000_000,
@@ -1808,9 +1794,13 @@ mod tests {
                 .frontend_txn()
                 .prepare_frontend_worker_generation(ID, kind)
                 .unwrap();
-            let result = runtime
-                .frontend_txn()
-                .install_frontend_live_reader_descriptor_for_generation(ID, kind, generation);
+            let result = commit_frontend_worker_fixture(
+                &mut runtime,
+                ID,
+                generation,
+                kind,
+                isdbt_request(473_142_857),
+            );
             result.unwrap();
             let reader = runtime
                 .registry()
@@ -2282,11 +2272,16 @@ mod tests {
                                     .frontend_txn()
                                     .prepare_frontend_worker_generation(second_id, kind)
                                     .unwrap();
-                                service
-                                    .frontend_txn()
-                                    .install_frontend_live_reader_descriptor_for_generation(
-                                        second_id, kind, generation,
-                                    )
+                                commit_frontend_worker_fixture(&mut service, second_id, generation, kind, if system == FrontendSystem::IsdbS {
+                    maleicacid_tuner_hal2_common::FrontendTuneRequest {
+                        system, frequency: 1_049_480_000, end_frequency: None,
+                        stream_id: Some(0x4010),
+                        stream_id_kind: Some(maleicacid_tuner_hal2_common::FrontendStreamIdKind::AbsoluteStreamId),
+                        bandwidth_hz: None, symbol_rate: Some(28_860_000),
+                        isdbt_layer_settings: Vec::new(),
+                        partial_reception: maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                    }
+                } else { isdbt_request(473_142_857) })
                                     .unwrap();
                                 let reader = service
                                     .registry()
@@ -5024,10 +5019,14 @@ mod tests {
             .frontend_txn()
             .prepare_frontend_worker_generation(frontend_id, kind)
             .unwrap();
-        runtime
-            .frontend_txn()
-            .install_frontend_live_reader_descriptor_for_generation(frontend_id, kind, generation)
-            .unwrap();
+        commit_frontend_worker_fixture(
+            &mut runtime,
+            frontend_id,
+            generation,
+            kind,
+            isdbt_request(473_142_857),
+        )
+        .unwrap();
         let descriptor = runtime
             .query()
             .frontend_live_reader_descriptor_for_live_pump(frontend_id)

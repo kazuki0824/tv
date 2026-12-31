@@ -440,26 +440,6 @@ impl<'a> FrontendTxn<'a> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn commit_frontend_active_tune_request(
-        &mut self,
-        frontend_id: i32,
-        generation: u64,
-        request: FrontendTuneRequest,
-    ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.commit_active_tune_request(generation, request)
-    }
-
     pub(crate) fn record_frontend_signal_state(
         &mut self,
         frontend_id: i32,
@@ -599,38 +579,6 @@ impl<'a> FrontendTxn<'a> {
                 )
             })?
             .checked_next_generation()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn install_frontend_live_reader_descriptor_for_generation(
-        &mut self,
-        frontend_id: i32,
-        kind: FrontendWorkerKind,
-        generation: u64,
-    ) -> Result<(), HalError> {
-        let entry = self
-            .runtime
-            .registry
-            .frontend(crate::registry::FrontendRuntimeId(frontend_id))
-            .cloned()
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend registry entry is missing for advertised frontend",
-                )
-            })?;
-        let reader = live_reader_descriptor_for_frontend_entry(&entry)?;
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.install_live_reader_for_worker_generation(generation, reader, kind)
     }
 
     pub(crate) fn fence_frontend_worker_replacement_generation(
