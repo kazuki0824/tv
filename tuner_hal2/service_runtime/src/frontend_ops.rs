@@ -1447,12 +1447,13 @@ mod terminal_tests {
                 satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
             })
             .unwrap();
-        let mut snapshot = runtime.query().frontend_runtime_snapshot(1).unwrap();
-        snapshot.generation = generation;
-        snapshot.state = FrontendRuntimeState::Tuning { generation };
         runtime
             .frontend_txn()
-            .restore_frontend_runtime_snapshot(1, snapshot)
+            .install_frontend_live_reader_descriptor_for_generation(
+                1,
+                FrontendWorkerKind::Tune,
+                generation,
+            )
             .unwrap();
         runtime
     }

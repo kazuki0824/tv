@@ -1139,8 +1139,6 @@ fn wait_for_replacement_on_reaper(
 
 #[cfg(test)]
 type DemuxRollbackTokenList = Vec<(crate::registry::DemuxRuntimeId, DemuxRuntimeRollbackToken)>;
-#[cfg(test)]
-type SharedDemuxRollbackTokenList = Arc<Mutex<Option<DemuxRollbackTokenList>>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrontendWorkerCleanupDiagnosticKind {
@@ -1395,22 +1393,6 @@ impl FrontendWorkerCleanupStepOutcome {
         result: Result<(), HalError>,
     ) -> Self {
         Self::RestoreFrontendSnapshot { target, result }
-    }
-
-    #[cfg(test)]
-    fn take_demux_rollback_tokens(
-        target: FrontendWorkerCleanupTarget,
-        result: Result<(), HalError>,
-    ) -> Self {
-        Self::TakeDemuxRollbackTokens { target, result }
-    }
-
-    #[cfg(test)]
-    fn restore_bound_demuxes(
-        target: FrontendWorkerCleanupTarget,
-        result: Result<(), HalError>,
-    ) -> Self {
-        Self::RestoreBoundDemuxes { target, result }
     }
 
     fn complete_replacement(
@@ -1814,27 +1796,6 @@ type BoundDemuxGenerationSnapshot = Vec<(crate::registry::DemuxRuntimeId, u64)>;
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PreparedFrontendConsumerSnapshot {
     demux_generations: BoundDemuxGenerationSnapshot,
-}
-
-#[cfg(test)]
-fn share_demux_rollback_tokens(tokens: DemuxRollbackTokenList) -> SharedDemuxRollbackTokenList {
-    Arc::new(Mutex::new(Some(tokens)))
-}
-
-#[cfg(test)]
-fn take_demux_rollback_tokens(
-    tokens: &SharedDemuxRollbackTokenList,
-    context: &'static str,
-) -> Result<DemuxRollbackTokenList, HalError> {
-    let mut guard = tokens.lock().map_err(|_| {
-        HalError::internal(
-            HalInternalKind::InvariantViolation,
-            "demux rollback token list lock poisoned",
-        )
-    })?;
-    guard
-        .take()
-        .ok_or_else(|| HalError::internal(HalInternalKind::InvariantViolation, context))
 }
 
 #[cfg(test)]
@@ -2542,106 +2503,6 @@ fn ensure_frontend_object_still_live(
     generation: AidlObjectGeneration,
 ) -> Result<(), HalError> {
     aidl_object_live(runtime, object_id, generation, AidlObjectKind::Frontend)
-}
-
-#[cfg(test)]
-fn rollback_started_tune_worker_after_commit_failure(
-    runtime: &SharedRuntime,
-    cleanup_diagnostic_sink: Result<SharedFrontendWorkerCleanupDiagnostics, HalError>,
-    frontend_id: i32,
-    kind: FrontendWorkerKind,
-    snapshot: FrontendRuntimeSnapshot,
-    demux_rollback_tokens: &SharedDemuxRollbackTokenList,
-    commit_error: HalError,
-    target: FrontendWorkerCleanupTarget,
-    replacement_context: Option<FrontendWorkerReplacementRollbackContext>,
-) -> HalError {
-    let mut report = FrontendWorkerCleanupExecutionReport::new();
-    if let Some(replacement_context) = replacement_context {
-        report.push(FrontendWorkerCleanupStepOutcome::complete_replacement(
-            target,
-            replacement_context.worker_kind,
-            replacement_context.stopped_worker_generation,
-            replacement_context.new_worker_generation,
-            Ok(()),
-        ));
-    }
-    match stop_frontend_worker(
-        Arc::clone(runtime),
-        frontend_id,
-        kind,
-        FrontendWorkerCancelReason::SupersededByNewRequest,
-    ) {
-        Ok(outcome) => report.push(FrontendWorkerCleanupStepOutcome::stop_worker(
-            target,
-            kind,
-            frontend_worker_stop_outcome_generation(&outcome),
-            frontend_worker_stop_result_from_outcome(&outcome),
-        )),
-        Err(error) => report.push(FrontendWorkerCleanupStepOutcome::stop_worker(
-            target,
-            kind,
-            None,
-            Err(error),
-        )),
-    }
-
-    match lock_runtime(
-        runtime,
-        "service runtime lock poisoned while rolling back tune commit failure",
-    ) {
-        Ok(mut guard) => {
-            let restore_frontend_result = guard
-                .frontend_txn()
-                .restore_frontend_runtime_snapshot(frontend_id, snapshot);
-            report.push(FrontendWorkerCleanupStepOutcome::restore_frontend_snapshot(
-                target,
-                restore_frontend_result,
-            ));
-            let take_result = take_demux_rollback_tokens(
-                demux_rollback_tokens,
-                "demux rollback token list was already consumed during tune commit rollback",
-            );
-            match take_result {
-                Ok(tokens) => {
-                    report.push(
-                        FrontendWorkerCleanupStepOutcome::take_demux_rollback_tokens(
-                            target,
-                            Ok(()),
-                        ),
-                    );
-                    let demux_restore_result = guard
-                        .frontend_txn()
-                        .restore_bound_demux_runtime_rollback_tokens(tokens);
-                    report.push(FrontendWorkerCleanupStepOutcome::restore_bound_demuxes(
-                        target,
-                        demux_restore_result,
-                    ));
-                }
-                Err(error) => {
-                    report.push(
-                        FrontendWorkerCleanupStepOutcome::take_demux_rollback_tokens(
-                            target,
-                            Err(error),
-                        ),
-                    );
-                }
-            }
-        }
-        Err(error) => report.push(FrontendWorkerCleanupStepOutcome::restore_frontend_snapshot(
-            target,
-            Err(error),
-        )),
-    }
-
-    finish_frontend_worker_rollback_report(
-        cleanup_diagnostic_sink,
-        FrontendWorkerCleanupDiagnosticKind::TuneCommitRollback,
-        target,
-        report,
-        commit_error,
-        "frontend tune commit failed after worker start",
-    )
 }
 
 #[cfg(test)]
@@ -5030,7 +4891,7 @@ mod backend_submit_terminal_policy_tests {
             FrontendCapabilitySnapshot, FrontendRuntimeId, FrontendScalarCapability,
             IsdbtSegmentCapability, SatellitePowerTopology,
         };
-        use maleicacid_tuner_hal2_device::{BackendTuneStep, FrontendRuntimeState};
+        use maleicacid_tuner_hal2_device::BackendTuneStep;
 
         for backend in [
             FrontendBackendKind::LinuxDvb,
@@ -5067,15 +4928,13 @@ mod backend_submit_terminal_policy_tests {
                 }]),
                 ServiceBootOutcome::Ready,
             );
-            let mut tuning = service
-                .query()
-                .frontend_runtime_snapshot(frontend_id)
-                .unwrap();
-            tuning.generation = 1;
-            tuning.state = FrontendRuntimeState::Tuning { generation: 1 };
             service
                 .frontend_txn()
-                .restore_frontend_runtime_snapshot(frontend_id, tuning)
+                .install_frontend_live_reader_descriptor_for_generation(
+                    frontend_id,
+                    FrontendWorkerKind::Tune,
+                    1,
+                )
                 .unwrap();
             service
                 .frontend_txn()
@@ -7377,22 +7236,6 @@ fn start_frontend_backend_scan_session_worker_impl(
             }
         }
     }
-}
-
-#[cfg(test)]
-fn stop_frontend_worker(
-    runtime: SharedRuntime,
-    frontend_id: i32,
-    kind: FrontendWorkerKind,
-    reason: FrontendWorkerCancelReason,
-) -> Result<FrontendWorkerStopOutcome, HalError> {
-    let ticket = {
-        let mut guard = lock_runtime(&runtime, "service runtime lock poisoned")?;
-        guard
-            .frontend_txn()
-            .request_worker_stop_for_join(frontend_id, kind, reason)
-    };
-    Ok(ticket.complete())
 }
 
 fn record_frontend_stop_reaper_completion(

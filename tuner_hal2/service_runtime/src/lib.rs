@@ -983,16 +983,14 @@ mod tests {
                         .frontend_txn()
                         .prepare_frontend_worker_generation(1_000_000, kind)
                         .unwrap();
-                    guard
-                        .frontend_txn()
-                        .install_frontend_live_reader_descriptor_for_generation(
-                            1_000_000, kind, generation,
-                        )
-                        .unwrap();
                     if kind == FrontendWorkerKind::Scan {
                         guard
                             .frontend_txn()
-                            .begin_frontend_scan_session(
+                            .fence_frontend_worker_replacement_generation(1_000_000, generation)
+                            .unwrap();
+                        guard
+                            .frontend_txn()
+                            .commit_frontend_scan_after_fence(
                                 1_000_000,
                                 generation,
                                 (
@@ -1000,6 +998,13 @@ mod tests {
                                     isdbt_request(473_142_857),
                                 ),
                                 vec![isdbt_request(473_142_857)],
+                            )
+                            .unwrap();
+                    } else {
+                        guard
+                            .frontend_txn()
+                            .install_frontend_live_reader_descriptor_for_generation(
+                                1_000_000, kind, generation,
                             )
                             .unwrap();
                     }
@@ -1396,15 +1401,11 @@ mod tests {
                 .unwrap();
             guard
                 .frontend_txn()
-                .install_frontend_live_reader_descriptor_for_generation(
-                    1_000_000,
-                    maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
-                    scan_generation,
-                )
+                .fence_frontend_worker_replacement_generation(1_000_000, scan_generation)
                 .unwrap();
             guard
                 .frontend_txn()
-                .begin_frontend_scan_session(
+                .commit_frontend_scan_after_fence(
                     1_000_000,
                     scan_generation,
                     (

@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::FrontendWorkerStopOutcome;
 use super::{
     live_reader_descriptor_for_frontend_entry, DemuxRuntimeId, DemuxRuntimeRollbackToken,
     FrontendLivePumpProgress, FrontendLivePumpReport, FrontendSignalState, FrontendTuneRequest,
@@ -5,8 +7,6 @@ use super::{
     FrontendWorkerStartError, HalError, HalInternalKind, HalInvalidStateKind,
     PipelineBoundaryReason, StreamBoundaryReport, TunerServiceRuntime,
 };
-#[cfg(test)]
-use super::{FrontendRuntimeSnapshot, FrontendWorkerStopOutcome};
 #[cfg(test)]
 use crate::frontend_ops::{FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance};
 #[cfg(test)]
@@ -416,26 +416,6 @@ impl<'a> FrontendTxn<'a> {
                         demux.state() == maleicacid_tuner_hal2_demux::DemuxRuntimeState::Open
                     })
             }))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn restore_frontend_runtime_snapshot(
-        &mut self,
-        frontend_id: i32,
-        snapshot: FrontendRuntimeSnapshot,
-    ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.restore_from_rollback_snapshot(snapshot);
-        Ok(())
     }
 
     pub(crate) fn restore_bound_demux_runtime_rollback_tokens(
