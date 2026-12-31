@@ -382,6 +382,7 @@ impl RuntimeObjectTable {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "aidl-service-test-support"))]
     pub fn insert(&mut self, entry: RuntimeObjectEntry) -> Result<(), RuntimeObjectTableError> {
         self.insert_with_lifecycle(entry, RuntimeObjectLifecycle::Live)
     }

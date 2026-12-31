@@ -60,8 +60,7 @@ use maleicacid_tuner_hal2_binder_adapter::{
     FilterSetDataSourceRequest,
 };
 use maleicacid_tuner_hal2_common::{
-    fail_after_cleanup, FrontendBackendKind, FrontendSystem, HalError, HalInternalKind,
-    HalInvalidArgumentKind,
+    FrontendBackendKind, FrontendSystem, HalError, HalInternalKind, HalInvalidArgumentKind,
 };
 use maleicacid_tuner_hal2_demux::QueueDescriptorSnapshot;
 use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
@@ -71,8 +70,8 @@ use maleicacid_tuner_hal2_service_runtime::{
     send_lnb_diseqc_object_use_case, set_frontend_lnb_object_use_case, FrontendTuneScanTxn,
     ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType, ObjectFrontendStatusValue,
     ObjectQueryRequest, ObjectQueryResponse, RootCommandRequest, RootDemuxCapabilitiesSnapshot,
-    RootDemuxInfoSnapshot, RootFrontendInfoSnapshot, RootQueryRequest, RootQueryResponse,
-    RuntimeObjectEntry, TunerServiceRuntime,
+    RootDemuxInfoSnapshot, RootFrontendInfoSnapshot, RootOpenRequest, RootOpenTxn,
+    RootQueryRequest, RootQueryResponse, RuntimeObjectEntry, TunerServiceRuntime,
 };
 
 use crate::child_object_open::{
@@ -175,14 +174,6 @@ fn frontend_system_from_type(frontend_type: FrontendType) -> Result<FrontendSyst
     }
 }
 
-fn finish_hal_cleanup_after_primary<T>(
-    context: &'static str,
-    primary: HalError,
-    cleanup: Result<(), HalError>,
-) -> BinderResult<T> {
-    fail_after_cleanup(context, primary, cleanup).map_err(status_from_hal_error)
-}
-
 fn tuner_queue_desc_from_snapshot(snapshot: QueueDescriptorSnapshot) -> TunerQueueDesc {
     let (grantors, fds, ints, quantum, flags) = snapshot.into_parts();
     let mut desc = TunerQueueDesc::default();
@@ -238,107 +229,32 @@ impl TunerAidlService {
         AidlObjectHandle::new(entry.object_kind(), entry.object_id(), entry.generation())
     }
 
-    fn rollback_root_object_entry_after_aidl_failure_hal(
-        &self,
-        entry: RuntimeObjectEntry,
-        unregister_runtime: bool,
-    ) -> Result<(), HalError> {
-        let runtime = self.context.runtime();
-        let mut guard = maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::lock_shared(
-            runtime.as_ref(),
-            "service runtime lock poisoned",
-        )?;
-        guard
-            .root_open_txn()
-            .rollback_root_object_entry_after_aidl_failure(entry, unregister_runtime)
+    // 種別とID変換の検証をLive確定前に終え、破棄時に回収を行う実オブジェクトは
+    // 確定後だけ構築する。失敗時にはRootOpenTxnが登録・資源を取り消す。
+    fn prepare_root_handle(
+        entry: &RuntimeObjectEntry,
+        expected: AidlObjectKind,
+    ) -> Result<(AidlObjectHandle, i32), HalError> {
+        let public_id = i32::try_from(entry.public_runtime_id().0).map_err(|_| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "root runtime id is outside i32 range",
+            )
+        })?;
+        let handle = Self::handle_from_runtime_entry(entry);
+        handle.ensure_kind(expected).map_err(|_| {
+            HalError::internal(HalInternalKind::InvariantViolation, "object kind mismatch")
+        })?;
+        Ok((handle, public_id))
     }
 
-    fn frontend_object_from_entry(
+    fn open_root_handle(
         &self,
-        entry: RuntimeObjectEntry,
-    ) -> BinderResult<Strong<dyn IFrontend>> {
-        if i32::try_from(entry.public_runtime_id().0).is_err() {
-            return finish_hal_cleanup_after_primary(
-                "frontend root object runtime id conversion rollback failed",
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime id is outside i32 range",
-                ),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry.clone(), false),
-            );
-        }
-        let handle = Self::handle_from_runtime_entry(&entry);
-        match FrontendAidlObject::new(handle, self.context.clone()) {
-            Ok(object) => Ok(BnFrontend::new_binder(object, BinderFeatures::default())),
-            Err(_) => finish_hal_cleanup_after_primary(
-                "frontend root object construction rollback failed",
-                HalError::internal(HalInternalKind::InvariantViolation, "object kind mismatch"),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry, false),
-            ),
-        }
-    }
-
-    fn demux_object_from_entry(
-        &self,
-        entry: RuntimeObjectEntry,
-        unregister_runtime_on_failure: bool,
-    ) -> BinderResult<(Strong<dyn IDemux>, i32)> {
-        let public_id = match i32::try_from(entry.public_runtime_id().0) {
-            Ok(public_id) => public_id,
-            Err(_) => {
-                return finish_hal_cleanup_after_primary(
-                    "demux root object runtime id conversion rollback failed",
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "demux runtime id is outside i32 range",
-                    ),
-                    self.rollback_root_object_entry_after_aidl_failure_hal(
-                        entry.clone(),
-                        unregister_runtime_on_failure,
-                    ),
-                );
-            }
-        };
-        let handle = Self::handle_from_runtime_entry(&entry);
-        match DemuxAidlObject::new(handle, self.context.clone()) {
-            Ok(object) => Ok((
-                BnDemux::new_binder(object, BinderFeatures::default()),
-                public_id,
-            )),
-            Err(_) => finish_hal_cleanup_after_primary(
-                "demux root object construction rollback failed",
-                HalError::internal(HalInternalKind::InvariantViolation, "object kind mismatch"),
-                self.rollback_root_object_entry_after_aidl_failure_hal(
-                    entry,
-                    unregister_runtime_on_failure,
-                ),
-            ),
-        }
-    }
-
-    fn descrambler_object_from_entry(
-        &self,
-        entry: RuntimeObjectEntry,
-    ) -> BinderResult<Strong<dyn IDescrambler>> {
-        if i32::try_from(entry.public_runtime_id().0).is_err() {
-            return finish_hal_cleanup_after_primary(
-                "descrambler root object runtime id conversion rollback failed",
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "descrambler runtime id is outside i32 range",
-                ),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry.clone(), true),
-            );
-        }
-        let handle = Self::handle_from_runtime_entry(&entry);
-        match DescramblerAidlObject::new(handle, self.context.clone()) {
-            Ok(object) => Ok(BnDescrambler::new_binder(object, BinderFeatures::default())),
-            Err(_) => finish_hal_cleanup_after_primary(
-                "descrambler root object construction rollback failed",
-                HalError::internal(HalInternalKind::InvariantViolation, "object kind mismatch"),
-                self.rollback_root_object_entry_after_aidl_failure_hal(entry, true),
-            ),
-        }
+        request: RootOpenRequest,
+    ) -> Result<(AidlObjectHandle, i32), HalError> {
+        RootOpenTxn::open_root_object_shared(self.context.runtime().as_ref(), request, |entry| {
+            Self::prepare_root_handle(entry, request.object_kind())
+        })
     }
 
     fn lnb_object_from_handle(&self, handle: AidlObjectHandle) -> Strong<dyn ILnb> {
@@ -474,37 +390,27 @@ impl ITuner for TunerAidlService {
     }
 
     fn openFrontendById(&self, frontend_id: i32) -> BinderResult<Strong<dyn IFrontend>> {
-        let open_result = self
-            .lock_runtime()?
-            .root_open_txn()
-            .open_frontend_root_object_for_id(
-                frontend_id,
-                public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenFrontendById, None),
-            );
-        let entry = match open_result {
-            Ok(entry) => entry,
+        let open_result = self.open_root_handle(RootOpenRequest::FrontendById(frontend_id));
+        let (handle, _) = match open_result {
+            Ok(prepared) => prepared,
             Err(error) => {
                 log::error!("openFrontendById failed: frontend_id={frontend_id} error={error:?}");
                 return Err(status_from_hal_error(error));
             }
         };
-        self.frontend_object_from_entry(entry)
+        let object = FrontendAidlObject::from_root_open(handle, self.context.clone());
+        Ok(BnFrontend::new_binder(object, BinderFeatures::default()))
     }
 
     fn openDemux(&self, demux_id: &mut Vec<i32>) -> BinderResult<Strong<dyn IDemux>> {
         demux_id.clear();
-        let entry = self
-            .lock_runtime()?
-            .root_open_txn()
-            .open_demux_root_object(public_api_call(
-                AidlObjectKind::Tuner,
-                AidlApi::TunerOpenDemux,
-                None,
-            ))
+        let (handle, id) = self
+            .open_root_handle(RootOpenRequest::Demux)
             .map_err(status_from_hal_error)?;
-        let (object, id) = self.demux_object_from_entry(entry, true)?;
+        let object = DemuxAidlObject::from_root_open(handle, self.context.clone());
+        let binder = BnDemux::new_binder(object, BinderFeatures::default());
         demux_id.push(id);
-        Ok(object)
+        Ok(binder)
     }
 
     fn getDemuxCaps(&self) -> BinderResult<DemuxCapabilities> {
@@ -523,16 +429,11 @@ impl ITuner for TunerAidlService {
     }
 
     fn openDescrambler(&self) -> BinderResult<Strong<dyn IDescrambler>> {
-        let entry = self
-            .lock_runtime()?
-            .root_open_txn()
-            .open_descrambler_root_object(public_api_call(
-                AidlObjectKind::Tuner,
-                AidlApi::TunerOpenDescrambler,
-                None,
-            ))
+        let (handle, _) = self
+            .open_root_handle(RootOpenRequest::Descrambler)
             .map_err(status_from_hal_error)?;
-        self.descrambler_object_from_entry(entry)
+        let object = DescramblerAidlObject::from_root_open(handle, self.context.clone());
+        Ok(BnDescrambler::new_binder(object, BinderFeatures::default()))
     }
 
     fn getFrontendInfo(&self, frontend_id: i32) -> BinderResult<FrontendInfo> {
@@ -657,16 +558,11 @@ impl ITuner for TunerAidlService {
     }
 
     fn openDemuxById(&self, demux_id: i32) -> BinderResult<Strong<dyn IDemux>> {
-        let entry = self
-            .lock_runtime()?
-            .root_open_txn()
-            .open_demux_root_object_by_id(
-                demux_id,
-                public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenDemuxById, None),
-            )
+        let (handle, _) = self
+            .open_root_handle(RootOpenRequest::DemuxById(demux_id))
             .map_err(status_from_hal_error)?;
-        self.demux_object_from_entry(entry, false)
-            .map(|(object, _id)| object)
+        let object = DemuxAidlObject::from_root_open(handle, self.context.clone());
+        Ok(BnDemux::new_binder(object, BinderFeatures::default()))
     }
 
     fn getDemuxInfo(&self, demux_id: i32) -> BinderResult<DemuxInfo> {
@@ -1233,14 +1129,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dropped_frontend_object_releases_lease_for_reopen() {
+    fn runtime_with_callback_test_frontend() -> TunerServiceRuntime {
         use maleicacid_tuner_hal2_service_runtime::{
             FrontendCapabilitySnapshot, FrontendProbeOutcome, FrontendRuntimeId,
             FrontendScalarCapability, IsdbtSegmentCapability, SatellitePowerTopology,
             ServiceBootOutcome,
         };
-
         let mut runtime = TunerServiceRuntime::new();
         assert_eq!(
             runtime.boot_from_probe_results([FrontendProbeOutcome::Available {
@@ -1268,7 +1162,58 @@ mod tests {
             }]),
             ServiceBootOutcome::Ready
         );
-        let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(runtime);
+        runtime
+    }
+
+    #[test]
+    fn failed_root_handle_preparation_releases_only_its_reservation() {
+        let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(
+            runtime_with_callback_test_frontend(),
+        );
+
+        // 各公開rootのhandle準備失敗で元の登録と新規資源だけが取り消される。
+        // 誤った種別を与えて実際のhandle検証を失敗させ、公開入口から再openする。
+        for request in [
+            RootOpenRequest::FrontendById(7),
+            RootOpenRequest::Demux,
+            RootOpenRequest::DemuxById(1),
+            RootOpenRequest::Descrambler,
+        ] {
+            let result = RootOpenTxn::open_root_object_shared(
+                service.context.runtime().as_ref(),
+                request,
+                |entry| TunerAidlService::prepare_root_handle(entry, AidlObjectKind::Lnb),
+            );
+            assert_eq!(
+                result,
+                Err(HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "object kind mismatch",
+                ))
+            );
+            match request {
+                RootOpenRequest::FrontendById(id) => {
+                    service.openFrontendById(id).unwrap().close().unwrap()
+                }
+                RootOpenRequest::Demux => {
+                    let mut ids = Vec::new();
+                    let object = service.openDemux(&mut ids).unwrap();
+                    assert_eq!(ids, vec![1]);
+                    object.close().unwrap();
+                }
+                RootOpenRequest::DemuxById(id) => {
+                    service.openDemuxById(id).unwrap().close().unwrap()
+                }
+                RootOpenRequest::Descrambler => service.openDescrambler().unwrap().close().unwrap(),
+            }
+        }
+    }
+
+    #[test]
+    fn dropped_frontend_object_releases_lease_for_reopen() {
+        let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(
+            runtime_with_callback_test_frontend(),
+        );
 
         let first = service.openFrontendById(7).expect("最初のopenが成功する");
         assert!(service.openFrontendById(7).is_err());

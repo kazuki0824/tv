@@ -3949,6 +3949,7 @@ impl TunerServiceRuntime {
         Ok(AidlObjectId(next))
     }
 
+    #[cfg(any(test, feature = "aidl-service-test-support"))]
     pub(crate) fn register_aidl_object_for_runtime(
         &mut self,
         object_kind: AidlObjectKind,
@@ -3969,23 +3970,6 @@ impl TunerServiceRuntime {
         };
         self.object_table.insert(entry.clone())?;
         Ok(entry)
-    }
-
-    pub(crate) fn register_aidl_object_for_runtime_auto_generation(
-        &mut self,
-        object_kind: AidlObjectKind,
-        public_runtime_id: i64,
-        owner: RuntimeOwnerRelation,
-    ) -> Result<crate::object_table::RuntimeObjectEntry, RuntimeObjectTableError> {
-        let object_id = self.allocate_aidl_object_id()?;
-        let generation = self.allocate_aidl_generation()?;
-        self.register_aidl_object_for_runtime(
-            object_kind,
-            object_id,
-            generation,
-            public_runtime_id,
-            owner,
-        )
     }
 
     pub(crate) fn unregister_aidl_object_after_registration_failure(

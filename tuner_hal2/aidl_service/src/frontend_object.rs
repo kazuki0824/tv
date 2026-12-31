@@ -1,7 +1,7 @@
 use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::IFrontendCallback::IFrontendCallback;
 use binder::{Interface, Result as BinderResult, Strong};
 
-use crate::object_handle::{AidlObjectHandle, AidlObjectHandleError, AidlObjectKind};
+use crate::object_handle::AidlObjectHandle;
 use crate::object_runtime::{
     drop_leak_object_from_drop, execute_frontend_callback_registration_runtime_use_case,
 };
@@ -15,12 +15,12 @@ pub struct FrontendAidlObject {
 impl Interface for FrontendAidlObject {}
 
 impl FrontendAidlObject {
-    pub fn new(
+    // ルートopenで検証し確定したhandleから実オブジェクトを生成する。
+    pub(crate) fn from_root_open(
         handle: AidlObjectHandle,
         context: SharedAidlServiceContext,
-    ) -> Result<Self, AidlObjectHandleError> {
-        handle.ensure_kind(AidlObjectKind::Frontend)?;
-        Ok(Self { handle, context })
+    ) -> Self {
+        Self { handle, context }
     }
 
     pub const fn handle(&self) -> AidlObjectHandle {

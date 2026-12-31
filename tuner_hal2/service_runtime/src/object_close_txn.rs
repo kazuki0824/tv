@@ -4028,7 +4028,11 @@ mod frontend_root_reopen_tests {
             (AidlObjectKind::Dvr, None),
             (AidlObjectKind::Demux, None),
         ] {
-            for fail_one_callback in [false, true] {
+            let failed_callback_indices: &[Option<usize>] = match target_kind {
+                AidlObjectKind::Frontend | AidlObjectKind::Demux => &[None, Some(0), Some(1)],
+                _ => &[None, Some(0)],
+            };
+            for &failed_callback_index in failed_callback_indices {
                 let runtime = Arc::new(Mutex::new(
                     profile.map_or_else(TunerServiceRuntime::new, shared_power_profile_runtime),
                 ));
@@ -4228,7 +4232,8 @@ mod frontend_root_reopen_tests {
                         expected,
                     );
                 };
-                let fail_id = fail_one_callback.then_some(callback_entries[0].object_id());
+                let fail_id =
+                    failed_callback_index.map(|index| callback_entries[index].object_id());
                 let (a, b) = {
                     let mut service = runtime.lock().unwrap();
                     for entry in callback_entries.iter().chain(std::iter::once(&control)) {
@@ -4275,6 +4280,32 @@ mod frontend_root_reopen_tests {
                 };
                 let mut artifacts_a = CloseRecheckExecutor::new(Arc::clone(&runtime), false, None);
                 let order_a = expected_order(&attempt_a);
+                // 本人の登録解除済み・所有LNBだけ未解除の場合でも、ドメイン回収が先行する。
+                if target_kind == AidlObjectKind::Frontend && failed_callback_index == Some(1) {
+                    assert_eq!(
+                        order_a,
+                        vec![
+                            (
+                                ObjectCleanupExecutionKind::Domain(
+                                    ObjectDomainCleanupKind::Frontend
+                                ),
+                                Some(root.object_id()),
+                            ),
+                            (
+                                ObjectCleanupExecutionKind::Artifact(
+                                    ObjectArtifactCleanupKind::LnbOwnerLossCallbackRegistration,
+                                ),
+                                fail_id,
+                            ),
+                            (
+                                ObjectCleanupExecutionKind::Runtime(
+                                    ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister,
+                                ),
+                                None,
+                            ),
+                        ]
+                    );
+                }
                 let (completion_a, report_a) = attempt_a.execute_cleanup_report_with_executor(
                     &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),
                     &mut CloseRecheckExecutor::new(Arc::clone(&runtime), false, None),

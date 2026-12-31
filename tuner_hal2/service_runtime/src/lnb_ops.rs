@@ -1328,42 +1328,40 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     fn root_rollback_keeps_registration_of_different_kind() {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
+        use crate::{RootOpenRequest, RootOpenTxn};
+        use std::sync::Mutex;
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
-            let mut frontend_service = shared_power_profile_runtime(profile);
-            let frontend = frontend_service
-                .root_open_txn()
-                .open_frontend_root_object_for_id(
-                    1,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenFrontendById,
-                    },
-                )
-                .unwrap();
+            let frontend_service = Mutex::new(shared_power_profile_runtime(profile));
             let mut lnb_service = shared_power_profile_runtime(profile);
             let lnb = crate::tests::open_lnb(&mut lnb_service, 10001);
-            assert_eq!(frontend.object_id(), lnb.object_id());
-            assert_eq!(frontend.generation(), lnb.generation());
-            assert!(lnb_service
-                .root_open_txn()
-                .rollback_root_object_entry_after_aidl_failure(frontend.clone(), false)
-                .is_err());
+            let mut failed = None;
+            let result = RootOpenTxn::open_root_object_shared(
+                &frontend_service,
+                RootOpenRequest::FrontendById(1),
+                |frontend| {
+                    assert_eq!(frontend.object_id(), lnb.object_id());
+                    assert_eq!(frontend.generation(), lnb.generation());
+                    failed = Some(frontend.object_id());
+                    Err::<(), _>(HalError::Unsupported("injected root preparation failure"))
+                },
+            );
+            assert_eq!(
+                result,
+                Err(HalError::Unsupported("injected root preparation failure"))
+            );
             assert_eq!(
                 lnb_service.object_table().entry(lnb.object_id()),
                 Some(&lnb)
             );
             assert_eq!(lnb.lifecycle, crate::RuntimeObjectLifecycle::Live);
-            frontend_service
-                .root_open_txn()
-                .rollback_root_object_entry_after_aidl_failure(frontend.clone(), false)
-                .unwrap();
             assert!(frontend_service
+                .lock()
+                .unwrap()
                 .object_table()
-                .entry(frontend.object_id())
+                .entry(failed.unwrap())
                 .is_none());
         }
     }

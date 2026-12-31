@@ -39,7 +39,7 @@ mod tests {
 
     #[test]
     fn object_wrappers_keep_only_handles() {
-        let frontend = FrontendAidlObject::new(
+        let frontend = FrontendAidlObject::from_root_open(
             AidlObjectHandle::new(
                 AidlObjectKind::Frontend,
                 AidlObjectId(1),
@@ -48,8 +48,7 @@ mod tests {
             AidlServiceContext::shared(
                 maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::new(),
             ),
-        )
-        .unwrap();
+        );
         assert_eq!(frontend.handle().object_id(), AidlObjectId(1));
     }
 }
