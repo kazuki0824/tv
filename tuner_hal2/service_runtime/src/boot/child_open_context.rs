@@ -11,7 +11,7 @@ use super::{
 use crate::diagnostics::ChildOpenRollbackKind;
 use crate::diagnostics::{
     ChildOpenRollbackDiagnosticRecord, ChildOpenRollbackOutcome, ChildOpenRollbackPhase,
-    DemuxTransactionDiagnosticId, DemuxTransactionDiagnosticRecord,
+    DemuxTransactionDiagnosticId, DemuxTransactionDiagnosticRecord, DemuxUnregisterTarget,
 };
 use crate::error_mapping::{object_table_error_to_hal, registry_commit_error_to_hal};
 use crate::object_method_use_case::ObjectMethodExecutionToken;
@@ -267,12 +267,9 @@ impl TunerServiceRuntime {
         let release_only_backing = demux_runtime
             .take_filter_av_backing_for_release_only(id)
             .map_err(Self::map_filter_runtime_error)?;
-        if demux_runtime
-            .remove_filter_from_typed_request(
-                maleicacid_tuner_hal2_demux::FilterRuntimeOperationRequest::new(id),
-            )
-            .is_err()
-        {
+        if let Err(error) = demux_runtime.remove_filter_from_typed_request(
+            maleicacid_tuner_hal2_demux::FilterRuntimeOperationRequest::new(id),
+        ) {
             if let ReleaseOnlyFilterAvRetention::Retained(backing) = release_only_backing {
                 if let Err(backing) =
                     demux_runtime.restore_filter_av_backing_after_failed_remove(backing)
@@ -285,9 +282,15 @@ impl TunerServiceRuntime {
             demux_runtime.quarantine_runtime_from_typed_request(
                 maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
             );
-            return Err(HalError::cleanup_failed(
+            let refusal = HalError::cleanup_failed(
                 "filter runtime登録解除時のowner後片付け",
                 format!("登録解除中にdemux runtimeがfilter削除を拒否しました: filter ID={id} owner demux ID={}", entry_ref.owner_demux_id),
+            );
+            return Err(self.record_child_unregister_failure(
+                entry_ref.owner_demux_id,
+                DemuxUnregisterTarget::Filter(FilterRuntimeId(id)),
+                error,
+                refusal,
             ));
         }
         let removed = self.registry.unregister_filter(FilterRuntimeId(id));
@@ -304,6 +307,37 @@ impl TunerServiceRuntime {
             self.capacity_ledger.release_filter(id)?;
         }
         Ok(removed)
+    }
+
+    fn record_child_unregister_failure(
+        &mut self,
+        demux_id: i32,
+        target: DemuxUnregisterTarget,
+        runtime_error: DemuxRuntimeError,
+        refusal: HalError,
+    ) -> HalError {
+        // 後片付けは公開上の削除拒否を維持し、内部の実際の失敗対象・種別を記録する。
+        // 汚染等の型付き障害は既存の変換入口を使い、実在した隔離失敗だけを合成する。
+        let error = match runtime_error.kind {
+            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+            | DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback { .. }
+            | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
+            | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
+                super::demux_runtime_error_to_hal(runtime_error.clone())
+            }
+            _ => super::demux_error::attach_demux_isolation_error(refusal, runtime_error.clone()),
+        };
+        let diagnostic_id = self.allocate_demux_transaction_diagnostic_id();
+        self.record_demux_transaction_diagnostic(
+            DemuxTransactionDiagnosticRecord::ChildUnregister {
+                diagnostic_id,
+                demux_id,
+                target,
+                runtime_error,
+                error: error.clone(),
+            },
+        );
+        error
     }
 
     pub(crate) fn transact_register_demux_filter_runtime(
@@ -1289,18 +1323,21 @@ impl TunerServiceRuntime {
                 id, dropped_bytes,
             );
         }
-        if demux_runtime
-            .remove_dvr_from_typed_request(
-                maleicacid_tuner_hal2_demux::DvrRuntimeOperationRequest::new(id),
-            )
-            .is_err()
-        {
+        if let Err(error) = demux_runtime.remove_dvr_from_typed_request(
+            maleicacid_tuner_hal2_demux::DvrRuntimeOperationRequest::new(id),
+        ) {
             demux_runtime.quarantine_runtime_from_typed_request(
                 maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
             );
-            let primary = HalError::cleanup_failed(
+            let refusal = HalError::cleanup_failed(
                 "DVR runtime登録解除時のowner後片付け",
                 format!("登録解除中にdemux runtimeがDVR削除を拒否しました: DVR ID={id} owner demux ID={}", entry_ref.owner_demux_id),
+            );
+            let primary = self.record_child_unregister_failure(
+                entry_ref.owner_demux_id,
+                DemuxUnregisterTarget::Dvr(DvrRuntimeId(id)),
+                error,
+                refusal,
             );
             return match cleanup_failures.into_result() {
                 Ok(()) => Err(primary),

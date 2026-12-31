@@ -1393,6 +1393,28 @@ pub enum QueueDescriptorQueryError {
     Runtime(QueueRuntimeError),
 }
 
+// 1回のRaw境界操作の完了記録。Filterの状態・関係・世代の正本にはしない。
+#[derive(Default)]
+pub(super) struct RawBoundaryProgress {
+    cleared_queues: BTreeSet<i32>,
+    committed_relations: BTreeSet<i32>,
+    isolated_filters: BTreeSet<i32>,
+}
+
+impl RawBoundaryProgress {
+    pub(super) fn relation_processed(&self, filter_id: i32) -> bool {
+        self.committed_relations.contains(&filter_id) || self.isolated_filters.contains(&filter_id)
+    }
+
+    pub(super) fn record_relation_commit(&mut self, filter_id: i32) {
+        self.committed_relations.insert(filter_id);
+    }
+
+    fn queue_processed(&self, filter_id: i32) -> bool {
+        self.cleared_queues.contains(&filter_id) || self.isolated_filters.contains(&filter_id)
+    }
+}
+
 impl DemuxRuntime {
     fn register_av_sync_pcr_filter(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
         let prepared = self
@@ -1508,14 +1530,26 @@ impl DemuxRuntime {
         filter_id: i32,
         generation: u64,
         direct_downstreams_reset_separately: bool,
+        progress: &mut RawBoundaryProgress,
     ) -> Result<(), DemuxRuntimeError> {
-        let mut failures = FirstErrorCollector::new();
+        let mut primary_failures = FirstErrorCollector::new();
+        let mut isolation_failures = FirstErrorCollector::new();
         for (source, sink) in self.reset_raw_output_origins(filter_id, generation, true) {
-            if !direct_downstreams_reset_separately || source != filter_id {
-                failures.push_result(self.clear_existing_filter_queue(sink));
+            if (!direct_downstreams_reset_separately || source != filter_id)
+                && !progress.queue_processed(sink)
+            {
+                if let Err(error) = self.clear_existing_filter_queue_in_boundary(sink, progress) {
+                    // 最初の主因は維持し、別枝で発生した最初の実隔離失敗も失わない。
+                    primary_failures.push_error(error.primary_error());
+                    if let Some(isolation) = error.isolation_failure {
+                        isolation_failures.push_error(*isolation);
+                    }
+                }
             }
         }
-        failures.into_result()
+        primary_failures
+            .into_result()
+            .map_err(|error| error.with_isolation_result(isolation_failures.into_result()))
     }
 
     fn reset_playback_input_origin(&mut self, origin: TsInputOrigin) {
@@ -2587,13 +2621,29 @@ impl DemuxRuntime {
         failures.into_result()
     }
 
+    #[cfg(test)]
     pub(crate) fn clear_existing_filter_queue(
         &mut self,
         filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
+        self.clear_existing_filter_queue_in_boundary(filter_id, &mut RawBoundaryProgress::default())
+    }
+
+    fn clear_existing_filter_queue_in_boundary(
+        &mut self,
+        filter_id: i32,
+        progress: &mut RawBoundaryProgress,
+    ) -> Result<(), DemuxRuntimeError> {
         self.validate_filter_delivery_boundary(filter_id)?;
-        self.clear_validated_filter_queue(filter_id)
-            .map_err(|error| error.with_isolation_result(self.quarantine_filter_runtime(filter_id)))
+        match self.clear_validated_filter_queue(filter_id) {
+            Ok(()) => {
+                progress.cleared_queues.insert(filter_id);
+                Ok(())
+            }
+            Err(error) => Err(error.with_isolation_result(
+                self.quarantine_filter_runtime_in_boundary(filter_id, progress),
+            )),
+        }
     }
 
     // このキュー処理の隔離は呼出元のtransactionが一度だけ実行する。
@@ -2633,9 +2683,10 @@ impl DemuxRuntime {
         Ok(())
     }
 
-    pub(crate) fn apply_filter_source_stream_boundary(
+    pub(super) fn apply_filter_source_stream_boundary(
         &mut self,
         filter_id: i32,
+        progress: &mut RawBoundaryProgress,
     ) -> Result<PipelineResetReport, DemuxRuntimeError> {
         let prepared = self
             .stream_boundary
@@ -2646,7 +2697,8 @@ impl DemuxRuntime {
             .ok_or(DemuxRuntimeError::invalid_state(self.demux_id))?;
         // SourceBoundaryTxnが検証と失敗時の隔離を所有する。
         self.clear_validated_filter_queue(filter_id)?;
-        self.reset_filter_source_boundary(filter_id)
+        progress.cleared_queues.insert(filter_id);
+        self.reset_filter_source_boundary(filter_id, progress)
     }
 
     #[cfg(any(test, feature = "test-playback-fmq"))]
@@ -3060,14 +3112,23 @@ impl DemuxRuntime {
         section_config: Option<crate::config::SectionRuntimeConfig>,
     ) -> Result<(), DemuxRuntimeError> {
         // 設定処理の下位工程では対象を隔離しない。失敗をここで一度だけ処理する。
-        self.apply_filter_runtime_config(filter_id, config, pes_stream_id, section_config)
-            .map_err(|error| {
-                if self.filters.contains_key(&filter_id) {
-                    error.with_isolation_result(self.quarantine_filter_runtime(filter_id))
-                } else {
-                    error
-                }
-            })
+        let mut progress = RawBoundaryProgress::default();
+        self.apply_filter_runtime_config(
+            filter_id,
+            config,
+            pes_stream_id,
+            section_config,
+            &mut progress,
+        )
+        .map_err(|error| {
+            if self.filters.contains_key(&filter_id) {
+                error.with_isolation_result(
+                    self.quarantine_filter_runtime_in_boundary(filter_id, &mut progress),
+                )
+            } else {
+                error
+            }
+        })
     }
 
     fn apply_filter_runtime_config(
@@ -3076,6 +3137,7 @@ impl DemuxRuntime {
         config: FilterPipelineConfig,
         pes_stream_id: Option<i32>,
         section_config: Option<crate::config::SectionRuntimeConfig>,
+        progress: &mut RawBoundaryProgress,
     ) -> Result<(), DemuxRuntimeError> {
         let (
             current_generation,
@@ -3182,9 +3244,9 @@ impl DemuxRuntime {
                 .raw_output_upstream_origin(old_output)
                 .is_some()
         {
-            self.reset_raw_filter_boundary(filter_id, current_generation, true)?;
+            self.reset_raw_filter_boundary(filter_id, current_generation, true, progress)?;
         }
-        self.refresh_source_filter_downstreams(filter_id, next)?;
+        self.refresh_source_filter_downstreams(filter_id, next, progress)?;
         self.unregister_av_sync_filter(filter_id);
         if is_pcr_filter {
             self.register_av_sync_pcr_filter(filter_id)?;
@@ -3782,23 +3844,29 @@ impl DemuxRuntime {
         let Some((previous_generation, next_generation)) = committed.source_generation else {
             return Ok(false);
         };
-        if let Err(error) =
-            self.reset_raw_filter_boundary(committed.filter_id, previous_generation, true)
-        {
-            return Err(
-                error.with_isolation_result(self.quarantine_filter_runtime(committed.filter_id))
-            );
+        let mut progress = RawBoundaryProgress::default();
+        if let Err(error) = self.reset_raw_filter_boundary(
+            committed.filter_id,
+            previous_generation,
+            true,
+            &mut progress,
+        ) {
+            return Err(error.with_isolation_result(
+                self.quarantine_filter_runtime_in_boundary(committed.filter_id, &mut progress),
+            ));
         }
         let Some(source_filter) = self.filters.get_mut(&committed.filter_id) else {
             return Err(DemuxRuntimeError::filter_missing(committed.filter_id));
         };
         source_filter.set_generation(next_generation);
-        if let Err(error) =
-            self.refresh_source_filter_downstreams(committed.filter_id, next_generation)
-        {
-            return Err(
-                error.with_isolation_result(self.quarantine_filter_runtime(committed.filter_id))
-            );
+        if let Err(error) = self.refresh_source_filter_downstreams(
+            committed.filter_id,
+            next_generation,
+            &mut progress,
+        ) {
+            return Err(error.with_isolation_result(
+                self.quarantine_filter_runtime_in_boundary(committed.filter_id, &mut progress),
+            ));
         }
         Ok(true)
     }
@@ -5045,6 +5113,7 @@ impl DemuxRuntime {
     pub(super) fn reset_filter_source_boundary(
         &mut self,
         sink_filter_id: i32,
+        progress: &mut RawBoundaryProgress,
     ) -> Result<PipelineResetReport, DemuxRuntimeError> {
         if !self.filters.contains_key(&sink_filter_id) {
             return Err(DemuxRuntimeError::filter_missing(sink_filter_id));
@@ -5054,7 +5123,12 @@ impl DemuxRuntime {
         self.invalidate_pcr_clock_anchor(sink_filter_id);
         if let Some(filter) = self.filters.get(&sink_filter_id) {
             if filter.open_kind() == PipelineOpenKind::Raw {
-                self.reset_raw_filter_boundary(sink_filter_id, filter.generation(), false)?;
+                self.reset_raw_filter_boundary(
+                    sink_filter_id,
+                    filter.generation(),
+                    false,
+                    progress,
+                )?;
             }
         }
         Ok(PipelineResetReport {
@@ -5121,15 +5195,21 @@ impl DemuxRuntime {
         &mut self,
         sink_filter_id: i32,
         disconnect: bool,
+        progress: &mut RawBoundaryProgress,
     ) -> Result<(), DemuxRuntimeError> {
         let snapshot = self.filter_snapshot(sink_filter_id)?;
-        let mut drain = self.begin_filter_output_boundary_drain(sink_filter_id)?;
-        if snapshot.queue_present {
-            self.clear_filter_queue_runtime(sink_filter_id)?;
-        }
-        if let Some(drain) = drain.as_mut() {
-            self.discard_filter_drain_events(sink_filter_id, drain)?;
-        }
+        let drain = if progress.queue_processed(sink_filter_id) {
+            None
+        } else {
+            let mut drain = self.begin_filter_output_boundary_drain(sink_filter_id)?;
+            if snapshot.queue_present {
+                self.clear_filter_queue_runtime(sink_filter_id)?;
+            }
+            if let Some(drain) = drain.as_mut() {
+                self.discard_filter_drain_events(sink_filter_id, drain)?;
+            }
+            drain
+        };
         self.pipeline
             .clear_filter_state_for_source_boundary(sink_filter_id);
         #[cfg(test)]
@@ -5151,8 +5231,9 @@ impl DemuxRuntime {
                 .commit()
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(sink_filter_id, error))?;
         }
+        progress.cleared_queues.insert(sink_filter_id);
         if detached_raw {
-            self.reset_raw_filter_boundary(sink_filter_id, generation, false)?;
+            self.reset_raw_filter_boundary(sink_filter_id, generation, false, progress)?;
         }
         Ok(())
     }
@@ -5161,6 +5242,7 @@ impl DemuxRuntime {
         &mut self,
         source_filter_id: i32,
         source_filter_generation: u64,
+        progress: &mut RawBoundaryProgress,
     ) -> Result<(), DemuxRuntimeError> {
         // configure/flushの失敗時は上流の隔離が下流を含めて処理する。
         for sink_filter_id in self.source_filter_downstream_ids(source_filter_id) {
@@ -5169,6 +5251,7 @@ impl DemuxRuntime {
                 sink_filter_id,
                 source_filter_id,
                 Some(source_filter_generation),
+                progress,
             )?;
         }
         Ok(())
@@ -5178,16 +5261,18 @@ impl DemuxRuntime {
         &mut self,
         source_filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
+        let mut progress = RawBoundaryProgress::default();
         for sink_filter_id in self.source_filter_downstream_ids(source_filter_id) {
             if let Err(error) = SourceBoundaryTxn::reset_existing_connection(
                 self,
                 sink_filter_id,
                 source_filter_id,
                 None,
+                &mut progress,
             ) {
-                return Err(
-                    error.with_isolation_result(self.quarantine_filter_runtime(sink_filter_id))
-                );
+                return Err(error.with_isolation_result(
+                    self.quarantine_filter_runtime_in_boundary(sink_filter_id, &mut progress),
+                ));
             }
         }
         Ok(())
@@ -5438,6 +5523,18 @@ impl DemuxRuntime {
         &mut self,
         filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
+        self.quarantine_filter_runtime_in_boundary(filter_id, &mut RawBoundaryProgress::default())
+    }
+
+    pub(super) fn quarantine_filter_runtime_in_boundary(
+        &mut self,
+        filter_id: i32,
+        progress: &mut RawBoundaryProgress,
+    ) -> Result<(), DemuxRuntimeError> {
+        // 同じ操作で開始済みの隔離は再実行しない。初回の結果は呼出元が保持する。
+        if !progress.isolated_filters.insert(filter_id) {
+            return Ok(());
+        }
         let downstream_ids = self.source_filter_downstream_ids(filter_id);
         let source_generation = self.filters.get(&filter_id).map(FilterRuntime::generation);
         let mut failures = FirstErrorCollector::new();
@@ -5451,7 +5548,7 @@ impl DemuxRuntime {
         if !downstream_ids.is_empty() {
             if let Some(source_generation) = source_generation {
                 if let Err(error) =
-                    self.reset_raw_filter_boundary(filter_id, source_generation, true)
+                    self.reset_raw_filter_boundary(filter_id, source_generation, true, progress)
                 {
                     failures.push_error(error);
                     self.state = DemuxRuntimeState::Quarantined;
@@ -5466,9 +5563,12 @@ impl DemuxRuntime {
                     sink_filter_id,
                     filter_id,
                     Some(source_generation),
+                    progress,
                 ) {
                     failures.push_error(error);
-                    failures.push_result(self.quarantine_filter_runtime(sink_filter_id));
+                    failures.push_result(
+                        self.quarantine_filter_runtime_in_boundary(sink_filter_id, progress),
+                    );
                 }
             }
         }

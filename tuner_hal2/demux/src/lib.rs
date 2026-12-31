@@ -14785,83 +14785,290 @@ mod tests {
     #[test]
     fn failed_source_refresh_isolates_downstream_chain_once() {
         for configure in [false, true] {
-            let mut demux = DemuxRuntime::new(1, 1);
-            let (source, middle, sink, sibling) = (74, 75, 76, 77);
-            let raw = |pid| FilterConfig {
-                open_type: FilterOpenType::TsRaw,
-                tpid: pid,
-                kind: FilterConfigKind::TsRaw,
-            };
-            for id in [source, middle] {
-                demux
-                    .register_filter(open_filter_runtime_with_queue(
-                        id,
-                        1,
-                        FilterOpenType::TsRaw,
-                        None,
-                    ))
-                    .unwrap();
-                if !configure || id != source {
-                    demux
-                        .configure_filter_runtime_with_typed_request(
-                            FilterRuntimeConfigureRequest::new(id, raw(0x100)),
-                        )
-                        .1
-                        .unwrap();
+            for broken in [75, 77, 79] {
+                for fault in 0..3 {
+                    for last_generation in [false, true] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        let source = 74;
+                        let raw = FilterConfig {
+                            open_type: FilterOpenType::TsRaw,
+                            tpid: 0x100,
+                            kind: FilterConfigKind::TsRaw,
+                        };
+                        for id in [source, 75, 77, 79] {
+                            demux
+                                .register_filter(open_filter_runtime_with_queue(
+                                    id,
+                                    1,
+                                    FilterOpenType::TsRaw,
+                                    None,
+                                ))
+                                .unwrap();
+                            if !configure || id != source {
+                                demux
+                                    .configure_filter_runtime_with_typed_request(
+                                        FilterRuntimeConfigureRequest::new(id, raw.clone()),
+                                    )
+                                    .1
+                                    .unwrap();
+                                demux.start_filter_runtime(id).unwrap();
+                                demux.stop_filter_runtime(id).unwrap();
+                            }
+                        }
+                        for branch in [75, 77, 79] {
+                            let leaf = branch + 1;
+                            start_wildcard_pes_filter_for_test(&mut demux, leaf, 0x100);
+                            demux.stop_filter_runtime(leaf).unwrap();
+                            demux.set_filter_source_non_null(branch, source).1.unwrap();
+                            demux.set_filter_source_non_null(leaf, branch).1.unwrap();
+                            for id in [branch, leaf] {
+                                let mut snapshot = demux.filter_snapshot(id).unwrap();
+                                snapshot.source_relation_generation = if id == broken && fault == 0
+                                {
+                                    u64::MAX
+                                } else if last_generation {
+                                    u64::MAX - 1
+                                } else {
+                                    2
+                                };
+                                demux.filter_mut(id).unwrap().restore(snapshot);
+                            }
+                        }
+                        match fault {
+                            1 => demux.close_filter_producer_gate_for_test(broken),
+                            2 => demux.poison_filter_producer_gate_for_test(broken),
+                            _ => {}
+                        }
+                        let result = if configure {
+                            demux
+                                .configure_filter_runtime_with_typed_request(
+                                    FilterRuntimeConfigureRequest::new(source, raw.clone()),
+                                )
+                                .1
+                                .map(|_| ())
+                        } else {
+                            demux
+                                .execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(
+                                    source,
+                                ))
+                                .1
+                        };
+                        let error = result.unwrap_err();
+                        assert_eq!(error.id, Some(broken));
+                        assert!(match fault {
+                            0 => error.kind == DemuxRuntimeErrorKind::GenerationExhausted,
+                            1 => error.kind == DemuxRuntimeErrorKind::QueueRuntimeFailure,
+                            _ => matches!(
+                                error.kind,
+                                DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                            ),
+                        });
+                        let secondary = error.isolation_error().unwrap();
+                        assert_eq!(secondary.id, Some(broken));
+                        assert!(match fault {
+                            0 => secondary.kind == DemuxRuntimeErrorKind::GenerationExhausted,
+                            1 => secondary.kind == DemuxRuntimeErrorKind::QueueRuntimeFailure,
+                            _ => matches!(
+                                secondary.kind,
+                                DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                            ),
+                        });
+                        assert_eq!(
+                            demux.filter_snapshot(source).unwrap().state,
+                            FilterRuntimeState::Failed
+                        );
+                        let initial = if last_generation { u64::MAX - 1 } else { 2 };
+                        for branch in [75, 77, 79] {
+                            let snapshot = demux.filter_snapshot(branch).unwrap();
+                            let leaf = demux.filter_snapshot(branch + 1).unwrap();
+                            if branch == broken {
+                                assert_eq!(snapshot.state, FilterRuntimeState::Failed);
+                                assert_eq!(leaf.source_relation_generation, initial + 1);
+                            } else {
+                                assert_eq!(snapshot.state, FilterRuntimeState::Stopped);
+                                assert_eq!(snapshot.source_relation_generation, initial + 1);
+                                assert_eq!(leaf.source_relation_generation, initial);
+                            }
+                            assert_eq!(leaf.state, FilterRuntimeState::Stopped);
+                        }
+                    }
                 }
             }
-            for id in [sink, sibling] {
-                start_wildcard_pes_filter_for_test(&mut demux, id, 0x100);
-                demux.stop_filter_runtime(id).unwrap();
-            }
-            demux.set_filter_source_non_null(middle, source).1.unwrap();
-            demux.set_filter_source_non_null(sink, middle).1.unwrap();
-            demux.set_filter_source_non_null(sibling, source).1.unwrap();
-            for (id, generation) in [
-                (middle, u64::MAX),
-                (sink, u64::MAX - 1),
-                (sibling, u64::MAX - 1),
-            ] {
-                let mut snapshot = demux.filter_snapshot(id).unwrap();
-                snapshot.source_relation_generation = generation;
-                demux.filter_mut(id).unwrap().restore(snapshot);
-            }
-            let result = if configure {
-                demux
-                    .configure_filter_runtime_with_typed_request(
-                        FilterRuntimeConfigureRequest::new(source, raw(0x100)),
-                    )
-                    .1
-                    .map(|_| ())
-            } else {
-                demux
-                    .execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(source))
-                    .1
-            };
-            let error = result.unwrap_err();
-            assert_eq!(
-                error.primary_error(),
-                DemuxRuntimeError::generation_exhausted(Some(middle))
-            );
-            assert_eq!(
-                error.isolation_error().unwrap().primary_error(),
-                error.primary_error()
-            );
-            assert_eq!(
-                demux.filter_snapshot(source).unwrap().state,
-                FilterRuntimeState::Failed
-            );
-            assert_eq!(
-                demux.filter_snapshot(middle).unwrap().state,
-                FilterRuntimeState::Failed
-            );
-            let leaf = demux.filter_snapshot(sink).unwrap();
-            assert_eq!(leaf.state, FilterRuntimeState::Stopped);
-            assert_eq!(leaf.source_relation_generation, u64::MAX);
-            let sibling = demux.filter_snapshot(sibling).unwrap();
-            assert_eq!(sibling.state, FilterRuntimeState::Stopped);
-            assert_eq!(sibling.source_relation_generation, u64::MAX);
         }
+    }
+
+    #[test]
+    fn raw_boundary_isolates_deep_failure_only_once_for_every_operation() {
+        for operation in 0..5 {
+            for broken in [75, 76, 79] {
+                for fault in 0..3 {
+                    for last_generation in [false, true] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        let (upstream, root) = (73, 74);
+                        let raw = FilterConfig {
+                            open_type: FilterOpenType::TsRaw,
+                            tpid: 0x100,
+                            kind: FilterConfigKind::TsRaw,
+                        };
+                        for id in upstream..=80 {
+                            demux
+                                .register_filter(open_filter_runtime_with_queue(
+                                    id,
+                                    1,
+                                    FilterOpenType::TsRaw,
+                                    None,
+                                ))
+                                .unwrap();
+                            if operation != 0 || id != root {
+                                demux
+                                    .configure_filter_runtime_with_typed_request(
+                                        FilterRuntimeConfigureRequest::new(id, raw.clone()),
+                                    )
+                                    .1
+                                    .unwrap();
+                                demux.start_filter_runtime(id).unwrap();
+                                demux.stop_filter_runtime(id).unwrap();
+                            }
+                            if id > root || (id == root && operation == 3) {
+                                demux.set_filter_source_non_null(id, id - 1).1.unwrap();
+                            }
+                        }
+                        let child = broken + 1;
+                        let initial = if last_generation { u64::MAX - 1 } else { 2 };
+                        let mut snapshot = demux.filter_snapshot(child).unwrap();
+                        snapshot.source_relation_generation = initial;
+                        demux.filter_mut(child).unwrap().restore(snapshot);
+                        if fault == 2 {
+                            let mut snapshot = demux.filter_snapshot(broken).unwrap();
+                            snapshot.source_relation_generation = u64::MAX;
+                            demux.filter_mut(broken).unwrap().restore(snapshot);
+                        }
+                        if fault == 1 {
+                            demux.poison_filter_producer_gate_for_test(broken);
+                        } else {
+                            demux.close_filter_producer_gate_for_test(broken);
+                        }
+                        let result = match operation {
+                            0 => demux
+                                .configure_filter_runtime_with_typed_request(
+                                    FilterRuntimeConfigureRequest::new(root, raw.clone()),
+                                )
+                                .1
+                                .map(|_| ()),
+                            1 => {
+                                demux
+                                    .execute_filter_queue_cleanup(
+                                        FilterRuntimeOperationRequest::new(root),
+                                    )
+                                    .1
+                            }
+                            2 => demux
+                                .set_filter_source_non_null(root, upstream)
+                                .1
+                                .map(|_| ()),
+                            3 => demux.disconnect_filter_source(root).1,
+                            _ => demux.remove_filter(root).map(|_| ()),
+                        };
+                        let error = result.unwrap_err();
+                        assert_eq!(
+                            error.id,
+                            Some(broken),
+                            "operation={operation} fault={fault} broken={broken}"
+                        );
+                        assert_eq!(
+                            demux.filter_snapshot(broken).unwrap().state,
+                            FilterRuntimeState::Failed
+                        );
+                        let child = demux.filter_snapshot(child).unwrap();
+                        assert_eq!(
+                            child.state,
+                            FilterRuntimeState::Stopped,
+                            "operation={operation} fault={fault} broken={broken}"
+                        );
+                        assert_eq!(
+                            child.source_relation_generation,
+                            initial + 1,
+                            "operation={operation} fault={fault} broken={broken}"
+                        );
+                        let generation_primary =
+                            fault == 2 && broken == 75 && (operation <= 1 || operation == 4);
+                        assert!(if fault == 1 {
+                            matches!(
+                                error.kind,
+                                DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                            )
+                        } else if generation_primary {
+                            error.kind == DemuxRuntimeErrorKind::GenerationExhausted
+                        } else {
+                            error.kind == DemuxRuntimeErrorKind::QueueRuntimeFailure
+                        });
+                        // 上流refreshの直下で失敗すると隔離中の再取得も実際に失敗する。
+                        // 深い枝の閉鎖は既に局所隔離成功なので、二次失敗を作らない。
+                        if fault == 1 || (broken == 75 && operation <= 1) {
+                            let isolation = error.isolation_error().unwrap();
+                            assert_eq!(isolation.id, Some(broken));
+                            assert!(if fault == 1 {
+                                matches!(
+                                    isolation.kind,
+                                    DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                                )
+                            } else {
+                                isolation.kind == error.kind
+                            });
+                        } else {
+                            assert_eq!(error.isolation_error(), None);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_boundary_preserves_first_primary_and_later_actual_isolation_failure() {
+        let mut demux = DemuxRuntime::new(1, 1);
+        let raw = FilterConfig {
+            open_type: FilterOpenType::TsRaw,
+            tpid: 0x100,
+            kind: FilterConfigKind::TsRaw,
+        };
+        for id in 74..=78 {
+            demux
+                .register_filter(open_filter_runtime_with_queue(
+                    id,
+                    1,
+                    FilterOpenType::TsRaw,
+                    None,
+                ))
+                .unwrap();
+            demux
+                .configure_filter_runtime_with_typed_request(FilterRuntimeConfigureRequest::new(
+                    id,
+                    raw.clone(),
+                ))
+                .1
+                .unwrap();
+        }
+        for (source, sink) in [(74, 75), (75, 76), (74, 77), (77, 78)] {
+            demux.set_filter_source_non_null(sink, source).1.unwrap();
+        }
+        // Raw走査は77の枝を先に処理する。主因の閉鎖は隔離可能でも、後続の汚染は失敗として残す。
+        demux.close_filter_producer_gate_for_test(78);
+        demux.poison_filter_producer_gate_for_test(76);
+        let error = demux
+            .execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(74))
+            .1
+            .unwrap_err();
+        assert_eq!(
+            error.primary_error(),
+            DemuxRuntimeError::queue_runtime_failure(78)
+        );
+        let cleanup = error.isolation_error().unwrap();
+        assert_eq!(cleanup.id, Some(76));
+        assert!(matches!(
+            cleanup.kind,
+            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+        ));
     }
 
     #[test]

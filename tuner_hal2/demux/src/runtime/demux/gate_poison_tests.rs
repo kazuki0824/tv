@@ -386,6 +386,48 @@ fn filter_missing_during_configure_or_flush_distinguishes_absent_object_from_gat
 }
 
 #[test]
+fn independent_quarantine_still_resets_same_generation_relation() {
+    let (mut demux, _) = configured_filter();
+    let request = OpenFilterRequest {
+        open_type: FilterOpenType::TsRaw,
+        buffer_size: 4096,
+        callback_present: true,
+    };
+    demux
+        .register_filter(DemuxRuntime::open_filter_runtime_from_request(
+            18, 1, &request, None,
+        ))
+        .unwrap();
+    demux
+        .configure_filter_runtime(
+            18,
+            FilterPipelineConfig {
+                tpid: Some(0x123),
+                raw: false,
+                record_index: None,
+            },
+        )
+        .unwrap();
+    demux.set_filter_source_non_null(18, 17).1.unwrap();
+    let before = demux.filter_snapshot(18).unwrap();
+    demux.quarantine_filter_runtime(17).unwrap();
+    let after = demux.filter_snapshot(18).unwrap();
+    assert_eq!(before.source, after.source);
+    assert_eq!(
+        after.source_relation_generation,
+        before.source_relation_generation + 1
+    );
+    demux.quarantine_filter_runtime(17).unwrap();
+    assert_eq!(
+        demux
+            .filter_snapshot(18)
+            .unwrap()
+            .source_relation_generation,
+        before.source_relation_generation + 2
+    );
+}
+
+#[test]
 fn old_output_fence_distinguishes_empty_data_active_work_and_failed_verification() {
     for pending in [false, true] {
         for bytes in [false, true] {

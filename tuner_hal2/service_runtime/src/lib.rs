@@ -66,21 +66,21 @@ pub use diagnostics::{
     ChildOpenRollbackDiagnosticSnapshot, ChildOpenRollbackKind, ChildOpenRollbackOutcome,
     ChildOpenRollbackPhase, ClassifiedWorkerTerminalResult, DemuxTransactionDiagnosticId,
     DemuxTransactionDiagnosticKind, DemuxTransactionDiagnosticRecord,
-    DemuxTransactionDiagnosticSnapshot, DescramblerDiagnosticKind, DescramblerDiagnosticPhase,
-    DescramblerDiagnosticRecord, DescramblerDiagnosticSnapshot, DiagnosticSnapshot,
-    DvrPostCommitNotificationDiagnosticRecord, DvrPostCommitNotificationDiagnosticSnapshot,
-    DvrPostCommitNotificationFailureKind, DvrPostCommitNotificationPhase,
-    DvrStatusNotifierCleanupDiagnosticRecord, DvrStatusNotifierCleanupDiagnosticSnapshot,
-    FilterCallbackDeliveryDiagnosticPhase, FilterCallbackDeliveryDiagnosticRecord,
-    FilterCallbackDeliveryDiagnosticSnapshot, FrontendBackendDiagnosticSnapshot,
-    FrontendCallbackDeliveryDiagnosticPhase, FrontendCallbackDeliveryDiagnosticRecord,
-    FrontendCallbackDeliveryDiagnosticSnapshot, FrontendDiagnosticSnapshot, FrontendPacketHeader,
-    LnbBackendFailureClass, LnbBackendFailureDiagnosticRecord, PacketDeliveryFailureTotals,
-    PacketPipelineDiagnosticRecord, QueueDescriptorQueryDiagnosticRecord,
-    QueueDescriptorQueryDiagnosticSnapshot, SharedCallbackArtifactRuntimeSplitDiagnostics,
-    SharedDvrPostCommitNotificationDiagnostics, SharedDvrStatusNotifierCleanupDiagnostics,
-    StartupDiagnosticKind, StartupDiagnosticPhase, StartupDiagnosticRecord,
-    StartupDiagnosticSnapshot, WorkerFailureCategory,
+    DemuxTransactionDiagnosticSnapshot, DemuxUnregisterTarget, DescramblerDiagnosticKind,
+    DescramblerDiagnosticPhase, DescramblerDiagnosticRecord, DescramblerDiagnosticSnapshot,
+    DiagnosticSnapshot, DvrPostCommitNotificationDiagnosticRecord,
+    DvrPostCommitNotificationDiagnosticSnapshot, DvrPostCommitNotificationFailureKind,
+    DvrPostCommitNotificationPhase, DvrStatusNotifierCleanupDiagnosticRecord,
+    DvrStatusNotifierCleanupDiagnosticSnapshot, FilterCallbackDeliveryDiagnosticPhase,
+    FilterCallbackDeliveryDiagnosticRecord, FilterCallbackDeliveryDiagnosticSnapshot,
+    FrontendBackendDiagnosticSnapshot, FrontendCallbackDeliveryDiagnosticPhase,
+    FrontendCallbackDeliveryDiagnosticRecord, FrontendCallbackDeliveryDiagnosticSnapshot,
+    FrontendDiagnosticSnapshot, FrontendPacketHeader, LnbBackendFailureClass,
+    LnbBackendFailureDiagnosticRecord, PacketDeliveryFailureTotals, PacketPipelineDiagnosticRecord,
+    QueueDescriptorQueryDiagnosticRecord, QueueDescriptorQueryDiagnosticSnapshot,
+    SharedCallbackArtifactRuntimeSplitDiagnostics, SharedDvrPostCommitNotificationDiagnostics,
+    SharedDvrStatusNotifierCleanupDiagnostics, StartupDiagnosticKind, StartupDiagnosticPhase,
+    StartupDiagnosticRecord, StartupDiagnosticSnapshot, WorkerFailureCategory,
 };
 pub use dispatch::{dispatch_target_for, ServiceRuntimeDispatchTarget};
 pub use frontend_ops::{
@@ -136,8 +136,9 @@ pub use object_table::{
     RuntimeObjectTableError, RuntimeOwnerRelation,
 };
 pub use registry::{
-    FrontendCapabilitySnapshot, FrontendRuntimeId, FrontendScalarCapability,
-    IsdbtSegmentCapability, LnbRegistry, LnbRegistryProfile, SatellitePowerTopology,
+    DvrRuntimeId, FilterRuntimeId, FrontendCapabilitySnapshot, FrontendRuntimeId,
+    FrontendScalarCapability, IsdbtSegmentCapability, LnbRegistry, LnbRegistryProfile,
+    SatellitePowerTopology,
 };
 pub use root_method_txn::{
     RootCommandRequest, RootDemuxCapabilitiesSnapshot, RootDemuxInfoSnapshot,

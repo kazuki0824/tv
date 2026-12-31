@@ -3169,6 +3169,202 @@ mod raw_filter_event_projection_tests {
     }
 
     #[cfg(feature = "test-playback-fmq")]
+    fn assert_child_unregister_preserves_actual_downstream_failure_and_isolation(record: bool) {
+        use crate::diagnostics::DemuxUnregisterTarget;
+        use maleicacid_tuner_hal2_demux::{
+            DemuxRuntimeErrorKind, DvrRuntimeOperationRequest, FilterRuntimeOperationRequest,
+            QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind, RecordIndexSettings,
+        };
+        use maleicacid_tuner_hal2_domain_request::DvrDataFormat;
+        let pid = 0x123;
+        for fault in 0..3 {
+            let setup = || {
+                let (mut runtime, demux_id, leaf) = if record {
+                    configured_raw_filter(
+                        FilterOpenType::TsRecord,
+                        pid,
+                        FilterConfigKind::TsRecord(RecordIndexSettings {
+                            ts_index_mask:
+                                maleicacid_tuner_hal2_demux::DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                            sc_index_type: maleicacid_tuner_hal2_demux::RECORD_SC_TYPE_NONE,
+                            sc_index_mask: 0,
+                        }),
+                    )
+                } else {
+                    configured_raw_filter(
+                        FilterOpenType::TsPes,
+                        pid,
+                        FilterConfigKind::TsPes(PesSettings {
+                            stream_id: 0xe0,
+                            raw: false,
+                        }),
+                    )
+                };
+                let target = if record {
+                    let dvr = runtime.allocate_dvr_runtime(demux_id).unwrap().id;
+                    runtime
+                        .register_demux_dvr_runtime(
+                            demux_id,
+                            dvr.0,
+                            &OpenDvrRequest {
+                                kind: DvrOpenKind::Record,
+                                buffer_size: 4096,
+                            },
+                            true,
+                        )
+                        .unwrap();
+                    runtime
+                        .configure_dvr_runtime_request(
+                            dvr.0,
+                            DvrConfigureRequest {
+                                kind: DvrConfigureKind::Record,
+                                status_mask: 0,
+                                low_threshold_bytes: 0,
+                                high_threshold_bytes: TS_PACKET_SIZE as i64,
+                                data_format: DvrDataFormat::Ts,
+                                packet_size: TS_PACKET_SIZE as i64,
+                            },
+                        )
+                        .unwrap();
+                    runtime.attach_dvr_filter(dvr.0, leaf).unwrap();
+                    DemuxUnregisterTarget::Dvr(dvr)
+                } else {
+                    let (root, _) = attach_test_raw_chain(&mut runtime, demux_id, leaf, pid, 2);
+                    DemuxUnregisterTarget::Filter(FilterRuntimeId(root))
+                };
+                let demux = runtime
+                    .registry
+                    .demux_runtime(DemuxRuntimeId(demux_id))
+                    .unwrap();
+                match fault {
+                    1 => demux.close_filter_producer_gate_for_test(leaf),
+                    2 => demux.poison_filter_producer_gate_for_test(leaf),
+                    _ => {}
+                }
+                (runtime, demux_id, leaf, target)
+            };
+            // 同じ構成の独立したDemuxを直接操作し、サービス境界で情報が変質しないか照合する。
+            let (mut direct, direct_demux, direct_leaf, direct_target) = setup();
+            let demux = direct
+                .registry
+                .demux_runtime_mut(DemuxRuntimeId(direct_demux))
+                .unwrap();
+            let direct_result = match direct_target {
+                DemuxUnregisterTarget::Filter(id) => demux
+                    .remove_filter_from_typed_request(FilterRuntimeOperationRequest::new(id.0))
+                    .map(|_| ()),
+                DemuxUnregisterTarget::Dvr(id) => {
+                    demux.remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(id.0))
+                }
+            };
+            let (mut runtime, demux_id, leaf, target) = setup();
+            assert_eq!(
+                (demux_id, leaf, target),
+                (direct_demux, direct_leaf, direct_target)
+            );
+            let result = match target {
+                DemuxUnregisterTarget::Filter(id) => runtime
+                    .unregister_filter_runtime(id.0)
+                    .map(|removed| removed.is_some()),
+                DemuxUnregisterTarget::Dvr(id) => runtime
+                    .unregister_dvr_runtime(id.0)
+                    .map(|removed| removed.is_some()),
+            };
+            let records = runtime.demux_transaction_diagnostics();
+            let demux = runtime
+                .registry
+                .demux_runtime(DemuxRuntimeId(demux_id))
+                .unwrap();
+            let registry_present = match target {
+                DemuxUnregisterTarget::Filter(id) => runtime.registry.filter(id).is_some(),
+                DemuxUnregisterTarget::Dvr(id) => runtime.registry.dvr(id).is_some(),
+            };
+            if fault == 0 {
+                direct_result.unwrap();
+                assert!(result.unwrap());
+                assert!(records.records().is_empty());
+                assert!(!registry_present);
+                assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                continue;
+            }
+            assert!(registry_present);
+            assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+            let direct_error = direct_result.unwrap_err();
+            let public_error = result.unwrap_err();
+            let [DemuxTransactionDiagnosticRecord::ChildUnregister {
+                demux_id: recorded_demux,
+                target: recorded_target,
+                runtime_error,
+                error,
+                ..
+            }] = records.records()
+            else {
+                panic!("登録解除失敗の型付き診断を1件記録すること");
+            };
+            assert_eq!((*recorded_demux, *recorded_target), (demux_id, target));
+            assert_eq!(runtime_error, &direct_error);
+            assert_eq!(runtime_error.id, Some(leaf));
+            assert_eq!(error, &public_error);
+            if fault == 1 {
+                assert_eq!(
+                    runtime_error.kind,
+                    DemuxRuntimeErrorKind::QueueRuntimeFailure
+                );
+                assert!(runtime_error.isolation_error().is_none());
+                assert!(matches!(public_error, HalError::CleanupFailed { .. }));
+                assert!(public_error.cleanup_error().is_none());
+            } else {
+                let assert_poison = |failure: &maleicacid_tuner_hal2_demux::DemuxRuntimeError,
+                                     hal: &HalError| {
+                    assert_eq!(failure.id, Some(leaf));
+                    let DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(QueueRuntimeError {
+                        kind:
+                            QueueRuntimeErrorKind::GateLockPoisoned {
+                                lock: QueueRuntimeLockKind::FilterProducerDrainGateData,
+                                poison_count,
+                                counter_saturated,
+                                producer_release,
+                                drain_rollback,
+                            },
+                        ..
+                    }) = failure.kind
+                    else {
+                        panic!("実際のgate汚染を保持すること");
+                    };
+                    assert!(poison_count > 0);
+                    assert_eq!(
+                        *hal,
+                        HalError::FilterGateLockPoisoned {
+                            filter_id: Some(leaf),
+                            poison_count,
+                            counter_saturated,
+                            producer_release,
+                            drain_rollback,
+                        }
+                    );
+                };
+                assert_poison(runtime_error, public_error.primary_error());
+                assert_poison(
+                    runtime_error.isolation_error().unwrap(),
+                    public_error.cleanup_error().unwrap(),
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn source_unregister_preserves_actual_downstream_failure_and_isolation() {
+        assert_child_unregister_preserves_actual_downstream_failure_and_isolation(false);
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn record_dvr_unregister_preserves_actual_downstream_failure_and_isolation() {
+        assert_child_unregister_preserves_actual_downstream_failure_and_isolation(true);
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn same_settings_reconfigure_preserves_primary_without_fabricating_rollback() {
         use maleicacid_tuner_hal2_demux::{

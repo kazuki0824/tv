@@ -1,6 +1,6 @@
 use crate::packet_pipeline::{PipelineOpenKind, PipelineResetReport};
 
-use super::demux::{DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind};
+use super::demux::{DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind, RawBoundaryProgress};
 use super::filter::FilterSource;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -166,7 +166,11 @@ impl SourceBoundaryTxn {
         sink_filter_id: i32,
         source_filter_id: i32,
         next_source_generation: Option<u64>,
+        progress: &mut RawBoundaryProgress,
     ) -> Result<(), DemuxRuntimeError> {
+        if progress.relation_processed(sink_filter_id) {
+            return Ok(());
+        }
         let snapshot = demux.filter_snapshot(sink_filter_id)?;
         if !matches!(
             snapshot.source,
@@ -182,6 +186,7 @@ impl SourceBoundaryTxn {
         demux.reset_connected_source_output_boundary(
             sink_filter_id,
             next_source_generation.is_none(),
+            progress,
         )?;
         demux.commit_source_relation(
             sink_filter_id,
@@ -192,7 +197,9 @@ impl SourceBoundaryTxn {
                     source_filter_generation,
                 }
             }),
-        )
+        )?;
+        progress.record_relation_commit(sink_filter_id);
+        Ok(())
     }
 }
 
@@ -380,13 +387,16 @@ impl SourceBoundaryOperation {
         }
 
         self.record_step(SourceBoundaryStep::StreamBoundary);
-        let stream_boundary_result = demux.apply_filter_source_stream_boundary(self.sink_filter_id);
+        let mut progress = RawBoundaryProgress::default();
+        let stream_boundary_result =
+            demux.apply_filter_source_stream_boundary(self.sink_filter_id, &mut progress);
         match stream_boundary_result {
             Ok(reset_report) => self.reset_report = Some(reset_report),
             Err(err) => {
                 self.record_step(SourceBoundaryStep::Quarantine);
-                let err =
-                    err.with_isolation_result(demux.quarantine_filter_runtime(self.sink_filter_id));
+                let err = err.with_isolation_result(
+                    demux.quarantine_filter_runtime_in_boundary(self.sink_filter_id, &mut progress),
+                );
                 let outcome = SourceBoundaryOutcome::Isolated {
                     step: SourceBoundaryStep::StreamBoundary,
                     primary_error: err.kind,
@@ -405,8 +415,9 @@ impl SourceBoundaryOperation {
         );
         if let Err(err) = commit_result {
             self.record_step(SourceBoundaryStep::Quarantine);
-            let err =
-                err.with_isolation_result(demux.quarantine_filter_runtime(self.sink_filter_id));
+            let err = err.with_isolation_result(
+                demux.quarantine_filter_runtime_in_boundary(self.sink_filter_id, &mut progress),
+            );
             let outcome = SourceBoundaryOutcome::Isolated {
                 step: SourceBoundaryStep::Commit,
                 primary_error: err.kind,
