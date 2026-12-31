@@ -8060,7 +8060,8 @@ mod scan_contract_tests {
                     .poison_filter_producer_gate_for_test(100 + failure as i32);
             }
             for _ in 0..3 {
-                let result = service.prepare_bound_demux_runtime_rollback_tokens(frontend_id);
+                let result = service
+                    .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id));
                 if let Some(failure) = failure {
                     assert!(matches!(
                         result.unwrap_err(),
@@ -8096,7 +8097,7 @@ mod scan_contract_tests {
                 let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
                 let mut service = runtime.lock().unwrap();
                 let tokens = service
-                    .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
+                    .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
                     .unwrap();
                 assert_eq!(rollback_batch_counts(&service, &ids), [1, 1, 1]);
                 if let Some(failure) = failure {
@@ -8176,7 +8177,7 @@ mod scan_contract_tests {
                 let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
                 let mut service = runtime.lock().unwrap();
                 let tokens = service
-                    .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
+                    .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
                     .unwrap();
                 let registry = service.registry_mut_for_test();
                 let entry = registry.unregister_demux(ids[replaced]).unwrap().unwrap();
@@ -8246,7 +8247,7 @@ mod scan_contract_tests {
                 let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
                 let mut service = runtime.lock().unwrap();
                 let tokens = service
-                    .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
+                    .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
                     .unwrap();
                 service
                     .registry_mut_for_test()
