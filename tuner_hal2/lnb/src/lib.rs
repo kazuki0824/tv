@@ -3,15 +3,8 @@ mod lifecycle_txn;
 mod rail_registry;
 mod runtime;
 
-pub use apply_txn::{
-    apply_lnb_state_with_txn, finish_lnb_state_apply, prepare_fixed_power_off_recovery,
-    prepare_lnb_state_apply, prepare_public_lnb_voltage_apply, LnbApplyOutcome, LnbApplyStep,
-    PreparedLnbStateApply,
-};
-pub use lifecycle_txn::{
-    close_lnb_lifecycle, record_lnb_drop_leak_lifecycle, LnbLifecycleOutcome,
-    LnbLifecycleOutcomeReason, LnbLifecycleReason, LnbLifecycleStep, PreparedLnbClose,
-};
+pub use apply_txn::PreparedLnbStateApply;
+pub use lifecycle_txn::{LnbLifecycleReason, PreparedLnbClose};
 pub use rail_registry::{
     FixedPowerBeginReservation, FixedPowerLeaseAcquisition, FixedPowerLeaseIdentity,
     FixedPowerLeaseRelease, FixedPowerLeaseRetention, LnbCompletionFailure, LnbRailRegistry,

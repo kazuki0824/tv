@@ -102,10 +102,22 @@ impl PartialEq for LnbOwnerIdentity {
 impl Eq for LnbOwnerIdentity {}
 
 /// LNBの永続状態所有者。準備票を発行したruntimeを複製できない。
-/// ```compile_fail
+/// ```compile_fail,E0624
 /// use maleicacid_tuner_hal2_lnb::LnbRuntime;
-/// let runtime = LnbRuntime::new(1);
-/// let _duplicate = runtime.clone();
+/// let _ = LnbRuntime::new(1);
+/// ```
+/// ```compile_fail,E0624
+/// use maleicacid_tuner_hal2_lnb::LnbRuntime;
+/// fn mutate(runtime: &mut LnbRuntime) {
+///     runtime.set_callback_registered(true);
+/// }
+/// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_lnb::{LnbRailRegistry, LnbRuntime};
+/// fn duplicate(registry: &LnbRailRegistry) -> LnbRuntime {
+///     let runtime = registry.runtime(maleicacid_tuner_hal2_common::LnbRuntimeId(1)).unwrap();
+///     runtime.clone()
+/// }
 /// ```
 #[derive(Debug)]
 pub struct LnbRuntime {
@@ -122,7 +134,7 @@ pub struct LnbRuntime {
 }
 
 impl LnbRuntime {
-    pub fn new(lnb_id: i32) -> Self {
+    pub(crate) fn new(lnb_id: i32) -> Self {
         let safe = LnbElectricalState::safe();
         Self {
             owner_identity: LnbOwnerIdentity::new(),
@@ -157,21 +169,12 @@ impl LnbRuntime {
             .unwrap_or_else(LnbElectricalState::safe)
     }
 
-    pub(crate) fn last_committed_backend_state_is_safe(&self) -> bool {
-        self.backend_committed_state == Some(LnbElectricalState::safe())
-    }
     pub fn public_voltage_demand(&self) -> Option<LnbVoltage> {
         self.public_voltage_requested
     }
 
     pub fn has_public_voltage_demand(&self) -> bool {
         self.public_voltage_requested.is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_confirmed_public_voltage(&self) -> bool {
-        self.state == LnbRuntimeState::Open
-            && self.public_voltage_requested == Some(self.registry_state.voltage)
     }
 
     pub fn callback_registered(&self) -> bool {
@@ -215,7 +218,7 @@ impl LnbRuntime {
         }
     }
 
-    pub fn set_callback_registered(&mut self, registered: bool) {
+    pub(crate) fn set_callback_registered(&mut self, registered: bool) {
         if matches!(
             self.state,
             LnbRuntimeState::Open | LnbRuntimeState::Applying
@@ -224,7 +227,7 @@ impl LnbRuntime {
         }
     }
 
-    pub fn reopen_after_public_open(&mut self) -> Result<(), LnbFailureRecord> {
+    pub(crate) fn reopen_after_public_open(&mut self) -> Result<(), LnbFailureRecord> {
         match self.state {
             LnbRuntimeState::Open => Ok(()),
             LnbRuntimeState::Closed => {
@@ -241,7 +244,7 @@ impl LnbRuntime {
         }
     }
 
-    pub fn checked_next_generation(&self) -> Result<u64, LnbFailureRecord> {
+    pub(crate) fn checked_next_generation(&self) -> Result<u64, LnbFailureRecord> {
         self.generation.checked_add(1).ok_or(LnbFailureRecord {
             lnb_id: self.lnb_id,
             kind: LnbFailureKind::GenerationOverflow,
@@ -473,7 +476,9 @@ impl LnbRuntime {
         })
     }
 
-    pub fn record_unclosed_drop(&mut self) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {
+    pub(crate) fn record_unclosed_drop(
+        &mut self,
+    ) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {
         if self.state == LnbRuntimeState::Closed {
             return Ok(None);
         }
