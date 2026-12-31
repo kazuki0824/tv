@@ -328,25 +328,20 @@ pub enum ObjectRuntimeCleanupKind {
 #[derive(Debug, Eq, PartialEq)]
 pub struct ObjectRuntimeCleanupCommand {
     fence: ObjectCleanupExecutionFence,
-    kind: ObjectRuntimeCleanupKind,
     entries: Vec<RuntimeObjectEntry>,
 }
 
 impl ObjectRuntimeCleanupCommand {
-    fn new(
-        kind: ObjectRuntimeCleanupKind,
-        entries: Vec<RuntimeObjectEntry>,
-        fence: ObjectCleanupExecutionFence,
-    ) -> Self {
-        Self {
-            kind,
-            entries,
-            fence,
-        }
+    fn new(entries: Vec<RuntimeObjectEntry>, fence: ObjectCleanupExecutionFence) -> Self {
+        Self { entries, fence }
     }
 
     pub fn kind(&self) -> ObjectRuntimeCleanupKind {
-        self.kind
+        if self.fence.is_close_attempt() {
+            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister
+        } else {
+            ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister
+        }
     }
 
     pub fn entries(&self) -> &[RuntimeObjectEntry] {
@@ -359,7 +354,7 @@ impl ObjectRuntimeCleanupCommand {
     ) -> Result<(), ObjectCloseCleanupFailure> {
         self.fence
             .validate(runtime, CleanupStep::UnregisterRuntime)?;
-        match self.kind {
+        match self.kind() {
             ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister => {
                 unregister_public_runtime_entries_for_close(runtime, &self.entries)
             }
@@ -373,7 +368,7 @@ impl ObjectRuntimeCleanupCommand {
         self,
         executor: &mut E,
     ) -> ObjectCleanupStepOutcome {
-        let kind = self.kind;
+        let kind = self.kind();
         let entries = self.entries.clone();
         let result = executor.execute_runtime_cleanup(self);
         ObjectCleanupStepOutcome::runtime(kind, entries, result)
@@ -977,7 +972,6 @@ impl ObjectCloseCleanupAttempt {
         }
         report.push(
             ObjectRuntimeCleanupCommand::new(
-                ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister,
                 cascade_entries,
                 fence,
             )
@@ -1158,7 +1152,6 @@ impl ObjectDropLeakQuarantinePlan {
         }
         report.push(
             ObjectRuntimeCleanupCommand::new(
-                ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister,
                 cascade_entries,
                 ObjectCleanupExecutionFence {
                     owner: owner.clone(),
@@ -4434,13 +4427,17 @@ mod frontend_root_reopen_tests {
                     Some(completion),
                 )
             };
+            assert_eq!(
+                ObjectRuntimeCleanupCommand::new(entries.clone(), fence.clone()).kind(),
+                kind
+            );
             assert!(
-                ObjectRuntimeCleanupCommand::new(kind, entries.clone(), fence.clone())
+                ObjectRuntimeCleanupCommand::new(entries.clone(), fence.clone())
                     .execute(&mut b)
                     .is_err()
             );
             assert!(b.registry().demux_runtime(id).is_some());
-            ObjectRuntimeCleanupCommand::new(kind, entries.clone(), fence.clone())
+            ObjectRuntimeCleanupCommand::new(entries.clone(), fence.clone())
                 .execute(&mut a)
                 .unwrap();
             assert!(a.registry().demux_runtime(id).is_none());
@@ -4452,7 +4449,7 @@ mod frontend_root_reopen_tests {
                     .finish_quarantined_cleanup_report(object.object_id(), object.generation(), &[])
                     .unwrap();
             }
-            assert!(ObjectRuntimeCleanupCommand::new(kind, entries, fence)
+            assert!(ObjectRuntimeCleanupCommand::new(entries, fence)
                 .execute(&mut a)
                 .is_err());
         }

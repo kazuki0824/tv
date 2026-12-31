@@ -1851,6 +1851,32 @@ fn ensure_frontend_ticket_still_targets_object(
     Ok(())
 }
 
+// 呼出し側がruntime lockを保持したまま、後続stopによる取消と不整合を区別する。
+fn cancelled_replacement_generation(
+    guard: &TunerServiceRuntime,
+    object_id: AidlObjectId,
+    object_generation: AidlObjectGeneration,
+    frontend_id: i32,
+    generation: u64,
+    mismatch: &'static str,
+) -> Result<Option<u64>, HalError> {
+    ensure_frontend_ticket_still_targets_object(guard, object_id, object_generation, frontend_id)?;
+    let query = guard.query();
+    let frontend = query.frontend_runtime(FrontendRuntimeId(frontend_id))?;
+    let current_generation = frontend.generation();
+    let has_reader = frontend.live_reader_descriptor().is_some();
+    if current_generation > generation && !has_reader {
+        return Ok(Some(current_generation));
+    }
+    if current_generation != generation || has_reader {
+        return Err(HalError::invalid_state(
+            HalInvalidStateKind::InvalidLifecycle,
+            mismatch,
+        ));
+    }
+    Ok(None)
+}
+
 fn frontend_worker_stop_outcome_generation(outcome: &FrontendWorkerStopOutcome) -> Option<u64> {
     match outcome {
         FrontendWorkerStopOutcome::NotRunning => None,
@@ -5302,6 +5328,21 @@ fn handle_frontend_worker_reaper_deadline(
     }
 }
 
+fn release_committed_replacement_reservation(
+    guard: &mut TunerServiceRuntime,
+    reaper: &FrontendWorkerReaperHandle,
+    reservation: &mut Option<FrontendWorkerReplacementReservation>,
+) -> Result<(), HalError> {
+    reservation.take().map_or(Ok(()), |reservation| {
+        reaper
+            .release_replacement_reservation(reservation)
+            .map_err(|error| {
+                guard.mark_service_critical();
+                error
+            })
+    })
+}
+
 fn finish_committed_tune_replacement(
     runtime: &SharedRuntime,
     transition: CommittedTuneReplacement,
@@ -5336,43 +5377,27 @@ fn finish_committed_tune_replacement(
             runtime,
             "service runtime lock poisoned while completing tune replacement",
         )?;
-        ensure_frontend_ticket_still_targets_object(
+        if let Some(stopped_generation) = cancelled_replacement_generation(
             &guard,
             transition.object_id,
             transition.object_generation,
             frontend_id,
-        )?;
-        let query = guard.query();
-        let frontend = query.frontend_runtime(FrontendRuntimeId(frontend_id))?;
-        let current_generation = frontend.generation();
-        let has_reader = frontend.live_reader_descriptor().is_some();
-        if current_generation > generation && !has_reader {
-            let stopped_generation = current_generation;
+            generation,
+            "frontend replacement fence changed before old worker exit",
+        )? {
             drop(guard);
-            let primary = HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "frontend replacement was cancelled by a later stop or close",
-            );
-            return Err(
-                match FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+            return fail_after_cleanup(
+                "cancelled frontend replacement power cleanup",
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "frontend replacement was cancelled by a later stop or close",
+                ),
+                FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                     runtime,
-                    crate::registry::FrontendRuntimeId(frontend_id),
+                    FrontendRuntimeId(frontend_id),
                     stopped_generation,
-                ) {
-                    Ok(()) => primary,
-                    Err(cleanup) => compose_primary_cleanup_failure(
-                        "cancelled frontend replacement power cleanup",
-                        primary,
-                        cleanup,
-                    ),
-                },
+                ),
             );
-        }
-        if current_generation != generation || has_reader {
-            return Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "frontend replacement fence changed before old worker exit",
-            ));
         }
         FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, &transition.entry)?;
         let plan = FrontendBackendTunePlan::new(
@@ -5486,15 +5511,7 @@ fn finish_committed_tune_replacement(
                     "バックエンド起動前にフロントエンド選局ワーカーが終了しました",
                 )
             })?;
-        if let Some(reservation) = reservation.take() {
-            reaper
-                .release_replacement_reservation(reservation)
-                .map_err(|error| {
-                    guard.mark_service_critical();
-                    error
-                })?;
-        }
-        Ok(())
+        release_committed_replacement_reservation(&mut guard, reaper, reservation)
     })();
     #[cfg(test)]
     if let Some((entered, resume)) =
@@ -6176,43 +6193,27 @@ fn finish_committed_scan_replacement(
             runtime,
             "service runtime lock poisoned while completing scan replacement",
         )?;
-        ensure_frontend_ticket_still_targets_object(
+        if let Some(stopped_generation) = cancelled_replacement_generation(
             &guard,
             transition.object_id,
             transition.object_generation,
             frontend_id,
-        )?;
-        let query = guard.query();
-        let current = query.frontend_runtime(FrontendRuntimeId(frontend_id))?;
-        let current_generation = current.generation();
-        let has_reader = current.live_reader_descriptor().is_some();
-        if current_generation > generation && !has_reader {
-            let stopped_generation = current_generation;
+            generation,
+            "frontend scan fence changed before old worker exit",
+        )? {
             drop(guard);
-            let primary = HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "frontend scan replacement was cancelled by a later stop or close",
-            );
-            return Err(
-                match FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+            return fail_after_cleanup(
+                "cancelled frontend replacement power cleanup",
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "frontend scan replacement was cancelled by a later stop or close",
+                ),
+                FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                     runtime,
-                    crate::registry::FrontendRuntimeId(frontend_id),
+                    FrontendRuntimeId(frontend_id),
                     stopped_generation,
-                ) {
-                    Ok(()) => primary,
-                    Err(cleanup) => compose_primary_cleanup_failure(
-                        "cancelled frontend replacement power cleanup",
-                        primary,
-                        cleanup,
-                    ),
-                },
+                ),
             );
-        }
-        if current_generation != generation || has_reader {
-            return Err(HalError::invalid_state(
-                HalInvalidStateKind::InvalidLifecycle,
-                "frontend scan fence changed before old worker exit",
-            ));
         }
         if transition.locked_continuation {
             let continuation = FrontendTuneScanTxn::complete_locked_scan_continuation(
@@ -6222,14 +6223,8 @@ fn finish_committed_scan_replacement(
                 transition.scan_request,
                 transition.candidates,
             )?;
-            let reservation_result = reservation.take().map_or(Ok(()), |reservation| {
-                reaper
-                    .release_replacement_reservation(reservation)
-                    .map_err(|error| {
-                        guard.mark_service_critical();
-                        error
-                    })
-            });
+            let reservation_result =
+                release_committed_replacement_reservation(&mut guard, reaper, reservation);
             drop(guard);
             // 予約精算失敗でも発行済み継続票を捨てない。既存の後片付け義務・世代の
             // 照合に従って解放可能な給電だけを回収し、END通知は行わず元の失敗を返す。
@@ -6388,15 +6383,7 @@ fn finish_committed_scan_replacement(
                     "バックエンド起動前にフロントエンド走査ワーカーが終了しました",
                 )
             })?;
-        if let Some(reservation) = reservation.take() {
-            reaper
-                .release_replacement_reservation(reservation)
-                .map_err(|error| {
-                    guard.mark_service_critical();
-                    error
-                })?;
-        }
-        Ok(())
+        release_committed_replacement_reservation(&mut guard, reaper, reservation)
     })();
     if let Err(cleanup) = terminal_acceptance_result {
         result = match result {

@@ -46,7 +46,6 @@ impl<T> LnbTxnCompletionFailure<T> {
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
 
 pub(crate) struct PreparedLnbLifecycleClose {
-    lnb_key: LnbRuntimeId,
     runtime_close: PreparedLnbClose,
     backend: ServiceRuntimeLnbBackendSnapshot,
 }
@@ -54,7 +53,6 @@ pub(crate) struct PreparedLnbLifecycleClose {
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
 #[derive(Debug)]
 pub(crate) struct ExecutedLnbLifecycleClose {
-    lnb_key: LnbRuntimeId,
     runtime_close: PreparedLnbClose,
     backend_result: LnbBackendApplyOutcome,
     failure_diagnostic: Option<LnbBackendFailureDiagnosticRecord>,
@@ -67,7 +65,6 @@ impl PreparedLnbLifecycleClose {
         backend_result: LnbBackendApplyOutcome,
     ) -> ExecutedLnbLifecycleClose {
         ExecutedLnbLifecycleClose {
-            lnb_key: self.lnb_key,
             runtime_close: self.runtime_close,
             backend_result,
             failure_diagnostic: None,
@@ -89,7 +86,6 @@ impl PreparedLnbLifecycleClose {
                 ),
             };
         ExecutedLnbLifecycleClose {
-            lnb_key: self.lnb_key,
             runtime_close: self.runtime_close,
             backend_result,
             failure_diagnostic,
@@ -214,7 +210,6 @@ impl<'a> LnbMutationContext<'a> {
             .prepare_lnb_close(lnb_key, reason)
             .map_err(map_lnb_failure)?;
         Ok(PreparedLnbLifecycleClose {
-            lnb_key,
             runtime_close,
             backend,
         })
@@ -225,11 +220,11 @@ impl<'a> LnbMutationContext<'a> {
         executed: ExecutedLnbLifecycleClose,
     ) -> Result<LnbRuntimeState, LnbTxnCompletionFailure<ExecutedLnbLifecycleClose>> {
         let ExecutedLnbLifecycleClose {
-            lnb_key,
             runtime_close,
             backend_result,
             failure_diagnostic,
         } = executed;
+        let lnb_key = LnbRuntimeId(runtime_close.lnb_id());
         let accepted = match self.runtime.registry_mut().finish_lnb_close(
             lnb_key,
             runtime_close,
@@ -247,7 +242,6 @@ impl<'a> LnbMutationContext<'a> {
                 return Err(LnbTxnCompletionFailure::Rejected {
                     error: map_lnb_failure(failure),
                     completed: ExecutedLnbLifecycleClose {
-                        lnb_key,
                         runtime_close: prepared,
                         backend_result: outcome,
                         failure_diagnostic,

@@ -20,7 +20,6 @@ use crate::LnbBackendFailureDiagnosticRecord;
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
 
 pub(crate) struct PreparedLnbControlTxn {
-    lnb_key: LnbRuntimeId,
     runtime_apply: PreparedLnbStateApply,
     backend: ServiceRuntimeLnbBackendSnapshot,
     reuse_confirmed_voltage: bool,
@@ -29,7 +28,6 @@ pub(crate) struct PreparedLnbControlTxn {
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
 #[derive(Debug)]
 pub(crate) struct CompletedLnbControlTxn {
-    lnb_key: LnbRuntimeId,
     runtime_apply: PreparedLnbStateApply,
     backend_result: LnbBackendApplyOutcome,
     failure_diagnostic: Option<LnbBackendFailureDiagnosticRecord>,
@@ -42,7 +40,6 @@ impl PreparedLnbControlTxn {
         backend_result: LnbBackendApplyOutcome,
     ) -> CompletedLnbControlTxn {
         CompletedLnbControlTxn {
-            lnb_key: self.lnb_key,
             runtime_apply: self.runtime_apply,
             backend_result,
             failure_diagnostic: None,
@@ -53,7 +50,6 @@ impl PreparedLnbControlTxn {
         let Some(mut backend) = ServiceRuntimeLnbProfileAdapter::new(self.backend, permit) else {
             // 不一致の物理gateではI/Oも同電圧省略も行わない。準備済み変更は明示拒否として戻す。
             return CompletedLnbControlTxn {
-                lnb_key: self.lnb_key,
                 runtime_apply: self.runtime_apply,
                 backend_result: LnbBackendApplyOutcome::Rejected(LnbFailureKind::InvalidState),
                 failure_diagnostic: None,
@@ -75,7 +71,6 @@ impl PreparedLnbControlTxn {
         };
         let failure_diagnostic = backend.take_failure_diagnostic();
         CompletedLnbControlTxn {
-            lnb_key: self.lnb_key,
             runtime_apply: self.runtime_apply,
             backend_result,
             failure_diagnostic,
@@ -242,11 +237,11 @@ impl LnbControlTxn<'_> {
         completed: CompletedLnbControlTxn,
     ) -> Result<(), LnbTxnCompletionFailure<CompletedLnbControlTxn>> {
         let CompletedLnbControlTxn {
-            lnb_key,
             runtime_apply,
             backend_result,
             failure_diagnostic,
         } = completed;
+        let lnb_key = LnbRuntimeId(runtime_apply.lnb_id());
         let accepted = match self.runtime.registry_mut().finish_lnb_state_apply(
             lnb_key,
             runtime_apply,
@@ -264,7 +259,6 @@ impl LnbControlTxn<'_> {
                 return Err(LnbTxnCompletionFailure::Rejected {
                     error: map_lnb_failure(failure),
                     completed: CompletedLnbControlTxn {
-                        lnb_key,
                         runtime_apply: prepared,
                         backend_result: outcome,
                         failure_diagnostic,
@@ -308,7 +302,6 @@ impl LnbControlTxn<'_> {
         .map_err(map_lnb_failure)?;
         let voltage = runtime_apply.target_state().voltage;
         Ok(PreparedLnbControlTxn {
-            lnb_key,
             runtime_apply,
             backend,
             reuse_confirmed_voltage: voltage != maleicacid_tuner_hal2_lnb::LnbVoltage::None

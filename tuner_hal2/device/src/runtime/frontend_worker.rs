@@ -495,81 +495,9 @@ impl FrontendWorkerStopTicket {
     pub fn submit(
         self,
     ) -> Result<Result<FrontendBackendSession, FrontendBackendSubmitFailure>, HalError> {
-        let FrontendWorkerStopTicketKind::Retained {
-            frontend_id,
-            kind,
-            generation,
-            authority,
-            ..
-        } = self.kind
-        else {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "フロントエンドbackend submitの保持権限がありません",
-            ));
-        };
-        let run = authority.execute(|value| {
-            let unknown = FrontendBackendSubmitFailure::indeterminate(
-                generation,
-                HalError::WorkerCleanupFailed {
-                    kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Interrupted,
-                },
-            );
-            let prepared = std::mem::replace(
-                value,
-                FrontendWorkerCleanup::Failed(FrontendWorkerStopOutcome::BackendSubmitFailed {
-                    frontend_id,
-                    kind,
-                    generation,
-                    failure: unknown.clone(),
-                }),
-            );
-            let FrontendWorkerCleanup::BackendSubmitPrepared {
-                plan,
-                previous_request,
-            } = prepared
-            else {
-                *value = prepared;
-                return WorkerCleanupProgress::Quarantined(Err(unknown));
-            };
-            let result = match FrontendBackendSubmitTicket::start(
-                plan,
-                previous_request.map(|request| *request),
-            ) {
-                Ok(ticket) => match ticket.wait() {
-                    Ok(result) => result,
-                    Err(error) => Err(FrontendBackendSubmitFailure::indeterminate(
-                        generation, error,
-                    )),
-                },
-                Err(error) => {
-                    let mut failure =
-                        FrontendBackendSubmitFailure::indeterminate(generation, error);
-                    failure.rollback_succeeded = true;
-                    Err(failure)
-                }
-            };
-            match &result {
-                Ok(_) => WorkerCleanupProgress::Completed(result),
-                Err(failure) if failure.rollback_succeeded => {
-                    WorkerCleanupProgress::Completed(result)
-                }
-                Err(failure) => {
-                    *value = FrontendWorkerCleanup::Failed(
-                        FrontendWorkerStopOutcome::BackendSubmitFailed {
-                            frontend_id,
-                            kind,
-                            generation,
-                            failure: failure.clone(),
-                        },
-                    );
-                    WorkerCleanupProgress::Quarantined(result)
-                }
-            }
-        })?;
-        match run {
-            WorkerCleanupRun::Completed(result) => Ok(result),
-            WorkerCleanupRun::Pending(_) => Err(HalError::internal(
+        match self.submit_with(None, FrontendBackendSubmitTicket::start)? {
+            FrontendWorkerSubmitWait::Completed(result) => Ok(result),
+            FrontendWorkerSubmitWait::TimedOut(_) => Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "同期フロントエンドbackend submitが保留のままです",
             )),
@@ -580,12 +508,12 @@ impl FrontendWorkerStopTicket {
         self,
         deadline: std::time::Instant,
     ) -> Result<FrontendWorkerSubmitWait, HalError> {
-        self.submit_until_with(deadline, FrontendBackendSubmitTicket::start)
+        self.submit_with(Some(deadline), FrontendBackendSubmitTicket::start)
     }
 
-    fn submit_until_with(
+    fn submit_with(
         self,
-        deadline: std::time::Instant,
+        deadline: Option<std::time::Instant>,
         start: impl FnOnce(
             FrontendBackendTunePlan,
             Option<FrontendTuneRequest>,
@@ -639,7 +567,11 @@ impl FrontendWorkerStopTicket {
                     return WorkerCleanupProgress::Completed(Err(failure));
                 }
             };
-            match ticket.wait_until(deadline) {
+            let wait = match deadline {
+                Some(deadline) => ticket.wait_until(deadline),
+                None => ticket.wait().map(FrontendBackendSubmitWait::Completed),
+            };
+            match wait {
                 Ok(FrontendBackendSubmitWait::Completed(result)) => {
                     if let Err(failure) = &result {
                         if !failure.rollback_succeeded {
@@ -2481,7 +2413,7 @@ mod tests {
             FrontendWorkerCancelReason::StopRequested,
         );
         assert!(ticket
-            .submit_until_with(std::time::Instant::now(), |_, _| panic!(
+            .submit_with(Some(std::time::Instant::now()), |_, _| panic!(
                 "開始してはいけません"
             ))
             .is_err());
@@ -2498,7 +2430,7 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
             .unwrap();
         assert!(matches!(
-            ticket.submit_until_with(std::time::Instant::now(), |_, _| panic!("中断を注入")),
+            ticket.submit_with(Some(std::time::Instant::now()), |_, _| panic!("中断を注入")),
             Err(HalError::WorkerCleanupFailed {
                 kind: maleicacid_tuner_hal2_common::WorkerCleanupFailureKind::Interrupted
             })
@@ -2531,7 +2463,7 @@ mod tests {
             .prepare_backend_submit(FrontendWorkerKind::Tune, submit_plan(), None)
             .unwrap();
         let result = ticket
-            .submit_until_with(std::time::Instant::now(), |_, _| {
+            .submit_with(Some(std::time::Instant::now()), |_, _| {
                 Err(HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "生成失敗",
