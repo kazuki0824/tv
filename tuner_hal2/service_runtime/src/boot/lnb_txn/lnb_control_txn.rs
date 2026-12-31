@@ -54,7 +54,7 @@ impl PreparedLnbControlTxn {
                 failure_diagnostic: None,
             };
         };
-        let lnb_id = LnbRuntimeId(self.runtime_apply.lnb_id());
+        let lnb_id = self.runtime_apply.lnb_id();
         let target_state = self.runtime_apply.target_state();
         // Linux DVBのFE_SET_VOLTAGEは同値でもDISEQCへ遷移してRETUNEを上書きし得る。
         // 省略はこの一回限りの準備済み変更でのみ、確定電圧と保持FDの両方が一致するときに行う。
@@ -240,7 +240,7 @@ impl LnbControlTxn<'_> {
             backend_result,
             failure_diagnostic,
         } = completed;
-        let lnb_key = LnbRuntimeId(runtime_apply.lnb_id());
+        let lnb_key = runtime_apply.lnb_id();
         let accepted = match self.runtime.registry_mut().finish_lnb_state_apply(
             lnb_key,
             runtime_apply,

@@ -2360,10 +2360,8 @@ mod tests {
             let mut runtime = runtime.lock().unwrap();
             let entry = runtime
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .expect("公開Demux枠を再獲得");
             let plan = close_object_use_case(
                 &mut runtime,
@@ -2394,10 +2392,8 @@ mod tests {
             let mut runtime = runtime.lock().unwrap();
             runtime
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .expect("旧世代は閉じているため次のDemuxをopenできる")
         };
         assert_ne!(key.0, extra.object_id());
@@ -2448,10 +2444,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap()
         };
         // 親を残したまま子を個別closeし、別のDemux closeと競合させる。
@@ -3288,10 +3282,8 @@ mod tests {
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(crate::RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let (object_id, generation) = (demux.object_id(), demux.generation());
         let _plan = quarantine_object_drop_leak_use_case(&mut runtime, object_id, generation)
@@ -3568,13 +3560,6 @@ mod frontend_root_reopen_tests {
     use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlObjectKind};
     use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
 
-    fn open_method() -> AidlMethodCall {
-        AidlMethodCall::PublicApi {
-            object: AidlObjectKind::Tuner,
-            api: AidlApi::TunerOpenFrontendById,
-        }
-    }
-
     fn runtime_with_frontend(frontend_id: i32) -> TunerServiceRuntime {
         let mut runtime = TunerServiceRuntime::new();
         assert_eq!(
@@ -3612,13 +3597,15 @@ mod frontend_root_reopen_tests {
         let mut runtime = runtime_with_frontend(frontend_id);
         let first = runtime
             .root_open_txn()
-            .open_frontend_root_object_for_id(frontend_id, open_method())
+            .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .expect("最初のfrontend openが成功する");
 
         assert!(matches!(
             runtime
                 .root_open_txn()
-                .open_frontend_root_object_for_id(frontend_id, open_method()),
+                .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+                .map(|(entry, _)| entry),
             Err(HalError::UnsupportedDetail {
                 feature: "frontend.open",
                 ..
@@ -3644,7 +3631,8 @@ mod frontend_root_reopen_tests {
         let mut runtime = runtime_with_frontend(frontend_id);
         let first = runtime
             .root_open_txn()
-            .open_frontend_root_object_for_id(frontend_id, open_method())
+            .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .expect("最初のfrontend openが成功する");
 
         let first_close = crate::close_object_use_case(
@@ -3674,7 +3662,8 @@ mod frontend_root_reopen_tests {
         assert!(matches!(
             runtime
                 .root_open_txn()
-                .open_frontend_root_object_for_id(frontend_id, open_method()),
+                .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+                .map(|(entry, _)| entry),
             Err(HalError::UnsupportedDetail {
                 feature: "frontend.open",
                 ..
@@ -3707,7 +3696,8 @@ mod frontend_root_reopen_tests {
 
         let reopened = runtime
             .root_open_txn()
-            .open_frontend_root_object_for_id(frontend_id, open_method())
+            .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .expect("Closed後にfrontendを再openできる");
         assert_ne!(reopened.object_id(), first.object_id());
     }
@@ -4050,7 +4040,8 @@ mod frontend_root_reopen_tests {
                     let (root, callbacks) = if target_kind == AidlObjectKind::Frontend {
                         let frontend = service
                             .root_open_txn()
-                            .open_frontend_root_object_for_id(1, open_method())
+                            .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                            .map(|(entry, _)| entry)
                             .unwrap();
                         service.set_frontend_lnb(1, 10001).unwrap();
                         assert!(service
@@ -4072,10 +4063,8 @@ mod frontend_root_reopen_tests {
                             .lock()
                             .unwrap()
                             .root_open_txn()
-                            .open_demux_root_object(AidlMethodCall::PublicApi {
-                                object: AidlObjectKind::Tuner,
-                                api: AidlApi::TunerOpenDemux,
-                            })
+                            .open_root_object(crate::RootOpenRequest::Demux)
+                            .map(|(entry, _)| entry)
                             .unwrap()
                     };
                     let open_filter = |parent: &RuntimeObjectEntry| {
@@ -4451,10 +4440,8 @@ mod frontend_root_reopen_tests {
             let open = |runtime: &mut TunerServiceRuntime| {
                 runtime
                     .root_open_txn()
-                    .open_demux_root_object(AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenDemux,
-                    })
+                    .open_root_object(crate::RootOpenRequest::Demux)
+                    .map(|(entry, _)| entry)
                     .unwrap()
             };
             let object = open(&mut a);
@@ -4619,7 +4606,8 @@ mod frontend_root_reopen_tests {
             let mut service = runtime_with_frontend(8);
             let object = service
                 .root_open_txn()
-                .open_frontend_root_object_for_id(8, open_method())
+                .open_root_object(crate::RootOpenRequest::FrontendById(8))
+                .map(|(entry, _)| entry)
                 .unwrap();
             let runtime = Arc::new(std::sync::Mutex::new(service));
             let issue = || {
@@ -4739,11 +4727,13 @@ mod frontend_root_reopen_tests {
                     );
                     let frontend = runtime
                         .root_open_txn()
-                        .open_frontend_root_object_for_id(1, open_method())
+                        .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                        .map(|(entry, _)| entry)
                         .unwrap();
                     let peer_frontend = runtime
                         .root_open_txn()
-                        .open_frontend_root_object_for_id(2, open_method())
+                        .open_root_object(crate::RootOpenRequest::FrontendById(2))
+                        .map(|(entry, _)| entry)
                         .unwrap();
                     let lnb = crate::tests::open_lnb(&mut runtime, 10001);
                     let peer = crate::tests::open_lnb(&mut runtime, 10002);
@@ -4884,7 +4874,8 @@ mod frontend_root_reopen_tests {
             let mut runtime = shared_power_profile_runtime(profile);
             let frontend = runtime
                 .root_open_txn()
-                .open_frontend_root_object_for_id(1, open_method())
+                .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                .map(|(entry, _)| entry)
                 .unwrap();
             let lnb = crate::tests::open_lnb(&mut runtime, 10001);
             let peer = crate::tests::open_lnb(&mut runtime, 10002);
@@ -4934,7 +4925,8 @@ mod frontend_root_reopen_tests {
             .unwrap();
         let frontend = service
             .root_open_txn()
-            .open_frontend_root_object_for_id(1, open_method())
+            .open_root_object(crate::RootOpenRequest::FrontendById(1))
+            .map(|(entry, _)| entry)
             .unwrap();
         let first = crate::tests::open_lnb(&mut service, 10001);
         let peer = crate::tests::open_lnb(&mut service, 10002);
@@ -4995,10 +4987,6 @@ mod frontend_root_reopen_tests {
         use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
         use std::sync::{Arc, Mutex};
 
-        let open_method_lnb = AidlMethodCall::PublicApi {
-            object: AidlObjectKind::Tuner,
-            api: AidlApi::TunerOpenLnbById,
-        };
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
             LnbRegistryProfile::EarthPt1FixedLnb,
@@ -5012,7 +5000,8 @@ mod frontend_root_reopen_tests {
                         lnb_first.then(|| crate::tests::open_lnb(&mut service, lnb_id.0));
                     let frontend = service
                         .root_open_txn()
-                        .open_frontend_root_object_for_id(1, open_method())
+                        .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                        .map(|(entry, _)| entry)
                         .unwrap();
                     let lnb = first
                         .take()
@@ -5049,7 +5038,7 @@ mod frontend_root_reopen_tests {
                                 .is_live());
                             assert!(service
                                 .root_open_txn()
-                                .open_lnb_root_object_for_id(lnb_id.0, open_method_lnb.clone())
+                                .open_lnb_root_object_for_id(lnb_id.0)
                                 .is_err());
                             plan.begin_cleanup_attempt(&mut service).unwrap()
                         };
@@ -5202,7 +5191,8 @@ mod frontend_root_reopen_tests {
                 let peer = LnbRuntimeId(10002);
                 let frontend = service
                     .root_open_txn()
-                    .open_frontend_root_object_for_id(owner.0, open_method())
+                    .open_root_object(crate::RootOpenRequest::FrontendById(owner.0))
+                    .map(|(entry, _)| entry)
                     .unwrap();
 
                 let lnb = crate::tests::open_lnb(&mut service, id.0);
@@ -5395,7 +5385,8 @@ mod frontend_root_reopen_tests {
             let peer = LnbRuntimeId(10002);
             let frontend = service
                 .root_open_txn()
-                .open_frontend_root_object_for_id(1, open_method())
+                .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                .map(|(entry, _)| entry)
                 .unwrap();
             let lnb = crate::tests::open_lnb(&mut service, id.0);
             register_lnb_callback_and_apply_peer_voltage(&mut service, &lnb, peer);
@@ -5489,7 +5480,8 @@ mod frontend_root_reopen_tests {
             let object = if owner_loss {
                 service
                     .root_open_txn()
-                    .open_frontend_root_object_for_id(1, open_method())
+                    .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                    .map(|(entry, _)| entry)
                     .unwrap()
             } else {
                 crate::tests::open_lnb(&mut service, first.0)
@@ -5613,7 +5605,8 @@ mod frontend_root_reopen_tests {
             let object = if owner_loss {
                 service
                     .root_open_txn()
-                    .open_frontend_root_object_for_id(1, open_method())
+                    .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                    .map(|(entry, _)| entry)
                     .unwrap()
             } else {
                 crate::tests::open_lnb(&mut service, lnb_id.0)
@@ -5841,10 +5834,8 @@ mod frontend_root_reopen_tests {
             .lock()
             .unwrap()
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(crate::RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let id = runtime.lock().unwrap().registry().demux_ids()[0];
         for fail in [true, false] {
@@ -5902,7 +5893,8 @@ mod frontend_root_reopen_tests {
             let mut guard = runtime.lock().unwrap();
             let first = guard
                 .root_open_txn()
-                .open_frontend_root_object_for_id(frontend_id, open_method())
+                .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+                .map(|(entry, _)| entry)
                 .unwrap();
             let rejects = |runtime: &TunerServiceRuntime, generation, cleanup_kind| {
                 let command = ObjectDomainCleanupCommand::new(
@@ -5968,7 +5960,8 @@ mod frontend_root_reopen_tests {
             );
             assert!(guard
                 .root_open_txn()
-                .open_frontend_root_object_for_id(frontend_id, open_method())
+                .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+                .map(|(entry, _)| entry)
                 .is_err());
             (first, plan)
         };
@@ -5980,7 +5973,8 @@ mod frontend_root_reopen_tests {
         let mut guard = runtime.lock().unwrap();
         assert!(guard
             .root_open_txn()
-            .open_frontend_root_object_for_id(frontend_id, open_method())
+            .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .is_err());
         assert!(!report.finish(&mut guard).unwrap());
         let completed_command = ObjectDomainCleanupCommand::new(
@@ -5998,7 +5992,8 @@ mod frontend_root_reopen_tests {
         );
         let reopened = guard
             .root_open_txn()
-            .open_frontend_root_object_for_id(frontend_id, open_method())
+            .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .unwrap();
         assert_ne!(reopened.object_id(), first.object_id());
         assert!(!guard.failure_state().snapshot().service_critical);
@@ -6173,7 +6168,8 @@ mod frontend_root_reopen_tests {
             let mut service = runtime_with_lnb(profile);
             let frontend = service
                 .root_open_txn()
-                .open_frontend_root_object_for_id(1, open_method())
+                .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                .map(|(entry, _)| entry)
                 .unwrap();
             let lnb_object = crate::tests::open_lnb(&mut service, lnb_id.0);
             crate::tests::apply_public_voltage_for_test(
@@ -6420,7 +6416,8 @@ mod frontend_root_reopen_tests {
                 let frontends = [1, 2].map(|id| {
                     service
                         .root_open_txn()
-                        .open_frontend_root_object_for_id(id, open_method())
+                        .open_root_object(crate::RootOpenRequest::FrontendById(id))
+                        .map(|(entry, _)| entry)
                         .unwrap()
                 });
                 let lnb_objects = lnbs.map(|id| crate::tests::open_lnb(&mut service, id.0));
@@ -6622,7 +6619,8 @@ mod frontend_root_reopen_tests {
                     let b = LnbRuntimeId(10002);
                     let frontend = service
                         .root_open_txn()
-                        .open_frontend_root_object_for_id(1, open_method())
+                        .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                        .map(|(entry, _)| entry)
                         .unwrap();
 
                     let old = crate::tests::open_lnb(&mut service, a.0);
@@ -6780,7 +6778,8 @@ mod frontend_root_reopen_tests {
             register_independent_frontend_with_lnb(&mut service, peer.0, profile, "test-lnb", None);
             let object = service
                 .root_open_txn()
-                .open_frontend_root_object_for_id(1, open_method())
+                .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                .map(|(entry, _)| entry)
                 .unwrap();
             for (frontend, lnb) in [(FrontendRuntimeId(1), a), (peer, b)] {
                 crate::tests::acquire_probe_fixed_15v(&mut service, frontend, lnb);
@@ -7131,7 +7130,8 @@ mod frontend_root_reopen_tests {
             register_independent_frontend_with_lnb(&mut service, 2, profile, "test-lnb", None);
             let frontend = service
                 .root_open_txn()
-                .open_frontend_root_object_for_id(1, open_method())
+                .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                .map(|(entry, _)| entry)
                 .unwrap();
             for id in [10001, 10002] {
                 crate::tests::open_lnb(&mut service, id);
@@ -7226,7 +7226,8 @@ mod frontend_root_reopen_tests {
                         );
                         let frontend = service
                             .root_open_txn()
-                            .open_frontend_root_object_for_id(1, open_method())
+                            .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                            .map(|(entry, _)| entry)
                             .unwrap();
                         let lnb_objects =
                             [10001, 10002].map(|id| crate::tests::open_lnb(&mut service, id));
@@ -7878,7 +7879,8 @@ mod frontend_root_reopen_tests {
                 let object = if frontend {
                     runtime
                         .root_open_txn()
-                        .open_frontend_root_object_for_id(1, open_method())
+                        .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                        .map(|(entry, _)| entry)
                         .unwrap()
                 } else {
                     crate::tests::open_lnb(&mut runtime, 10001)
@@ -8051,7 +8053,8 @@ mod frontend_root_reopen_tests {
         let mut runtime = runtime_with_frontend(frontend_id);
         let first = runtime
             .root_open_txn()
-            .open_frontend_root_object_for_id(frontend_id, open_method())
+            .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .expect("最初のfrontend openが成功する");
         runtime
             .object_table_mut()
@@ -8080,7 +8083,8 @@ mod frontend_root_reopen_tests {
         assert!(matches!(
             runtime
                 .root_open_txn()
-                .open_frontend_root_object_for_id(frontend_id, open_method()),
+                .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+                .map(|(entry, _)| entry),
             Err(HalError::UnsupportedDetail {
                 feature: "frontend.open",
                 ..

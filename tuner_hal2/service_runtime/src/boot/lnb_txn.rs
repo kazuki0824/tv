@@ -75,10 +75,8 @@ impl PreparedLnbLifecycleClose {
         let (backend_result, failure_diagnostic) =
             match ServiceRuntimeLnbProfileAdapter::new(self.backend, permit) {
                 Some(mut backend) if self.runtime_close.requires_backend_io() => {
-                    let result = backend.apply_lnb_state(
-                        LnbRuntimeId(self.runtime_close.lnb_id()),
-                        LnbElectricalState::safe(),
-                    );
+                    let result = backend
+                        .apply_lnb_state(self.runtime_close.lnb_id(), LnbElectricalState::safe());
                     (result, backend.take_failure_diagnostic())
                 }
                 Some(_) => (LnbBackendApplyOutcome::Applied, None),
@@ -226,7 +224,7 @@ impl<'a> LnbMutationContext<'a> {
             backend_result,
             failure_diagnostic,
         } = executed;
-        let lnb_key = LnbRuntimeId(runtime_close.lnb_id());
+        let lnb_key = runtime_close.lnb_id();
         let accepted = match self.runtime.registry_mut().finish_lnb_close(
             lnb_key,
             runtime_close,

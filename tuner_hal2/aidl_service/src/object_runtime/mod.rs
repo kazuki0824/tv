@@ -1120,6 +1120,7 @@ pub(crate) fn retry_cleanup_from_reaper(
 
 #[cfg(test)]
 mod tests {
+    use maleicacid_tuner_hal2_service_runtime::RootOpenRequest;
     use std::sync::{Arc, Mutex};
 
     use super::drop_leak::drop_leak_object;
@@ -1172,10 +1173,8 @@ mod tests {
                 let mut guard = runtime.lock().unwrap();
                 let entry = guard
                     .root_open_txn()
-                    .open_demux_root_object(AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenDemux,
-                    })
+                    .open_root_object(RootOpenRequest::Demux)
+                    .map(|(entry, _)| entry)
                     .unwrap();
                 guard
                     .unregister_aidl_object_after_registration_failure_for_test(
@@ -1190,10 +1189,8 @@ mod tests {
                     let mut guard = runtime.lock().unwrap();
                     guard
                         .root_open_txn()
-                        .open_demux_root_object(AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenDemux,
-                        })
+                        .open_root_object(RootOpenRequest::Demux)
+                        .map(|(entry, _)| entry)
                         .unwrap()
                 };
                 let runtime_open = ObjectMethodUseCase::execute_after_live(
@@ -1253,10 +1250,8 @@ mod tests {
                     let mut guard = runtime.lock().unwrap();
                     guard
                         .root_open_txn()
-                        .open_demux_root_object(AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenDemux,
-                        })
+                        .open_root_object(RootOpenRequest::Demux)
+                        .map(|(entry, _)| entry)
                         .unwrap()
                 };
                 let runtime_open = ObjectMethodUseCase::execute_after_live(
@@ -1309,10 +1304,8 @@ mod tests {
                 let mut guard = runtime.lock().unwrap();
                 let entry = guard
                     .root_open_txn()
-                    .open_descrambler_root_object(AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenDescrambler,
-                    })
+                    .open_root_object(RootOpenRequest::Descrambler)
+                    .map(|(entry, _)| entry)
                     .unwrap();
                 guard
                     .unregister_aidl_object_after_registration_failure_for_test(

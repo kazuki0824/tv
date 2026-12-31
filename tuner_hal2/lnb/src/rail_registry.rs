@@ -343,7 +343,7 @@ impl LnbRailRegistry {
         self.endpoints.insert(
             id,
             RailEndpoint {
-                runtime: LnbRuntime::new(id.0),
+                runtime: LnbRuntime::new(id),
                 physical_key,
             },
         );

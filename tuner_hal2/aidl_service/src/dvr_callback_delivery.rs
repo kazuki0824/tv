@@ -1249,6 +1249,7 @@ mod tests {
         DvrDataFormat, DvrOpenKind, OpenDvrRequest,
     };
     use maleicacid_tuner_hal2_service_runtime::ObjectMethodUseCase;
+    use maleicacid_tuner_hal2_service_runtime::RootOpenRequest;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -1363,10 +1364,8 @@ mod tests {
             let mut guard = runtime.lock().unwrap();
             guard
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap()
         };
         let demux = AidlObjectHandle::new(
@@ -1569,10 +1568,8 @@ mod tests {
             .lock()
             .unwrap()
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let demux =
             AidlObjectHandle::new(AidlObjectKind::Demux, entry.object_id(), entry.generation());

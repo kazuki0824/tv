@@ -991,10 +991,8 @@ mod tests {
             let mut guard = runtime.lock().unwrap();
             guard
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .expect("demux root open succeeds")
         };
         let pcr_open = ObjectMethodUseCase::execute_after_live(

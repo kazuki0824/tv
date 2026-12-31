@@ -55,9 +55,12 @@ fn unregister_descrambler_runtime_for_open_rollback(
 
 fn preflight_root_method_dispatch(
     runtime: &mut TunerServiceRuntime,
-    method: AidlMethodCall,
+    api: AidlApi,
 ) -> Result<(), HalError> {
-    let method_plan = AidlMethodAdapter::plan(method)?;
+    let method_plan = AidlMethodAdapter::plan(AidlMethodCall::PublicApi {
+        object: AidlObjectKind::Tuner,
+        api,
+    })?;
     plan_object_method_dispatch(
         runtime,
         method_plan.command_plan,
@@ -152,17 +155,12 @@ impl RootOpenTxn<'_> {
         &mut self,
         request: RootOpenRequest,
     ) -> Result<RuntimeObjectEntry, HalError> {
-        let method = AidlMethodCall::PublicApi {
-            object: AidlObjectKind::Tuner,
-            api: request.api(),
-        };
+        preflight_root_method_dispatch(self.runtime, request.api())?;
         match request {
-            RootOpenRequest::FrontendById(id) => {
-                self.prepare_frontend_root_object_for_id(id, method)
-            }
-            RootOpenRequest::Demux => self.prepare_demux_root_object(method),
-            RootOpenRequest::DemuxById(id) => self.prepare_demux_root_object_by_id(id, method),
-            RootOpenRequest::Descrambler => self.prepare_descrambler_root_object(method),
+            RootOpenRequest::FrontendById(id) => self.prepare_frontend_root_object_for_id(id),
+            RootOpenRequest::Demux => self.prepare_demux_root_object(),
+            RootOpenRequest::DemuxById(id) => self.prepare_demux_root_object_by_id(id),
+            RootOpenRequest::Descrambler => self.prepare_descrambler_root_object(),
         }
     }
 
@@ -185,22 +183,10 @@ impl RootOpenTxn<'_> {
         }
     }
 
-    #[cfg(any(test, feature = "aidl-service-test-support"))]
-    pub fn open_frontend_root_object_for_id(
-        &mut self,
-        frontend_id: i32,
-        method: AidlMethodCall,
-    ) -> Result<RuntimeObjectEntry, HalError> {
-        let entry = self.prepare_frontend_root_object_for_id(frontend_id, method)?;
-        self.commit_or_rollback(entry)
-    }
-
     fn prepare_frontend_root_object_for_id(
         &mut self,
         frontend_id: i32,
-        method: AidlMethodCall,
     ) -> Result<RuntimeObjectEntry, HalError> {
-        preflight_root_method_dispatch(self.runtime, method)?;
         let Some(frontend) = self.runtime.frontend_entry(frontend_id) else {
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
@@ -255,20 +241,7 @@ impl RootOpenTxn<'_> {
         )
     }
 
-    #[cfg(any(test, feature = "aidl-service-test-support"))]
-    pub fn open_demux_root_object(
-        &mut self,
-        method: AidlMethodCall,
-    ) -> Result<RuntimeObjectEntry, HalError> {
-        let entry = self.prepare_demux_root_object(method)?;
-        self.commit_or_rollback(entry)
-    }
-
-    fn prepare_demux_root_object(
-        &mut self,
-        method: AidlMethodCall,
-    ) -> Result<RuntimeObjectEntry, HalError> {
-        preflight_root_method_dispatch(self.runtime, method)?;
+    fn prepare_demux_root_object(&mut self) -> Result<RuntimeObjectEntry, HalError> {
         let demux_id = published_demux_ids(self.runtime.capability_snapshot())?
             .iter()
             .copied()
@@ -301,22 +274,10 @@ impl RootOpenTxn<'_> {
         }
     }
 
-    #[cfg(any(test, feature = "aidl-service-test-support"))]
-    pub fn open_demux_root_object_by_id(
-        &mut self,
-        demux_id: i32,
-        method: AidlMethodCall,
-    ) -> Result<RuntimeObjectEntry, HalError> {
-        let entry = self.prepare_demux_root_object_by_id(demux_id, method)?;
-        self.commit_or_rollback(entry)
-    }
-
     fn prepare_demux_root_object_by_id(
         &mut self,
         demux_id: i32,
-        method: AidlMethodCall,
     ) -> Result<RuntimeObjectEntry, HalError> {
-        preflight_root_method_dispatch(self.runtime, method)?;
         if !is_public_demux_id(self.runtime.capability_snapshot(), demux_id)? {
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
@@ -351,20 +312,7 @@ impl RootOpenTxn<'_> {
         }
     }
 
-    #[cfg(any(test, feature = "aidl-service-test-support"))]
-    pub fn open_descrambler_root_object(
-        &mut self,
-        method: AidlMethodCall,
-    ) -> Result<RuntimeObjectEntry, HalError> {
-        let entry = self.prepare_descrambler_root_object(method)?;
-        self.commit_or_rollback(entry)
-    }
-
-    fn prepare_descrambler_root_object(
-        &mut self,
-        method: AidlMethodCall,
-    ) -> Result<RuntimeObjectEntry, HalError> {
-        preflight_root_method_dispatch(self.runtime, method)?;
+    fn prepare_descrambler_root_object(&mut self) -> Result<RuntimeObjectEntry, HalError> {
         let entry = self
             .runtime
             .allocate_descrambler_runtime()
@@ -398,11 +346,9 @@ impl RootOpenTxn<'_> {
     pub fn open_lnb_root_object_for_id(
         &mut self,
         lnb_id: i32,
-        method: AidlMethodCall,
     ) -> Result<RuntimeObjectEntry, HalError> {
         self.open_lnb_root_object_for_id_inner(
             lnb_id,
-            method,
             #[cfg(test)]
             None,
         )
@@ -411,10 +357,9 @@ impl RootOpenTxn<'_> {
     fn open_lnb_root_object_for_id_inner(
         &mut self,
         lnb_id: i32,
-        method: AidlMethodCall,
         #[cfg(test)] fail_prepared: Option<&mut Option<RuntimeObjectEntry>>,
     ) -> Result<RuntimeObjectEntry, HalError> {
-        preflight_root_method_dispatch(self.runtime, method)?;
+        preflight_root_method_dispatch(self.runtime, AidlApi::TunerOpenLnbById)?;
         let lnb_key = crate::registry::LnbRuntimeId(lnb_id);
         if !self.runtime.has_lnb_id(lnb_id) {
             return Err(HalError::invalid_argument(
@@ -503,18 +448,16 @@ impl RootOpenTxn<'_> {
     pub(crate) fn open_lnb_root_object_for_id_with_failed_preparation_for_test(
         &mut self,
         lnb_id: i32,
-        method: AidlMethodCall,
         failed: &mut Option<RuntimeObjectEntry>,
     ) -> Result<RuntimeObjectEntry, HalError> {
-        self.open_lnb_root_object_for_id_inner(lnb_id, method, Some(failed))
+        self.open_lnb_root_object_for_id_inner(lnb_id, Some(failed))
     }
 
     pub fn open_lnb_root_object_by_name(
         &mut self,
         lnb_name: &str,
-        method: AidlMethodCall,
     ) -> Result<(i32, RuntimeObjectEntry), HalError> {
-        preflight_root_method_dispatch(self.runtime, method)?;
+        preflight_root_method_dispatch(self.runtime, AidlApi::TunerOpenLnbByName)?;
         if lnb_name.is_empty() {
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,

@@ -1233,18 +1233,15 @@ impl AidlServiceContext {
 #[cfg(test)]
 mod lock_poison_tests {
     use super::*;
+    use maleicacid_tuner_hal2_service_runtime::RootOpenRequest;
 
     #[test]
     fn cleanup_retry_without_pending_obligation_is_not_service_critical() {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
-
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .expect("Demux作成が成功する");
         let handle =
             AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation());

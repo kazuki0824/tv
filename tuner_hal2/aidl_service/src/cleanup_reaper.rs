@@ -801,6 +801,7 @@ pub(crate) fn start_cleanup_reaper(
 
 #[cfg(test)]
 mod tests {
+    use maleicacid_tuner_hal2_service_runtime::RootOpenRequest;
 
     // 競合の検査対象は実ObjectCloseTxn。物理操作の成功は既存executor境界から注入する。
     fn recovery_requested(context: &AidlServiceContext, handle: AidlObjectHandle) -> bool {
@@ -888,7 +889,7 @@ mod tests {
 
     #[test]
     fn concurrent_close_cleanup_defers_quarantine_without_service_shutdown() {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, AidlObjectCleanupDisposition, TunerServiceRuntime,
         };
@@ -897,10 +898,8 @@ mod tests {
         let mut runtime = TunerServiceRuntime::new();
         let demux = runtime
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .expect("Demuxを公開する");
         let close = close_object_use_case(
             &mut runtime,
@@ -947,9 +946,7 @@ mod tests {
         AidlObjectHandle,
         AidlObjectHandle,
     ) {
-        use maleicacid_tuner_hal2_domain_request::{
-            AidlApi, AidlMethodCall, DvrOpenKind, OpenDvrRequest,
-        };
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, DvrOpenKind, OpenDvrRequest};
         use maleicacid_tuner_hal2_service_runtime::{ObjectMethodUseCase, TunerServiceRuntime};
         use std::sync::Mutex;
 
@@ -958,10 +955,8 @@ mod tests {
             .lock()
             .unwrap()
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .expect("親Demuxを開く");
         let child = ObjectMethodUseCase::execute_after_live(
             &runtime,
@@ -1284,7 +1279,6 @@ mod tests {
 
     #[test]
     fn expired_admission_busy_retries_after_the_slot_is_released() {
-        use maleicacid_tuner_hal2_domain_request::AidlApi;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, TunerServiceRuntime, WorkerRuntime,
         };
@@ -1293,10 +1287,8 @@ mod tests {
         let mut runtime = TunerServiceRuntime::new();
         let entry = runtime
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let handle =
             AidlObjectHandle::new(AidlObjectKind::Demux, entry.object_id(), entry.generation());
@@ -1561,7 +1553,6 @@ mod tests {
 
     #[test]
     fn pending_quarantine_report_does_not_stop_the_service() {
-        use maleicacid_tuner_hal2_domain_request::AidlApi;
         use maleicacid_tuner_hal2_service_runtime::{
             quarantine_object_drop_leak_use_case, TunerServiceRuntime, WorkerRuntime,
         };
@@ -1571,10 +1562,8 @@ mod tests {
             let mut runtime = TunerServiceRuntime::new();
             let demux = runtime
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap();
             let handle =
                 AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation());
@@ -1660,7 +1649,7 @@ mod tests {
 
     /// reaper満杯時の未予約active ownerを、外部APIの再呼出しなしで監督する。
     fn admission_monitor_case(complete_owner: bool) {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, finish_object_close_use_case, TunerServiceRuntime, WorkerRuntime,
         };
@@ -1672,10 +1661,8 @@ mod tests {
             .lock()
             .unwrap()
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let handle =
             AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation());
@@ -1772,10 +1759,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap();
             let second_handle = AidlObjectHandle::new(
                 AidlObjectKind::Demux,
@@ -1833,7 +1818,7 @@ mod tests {
 
     #[test]
     fn full_reaper_admits_concurrent_recovery_without_blocking_callers() {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, finish_object_close_use_case, TunerServiceRuntime, WorkerRuntime,
         };
@@ -1848,10 +1833,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap();
             let handle =
                 AidlObjectHandle::new(AidlObjectKind::Demux, demux.object_id(), demux.generation());
@@ -1996,7 +1979,6 @@ mod tests {
 
     #[test]
     fn product_reaper_with_stale_reservations_allows_active_close_to_finish() {
-        use maleicacid_tuner_hal2_domain_request::AidlApi;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, finish_object_close_use_case, TunerServiceRuntime, WorkerRuntime,
         };
@@ -2005,10 +1987,8 @@ mod tests {
         let mut runtime = TunerServiceRuntime::new();
         let object = runtime
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let handle = AidlObjectHandle::new(
             AidlObjectKind::Demux,
@@ -2085,24 +2065,22 @@ mod tests {
     }
 
     fn active_owner_retains_obligation_and_releases_lane(finish_owner: bool) {
-        use maleicacid_tuner_hal2_domain_request::AidlApi;
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, finish_object_close_use_case, TunerServiceRuntime,
         };
         use std::sync::{mpsc, Mutex};
 
         let mut runtime = TunerServiceRuntime::new();
-        let open = AidlMethodCall::PublicApi {
-            object: AidlObjectKind::Tuner,
-            api: AidlApi::TunerOpenDemux,
-        };
+
         let first = runtime
             .root_open_txn()
-            .open_demux_root_object(open.clone())
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let second = runtime
             .root_open_txn()
-            .open_demux_root_object(open)
+            .open_root_object(RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         let handle =
             AidlObjectHandle::new(AidlObjectKind::Demux, first.object_id(), first.generation());
@@ -2263,7 +2241,7 @@ mod tests {
     #[test]
     fn cleanup_pending_frontend_reaper_reaches_closed_and_allows_reopen() {
         use maleicacid_tuner_hal2_common::{FrontendBackendKind, FrontendSystem};
-        use maleicacid_tuner_hal2_domain_request::AidlApi;
+
         use maleicacid_tuner_hal2_service_runtime::{
             close_object_use_case, finish_object_close_use_case, FrontendCapabilitySnapshot,
             FrontendProbeOutcome, FrontendRuntimeId, FrontendScalarCapability,
@@ -2302,13 +2280,8 @@ mod tests {
         );
         let first = runtime
             .root_open_txn()
-            .open_frontend_root_object_for_id(
-                frontend_id,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            )
+            .open_root_object(RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .expect("最初のfrontend openが成功する");
         let handle = AidlObjectHandle::new(
             AidlObjectKind::Frontend,
@@ -2374,13 +2347,8 @@ mod tests {
         );
         runtime
             .root_open_txn()
-            .open_frontend_root_object_for_id(
-                frontend_id,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            )
+            .open_root_object(RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .expect("cleanup reaperがClosedへ到達した後にfrontendを再openできる");
     }
 

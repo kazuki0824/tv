@@ -469,7 +469,7 @@ impl FrontendWorkerReaperJob {
                 );
             }
             for (frontend_id, kind) in &job.keys {
-                let target = FrontendWorkerCleanupTarget::frontend(frontend_id.0);
+                let target = FrontendWorkerCleanupTarget::frontend(*frontend_id);
                 let mut report = FrontendWorkerCleanupExecutionReport::new();
                 for (completed_kind, outcome) in &job.tickets.completed {
                     if completed_kind == kind {
@@ -877,7 +877,7 @@ fn mark_frontend_replacement_wait_failure(
             }
             // 予約所有者が保持する開始世代と正規stopで確定したFrontend世代を照合する。
             // 予約は開始・closeを遮断しているため、次のfenceだけが一致する取消世代。
-            let frontend_id = FrontendRuntimeId(target.frontend_id());
+            let frontend_id = target.frontend_id();
             let mark = guard
                 .query()
                 .frontend_runtime(frontend_id)
@@ -944,14 +944,8 @@ fn frontend_replacement_failure_job(
     FrontendWorkerReaperJob {
         caller: None,
         keys: vec![
-            (
-                FrontendRuntimeId(target.frontend_id()),
-                FrontendWorkerKind::Tune,
-            ),
-            (
-                FrontendRuntimeId(target.frontend_id()),
-                FrontendWorkerKind::Scan,
-            ),
+            (target.frontend_id(), FrontendWorkerKind::Tune),
+            (target.frontend_id(), FrontendWorkerKind::Scan),
         ],
 
         tickets,
@@ -979,7 +973,7 @@ fn frontend_replacement_failure_job(
                 {
                     FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                         runtime,
-                        crate::registry::FrontendRuntimeId(target.frontend_id()),
+                        target.frontend_id(),
                         cleanup_generation,
                     )?;
                 }
@@ -1061,14 +1055,8 @@ fn wait_for_replacement_on_reaper(
     let (late_sender, late_receiver) = mpsc::sync_channel(1);
     let job = FrontendWorkerReaperJob::caller_wait(
         vec![
-            (
-                FrontendRuntimeId(target.frontend_id()),
-                FrontendWorkerKind::Tune,
-            ),
-            (
-                FrontendRuntimeId(target.frontend_id()),
-                FrontendWorkerKind::Scan,
-            ),
+            (target.frontend_id(), FrontendWorkerKind::Tune),
+            (target.frontend_id(), FrontendWorkerKind::Scan),
         ],
         tickets,
         started_at,
@@ -1154,18 +1142,18 @@ pub enum FrontendWorkerCleanupDiagnosticKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrontendWorkerCleanupTarget {
     Object {
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         object_id: AidlObjectId,
         object_generation: AidlObjectGeneration,
     },
     Frontend {
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     },
 }
 
 impl FrontendWorkerCleanupTarget {
     pub const fn object(
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
         object_id: AidlObjectId,
         object_generation: AidlObjectGeneration,
     ) -> Self {
@@ -1176,11 +1164,11 @@ impl FrontendWorkerCleanupTarget {
         }
     }
 
-    pub const fn frontend(frontend_id: i32) -> Self {
+    pub const fn frontend(frontend_id: FrontendRuntimeId) -> Self {
         Self::Frontend { frontend_id }
     }
 
-    pub fn frontend_id(&self) -> i32 {
+    pub fn frontend_id(&self) -> FrontendRuntimeId {
         match *self {
             Self::Object { frontend_id, .. } | Self::Frontend { frontend_id } => frontend_id,
         }
@@ -1460,7 +1448,7 @@ impl FrontendWorkerCleanupStepOutcome {
     }
 
     pub fn frontend_id(&self) -> i32 {
-        self.target().frontend_id()
+        self.target().frontend_id().0
     }
 
     pub fn object_id(&self) -> Option<AidlObjectId> {
@@ -1655,7 +1643,7 @@ impl FrontendWorkerCleanupDiagnosticRecord {
     }
 
     pub fn frontend_id(&self) -> i32 {
-        self.target.frontend_id()
+        self.target.frontend_id().0
     }
 
     pub fn object_id(&self) -> Option<AidlObjectId> {
@@ -1688,7 +1676,7 @@ pub(crate) fn record_frontend_worker_terminal_failure(
     category: WorkerFailureCategory,
     error: HalError,
 ) -> Result<(), HalError> {
-    let target = FrontendWorkerCleanupTarget::frontend(frontend_id);
+    let target = FrontendWorkerCleanupTarget::frontend(FrontendRuntimeId(frontend_id));
     let mut report = FrontendWorkerCleanupExecutionReport::new();
     report.push(FrontendWorkerCleanupStepOutcome::WorkerTerminal {
         target,
@@ -1761,7 +1749,7 @@ pub(crate) fn record_deferred_fixed_power_release_failure(
     operation_generation: u64,
     error: HalError,
 ) {
-    let target = FrontendWorkerCleanupTarget::frontend(frontend_id.0);
+    let target = FrontendWorkerCleanupTarget::frontend(frontend_id);
     let mut report = FrontendWorkerCleanupExecutionReport::new();
     report.push(FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
         target,
@@ -1881,7 +1869,7 @@ fn frontend_worker_stop_outcome_generation(outcome: &FrontendWorkerStopOutcome) 
 
 fn current_bound_demux_generation_snapshot(
     guard: &TunerServiceRuntime,
-    frontend_id: i32,
+    frontend_id: FrontendRuntimeId,
 ) -> Result<BoundDemuxGenerationSnapshot, HalError> {
     let mut generations = guard.query().bound_demux_runtime_generations(frontend_id)?;
     generations.sort();
@@ -2545,7 +2533,8 @@ fn live_reader_descriptor_with_bound_demux_snapshot(
     let Some(descriptor) = descriptor else {
         return Ok(None);
     };
-    let demux_generations = current_bound_demux_generation_snapshot(&guard, frontend_id)?;
+    let demux_generations =
+        current_bound_demux_generation_snapshot(&guard, FrontendRuntimeId(frontend_id))?;
     if demux_generations.is_empty() {
         return Ok(None);
     }
@@ -2564,7 +2553,9 @@ fn try_begin_frontend_demux_streaming_start(
         runtime,
         "フロントエンドlive pump開始権限確認中にservice_runtimeのロックが汚染されました",
     )?;
-    if current_bound_demux_generation_snapshot(&guard, frontend_id)? != expected.demux_generations {
+    if current_bound_demux_generation_snapshot(&guard, FrontendRuntimeId(frontend_id))?
+        != expected.demux_generations
+    {
         return Ok(None);
     }
     guard.try_begin_frontend_demux_start(frontend_id)
@@ -2921,7 +2912,7 @@ fn reconcile_px4_live_pump_consumer(
             runtime,
             "live pump consumer再検証中にservice_runtimeのロックが汚染されました",
         )?;
-        !current_bound_demux_generation_snapshot(&guard, frontend_id)?.is_empty()
+        !current_bound_demux_generation_snapshot(&guard, FrontendRuntimeId(frontend_id))?.is_empty()
     };
     if has_consumer {
         return Ok(());
@@ -3503,7 +3494,6 @@ mod px4_stop_before_join_tests {
             ObjectFrontendStatusValue, ObjectMethodUseCase, ObjectQueryRequest,
             ObjectQueryResponse,
         };
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
 
         struct ReadUntilEof(Arc<AtomicBool>);
         impl Read for ReadUntilEof {
@@ -3530,13 +3520,8 @@ mod px4_stop_before_join_tests {
                 .unwrap();
             let object = service
                 .root_open_txn()
-                .open_frontend_root_object_for_id(
-                    frontend_id,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenFrontendById,
-                    },
-                )
+                .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+                .map(|(entry, _)| entry)
                 .unwrap();
             let demux = service.allocate_demux_runtime().unwrap();
             service
@@ -3950,7 +3935,7 @@ mod px4_stop_before_join_tests {
                                 record.kind(),
                                 FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease
                             );
-                            assert_eq!(target.frontend_id(), frontend_id.0);
+                            assert_eq!(target.frontend_id(), frontend_id);
                             assert_eq!(*operation_generation, generation);
                             Some(result.as_ref().unwrap_err())
                         } else {
@@ -4993,7 +4978,10 @@ fn run_frontend_backend_tune_session_worker(
                         "live pump未開始診断中にservice runtime lockが汚染されました",
                     )?;
                     (
-                        current_bound_demux_generation_snapshot(&guard, frontend_id)?,
+                        current_bound_demux_generation_snapshot(
+                            &guard,
+                            FrontendRuntimeId(frontend_id),
+                        )?,
                         guard
                             .query()
                             .frontend_runtime_snapshot(frontend_id)?
@@ -5265,7 +5253,7 @@ fn handle_frontend_worker_reaper_deadline(
             "service runtime lock poisoned at frontend worker reaper deadline",
         )?;
         let query = guard.query();
-        let frontend = query.frontend_runtime(FrontendRuntimeId(target.frontend_id()))?;
+        let frontend = query.frontend_runtime(target.frontend_id())?;
         let current_demux_generations =
             current_bound_demux_generation_snapshot(&guard, target.frontend_id())?;
         let fenced = frontend.generation() >= fenced_generation
@@ -5356,7 +5344,7 @@ fn finish_committed_tune_replacement(
     let generation = transition.generation;
     let completion_diagnostic_sink = transition.cleanup_diagnostic_sink.clone();
     let target = FrontendWorkerCleanupTarget::object(
-        frontend_id,
+        FrontendRuntimeId(frontend_id),
         transition.object_id,
         transition.object_generation,
     );
@@ -5772,7 +5760,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
     let worker_reaper_deadline =
         Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
     let fenced_demux_generations = if tickets.is_err() {
-        match current_bound_demux_generation_snapshot(&guard, frontend_id) {
+        match current_bound_demux_generation_snapshot(&guard, FrontendRuntimeId(frontend_id)) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 guard.mark_service_critical();
@@ -5816,37 +5804,40 @@ pub(crate) fn start_frontend_backend_tune_worker(
         }
         Err((tickets, reservation)) => {
             let wait_started_at = Instant::now();
-            let (wait_outcome, reservation) = match wait_started_at
-                .checked_add(worker_reaper_deadline)
-            {
-                Some(deadline) => wait_for_replacement_on_reaper(
-                    &runtime,
-                    &reaper,
-                    reservation,
-                    FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation),
-                    FrontendWorkerKind::Tune,
-                    generation,
-                    fenced_demux_generations.clone(),
-                    tickets,
-                    cleanup_diagnostic_sink.clone(),
-                    wait_started_at,
-                    deadline,
-                    HalError::cleanup_failed(
-                        "frontend tune replacement worker stop",
-                        "old worker did not exit before the replacement deadline",
-                    ),
-                )?,
-                None => (
-                    FrontendWorkerStopWaitOutcome::Failed {
-                        tickets,
-                        error: HalError::cleanup_failed(
-                            "frontend tune replacement worker stop",
-                            "worker stop deadline overflow",
+            let (wait_outcome, reservation) =
+                match wait_started_at.checked_add(worker_reaper_deadline) {
+                    Some(deadline) => wait_for_replacement_on_reaper(
+                        &runtime,
+                        &reaper,
+                        reservation,
+                        FrontendWorkerCleanupTarget::object(
+                            FrontendRuntimeId(frontend_id),
+                            object_id,
+                            object_generation,
                         ),
-                    },
-                    reservation,
-                ),
-            };
+                        FrontendWorkerKind::Tune,
+                        generation,
+                        fenced_demux_generations.clone(),
+                        tickets,
+                        cleanup_diagnostic_sink.clone(),
+                        wait_started_at,
+                        deadline,
+                        HalError::cleanup_failed(
+                            "frontend tune replacement worker stop",
+                            "old worker did not exit before the replacement deadline",
+                        ),
+                    )?,
+                    None => (
+                        FrontendWorkerStopWaitOutcome::Failed {
+                            tickets,
+                            error: HalError::cleanup_failed(
+                                "frontend tune replacement worker stop",
+                                "worker stop deadline overflow",
+                            ),
+                        },
+                        reservation,
+                    ),
+                };
             match wait_outcome {
                 FrontendWorkerStopWaitOutcome::Completed(outcomes) => {
                     let mut reservation = Some(reservation);
@@ -5861,7 +5852,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
                 }
                 FrontendWorkerStopWaitOutcome::TimedOut(tickets) => {
                     let target = FrontendWorkerCleanupTarget::object(
-                        frontend_id,
+                        FrontendRuntimeId(frontend_id),
                         object_id,
                         object_generation,
                     );
@@ -5885,7 +5876,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
                 }
                 FrontendWorkerStopWaitOutcome::Failed { tickets, error } => {
                     let target = FrontendWorkerCleanupTarget::object(
-                        frontend_id,
+                        FrontendRuntimeId(frontend_id),
                         object_id,
                         object_generation,
                     );
@@ -6166,7 +6157,7 @@ fn finish_committed_scan_replacement(
     let generation = transition.generation;
     let completion_diagnostic_sink = transition.cleanup_diagnostic_sink.clone();
     let target = FrontendWorkerCleanupTarget::object(
-        frontend_id,
+        FrontendRuntimeId(frontend_id),
         transition.object_id,
         transition.object_generation,
     );
@@ -6679,7 +6670,7 @@ fn start_frontend_backend_scan_session_worker_impl(
     let worker_reaper_deadline =
         Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
     let fenced_demux_generations = if tickets.is_err() {
-        match current_bound_demux_generation_snapshot(&guard, frontend_id) {
+        match current_bound_demux_generation_snapshot(&guard, FrontendRuntimeId(frontend_id)) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 guard.mark_service_critical();
@@ -6733,37 +6724,40 @@ fn start_frontend_backend_scan_session_worker_impl(
                 proceed.recv_timeout(Duration::from_secs(2)).unwrap();
             }
             let wait_started_at = Instant::now();
-            let (wait_outcome, reservation) = match wait_started_at
-                .checked_add(worker_reaper_deadline)
-            {
-                Some(deadline) => wait_for_replacement_on_reaper(
-                    &runtime,
-                    &reaper,
-                    reservation,
-                    FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation),
-                    FrontendWorkerKind::Scan,
-                    generation,
-                    fenced_demux_generations.clone(),
-                    tickets,
-                    cleanup_diagnostic_sink.clone(),
-                    wait_started_at,
-                    deadline,
-                    HalError::cleanup_failed(
-                        "frontend scan replacement worker stop",
-                        "old worker did not exit before the replacement deadline",
-                    ),
-                )?,
-                None => (
-                    FrontendWorkerStopWaitOutcome::Failed {
-                        tickets,
-                        error: HalError::cleanup_failed(
-                            "frontend scan replacement worker stop",
-                            "worker stop deadline overflow",
+            let (wait_outcome, reservation) =
+                match wait_started_at.checked_add(worker_reaper_deadline) {
+                    Some(deadline) => wait_for_replacement_on_reaper(
+                        &runtime,
+                        &reaper,
+                        reservation,
+                        FrontendWorkerCleanupTarget::object(
+                            FrontendRuntimeId(frontend_id),
+                            object_id,
+                            object_generation,
                         ),
-                    },
-                    reservation,
-                ),
-            };
+                        FrontendWorkerKind::Scan,
+                        generation,
+                        fenced_demux_generations.clone(),
+                        tickets,
+                        cleanup_diagnostic_sink.clone(),
+                        wait_started_at,
+                        deadline,
+                        HalError::cleanup_failed(
+                            "frontend scan replacement worker stop",
+                            "old worker did not exit before the replacement deadline",
+                        ),
+                    )?,
+                    None => (
+                        FrontendWorkerStopWaitOutcome::Failed {
+                            tickets,
+                            error: HalError::cleanup_failed(
+                                "frontend scan replacement worker stop",
+                                "worker stop deadline overflow",
+                            ),
+                        },
+                        reservation,
+                    ),
+                };
             match wait_outcome {
                 FrontendWorkerStopWaitOutcome::Completed(outcomes) => {
                     let mut reservation = Some(reservation);
@@ -6779,7 +6773,7 @@ fn start_frontend_backend_scan_session_worker_impl(
                 }
                 FrontendWorkerStopWaitOutcome::TimedOut(tickets) => {
                     let target = FrontendWorkerCleanupTarget::object(
-                        frontend_id,
+                        FrontendRuntimeId(frontend_id),
                         object_id,
                         object_generation,
                     );
@@ -6803,7 +6797,7 @@ fn start_frontend_backend_scan_session_worker_impl(
                 }
                 FrontendWorkerStopWaitOutcome::Failed { tickets, error } => {
                     let target = FrontendWorkerCleanupTarget::object(
-                        frontend_id,
+                        FrontendRuntimeId(frontend_id),
                         object_id,
                         object_generation,
                     );
@@ -6903,7 +6897,7 @@ fn record_frontend_stop_reaper_completion(
     let result = result.and_then(|()| {
         FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
             runtime,
-            crate::registry::FrontendRuntimeId(target.frontend_id()),
+            target.frontend_id(),
             generation,
         )
     });
@@ -7041,7 +7035,11 @@ fn stop_frontend_object_without_join(
                 .frontend_txn()
                 .clear_frontend_live_reader_descriptor_and_idle(frontend_id),
         };
-        let target = FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation);
+        let target = FrontendWorkerCleanupTarget::object(
+            FrontendRuntimeId(frontend_id),
+            object_id,
+            object_generation,
+        );
         let mut report = FrontendWorkerCleanupExecutionReport::new();
         report.push(FrontendWorkerCleanupStepOutcome::stop_worker(
             target,
@@ -7117,7 +7115,11 @@ fn stop_frontend_object_without_join(
             .frontend_txn()
             .clear_frontend_live_reader_descriptor_and_idle(frontend_id),
     };
-    let target = FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation);
+    let target = FrontendWorkerCleanupTarget::object(
+        FrontendRuntimeId(frontend_id),
+        object_id,
+        object_generation,
+    );
     let mut report = FrontendWorkerCleanupExecutionReport::new();
     report.push(FrontendWorkerCleanupStepOutcome::stop_worker(
         target,
@@ -7164,7 +7166,7 @@ fn stop_frontend_object_without_join(
         }
     }
     let fenced_demux_generations = if tickets.is_err() {
-        match current_bound_demux_generation_snapshot(&guard, frontend_id) {
+        match current_bound_demux_generation_snapshot(&guard, FrontendRuntimeId(frontend_id)) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 guard.mark_service_critical();
@@ -7340,7 +7342,11 @@ fn append_owner_loss_lnb_report(
 fn owner_loss_diagnostic_keeps_frontend_failure_separate_from_lnb_results() {
     use crate::lnb_ops::OwnerLossLnbCloseReport;
     use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
-    let target = FrontendWorkerCleanupTarget::object(1, AidlObjectId(2), AidlObjectGeneration(3));
+    let target = FrontendWorkerCleanupTarget::object(
+        FrontendRuntimeId(1),
+        AidlObjectId(2),
+        AidlObjectGeneration(3),
+    );
     let lock_error = HalError::ServiceRuntimeLockPoisoned {
         operation: "test lock",
     };
@@ -7460,7 +7466,11 @@ pub(crate) fn cleanup_frontend_object_after_close_begin(
         let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
         (frontend_id, cleanup_diagnostic_sink)
     };
-    let target = FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation);
+    let target = FrontendWorkerCleanupTarget::object(
+        FrontendRuntimeId(frontend_id),
+        object_id,
+        object_generation,
+    );
     let mut report = FrontendWorkerCleanupExecutionReport::new();
     let worker_cleanup_result = close_frontend_workers_and_live_data_with_sink(
         Arc::clone(&runtime),
@@ -7514,7 +7524,7 @@ pub(crate) fn close_frontend_workers_and_live_data(
         frontend_id,
         reason,
         cleanup_diagnostic_sink,
-        FrontendWorkerCleanupTarget::frontend(frontend_id),
+        FrontendWorkerCleanupTarget::frontend(FrontendRuntimeId(frontend_id)),
     )
 }
 
@@ -7849,7 +7859,6 @@ mod scan_contract_tests {
         frontend_id: i32,
         dvb_adapter: &crate::dvb_test_adapter::DvbTestAdapter,
     ) -> (AidlObjectId, AidlObjectGeneration) {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
         let mut service = runtime.lock().unwrap();
         assert_eq!(
             service.boot_from_probe_results([FrontendProbeOutcome::Available {
@@ -7879,13 +7888,8 @@ mod scan_contract_tests {
         );
         let object = service
             .root_open_txn()
-            .open_frontend_root_object_for_id(
-                frontend_id,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            )
+            .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+            .map(|(entry, _)| entry)
             .unwrap();
         let demux = service.allocate_demux_runtime().unwrap();
         service
@@ -8271,7 +8275,7 @@ mod scan_contract_tests {
                     .unwrap(),
                 guard
                     .query()
-                    .bound_demux_runtime_generations(frontend_id)
+                    .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
                     .unwrap(),
             )
         };
@@ -8324,7 +8328,7 @@ mod scan_contract_tests {
                 assert_eq!(
                     guard
                         .query()
-                        .bound_demux_runtime_generations(frontend_id)
+                        .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
                         .unwrap(),
                     demux_before
                 );
@@ -8374,7 +8378,7 @@ mod scan_contract_tests {
             assert_eq!(
                 guard
                     .query()
-                    .bound_demux_runtime_generations(frontend_id)
+                    .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
                     .unwrap(),
                 demux_before
             );
@@ -8403,7 +8407,7 @@ mod scan_contract_tests {
             assert_eq!(
                 guard
                     .query()
-                    .bound_demux_runtime_generations(frontend_id)
+                    .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
                     .unwrap(),
                 demux_before
             );
@@ -8439,7 +8443,7 @@ mod scan_contract_tests {
             .lock()
             .unwrap()
             .query()
-            .bound_demux_runtime_generations(frontend_id)
+            .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
             .unwrap()
             .is_empty());
     }
@@ -8540,7 +8544,7 @@ mod scan_contract_tests {
                     .unwrap();
                 let demux = guard
                     .query()
-                    .bound_demux_runtime_generations(frontend_id)
+                    .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
                     .unwrap();
                 assert_eq!(demux.len(), 1);
                 (generation, demux)
@@ -8633,7 +8637,7 @@ mod scan_contract_tests {
                         .lock()
                         .unwrap()
                         .query()
-                        .bound_demux_runtime_generations(frontend_id)
+                        .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
                         .unwrap(),
                     demux_before
                 );
@@ -8870,7 +8874,7 @@ mod scan_contract_tests {
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use crate::tests::start_frontend_worker_fixture;
         use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbElectricalState, LnbVoltage};
         for active in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
             for replacement in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
@@ -8884,13 +8888,8 @@ mod scan_contract_tests {
                             service.set_worker_reaper_deadline_for_test(25);
                             let object = service
                                 .root_open_txn()
-                                .open_frontend_root_object_for_id(
-                                    frontend_id,
-                                    AidlMethodCall::PublicApi {
-                                        object: AidlObjectKind::Tuner,
-                                        api: AidlApi::TunerOpenFrontendById,
-                                    },
-                                )
+                                .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+                                .map(|(entry, _)| entry)
                                 .unwrap();
                             let registry = service.registry_mut_for_test();
                             assert!(registry
@@ -9231,7 +9230,7 @@ mod scan_contract_tests {
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use crate::tests::start_frontend_worker_fixture;
         use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+        use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
         use maleicacid_tuner_hal2_lnb::{
             LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
         };
@@ -9251,13 +9250,8 @@ mod scan_contract_tests {
                 let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
                 let object = service
                     .root_open_txn()
-                    .open_frontend_root_object_for_id(
-                        frontend_id.0,
-                        AidlMethodCall::PublicApi {
-                            object: AidlObjectKind::Tuner,
-                            api: AidlApi::TunerOpenFrontendById,
-                        },
-                    )
+                    .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id.0))
+                    .map(|(entry, _)| entry)
                     .unwrap();
                 let registry = service.registry_mut_for_test();
                 assert!(registry
@@ -9427,7 +9421,7 @@ mod scan_contract_tests {
     fn product_stop_tune_recovers_after_deadline_without_second_client_request() {
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use crate::object_method_use_case::ObjectMethodUseCase;
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
+        use maleicacid_tuner_hal2_domain_request::{AidlMethodCall, AidlObjectKind};
         let frontend_id = 1_000_013;
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let (object_id, object_generation, started_rx, cancelled_rx, release_tx) = {
@@ -9461,13 +9455,8 @@ mod scan_contract_tests {
             service.set_worker_reaper_deadline_for_test(20);
             let object = service
                 .root_open_txn()
-                .open_frontend_root_object_for_id(
-                    frontend_id,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenFrontendById,
-                    },
-                )
+                .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
+                .map(|(entry, _)| entry)
                 .unwrap();
             let generation = service
                 .query()
@@ -9642,7 +9631,7 @@ mod scan_contract_tests {
 
     #[test]
     fn successful_worker_reaper_completion_is_not_error_severity() {
-        let target = FrontendWorkerCleanupTarget::frontend(7);
+        let target = FrontendWorkerCleanupTarget::frontend(FrontendRuntimeId(7));
         let mut success_report = FrontendWorkerCleanupExecutionReport::new();
         success_report.push(FrontendWorkerCleanupStepOutcome::stop_worker(
             target,
@@ -10626,25 +10615,31 @@ mod scan_contract_tests {
             let demux = service.allocate_demux_runtime().unwrap();
             demux.id.0
         };
-        assert!(
-            current_bound_demux_generation_snapshot(&runtime.lock().unwrap(), frontend_id)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(current_bound_demux_generation_snapshot(
+            &runtime.lock().unwrap(),
+            FrontendRuntimeId(frontend_id)
+        )
+        .unwrap()
+        .is_empty());
         runtime
             .lock()
             .unwrap()
             .set_demux_frontend_data_source(demux_id, frontend_id)
             .unwrap();
-        let first =
-            current_bound_demux_generation_snapshot(&runtime.lock().unwrap(), frontend_id).unwrap();
+        let first = current_bound_demux_generation_snapshot(
+            &runtime.lock().unwrap(),
+            FrontendRuntimeId(frontend_id),
+        )
+        .unwrap();
         assert_eq!(first.len(), 1);
         // MX→NHK→MXと同じ連続同type選局では、接続を消さずdemux世代を更新する。
         let mut prior = first;
         for _ in 0..3 {
-            let current =
-                current_bound_demux_generation_snapshot(&runtime.lock().unwrap(), frontend_id)
-                    .unwrap();
+            let current = current_bound_demux_generation_snapshot(
+                &runtime.lock().unwrap(),
+                FrontendRuntimeId(frontend_id),
+            )
+            .unwrap();
             let expected = PreparedFrontendConsumerSnapshot {
                 demux_generations: current.clone(),
             };
@@ -10664,9 +10659,11 @@ mod scan_contract_tests {
                 .unwrap()
                 .reset_bound_demuxes_for_frontend_tune_start(frontend_id)
                 .unwrap();
-            let updated =
-                current_bound_demux_generation_snapshot(&runtime.lock().unwrap(), frontend_id)
-                    .unwrap();
+            let updated = current_bound_demux_generation_snapshot(
+                &runtime.lock().unwrap(),
+                FrontendRuntimeId(frontend_id),
+            )
+            .unwrap();
             assert_eq!(updated.len(), 1);
             assert_eq!(updated[0].0, crate::registry::DemuxRuntimeId(demux_id));
             assert!(updated[0].1 > prior[0].1);
@@ -10687,18 +10684,22 @@ mod scan_contract_tests {
             .frontend_txn()
             .stop_frontend_live_data_and_unbind(frontend_id)
             .unwrap();
-        assert!(
-            current_bound_demux_generation_snapshot(&runtime.lock().unwrap(), frontend_id)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(current_bound_demux_generation_snapshot(
+            &runtime.lock().unwrap(),
+            FrontendRuntimeId(frontend_id)
+        )
+        .unwrap()
+        .is_empty());
         runtime
             .lock()
             .unwrap()
             .set_demux_frontend_data_source(demux_id, frontend_id)
             .unwrap();
-        let rebound =
-            current_bound_demux_generation_snapshot(&runtime.lock().unwrap(), frontend_id).unwrap();
+        let rebound = current_bound_demux_generation_snapshot(
+            &runtime.lock().unwrap(),
+            FrontendRuntimeId(frontend_id),
+        )
+        .unwrap();
         assert_eq!(rebound.len(), 1);
         assert_eq!(rebound[0].0, crate::registry::DemuxRuntimeId(demux_id));
         assert!(try_begin_frontend_demux_streaming_start(
@@ -11253,18 +11254,12 @@ mod scan_contract_tests {
         lnb_id: crate::registry::LnbRuntimeId,
         public_id: Option<crate::registry::LnbRuntimeId>,
     ) -> crate::RuntimeObjectEntry {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
         use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
 
         let object = service
             .root_open_txn()
-            .open_frontend_root_object_for_id(
-                frontend_id.0,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            )
+            .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id.0))
+            .map(|(entry, _)| entry)
             .unwrap();
         let registry = service.registry_mut_for_test();
         assert!(registry
@@ -12673,7 +12668,7 @@ mod scan_contract_tests {
                                     target, operation_generation, result,
                                 } = step {
                                     assert_eq!(record.kind(), FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease);
-                                    assert_eq!(target.frontend_id(), frontend_id.0);
+                                    assert_eq!(target.frontend_id(), frontend_id);
                                     assert_eq!(*operation_generation, generation);
                                     Some(result.as_ref().unwrap_err())
                                 } else { None }
@@ -14366,7 +14361,7 @@ mod scan_contract_tests {
         use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+
         use maleicacid_tuner_hal2_lnb::LnbVoltage;
 
         for (stopped, voltage) in [
@@ -14384,13 +14379,8 @@ mod scan_contract_tests {
             let (mut service, _adapter) = frontend_power_profile_runtime(profile, false, false);
             let object = service
                 .root_open_txn()
-                .open_frontend_root_object_for_id(
-                    1,
-                    AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: AidlApi::TunerOpenFrontendById,
-                    },
-                )
+                .open_root_object(crate::RootOpenRequest::FrontendById(1))
+                .map(|(entry, _)| entry)
                 .unwrap();
             let request = fixed_power_isdbs_request(voltage.map(|_| 0x4010));
             let generation = {
@@ -14574,13 +14564,11 @@ mod scan_contract_tests {
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
                 let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
-                let object = service.root_open_txn().open_frontend_root_object_for_id(
-                    frontend_id.0,
-                    maleicacid_tuner_hal2_domain_request::AidlMethodCall::PublicApi {
-                        object: AidlObjectKind::Tuner,
-                        api: maleicacid_tuner_hal2_domain_request::AidlApi::TunerOpenFrontendById,
-                    },
-                ).unwrap();
+                let object = service
+                    .root_open_txn()
+                    .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id.0))
+                    .map(|(entry, _)| entry)
+                    .unwrap();
                 let registry = service.registry_mut_for_test();
                 assert!(registry
                     .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
@@ -14663,7 +14651,7 @@ mod scan_contract_tests {
                     &reaper,
                     reservation,
                     FrontendWorkerCleanupTarget::object(
-                        frontend_id.0,
+                        frontend_id,
                         object.object_id(),
                         object.generation(),
                     ),
@@ -14845,7 +14833,7 @@ mod scan_contract_tests {
             &runtime,
             &reaper,
             reservation,
-            FrontendWorkerCleanupTarget::frontend(frontend_id),
+            FrontendWorkerCleanupTarget::frontend(FrontendRuntimeId(frontend_id)),
             FrontendWorkerKind::Tune,
             generation,
             Vec::new(),

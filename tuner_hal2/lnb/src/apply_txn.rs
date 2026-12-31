@@ -1,4 +1,4 @@
-use maleicacid_tuner_hal2_common::FrontendRuntimeId;
+use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbRuntimeId};
 
 use crate::runtime::{
     LnbBackendApplyOutcome, LnbElectricalState, LnbOwnerIdentity, LnbRuntime, LnbRuntimeState,
@@ -33,7 +33,7 @@ use crate::{LnbCompletionFailure, LnbFailureKind, LnbFailureRecord, LnbFailureSt
 #[derive(Debug, Eq, PartialEq)]
 pub struct PreparedLnbStateApply {
     owner_identity: LnbOwnerIdentity,
-    lnb_id: i32,
+    lnb_id: LnbRuntimeId,
     expected_generation: u64,
     next_generation: u64,
     target_state: LnbElectricalState,
@@ -55,7 +55,7 @@ impl PreparedLnbStateApply {
                 .is_some_and(|voltage| voltage != target_state.voltage)
         {
             return Err(LnbFailureRecord {
-                lnb_id: runtime.lnb_id(),
+                lnb_id: runtime.lnb_id().0,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
             });
@@ -100,7 +100,7 @@ impl PreparedLnbStateApply {
                 }
     }
 
-    pub const fn lnb_id(&self) -> i32 {
+    pub const fn lnb_id(&self) -> LnbRuntimeId {
         self.lnb_id
     }
 
@@ -167,7 +167,7 @@ pub(crate) fn finish_lnb_state_apply(
     if !prepared.matches_runtime(runtime) {
         return Err(LnbCompletionFailure::Rejected {
             failure: LnbFailureRecord {
-                lnb_id: runtime.lnb_id(),
+                lnb_id: runtime.lnb_id().0,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
             },

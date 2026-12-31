@@ -1241,7 +1241,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     fn lnb_root_open_rollback_preserves_preexisting_state_and_reservation() {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
 
         for profile in [
@@ -1273,17 +1272,12 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 }
                 let before = service.registry().lnb_runtime(lnb_id).unwrap().state();
                 let before_assignment = service.registry().selected_lnb_for_frontend(frontend_id);
-                let open_method = || AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenLnbById,
-                };
+
                 let mut old = None;
                 let failure = service
                     .root_open_txn()
                     .open_lnb_root_object_for_id_with_failed_preparation_for_test(
-                        lnb_id.0,
-                        open_method(),
-                        &mut old,
+                        lnb_id.0, &mut old,
                     );
                 assert!(failure.is_err());
                 let old = old.unwrap();
@@ -1328,26 +1322,20 @@ pub(crate) mod wp_r11_lnb_apply_tests {
 
     #[test]
     fn named_lnb_open_preserves_unsupported_contract() {
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
             LnbRegistryProfile::EarthPt1FixedLnb,
         ] {
             let mut service = shared_power_profile_runtime(profile);
-            let method = || AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenLnbByName,
-            };
+
             assert!(matches!(
-                service
-                    .root_open_txn()
-                    .open_lnb_root_object_by_name("", method()),
+                service.root_open_txn().open_lnb_root_object_by_name(""),
                 Err(HalError::InvalidArgument { .. })
             ));
             assert_eq!(
                 service
                     .root_open_txn()
-                    .open_lnb_root_object_by_name("test-lnb", method()),
+                    .open_lnb_root_object_by_name("test-lnb"),
                 Err(HalError::Unsupported(
                     "named external LNB endpoints are not available"
                 ))

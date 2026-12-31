@@ -188,8 +188,8 @@ mod tests {
         DescramblerKeyToken, DescramblerPid, DescramblerPidClaim, Multi2KeyMaterial,
     };
     use maleicacid_tuner_hal2_domain_request::{
-        AidlApi, AidlMethodCall, AidlObjectGeneration, AidlObjectId, AidlObjectKind,
-        DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrOpenKind, FilterDelayHintKind,
+        AidlMethodCall, AidlObjectGeneration, AidlObjectId, AidlObjectKind, DvrConfigureKind,
+        DvrConfigureRequest, DvrDataFormat, DvrOpenKind, FilterDelayHintKind,
         FilterDelayHintRequest, OpenDvrRequest, RuntimeExecutableRequest, RuntimeTransactionName,
         AIDL_TRANSACTION_TABLE,
     };
@@ -256,13 +256,7 @@ mod tests {
     pub(crate) fn open_lnb(runtime: &mut TunerServiceRuntime, id: i32) -> RuntimeObjectEntry {
         runtime
             .root_open_txn()
-            .open_lnb_root_object_for_id(
-                id,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenLnbById,
-                },
-            )
+            .open_lnb_root_object_for_id(id)
             .unwrap()
     }
 
@@ -784,22 +778,14 @@ mod tests {
         );
         runtime
             .root_open_txn()
-            .open_frontend_root_object_for_id(
-                1_000_000,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            )
+            .open_root_object(crate::RootOpenRequest::FrontendById(1_000_000))
+            .map(|(entry, _)| entry)
             .unwrap();
         assert!(matches!(
-            runtime.root_open_txn().open_frontend_root_object_for_id(
-                1_000_010,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            ),
+            runtime
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::FrontendById(1_000_010))
+                .map(|(entry, _)| entry),
             Err(HalError::Unsupported(_))
         ));
     }
@@ -825,23 +811,15 @@ mod tests {
         ]);
         runtime
             .root_open_txn()
-            .open_frontend_root_object_for_id(
-                1_000_000,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            )
+            .open_root_object(crate::RootOpenRequest::FrontendById(1_000_000))
+            .map(|(entry, _)| entry)
             .unwrap();
 
         assert!(matches!(
-            runtime.root_open_txn().open_frontend_root_object_for_id(
-                1_000_001,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            ),
+            runtime
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::FrontendById(1_000_001))
+                .map(|(entry, _)| entry),
             Err(HalError::Unsupported(_))
         ));
     }
@@ -864,20 +842,15 @@ mod tests {
         );
         let opened = runtime
             .root_open_txn()
-            .open_demux_root_object(AidlMethodCall::PublicApi {
-                object: AidlObjectKind::Tuner,
-                api: AidlApi::TunerOpenDemux,
-            })
+            .open_root_object(crate::RootOpenRequest::Demux)
+            .map(|(entry, _)| entry)
             .unwrap();
         assert_eq!(opened.public_runtime_id().0, 1);
         assert!(matches!(
-            runtime.root_open_txn().open_demux_root_object_by_id(
-                1,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemuxById,
-                },
-            ),
+            runtime
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::DemuxById(1))
+                .map(|(entry, _)| entry),
             Err(HalError::Unsupported(_))
         ));
     }
@@ -3839,10 +3812,8 @@ mod tests {
             let mut guard = runtime.lock().unwrap();
             guard
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap()
         };
 
@@ -3976,10 +3947,8 @@ mod tests {
             let mut guard = runtime.lock().unwrap();
             guard
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap()
         };
         let open_pes = || {
@@ -4056,10 +4025,8 @@ mod tests {
             let mut guard = runtime.lock().unwrap();
             guard
                 .root_open_txn()
-                .open_demux_root_object(AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenDemux,
-                })
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap()
         };
         let open_filter = |open_type| {

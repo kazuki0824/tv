@@ -673,10 +673,9 @@ impl<'a> RuntimeQuery<'a> {
 
     pub(crate) fn bound_demux_runtime_generations(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<(DemuxRuntimeId, u64)>, HalError> {
-        let frontend_key = FrontendRuntimeId(frontend_id);
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_key);
+        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
         let mut generations = Vec::with_capacity(demux_ids.len());
         for demux_id in demux_ids {
             let demux = self.registry.demux_runtime(demux_id).ok_or_else(|| {

@@ -698,7 +698,7 @@ mod tests {
             ObjectFrontendStatusValue, ObjectMethodUseCase, ObjectQueryRequest,
             ObjectQueryResponse,
         };
-        use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall, AidlObjectKind};
+        use maleicacid_tuner_hal2_domain_request::AidlObjectKind;
         use std::sync::{Arc, Mutex};
 
         for (request, stable_value, fixed) in [
@@ -735,13 +735,8 @@ mod tests {
                     let frontends = [1, 2].map(|id| {
                         service
                             .root_open_txn()
-                            .open_frontend_root_object_for_id(
-                                id,
-                                AidlMethodCall::PublicApi {
-                                    object: AidlObjectKind::Tuner,
-                                    api: AidlApi::TunerOpenFrontendById,
-                                },
-                            )
+                            .open_root_object(crate::RootOpenRequest::FrontendById(id))
+                            .map(|(entry, _)| entry)
                             .unwrap()
                     });
                     crate::tests::open_lnb(&mut service, 10001);

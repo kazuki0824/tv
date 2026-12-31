@@ -1,5 +1,6 @@
 use crate::runtime::{LnbBackendApplyOutcome, LnbOwnerIdentity, LnbRuntime, LnbRuntimeState};
 use crate::{LnbFailureKind, LnbFailureRecord, LnbFailureStep};
+use maleicacid_tuner_hal2_common::LnbRuntimeId;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LnbLifecycleReason {
@@ -35,7 +36,7 @@ pub enum LnbLifecycleReason {
 #[derive(Debug, Eq, PartialEq)]
 pub struct PreparedLnbClose {
     owner_identity: LnbOwnerIdentity,
-    lnb_id: i32,
+    lnb_id: LnbRuntimeId,
     expected_generation: u64,
     already_released: bool,
     recovery: Option<LnbFailureRecord>,
@@ -58,7 +59,7 @@ impl PreparedLnbClose {
             }
     }
 
-    pub const fn lnb_id(&self) -> i32 {
+    pub const fn lnb_id(&self) -> LnbRuntimeId {
         self.lnb_id
     }
 
@@ -99,7 +100,7 @@ fn prepare_lnb_close_with_shared_rail(
         && !(reason == LnbLifecycleReason::OwnerLoss && runtime.has_only_drop_leak())
     {
         return Err(LnbFailureRecord {
-            lnb_id: runtime.lnb_id(),
+            lnb_id: runtime.lnb_id().0,
             kind: LnbFailureKind::InvalidState,
             step: LnbFailureStep::ValidateState,
         });
@@ -123,7 +124,7 @@ pub(crate) fn finish_lnb_close(
 ) -> Result<(), LnbFailureRecord> {
     if !prepared.matches_runtime(runtime) {
         return Err(LnbFailureRecord {
-            lnb_id: runtime.lnb_id(),
+            lnb_id: runtime.lnb_id().0,
             kind: LnbFailureKind::InvalidState,
             step: LnbFailureStep::ValidateState,
         });
@@ -133,12 +134,12 @@ pub(crate) fn finish_lnb_close(
         return match backend_result {
             LnbBackendApplyOutcome::Applied => Ok(()),
             LnbBackendApplyOutcome::Rejected(kind) => Err(LnbFailureRecord {
-                lnb_id: runtime.lnb_id(),
+                lnb_id: runtime.lnb_id().0,
                 kind,
                 step: LnbFailureStep::ValidateState,
             }),
             LnbBackendApplyOutcome::Indeterminate => Err(LnbFailureRecord {
-                lnb_id: runtime.lnb_id(),
+                lnb_id: runtime.lnb_id().0,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
             }),

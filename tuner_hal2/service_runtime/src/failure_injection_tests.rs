@@ -288,10 +288,8 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
         .lock()
         .unwrap()
         .root_open_txn()
-        .open_demux_root_object(AidlMethodCall::PublicApi {
-            object: AidlObjectKind::Tuner,
-            api: AidlApi::TunerOpenDemux,
-        })
+        .open_root_object(crate::RootOpenRequest::Demux)
+        .map(|(entry, _)| entry)
         .expect("Demux公開");
 
     let dvr = ObjectMethodUseCase::execute_after_live(

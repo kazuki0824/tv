@@ -1733,7 +1733,7 @@ mod fixed_power_begin_tests {
     };
     use maleicacid_tuner_hal2_control_core::{WorkerFailureDomain, WorkerStopReason};
     use maleicacid_tuner_hal2_device::FrontendWorkerCompletion;
-    use maleicacid_tuner_hal2_domain_request::{AidlApi, AidlMethodCall};
+
     use maleicacid_tuner_hal2_lnb::{
         LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState, LnbVoltage,
     };
@@ -1744,13 +1744,8 @@ mod fixed_power_begin_tests {
     ) -> RuntimeObjectEntry {
         service
             .root_open_txn()
-            .open_frontend_root_object_for_id(
-                frontend_id.0,
-                AidlMethodCall::PublicApi {
-                    object: AidlObjectKind::Tuner,
-                    api: AidlApi::TunerOpenFrontendById,
-                },
-            )
+            .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id.0))
+            .map(|(entry, _)| entry)
             .unwrap()
     }
 

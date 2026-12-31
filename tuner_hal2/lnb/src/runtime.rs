@@ -1,3 +1,4 @@
+use maleicacid_tuner_hal2_common::LnbRuntimeId;
 use std::sync::Arc;
 
 use crate::{LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbLifecycleReason};
@@ -78,7 +79,7 @@ impl Eq for LnbOwnerIdentity {}
 /// LNBの永続状態所有者。準備票を発行したruntimeを複製できない。
 /// ```compile_fail,E0624
 /// use maleicacid_tuner_hal2_lnb::LnbRuntime;
-/// let _ = LnbRuntime::new(1);
+/// let _ = LnbRuntime::new(maleicacid_tuner_hal2_common::LnbRuntimeId(1));
 /// ```
 /// ```compile_fail,E0624
 /// use maleicacid_tuner_hal2_lnb::LnbRuntime;
@@ -96,7 +97,7 @@ impl Eq for LnbOwnerIdentity {}
 #[derive(Debug)]
 pub struct LnbRuntime {
     owner_identity: LnbOwnerIdentity,
-    lnb_id: i32,
+    lnb_id: LnbRuntimeId,
     state: LnbRuntimeState,
     registry_state: LnbElectricalState,
     backend_committed_state: Option<LnbElectricalState>,
@@ -108,7 +109,7 @@ pub struct LnbRuntime {
 }
 
 impl LnbRuntime {
-    pub(crate) fn new(lnb_id: i32) -> Self {
+    pub(crate) fn new(lnb_id: LnbRuntimeId) -> Self {
         let safe = LnbElectricalState::safe();
         Self {
             owner_identity: LnbOwnerIdentity::new(),
@@ -128,7 +129,7 @@ impl LnbRuntime {
         &self.owner_identity
     }
 
-    pub fn lnb_id(&self) -> i32 {
+    pub fn lnb_id(&self) -> LnbRuntimeId {
         self.lnb_id
     }
     pub fn state(&self) -> LnbRuntimeState {
@@ -211,7 +212,7 @@ impl LnbRuntime {
                 Ok(())
             }
             _ => Err(LnbFailureRecord {
-                lnb_id: self.lnb_id,
+                lnb_id: self.lnb_id.0,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
             }),
@@ -220,7 +221,7 @@ impl LnbRuntime {
 
     pub(crate) fn checked_next_generation(&self) -> Result<u64, LnbFailureRecord> {
         self.generation.checked_add(1).ok_or(LnbFailureRecord {
-            lnb_id: self.lnb_id,
+            lnb_id: self.lnb_id.0,
             kind: LnbFailureKind::GenerationOverflow,
             step: LnbFailureStep::AdvanceGeneration,
         })
@@ -264,7 +265,7 @@ impl LnbRuntime {
     ) -> LnbFailureRecord {
         self.state = LnbRuntimeState::Open;
         let record = LnbFailureRecord {
-            lnb_id: self.lnb_id,
+            lnb_id: self.lnb_id.0,
             kind,
             step,
         };
@@ -307,7 +308,7 @@ impl LnbRuntime {
             .fixed_power_off_recovery_record()
             .cloned()
             .ok_or(LnbFailureRecord {
-                lnb_id: self.lnb_id,
+                lnb_id: self.lnb_id.0,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
             })?;
@@ -318,7 +319,7 @@ impl LnbRuntime {
     pub(crate) fn begin_apply(&mut self) -> Result<(), LnbFailureRecord> {
         if self.state != LnbRuntimeState::Open {
             return Err(LnbFailureRecord {
-                lnb_id: self.lnb_id,
+                lnb_id: self.lnb_id.0,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
             });
@@ -358,14 +359,14 @@ impl LnbRuntime {
                     Ok(Some(record))
                 } else {
                     Err(LnbFailureRecord {
-                        lnb_id: self.lnb_id,
+                        lnb_id: self.lnb_id.0,
                         kind: LnbFailureKind::InvalidState,
                         step: LnbFailureStep::MarkClosing,
                     })
                 }
             }
             _ => Err(LnbFailureRecord {
-                lnb_id: self.lnb_id,
+                lnb_id: self.lnb_id.0,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::MarkClosing,
             }),
@@ -401,7 +402,7 @@ impl LnbRuntime {
     ) -> LnbFailureRecord {
         self.state = LnbRuntimeState::Failed;
         let record = LnbFailureRecord {
-            lnb_id: self.lnb_id,
+            lnb_id: self.lnb_id.0,
             kind,
             step,
         };
@@ -416,7 +417,7 @@ impl LnbRuntime {
     ) -> LnbFailureRecord {
         self.state = LnbRuntimeState::Quarantined;
         let record = LnbFailureRecord {
-            lnb_id: self.lnb_id,
+            lnb_id: self.lnb_id.0,
             kind,
             step,
         };
@@ -463,7 +464,7 @@ impl LnbRuntime {
                 | LnbRuntimeState::Closing { .. }
         ) {
             return Err(LnbFailureRecord {
-                lnb_id: self.lnb_id,
+                lnb_id: self.lnb_id.0,
                 kind: LnbFailureKind::InvalidState,
                 step: LnbFailureStep::ValidateState,
             });
@@ -471,7 +472,7 @@ impl LnbRuntime {
         self.drop_leak_recorded = true;
         self.callback_registered = false;
         let record = LnbFailureRecord {
-            lnb_id: self.lnb_id,
+            lnb_id: self.lnb_id.0,
             kind: LnbFailureKind::DropWithoutClose,
             step: LnbFailureStep::DropLeakRecord,
         };
@@ -490,7 +491,7 @@ mod tests {
 
     #[test]
     fn unrelated_generation_quarantine_is_not_backend_off_recovery() {
-        let mut runtime = LnbRuntime::new(1);
+        let mut runtime = LnbRuntime::new(LnbRuntimeId(1));
         let failure = runtime.quarantine_generation_overflow();
         assert_eq!(failure.kind, LnbFailureKind::GenerationOverflow);
         assert_eq!(failure.step, LnbFailureStep::AdvanceGeneration);
@@ -508,7 +509,7 @@ mod tests {
 
     #[test]
     fn drop_leak_records_quarantine_without_backend_cleanup() {
-        let mut runtime = LnbRuntime::new(7);
+        let mut runtime = LnbRuntime::new(LnbRuntimeId(7));
         let record = runtime.record_unclosed_drop().unwrap().unwrap();
         assert_eq!(record.kind, LnbFailureKind::DropWithoutClose);
         assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);

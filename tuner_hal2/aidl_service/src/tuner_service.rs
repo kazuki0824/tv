@@ -110,8 +110,6 @@ mod frontend_methods;
 mod lnb_methods;
 mod support;
 
-use self::support::public_api_call;
-
 type TunerQueueDesc = CommonMqDescriptor<i8, CommonSynchronizedReadWrite>;
 type TunerNativeHandle = CommonNativeHandle;
 
@@ -453,10 +451,7 @@ impl ITuner for TunerAidlService {
         let entry = self
             .lock_runtime()?
             .root_open_txn()
-            .open_lnb_root_object_for_id(
-                lnb_id,
-                public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenLnbById, None),
-            )
+            .open_lnb_root_object_for_id(lnb_id)
             .map_err(status_from_hal_error)?;
         Ok(self.lnb_object_from_handle(Self::handle_from_runtime_entry(&entry)))
     }
@@ -470,10 +465,7 @@ impl ITuner for TunerAidlService {
         let (id, entry) = self
             .lock_runtime()?
             .root_open_txn()
-            .open_lnb_root_object_by_name(
-                lnb_name,
-                public_api_call(AidlObjectKind::Tuner, AidlApi::TunerOpenLnbByName, None),
-            )
+            .open_lnb_root_object_by_name(lnb_name)
             .map_err(status_from_hal_error)?;
         let object = self.lnb_object_from_handle(Self::handle_from_runtime_entry(&entry));
         lnb_id.push(id);
@@ -984,8 +976,11 @@ mod tests {
                 HalError::cleanup_failed("rollback", "queue解放失敗"),
             );
             let runtime = TunerServiceRuntime::new();
-            let target =
-                FrontendWorkerCleanupTarget::object(7, AidlObjectId(17), AidlObjectGeneration(2));
+            let target = FrontendWorkerCleanupTarget::object(
+                maleicacid_tuner_hal2_service_runtime::FrontendRuntimeId(7),
+                AidlObjectId(17),
+                AidlObjectGeneration(2),
+            );
             let mut report = FrontendWorkerCleanupExecutionReport::new();
             report.push(FrontendWorkerCleanupStepOutcome::WorkerTerminal {
                 target,
@@ -1276,11 +1271,8 @@ mod tests {
             let mut guard = runtime.lock().unwrap();
             guard
                 .root_open_txn()
-                .open_demux_root_object(public_api_call(
-                    AidlObjectKind::Tuner,
-                    AidlApi::TunerOpenDemux,
-                    None,
-                ))
+                .open_root_object(RootOpenRequest::Demux)
+                .map(|(entry, _)| entry)
                 .unwrap()
         };
         let dvr_open = ObjectMethodUseCase::execute_after_live(
