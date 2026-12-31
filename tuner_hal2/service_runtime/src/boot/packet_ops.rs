@@ -331,6 +331,7 @@ impl TunerServiceRuntime {
             {
                 // 同一report内の診断はfilterの正本PIDを保持している。
                 let pid = report
+                    .observations()
                     .diagnostics
                     .iter()
                     .find_map(|diagnostic| match diagnostic {

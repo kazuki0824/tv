@@ -1,6 +1,7 @@
 use super::*;
 use crate::packet_pipeline::PacketPid;
 use crate::runtime::queue_runtime::QueueRuntimeLockKind;
+use crate::{FilterConfig, FilterConfigKind, FilterConfigureOutcome, FilterConfigureStep};
 
 fn configured_filter() -> (DemuxRuntime, FilterProducerDrainGate) {
     let mut demux = DemuxRuntime::new(1, 1);
@@ -49,7 +50,10 @@ fn dropped_producer_poison_reaches_demux_callers() {
         |demux| demux.clear_existing_filter_queue(17),
         |demux| {
             demux
-                .prepare_filter_queue_cleanup(FilterRuntimeOperationRequest::new(17))
+                .prepare_filter_queue_cleanup(
+                    FilterRuntimeOperationRequest::new(17),
+                    &mut FilterRuntimeOperationReport::new(FilterRuntimeOperationKind::Flush, 17),
+                )
                 .map(|_| ())
         },
         |demux| {
@@ -74,7 +78,10 @@ fn drain_poison_after_prepare_reaches_cleanup_callers() {
     for discard_events in [true, false] {
         let (mut demux, gate) = configured_filter();
         let plan = demux
-            .prepare_filter_queue_cleanup(FilterRuntimeOperationRequest::new(17))
+            .prepare_filter_queue_cleanup(
+                FilterRuntimeOperationRequest::new(17),
+                &mut FilterRuntimeOperationReport::new(FilterRuntimeOperationKind::Flush, 17),
+            )
             .unwrap();
         gate.poison_data_lock_for_test();
         let error = if discard_events {
@@ -258,6 +265,121 @@ fn raw_source_close_commits_connection_only_after_tail_boundary() {
                         .unwrap()
                         .is_empty());
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn flush_records_gate_failure_at_actual_commit_only_after_preparations() {
+    for poison in [false, true] {
+        let (mut demux, gate) = configured_filter();
+        let mut report = FilterRuntimeOperationReport::new(FilterRuntimeOperationKind::Flush, 17);
+        let plan = demux
+            .prepare_filter_queue_cleanup(FilterRuntimeOperationRequest::new(17), &mut report)
+            .unwrap();
+        let plan = demux
+            .prepare_filter_queue_cleanup_commit(plan, &mut report)
+            .unwrap();
+        if poison {
+            gate.poison_data_lock_for_test();
+        } else {
+            gate.close().unwrap();
+        }
+        let (report, result) = demux.commit_filter_queue_cleanup(plan, report);
+        let error = result.unwrap_err();
+        assert_eq!(
+            report.outcome(),
+            Some(FilterRuntimeOperationOutcome::Isolated {
+                failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
+                cleanup_error: error.isolation_error().cloned(),
+            })
+        );
+        assert_eq!(error.id, Some(17));
+        for step in [
+            FilterRuntimeOperationStep::ProducerDrainPrepare,
+            FilterRuntimeOperationStep::PipelineFlush,
+            FilterRuntimeOperationStep::QueueClear,
+            FilterRuntimeOperationStep::PendingEventDiscard,
+            FilterRuntimeOperationStep::QueuedPayloadClear,
+            FilterRuntimeOperationStep::PcrAnchorInvalidate,
+        ] {
+            assert!(report
+                .steps()
+                .contains(&FilterRuntimeOperationStepOutcome::Succeeded(step)));
+        }
+        assert_eq!(
+            report.steps().last(),
+            Some(&FilterRuntimeOperationStepOutcome::Failed {
+                step: FilterRuntimeOperationStep::ProducerDrainCommit,
+                error: error.kind,
+            })
+        );
+    }
+}
+
+#[test]
+fn filter_missing_during_configure_or_flush_distinguishes_absent_object_from_gate() {
+    let config = FilterConfig {
+        open_type: FilterOpenType::TsRaw,
+        tpid: 0x124,
+        kind: FilterConfigKind::TsRaw,
+    };
+    for missing_object in [false, true] {
+        for configure in [false, true] {
+            let (mut demux, _) = configured_filter();
+            if missing_object {
+                demux.remove_filter(17).unwrap();
+            } else {
+                demux.filter_producer_gates.remove(&17).unwrap();
+            }
+            if configure {
+                let (report, result) = demux.configure_filter_runtime_with_typed_request(
+                    FilterRuntimeConfigureRequest::new(17, config.clone()),
+                );
+                assert_eq!(
+                    result.unwrap_err().kind,
+                    DemuxRuntimeErrorKind::FilterMissing
+                );
+                assert_eq!(
+                    report.outcome(),
+                    Some(if missing_object {
+                        FilterConfigureOutcome::Failed {
+                            failed_step: FilterConfigureStep::ValidateState,
+                        }
+                    } else {
+                        FilterConfigureOutcome::Quarantined {
+                            failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
+                            cleanup_error: None,
+                        }
+                    })
+                );
+            } else {
+                let (report, result) =
+                    demux.execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(17));
+                assert_eq!(
+                    result.unwrap_err().kind,
+                    DemuxRuntimeErrorKind::FilterMissing
+                );
+                assert_eq!(
+                    report.outcome(),
+                    Some(if missing_object {
+                        FilterRuntimeOperationOutcome::Failed {
+                            failed_step: FilterRuntimeOperationStep::ValidateState,
+                        }
+                    } else {
+                        FilterRuntimeOperationOutcome::Isolated {
+                            failed_step: FilterRuntimeOperationStep::ProducerDrainPrepare,
+                            cleanup_error: None,
+                        }
+                    })
+                );
+            }
+            if !missing_object {
+                assert_eq!(
+                    demux.filter_snapshot(17).unwrap().state,
+                    FilterRuntimeState::Failed
+                );
             }
         }
     }

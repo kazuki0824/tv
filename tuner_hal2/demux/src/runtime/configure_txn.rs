@@ -279,13 +279,12 @@ impl FilterConfigureTxn {
             pes_stream_id,
             section_config,
         ) {
-            if err.kind == DemuxRuntimeErrorKind::FilterMissing {
+            if demux.filter_snapshot(self.filter_id).is_err() {
                 self.outcome = Some(FilterConfigureOutcome::Failed {
                     failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
                 });
                 return (self, Err(err));
             }
-            let err = err.with_isolation_result(demux.quarantine_filter_runtime(self.filter_id));
             self.record_step(FilterConfigureStep::QuarantineAfterConfigFailure);
             self.outcome = Some(FilterConfigureOutcome::Quarantined {
                 failed_step: FilterConfigureStep::ApplySoftDemuxConfig,

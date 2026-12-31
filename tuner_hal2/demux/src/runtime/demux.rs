@@ -153,7 +153,9 @@ pub enum FilterRuntimeOperationStep {
     MirrorQueueClear,
     QueuedPayloadClear,
     PcrAnchorInvalidate,
+    ProducerDrainPrepare,
     ProducerDrainCommit,
+    SourceGenerationPrepare,
     SourceGenerationRefresh,
     MarkStopped,
 }
@@ -2590,25 +2592,26 @@ impl DemuxRuntime {
         filter_id: i32,
     ) -> Result<(), DemuxRuntimeError> {
         self.validate_filter_delivery_boundary(filter_id)?;
+        self.clear_validated_filter_queue(filter_id)
+            .map_err(|error| error.with_isolation_result(self.quarantine_filter_runtime(filter_id)))
+    }
+
+    // このキュー処理の隔離は呼出元のtransactionが一度だけ実行する。
+    fn clear_validated_filter_queue(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
         let queue_present = self
             .filters
             .get(&filter_id)
             .is_some_and(FilterRuntime::queue_present);
-        let mut drain = self
-            .begin_filter_output_boundary_drain(filter_id)
-            .map_err(|error| {
-                error.with_isolation_result(self.quarantine_filter_runtime(filter_id))
-            })?;
+        let mut drain = self.begin_filter_output_boundary_drain(filter_id)?;
         if queue_present && self.clear_filter_queue_runtime(filter_id).is_err() {
             drop(drain);
-            return Err(DemuxRuntimeError::queue_runtime_failure(filter_id)
-                .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+            return Err(DemuxRuntimeError::queue_runtime_failure(filter_id));
         }
         if let Some(active_drain) = drain.as_mut() {
             if let Err(error) = self.discard_filter_drain_events(filter_id, active_drain) {
-                // gateの閉鎖より先に、未確定drain予約を取り消す。
+                // 呼出元がgateを閉鎖するより先に、未確定drain予約を取り消す。
                 drop(drain);
-                return Err(error.with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+                return Err(error);
             }
         }
         #[cfg(test)]
@@ -2624,8 +2627,7 @@ impl DemuxRuntime {
         }
         if let Some(drain) = drain {
             if let Err(error) = drain.commit() {
-                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error)
-                    .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
             }
         }
         Ok(())
@@ -2642,7 +2644,8 @@ impl DemuxRuntime {
             .stream_boundary
             .consume_filter_source_boundary(prepared)
             .ok_or(DemuxRuntimeError::invalid_state(self.demux_id))?;
-        self.clear_existing_filter_queue(filter_id)?;
+        // SourceBoundaryTxnが検証と失敗時の隔離を所有する。
+        self.clear_validated_filter_queue(filter_id)?;
         self.reset_filter_source_boundary(filter_id)
     }
 
@@ -3056,6 +3059,24 @@ impl DemuxRuntime {
         pes_stream_id: Option<i32>,
         section_config: Option<crate::config::SectionRuntimeConfig>,
     ) -> Result<(), DemuxRuntimeError> {
+        // 設定処理の下位工程では対象を隔離しない。失敗をここで一度だけ処理する。
+        self.apply_filter_runtime_config(filter_id, config, pes_stream_id, section_config)
+            .map_err(|error| {
+                if self.filters.contains_key(&filter_id) {
+                    error.with_isolation_result(self.quarantine_filter_runtime(filter_id))
+                } else {
+                    error
+                }
+            })
+    }
+
+    fn apply_filter_runtime_config(
+        &mut self,
+        filter_id: i32,
+        config: FilterPipelineConfig,
+        pes_stream_id: Option<i32>,
+        section_config: Option<crate::config::SectionRuntimeConfig>,
+    ) -> Result<(), DemuxRuntimeError> {
         let (
             current_generation,
             queue_present,
@@ -3089,13 +3110,11 @@ impl DemuxRuntime {
         let next = match next_generation(current_generation) {
             Ok(next) => next,
             Err(_) => {
-                return Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))
-                    .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+                return Err(DemuxRuntimeError::generation_exhausted(Some(filter_id)));
             }
         };
         if av_backing_present && !self.filter_av_backings.contains_key(&filter_id) {
-            return Err(DemuxRuntimeError::av_backing_failure(filter_id)
-                .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+            return Err(DemuxRuntimeError::av_backing_failure(filter_id));
         }
         let gate = self
             .filter_producer_gates
@@ -3104,10 +3123,7 @@ impl DemuxRuntime {
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
         let mut drain = gate
             .begin_drain(FilterDrainBoundary::Reconfigure)
-            .map_err(|error| {
-                DemuxRuntimeError::queue_runtime_error(filter_id, error)
-                    .with_isolation_result(self.quarantine_filter_runtime(filter_id))
-            })?;
+            .map_err(|error| DemuxRuntimeError::queue_runtime_error(filter_id, error))?;
         if queue_present
             && self
                 .filter_queue_runtimes
@@ -3117,12 +3133,11 @@ impl DemuxRuntime {
                 .is_err()
         {
             drop(drain);
-            return Err(DemuxRuntimeError::queue_runtime_failure(filter_id)
-                .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+            return Err(DemuxRuntimeError::queue_runtime_failure(filter_id));
         }
         if let Err(error) = self.discard_filter_drain_events(filter_id, &mut drain) {
             drop(drain);
-            return Err(error.with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+            return Err(error);
         }
         if self
             .pipeline
@@ -3130,18 +3145,11 @@ impl DemuxRuntime {
             .is_err()
         {
             drop(drain);
-            if self.close_filter_producer_gate(filter_id).is_err() {
-                self.state = DemuxRuntimeState::Quarantined;
-            }
-            if let Some(filter) = self.filters.get_mut(&filter_id) {
-                filter.mark_failed();
-            }
             return Err(DemuxRuntimeError::pipeline_failed());
         }
         let Some(filter) = self.filters.get_mut(&filter_id) else {
             drop(drain);
-            return Err(DemuxRuntimeError::filter_missing(filter_id)
-                .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+            return Err(DemuxRuntimeError::filter_missing(filter_id));
         };
         filter.configure_with_generation(next, config, pes_stream_id);
         filter.set_section_runtime_config(section_config);
@@ -3162,12 +3170,6 @@ impl DemuxRuntime {
             self.filter_av_backings.remove(&filter_id);
         }
         if let Err(error) = drain.commit() {
-            if self.close_filter_producer_gate(filter_id).is_err() {
-                self.state = DemuxRuntimeState::Quarantined;
-            }
-            if let Some(filter) = self.filters.get_mut(&filter_id) {
-                filter.mark_failed();
-            }
             return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error));
         }
         let old_output = TsInputOrigin::SourceFilter {
@@ -3182,7 +3184,7 @@ impl DemuxRuntime {
         {
             if let Err(error) = self.reset_raw_filter_boundary(filter_id, current_generation, true)
             {
-                return Err(error.with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+                return Err(error);
             }
         }
         self.refresh_source_filter_downstreams(filter_id, next)?;
@@ -3622,31 +3624,49 @@ impl DemuxRuntime {
     fn prepare_filter_queue_cleanup(
         &mut self,
         request: FilterRuntimeOperationRequest,
+        report: &mut FilterRuntimeOperationReport,
     ) -> Result<FilterQueueCleanupPlan, DemuxRuntimeError> {
         let filter_id = request.filter_id;
-        let snapshot = self.filter_snapshot(filter_id)?;
-        match snapshot.state {
-            FilterRuntimeState::Configured
-            | FilterRuntimeState::Started
-            | FilterRuntimeState::Stopped => {}
-            FilterRuntimeState::Open => {
-                return Err(DemuxRuntimeError::invalid_state(filter_id));
-            }
-            FilterRuntimeState::Closing
-            | FilterRuntimeState::CleanupFailed
-            | FilterRuntimeState::Closed
-            | FilterRuntimeState::Failed => {
-                return Err(DemuxRuntimeError::sink_lifecycle(filter_id));
-            }
-        }
+        let snapshot = self
+            .filter_snapshot(filter_id)
+            .and_then(|snapshot| match snapshot.state {
+                FilterRuntimeState::Configured
+                | FilterRuntimeState::Started
+                | FilterRuntimeState::Stopped => Ok(snapshot),
+                FilterRuntimeState::Open => Err(DemuxRuntimeError::invalid_state(filter_id)),
+                FilterRuntimeState::Closing
+                | FilterRuntimeState::CleanupFailed
+                | FilterRuntimeState::Closed
+                | FilterRuntimeState::Failed => Err(DemuxRuntimeError::sink_lifecycle(filter_id)),
+            })
+            .map_err(|error| {
+                report.failed(FilterRuntimeOperationStep::ValidateState, error.kind);
+                report.finish(FilterRuntimeOperationOutcome::Failed {
+                    failed_step: FilterRuntimeOperationStep::ValidateState,
+                });
+                error
+            })?;
+        report.succeeded(FilterRuntimeOperationStep::ValidateState);
         let next_source_generation = if self.source_filter_downstream_ids(filter_id).is_empty() {
             None
         } else {
             match next_generation(snapshot.generation) {
-                Ok(next) => Some(next),
+                Ok(next) => {
+                    report.succeeded(FilterRuntimeOperationStep::SourceGenerationPrepare);
+                    Some(next)
+                }
                 Err(_) => {
-                    return Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))
-                        .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+                    let error = DemuxRuntimeError::generation_exhausted(Some(filter_id))
+                        .with_isolation_result(self.quarantine_filter_runtime(filter_id));
+                    report.failed(
+                        FilterRuntimeOperationStep::SourceGenerationPrepare,
+                        error.kind,
+                    );
+                    report.finish(FilterRuntimeOperationOutcome::Isolated {
+                        failed_step: FilterRuntimeOperationStep::SourceGenerationPrepare,
+                        cleanup_error: error.isolation_error().cloned(),
+                    });
+                    return Err(error);
                 }
             }
         };
@@ -3654,12 +3674,30 @@ impl DemuxRuntime {
             .filter_producer_gates
             .get(&filter_id)
             .cloned()
-            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
+            .ok_or_else(|| {
+                let error = DemuxRuntimeError::filter_missing(filter_id)
+                    .with_isolation_result(self.quarantine_filter_runtime(filter_id));
+                report.failed(FilterRuntimeOperationStep::ProducerDrainPrepare, error.kind);
+                report.finish(FilterRuntimeOperationOutcome::Isolated {
+                    failed_step: FilterRuntimeOperationStep::ProducerDrainPrepare,
+                    cleanup_error: error.isolation_error().cloned(),
+                });
+                error
+            })?;
         let drain = match gate.begin_drain(FilterDrainBoundary::Flush) {
-            Ok(drain) => drain,
+            Ok(drain) => {
+                report.succeeded(FilterRuntimeOperationStep::ProducerDrainPrepare);
+                drain
+            }
             Err(error) => {
-                return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error)
-                    .with_isolation_result(self.quarantine_filter_runtime(filter_id)));
+                let error = DemuxRuntimeError::queue_runtime_error(filter_id, error)
+                    .with_isolation_result(self.quarantine_filter_runtime(filter_id));
+                report.failed(FilterRuntimeOperationStep::ProducerDrainPrepare, error.kind);
+                report.finish(FilterRuntimeOperationOutcome::Isolated {
+                    failed_step: FilterRuntimeOperationStep::ProducerDrainPrepare,
+                    cleanup_error: error.isolation_error().cloned(),
+                });
+                return Err(error);
             }
         };
         Ok(FilterQueueCleanupPlan {
@@ -3778,41 +3816,24 @@ impl DemuxRuntime {
         let filter_id = request.filter_id;
         let mut report =
             FilterRuntimeOperationReport::new(FilterRuntimeOperationKind::Flush, filter_id);
-        let plan = match self.prepare_filter_queue_cleanup(request) {
-            Ok(plan) => {
-                report.succeeded(FilterRuntimeOperationStep::ValidateState);
-                plan
-            }
-            Err(error) => {
-                let (failed_step, outcome) = match error.kind {
-                    DemuxRuntimeErrorKind::GenerationExhausted => (
-                        FilterRuntimeOperationStep::SourceGenerationRefresh,
-                        FilterRuntimeOperationOutcome::Isolated {
-                            failed_step: FilterRuntimeOperationStep::SourceGenerationRefresh,
-                            cleanup_error: error.isolation_error().cloned(),
-                        },
-                    ),
-                    DemuxRuntimeErrorKind::QueueRuntimeFailure
-                    | DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_) => (
-                        FilterRuntimeOperationStep::ProducerDrainCommit,
-                        FilterRuntimeOperationOutcome::Isolated {
-                            failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
-                            cleanup_error: error.isolation_error().cloned(),
-                        },
-                    ),
-                    _ => (
-                        FilterRuntimeOperationStep::ValidateState,
-                        FilterRuntimeOperationOutcome::Failed {
-                            failed_step: FilterRuntimeOperationStep::ValidateState,
-                        },
-                    ),
-                };
-                report.failed(failed_step, error.kind);
-                report.finish(outcome);
-                return (report, Err(error));
-            }
+        let plan = match self.prepare_filter_queue_cleanup(request, &mut report) {
+            Ok(plan) => plan,
+            Err(error) => return (report, Err(error)),
         };
 
+        let plan = match self.prepare_filter_queue_cleanup_commit(plan, &mut report) {
+            Ok(plan) => plan,
+            Err(error) => return (report, Err(error)),
+        };
+        self.commit_filter_queue_cleanup(plan, report)
+    }
+
+    fn prepare_filter_queue_cleanup_commit(
+        &mut self,
+        plan: FilterQueueCleanupPlan,
+        report: &mut FilterRuntimeOperationReport,
+    ) -> Result<FilterQueueCleanupPlan, DemuxRuntimeError> {
+        let filter_id = plan.filter_id;
         self.flush_filter_pipeline_for_queue_cleanup(&plan);
         report.succeeded(FilterRuntimeOperationStep::PipelineFlush);
 
@@ -3835,7 +3856,7 @@ impl DemuxRuntime {
                     failed_step: FilterRuntimeOperationStep::QueueClear,
                     cleanup_error: error.isolation_error().cloned(),
                 });
-                return (report, Err(error));
+                return Err(error);
             }
         }
 
@@ -3847,7 +3868,7 @@ impl DemuxRuntime {
                     failed_step: FilterRuntimeOperationStep::PendingEventDiscard,
                     cleanup_error: error.isolation_error().cloned(),
                 });
-                return (report, Err(error));
+                return Err(error);
             }
         };
         report.succeeded(FilterRuntimeOperationStep::PendingEventDiscard);
@@ -3864,6 +3885,14 @@ impl DemuxRuntime {
         self.invalidate_filter_pcr_for_queue_cleanup(&plan);
         report.succeeded(FilterRuntimeOperationStep::PcrAnchorInvalidate);
 
+        Ok(plan)
+    }
+
+    fn commit_filter_queue_cleanup(
+        &mut self,
+        plan: FilterQueueCleanupPlan,
+        mut report: FilterRuntimeOperationReport,
+    ) -> (FilterRuntimeOperationReport, Result<(), DemuxRuntimeError>) {
         let committed = match self.commit_filter_producer_drain_for_queue_cleanup(plan) {
             Ok(committed) => {
                 report.succeeded(FilterRuntimeOperationStep::ProducerDrainCommit);

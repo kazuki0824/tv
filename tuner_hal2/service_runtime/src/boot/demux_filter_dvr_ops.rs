@@ -671,8 +671,9 @@ impl TunerServiceRuntime {
             Some(demux) => match operation(&mut consume_txn, demux) {
                 Ok(report) => Ok(report),
                 Err(error) => {
-                    let mut primary = super::demux_runtime_error_to_hal(error.primary());
-                    if let Some(cleanup) = error.cleanup() {
+                    let (primary, cleanup) = error.into_parts();
+                    let mut primary = super::demux_runtime_error_to_hal(primary);
+                    if let Some(cleanup) = cleanup {
                         primary = compose_primary_cleanup_failure(
                             "playback queue read abort failed",
                             primary,

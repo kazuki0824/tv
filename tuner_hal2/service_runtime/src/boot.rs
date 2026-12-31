@@ -3071,7 +3071,7 @@ mod raw_filter_event_projection_tests {
         use maleicacid_tuner_hal2_demux::{
             FilterRuntimeOperationOutcome, FilterRuntimeOperationStep,
         };
-        for fault in 0..3 {
+        for fault in 0..4 {
             let (mut service, demux_id, sink) = configured_raw_filter(
                 FilterOpenType::TsPes,
                 0x100,
@@ -3087,7 +3087,9 @@ mod raw_filter_event_projection_tests {
                 .registry
                 .demux_runtime(DemuxRuntimeId(demux_id))
                 .unwrap();
-            if fault != 0 {
+            if fault == 3 {
+                demux.poison_filter_producer_gate_for_test(source);
+            } else if fault != 0 {
                 demux.close_filter_producer_gate_for_test(source);
             }
             if fault == 2 {
@@ -3113,26 +3115,54 @@ mod raw_filter_event_projection_tests {
                 panic!("flush失敗診断を1件記録すること")
             };
             assert_eq!(*filter_id, source);
-            assert!(matches!(
-                public_error.primary_error(),
-                HalError::Internal { .. }
-            ));
+            if fault == 3 {
+                assert!(
+                    matches!(public_error.primary_error(), HalError::FilterGateLockPoisoned { filter_id: Some(id), .. } if *id == source)
+                );
+            } else {
+                assert!(matches!(
+                    public_error.primary_error(),
+                    HalError::Internal { .. }
+                ));
+            }
             let Some(FilterRuntimeOperationOutcome::Isolated {
-                failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
+                failed_step: FilterRuntimeOperationStep::ProducerDrainPrepare,
                 cleanup_error,
             }) = report.outcome()
             else {
                 panic!("実際の隔離結果を報告すること")
             };
+            use maleicacid_tuner_hal2_demux::FilterRuntimeOperationStepOutcome;
+            assert_eq!(report.steps().len(), 3);
+            assert_eq!(
+                report.steps()[0],
+                FilterRuntimeOperationStepOutcome::Succeeded(
+                    FilterRuntimeOperationStep::ValidateState
+                )
+            );
+            assert_eq!(
+                report.steps()[1],
+                FilterRuntimeOperationStepOutcome::Succeeded(
+                    FilterRuntimeOperationStep::SourceGenerationPrepare
+                )
+            );
+            assert!(matches!(
+                report.steps()[2],
+                FilterRuntimeOperationStepOutcome::Failed {
+                    step: FilterRuntimeOperationStep::ProducerDrainPrepare,
+                    ..
+                }
+            ));
             if fault == 1 {
                 assert_eq!(cleanup_error, None);
                 assert!(public_error.cleanup_error().is_none());
                 assert!(error.cleanup_error().is_none());
             } else {
-                assert_eq!(cleanup_error.unwrap().id, Some(sink));
+                let expected = if fault == 3 { source } else { sink };
+                assert_eq!(cleanup_error.unwrap().id, Some(expected));
                 assert_eq!(&public_error, error);
                 assert!(
-                    matches!(error.cleanup_error(), Some(HalError::FilterGateLockPoisoned { filter_id: Some(id), .. }) if *id == sink)
+                    matches!(error.cleanup_error(), Some(HalError::FilterGateLockPoisoned { filter_id: Some(id), .. }) if *id == expected)
                 );
             }
         }

@@ -59,12 +59,8 @@ impl PlaybackConsumeTxnError {
         }
     }
 
-    pub(crate) fn primary(&self) -> DemuxRuntimeError {
-        *self.primary.clone()
-    }
-
-    pub(crate) fn cleanup(&self) -> Option<DemuxRuntimeError> {
-        self.cleanup.as_deref().cloned()
+    pub(crate) fn into_parts(self) -> (DemuxRuntimeError, Option<DemuxRuntimeError>) {
+        (*self.primary, self.cleanup.map(|error| *error))
     }
 }
 

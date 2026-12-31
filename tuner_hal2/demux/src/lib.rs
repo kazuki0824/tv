@@ -14680,15 +14680,191 @@ mod tests {
     }
 
     #[test]
-    fn flush_reports_actual_isolation_failure_at_downstream_filter() {
-        for fault in 0..3 {
+    fn configure_source_mutations_isolate_once_even_at_last_downstream_relation_generation() {
+        let raw_config = FilterConfig {
+            open_type: FilterOpenType::TsRaw,
+            tpid: 0x100,
+            kind: FilterConfigKind::TsRaw,
+        };
+        for operation in 0..3 {
+            for generation in [None, Some(u64::MAX - 1), Some(u64::MAX)] {
+                for close_gate in [false, true] {
+                    if !close_gate && generation == Some(u64::MAX) {
+                        continue;
+                    }
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    let (upstream, source, sink) = (73, 74, 75);
+                    for id in [upstream, source] {
+                        demux
+                            .register_filter(open_filter_runtime_with_queue(
+                                id,
+                                1,
+                                FilterOpenType::TsRaw,
+                                None,
+                            ))
+                            .unwrap();
+                        if operation != 0 || id == upstream {
+                            demux
+                                .configure_filter_runtime_with_typed_request(
+                                    FilterRuntimeConfigureRequest::new(id, raw_config.clone()),
+                                )
+                                .1
+                                .unwrap();
+                        }
+                    }
+                    if operation == 2 {
+                        demux
+                            .set_filter_source_non_null(source, upstream)
+                            .1
+                            .unwrap();
+                    }
+                    start_wildcard_pes_filter_for_test(&mut demux, sink, 0x100);
+                    demux.stop_filter_runtime(sink).unwrap();
+                    demux.set_filter_source_non_null(sink, source).1.unwrap();
+                    if let Some(generation) = generation {
+                        let mut snapshot = demux.filter_snapshot(sink).unwrap();
+                        snapshot.source_relation_generation = generation;
+                        demux.filter_mut(sink).unwrap().restore(snapshot);
+                    }
+                    let before = demux.filter_snapshot(sink).unwrap();
+                    if close_gate {
+                        demux.close_filter_producer_gate_for_test(source);
+                    }
+                    let result = match operation {
+                        0 => demux
+                            .configure_filter_runtime_with_typed_request(
+                                FilterRuntimeConfigureRequest::new(source, raw_config.clone()),
+                            )
+                            .1
+                            .map(|_| ()),
+                        1 => demux
+                            .set_filter_source_non_null(source, upstream)
+                            .1
+                            .map(|_| ()),
+                        _ => demux.disconnect_filter_source(source).1.map(|_| ()),
+                    };
+                    if !close_gate {
+                        result.unwrap();
+                        assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                        assert_eq!(
+                            demux.filter_snapshot(sink).unwrap().state,
+                            FilterRuntimeState::Stopped
+                        );
+                        continue;
+                    }
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.primary_error(),
+                        DemuxRuntimeError::queue_runtime_failure(source)
+                    );
+                    assert_eq!(
+                        demux.filter_snapshot(source).unwrap().state,
+                        FilterRuntimeState::Failed
+                    );
+                    let after = demux.filter_snapshot(sink).unwrap();
+                    if generation == Some(u64::MAX) {
+                        assert_eq!(
+                            error.isolation_error().unwrap().primary_error(),
+                            DemuxRuntimeError::generation_exhausted(Some(sink))
+                        );
+                        assert_eq!(after.state, FilterRuntimeState::Failed);
+                        assert_eq!(after.source_relation_generation, u64::MAX);
+                    } else {
+                        assert_eq!(error.isolation_error(), None);
+                        assert_eq!(after.state, FilterRuntimeState::Stopped);
+                        assert_eq!(
+                            after.source_relation_generation,
+                            before.source_relation_generation + 1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flush_distinguishes_source_generation_preparation_and_refresh() {
+        for exhaustion_in_prepare in [false, true] {
             let mut demux = DemuxRuntime::new(1, 1);
             let (source, sink) = (74, 75);
             start_wildcard_pes_filter_for_test(&mut demux, sink, 0x100);
             connect_raw_source_for_stop_test(&mut demux, source, sink, 0x100);
             demux.stop_filter_runtime(sink).unwrap();
             demux.stop_filter_runtime(source).unwrap();
-            if fault != 0 {
+            if exhaustion_in_prepare {
+                demux.filter_mut(source).unwrap().set_generation(u64::MAX);
+            } else {
+                let mut snapshot = demux.filter_snapshot(sink).unwrap();
+                snapshot.source_relation_generation = u64::MAX;
+                demux.filter_mut(sink).unwrap().restore(snapshot);
+            }
+            let (report, result) =
+                demux.execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(source));
+            let error = result.unwrap_err();
+            let failed_step = if exhaustion_in_prepare {
+                FilterRuntimeOperationStep::SourceGenerationPrepare
+            } else {
+                FilterRuntimeOperationStep::SourceGenerationRefresh
+            };
+            assert_eq!(
+                error.id,
+                Some(if exhaustion_in_prepare { source } else { sink })
+            );
+            assert_eq!(error.kind, DemuxRuntimeErrorKind::GenerationExhausted);
+            assert_eq!(
+                report.outcome(),
+                Some(FilterRuntimeOperationOutcome::Isolated {
+                    failed_step,
+                    cleanup_error: error.isolation_error().cloned(),
+                })
+            );
+            assert_eq!(
+                report.steps().last(),
+                Some(&FilterRuntimeOperationStepOutcome::Failed {
+                    step: failed_step,
+                    error: error.kind
+                })
+            );
+            if exhaustion_in_prepare {
+                assert_eq!(
+                    report.steps(),
+                    [
+                        FilterRuntimeOperationStepOutcome::Succeeded(
+                            FilterRuntimeOperationStep::ValidateState
+                        ),
+                        FilterRuntimeOperationStepOutcome::Failed {
+                            step: failed_step,
+                            error: error.kind
+                        },
+                    ]
+                );
+            } else {
+                assert!(report
+                    .steps()
+                    .contains(&FilterRuntimeOperationStepOutcome::Succeeded(
+                        FilterRuntimeOperationStep::ProducerDrainCommit
+                    )));
+                assert!(report
+                    .steps()
+                    .contains(&FilterRuntimeOperationStepOutcome::Succeeded(
+                        FilterRuntimeOperationStep::SourceGenerationPrepare
+                    )));
+            }
+        }
+    }
+
+    #[test]
+    fn flush_reports_actual_isolation_failure_at_downstream_filter() {
+        for fault in 0..4 {
+            let mut demux = DemuxRuntime::new(1, 1);
+            let (source, sink) = (74, 75);
+            start_wildcard_pes_filter_for_test(&mut demux, sink, 0x100);
+            connect_raw_source_for_stop_test(&mut demux, source, sink, 0x100);
+            demux.stop_filter_runtime(sink).unwrap();
+            demux.stop_filter_runtime(source).unwrap();
+            if fault == 3 {
+                demux.poison_filter_producer_gate_for_test(source);
+            } else if fault != 0 {
                 demux.close_filter_producer_gate_for_test(source);
             }
             if fault == 2 {
@@ -14706,24 +14882,47 @@ mod tests {
                 continue;
             }
             let error = result.unwrap_err();
-            assert_eq!(
-                error.primary_error(),
-                DemuxRuntimeError::queue_runtime_failure(source)
-            );
+            if fault == 3 {
+                assert_eq!(error.id, Some(source));
+                assert!(matches!(
+                    error.kind,
+                    DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                ));
+            } else {
+                assert_eq!(
+                    error.primary_error(),
+                    DemuxRuntimeError::queue_runtime_failure(source)
+                );
+            }
             let Some(FilterRuntimeOperationOutcome::Isolated {
-                failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
+                failed_step: FilterRuntimeOperationStep::ProducerDrainPrepare,
                 cleanup_error,
             }) = report.outcome()
             else {
                 panic!("実際の隔離結果を報告すること")
             };
+            assert_eq!(
+                report.steps(),
+                [
+                    FilterRuntimeOperationStepOutcome::Succeeded(
+                        FilterRuntimeOperationStep::ValidateState
+                    ),
+                    FilterRuntimeOperationStepOutcome::Succeeded(
+                        FilterRuntimeOperationStep::SourceGenerationPrepare
+                    ),
+                    FilterRuntimeOperationStepOutcome::Failed {
+                        step: FilterRuntimeOperationStep::ProducerDrainPrepare,
+                        error: error.kind
+                    },
+                ]
+            );
             assert_eq!(cleanup_error.as_ref(), error.isolation_error());
             if fault == 1 {
                 assert_eq!(cleanup_error, None);
                 assert_eq!(demux.state(), DemuxRuntimeState::Open);
             } else {
                 let cleanup = cleanup_error.unwrap();
-                assert_eq!(cleanup.id, Some(sink));
+                assert_eq!(cleanup.id, Some(if fault == 3 { source } else { sink }));
                 assert!(matches!(
                     cleanup.kind,
                     DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
@@ -14731,7 +14930,11 @@ mod tests {
                 assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
                 assert_eq!(
                     demux.filter_snapshot(sink).unwrap().state,
-                    FilterRuntimeState::Failed
+                    if fault == 3 {
+                        FilterRuntimeState::Stopped
+                    } else {
+                        FilterRuntimeState::Failed
+                    }
                 );
             }
             assert_eq!(
