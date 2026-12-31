@@ -3872,6 +3872,39 @@ mod tests {
     }
 
     #[test]
+    fn filter_configure_missing_target_is_rejected_before_apply() {
+        let mut demux = DemuxRuntime::new(1, 1);
+        demux
+            .register_filter(DemuxRuntime::open_filter_runtime(
+                11,
+                1,
+                PipelineOpenKind::Raw,
+                None,
+            ))
+            .unwrap();
+        let before = demux.filter(11).unwrap().snapshot();
+        let (txn, result) = FilterConfigureTxn::new(12).configure(
+            &mut demux,
+            PipelineOpenKind::Raw,
+            FilterPipelineConfig {
+                tpid: Some(100),
+                raw: true,
+                record_index: None,
+            },
+        );
+        assert_eq!(result, Err(DemuxRuntimeError::filter_missing(12)));
+        assert_eq!(
+            txn.outcome(),
+            Some(FilterConfigureOutcome::Failed {
+                failed_step: FilterConfigureStep::ValidateState,
+            })
+        );
+        assert_eq!(demux.filter(11).unwrap().snapshot(), before);
+        assert!(demux.filter(12).is_none());
+        assert_eq!(demux.state(), DemuxRuntimeState::Open);
+    }
+
+    #[test]
     fn filter_configure_failure_rolls_back_runtime_snapshot() {
         let mut demux = DemuxRuntime::new(1, 1);
         demux
@@ -11335,7 +11368,7 @@ mod tests {
     #[test]
     fn non_pes_start_codes_do_not_complete_unbounded_video_pes() {
         let previous = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
-        // ES start codes / PS pack and system headers / first valid PES ID / video.
+        // ESの開始符号、PSのパックとシステムヘッダー、最初の有効なPES ID、映像の順に境界を検査する。
         for id in [0x00, 0xb3, 0xba, 0xbb, 0xbc, 0xe0] {
             let pes = [0, 0, 1, id, 0, 4, 0x80, 0, 0, 0x55];
             for split in std::iter::once(None).chain((1..pes.len()).map(Some)) {

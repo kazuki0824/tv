@@ -2,7 +2,6 @@ use maleicacid_tuner_hal2_common::{LockPoisonDiagnostic, PoisonTrackedMutex, Run
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::File;
-use std::io::Write;
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1161,7 +1160,7 @@ impl GateInner {
 
     fn record_cleanup_poison(&self, failure: u64) {
         let mut current = self.cleanup_failures.load(Ordering::Acquire);
-        let recorded = loop {
+        loop {
             let count = ((current >> 3) + 1).min(u64::MAX >> 3);
             let next = (count << 3) | (current & 7) | 4 | failure;
             match self.cleanup_failures.compare_exchange_weak(
@@ -1170,20 +1169,12 @@ impl GateInner {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break next,
+                Ok(_) => break,
                 Err(observed) => current = observed,
             }
-        };
+        }
+        // Dropやデータロック取得失敗時にも外部I/Oを行わず、後続の正規入口で型付き診断を返す。
         self.drained.notify_all();
-        // 診断出力先の書き込み失敗で、記録済みの汚染情報や局所取消しを失わない。
-        let _ = writeln!(
-            std::io::stderr(),
-            "filter gateロック汚染: ロック=FilterProducerDrainGate.data 検出回数={} 飽和={} producer解放={} drain巻戻し={}",
-            recorded >> 3,
-            recorded >> 3 == u64::MAX >> 3,
-            recorded & 1 != 0,
-            recorded & 2 != 0,
-        );
     }
 }
 
@@ -2649,6 +2640,114 @@ mod dvr_queue_cleanup_tests {
                 "--nocapture",
             ])
             .stderr(std::process::Stdio::from(full))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    fn filter_gate_drops_do_not_wait_for_stderr() {
+        use std::sync::{mpsc, TryLockError};
+        use std::time::Duration;
+
+        fn drop_with_stderr_locked<T: Send + 'static>(
+            gate: &FilterProducerDrainGate,
+            authority: T,
+            poisoned: bool,
+            expected_failure: u64,
+            healthy_state: impl FnOnce(&GateData) -> bool,
+        ) -> (bool, bool) {
+            if poisoned {
+                gate.poison_data_lock_for_test();
+            }
+            let (done_tx, done_rx) = mpsc::channel();
+            let stderr = std::io::stderr();
+            let stderr_guard = stderr.lock();
+            let worker = std::thread::spawn(move || {
+                drop(authority);
+                done_tx.send(()).unwrap();
+            });
+            let completed = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            let released = match gate.inner.data.try_lock() {
+                Ok(_) => !poisoned,
+                Err(TryLockError::Poisoned(_)) => poisoned,
+                Err(TryLockError::WouldBlock) => false,
+            };
+            // 失敗時も標準エラー出力を解放し、workerを回収してから判定する。
+            drop(stderr_guard);
+            worker.join().unwrap();
+            if poisoned {
+                let expected = QueueRuntimeErrorKind::GateLockPoisoned {
+                    lock: QueueRuntimeLockKind::FilterProducerDrainGateData,
+                    poison_count: 1,
+                    counter_saturated: false,
+                    producer_release: expected_failure == 1,
+                    drain_rollback: expected_failure == 2,
+                };
+                assert_eq!(gate.begin_producer().unwrap_err().kind, expected);
+                assert!(gate.inner.data.is_poisoned());
+            } else {
+                assert!(gate.inner.check_cleanup().is_ok());
+                assert!(healthy_state(&gate.inner.data.lock().unwrap()));
+            }
+            (completed, released)
+        }
+
+        let mut outcomes = Vec::new();
+        for poisoned in [false, true] {
+            let gate = FilterProducerDrainGate::new(4).unwrap();
+            let producer = gate.begin_producer().unwrap();
+            outcomes.push(drop_with_stderr_locked(
+                &gate,
+                producer,
+                poisoned,
+                1,
+                |data| data.admitted_producer_count == 0,
+            ));
+
+            let gate = FilterProducerDrainGate::new(4).unwrap();
+            let drain = gate.begin_drain(FilterDrainBoundary::Flush).unwrap();
+            outcomes.push(drop_with_stderr_locked(&gate, drain, poisoned, 2, |data| {
+                data.state == GateState::Open
+            }));
+
+            let gate = FilterProducerDrainGate::new(4).unwrap();
+            let order = projected_notice(&gate);
+            outcomes.push(drop_with_stderr_locked(&gate, order, poisoned, 0, |data| {
+                data.projected_callback_orders.is_empty()
+            }));
+
+            let gate = FilterProducerDrainGate::new(4).unwrap();
+            let order = projected_notice(&gate);
+            let permit = gate
+                .callback_admission(&order)
+                .unwrap()
+                .acquire()
+                .unwrap()
+                .unwrap();
+            outcomes.push(drop_with_stderr_locked(
+                &gate,
+                permit,
+                poisoned,
+                0,
+                |data| data.callback_in_flight.is_none(),
+            ));
+        }
+        assert_eq!(outcomes, [(true, true); 8]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filter_gate_drops_do_not_wait_for_stderr_without_capture() {
+        // 試験harnessの出力捕捉を無効にして、標準エラー出力の実ロックとの競合を検査する。
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime::queue_runtime::dvr_queue_cleanup_tests::filter_gate_drops_do_not_wait_for_stderr",
+                "--nocapture",
+            ])
             .output()
             .unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);

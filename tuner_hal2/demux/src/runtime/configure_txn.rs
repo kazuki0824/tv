@@ -279,12 +279,6 @@ impl FilterConfigureTxn {
             pes_stream_id,
             section_config,
         ) {
-            if demux.filter_snapshot(self.filter_id).is_err() {
-                self.outcome = Some(FilterConfigureOutcome::Failed {
-                    failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
-                });
-                return (self, Err(err));
-            }
             self.record_step(FilterConfigureStep::QuarantineAfterConfigFailure);
             self.outcome = Some(FilterConfigureOutcome::Quarantined {
                 failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
