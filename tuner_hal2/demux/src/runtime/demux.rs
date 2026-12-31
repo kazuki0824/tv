@@ -3182,10 +3182,7 @@ impl DemuxRuntime {
                 .raw_output_upstream_origin(old_output)
                 .is_some()
         {
-            if let Err(error) = self.reset_raw_filter_boundary(filter_id, current_generation, true)
-            {
-                return Err(error);
-            }
+            self.reset_raw_filter_boundary(filter_id, current_generation, true)?;
         }
         self.refresh_source_filter_downstreams(filter_id, next)?;
         self.unregister_av_sync_filter(filter_id);
@@ -3639,12 +3636,11 @@ impl DemuxRuntime {
                 | FilterRuntimeState::Closed
                 | FilterRuntimeState::Failed => Err(DemuxRuntimeError::sink_lifecycle(filter_id)),
             })
-            .map_err(|error| {
+            .inspect_err(|error| {
                 report.failed(FilterRuntimeOperationStep::ValidateState, error.kind);
                 report.finish(FilterRuntimeOperationOutcome::Failed {
                     failed_step: FilterRuntimeOperationStep::ValidateState,
                 });
-                error
             })?;
         report.succeeded(FilterRuntimeOperationStep::ValidateState);
         let next_source_generation = if self.source_filter_downstream_ids(filter_id).is_empty() {
