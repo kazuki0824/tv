@@ -1096,12 +1096,6 @@ impl PesAssembler {
                         PesDropReason::MalformedNextPes {
                             cause: if self.pid != Some(pid) {
                                 PesHeaderError::PidChanged
-                            } else if self
-                                .next_header
-                                .as_deref()
-                                .is_some_and(reached_short_pes_length)
-                            {
-                                PesHeaderError::PacketLength
                             } else {
                                 PesHeaderError::InterruptedByStart
                             },
@@ -2053,22 +2047,25 @@ mod pes_boundary_tests {
         for length in [1u8, 2] {
             let short = [0, 0, 1, 0xe0, 0, length, 0x80, 0];
             for reached in [true, false] {
-                let mut assembler = PesAssembler::default();
                 let len = 6 + usize::from(length) - usize::from(!reached);
-                assert!(assembler.push(pid, true, &short[..len]).is_empty());
-                let packets = assembler.push(pid, true, &next);
-                assert_eq!(packets.len(), 1);
-                assert_eq!(packets[0].raw_bytes, next);
-                let expected = if reached {
-                    PesDropReason::MalformedBufferedPes(super::PesHeaderError::PacketLength)
-                } else {
-                    PesDropReason::InterruptedPes {
-                        discarded_pts_90khz: None,
-                        discarded_payload: false,
-                    }
-                };
-                assert_eq!(assembler.take_drop_diagnostic(), Some((expected, 1)));
-                assert_eq!(assembler.take_drop_diagnostic(), None);
+                for next_pid in [pid, packet_pid_for_test(0x101)] {
+                    let mut assembler = PesAssembler::default();
+                    assert!(assembler.push(pid, true, &short[..len]).is_empty());
+                    let packets = assembler.push(next_pid, true, &next);
+                    assert_eq!(packets.len(), 1);
+                    assert_eq!(packets[0].pid, next_pid);
+                    assert_eq!(packets[0].raw_bytes, next);
+                    let expected = if reached {
+                        PesDropReason::MalformedBufferedPes(super::PesHeaderError::PacketLength)
+                    } else {
+                        PesDropReason::InterruptedPes {
+                            discarded_pts_90khz: None,
+                            discarded_payload: false,
+                        }
+                    };
+                    assert_eq!(assembler.take_drop_diagnostic(), Some((expected, 1)));
+                    assert_eq!(assembler.take_drop_diagnostic(), None);
+                }
 
                 let unbounded = [0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5, 0x21, 0, 1, 0, 3, 0xbb];
                 for next_pid in [pid, packet_pid_for_test(0x101)] {

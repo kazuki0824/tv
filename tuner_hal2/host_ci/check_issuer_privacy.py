@@ -253,6 +253,10 @@ mod issuer_privacy_probe {
         let _ = crate::frontend_ops::FrontendFixedPowerPreparation::reserved(runtime, reservation);
     }
 
+    fn forbidden_root_rollback(runtime: &mut crate::TunerServiceRuntime, entry: RuntimeObjectEntry) {
+        let _ = runtime.root_open_txn().rollback_prepared_entry(entry);
+    }
+
     fn forbidden_root(fence: ObjectCleanupExecutionFence) {
         let _ = ObjectDomainCleanupCommand::for_root(fence, AidlObjectKind::Lnb);
     }
@@ -557,7 +561,7 @@ def check_probes(copied, target, crate):
             )
     if crate == "service-runtime":
         result, errors = compile_probe(copied, target, crate, directory, METHOD_PROBE)
-        expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "new", "new", "new", "register_verified_frontend", "register_verified_lnb", "reserved"]
+        expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "new", "new", "new", "register_verified_frontend", "register_verified_lnb", "reserved", "rollback_prepared_entry"]
         actual_methods = sorted(
             match.group(1) for error in errors
             if (error.get("code") or {}).get("code") == "E0624"

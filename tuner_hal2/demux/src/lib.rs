@@ -9773,6 +9773,329 @@ mod tests {
         ts
     }
 
+    fn shared_record_delay_test_demux(
+        layers: i32,
+        playback: Option<i32>,
+        capacity: i32,
+    ) -> DemuxRuntime {
+        let ts_mask = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
+        let mut demux =
+            record_index_demux_with_capacity(None, ts_mask, RECORD_SC_TYPE_NONE, 0, capacity);
+        for depth in 0..layers {
+            connect_raw_source_for_stop_test(
+                &mut demux,
+                72 - depth,
+                if depth == 0 { 74 } else { 73 - depth },
+                0x100,
+            );
+        }
+        demux
+            .register_filter(open_filter_runtime_with_queue(
+                73,
+                1,
+                FilterOpenType::TsRecord,
+                None,
+            ))
+            .unwrap();
+        demux
+            .configure_filter_runtime(
+                73,
+                FilterPipelineConfig {
+                    tpid: Some(0x100),
+                    raw: false,
+                    record_index: Some(RecordIndexSettings {
+                        ts_index_mask: ts_mask,
+                        sc_index_type: RECORD_SC_TYPE_NONE,
+                        sc_index_mask: 0,
+                    }),
+                },
+            )
+            .unwrap();
+        demux.attach_dvr_filter(75, 73).unwrap();
+        demux.start_filter_runtime(73).unwrap();
+        if let Some(id) = playback {
+            start_record_test_playback(&mut demux, id);
+        }
+        demux
+    }
+
+    fn feed_record_delay_test_packet(
+        demux: &mut DemuxRuntime,
+        playback: Option<i32>,
+        ts: &[u8; 188],
+    ) -> PipelineReport {
+        if let Some(id) = playback {
+            assert_eq!(
+                demux
+                    .write_playback_dvr_queue_bytes_for_test(id, ts)
+                    .unwrap(),
+                ts.len()
+            );
+            let mut consumed = demux.consume_playback_dvr_queue_for_test(id).unwrap();
+            assert_eq!(consumed.completed_packets, 1);
+            assert_eq!(consumed.packet_reports.len(), 1);
+            consumed.packet_reports.pop().unwrap()
+        } else {
+            demux.push_ts_packet_from_origin(ts, TsInputOrigin::frontend(1))
+        }
+    }
+
+    #[test]
+    fn ready_record_index_batch_is_extracted_before_next_dvr_write() {
+        use crate::runtime::demux::TEST_PENDING_FILTER_EVENT_CAPACITY;
+        let pending_limit = TEST_PENDING_FILTER_EVENT_CAPACITY;
+        let ts_mask = DEMUX_TS_INDEX_PAYLOAD_UNIT_START;
+        for layers in 0..=3 {
+            for playback in [None, Some(87)] {
+                for time_hint in [false, true] {
+                    for poll_first in [false, true] {
+                        for overflow in [false, true] {
+                            let mut demux = shared_record_delay_test_demux(
+                                layers,
+                                playback,
+                                if overflow {
+                                    (pending_limit * 188) as i32
+                                } else {
+                                    16384
+                                },
+                            );
+                            let sibling = 73;
+                            demux
+                                .set_filter_delay_hint(
+                                    74,
+                                    if time_hint {
+                                        FilterDelayHint::TimeDelayMs(60_000)
+                                    } else {
+                                        FilterDelayHint::DataSizeDelayBytes(
+                                            (pending_limit + 2) * 188,
+                                        )
+                                    },
+                                )
+                                .unwrap();
+                            let mut recorded = Vec::new();
+                            let mut expected = Vec::new();
+                            let mut delivered = Vec::new();
+                            let mut sibling_delivered = Vec::new();
+                            let positions = |orders: &[FilterCallbackOrder], id| {
+                                orders
+                                    .iter()
+                                    .filter_map(|order| match order.event() {
+                                        FilterCallbackEvent::RecordIndex(data)
+                                            if order.filter_id() == id =>
+                                        {
+                                            Some((data.byte_number, data.pts, data.ts_index_mask))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                            };
+
+                            for index in 0..pending_limit + 2 {
+                                if index == pending_limit {
+                                    demux
+                                        .set_filter_delay_hint(
+                                            74,
+                                            if time_hint {
+                                                FilterDelayHint::TimeDelayMs(1)
+                                            } else {
+                                                FilterDelayHint::DataSizeDelayBytes(
+                                                    pending_limit * 188,
+                                                )
+                                            },
+                                        )
+                                        .unwrap();
+                                    if time_hint {
+                                        let deadline =
+                                            demux.next_filter_delivery_deadline().unwrap();
+                                        thread::sleep(
+                                            deadline.saturating_duration_since(
+                                                std::time::Instant::now(),
+                                            ) + Duration::from_millis(1),
+                                        );
+                                    }
+                                    if poll_first {
+                                        let orders = demux
+                                            .take_ready_filter_callback_report()
+                                            .unwrap()
+                                            .take_callback_orders();
+                                        delivered.extend(positions(&orders, 74));
+                                        assert_eq!(delivered, expected);
+                                        commit_length_test_notifications(&mut demux, &orders);
+                                    }
+                                }
+                                let pts = 90_000 + (index as u64) * 6006;
+                                let ts = record_output_test_ts(
+                                    (index & 15) as u8,
+                                    &video_sequence_pes(pts),
+                                    None,
+                                );
+                                let mut report =
+                                    feed_record_delay_test_packet(&mut demux, playback, &ts);
+                                if overflow && index == pending_limit {
+                                    for id in [74, sibling] {
+                                        assert!(report.diagnostics.contains(
+                                            &PipelineDiagnostic::RecordDvrMirrorOverflow {
+                                                pid: packet_pid(0x100),
+                                                source_filter_id: id,
+                                                dvr_id: 75,
+                                            }
+                                        ));
+                                    }
+                                } else {
+                                    assert!(report.diagnostics.is_empty(),
+                                        "layers={layers} playback={playback:?} time={time_hint} poll={poll_first} overflow={overflow} index={index}: {:?}", report.diagnostics);
+                                    expected.push((
+                                        expected.len() as i64 * 188,
+                                        pts as i64,
+                                        ts_mask,
+                                    ));
+                                    recorded.extend_from_slice(&ts);
+                                }
+                                let orders = report.take_callback_orders();
+                                delivered.extend(positions(&orders, 74));
+                                sibling_delivered.extend(positions(&orders, sibling));
+                                if index < pending_limit {
+                                    assert!(delivered.is_empty());
+                                } else {
+                                    assert_eq!(
+                                        &delivered[..pending_limit],
+                                        &expected[..pending_limit]
+                                    );
+                                }
+                                assert_eq!(sibling_delivered, expected);
+                                commit_length_test_notifications(&mut demux, &orders);
+                                for depth in 0..layers {
+                                    assert_eq!(
+                                        demux.read_filter_fmq_bytes_for_test(72 - depth).unwrap(),
+                                        ts,
+                                    );
+                                }
+                                for id in [74, sibling] {
+                                    assert_eq!(
+                                        demux.filter_snapshot(id).unwrap().state,
+                                        FilterRuntimeState::Started
+                                    );
+                                }
+                                if overflow && index == pending_limit {
+                                    assert_eq!(
+                                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                                        recorded
+                                    );
+                                    recorded.clear();
+                                }
+                            }
+                            demux
+                                .set_filter_delay_hint(74, FilterDelayHint::DataSizeDelayBytes(0))
+                                .unwrap();
+                            demux
+                                .set_filter_delay_hint(74, FilterDelayHint::TimeDelayMs(0))
+                                .unwrap();
+                            let orders = demux
+                                .take_ready_filter_callback_report()
+                                .unwrap()
+                                .take_callback_orders();
+                            delivered.extend(positions(&orders, 74));
+                            assert_eq!(delivered, expected);
+                            assert_eq!(sibling_delivered, expected);
+                            commit_length_test_notifications(&mut demux, &orders);
+                            assert!(demux
+                                .take_ready_filter_callback_report()
+                                .unwrap()
+                                .take_callback_orders()
+                                .is_empty());
+                            assert_eq!(
+                                demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                                recorded
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ready_record_index_gate_failure_preserves_sibling_delivery() {
+        for layers in [0, 2] {
+            for playback in [None, Some(87)] {
+                for (failed, healthy) in [(73, 74), (74, 73)] {
+                    let mut demux = shared_record_delay_test_demux(layers, playback, 8192);
+                    for id in [73, 74] {
+                        demux
+                            .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(2 * 188))
+                            .unwrap();
+                    }
+                    let first = record_output_test_ts(0, &video_sequence_pes(90_000), None);
+                    let next = record_output_test_ts(1, &video_sequence_pes(96_006), None);
+                    let mut before = feed_record_delay_test_packet(&mut demux, playback, &first);
+                    assert!(before.diagnostics.is_empty());
+                    let orders = before.take_callback_orders();
+                    assert!(!orders
+                        .iter()
+                        .any(|order| matches!(order.event(), FilterCallbackEvent::RecordIndex(_))));
+                    commit_length_test_notifications(&mut demux, &orders);
+
+                    for id in [73, 74] {
+                        demux
+                            .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(188))
+                            .unwrap();
+                    }
+                    demux.poison_filter_producer_gate_for_test(failed);
+                    let mut report = feed_record_delay_test_packet(&mut demux, playback, &next);
+                    let errors: Vec<_> = report
+                        .diagnostics
+                        .iter()
+                        .filter_map(|diagnostic| match diagnostic {
+                            PipelineDiagnostic::FilterQueuePayloadDeliveryFailure {
+                                filter_id,
+                                error,
+                                ..
+                            } if *filter_id == failed => Some(error),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(errors.len(), 1, "{:?}", report.diagnostics);
+                    assert_eq!(errors[0].id, Some(failed));
+                    assert!(matches!(
+                        errors[0].kind,
+                        DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                    ));
+                    let secondary = errors[0].isolation_error().unwrap();
+                    assert_eq!(secondary.id, Some(failed));
+                    assert!(matches!(
+                        secondary.kind,
+                        DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                    ));
+
+                    let orders = report.take_callback_orders();
+                    let positions: Vec<_> = orders
+                        .iter()
+                        .filter_map(|order| match order.event() {
+                            FilterCallbackEvent::RecordIndex(data) => {
+                                Some((order.filter_id(), data.byte_number, data.pts))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(positions, [(healthy, 0, 90_000), (healthy, 188, 96_006)]);
+                    commit_length_test_notifications(&mut demux, &orders);
+                    assert_eq!(
+                        demux.filter_snapshot(failed).unwrap().state,
+                        FilterRuntimeState::Failed
+                    );
+                    assert_eq!(
+                        demux.filter_snapshot(healthy).unwrap().state,
+                        FilterRuntimeState::Started
+                    );
+                    assert_eq!(
+                        demux.read_record_dvr_queue_bytes_for_test(75).unwrap(),
+                        [first, next].concat()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn raw_downstream_candidates_are_collected_once_per_input() {
         let pes = [0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x55];

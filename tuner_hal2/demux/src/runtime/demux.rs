@@ -5839,6 +5839,7 @@ impl DemuxRuntime {
             &report.delivery_actions,
             pid,
             &record_index_plan,
+            &mut report.generated_events,
         ));
         report
             .diagnostics
@@ -6566,6 +6567,7 @@ impl DemuxRuntime {
         delivery_actions: &[PipelineDeliveryAction],
         pid: crate::packet_pipeline::PacketPid,
         record_index_plan: &BTreeMap<i32, (TsInputOrigin, RecordIndexCommitMode)>,
+        generated_events: &mut Vec<PipelineGeneratedEvent>,
     ) -> Vec<PipelineDiagnostic> {
         let mut diagnostics = Vec::new();
         let mut matched_filter_ids = BTreeSet::new();
@@ -6593,6 +6595,26 @@ impl DemuxRuntime {
             let target_ids = self.record_dvr_target_ids_for_filter(filter_id);
             if target_ids.is_empty() {
                 continue;
+            }
+            if self
+                .filters
+                .get(&filter_id)
+                .is_some_and(FilterRuntime::has_queued_payload)
+            {
+                // 次の録画書込み前に、配送可能な索引だけを同じFilterの保留枠から取得する。
+                match self.take_ready_filter_events_for(filter_id) {
+                    Ok(mut pending) => generated_events.append(&mut pending),
+                    Err(error) => {
+                        let error =
+                            error.with_isolation_result(self.quarantine_filter_runtime(filter_id));
+                        diagnostics.push(
+                            PipelineDiagnostic::filter_queue_payload_delivery_failure(
+                                pid, filter_id, error,
+                            ),
+                        );
+                        continue;
+                    }
+                }
             }
             let gate = match self.filter_producer_gates.get(&filter_id).cloned() {
                 Some(gate) => gate,
