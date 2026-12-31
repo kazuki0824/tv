@@ -642,6 +642,30 @@ impl<'a> FrontendTxn<'a> {
         runtime.complete_locked_scan_continuation_after_fence(generation, scan_request, candidates)
     }
 
+    // 物理workerの終端受理・給電解放とは独立したDemux回収失敗を既存診断に残す。
+    fn quarantine_bound_demuxes_after_worker_failure(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+    ) {
+        if let Err((demux_id, runtime_error)) = self
+            .runtime
+            .registry
+            .quarantine_bound_demuxes_for_frontend(frontend_id)
+        {
+            let diagnostic_id = self.runtime.allocate_demux_transaction_diagnostic_id();
+            self.runtime.record_demux_transaction_diagnostic(
+                crate::diagnostics::DemuxTransactionDiagnosticRecord::Quarantine {
+                    diagnostic_id,
+                    demux_id: demux_id.0,
+                    frontend_id: frontend_id.0,
+                    operation_generation: generation,
+                    runtime_error,
+                },
+            );
+        }
+    }
+
     pub(crate) fn mark_frontend_tune_worker_failed(
         &mut self,
         frontend_id: FrontendRuntimeId,
@@ -652,9 +676,7 @@ impl<'a> FrontendTxn<'a> {
             let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
             runtime.mark_tune_worker_failed(generation, error)?;
         }
-        self.runtime
-            .registry
-            .quarantine_bound_demuxes_for_frontend(frontend_id);
+        self.quarantine_bound_demuxes_after_worker_failure(frontend_id, generation);
         Ok(())
     }
 
@@ -679,9 +701,7 @@ impl<'a> FrontendTxn<'a> {
             let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
             runtime.mark_scan_session_backend_failed(generation)?;
         }
-        self.runtime
-            .registry
-            .quarantine_bound_demuxes_for_frontend(frontend_id);
+        self.quarantine_bound_demuxes_after_worker_failure(frontend_id, generation);
         Ok(())
     }
 

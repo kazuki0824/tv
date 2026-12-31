@@ -3571,7 +3571,7 @@ mod raw_filter_event_projection_tests {
         };
         use maleicacid_tuner_hal2_domain_request::DvrDataFormat;
         let pid = 0x123;
-        for fault in 0..3 {
+        for fault in 0..5 {
             let setup = || {
                 let (mut runtime, demux_id, leaf) = if record {
                     configured_raw_filter(
@@ -3626,19 +3626,65 @@ mod raw_filter_event_projection_tests {
                     let (root, _) = attach_test_raw_chain(&mut runtime, demux_id, leaf, pid, 2);
                     DemuxUnregisterTarget::Filter(FilterRuntimeId(root))
                 };
+                // 独立したMedia割当ては局所削除失敗ではなく後続の全体隔離でだけ回収される。
+                let audio = (fault >= 3).then(|| {
+                    use maleicacid_tuner_hal2_demux::{AvHandleReleaseDescriptor, AvSettings};
+                    let audio = add_callback_test_filter(
+                        &mut runtime,
+                        demux_id,
+                        &FilterConfig {
+                            open_type: FilterOpenType::TsAudio,
+                            tpid: 0x100,
+                            kind: FilterConfigKind::TsAv(AvSettings {
+                                is_passthrough: false,
+                                is_secure_memory: false,
+                            }),
+                        },
+                        None,
+                    );
+                    let (_, snapshots) = push_and_project(
+                        &mut runtime,
+                        demux_id,
+                        &packet_with_payload(0x100, true, &callback_test_audio_pes()),
+                    );
+                    let media = snapshots
+                        .into_iter()
+                        .filter(|snapshot| {
+                            matches!(snapshot.event(), FilterEventDelivery::Media(_))
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(media.len(), 4);
+                    if fault == 3 {
+                        let FilterEventDelivery::Media(event) = media[2].event() else {
+                            panic!("実AV配送票であること");
+                        };
+                        runtime
+                            .release_filter_av_handle_for_any_lifecycle(
+                                media[2].object_id(),
+                                media[2].generation(),
+                                AvHandleReleaseDescriptor::Empty,
+                                event.data_id.0,
+                            )
+                            .unwrap();
+                    }
+                    for snapshot in media {
+                        assert!(runtime.defer_filter_callback_snapshot(snapshot).unwrap());
+                    }
+                    audio
+                });
                 let demux = runtime
                     .registry
                     .demux_runtime(DemuxRuntimeId(demux_id))
                     .unwrap();
                 match fault {
-                    1 => demux.close_filter_producer_gate_for_test(leaf),
+                    1 | 3 | 4 => demux.close_filter_producer_gate_for_test(leaf),
                     2 => demux.poison_filter_producer_gate_for_test(leaf),
                     _ => {}
                 }
-                (runtime, demux_id, leaf, target)
+                (runtime, demux_id, leaf, target, audio)
             };
             // 同じ構成の独立したDemuxを直接操作し、サービス境界で情報が変質しないか照合する。
-            let (mut direct, direct_demux, direct_leaf, direct_target) = setup();
+            let (mut direct, direct_demux, direct_leaf, direct_target, direct_audio) = setup();
             let demux = direct
                 .registry
                 .demux_runtime_mut(DemuxRuntimeId(direct_demux))
@@ -3651,10 +3697,10 @@ mod raw_filter_event_projection_tests {
                     demux.remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(id.0))
                 }
             };
-            let (mut runtime, demux_id, leaf, target) = setup();
+            let (mut runtime, demux_id, leaf, target, audio) = setup();
             assert_eq!(
-                (demux_id, leaf, target),
-                (direct_demux, direct_leaf, direct_target)
+                (demux_id, leaf, target, audio),
+                (direct_demux, direct_leaf, direct_target, direct_audio)
             );
             let result = match target {
                 DemuxUnregisterTarget::Filter(id) => runtime
@@ -3696,10 +3742,43 @@ mod raw_filter_event_projection_tests {
                 panic!("登録解除失敗の型付き診断を1件記録すること");
             };
             assert_eq!((*recorded_demux, *recorded_target), (demux_id, target));
+            if fault == 3 {
+                assert_eq!(runtime_error.primary_error(), direct_error.primary_error());
+                assert!(direct_error.isolation_error().is_none());
+                assert_eq!(
+                    runtime_error.isolation_error(),
+                    Some(&DemuxRuntimeError::av_backing_failure(audio.unwrap()))
+                );
+                assert_eq!(
+                    public_error.cleanup_error(),
+                    Some(&HalError::AvBackingFailure { filter_id: audio })
+                );
+                assert!(matches!(
+                    public_error.primary_error(),
+                    HalError::CleanupFailed { .. }
+                ));
+                assert_eq!(
+                    demux
+                        .av_flow_diagnostic_snapshot(audio.unwrap())
+                        .unwrap()
+                        .active_event_local,
+                    0
+                );
+                continue;
+            }
+            if let Some(audio) = audio {
+                assert_eq!(
+                    demux
+                        .av_flow_diagnostic_snapshot(audio)
+                        .unwrap()
+                        .active_event_local,
+                    0
+                );
+            }
             assert_eq!(runtime_error, &direct_error);
             assert_eq!(runtime_error.id, Some(leaf));
             assert_eq!(error, &public_error);
-            if fault == 1 {
+            if matches!(fault, 1 | 4) {
                 assert_eq!(
                     runtime_error.kind,
                     DemuxRuntimeErrorKind::QueueRuntimeFailure

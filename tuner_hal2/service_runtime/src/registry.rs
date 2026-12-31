@@ -20,13 +20,13 @@ use crate::descrambler_session::{
 use crate::diagnostics::{DescramblerDiagnosticKind, DescramblerDiagnosticRecord};
 use maleicacid_tuner_hal2_common::TS_PACKET_SIZE;
 use maleicacid_tuner_hal2_common::{
-    device_node_path_has_valid_bytes, FrontendBackendKind, FrontendDevicePath, FrontendSystem,
-    HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind,
+    device_node_path_has_valid_bytes, FirstErrorCollector, FrontendBackendKind, FrontendDevicePath,
+    FrontendSystem, HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind,
     ANDROID15_TRM_RESOURCE_ID_MAX,
 };
 pub use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbPhysicalRailKey, LnbRuntimeId};
 use maleicacid_tuner_hal2_demux::{
-    AvDataIdAllocator, DemuxRuntime, DvrKind, FilterOpenType, FilterRuntimeState,
+    AvDataIdAllocator, DemuxRuntime, DemuxRuntimeError, DvrKind, FilterOpenType, FilterRuntimeState,
 };
 use maleicacid_tuner_hal2_demux::{
     PacketDescramblePolicyFailure, PacketPid, PipelineDiagnostic, PipelineReport,
@@ -1038,16 +1038,20 @@ impl RuntimeRegistry {
     pub fn quarantine_bound_demuxes_for_frontend(
         &mut self,
         frontend_id: FrontendRuntimeId,
-    ) -> Vec<DemuxRuntimeId> {
-        let demux_ids = self.frontend_bound_demux_ids(frontend_id);
-        for demux_id in &demux_ids {
-            if let Some(runtime) = self.demux_runtimes.get_mut(demux_id) {
-                runtime.quarantine_runtime_from_typed_request(
-                    maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
+    ) -> Result<(), (DemuxRuntimeId, DemuxRuntimeError)> {
+        let mut failures = FirstErrorCollector::new();
+        for demux_id in self.frontend_bound_demux_ids(frontend_id) {
+            if let Some(runtime) = self.demux_runtimes.get_mut(&demux_id) {
+                failures.push_result(
+                    runtime
+                        .quarantine_runtime_from_typed_request(
+                            maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
+                        )
+                        .map_err(|error| (demux_id, error)),
                 );
             }
         }
-        demux_ids
+        failures.into_result()
     }
 
     pub fn demux_ids(&self) -> Vec<DemuxRuntimeId> {

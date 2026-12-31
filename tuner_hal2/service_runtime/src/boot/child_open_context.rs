@@ -279,9 +279,10 @@ impl TunerServiceRuntime {
                     self.release_only_filter_types.insert(id, open_type);
                 }
             }
-            demux_runtime.quarantine_runtime_from_typed_request(
-                maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
-            );
+            let error =
+                error.with_isolation_result(demux_runtime.quarantine_runtime_from_typed_request(
+                    maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
+                ));
             let refusal = HalError::cleanup_failed(
                 "filter runtime登録解除時のowner後片付け",
                 format!("登録解除中にdemux runtimeがfilter削除を拒否しました: filter ID={id} owner demux ID={}", entry_ref.owner_demux_id),
@@ -1349,9 +1350,10 @@ impl TunerServiceRuntime {
         if let Err(error) = demux_runtime.remove_dvr_from_typed_request(
             maleicacid_tuner_hal2_demux::DvrRuntimeOperationRequest::new(id),
         ) {
-            demux_runtime.quarantine_runtime_from_typed_request(
-                maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
-            );
+            let error =
+                error.with_isolation_result(demux_runtime.quarantine_runtime_from_typed_request(
+                    maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
+                ));
             let refusal = HalError::cleanup_failed(
                 "DVR runtime登録解除時のowner後片付け",
                 format!("登録解除中にdemux runtimeがDVR削除を拒否しました: DVR ID={id} owner demux ID={}", entry_ref.owner_demux_id),
@@ -1681,11 +1683,13 @@ impl TunerServiceRuntime {
                             rollback_token,
                         ),
                     );
-                    if rollback_result.is_err() {
-                        demux_runtime.quarantine_runtime_from_typed_request(
-                            maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
-                        );
-                    }
+                    let rollback_result = rollback_result.map_err(|failure| {
+                        super::demux_rollback_issuer_failure(failure).with_isolation_result(
+                            demux_runtime.quarantine_runtime_from_typed_request(
+                                maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
+                            ),
+                        )
+                    });
                     let diagnostic_id = self.allocate_demux_transaction_diagnostic_id();
                     let primary = attach_diagnostic_detail_to_public_error(
                         primary,
@@ -1695,9 +1699,7 @@ impl TunerServiceRuntime {
                         let composed = compose_primary_cleanup_failure(
                             "DVR configure status reporting 巻き戻しに失敗しました",
                             primary,
-                            Self::map_dvr_runtime_error(super::demux_rollback_issuer_failure(
-                                rollback_error,
-                            )),
+                            Self::map_dvr_runtime_error(rollback_error),
                         );
                         self.record_demux_transaction_diagnostic(
                             DemuxTransactionDiagnosticRecord::dvr_configure(
@@ -1737,15 +1739,16 @@ impl TunerServiceRuntime {
                         rollback_token,
                     ),
                 ) {
-                    demux_runtime.quarantine_runtime_from_typed_request(
-                        maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
-                    );
+                    let commit_error = super::demux_rollback_issuer_failure(commit_error)
+                        .with_isolation_result(
+                            demux_runtime.quarantine_runtime_from_typed_request(
+                                maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
+                            ),
+                        );
                     return Err(compose_primary_cleanup_failure(
                         "DVR設定巻き戻しtokenの後片付けに失敗しました",
                         Self::map_dvr_runtime_error(error),
-                        Self::map_dvr_runtime_error(super::demux_rollback_issuer_failure(
-                            commit_error,
-                        )),
+                        Self::map_dvr_runtime_error(commit_error),
                     ));
                 }
                 let primary = Self::map_dvr_runtime_error(error);

@@ -343,7 +343,7 @@ impl DvrConfigureTxn {
         self.record_step(DvrConfigureStep::ValidateSettings);
         self.record_step(DvrConfigureStep::ResetPlaybackAssembler);
         self.record_step(DvrConfigureStep::ApplySoftDemuxConfig);
-        if let Err(err) = demux.configure_dvr_runtime(self.dvr_id) {
+        if let Err(mut err) = demux.configure_dvr_runtime(self.dvr_id) {
             if err.kind == DemuxRuntimeErrorKind::GenerationExhausted {
                 self.outcome = Some(DvrConfigureOutcome::Failed {
                     failed_step: DvrConfigureStep::ApplySoftDemuxConfig,
@@ -352,7 +352,7 @@ impl DvrConfigureTxn {
             }
             self.record_step(DvrConfigureStep::RollbackSoftDemuxConfig);
             if let Err(rollback_err) = demux.restore_dvr_snapshot(self.dvr_id, snapshot) {
-                demux.quarantine();
+                err = err.with_isolation_result(demux.quarantine());
                 self.record_step(DvrConfigureStep::QuarantineOnRollbackFailure);
                 self.outcome = Some(DvrConfigureOutcome::Quarantined {
                     failed_step: DvrConfigureStep::ApplySoftDemuxConfig,

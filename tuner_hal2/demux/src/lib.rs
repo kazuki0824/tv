@@ -4704,14 +4704,14 @@ mod tests {
                     demux.remove_filter(74).unwrap();
                 }
                 if already_quarantined {
-                    demux.quarantine();
+                    demux.quarantine().unwrap();
                 }
                 let token = demux
                     .rollback_token_from_typed_request(
                         DemuxRuntimeRollbackTokenPrepareRequest::new(1),
                     )
                     .unwrap();
-                demux.quarantine();
+                demux.quarantine().unwrap();
                 let result = demux
                     .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token));
                 if already_quarantined {
@@ -4924,9 +4924,11 @@ mod tests {
                             )));
                         }
                         if scenario == 1 {
-                            demux.quarantine_runtime_from_typed_request(
-                                DemuxRuntimeQuarantineRequest::new(),
-                            );
+                            demux
+                                .quarantine_runtime_from_typed_request(
+                                    DemuxRuntimeQuarantineRequest::new(),
+                                )
+                                .unwrap();
                         }
                         let before = demux.filter_snapshot(id).unwrap();
                         let state = demux.state();
@@ -17762,11 +17764,9 @@ mod tests {
                     )
                     .unwrap();
                 match scenario {
-                    0 => {
-                        demux.quarantine_runtime_from_typed_request(
-                            DemuxRuntimeQuarantineRequest::new(),
-                        )
-                    }
+                    0 => demux
+                        .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new())
+                        .unwrap(),
                     1 | 2 => {
                         demux
                             .remove_dvr_from_typed_request(DvrRuntimeOperationRequest::new(id))

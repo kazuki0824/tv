@@ -465,7 +465,8 @@ impl DemuxRuntimeError {
     }
 
     /// 主因の型・対象を保持し、実際の回収・隔離後片付け失敗のみ追加する。
-    pub(crate) fn with_isolation_result(mut self, isolation: Result<(), Self>) -> Self {
+    /// 呼出し元で実行済みの結果値を合成するだけで、隔離や資源変更の権限は持たない。
+    pub fn with_isolation_result(mut self, isolation: Result<(), Self>) -> Self {
         if let Err(error) = isolation {
             if self.isolation_failure.is_none() {
                 self.isolation_failure = Some(Box::new(error));
@@ -4072,8 +4073,8 @@ impl DemuxRuntime {
             let next = match next_generation(dvr.generation()) {
                 Ok(next) => next,
                 Err(_) => {
-                    self.quarantine();
-                    return Err(DemuxRuntimeError::generation_exhausted(Some(dvr_id)));
+                    return Err(DemuxRuntimeError::generation_exhausted(Some(dvr_id))
+                        .with_isolation_result(self.quarantine()));
                 }
             };
             if !self
@@ -4418,8 +4419,8 @@ impl DemuxRuntime {
                     match next_generation(generation) {
                         Ok(next) => Some(next),
                         Err(_) => {
-                            self.quarantine_dvr_runtime(dvr_id);
-                            return Err(DemuxRuntimeError::generation_exhausted(Some(dvr_id)));
+                            return Err(DemuxRuntimeError::generation_exhausted(Some(dvr_id))
+                                .with_isolation_result(self.quarantine_dvr_runtime(dvr_id)));
                         }
                     }
                 } else {
@@ -4434,8 +4435,8 @@ impl DemuxRuntime {
                     {
                         Ok(coordinates) => Some(coordinates),
                         Err(error) => {
-                            self.quarantine_dvr_runtime(dvr_id);
-                            return Err(DemuxRuntimeError::queue_runtime_error(dvr_id, error));
+                            return Err(DemuxRuntimeError::queue_runtime_error(dvr_id, error)
+                                .with_isolation_result(self.quarantine_dvr_runtime(dvr_id)));
                         }
                     }
                 } else {
@@ -4449,8 +4450,8 @@ impl DemuxRuntime {
                 {
                     Ok(drain) => drain,
                     Err(error) => {
-                        self.quarantine_dvr_runtime(dvr_id);
-                        return Err(DemuxRuntimeError::queue_runtime_error(dvr_id, error));
+                        return Err(DemuxRuntimeError::queue_runtime_error(dvr_id, error)
+                            .with_isolation_result(self.quarantine_dvr_runtime(dvr_id)));
                     }
                 };
                 Ok(DvrQueueCleanupPlan {
@@ -4483,10 +4484,10 @@ impl DemuxRuntime {
             drain,
         } = plan;
         let Some(queue) = self.dvr_queue_runtimes.get(&dvr_id) else {
-            self.quarantine_dvr_runtime(dvr_id);
             return Err(DvrQueueCleanupCommitError::new(
                 DvrQueueCleanupStep::QueueClear,
-                DemuxRuntimeError::queue_missing(dvr_id),
+                DemuxRuntimeError::queue_missing(dvr_id)
+                    .with_isolation_result(self.quarantine_dvr_runtime(dvr_id)),
             ));
         };
         let queue_commit_result = queue.commit_dvr_drain_with_queue_clear(drain);
@@ -4497,9 +4498,12 @@ impl DemuxRuntime {
                     DvrQueueDrainStep::QueueClear => DvrQueueCleanupStep::QueueClear,
                     DvrQueueDrainStep::EpochCommit => DvrQueueCleanupStep::QueueEpochCommit,
                 };
-                if error.step == DvrQueueDrainStep::EpochCommit || error.rollback.is_some() {
-                    self.quarantine_dvr_runtime(dvr_id);
-                }
+                let isolation =
+                    if error.step == DvrQueueDrainStep::EpochCommit || error.rollback.is_some() {
+                        self.quarantine_dvr_runtime(dvr_id)
+                    } else {
+                        Ok(())
+                    };
                 let primary = DemuxRuntimeError::queue_runtime_error(dvr_id, error.primary);
                 return Err(match error.rollback {
                     Some(rollback) => DvrQueueCleanupCommitError::with_rollback_failure(
@@ -4510,9 +4514,13 @@ impl DemuxRuntime {
                                 rollback,
                             },
                             Some(dvr_id),
-                        ),
+                        )
+                        .with_isolation_result(isolation),
                     ),
-                    None => DvrQueueCleanupCommitError::new(step, primary),
+                    None => DvrQueueCleanupCommitError::new(
+                        step,
+                        primary.with_isolation_result(isolation),
+                    ),
                 });
             }
         };
@@ -4531,8 +4539,8 @@ impl DemuxRuntime {
         committed: &CommittedDvrQueueCleanup,
     ) -> Result<(), DemuxRuntimeError> {
         let Some(dvr) = self.dvrs.get_mut(&committed.dvr_id) else {
-            self.quarantine_dvr_runtime(committed.dvr_id);
-            return Err(DemuxRuntimeError::dvr_missing(committed.dvr_id));
+            return Err(DemuxRuntimeError::dvr_missing(committed.dvr_id)
+                .with_isolation_result(self.quarantine_dvr_runtime(committed.dvr_id)));
         };
         if committed.kind == DvrKind::Playback {
             #[cfg(test)]
@@ -4808,14 +4816,14 @@ impl DemuxRuntime {
             Ok(coordinates) => coordinates,
             Err(primary) => {
                 if let Err(rollback) = token.abort() {
-                    self.quarantine_dvr_runtime(dvr_id);
                     return Err(DemuxRuntimeError::new(
                         DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
                             primary,
                             rollback,
                         },
                         Some(dvr_id),
-                    ));
+                    )
+                    .with_isolation_result(self.quarantine_dvr_runtime(dvr_id)));
                 }
                 if let Some(dvr) = self.dvrs.get_mut(&dvr_id) {
                     dvr.mark_failed();
@@ -5338,8 +5346,8 @@ impl DemuxRuntime {
         let next = match self.stream_boundary.prepare_next_generation() {
             Some(next) => next,
             None => {
-                self.quarantine();
-                return Err(DemuxRuntimeError::generation_exhausted(Some(self.demux_id)));
+                return Err(DemuxRuntimeError::generation_exhausted(Some(self.demux_id))
+                    .with_isolation_result(self.quarantine()));
             }
         };
         let filter_queue_ids: Vec<i32> = self
@@ -5439,7 +5447,8 @@ impl DemuxRuntime {
             }
         }
         if let Err(error) = failures.into_result() {
-            self.quarantine();
+            // 未確定gateの通知は全体隔離で回収する。先行の回収失敗があれば優先する。
+            cleanup_failures.push_result(self.quarantine());
             return Err(error.with_isolation_result(cleanup_failures.into_result()));
         }
         #[cfg(test)]
@@ -5521,12 +5530,13 @@ impl DemuxRuntime {
     pub fn quarantine_runtime_from_typed_request(
         &mut self,
         _request: DemuxRuntimeQuarantineRequest,
-    ) {
-        self.quarantine();
+    ) -> Result<(), DemuxRuntimeError> {
+        self.quarantine()
     }
 
-    pub(crate) fn quarantine(&mut self) {
+    pub(crate) fn quarantine(&mut self) -> Result<(), DemuxRuntimeError> {
         self.state = DemuxRuntimeState::Quarantined;
+        let mut failures = FirstErrorCollector::new();
         self.invalidate_all_pcr_clock_anchors();
         for filter_id in self
             .filter_producer_gates
@@ -5534,14 +5544,14 @@ impl DemuxRuntime {
             .copied()
             .collect::<Vec<_>>()
         {
-            if self.close_filter_producer_gate(filter_id).is_err() {
-                self.state = DemuxRuntimeState::Quarantined;
-            }
+            failures.push_result(self.close_filter_producer_gate(filter_id));
         }
-        for queue in self.dvr_queue_runtimes.values() {
-            if queue.close_dvr_protocol().is_err() {
-                self.state = DemuxRuntimeState::Quarantined;
-            }
+        for (dvr_id, queue) in &self.dvr_queue_runtimes {
+            failures.push_result(
+                queue
+                    .close_dvr_protocol()
+                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(*dvr_id, error)),
+            );
         }
         for filter in self.filters.values_mut() {
             filter.mark_failed();
@@ -5549,6 +5559,7 @@ impl DemuxRuntime {
         for dvr in self.dvrs.values_mut() {
             dvr.mark_failed();
         }
+        failures.into_result()
     }
 
     /// 局所隔離を続行し、実際の後片付けで発生した最初の失敗を返す。
@@ -5608,7 +5619,7 @@ impl DemuxRuntime {
         failures.into_result()
     }
 
-    pub(crate) fn quarantine_dvr_runtime(&mut self, dvr_id: i32) {
+    pub(crate) fn quarantine_dvr_runtime(&mut self, dvr_id: i32) -> Result<(), DemuxRuntimeError> {
         let playback_coordinates = self.dvrs.get(&dvr_id).and_then(|dvr| {
             (dvr.kind() == DvrKind::Playback)
                 .then(|| {
@@ -5618,10 +5629,16 @@ impl DemuxRuntime {
                 })
                 .flatten()
         });
-        if let Some(queue) = self.dvr_queue_runtimes.get(&dvr_id) {
-            if queue.close_dvr_protocol().is_err() {
-                self.state = DemuxRuntimeState::Quarantined;
-            }
+        let result = self
+            .dvr_queue_runtimes
+            .get(&dvr_id)
+            .map_or(Ok(()), |queue| {
+                queue
+                    .close_dvr_protocol()
+                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))
+            });
+        if result.is_err() {
+            self.state = DemuxRuntimeState::Quarantined;
         }
         if let Some(dvr) = self.dvrs.get_mut(&dvr_id) {
             dvr.mark_failed();
@@ -5635,6 +5652,7 @@ impl DemuxRuntime {
             self.reset_playback_input_origin(origin);
             self.invalidate_all_pcr_clock_anchors();
         }
+        result
     }
 
     fn close_filter_producer_gate(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
@@ -8178,8 +8196,11 @@ mod undelivered_av_tests {
                             );
                         }
                         Cleanup::Quarantine => {
-                            demux.quarantine_runtime_from_typed_request(
-                                DemuxRuntimeQuarantineRequest::new(),
+                            assert_eq!(
+                                demux.quarantine_runtime_from_typed_request(
+                                    DemuxRuntimeQuarantineRequest::new(),
+                                ),
+                                expected
                             );
                             assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
                         }
@@ -8373,8 +8394,12 @@ mod undelivered_av_tests {
                                 );
                             }
                         }
-                        Cleanup::Quarantine => demux.quarantine_runtime_from_typed_request(
-                            DemuxRuntimeQuarantineRequest::new(),
+                        Cleanup::Quarantine => assert_eq!(
+                            demux.quarantine_runtime_from_typed_request(
+                                DemuxRuntimeQuarantineRequest::new(),
+                            ),
+                            expected,
+                            "{context}"
                         ),
                         Cleanup::StreamBoundary => assert_eq!(
                             demux
@@ -8443,7 +8468,7 @@ mod undelivered_av_tests {
     }
 
     #[test]
-    fn stream_boundary_recovers_earlier_batch_when_later_drain_commit_fails() {
+    fn stream_boundary_reports_av_recovery_during_commit_and_quarantine() {
         #[derive(Clone, Copy, Debug)]
         enum Fault {
             None,
@@ -8451,73 +8476,254 @@ mod undelivered_av_tests {
             #[cfg(not(target_os = "android"))]
             FmqClear,
         }
-        for deferred in [false, true] {
-            for missing in [None, Some(0), Some(1), Some(2), Some(3)] {
-                for fault in [
-                    Fault::None,
-                    Fault::Drain,
-                    #[cfg(not(target_os = "android"))]
-                    Fault::FmqClear,
-                ] {
-                    let mut demux = DemuxRuntime::new(1, 1);
-                    queue_av_cleanup_batch(&mut demux, 19, deferred, missing);
-                    demux
-                        .register_filter(DemuxRuntime::open_filter_runtime_from_request(
-                            20,
-                            1,
-                            &OpenFilterRequest {
-                                open_type: FilterOpenType::TsSection,
-                                buffer_size: 4096,
-                                callback_present: true,
-                            },
-                            None,
-                        ))
-                        .unwrap();
-                    let prepared = demux
-                        .prepare_stream_boundary(PipelineBoundaryReason::TuneStart)
-                        .unwrap();
-                    match fault {
-                        Fault::None => {}
-                        Fault::Drain => assert!(demux
-                            .filter_producer_gates
-                            .get(&20)
-                            .unwrap()
-                            .close()
-                            .unwrap()
-                            .is_empty()),
+        for fault_id in [18, 20] {
+            for deferred in [false, true] {
+                for missing in [None, Some(0), Some(1), Some(2), Some(3)] {
+                    for fault in [
+                        Fault::None,
+                        Fault::Drain,
                         #[cfg(not(target_os = "android"))]
-                        Fault::FmqClear => demux
-                            .filter_queue_runtimes
-                            .get(&20)
-                            .unwrap()
-                            .poison_fmq_bytes_for_test(),
-                    }
-                    let result = demux.commit_stream_boundary(prepared);
-                    if matches!(fault, Fault::None) {
-                        if missing.is_some() {
+                        Fault::FmqClear,
+                    ] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        queue_av_cleanup_batch(&mut demux, 19, deferred, missing);
+                        demux
+                            .register_filter(DemuxRuntime::open_filter_runtime_from_request(
+                                fault_id,
+                                1,
+                                &OpenFilterRequest {
+                                    open_type: FilterOpenType::TsSection,
+                                    buffer_size: 4096,
+                                    callback_present: true,
+                                },
+                                None,
+                            ))
+                            .unwrap();
+                        let prepared = demux
+                            .prepare_stream_boundary(PipelineBoundaryReason::TuneStart)
+                            .unwrap();
+                        match fault {
+                            Fault::None => {}
+                            Fault::Drain => assert!(demux
+                                .filter_producer_gates
+                                .get(&fault_id)
+                                .unwrap()
+                                .close()
+                                .unwrap()
+                                .is_empty()),
+                            #[cfg(not(target_os = "android"))]
+                            Fault::FmqClear => demux
+                                .filter_queue_runtimes
+                                .get(&fault_id)
+                                .unwrap()
+                                .poison_fmq_bytes_for_test(),
+                        }
+                        let result = demux.commit_stream_boundary(prepared);
+                        if matches!(fault, Fault::None) {
+                            if missing.is_some() {
+                                assert_eq!(
+                                    result.unwrap_err(),
+                                    DemuxRuntimeError::av_backing_failure(19)
+                                );
+                                assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                            } else {
+                                assert!(result.is_ok());
+                                assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                            }
+                        } else {
+                            let error = result.unwrap_err();
                             assert_eq!(
-                                result.unwrap_err(),
-                                DemuxRuntimeError::av_backing_failure(19)
+                                error.primary_error(),
+                                DemuxRuntimeError::queue_runtime_failure(fault_id)
+                            );
+                            assert_eq!(
+                                error.isolation_error(),
+                                missing
+                                    .map(|_| DemuxRuntimeError::av_backing_failure(19))
+                                    .as_ref()
                             );
                             assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
-                        } else {
-                            assert!(result.is_ok());
-                            assert_eq!(demux.state(), DemuxRuntimeState::Open);
                         }
-                    } else {
-                        let error = result.unwrap_err();
                         assert_eq!(
-                            error.primary_error(),
-                            DemuxRuntimeError::queue_runtime_failure(20)
+                            demux.filter_av_active_allocation_count_for_test(19),
+                            Some(1)
                         );
-                        assert_eq!(
-                            error.isolation_error(),
-                            missing
-                                .map(|_| DemuxRuntimeError::av_backing_failure(19))
-                                .as_ref()
-                        );
-                        assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stream_boundary_keeps_first_committed_recovery_failure_before_quarantine() {
+        for deferred in [false, true] {
+            for later_missing in [None, Some(3)] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                queue_av_cleanup_batch(&mut demux, 17, deferred, Some(2));
+                demux
+                    .register_filter(DemuxRuntime::open_filter_runtime_from_request(
+                        18,
+                        1,
+                        &OpenFilterRequest {
+                            open_type: FilterOpenType::TsSection,
+                            buffer_size: 4096,
+                            callback_present: true,
+                        },
+                        None,
+                    ))
+                    .unwrap();
+                queue_av_cleanup_batch(&mut demux, 19, deferred, later_missing);
+                let prepared = demux
+                    .prepare_stream_boundary(PipelineBoundaryReason::TuneStart)
+                    .unwrap();
+                assert!(demux
+                    .filter_producer_gates
+                    .get(&18)
+                    .unwrap()
+                    .close()
+                    .unwrap()
+                    .is_empty());
+                let error = demux.commit_stream_boundary(prepared).unwrap_err();
+                assert_eq!(
+                    error.primary_error(),
+                    DemuxRuntimeError::queue_runtime_failure(18)
+                );
+                assert_eq!(
+                    error.isolation_error(),
+                    Some(&DemuxRuntimeError::av_backing_failure(17))
+                );
+                assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                for id in [17, 19] {
+                    assert_eq!(
+                        demux.filter_av_active_allocation_count_for_test(id),
+                        Some(1)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quarantine_keeps_first_actual_av_or_dvr_cleanup_failure() {
+        for deferred in [false, true] {
+            for first_missing in [false, true] {
+                for later_missing in [false, true] {
+                    for dvr_poisoned in [false, true] {
+                        let mut demux = DemuxRuntime::new(1, 1);
+                        for (id, missing) in [(19, first_missing), (20, later_missing)] {
+                            queue_av_cleanup_batch(&mut demux, id, deferred, missing.then_some(2));
+                        }
+                        demux
+                            .register_dvr(DemuxRuntime::open_dvr_runtime(
+                                75,
+                                1,
+                                DvrKind::Record,
+                                188,
+                                true,
+                            ))
+                            .unwrap();
+                        if dvr_poisoned {
+                            demux
+                                .dvr_queue_runtimes
+                                .get(&75)
+                                .unwrap()
+                                .poison_dvr_epoch_for_test();
+                        }
+                        let result = demux.quarantine_runtime_from_typed_request(
+                            DemuxRuntimeQuarantineRequest::new(),
+                        );
+                        if first_missing || later_missing {
+                            assert_eq!(
+                                result.unwrap_err(),
+                                DemuxRuntimeError::av_backing_failure(if first_missing {
+                                    19
+                                } else {
+                                    20
+                                })
+                            );
+                        } else if dvr_poisoned {
+                            let error = result.unwrap_err();
+                            assert_eq!(error.id, Some(75));
+                            assert!(matches!(
+                                error.kind,
+                                DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(
+                                    QueueRuntimeError {
+                                        kind: QueueRuntimeErrorKind::EpochLockPoisoned(_),
+                                        ..
+                                    }
+                                )
+                            ));
+                            assert!(error.isolation_error().is_none());
+                        } else {
+                            result.unwrap();
+                        }
+                        assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                        for id in [19, 20] {
+                            assert_eq!(
+                                demux.filter_av_active_allocation_count_for_test(id),
+                                Some(1)
+                            );
+                            assert!(demux
+                                .filter_producer_gates
+                                .get(&id)
+                                .unwrap()
+                                .is_closed_and_drained()
+                                .unwrap());
+                        }
+                        assert_eq!(
+                            demux.dvr_snapshot(75).unwrap().state,
+                            super::super::dvr::DvrRuntimeState::Failed
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generation_exhaustion_preserves_actual_quarantine_recovery_failure() {
+        for stream in [false, true] {
+            for deferred in [false, true] {
+                for missing in [None, Some(2)] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    queue_av_cleanup_batch(&mut demux, 19, deferred, missing);
+                    let (error, primary_id) = if stream {
+                        demux.stream_boundary.restore(u64::MAX);
+                        (
+                            demux
+                                .apply_stream_boundary_from_typed_request(
+                                    DemuxStreamBoundaryRequest::new(
+                                        PipelineBoundaryReason::TuneStart,
+                                    ),
+                                )
+                                .unwrap_err()
+                                .error(),
+                            1,
+                        )
+                    } else {
+                        demux
+                            .register_dvr(DemuxRuntime::open_dvr_runtime(
+                                75,
+                                1,
+                                DvrKind::Record,
+                                188,
+                                true,
+                            ))
+                            .unwrap();
+                        demux.dvr_mut(75).unwrap().set_generation(u64::MAX);
+                        (demux.configure_dvr_runtime(75).unwrap_err(), 75)
+                    };
+                    assert_eq!(
+                        error.primary_error(),
+                        DemuxRuntimeError::generation_exhausted(Some(primary_id))
+                    );
+                    assert_eq!(
+                        error.isolation_error(),
+                        missing
+                            .map(|_| DemuxRuntimeError::av_backing_failure(19))
+                            .as_ref()
+                    );
+                    assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
                     assert_eq!(
                         demux.filter_av_active_allocation_count_for_test(19),
                         Some(1)
@@ -8596,6 +8802,76 @@ mod dvr_rollback_status_tests {
             .dvr_mut(id)
             .unwrap()
             .configure_settings(0b1111, 47, 141, DvrDataFormat::Ts, 188);
+    }
+
+    #[test]
+    fn dvr_cleanup_failure_retains_actual_local_quarantine_close_failure() {
+        for kind in [DvrKind::Record, DvrKind::Playback] {
+            for exhausted in [false, true] {
+                if exhausted && kind == DvrKind::Record {
+                    continue;
+                }
+                for poison in [false, true] {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    open_dvr(&mut demux, 36, kind);
+                    if exhausted {
+                        demux.dvr_mut(36).unwrap().set_generation(u64::MAX);
+                    }
+                    if poison {
+                        demux
+                            .dvr_queue_runtimes
+                            .get(&36)
+                            .unwrap()
+                            .poison_dvr_epoch_for_test();
+                    }
+                    let result =
+                        demux.prepare_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(36));
+                    if !exhausted && !poison {
+                        drop(result.unwrap());
+                        continue;
+                    }
+                    let error = match result {
+                        Err(error) => error,
+                        Ok(_) => panic!("実失敗を保持すること"),
+                    };
+                    assert_eq!(error.id, Some(36));
+                    if exhausted {
+                        assert_eq!(error.kind, DemuxRuntimeErrorKind::GenerationExhausted);
+                    } else {
+                        assert!(matches!(
+                            error.kind,
+                            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(
+                                QueueRuntimeError {
+                                    kind: QueueRuntimeErrorKind::EpochLockPoisoned(_),
+                                    ..
+                                }
+                            )
+                        ));
+                    }
+                    if poison {
+                        let cleanup = error.isolation_error().unwrap();
+                        assert_eq!(cleanup.id, Some(36));
+                        assert!(matches!(
+                            cleanup.kind,
+                            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(
+                                QueueRuntimeError {
+                                    kind: QueueRuntimeErrorKind::EpochLockPoisoned(_),
+                                    ..
+                                }
+                            )
+                        ));
+                        assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                    } else {
+                        assert!(error.isolation_error().is_none());
+                        assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                    }
+                    assert_eq!(
+                        demux.dvr_snapshot(36).unwrap().state,
+                        super::super::dvr::DvrRuntimeState::Failed
+                    );
+                }
+            }
+        }
     }
 
     #[test]

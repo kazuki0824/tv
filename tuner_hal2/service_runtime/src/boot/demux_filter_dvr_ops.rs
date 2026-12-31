@@ -1200,6 +1200,171 @@ mod demux_frontend_source_diagnostic_tests {
     }
 
     #[test]
+    fn frontend_worker_terminal_keeps_actual_bound_demux_recovery_failure() {
+        use crate::diagnostics::DemuxTransactionDiagnosticRecord;
+        use crate::frontend_ops::{
+            FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
+        };
+        use crate::FrontendWorkerTerminationUseCase;
+        use maleicacid_tuner_hal2_demux::{
+            AvHandleReleaseDescriptor, AvSettings, FilterConfig, FilterConfigKind, FilterOpenType,
+            OpenFilterRequest,
+        };
+        use maleicacid_tuner_hal2_device::FrontendWorkerKind;
+
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for missing in [false, true] {
+                let (mut runtime, demux_id) = runtime_with_bound_frontend();
+                use maleicacid_tuner_hal2_common::{
+                    FrontendIsdbtPartialReceptionRequirement, FrontendTuneRequest,
+                };
+                let request = FrontendTuneRequest {
+                    system: FrontendSystem::IsdbT,
+                    frequency: 473_142_857,
+                    end_frequency: None,
+                    stream_id: None,
+                    stream_id_kind: None,
+                    bandwidth_hz: None,
+                    symbol_rate: None,
+                    isdbt_layer_settings: vec![],
+                    partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                };
+                let generation = match kind {
+                    FrontendWorkerKind::Tune => {
+                        crate::tests::commit_tune_for_test(&mut runtime, 1_000_000, request)
+                    }
+                    FrontendWorkerKind::Scan => {
+                        crate::tests::commit_single_candidate_auto_scan_for_test(
+                            &mut runtime,
+                            1_000_000,
+                            &request,
+                        )
+                    }
+                };
+                let filter = runtime.allocate_filter_runtime(demux_id.0).unwrap().id.0;
+                runtime
+                    .register_demux_filter_runtime(
+                        demux_id.0,
+                        filter,
+                        &OpenFilterRequest {
+                            open_type: FilterOpenType::TsAudio,
+                            buffer_size: 4096,
+                            callback_present: true,
+                        },
+                    )
+                    .unwrap();
+                runtime
+                    .configure_filter_runtime_request(
+                        filter,
+                        FilterConfig {
+                            open_type: FilterOpenType::TsAudio,
+                            tpid: 0x100,
+                            kind: FilterConfigKind::TsAv(AvSettings {
+                                is_passthrough: false,
+                                is_secure_memory: false,
+                            }),
+                        },
+                    )
+                    .unwrap();
+                runtime.start_filter_runtime(filter).unwrap();
+                let object = AidlObjectId(2201);
+                let object_generation = AidlObjectGeneration(10);
+                runtime
+                    .object_table_mut()
+                    .insert(RuntimeObjectEntry {
+                        last_reference_ended: false,
+                        object_kind: AidlObjectKind::Filter,
+                        object_id: object,
+                        generation: object_generation,
+                        ledger_id: LedgerId(i64::from(filter)),
+                        ledger_generation: LedgerGeneration(1),
+                        owner: RuntimeOwnerRelation::Demux {
+                            demux: AidlObjectId(2200),
+                            generation: AidlObjectGeneration(9),
+                        },
+                        lifecycle: RuntimeObjectLifecycle::Live,
+                    })
+                    .unwrap();
+                let packet = super::super::packet_with_payload(
+                    0x100,
+                    true,
+                    &super::super::callback_test_audio_pes(),
+                );
+                let (_, snapshots) =
+                    super::super::push_and_project(&mut runtime, demux_id.0, &packet);
+                let mut media = snapshots
+                    .into_iter()
+                    .filter(|snapshot| {
+                        matches!(snapshot.event(), crate::FilterEventDelivery::Media(_))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(media.len(), 4);
+                if missing {
+                    let crate::FilterEventDelivery::Media(event) = media[2].event() else {
+                        panic!("実AV配送票であること");
+                    };
+                    runtime
+                        .release_filter_av_handle_for_any_lifecycle(
+                            object,
+                            object_generation,
+                            AvHandleReleaseDescriptor::Empty,
+                            event.data_id.0,
+                        )
+                        .unwrap();
+                }
+                for snapshot in media.drain(..) {
+                    assert!(runtime.defer_filter_callback_snapshot(snapshot).unwrap());
+                }
+                let primary = HalError::cleanup_failed("test frontend", "backend worker failure");
+                let acceptance = FrontendWorkerTerminationUseCase::accept_worker_terminal(
+                    &mut runtime,
+                    FrontendWorkerTerminalEvent::new(
+                        1_000_000,
+                        generation,
+                        kind,
+                        crate::WorkerTerminalResult::RuntimeFailure(primary),
+                        true,
+                    ),
+                )
+                .unwrap();
+                assert_eq!(acceptance, FrontendWorkerTerminalEventAcceptance::Accepted);
+                let snapshot = runtime.registry.demux_runtime(demux_id).unwrap();
+                assert_eq!(snapshot.state(), DemuxRuntimeState::Quarantined);
+                assert_eq!(
+                    snapshot
+                        .av_flow_diagnostic_snapshot(filter)
+                        .unwrap()
+                        .active_event_local,
+                    0
+                );
+                let diagnostics = runtime.demux_transaction_diagnostics();
+                if missing {
+                    let [DemuxTransactionDiagnosticRecord::Quarantine {
+                        frontend_id,
+                        demux_id: found,
+                        operation_generation,
+                        runtime_error,
+                        ..
+                    }] = diagnostics.records()
+                    else {
+                        panic!("実隔離失敗を既存診断に一度だけ記録すること");
+                    };
+                    assert_eq!(
+                        (*frontend_id, *found, *operation_generation),
+                        (1_000_000, demux_id.0, generation)
+                    );
+                    assert_eq!(
+                        runtime_error,
+                        &DemuxRuntimeError::av_backing_failure(filter)
+                    );
+                } else {
+                    assert!(diagnostics.records().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn quarantined_demux_unbind_preserves_failure_context_and_public_error() {
         let (mut runtime, demux_id) = runtime_with_bound_frontend();
         let frontend_generation = runtime
@@ -1216,7 +1381,8 @@ mod demux_frontend_source_diagnostic_tests {
             .registry
             .demux_runtime_mut(demux_id)
             .unwrap()
-            .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new());
+            .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new())
+            .unwrap();
         let error = runtime
             .registry
             .demux_runtime_mut(demux_id)

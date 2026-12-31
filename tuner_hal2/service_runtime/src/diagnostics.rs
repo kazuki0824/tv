@@ -1632,6 +1632,7 @@ pub enum DemuxTransactionDiagnosticKind {
     FilterRuntimeOperation,
     DvrQueueCleanup,
     ChildUnregister,
+    Quarantine,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1830,6 +1831,13 @@ pub enum DemuxTransactionDiagnosticRecord {
         runtime_error: maleicacid_tuner_hal2_demux::DemuxRuntimeError,
         error: HalError,
     },
+    Quarantine {
+        diagnostic_id: DemuxTransactionDiagnosticId,
+        demux_id: i32,
+        frontend_id: i32,
+        operation_generation: u64,
+        runtime_error: maleicacid_tuner_hal2_demux::DemuxRuntimeError,
+    },
 }
 
 impl DemuxTransactionDiagnosticRecord {
@@ -1922,7 +1930,8 @@ impl DemuxTransactionDiagnosticRecord {
             | Self::DvrConfigure { diagnostic_id, .. }
             | Self::FilterRuntimeOperation { diagnostic_id, .. }
             | Self::DvrQueueCleanup { diagnostic_id, .. }
-            | Self::ChildUnregister { diagnostic_id, .. } => *diagnostic_id,
+            | Self::ChildUnregister { diagnostic_id, .. }
+            | Self::Quarantine { diagnostic_id, .. } => *diagnostic_id,
         }
     }
 
@@ -1936,6 +1945,7 @@ impl DemuxTransactionDiagnosticRecord {
             }
             Self::DvrQueueCleanup { .. } => DemuxTransactionDiagnosticKind::DvrQueueCleanup,
             Self::ChildUnregister { .. } => DemuxTransactionDiagnosticKind::ChildUnregister,
+            Self::Quarantine { .. } => DemuxTransactionDiagnosticKind::Quarantine,
         }
     }
 }

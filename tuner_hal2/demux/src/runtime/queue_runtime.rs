@@ -2349,9 +2349,19 @@ impl Drop for FilterDrainTxn {
                     data.state = GateState::Open;
                     self.inner.drained.notify_all();
                 } else {
-                    data.state = GateState::Closed;
-                    data.pending_events.clear();
-                    self.inner.record_cleanup_failure(2);
+                    // 同じ世代の終端closeで排出済みなら、Openへの復帰も追加の回収も不要。
+                    let already_settled = data.state == GateState::Closed
+                        && data.filter_delivery_generation == self.delivery_generation
+                        && data.parser_state_generation == self.parser_generation
+                        && data.admitted_producer_count == 0
+                        && data.pending_events.is_empty()
+                        && data.projected_callback_orders.is_empty()
+                        && self.inner.cleanup_failures.load(Ordering::Acquire) == 0;
+                    if !already_settled {
+                        data.state = GateState::Closed;
+                        data.pending_events.clear();
+                        self.inner.record_cleanup_failure(2);
+                    }
                 }
             }
             Err(_) => self.inner.record_cleanup_poison(2),
@@ -3134,6 +3144,24 @@ mod dvr_queue_cleanup_tests {
             }
         );
         assert!(!gate.inner.data.is_poisoned());
+    }
+
+    #[test]
+    fn clean_close_settles_same_generation_drain_without_false_cleanup_failure() {
+        for commit in [false, true] {
+            let gate = FilterProducerDrainGate::new(4).unwrap();
+            let drain = gate.begin_drain(FilterDrainBoundary::Flush).unwrap();
+            assert!(gate.close().unwrap().is_empty());
+            if commit {
+                assert!(drain.commit().is_err());
+            } else {
+                drop(drain);
+            }
+            // 終端closeは成功済みであり、Openへの復帰や偽の回収失敗は起きない。
+            assert!(gate.close().unwrap().is_empty());
+            assert!(gate.is_closed_and_drained().unwrap());
+            assert!(gate.begin_producer().is_err());
+        }
     }
 
     #[test]
