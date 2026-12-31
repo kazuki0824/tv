@@ -214,7 +214,7 @@ impl FrontendWorkerStopOutcome {
         }
     }
 
-    fn record_cleanup_authority_failure(&self, writer: Option<&FrontendDiagnosticWriter>) {
+    fn record_cleanup_authority_failure(&self, writer: Option<FrontendDiagnosticWriter>) {
         if let Self::Completed {
             frontend_id,
             kind,
@@ -226,7 +226,7 @@ impl FrontendWorkerStopOutcome {
         {
             if let Some(writer) = writer {
                 let destination = FrontendDiagnosticDestination {
-                    writer: writer.clone(),
+                    writer,
                     frontend_id: *frontend_id,
                     kind: *kind,
                     generation: *generation,
@@ -735,7 +735,7 @@ impl FrontendWorkerStopTicket {
                 };
                 let outcome =
                     cleanup_authority_failure(frontend_id, kind, generation, reason, failure);
-                outcome.record_cleanup_authority_failure(self.diagnostic_writer.as_ref());
+                outcome.record_cleanup_authority_failure(self.diagnostic_writer);
                 outcome
             }
         }
@@ -785,7 +785,7 @@ impl FrontendWorkerStopTicket {
                 Err(error) => {
                     let outcome =
                         cleanup_authority_failure(frontend_id, kind, generation, reason, error);
-                    outcome.record_cleanup_authority_failure(diagnostic_writer.as_ref());
+                    outcome.record_cleanup_authority_failure(diagnostic_writer);
                     FrontendWorkerStopPoll::Completed(outcome)
                 }
             },
@@ -2159,6 +2159,144 @@ mod tests {
         };
         assert_eq!(newer.complete(), FrontendWorkerStopOutcome::NotRunning);
         assert!(!registry.has_cleanup_obligations());
+    }
+
+    #[test]
+    fn pending_stop_polls_preserve_the_actual_cleanup_diagnostic_destination() {
+        use maleicacid_tuner_hal2_common::WorkerCleanupFailureKind;
+        use std::sync::atomic::AtomicUsize;
+
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for interrupted in [false, true] {
+                for immediate in [false, true] {
+                    for checks in [0, 1, 3] {
+                        for final_poll in [false, true] {
+                            let attempts = Arc::new(AtomicUsize::new(0));
+                            let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+                            let writer_attempts = Arc::clone(&attempts);
+                            let writer_records = Arc::clone(&recorded);
+                            let mut registry = FrontendWorkerRegistry::with_diagnostic_writer(
+                                move |frontend_id, worker_kind, generation, diagnostic| {
+                                    if interrupted
+                                        && writer_attempts.fetch_add(1, Ordering::Relaxed) == 0
+                                    {
+                                        // Join結果の記録処理中の実回収を中断する。
+                                        panic!("回収処理中断 (診断先の試験障害)");
+                                    }
+                                    writer_records.lock().unwrap().push((
+                                        frontend_id,
+                                        worker_kind,
+                                        generation,
+                                        diagnostic,
+                                    ));
+                                    Ok(())
+                                },
+                            );
+                            let (started_tx, started_rx) = mpsc::channel();
+                            let (release_tx, release_rx) = mpsc::channel();
+                            registry
+                                .start(7, kind, 12, move |_| {
+                                    started_tx.send(()).unwrap();
+                                    release_rx.recv().unwrap();
+                                    assert!(!interrupted, "実worker panic");
+                                    Ok(())
+                                })
+                                .unwrap();
+                            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            let mut ticket = registry.request_stop_for_join(
+                                7,
+                                kind,
+                                FrontendWorkerCancelReason::StopRequested,
+                            );
+                            let expected_writer = &registry.diagnostic_writer.as_ref().unwrap().0;
+                            for _ in 0..checks {
+                                assert!(Arc::ptr_eq(
+                                    &ticket.diagnostic_writer.as_ref().unwrap().0,
+                                    expected_writer,
+                                ));
+                                let poll = if immediate {
+                                    ticket.try_complete_immediate()
+                                } else {
+                                    ticket.try_complete()
+                                };
+                                let FrontendWorkerStopPoll::Pending(pending) = poll else {
+                                    panic!("worker解放前の回収は保留される");
+                                };
+                                ticket = pending;
+                                assert!(registry.has_cleanup_obligations());
+                                assert!(recorded.lock().unwrap().is_empty());
+                            }
+                            assert!(Arc::ptr_eq(
+                                &ticket.diagnostic_writer.as_ref().unwrap().0,
+                                expected_writer,
+                            ));
+                            release_tx.send(()).unwrap();
+                            let outcome = if final_poll {
+                                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                                loop {
+                                    match ticket.try_complete() {
+                                        FrontendWorkerStopPoll::Completed(outcome) => {
+                                            break outcome
+                                        }
+                                        FrontendWorkerStopPoll::Pending(pending) => {
+                                            assert!(std::time::Instant::now() < deadline);
+                                            assert!(Arc::ptr_eq(
+                                                &pending.diagnostic_writer.as_ref().unwrap().0,
+                                                expected_writer,
+                                            ));
+                                            ticket = pending;
+                                            std::thread::yield_now();
+                                        }
+                                    }
+                                }
+                            } else {
+                                ticket.complete()
+                            };
+
+                            if interrupted {
+                                let error = HalError::WorkerCleanupFailed {
+                                    kind: WorkerCleanupFailureKind::Interrupted,
+                                };
+                                assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
+                                    frontend_id: 7, kind: returned_kind, generation: 12,
+                                    exit: WorkerExit::PanicOrJoinFailure,
+                                    result: Err(ref primary), cleanup_result: Err(ref cleanup),
+                                } if returned_kind == kind && primary == &error && cleanup == &error));
+                                assert!(registry.has_cleanup_obligations());
+                                assert!(matches!(
+                                    registry
+                                        .request_stop_for_join(
+                                            7,
+                                            kind,
+                                            FrontendWorkerCancelReason::FrontendClosing
+                                        )
+                                        .complete(),
+                                    FrontendWorkerStopOutcome::StopRequestFailed {
+                                        error: HalError::WorkerCleanupFailed {
+                                            kind: WorkerCleanupFailureKind::Quarantined
+                                        },
+                                        ..
+                                    }
+                                ));
+                                assert_eq!(attempts.load(Ordering::Relaxed), 2);
+                                assert!(matches!(
+                                    recorded.lock().unwrap().as_slice(),
+                                    [(7, actual_kind, 12, FrontendWorkerDiagnostic::PanicOrJoinFailure)]
+                                    if *actual_kind == kind
+                                ));
+                            } else {
+                                assert!(matches!(outcome, FrontendWorkerStopOutcome::Completed {
+                                    frontend_id: 7, kind: returned_kind, generation: 12,
+                                    result: Ok(()), cleanup_result: Ok(()), ..
+                                } if returned_kind == kind));
+                                assert!(!registry.has_cleanup_obligations());
+                                assert!(recorded.lock().unwrap().is_empty());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

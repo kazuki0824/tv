@@ -31,6 +31,8 @@ use maleicacid_tuner_hal2_common::{
 };
 #[cfg(test)]
 use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
+#[cfg(test)]
+use maleicacid_tuner_hal2_device::FrontendRuntimeSnapshot;
 use maleicacid_tuner_hal2_device::{
     FrontendBackendSession, FrontendBackendSubmitFailure, FrontendBackendTunePlan,
     FrontendLivePumpJoinOutcome, FrontendLivePumpOwner, FrontendLivePumpPrepareFailure,
@@ -42,8 +44,6 @@ use maleicacid_tuner_hal2_device::{
     FrontendWorkerStopOutcome, FrontendWorkerStopPoll, FrontendWorkerStopTicket,
     FrontendWorkerTerminal, PreparedFrontendLivePump,
 };
-#[cfg(test)]
-use maleicacid_tuner_hal2_device::{FrontendRuntimeSnapshot, FrontendWorkerRegistry};
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3430,7 +3430,7 @@ mod prepared_progress_registration_failure_tests {
     fn missing_sink_is_operation_failure_without_pump_owner() {
         let dropped = Arc::new(AtomicBool::new(false));
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        let mut workers = FrontendWorkerRegistry::default();
+        let mut workers = frontend_worker_registry_with_diagnostics(Default::default());
         let (tx, rx) = mpsc::channel();
         let observed = Arc::clone(&dropped);
         start_registry_worker_fixture(
@@ -3498,7 +3498,7 @@ mod prepared_progress_registration_failure_tests {
     fn failed_registration_joins_prepared_worker_without_starting_capture() {
         let dropped = Arc::new(AtomicBool::new(false));
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        let mut workers = FrontendWorkerRegistry::default();
+        let mut workers = frontend_worker_registry_with_diagnostics(Default::default());
         let (tx, rx) = mpsc::channel();
         let observed = Arc::clone(&dropped);
         let runtime_for_worker = Arc::clone(&runtime);
@@ -3705,7 +3705,7 @@ mod px4_stop_before_join_tests {
                     .set_demux_frontend_data_source(demux.id.0, frontend_id)
                     .unwrap();
             }
-            let mut workers = FrontendWorkerRegistry::default();
+            let mut workers = frontend_worker_registry_with_diagnostics(Default::default());
             // STOP成功の場合は次世代も同じ本番worker入口で開始し、回収する。
             for _ in 0..if stop_fails { 1 } else { 2 } {
                 let generation = {
@@ -10660,7 +10660,7 @@ mod scan_contract_tests {
         let (resume_tx, resume_rx) = mpsc::channel();
         let (outcome_tx, outcome_rx) = mpsc::channel();
         let runtime_for_worker = Arc::clone(&runtime);
-        let mut worker_registry = FrontendWorkerRegistry::default();
+        let mut worker_registry = frontend_worker_registry_with_diagnostics(Default::default());
         start_registry_worker_fixture(
             &mut worker_registry,
             frontend_id,
@@ -10814,7 +10814,7 @@ mod scan_contract_tests {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let runtime_for_worker = Arc::clone(&runtime);
-        let mut worker_registry = FrontendWorkerRegistry::default();
+        let mut worker_registry = frontend_worker_registry_with_diagnostics(Default::default());
         start_registry_worker_fixture(
             &mut worker_registry,
             frontend_id,
@@ -10937,7 +10937,7 @@ mod scan_contract_tests {
         let (resume_tx, resume_rx) = mpsc::channel();
         let runtime_for_worker = Arc::clone(&runtime);
         let (result_tx, result_rx) = mpsc::channel();
-        let mut worker_registry = FrontendWorkerRegistry::default();
+        let mut worker_registry = frontend_worker_registry_with_diagnostics(Default::default());
         start_registry_worker_fixture(
             &mut worker_registry,
             frontend_id,
@@ -11580,9 +11580,7 @@ mod scan_contract_tests {
 
     #[test]
     fn replacement_wait_accepts_a_delayed_normal_worker_stop() {
-        use maleicacid_tuner_hal2_device::FrontendWorkerRegistry;
-
-        let mut registry = FrontendWorkerRegistry::default();
+        let mut registry = frontend_worker_registry_with_diagnostics(Default::default());
         let (started_tx, started_rx) = mpsc::channel();
         start_registry_worker_fixture(&mut registry, 41, FrontendWorkerKind::Tune, 3, move |ctx| {
             started_tx.send(()).unwrap();
@@ -11617,9 +11615,7 @@ mod scan_contract_tests {
 
     #[test]
     fn replacement_wait_timeout_preserves_the_stop_ticket_for_later_completion() {
-        use maleicacid_tuner_hal2_device::FrontendWorkerRegistry;
-
-        let mut registry = FrontendWorkerRegistry::default();
+        let mut registry = frontend_worker_registry_with_diagnostics(Default::default());
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         start_registry_worker_fixture(
@@ -12378,12 +12374,12 @@ mod scan_contract_tests {
         }
     }
 
-    #[cfg(feature = "test-px4-session")]
     #[test]
     fn normal_scan_end_fixed_power_failure_is_not_an_operation_failure() {
+        #[cfg(feature = "test-px4-session")]
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::retain_reader_after_session_close;
         use crate::lnb_ops::wp_r11_lnb_apply_tests::{
             frontend_power_profile_runtime, power_profile_pair_runtime_on_device,
-            retain_reader_after_session_close,
         };
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
@@ -12396,6 +12392,7 @@ mod scan_contract_tests {
                 (false, false, false),
                 (false, true, false),
                 (true, false, false),
+                #[cfg(feature = "test-px4-session")]
                 (false, false, true),
             ] {
                 if peer_reader && profile != LnbRegistryProfile::Px4Device15VOnly {
@@ -12426,6 +12423,7 @@ mod scan_contract_tests {
                             lnb_id,
                             public_voltage.then_some(lnb_id),
                         );
+                        #[cfg(feature = "test-px4-session")]
                         let _reader =
                             peer_reader.then(|| retain_reader_after_session_close(&service, 2));
                         let generation = crate::tests::commit_single_candidate_auto_scan_for_test(
@@ -14673,7 +14671,7 @@ mod scan_contract_tests {
     #[test]
     fn replacement_failure_records_delayed_backend_submit_terminal() {
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
-        use maleicacid_tuner_hal2_device::{BackendTuneStep, FrontendWorkerRegistry};
+        use maleicacid_tuner_hal2_device::BackendTuneStep;
 
         let frontend_id = 1_000_015;
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
@@ -14727,7 +14725,7 @@ mod scan_contract_tests {
 
         // Tuneの型付き終端を注入し、Scan側だけを有界期限の後まで保持する。
         // 試験自身は受理/診断を呼ばず、製品のtransferが投入する実Reaper jobへ渡す。
-        let mut registry = FrontendWorkerRegistry::default();
+        let mut registry = frontend_worker_registry_with_diagnostics(Default::default());
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         start_registry_worker_fixture(
@@ -15361,9 +15359,7 @@ mod scan_contract_tests {
 
     #[test]
     fn frontend_reaper_deadline_returns_without_abandoning_worker_cleanup() {
-        use maleicacid_tuner_hal2_device::FrontendWorkerRegistry;
-
-        let mut registry = FrontendWorkerRegistry::default();
+        let mut registry = frontend_worker_registry_with_diagnostics(Default::default());
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         start_registry_worker_fixture(

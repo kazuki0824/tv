@@ -8,10 +8,11 @@ publish = false
 name = "maleicacid_tuner_hal2_service_runtime"
 path = "../../service_runtime/src/lib.rs"
 
-# ホストの回帰試験だけを有効化し、機器mockは既存dev-dependencyに限定する。
+# ホスト専用機器試験の機能は利用側とdevice依存で同時に有効化する。
+# --no-default-featuresでは依存先の機器試験機能も無効化して通常のRust試験構成に合わせる。
 [features]
 default = ["test-px4-session"]
-test-px4-session = []
+test-px4-session = ["maleicacid_tuner_hal2_device/test-px4-session"]
 aidl-service-test-support = []
 
 # 独立packet-path試験だけで有効化するcfg名を共有ソースの検査で認識する。
@@ -28,6 +29,3 @@ maleicacid_tuner_hal2_domain_request = { package = "maleicacid-tuner-hal2-domain
 maleicacid_tuner_hal2_lnb = { package = "maleicacid-tuner-hal2-lnb-host-ci", path = "../lnb" }
 maleicacid_tuner_hal2_resource_ledger = { package = "maleicacid-tuner-hal2-resource-ledger-host-ci", path = "../resource_ledger" }
 static_assertions = "=1.1.0"
-
-[dev-dependencies]
-maleicacid_tuner_hal2_device = { package = "maleicacid-tuner-hal2-device-host-ci", path = "../device", features = ["test-px4-session"] }

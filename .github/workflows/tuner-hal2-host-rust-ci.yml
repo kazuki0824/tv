@@ -110,7 +110,9 @@ jobs:
       - name: Type-check production service_runtime with AOSP warning policy
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo check -p maleicacid-tuner-hal2-service-runtime-host-ci --lib --locked
+        run: cargo check -p maleicacid-tuner-hal2-service-runtime-host-ci --lib --locked --no-default-features
+      - name: ホスト専用機能を無効化したservice_runtime試験の型検査
+        run: cargo check -p maleicacid-tuner-hal2-service-runtime-host-ci --tests --locked --no-default-features
 
   unit-tests:
     name: Unit tests (${{ matrix.package }})
