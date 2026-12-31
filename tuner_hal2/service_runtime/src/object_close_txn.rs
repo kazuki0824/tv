@@ -90,7 +90,6 @@ impl ObjectCleanupExecutionFence {
 #[derive(Debug, Eq, PartialEq)]
 pub struct ObjectDomainCleanupCommand {
     fence: ObjectCleanupExecutionFence,
-    object_kind: AidlObjectKind,
     cleanup_kind: ObjectDomainCleanupKind,
 }
 
@@ -99,57 +98,58 @@ static_assertions::assert_not_impl_any!(ObjectDomainCleanupCommand: Clone, Copy)
 
 impl ObjectDomainCleanupCommand {
     fn for_root(fence: ObjectCleanupExecutionFence, object_kind: AidlObjectKind) -> Option<Self> {
-        let cleanup_kind = if fence.is_close_attempt() {
-            ObjectDomainCleanupKind::close_for_object_kind(object_kind)
-        } else {
-            ObjectDomainCleanupKind::drop_leak_for_object_kind(object_kind)
-        }?;
-        Some(Self {
-            fence,
-            object_kind,
-            cleanup_kind,
-        })
+        let cleanup_kind =
+            ObjectDomainCleanupKind::for_object_kind(object_kind, fence.is_close_attempt())?;
+        Some(Self { fence, cleanup_kind })
     }
 
     #[cfg(test)]
     fn new(
         table: &crate::object_table::RuntimeObjectTable,
-        object_kind: AidlObjectKind,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
         cleanup_kind: ObjectDomainCleanupKind,
     ) -> Self {
         Self {
             fence: ObjectCleanupExecutionFence::new(table, object_id, generation, None),
-            object_kind,
             cleanup_kind,
         }
     }
 
-    pub(crate) fn is_current(&self, table: &crate::object_table::RuntimeObjectTable) -> bool {
+    // 同じtableの読取りborrowの中で権限と対象を照合し、照合済みentryを返す。
+    pub(crate) fn current_entry<'a>(
+        &self,
+        table: &'a crate::object_table::RuntimeObjectTable,
+    ) -> Option<&'a RuntimeObjectEntry> {
         let close_kind = matches!(
             self.cleanup_kind,
             ObjectDomainCleanupKind::Frontend | ObjectDomainCleanupKind::Lnb
         );
-        self.fence.is_close_attempt() == close_kind
-            && self.fence.is_current(table)
-            && table.entry(self.object_id()).is_some_and(|entry| {
-                entry.generation == self.generation()
-                    && entry.object_kind == self.object_kind
-                    && if close_kind {
-                        matches!(
-                            entry.lifecycle,
-                            crate::RuntimeObjectLifecycle::Closing { .. }
-                                | crate::RuntimeObjectLifecycle::CleanupPending { .. }
-                        )
-                    } else {
-                        entry.lifecycle == crate::RuntimeObjectLifecycle::Quarantined
-                    }
-            })
+        if self.fence.is_close_attempt() != close_kind || !self.fence.is_current(table) {
+            return None;
+        }
+        table.entry(self.object_id()).filter(|entry| {
+            entry.generation == self.generation()
+                && entry.object_kind == self.object_kind()
+                && if close_kind {
+                    matches!(
+                        entry.lifecycle,
+                        crate::RuntimeObjectLifecycle::Closing { .. }
+                            | crate::RuntimeObjectLifecycle::CleanupPending { .. }
+                    )
+                } else {
+                    entry.lifecycle == crate::RuntimeObjectLifecycle::Quarantined
+                }
+        })
+    }
+
+    #[cfg(test)]
+    fn is_current(&self, table: &crate::object_table::RuntimeObjectTable) -> bool {
+        self.current_entry(table).is_some()
     }
 
     pub fn object_kind(&self) -> AidlObjectKind {
-        self.object_kind
+        self.cleanup_kind.object_kind()
     }
 
     pub fn object_id(&self) -> AidlObjectId {
@@ -168,7 +168,6 @@ impl ObjectDomainCleanupCommand {
     where
         E: ObjectDomainCleanupExecutor,
     {
-        let object_kind = self.object_kind;
         let object_id = self.object_id();
         let generation = self.generation();
         let cleanup_kind = self.cleanup_kind;
@@ -181,13 +180,7 @@ impl ObjectDomainCleanupCommand {
                 executor.execute_lnb_drop_leak_record(self)
             }
         };
-        ObjectDomainCleanupOutcome::completed(
-            object_kind,
-            object_id,
-            generation,
-            cleanup_kind,
-            result,
-        )
+        ObjectDomainCleanupOutcome::completed(object_id, generation, cleanup_kind, result)
     }
 }
 
@@ -5877,10 +5870,9 @@ mod frontend_root_reopen_tests {
                 .root_open_txn()
                 .open_frontend_root_object_for_id(frontend_id, open_method())
                 .unwrap();
-            let rejects = |runtime: &TunerServiceRuntime, kind, generation, cleanup_kind| {
+            let rejects = |runtime: &TunerServiceRuntime, generation, cleanup_kind| {
                 let command = ObjectDomainCleanupCommand::new(
                     runtime.object_table(),
-                    kind,
                     first.object_id(),
                     generation,
                     cleanup_kind,
@@ -5894,7 +5886,6 @@ mod frontend_root_reopen_tests {
             };
             rejects(
                 &guard,
-                AidlObjectKind::Frontend,
                 first.generation(),
                 ObjectDomainCleanupKind::FrontendQuarantine,
             );
@@ -5907,28 +5898,37 @@ mod frontend_root_reopen_tests {
             .expect_prepared();
             rejects(
                 &guard,
-                AidlObjectKind::Frontend,
                 first.generation(),
                 ObjectDomainCleanupKind::Frontend,
             );
             rejects(
                 &guard,
-                AidlObjectKind::Frontend,
                 AidlObjectGeneration(first.generation().0 + 1),
                 ObjectDomainCleanupKind::FrontendQuarantine,
             );
             rejects(
                 &guard,
-                AidlObjectKind::Lnb,
                 first.generation(),
-                ObjectDomainCleanupKind::FrontendQuarantine,
+                ObjectDomainCleanupKind::LnbDropLeakRecord,
             );
-            assert!(
-                crate::object_lifecycle::aidl_object_entry_for_close_cleanup(
-                    &guard,
+            // 隔離中の対象は通常close用の位相を持つ指示でも取得できない。
+            let close_command = ObjectDomainCleanupCommand::for_root(
+                ObjectCleanupExecutionFence::new(
+                    guard.object_table(),
                     first.object_id(),
                     first.generation(),
-                    AidlObjectKind::Frontend,
+                    Some(CloseCleanupAttemptKey {
+                        obligation_id: 1,
+                        attempt_id: 1,
+                    }),
+                ),
+                AidlObjectKind::Frontend,
+            )
+            .unwrap();
+            assert!(
+                crate::object_lifecycle::aidl_frontend_public_runtime_id_for_domain_cleanup(
+                    &guard,
+                    &close_command,
                 )
                 .is_err()
             );
@@ -5951,7 +5951,6 @@ mod frontend_root_reopen_tests {
         assert!(!report.finish(&mut guard).unwrap());
         let completed_command = ObjectDomainCleanupCommand::new(
             guard.object_table(),
-            AidlObjectKind::Frontend,
             first.object_id(),
             first.generation(),
             ObjectDomainCleanupKind::FrontendQuarantine,
@@ -5995,7 +5994,6 @@ mod frontend_root_reopen_tests {
         let command = |table: &crate::object_table::RuntimeObjectTable, generation, kind| {
             ObjectDomainCleanupCommand::new(
                 table,
-                AidlObjectKind::Lnb,
                 object.object_id(),
                 generation,
                 kind,
@@ -8039,7 +8037,6 @@ mod frontend_root_reopen_tests {
         );
         let command = ObjectDomainCleanupCommand::new(
             runtime.object_table(),
-            AidlObjectKind::Frontend,
             first.object_id(),
             first.generation(),
             crate::ObjectDomainCleanupKind::FrontendQuarantine,

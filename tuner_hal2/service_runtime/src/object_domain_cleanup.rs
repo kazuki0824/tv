@@ -14,27 +14,27 @@ pub enum ObjectDomainCleanupKind {
 }
 
 impl ObjectDomainCleanupKind {
-    pub(crate) fn close_for_object_kind(object_kind: AidlObjectKind) -> Option<Self> {
-        match object_kind {
-            AidlObjectKind::Frontend => Some(Self::Frontend),
-            AidlObjectKind::Lnb => Some(Self::Lnb),
-            AidlObjectKind::Tuner
-            | AidlObjectKind::Demux
-            | AidlObjectKind::Filter
-            | AidlObjectKind::Dvr
-            | AidlObjectKind::Descrambler => None,
+    pub(crate) fn for_object_kind(object_kind: AidlObjectKind, close_attempt: bool) -> Option<Self> {
+        match (object_kind, close_attempt) {
+            (AidlObjectKind::Frontend, true) => Some(Self::Frontend),
+            (AidlObjectKind::Frontend, false) => Some(Self::FrontendQuarantine),
+            (AidlObjectKind::Lnb, true) => Some(Self::Lnb),
+            (AidlObjectKind::Lnb, false) => Some(Self::LnbDropLeakRecord),
+            (
+                AidlObjectKind::Tuner
+                | AidlObjectKind::Demux
+                | AidlObjectKind::Filter
+                | AidlObjectKind::Dvr
+                | AidlObjectKind::Descrambler,
+                _,
+            ) => None,
         }
     }
 
-    pub(crate) fn drop_leak_for_object_kind(object_kind: AidlObjectKind) -> Option<Self> {
-        match object_kind {
-            AidlObjectKind::Frontend => Some(Self::FrontendQuarantine),
-            AidlObjectKind::Lnb => Some(Self::LnbDropLeakRecord),
-            AidlObjectKind::Tuner
-            | AidlObjectKind::Demux
-            | AidlObjectKind::Filter
-            | AidlObjectKind::Dvr
-            | AidlObjectKind::Descrambler => None,
+    pub(crate) fn object_kind(self) -> AidlObjectKind {
+        match self {
+            Self::Frontend | Self::FrontendQuarantine => AidlObjectKind::Frontend,
+            Self::Lnb | Self::LnbDropLeakRecord => AidlObjectKind::Lnb,
         }
     }
 }
@@ -59,7 +59,6 @@ impl Eq for ObjectDomainCleanupIdentity {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObjectDomainCleanupOutcome {
-    object_kind: AidlObjectKind,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     cleanup_kind: ObjectDomainCleanupKind,
@@ -68,14 +67,12 @@ pub struct ObjectDomainCleanupOutcome {
 
 impl ObjectDomainCleanupOutcome {
     pub(crate) fn completed(
-        object_kind: AidlObjectKind,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
         cleanup_kind: ObjectDomainCleanupKind,
         result: Result<(), HalError>,
     ) -> Self {
         Self {
-            object_kind,
             object_id,
             generation,
             cleanup_kind,
@@ -84,7 +81,7 @@ impl ObjectDomainCleanupOutcome {
     }
 
     pub fn object_kind(&self) -> AidlObjectKind {
-        self.object_kind
+        self.cleanup_kind.object_kind()
     }
 
     pub fn object_id(&self) -> AidlObjectId {

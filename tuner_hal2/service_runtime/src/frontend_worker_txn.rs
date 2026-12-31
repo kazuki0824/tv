@@ -973,17 +973,10 @@ fn frontend_replacement_failure_job(
             // 公開開始要求は既に失敗済みでも、旧workerの物理回収成功後は
             // fenceした世代の固定給電だけを解放する。新しい操作・公開電圧は既存判定が保護する。
             let terminal_acceptance = terminal_acceptance.and_then(|()| {
-                if outcomes.iter().all(|(_, outcome)| {
-                    matches!(
-                        outcome,
-                        FrontendWorkerStopOutcome::NotRunning
-                            | FrontendWorkerStopOutcome::Completed {
-                                cleanup_result: Ok(()),
-                                ..
-                            }
-                            | FrontendWorkerStopOutcome::BackendSubmitFailed { .. }
-                    ) && frontend_worker_stop_failure(outcome).is_none()
-                }) {
+                if outcomes
+                    .iter()
+                    .all(|(_, outcome)| frontend_worker_stop_failure(outcome).is_none())
+                {
                     FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                         runtime,
                         crate::registry::FrontendRuntimeId(target.frontend_id()),

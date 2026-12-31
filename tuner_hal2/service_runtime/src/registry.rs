@@ -1444,7 +1444,7 @@ impl RuntimeRegistry {
         {
             return None;
         }
-        match action {
+        let (continuation, attempted) = match action {
             FixedPowerReleaseAction::AdvanceContinuation {
                 previous_generation,
             } => {
@@ -1471,14 +1471,7 @@ impl RuntimeRegistry {
                 {
                     return None;
                 }
-                let proof = FixedPowerReleaseEvidence {
-                    lease,
-                    generation,
-                    continuation: true,
-                    attempted: false,
-                };
-                state.evidence = Some(proof.clone());
-                Some(proof)
+                (true, false)
             }
             FixedPowerReleaseAction::Claim(proof) => {
                 if begin_pending
@@ -1490,20 +1483,13 @@ impl RuntimeRegistry {
                 }
                 let current = state.evidence.as_mut()?;
                 current.attempted = true;
-                Some(current.clone())
+                return Some(current.clone());
             }
             FixedPowerReleaseAction::AttemptRecovery => {
                 if begin_pending {
                     return None;
                 }
-                let proof = FixedPowerReleaseEvidence {
-                    lease,
-                    generation,
-                    continuation: false,
-                    attempted: true,
-                };
-                state.evidence = Some(proof.clone());
-                Some(proof)
+                (false, true)
             }
             note @ (FixedPowerReleaseAction::Terminal | FixedPowerReleaseAction::DeferRecovery) => {
                 if matches!(note, FixedPowerReleaseAction::Terminal)
@@ -1518,16 +1504,17 @@ impl RuntimeRegistry {
                         return (!current.attempted).then(|| current.clone());
                     }
                 }
-                let proof = FixedPowerReleaseEvidence {
-                    lease,
-                    generation,
-                    continuation: false,
-                    attempted: false,
-                };
-                state.evidence = Some(proof.clone());
-                Some(proof)
+                (false, false)
             }
-        }
+        };
+        let proof = FixedPowerReleaseEvidence {
+            lease,
+            generation,
+            continuation,
+            attempted,
+        };
+        state.evidence = Some(proof.clone());
+        Some(proof)
     }
 
     pub(crate) fn release_frontend_fixed_power_lease(

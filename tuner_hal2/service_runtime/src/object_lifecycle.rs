@@ -254,48 +254,18 @@ pub fn aidl_object_cleanup_is_terminal(
     ))
 }
 
-fn aidl_object_entry_for_cleanup(
+// 同じ読取りborrow内で回収指示と対象entryを一度照合する。
+fn domain_cleanup_public_runtime_id(
     runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    expected_kind: AidlObjectKind,
-) -> Result<&RuntimeObjectEntry, HalError> {
-    let entry = runtime.object_table().entry(object_id).ok_or_else(|| {
-        HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "AIDL object is missing",
-        )
-    })?;
-    if entry.generation != generation {
-        return Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "AIDL object generation mismatch",
-        ));
-    }
-    if entry.object_kind != expected_kind {
-        return Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "AIDL object kind mismatch",
-        ));
-    }
-    Ok(entry)
-}
-
-pub fn aidl_object_entry_for_close_cleanup(
-    runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    expected_kind: AidlObjectKind,
-) -> Result<RuntimeObjectEntry, HalError> {
-    let entry = aidl_object_entry_for_cleanup(runtime, object_id, generation, expected_kind)?;
-    match entry.lifecycle {
-        RuntimeObjectLifecycle::Live
-        | RuntimeObjectLifecycle::Closing { .. }
-        | RuntimeObjectLifecycle::CleanupPending { .. } => Ok(entry.clone()),
-        RuntimeObjectLifecycle::Prepared
-        | RuntimeObjectLifecycle::Closed
-        | RuntimeObjectLifecycle::Quarantined => Err(invalid_close_lifecycle(entry.lifecycle)),
-    }
+    command: &crate::ObjectDomainCleanupCommand,
+    expected_kind: bool,
+    mismatch: &'static str,
+) -> Result<i32, HalError> {
+    let entry = command
+        .current_entry(runtime.object_table())
+        .filter(|_| expected_kind)
+        .ok_or_else(|| HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, mismatch))?;
+    cleanup_public_runtime_id(entry)
 }
 
 /// 隔離commandは既存の後片付け所有者だけが発行する。
@@ -303,61 +273,23 @@ pub(crate) fn aidl_frontend_public_runtime_id_for_domain_cleanup(
     runtime: &TunerServiceRuntime,
     command: &crate::ObjectDomainCleanupCommand,
 ) -> Result<i32, HalError> {
-    use crate::ObjectDomainCleanupKind;
-    if !command.is_current(runtime.object_table())
-        || command.object_kind() != AidlObjectKind::Frontend
-    {
-        return Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "frontend domain cleanup kind mismatch",
-        ));
-    }
-    let object_id = command.object_id();
-    let generation = command.generation();
-    match command.cleanup_kind() {
-        ObjectDomainCleanupKind::Frontend => aidl_public_runtime_id_for_close_cleanup(
-            runtime,
-            object_id,
-            generation,
-            AidlObjectKind::Frontend,
-        ),
-        ObjectDomainCleanupKind::FrontendQuarantine => {
-            let entry = aidl_object_entry_for_cleanup(
-                runtime,
-                object_id,
-                generation,
-                AidlObjectKind::Frontend,
-            )?;
-            if entry.lifecycle != RuntimeObjectLifecycle::Quarantined {
-                return Err(invalid_close_lifecycle(entry.lifecycle));
-            }
-            cleanup_public_runtime_id(entry)
-        }
-        _ => Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "frontend domain cleanup command mismatch",
-        )),
-    }
+    domain_cleanup_public_runtime_id(
+        runtime,
+        command,
+        command.object_kind() == AidlObjectKind::Frontend,
+        "frontend domain cleanup kind mismatch",
+    )
 }
 
 pub(crate) fn aidl_lnb_public_runtime_id_for_close_command(
     runtime: &TunerServiceRuntime,
     command: &crate::ObjectDomainCleanupCommand,
 ) -> Result<i32, HalError> {
-    if !command.is_current(runtime.object_table())
-        || command.object_kind() != AidlObjectKind::Lnb
-        || command.cleanup_kind() != crate::ObjectDomainCleanupKind::Lnb
-    {
-        return Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "LNB close domain cleanup command mismatch",
-        ));
-    }
-    aidl_public_runtime_id_for_close_cleanup(
+    domain_cleanup_public_runtime_id(
         runtime,
-        command.object_id(),
-        command.generation(),
-        AidlObjectKind::Lnb,
+        command,
+        command.cleanup_kind() == crate::ObjectDomainCleanupKind::Lnb,
+        "LNB close domain cleanup command mismatch",
     )
 }
 
@@ -365,32 +297,12 @@ pub(crate) fn aidl_lnb_public_runtime_id_for_drop_leak(
     runtime: &TunerServiceRuntime,
     command: &crate::ObjectDomainCleanupCommand,
 ) -> Result<i32, HalError> {
-    if !command.is_current(runtime.object_table())
-        || command.object_kind() != AidlObjectKind::Lnb
-        || command.cleanup_kind() != crate::ObjectDomainCleanupKind::LnbDropLeakRecord
-    {
-        return Err(HalError::invalid_state(
-            HalInvalidStateKind::InvalidLifecycle,
-            "LNB drop-leak domain cleanup command mismatch",
-        ));
-    }
-    let object_id = command.object_id();
-    let generation = command.generation();
-    let entry = aidl_object_entry_for_cleanup(runtime, object_id, generation, AidlObjectKind::Lnb)?;
-    if entry.lifecycle != RuntimeObjectLifecycle::Quarantined {
-        return Err(invalid_close_lifecycle(entry.lifecycle));
-    }
-    cleanup_public_runtime_id(entry)
-}
-
-pub fn aidl_public_runtime_id_for_close_cleanup(
-    runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    expected_kind: AidlObjectKind,
-) -> Result<i32, HalError> {
-    let entry = aidl_object_entry_for_close_cleanup(runtime, object_id, generation, expected_kind)?;
-    cleanup_public_runtime_id(&entry)
+    domain_cleanup_public_runtime_id(
+        runtime,
+        command,
+        command.cleanup_kind() == crate::ObjectDomainCleanupKind::LnbDropLeakRecord,
+        "LNB drop-leak domain cleanup command mismatch",
+    )
 }
 
 fn cleanup_public_runtime_id(entry: &RuntimeObjectEntry) -> Result<i32, HalError> {

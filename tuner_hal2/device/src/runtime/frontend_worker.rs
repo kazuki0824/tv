@@ -214,28 +214,6 @@ impl FrontendWorkerStopOutcome {
         }
     }
 
-    fn record_cleanup_authority_failure(&self, writer: Option<FrontendDiagnosticWriter>) {
-        if let Self::Completed {
-            frontend_id,
-            kind,
-            generation,
-            result,
-            exit,
-            ..
-        } = self
-        {
-            if let Some(writer) = writer {
-                let destination = FrontendDiagnosticDestination {
-                    writer,
-                    frontend_id: *frontend_id,
-                    kind: *kind,
-                    generation: *generation,
-                };
-                destination.record_operation(result, *exit);
-            }
-        }
-    }
-
     fn backend_submit_completion(
         frontend_id: i32,
         kind: FrontendWorkerKind,
@@ -455,6 +433,7 @@ fn cleanup_authority_failure(
     generation: u64,
     reason: FrontendWorkerCancelReason,
     error: HalError,
+    diagnostic_writer: Option<FrontendDiagnosticWriter>,
 ) -> FrontendWorkerStopOutcome {
     // 権限の拒否は実worker終端ではなく、停止要求結果に残す。
     if matches!(
@@ -481,12 +460,22 @@ fn cleanup_authority_failure(
     } else {
         WorkerExit::RuntimeFailure(WorkerFailureDomain::Signal.runtime_failure_kind())
     };
+    let result = Err(error.clone());
+    if let Some(writer) = diagnostic_writer {
+        FrontendDiagnosticDestination {
+            writer,
+            frontend_id,
+            kind,
+            generation,
+        }
+        .record_operation(&result, exit);
+    }
     FrontendWorkerStopOutcome::Completed {
         frontend_id,
         kind,
         generation,
         exit,
-        result: Err(error.clone()),
+        result,
         cleanup_result: Err(error),
     }
 }
@@ -665,10 +654,14 @@ impl FrontendWorkerStopTicket {
                     ),
                     Err(error) => error,
                 };
-                let outcome =
-                    cleanup_authority_failure(frontend_id, kind, generation, reason, failure);
-                outcome.record_cleanup_authority_failure(self.diagnostic_writer);
-                outcome
+                cleanup_authority_failure(
+                    frontend_id,
+                    kind,
+                    generation,
+                    reason,
+                    failure,
+                    self.diagnostic_writer,
+                )
             }
         }
     }
@@ -714,12 +707,14 @@ impl FrontendWorkerStopTicket {
                         authority,
                     },
                 }),
-                Err(error) => {
-                    let outcome =
-                        cleanup_authority_failure(frontend_id, kind, generation, reason, error);
-                    outcome.record_cleanup_authority_failure(diagnostic_writer);
-                    FrontendWorkerStopPoll::Completed(outcome)
-                }
+                Err(error) => FrontendWorkerStopPoll::Completed(cleanup_authority_failure(
+                    frontend_id,
+                    kind,
+                    generation,
+                    reason,
+                    error,
+                    diagnostic_writer,
+                )),
             },
         }
     }

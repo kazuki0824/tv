@@ -12,8 +12,8 @@ use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::registry::{FrontendRuntimeId, LnbRuntimeId, SatellitePowerTopology};
 use crate::worker_runtime::WorkerTerminalResult;
 use maleicacid_tuner_hal2_common::{
-    compose_primary_cleanup_failure, FrontendScanMode, FrontendScanRequest, FrontendTuneRequest,
-    HalError, HalInternalKind,
+    compose_primary_cleanup_failure, fail_after_cleanup, FrontendScanMode, FrontendScanRequest,
+    FrontendTuneRequest, HalError, HalInternalKind,
 };
 use maleicacid_tuner_hal2_control_core::WorkerExit;
 use maleicacid_tuner_hal2_device::{
@@ -1100,11 +1100,7 @@ impl FrontendTuneScanTxn {
                         }
                     }
                     FixedPowerRelease::BeginFailure { lease, .. } => {
-                        if guard
-                            .registry()
-                            .fixed_power_lease_identity(frontend_id)
-                            .as_ref()
-                            != Some(lease)
+                        if lease != &lease_identity
                             || guard
                                 .registry()
                                 .fixed_power_release_evidence(frontend_id)
@@ -1149,31 +1145,14 @@ impl FrontendTuneScanTxn {
                         _ => Ok(()),
                     };
                 }
-                match &release {
-                    FixedPowerRelease::Pending(proof) => {
-                        if update_fixed_power_release(
-                            &mut guard,
-                            frontend_id,
-                            generation,
-                            FixedPowerReleaseAction::Claim(proof.clone()),
-                        )
-                        .is_none()
-                        {
-                            return Ok(());
-                        }
-                    }
-                    _ => {
-                        if update_fixed_power_release(
-                            &mut guard,
-                            frontend_id,
-                            generation,
-                            FixedPowerReleaseAction::AttemptRecovery,
-                        )
-                        .is_none()
-                        {
-                            return Ok(());
-                        }
-                    }
+                let action = match release {
+                    FixedPowerRelease::Pending(proof) => FixedPowerReleaseAction::Claim(proof),
+                    _ => FixedPowerReleaseAction::AttemptRecovery,
+                };
+                if update_fixed_power_release(&mut guard, frontend_id, generation, action)
+                    .is_none()
+                {
+                    return Ok(());
                 }
                 match guard
                     .registry_mut()
@@ -1327,25 +1306,24 @@ impl FrontendTuneScanTxn {
         let cleanup = if let Some(continuation) = committed_continuation {
             let continuation_cleanup =
                 Self::release_pending_frontend_fixed_power(continuation, result.is_err());
-            match (cleanup, continuation_cleanup) {
-                (Ok(()), result) | (result, Ok(())) => result,
-                (Err(primary), Err(secondary)) => Err(compose_primary_cleanup_failure(
+            match cleanup {
+                Ok(()) => continuation_cleanup,
+                Err(primary) => fail_after_cleanup(
                     "fixed-power begin settlement and scan continuation cleanup failed",
                     primary,
-                    secondary,
-                )),
+                    continuation_cleanup,
+                ),
             }
         } else {
             cleanup
         };
-        match (result, cleanup) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-            (Err(primary), Err(cleanup)) => Err(compose_primary_cleanup_failure(
+        match result {
+            Ok(()) => cleanup,
+            Err(primary) => fail_after_cleanup(
                 "frontend begin failed and fixed LNB power rollback failed",
                 primary,
                 cleanup,
-            )),
+            ),
         }
     }
 }
