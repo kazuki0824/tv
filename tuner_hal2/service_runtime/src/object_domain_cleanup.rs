@@ -14,7 +14,10 @@ pub enum ObjectDomainCleanupKind {
 }
 
 impl ObjectDomainCleanupKind {
-    pub(crate) fn for_object_kind(object_kind: AidlObjectKind, close_attempt: bool) -> Option<Self> {
+    pub(crate) fn for_object_kind(
+        object_kind: AidlObjectKind,
+        close_attempt: bool,
+    ) -> Option<Self> {
         match (object_kind, close_attempt) {
             (AidlObjectKind::Frontend, true) => Some(Self::Frontend),
             (AidlObjectKind::Frontend, false) => Some(Self::FrontendQuarantine),

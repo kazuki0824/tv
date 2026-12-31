@@ -1149,8 +1149,7 @@ impl FrontendTuneScanTxn {
                     FixedPowerRelease::Pending(proof) => FixedPowerReleaseAction::Claim(proof),
                     _ => FixedPowerReleaseAction::AttemptRecovery,
                 };
-                if update_fixed_power_release(&mut guard, frontend_id, generation, action)
-                    .is_none()
+                if update_fixed_power_release(&mut guard, frontend_id, generation, action).is_none()
                 {
                     return Ok(());
                 }

@@ -100,7 +100,10 @@ impl ObjectDomainCleanupCommand {
     fn for_root(fence: ObjectCleanupExecutionFence, object_kind: AidlObjectKind) -> Option<Self> {
         let cleanup_kind =
             ObjectDomainCleanupKind::for_object_kind(object_kind, fence.is_close_attempt())?;
-        Some(Self { fence, cleanup_kind })
+        Some(Self {
+            fence,
+            cleanup_kind,
+        })
     }
 
     #[cfg(test)]
@@ -5992,12 +5995,7 @@ mod frontend_root_reopen_tests {
             (object, authority)
         };
         let command = |table: &crate::object_table::RuntimeObjectTable, generation, kind| {
-            ObjectDomainCleanupCommand::new(
-                table,
-                object.object_id(),
-                generation,
-                kind,
-            )
+            ObjectDomainCleanupCommand::new(table, object.object_id(), generation, kind)
         };
         {
             let guard = runtime.lock().unwrap();
