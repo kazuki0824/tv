@@ -218,9 +218,7 @@ impl LnbRuntime {
     pub fn set_callback_registered(&mut self, registered: bool) {
         if matches!(
             self.state,
-            LnbRuntimeState::Open
-                | LnbRuntimeState::Applying
-                | LnbRuntimeState::RecoveringFixedPowerOff
+            LnbRuntimeState::Open | LnbRuntimeState::Applying
         ) {
             self.callback_registered = registered;
         }

@@ -3668,6 +3668,10 @@ mod prepared_progress_registration_failure_tests {
 #[cfg(test)]
 mod px4_stop_before_join_tests {
     use super::*;
+    #[cfg(feature = "test-px4-session")]
+    use maleicacid_tuner_hal2_control_core::{
+        WorkerExit, WorkerRuntimeFailureKind, WorkerStopReason,
+    };
     use maleicacid_tuner_hal2_device::FrontendLivePacketSink;
     use std::io::{self, Read};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3909,17 +3913,28 @@ mod px4_stop_before_join_tests {
                 let released_by_stop = stopped.swap(true, Ordering::AcqRel);
                 // 試験異常・STOP失敗でも模擬readerを解放して試験間に持ち越さない。
                 assert!(notify_rx.try_recv().is_err(), "取消し後のLOCKED通知は禁止");
+                let expected_failure = HalError::composed_failure(
+                    "frontend live pump completion failed after worker body error",
+                    HalError::Unsupported("STOP error"),
+                    HalError::Unsupported("STOP error"),
+                );
+                assert!(
+                    matches!(&outcome, FrontendWorkerStopOutcome::Completed {
+                        frontend_id: completed_id, kind: FrontendWorkerKind::Tune,
+                        generation: completed_generation, exit, result, cleanup_result, ..
+                    } if *completed_id == frontend_id && *completed_generation == generation
+                        && *exit == if stop_fails {
+                            WorkerExit::RuntimeFailure(WorkerRuntimeFailureKind::BackendFailed)
+                        } else {
+                            WorkerExit::StopRequested(WorkerStopReason::ExplicitClose)
+                        }
+                        && *result == if stop_fails { Err(expected_failure.clone()) } else { Ok(()) }
+                        && *cleanup_result == if stop_fails { Err(expected_failure) } else { Ok(()) }),
+                    "{outcome:?}"
+                );
                 if stop_fails {
                     assert_eq!(actual_stops, 2);
                     assert!(!released_by_stop);
-                    assert!(matches!(
-                        outcome,
-                        FrontendWorkerStopOutcome::Completed {
-                            result: Err(_),
-                            cleanup_result: Err(_),
-                            ..
-                        }
-                    ));
                     assert!(workers.has_cleanup_obligations());
                     assert!(start_registry_worker_fixture(
                         &mut workers,
@@ -3932,14 +3947,6 @@ mod px4_stop_before_join_tests {
                 } else {
                     assert_eq!(actual_stops, 1);
                     assert!(released_by_stop);
-                    assert!(matches!(
-                        outcome,
-                        FrontendWorkerStopOutcome::Completed {
-                            result: Ok(()),
-                            cleanup_result: Ok(()),
-                            ..
-                        }
-                    ));
                     assert!(!workers.has_cleanup_obligations());
                     let after = runtime
                         .lock()
@@ -4182,15 +4189,25 @@ mod px4_stop_before_join_tests {
                 .any(|report| report.generation == generation
                     && report.reached_eof
                     && report.cancel_reason.is_none()));
-            if stop_fails {
-                assert!(matches!(
-                    outcome,
-                    FrontendWorkerStopOutcome::Completed {
-                        result: Err(_),
-                        cleanup_result: Err(_),
-                        ..
+            let expected_result = if stop_fails {
+                Err(HalError::Unsupported("STOP error"))
+            } else {
+                Ok(())
+            };
+            assert!(
+                matches!(&outcome, FrontendWorkerStopOutcome::Completed {
+                    frontend_id: completed_id, kind: FrontendWorkerKind::Tune,
+                    generation: completed_generation, exit, result, cleanup_result, ..
+                } if *completed_id == frontend_id && *completed_generation == generation
+                    && *exit == if stop_fails {
+                        WorkerExit::RuntimeFailure(WorkerRuntimeFailureKind::BackendFailed)
+                    } else {
+                        WorkerExit::Normal
                     }
-                ));
+                    && *result == expected_result && *cleanup_result == expected_result),
+                "{outcome:?}"
+            );
+            if stop_fails {
                 assert_eq!(after.state, FrontendRuntimeState::Failed);
                 assert!(runtime
                     .lock()
@@ -4202,14 +4219,6 @@ mod px4_stop_before_join_tests {
                     matches!(readiness().unwrap(), ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![ObjectFrontendStatusReadinessValue::Unavailable])
                 );
             } else {
-                assert!(matches!(
-                    outcome,
-                    FrontendWorkerStopOutcome::Completed {
-                        result: Ok(()),
-                        cleanup_result: Ok(()),
-                        ..
-                    }
-                ));
                 assert!(!runtime
                     .lock()
                     .unwrap()

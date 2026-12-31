@@ -625,6 +625,122 @@ mod tests {
     }
 
     #[test]
+    fn fixed_power_recovery_preserves_callback_registration_until_owner_loss() {
+        let target = LnbElectricalState {
+            voltage: LnbVoltage::Voltage15V,
+            ..LnbElectricalState::safe()
+        };
+        for initial in [
+            LnbBackendApplyOutcome::Applied,
+            LnbBackendApplyOutcome::Indeterminate,
+        ] {
+            for dropped in [false, true] {
+                for registered in [false, true] {
+                    for outcome in [
+                        LnbBackendApplyOutcome::Applied,
+                        LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed),
+                        LnbBackendApplyOutcome::Indeterminate,
+                    ] {
+                        let mut runtime = LnbRuntime::new(2);
+                        // 正常な公開寿命内では通常の電圧適用中も登録・解除できる。
+                        for value in [true, false, registered] {
+                            runtime.set_callback_registered(value);
+                            assert_eq!(runtime.callback_registered(), value);
+                        }
+                        let prepared =
+                            crate::prepare_lnb_state_apply(&mut runtime, target).unwrap();
+                        assert_eq!(runtime.state(), LnbRuntimeState::Applying);
+                        for value in [true, false, registered] {
+                            runtime.set_callback_registered(value);
+                            assert_eq!(runtime.callback_registered(), value);
+                        }
+                        assert_eq!(
+                            crate::finish_lnb_state_apply(&mut runtime, prepared, initial).is_ok(),
+                            initial == LnbBackendApplyOutcome::Applied
+                        );
+                        if dropped {
+                            assert!(record_lnb_drop_leak_lifecycle(&mut runtime).result.is_err());
+                        } else if initial == LnbBackendApplyOutcome::Applied {
+                            // Dropなしで15 V適用が成功した場合は、通常OFFの結果不明から回収する。
+                            let off = crate::prepare_lnb_state_apply(
+                                &mut runtime,
+                                LnbElectricalState::safe(),
+                            )
+                            .unwrap();
+                            assert!(crate::finish_lnb_state_apply(
+                                &mut runtime,
+                                off,
+                                LnbBackendApplyOutcome::Indeterminate,
+                            )
+                            .is_err());
+                        }
+                        assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
+                        let expected = registered && !dropped;
+                        assert_eq!(runtime.callback_registered(), expected);
+                        let recovery =
+                            crate::prepare_fixed_power_off_recovery(&mut runtime).unwrap();
+                        assert_eq!(runtime.state(), LnbRuntimeState::RecoveringFixedPowerOff);
+                        let before = (
+                            runtime.generation(),
+                            runtime.registry_state(),
+                            runtime.backend_committed_state(),
+                            runtime.last_failure().cloned(),
+                        );
+                        for value in [true, false] {
+                            runtime.set_callback_registered(value);
+                            assert_eq!(
+                                runtime.callback_registered(),
+                                expected,
+                                "{initial:?}/{dropped}/{registered}/{outcome:?}/{value}"
+                            );
+                            assert_eq!(runtime.state(), LnbRuntimeState::RecoveringFixedPowerOff);
+                            assert_eq!(
+                                (
+                                    runtime.generation(),
+                                    runtime.registry_state(),
+                                    runtime.backend_committed_state(),
+                                    runtime.last_failure().cloned()
+                                ),
+                                before
+                            );
+                        }
+                        assert_eq!(
+                            crate::finish_lnb_state_apply(&mut runtime, recovery, outcome).is_ok(),
+                            outcome == LnbBackendApplyOutcome::Applied
+                        );
+                        assert_eq!(
+                            runtime.state(),
+                            if !dropped && outcome == LnbBackendApplyOutcome::Applied {
+                                LnbRuntimeState::Open
+                            } else {
+                                LnbRuntimeState::Quarantined
+                            }
+                        );
+                        assert_eq!(runtime.callback_registered(), expected);
+                        let mut backend = TestBackend::new();
+                        close_lnb_lifecycle(
+                            &mut runtime,
+                            &mut backend,
+                            LnbLifecycleReason::OwnerLoss,
+                        )
+                        .result
+                        .unwrap();
+                        assert!(!runtime.callback_registered());
+                        assert_eq!(
+                            runtime.state(),
+                            if dropped {
+                                LnbRuntimeState::Quarantined
+                            } else {
+                                LnbRuntimeState::Closed
+                            }
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn drop_path_does_not_apply_backend_cleanup() {
         let mut runtime = LnbRuntime::new(3);
         let backend = TestBackend::new();
