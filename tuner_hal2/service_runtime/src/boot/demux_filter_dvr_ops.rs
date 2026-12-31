@@ -1319,7 +1319,7 @@ mod demux_frontend_source_diagnostic_tests {
                 let acceptance = FrontendWorkerTerminationUseCase::accept_worker_terminal(
                     &mut runtime,
                     FrontendWorkerTerminalEvent::new(
-                        1_000_000,
+                        FrontendRuntimeId(1_000_000),
                         generation,
                         kind,
                         crate::WorkerTerminalResult::RuntimeFailure(primary),
