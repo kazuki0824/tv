@@ -241,8 +241,8 @@ mod issuer_access_privacy_probe {
         let id = crate::registry::LnbRuntimeId(10001);
         let snapshot = ServiceRuntimeLnbBackendSnapshot::new(registry, id).unwrap();
         let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, permit).unwrap();
-        <_ as maleicacid_tuner_hal2_lnb::LnbBackendOps>::apply_lnb_state(
-            &mut adapter, id.0, maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(),
+        adapter.apply_lnb_state(
+            id, maleicacid_tuner_hal2_lnb::LnbElectricalState::safe(),
         );
     }
 

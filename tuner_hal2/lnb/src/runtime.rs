@@ -47,32 +47,6 @@ pub struct LnbElectricalState {
     pub satellite_position: Option<i32>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LnbDiseqcMessage {
-    bytes: Vec<u8>,
-}
-
-impl LnbDiseqcMessage {
-    pub const MAX_LEN: usize = 64;
-
-    pub fn new(lnb_id: i32, bytes: &[u8]) -> Result<Self, LnbFailureRecord> {
-        if bytes.is_empty() || bytes.len() > Self::MAX_LEN {
-            return Err(LnbFailureRecord {
-                lnb_id,
-                kind: LnbFailureKind::DiseqcInvalidMessage,
-                step: LnbFailureStep::SendDiseqc,
-            });
-        }
-        Ok(Self {
-            bytes: bytes.to_vec(),
-        })
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
 impl LnbElectricalState {
     pub const fn safe() -> Self {
         Self {
@@ -510,29 +484,9 @@ impl LnbRuntime {
     }
 }
 
-pub trait LnbBackendOps {
-    fn apply_lnb_state(&mut self, lnb_id: i32, state: LnbElectricalState)
-        -> LnbBackendApplyOutcome;
-
-    fn send_diseqc_message(
-        &mut self,
-        lnb_id: i32,
-        message: &LnbDiseqcMessage,
-    ) -> LnbBackendApplyOutcome;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn diseqc_message_rejects_empty_and_oversized_payloads() {
-        let empty = LnbDiseqcMessage::new(7, &[]).unwrap_err();
-        assert_eq!(empty.kind, LnbFailureKind::DiseqcInvalidMessage);
-        let oversized = vec![0_u8; LnbDiseqcMessage::MAX_LEN + 1];
-        let oversized = LnbDiseqcMessage::new(7, &oversized).unwrap_err();
-        assert_eq!(oversized.kind, LnbFailureKind::DiseqcInvalidMessage);
-    }
 
     #[test]
     fn unrelated_generation_quarantine_is_not_backend_off_recovery() {
@@ -550,12 +504,6 @@ mod tests {
         }
         assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
         assert_eq!(runtime.last_failure(), Some(&failure));
-    }
-
-    #[test]
-    fn diseqc_message_preserves_valid_payload_bytes() {
-        let message = LnbDiseqcMessage::new(7, &[0xe0, 0x10, 0x5a]).unwrap();
-        assert_eq!(message.bytes(), &[0xe0, 0x10, 0x5a]);
     }
 
     #[test]

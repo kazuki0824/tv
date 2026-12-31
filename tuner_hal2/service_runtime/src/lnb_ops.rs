@@ -518,7 +518,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     #[test]
     fn diseqc_oversized_payload_is_still_profile_unsupported() {
         let runtime = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
-        let payload = vec![0_u8; maleicacid_tuner_hal2_lnb::LnbDiseqcMessage::MAX_LEN + 1];
+        let payload = vec![0_u8; 65];
         let err = runtime.send_lnb_diseqc(10001, &payload).unwrap_err();
         assert_eq!(
             err,
@@ -1323,46 +1323,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     Some(LnbVoltage::Voltage15V)
                 );
             }
-        }
-    }
-
-    #[test]
-    fn root_rollback_keeps_registration_of_different_kind() {
-        use crate::{RootOpenRequest, RootOpenTxn};
-        use std::sync::Mutex;
-        for profile in [
-            LnbRegistryProfile::Px4Device15VOnly,
-            LnbRegistryProfile::EarthPt1FixedLnb,
-        ] {
-            let frontend_service = Mutex::new(shared_power_profile_runtime(profile));
-            let mut lnb_service = shared_power_profile_runtime(profile);
-            let lnb = crate::tests::open_lnb(&mut lnb_service, 10001);
-            let mut failed = None;
-            let result = RootOpenTxn::open_root_object_shared(
-                &frontend_service,
-                RootOpenRequest::FrontendById(1),
-                |frontend| {
-                    assert_eq!(frontend.object_id(), lnb.object_id());
-                    assert_eq!(frontend.generation(), lnb.generation());
-                    failed = Some(frontend.object_id());
-                    Err::<(), _>(HalError::Unsupported("injected root preparation failure"))
-                },
-            );
-            assert_eq!(
-                result,
-                Err(HalError::Unsupported("injected root preparation failure"))
-            );
-            assert_eq!(
-                lnb_service.object_table().entry(lnb.object_id()),
-                Some(&lnb)
-            );
-            assert_eq!(lnb.lifecycle, crate::RuntimeObjectLifecycle::Live);
-            assert!(frontend_service
-                .lock()
-                .unwrap()
-                .object_table()
-                .entry(failed.unwrap())
-                .is_none());
         }
     }
 

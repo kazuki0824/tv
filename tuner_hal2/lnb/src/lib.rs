@@ -10,16 +10,13 @@ pub use rail_registry::{
     FixedPowerLeaseRelease, FixedPowerLeaseRetention, LnbCompletionFailure, LnbRailRegistry,
 };
 pub use runtime::{
-    LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbRuntime,
-    LnbRuntimeState, LnbTone, LnbVoltage,
+    LnbBackendApplyOutcome, LnbElectricalState, LnbRuntime, LnbRuntimeState, LnbTone, LnbVoltage,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LnbFailureKind {
     InvalidState,
     BackendApplyFailed,
-    DiseqcInvalidMessage,
-    DiseqcUnsupported,
     GenerationOverflow,
     DropWithoutClose,
 }
@@ -33,7 +30,6 @@ pub enum LnbFailureStep {
     ApplyBackend,
     CommitRegistry,
     ClearRuntimeCallbackState,
-    SendDiseqc,
     CommitClosed,
     DropLeakRecord,
 }

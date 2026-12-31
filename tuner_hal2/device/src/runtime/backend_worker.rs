@@ -1223,16 +1223,6 @@ impl<'a> Px4LnbApplyOps for RealPx4LnbApplyOps<'a> {
     }
 }
 
-pub fn apply_frontend_backend_lnb_voltage(
-    plan: &FrontendBackendLnbApplyPlan,
-) -> Result<(), HalError> {
-    match apply_frontend_backend_lnb_voltage_classified(plan) {
-        FrontendBackendLnbApplyOutcome::Applied => Ok(()),
-        FrontendBackendLnbApplyOutcome::Rejected(error)
-        | FrontendBackendLnbApplyOutcome::Indeterminate(error) => Err(error),
-    }
-}
-
 pub fn apply_frontend_backend_lnb_voltage_classified(
     plan: &FrontendBackendLnbApplyPlan,
 ) -> FrontendBackendLnbApplyOutcome {

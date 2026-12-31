@@ -70,8 +70,8 @@ use maleicacid_tuner_hal2_service_runtime::{
     send_lnb_diseqc_object_use_case, set_frontend_lnb_object_use_case, FrontendTuneScanTxn,
     ObjectFrontendStatusReadinessValue, ObjectFrontendStatusType, ObjectFrontendStatusValue,
     ObjectQueryRequest, ObjectQueryResponse, RootCommandRequest, RootDemuxCapabilitiesSnapshot,
-    RootDemuxInfoSnapshot, RootFrontendInfoSnapshot, RootOpenRequest, RootOpenTxn,
-    RootQueryRequest, RootQueryResponse, RuntimeObjectEntry, TunerServiceRuntime,
+    RootDemuxInfoSnapshot, RootFrontendInfoSnapshot, RootOpenRequest, RootQueryRequest,
+    RootQueryResponse, RuntimeObjectEntry, TunerServiceRuntime,
 };
 
 use crate::child_object_open::{
@@ -229,32 +229,17 @@ impl TunerAidlService {
         AidlObjectHandle::new(entry.object_kind(), entry.object_id(), entry.generation())
     }
 
-    // 種別とID変換の検証をLive確定前に終え、破棄時に回収を行う実オブジェクトは
-    // 確定後だけ構築する。失敗時にはRootOpenTxnが登録・資源を取り消す。
-    fn prepare_root_handle(
-        entry: &RuntimeObjectEntry,
-        expected: AidlObjectKind,
-    ) -> Result<(AidlObjectHandle, i32), HalError> {
-        let public_id = i32::try_from(entry.public_runtime_id().0).map_err(|_| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "root runtime id is outside i32 range",
-            )
-        })?;
-        let handle = Self::handle_from_runtime_entry(entry);
-        handle.ensure_kind(expected).map_err(|_| {
-            HalError::internal(HalInternalKind::InvariantViolation, "object kind mismatch")
-        })?;
-        Ok((handle, public_id))
-    }
-
     fn open_root_handle(
         &self,
         request: RootOpenRequest,
     ) -> Result<(AidlObjectHandle, i32), HalError> {
-        RootOpenTxn::open_root_object_shared(self.context.runtime().as_ref(), request, |entry| {
-            Self::prepare_root_handle(entry, request.object_kind())
-        })
+        let (entry, public_id) = TunerServiceRuntime::lock_shared(
+            self.context.runtime().as_ref(),
+            "ルートオブジェクトopen",
+        )?
+        .root_open_txn()
+        .open_root_object(request)?;
+        Ok((Self::handle_from_runtime_entry(&entry), public_id))
     }
 
     fn lnb_object_from_handle(&self, handle: AidlObjectHandle) -> Strong<dyn ILnb> {
@@ -1166,45 +1151,36 @@ mod tests {
     }
 
     #[test]
-    fn failed_root_handle_preparation_releases_only_its_reservation() {
+    fn root_handle_open_close_reopens_all_public_root_kinds() {
         let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(
             runtime_with_callback_test_frontend(),
         );
 
-        // 各公開rootのhandle準備失敗で元の登録と新規資源だけが取り消される。
-        // 誤った種別を与えて実際のhandle検証を失敗させ、公開入口から再openする。
-        for request in [
-            RootOpenRequest::FrontendById(7),
-            RootOpenRequest::Demux,
-            RootOpenRequest::DemuxById(1),
-            RootOpenRequest::Descrambler,
-        ] {
-            let result = RootOpenTxn::open_root_object_shared(
-                service.context.runtime().as_ref(),
-                request,
-                |entry| TunerAidlService::prepare_root_handle(entry, AidlObjectKind::Lnb),
-            );
-            assert_eq!(
-                result,
-                Err(HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "object kind mismatch",
-                ))
-            );
-            match request {
-                RootOpenRequest::FrontendById(id) => {
-                    service.openFrontendById(id).unwrap().close().unwrap()
+        // 実際のAIDL公開入口で各種別の確定とclose後の再openを確認する。
+        for _ in 0..2 {
+            for request in [
+                RootOpenRequest::FrontendById(7),
+                RootOpenRequest::Demux,
+                RootOpenRequest::DemuxById(1),
+                RootOpenRequest::Descrambler,
+            ] {
+                match request {
+                    RootOpenRequest::FrontendById(id) => {
+                        service.openFrontendById(id).unwrap().close().unwrap()
+                    }
+                    RootOpenRequest::Demux => {
+                        let mut ids = Vec::new();
+                        let object = service.openDemux(&mut ids).unwrap();
+                        assert_eq!(ids, vec![1]);
+                        object.close().unwrap();
+                    }
+                    RootOpenRequest::DemuxById(id) => {
+                        service.openDemuxById(id).unwrap().close().unwrap()
+                    }
+                    RootOpenRequest::Descrambler => {
+                        service.openDescrambler().unwrap().close().unwrap()
+                    }
                 }
-                RootOpenRequest::Demux => {
-                    let mut ids = Vec::new();
-                    let object = service.openDemux(&mut ids).unwrap();
-                    assert_eq!(ids, vec![1]);
-                    object.close().unwrap();
-                }
-                RootOpenRequest::DemuxById(id) => {
-                    service.openDemuxById(id).unwrap().close().unwrap()
-                }
-                RootOpenRequest::Descrambler => service.openDescrambler().unwrap().close().unwrap(),
             }
         }
     }

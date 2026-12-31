@@ -1,9 +1,6 @@
-use std::sync::Mutex;
-
 use crate::boot::TunerServiceRuntime;
 use crate::error_mapping::{object_table_error_to_hal, registry_commit_error_to_hal};
 use crate::method_dispatch::plan_object_method_dispatch;
-use crate::object_domain_cleanup::ObjectDomainCleanupIdentity;
 use crate::open_rollback::finish_open_rollback;
 use crate::root_method_txn::{is_public_demux_id, published_demux_ids};
 use crate::{RuntimeObjectEntry, RuntimeOwnerRelation};
@@ -92,7 +89,7 @@ pub enum RootOpenRequest {
 }
 
 impl RootOpenRequest {
-    pub const fn object_kind(self) -> AidlObjectKind {
+    const fn object_kind(self) -> AidlObjectKind {
         match self {
             Self::FrontendById(_) => AidlObjectKind::Frontend,
             Self::Demux | Self::DemuxById(_) => AidlObjectKind::Demux,
@@ -111,42 +108,43 @@ impl RootOpenRequest {
 }
 
 impl RootOpenTxn<'_> {
-    /// 準備した登録の確定・取消しと資源の回収は、同じ呼出しに閉じる。
-    /// 構築処理へは登録の読取り値だけを渡し、状態ロックは保持しない。
-    pub fn open_root_object_shared<T>(
-        runtime: &Mutex<TunerServiceRuntime>,
+    /// 公開handleの種別とIDを同じ状態ロック内で検証し、登録を確定する。
+    pub fn open_root_object(
+        &mut self,
         request: RootOpenRequest,
-        prepare: impl FnOnce(&RuntimeObjectEntry) -> Result<T, HalError>,
-    ) -> Result<T, HalError> {
-        let (entry, owner) = {
-            let mut guard = TunerServiceRuntime::lock_shared(runtime, "ルートオブジェクト準備")?;
-            let entry = guard.root_open_txn().prepare_request(request)?;
-            (
-                entry,
-                guard.object_table().domain_cleanup_identity().clone(),
-            )
-        };
-        let prepared = prepare(&entry);
-        // 構築済みオブジェクトの破棄も状態ロックの外で行う。
-        match prepared {
-            Ok(object) => {
-                let committed = TunerServiceRuntime::lock_shared(runtime, "ルートオブジェクト確定")
-                    .and_then(|mut guard| {
-                        let mut txn = guard.root_open_txn();
-                        txn.ensure_prepared_entry(&entry, &owner)?;
-                        txn.commit_or_rollback(entry)
-                    });
-                committed.map(|_| object)
-            }
-            Err(primary) => {
-                let cleanup = TunerServiceRuntime::lock_shared(runtime, "ルートオブジェクト取消し")
-                    .and_then(|mut guard| {
-                        let mut txn = guard.root_open_txn();
-                        txn.ensure_prepared_entry(&entry, &owner)?;
-                        txn.rollback_prepared_entry(entry)
-                    });
-                fail_after_cleanup("root object preparation failure", primary, cleanup)
-            }
+    ) -> Result<(RuntimeObjectEntry, i32), HalError> {
+        let entry = self.prepare_request(request)?;
+        self.finish_prepared_root(entry, request.object_kind())
+    }
+
+    fn finish_prepared_root(
+        &mut self,
+        entry: RuntimeObjectEntry,
+        expected: AidlObjectKind,
+    ) -> Result<(RuntimeObjectEntry, i32), HalError> {
+        let public_id = i32::try_from(entry.public_runtime_id().0)
+            .map_err(|_| {
+                HalError::internal(
+                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                    "root runtime id is outside i32 range",
+                )
+            })
+            .and_then(|id| {
+                if entry.object_kind() != expected {
+                    return Err(HalError::internal(
+                        maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                        "object kind mismatch",
+                    ));
+                }
+                Ok(id)
+            });
+        match public_id {
+            Ok(id) => self.commit_or_rollback(entry).map(|live| (live, id)),
+            Err(primary) => fail_after_cleanup(
+                "root object preparation failure",
+                primary,
+                self.rollback_prepared_entry(entry),
+            ),
         }
     }
 
@@ -166,21 +164,6 @@ impl RootOpenTxn<'_> {
             RootOpenRequest::DemuxById(id) => self.prepare_demux_root_object_by_id(id, method),
             RootOpenRequest::Descrambler => self.prepare_descrambler_root_object(method),
         }
-    }
-
-    fn ensure_prepared_entry(
-        &self,
-        entry: &RuntimeObjectEntry,
-        owner: &ObjectDomainCleanupIdentity,
-    ) -> Result<(), HalError> {
-        let table = self.runtime.object_table();
-        if owner != table.domain_cleanup_identity() || table.entry(entry.object_id) != Some(entry) {
-            return Err(HalError::invalid_state(
-                maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
-                "root preparation no longer matches the issuing object table",
-            ));
-        }
-        Ok(())
     }
 
     fn commit_or_rollback(
@@ -591,9 +574,7 @@ mod tests {
     use super::*;
     use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
     use crate::registry::{DescramblerRuntimeId, LnbRegistryProfile};
-    use crate::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError, RuntimeObjectLifecycle};
-    use maleicacid_tuner_hal2_common::HalInvalidStateKind;
-    use std::sync::Arc;
+    use crate::RuntimeObjectLifecycle;
 
     const REQUESTS: [RootOpenRequest; 4] = [
         RootOpenRequest::FrontendById(1),
@@ -625,191 +606,82 @@ mod tests {
     fn root_preparation_failure_cancels_only_the_open_from_the_issuing_runtime() {
         for profile in PROFILES {
             for request in REQUESTS {
-                let a = Arc::new(Mutex::new(shared_power_profile_runtime(profile)));
-                let b = Mutex::new(shared_power_profile_runtime(profile));
-                let b_prepared =
-                    RootOpenTxn::open_root_object_shared(&b, request, |entry| Ok(entry.clone()))
-                        .unwrap();
-                let b_live = b
-                    .lock()
-                    .unwrap()
-                    .object_table()
-                    .entry(b_prepared.object_id())
-                    .unwrap()
-                    .clone();
-                assert_eq!(b_live.lifecycle, RuntimeObjectLifecycle::Live);
-                let mut failed_entries = Vec::new();
-                let mut unrelated = None;
+                let mut a = shared_power_profile_runtime(profile);
+                let mut b = shared_power_profile_runtime(profile);
+                let (other, _) = a
+                    .root_open_txn()
+                    .open_root_object(RootOpenRequest::DemuxById(2))
+                    .unwrap();
+                let lnb = crate::tests::open_lnb(&mut a, 10001);
+                b.root_open_txn()
+                    .open_root_object(RootOpenRequest::DemuxById(2))
+                    .unwrap();
+                crate::tests::open_lnb(&mut b, 10001);
+                let (b_live, _) = b.root_open_txn().open_root_object(request).unwrap();
+                let mut failed_ids = Vec::new();
                 for attempt in 0..2 {
-                    let result = RootOpenTxn::open_root_object_shared(&a, request, |prepared| {
-                        if attempt == 0 {
-                            // 別tableの最初の登録は数値ID、世代、種別を含めて完全に一致する。
-                            assert_eq!(prepared, &b_prepared);
-                        }
-                        let denied_method =
-                            ObjectMethodUseCase::execute_after_live::<(), HalError, (), _, _>(
-                                &a,
-                                prepared.object_id(),
-                                prepared.generation(),
-                                prepared.object_kind(),
-                                || panic!("Preparedで要求変換しない"),
-                                |_, _, _| panic!("Preparedで実行しない"),
-                            );
-                        assert!(matches!(
-                            denied_method,
-                            Err(ObjectMethodUseCaseBuildError::Runtime(
-                                HalError::InvalidState { .. }
-                            ))
-                        ));
-                        let guard = a.try_lock().unwrap();
-                        assert_eq!(
-                            guard.object_table().entry(prepared.object_id()),
-                            Some(prepared)
-                        );
-                        assert_eq!(prepared.lifecycle, RuntimeObjectLifecycle::Prepared);
-                        assert!(matches!(
-                            guard.object_table().entry_for_kind(
-                                prepared.object_id(),
-                                prepared.generation(),
-                                prepared.object_kind()
-                            ),
-                            Err(crate::RuntimeObjectTableError::InvalidLifecycle { .. })
-                        ));
-                        assert_resource(&guard, prepared, true);
-                        drop(guard);
-                        // 予約済みIDを要求した別openは元の準備を変更しない。
-                        let occupied = match request {
-                            RootOpenRequest::FrontendById(id) => {
-                                Some(RootOpenRequest::FrontendById(id))
-                            }
-                            RootOpenRequest::Demux | RootOpenRequest::DemuxById(_) => {
-                                Some(RootOpenRequest::DemuxById(
-                                    i32::try_from(prepared.public_runtime_id().0).unwrap(),
-                                ))
-                            }
-                            RootOpenRequest::Descrambler => None,
-                        };
-                        if let Some(occupied) = occupied {
-                            let denied = RootOpenTxn::open_root_object_shared(
-                                &a,
-                                occupied,
-                                |_| -> Result<(), HalError> {
-                                    panic!("予約済みの対象に公開handleを準備しない");
-                                },
-                            );
-                            assert!(matches!(
-                                denied,
-                                Err(HalError::Unsupported(_))
-                                    | Err(HalError::UnsupportedDetail { .. })
-                            ));
-                        }
-                        if attempt == 0 {
-                            let other = RootOpenTxn::open_root_object_shared(
-                                &a,
-                                RootOpenRequest::DemuxById(2),
-                                |entry| Ok(entry.object_id()),
-                            )
-                            .unwrap();
-                            unrelated = Some(
-                                a.lock()
-                                    .unwrap()
-                                    .object_table()
-                                    .entry(other)
-                                    .unwrap()
-                                    .clone(),
-                            );
-                        }
-                        failed_entries.push(prepared.clone());
-                        Err::<(), _>(HalError::Unsupported("injected root preparation failure"))
-                    });
+                    let prepared = a.root_open_txn().prepare_request(request).unwrap();
+                    assert_eq!(prepared.lifecycle, RuntimeObjectLifecycle::Prepared);
+                    assert!(matches!(
+                        a.object_table().entry_for_kind(
+                            prepared.object_id(),
+                            prepared.generation(),
+                            prepared.object_kind()
+                        ),
+                        Err(crate::RuntimeObjectTableError::InvalidLifecycle { .. })
+                    ));
+                    assert_resource(&a, &prepared, true);
+                    let failed_id = prepared.object_id();
+                    if attempt == 0 {
+                        assert_eq!(failed_id, b_live.object_id());
+                        assert_eq!(prepared.generation(), b_live.generation());
+                        assert_eq!(prepared.public_runtime_id(), b_live.public_runtime_id());
+                        assert_eq!(prepared.object_kind(), b_live.object_kind());
+                    }
+                    let result = a
+                        .root_open_txn()
+                        .finish_prepared_root(prepared.clone(), AidlObjectKind::Lnb);
                     assert_eq!(
                         result,
-                        Err(HalError::Unsupported("injected root preparation failure"))
+                        Err(HalError::internal(
+                            maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
+                            "object kind mismatch",
+                        ))
                     );
-                    let a_guard = a.lock().unwrap();
-                    let failed = failed_entries.last().unwrap();
-                    assert!(a_guard.object_table().entry(failed.object_id()).is_none());
-                    assert_resource(&a_guard, failed, false);
-                    let other = unrelated.as_ref().unwrap();
-                    assert_eq!(a_guard.object_table().entry(other.object_id()), Some(other));
-                    assert_resource(&a_guard, other, true);
-                    let b_guard = b.lock().unwrap();
-                    assert_eq!(
-                        b_guard.object_table().entry(b_live.object_id()),
-                        Some(&b_live)
-                    );
-                    assert_resource(&b_guard, &b_live, true);
+                    assert!(a.object_table().entry(failed_id).is_none());
+                    assert_resource(&a, &prepared, false);
+                    assert_eq!(a.object_table().entry(other.object_id()), Some(&other));
+                    assert_resource(&a, &other, true);
+                    assert_eq!(a.object_table().entry(lnb.object_id()), Some(&lnb));
+                    assert_eq!(b.object_table().entry(b_live.object_id()), Some(&b_live));
+                    assert_resource(&b, &b_live, true);
+                    failed_ids.push(failed_id);
                 }
-                assert_ne!(failed_entries[0].object_id(), failed_entries[1].object_id());
-                let reopened =
-                    RootOpenTxn::open_root_object_shared(&a, request, |entry| Ok(entry.clone()))
-                        .unwrap();
-                let guard = a.lock().unwrap();
-                let live = guard.object_table().entry(reopened.object_id()).unwrap();
+                assert_ne!(failed_ids[0], failed_ids[1]);
+                let (live, id) = a.root_open_txn().open_root_object(request).unwrap();
                 assert_eq!(live.lifecycle, RuntimeObjectLifecycle::Live);
-                assert_resource(&guard, live, true);
-                for failed in failed_entries {
-                    assert_ne!(live.object_id(), failed.object_id());
-                    assert!(guard.object_table().entry(failed.object_id()).is_none());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn root_preparation_result_does_not_commit_or_cancel_an_identical_replacement_table() {
-        for profile in PROFILES {
-            for request in REQUESTS {
-                for prepare_succeeds in [true, false] {
-                    let runtime = Mutex::new(shared_power_profile_runtime(profile));
-                    let mut replacement = None;
-                    let result = RootOpenTxn::open_root_object_shared(&runtime, request, |entry| {
-                        let mut guard = runtime.try_lock().unwrap();
-                        // サービス再構築を模擬し、旧表と同じID・世代・内容のPrepared登録を用意する。
-                        *guard = shared_power_profile_runtime(profile);
-                        let new = guard.root_open_txn().prepare_request(request).unwrap();
-                        assert_eq!(entry, &new);
-                        replacement = Some(new);
-                        if prepare_succeeds {
-                            Ok(())
-                        } else {
-                            Err(HalError::Unsupported("injected root preparation failure"))
-                        }
-                    });
-                    if prepare_succeeds {
-                        assert!(matches!(
-                            result,
-                            Err(HalError::InvalidState {
-                                kind: HalInvalidStateKind::InvalidLifecycle,
-                                ..
-                            })
-                        ));
-                    } else {
-                        let Err(HalError::ComposedFailure {
-                            primary, cleanup, ..
-                        }) = result
-                        else {
-                            panic!("expected composite failure: {result:?}");
-                        };
-                        assert_eq!(
-                            *primary,
-                            HalError::Unsupported("injected root preparation failure")
-                        );
-                        assert!(matches!(
-                            *cleanup,
-                            HalError::InvalidState {
-                                kind: HalInvalidStateKind::InvalidLifecycle,
-                                ..
-                            }
-                        ));
+                assert_eq!(live.object_kind(), request.object_kind());
+                assert_eq!(i64::from(id), live.public_runtime_id().0);
+                assert_resource(&a, &live, true);
+                assert!(!failed_ids.contains(&live.object_id()));
+                assert!(failed_ids
+                    .iter()
+                    .all(|id| a.object_table().entry(*id).is_none()));
+                assert_eq!(a.object_table().entry(other.object_id()), Some(&other));
+                assert_eq!(a.object_table().entry(lnb.object_id()), Some(&lnb));
+                let occupied = match request {
+                    RootOpenRequest::FrontendById(id) => Some(RootOpenRequest::FrontendById(id)),
+                    RootOpenRequest::Demux | RootOpenRequest::DemuxById(_) => {
+                        Some(RootOpenRequest::DemuxById(id))
                     }
-                    let mut guard = runtime.lock().unwrap();
-                    let new = replacement.unwrap();
-                    assert_eq!(guard.object_table().entry(new.object_id()), Some(&new));
-                    assert_eq!(new.lifecycle, RuntimeObjectLifecycle::Prepared);
-                    assert_resource(&guard, &new, true);
-                    let live = guard.root_open_txn().commit_or_rollback(new).unwrap();
-                    assert_eq!(live.lifecycle, RuntimeObjectLifecycle::Live);
+                    RootOpenRequest::Descrambler => None,
+                };
+                if let Some(occupied) = occupied {
+                    assert!(matches!(
+                        a.root_open_txn().open_root_object(occupied),
+                        Err(HalError::Unsupported(_)) | Err(HalError::UnsupportedDetail { .. })
+                    ));
+                    assert_eq!(a.object_table().entry(live.object_id()), Some(&live));
                 }
             }
         }

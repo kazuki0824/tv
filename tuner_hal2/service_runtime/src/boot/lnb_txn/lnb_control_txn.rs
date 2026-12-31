@@ -3,8 +3,7 @@ use maleicacid_tuner_hal2_domain_request::{
     LnbSetSatellitePositionRequest, LnbToneRequest, LnbVoltageRequest,
 };
 use maleicacid_tuner_hal2_lnb::{
-    LnbBackendApplyOutcome, LnbBackendOps, LnbCompletionFailure, LnbFailureKind,
-    PreparedLnbStateApply,
+    LnbBackendApplyOutcome, LnbCompletionFailure, LnbFailureKind, PreparedLnbStateApply,
 };
 
 use super::lnb_backend_adapter::{
@@ -66,7 +65,7 @@ impl PreparedLnbControlTxn {
         };
         let backend_result = match retained {
             Ok(true) => LnbBackendApplyOutcome::Applied,
-            Ok(false) => backend.apply_lnb_state(lnb_id.0, target_state),
+            Ok(false) => backend.apply_lnb_state(lnb_id, target_state),
             Err(error) => backend.record_rejected_control_error(lnb_id.0, error),
         };
         let failure_diagnostic = backend.take_failure_diagnostic();

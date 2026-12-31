@@ -6,8 +6,8 @@ use maleicacid_tuner_hal2_common::{
 };
 use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
 use maleicacid_tuner_hal2_lnb::{
-    LnbBackendApplyOutcome, LnbBackendOps, LnbCompletionFailure, LnbElectricalState,
-    LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntimeState,
+    LnbBackendApplyOutcome, LnbCompletionFailure, LnbElectricalState, LnbFailureKind,
+    LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntimeState,
     LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose,
 };
 
@@ -75,8 +75,10 @@ impl PreparedLnbLifecycleClose {
         let (backend_result, failure_diagnostic) =
             match ServiceRuntimeLnbProfileAdapter::new(self.backend, permit) {
                 Some(mut backend) if self.runtime_close.requires_backend_io() => {
-                    let result = backend
-                        .apply_lnb_state(self.runtime_close.lnb_id(), LnbElectricalState::safe());
+                    let result = backend.apply_lnb_state(
+                        LnbRuntimeId(self.runtime_close.lnb_id()),
+                        LnbElectricalState::safe(),
+                    );
                     (result, backend.take_failure_diagnostic())
                 }
                 Some(_) => (LnbBackendApplyOutcome::Applied, None),
@@ -300,13 +302,6 @@ pub(crate) fn map_lnb_failure(record: LnbFailureRecord) -> HalError {
             HalInternalKind::InvariantViolation,
             "LNB generation overflow",
         ),
-        LnbFailureKind::DiseqcInvalidMessage => HalError::invalid_argument(
-            HalInvalidArgumentKind::NumericRange,
-            "DiSEqC message length is invalid",
-        ),
-        LnbFailureKind::DiseqcUnsupported => {
-            HalError::Unsupported("DiSEqC is unavailable for this LNB profile")
-        }
         LnbFailureKind::BackendApplyFailed | LnbFailureKind::DropWithoutClose => {
             HalError::internal(
                 HalInternalKind::InvariantViolation,

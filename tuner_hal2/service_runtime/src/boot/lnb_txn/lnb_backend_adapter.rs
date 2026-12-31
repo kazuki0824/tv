@@ -6,8 +6,7 @@ use maleicacid_tuner_hal2_device::{
     FrontendBackendLnbApplyPlan, FrontendControlFd, FrontendLnbVoltage,
 };
 use maleicacid_tuner_hal2_lnb::{
-    LnbBackendApplyOutcome, LnbBackendOps, LnbDiseqcMessage, LnbElectricalState, LnbFailureKind,
-    LnbTone, LnbVoltage,
+    LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbTone, LnbVoltage,
 };
 
 use crate::registry::{
@@ -139,15 +138,13 @@ impl<'permit, 'gate> ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
     pub(super) fn take_failure_diagnostic(&mut self) -> Option<LnbBackendFailureDiagnosticRecord> {
         self.failure_diagnostic.take()
     }
-}
 
-impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
-    fn apply_lnb_state(
+    pub(super) fn apply_lnb_state(
         &mut self,
-        lnb_id: i32,
+        lnb_id: LnbRuntimeId,
         state: LnbElectricalState,
     ) -> LnbBackendApplyOutcome {
-        if lnb_id != self.snapshot.target_lnb_id.0 {
+        if lnb_id != self.snapshot.target_lnb_id {
             return LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed);
         }
         let profile = self.snapshot.profile;
@@ -175,14 +172,14 @@ impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
                 FrontendBackendLnbApplyOutcome::Applied => {}
                 FrontendBackendLnbApplyOutcome::Rejected(error) => {
                     return self.record_backend_failure(
-                        lnb_id,
+                        lnb_id.0,
                         LnbBackendFailureClass::Rejected,
                         error,
                     )
                 }
                 FrontendBackendLnbApplyOutcome::Indeterminate(error) => {
                     return self.record_backend_failure(
-                        lnb_id,
+                        lnb_id.0,
                         LnbBackendFailureClass::Indeterminate,
                         error,
                     )
@@ -190,17 +187,6 @@ impl LnbBackendOps for ServiceRuntimeLnbProfileAdapter<'_, '_> {
             }
         }
         LnbBackendApplyOutcome::Applied
-    }
-
-    fn send_diseqc_message(
-        &mut self,
-        lnb_id: i32,
-        _message: &LnbDiseqcMessage,
-    ) -> LnbBackendApplyOutcome {
-        if lnb_id != self.snapshot.target_lnb_id.0 {
-            return LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed);
-        }
-        LnbBackendApplyOutcome::Rejected(LnbFailureKind::DiseqcUnsupported)
     }
 }
 
@@ -250,7 +236,7 @@ mod tests {
                     let mut adapter =
                         ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit).unwrap();
                     let state = LnbElectricalState::safe();
-                    let outcome = adapter.apply_lnb_state(id.0, state);
+                    let outcome = adapter.apply_lnb_state(id, state);
                     let diagnostic = adapter.take_failure_diagnostic();
                     if profile == LnbRegistryProfile::NoPower {
                         assert_eq!(outcome, LnbBackendApplyOutcome::Applied);
@@ -646,7 +632,7 @@ mod tests {
                     for snapshot in [snapshot, fresh] {
                         let mut adapter =
                             ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit).unwrap();
-                        assert_eq!(adapter.apply_lnb_state(id.0, nonzero), failed);
+                        assert_eq!(adapter.apply_lnb_state(id, nonzero), failed);
                         let diagnostic = adapter.take_failure_diagnostic().unwrap();
                         assert_eq!(diagnostic.class, LnbBackendFailureClass::Indeterminate);
                         assert!(matches!(
