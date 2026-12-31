@@ -2773,7 +2773,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
             .unwrap();
         txn.fence_frontend_worker_replacement_generation(frontend_id.0, locked_generation)
             .unwrap();
-        txn.begin_frontend_scan_session(
+        txn.commit_frontend_scan_after_fence(
             frontend_id.0,
             locked_generation,
             scan_request.clone(),
@@ -2810,6 +2810,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
     #[test]
     fn committed_scan_continuation_preserves_acceptance_and_reservation_errors() {
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+        let peer_dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/zero");
         use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
         use std::sync::{Arc, Mutex};
 
@@ -2850,10 +2851,19 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                     ] {
                         let (mut service, _) = match pairing {
                             Pairing::IndependentRailPeer => {
+                                let first_path = dvb_adapter.frontend_path();
+                                let second_path = peer_dvb_adapter.frontend_path();
+                                let (first, second) = if profile
+                                    == LnbRegistryProfile::EarthPt1FixedLnb
+                                {
+                                    (first_path.to_str().unwrap(), second_path.to_str().unwrap())
+                                } else {
+                                    ("/dev/null", "/dev/zero")
+                                };
                                 let mut service = power_profile_pair_runtime_on_device(
                                     profile,
-                                    "/dev/null",
-                                    "/dev/zero",
+                                    first,
+                                    second,
                                     "other-lnb",
                                 );
                                 let object = open_frontend(&mut service, frontend);

@@ -518,26 +518,6 @@ impl FrontendRuntime {
         Ok(())
     }
 
-    pub fn install_live_reader_for_fenced_worker_generation(
-        &mut self,
-        generation: u64,
-        reader: FrontendLiveReaderDescriptor,
-        kind: FrontendWorkerKind,
-    ) -> Result<(), HalError> {
-        if !self.accepts_fenced_operation_start(generation) {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "未消費のフロントエンド開始世代が必要です",
-            ));
-        }
-        self.set_live_reader_descriptor(reader);
-        match kind {
-            FrontendWorkerKind::Tune => self.mark_tuning(generation),
-            FrontendWorkerKind::Scan => self.mark_scanning(generation),
-        }
-        Ok(())
-    }
-
     pub fn commit_tune_after_fence(
         &mut self,
         generation: u64,
@@ -879,24 +859,6 @@ impl FrontendRuntime {
         Ok(next_sequence)
     }
 
-    pub fn begin_scan_session(
-        &mut self,
-        generation: u64,
-        scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
-    ) -> Result<(), HalError> {
-        if !self.accepts_fenced_operation_start(generation) {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "scan session requires the matching unused fenced frontend generation",
-            ));
-        }
-        let session = FrontendScanSession::start(generation, scan_request, candidates)?;
-        self.mark_scanning(generation);
-        self.scan_session = Some(session);
-        Ok(())
-    }
-
     fn scan_session_for_current_operation(
         &mut self,
         generation: u64,
@@ -1015,41 +977,6 @@ impl FrontendRuntime {
         let session =
             self.scan_session_for_current_operation(generation, &[FrontendScanPhase::Running])?;
         session.mark_locked_reported()?;
-        self.live_reader_descriptor = None;
-        self.set_signal_state(FrontendSignalState::Unknown);
-        self.state = FrontendRuntimeState::Idle;
-        Ok(())
-    }
-
-    pub fn complete_locked_scan_continuation(
-        &mut self,
-        generation: u64,
-        scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
-    ) -> Result<(), HalError> {
-        let previous_generation = self.generation;
-        if previous_generation.checked_add(1) != Some(generation)
-            || !self.is_locked_scan_continuation(&scan_request)
-        {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "scan continuation requires a matching locked-report session",
-            ));
-        }
-        let mut session = FrontendScanSession::start(generation, scan_request, candidates)?;
-        self.cancel_scan_session(
-            previous_generation,
-            FrontendWorkerCancelReason::SupersededByNewRequest,
-        )?;
-        self.commit_generation(generation)?;
-        self.mark_scanning(generation);
-        session.complete();
-        self.scan_session = Some(session);
-        self.record_terminal_event(FrontendTerminalEvent {
-            generation,
-            kind: FrontendTerminalEventKind::ScanEnd,
-            reason: FrontendTerminalEventReason::End,
-        });
         self.live_reader_descriptor = None;
         self.set_signal_state(FrontendSignalState::Unknown);
         self.state = FrontendRuntimeState::Idle;
@@ -1888,7 +1815,7 @@ mod tests {
     #[test]
     fn scan_session_requires_matching_generation() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
-        runtime.commit_generation(1).unwrap();
+        runtime.fence_for_worker_replacement(1).unwrap();
         let request = maleicacid_tuner_hal2_common::FrontendTuneRequest {
             system: maleicacid_tuner_hal2_common::FrontendSystem::IsdbT,
             frequency: 473_142_857,
@@ -1901,16 +1828,34 @@ mod tests {
             partial_reception:
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
+        let before = runtime.snapshot();
         assert!(runtime
-            .begin_scan_session(
+            .commit_scan_after_fence(
                 2,
+                scan_notification_test_reader(),
                 (
                     maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
                     request.clone()
                 ),
-                vec![request]
+                vec![request.clone()]
             )
             .is_err());
+        assert_eq!(runtime.snapshot(), before);
+        runtime
+            .commit_scan_after_fence(
+                1,
+                scan_notification_test_reader(),
+                (
+                    maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                    request.clone(),
+                ),
+                vec![request],
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.state(),
+            FrontendRuntimeState::Scanning { generation: 1 }
+        );
     }
 
     #[test]
@@ -2027,7 +1972,12 @@ mod tests {
                 let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
                 runtime.fence_for_worker_replacement(1).unwrap();
                 runtime
-                    .begin_scan_session(1, scan_request.clone(), vec![request.clone()])
+                    .commit_scan_after_fence(
+                        1,
+                        scan_notification_test_reader(),
+                        scan_request.clone(),
+                        vec![request.clone()],
+                    )
                     .unwrap();
                 runtime.mark_scan_session_locked_reported(1).unwrap();
                 let generation = if fenced {
@@ -2053,20 +2003,26 @@ mod tests {
                             FrontendWorkerKind::Tune
                         };
                         if fenced {
-                            runtime
-                                .install_live_reader_for_fenced_worker_generation(
-                                    generation, reader, kind,
-                                )
-                                .unwrap();
+                            commit_test_worker(
+                                &mut runtime,
+                                generation,
+                                reader,
+                                kind,
+                                &scan_request,
+                                std::slice::from_ref(&request),
+                            )
+                            .unwrap();
                         } else {
                             let before = runtime.snapshot();
-                            assert!(runtime
-                                .install_live_reader_for_fenced_worker_generation(
-                                    generation,
-                                    reader.clone(),
-                                    kind
-                                )
-                                .is_err());
+                            assert!(commit_test_worker(
+                                &mut runtime,
+                                generation,
+                                reader.clone(),
+                                kind,
+                                &scan_request,
+                                std::slice::from_ref(&request)
+                            )
+                            .is_err());
                             assert_eq!(runtime.snapshot(), before);
                             // 不正な状態の防御を独立に確認する試験内の注入。
                             runtime.set_live_reader_descriptor(reader);
@@ -2096,15 +2052,7 @@ mod tests {
                     "{fenced} {boundary:?}"
                 );
                 let before = runtime.snapshot();
-                let complete = |runtime: &mut FrontendRuntime, generation, request, candidates| {
-                    if fenced {
-                        runtime.complete_locked_scan_continuation_after_fence(
-                            generation, request, candidates,
-                        )
-                    } else {
-                        runtime.complete_locked_scan_continuation(generation, request, candidates)
-                    }
-                };
+                let complete = FrontendRuntime::complete_locked_scan_continuation_after_fence;
                 if valid {
                     let different_mode = (
                         maleicacid_tuner_hal2_common::FrontendScanMode::Blind,
@@ -2125,10 +2073,10 @@ mod tests {
                 }
                 assert_eq!(
                     complete(&mut runtime, 2, scan_request.clone(), vec![request.clone()]).is_ok(),
-                    valid,
+                    fenced && valid,
                     "{fenced} {boundary:?}"
                 );
-                if valid {
+                if fenced && valid {
                     assert_eq!(runtime.generation(), 2);
                     assert_eq!(runtime.state(), FrontendRuntimeState::Idle);
                     assert_eq!(
@@ -2164,7 +2112,12 @@ mod tests {
                 let mut current = test_runtime(7, FrontendBackendKind::Px4CharDevice);
                 current.fence_for_worker_replacement(1).unwrap();
                 current
-                    .begin_scan_session(1, scan_request.clone(), vec![request.clone()])
+                    .commit_scan_after_fence(
+                        1,
+                        scan_notification_test_reader(),
+                        scan_request.clone(),
+                        vec![request.clone()],
+                    )
                     .unwrap();
                 current.mark_scan_session_locked_reported(1).unwrap();
                 match transition {
@@ -2182,7 +2135,7 @@ mod tests {
                     let before = current.snapshot();
                     assert!(!current.is_locked_scan_continuation(&scan_request));
                     assert!(current
-                        .complete_locked_scan_continuation(
+                        .complete_locked_scan_continuation_after_fence(
                             2,
                             scan_request.clone(),
                             vec![request.clone()]
@@ -2217,7 +2170,12 @@ mod tests {
                 let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
                 runtime.fence_for_worker_replacement(1).unwrap();
                 runtime
-                    .begin_scan_session(1, scan_request.clone(), vec![request.clone()])
+                    .commit_scan_after_fence(
+                        1,
+                        scan_notification_test_reader(),
+                        scan_request.clone(),
+                        vec![request.clone()],
+                    )
                     .unwrap();
                 runtime.mark_scan_session_locked_reported(1).unwrap();
                 let reader = FrontendLiveReaderDescriptor::px4_from_control_fd(
@@ -2227,11 +2185,7 @@ mod tests {
                 if fenced_install {
                     runtime.fence_for_worker_replacement(2).unwrap();
                     runtime
-                        .install_live_reader_for_fenced_worker_generation(
-                            2,
-                            reader,
-                            FrontendWorkerKind::Tune,
-                        )
+                        .commit_tune_after_fence(2, reader, request.clone())
                         .unwrap();
                 } else {
                     runtime
@@ -2295,21 +2249,40 @@ mod tests {
         let candidates = vec![request; count];
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
         runtime.fence_for_worker_replacement(1).unwrap();
-        if with_reader {
-            runtime
-                .commit_scan_after_fence(
-                    1,
-                    scan_notification_test_reader(),
-                    scan_request.clone(),
-                    candidates.clone(),
-                )
-                .unwrap();
-        } else {
-            runtime
-                .begin_scan_session(1, scan_request.clone(), candidates.clone())
-                .unwrap();
+        runtime
+            .commit_scan_after_fence(
+                1,
+                scan_notification_test_reader(),
+                scan_request.clone(),
+                candidates.clone(),
+            )
+            .unwrap();
+        if !with_reader {
+            // 読取り記述子が欠けた場合の防御を試験内で独立に検査する。
+            runtime.clear_live_reader_descriptor();
         }
         (runtime, scan_request, candidates)
+    }
+
+    fn commit_test_worker(
+        runtime: &mut FrontendRuntime,
+        generation: u64,
+        reader: FrontendLiveReaderDescriptor,
+        kind: FrontendWorkerKind,
+        scan_request: &FrontendScanRequest,
+        candidates: &[FrontendTuneRequest],
+    ) -> Result<(), HalError> {
+        match kind {
+            FrontendWorkerKind::Tune => {
+                runtime.commit_tune_after_fence(generation, reader, scan_request.1.clone())
+            }
+            FrontendWorkerKind::Scan => runtime.commit_scan_after_fence(
+                generation,
+                reader,
+                scan_request.clone(),
+                candidates.to_vec(),
+            ),
+        }
     }
 
     fn scan_notification_test_reader() -> FrontendLiveReaderDescriptor {
@@ -2391,10 +2364,11 @@ mod tests {
                             } else if matches!(boundary, Boundary::ClosingThenScanInstall) {
                                 let before = runtime.snapshot();
                                 assert!(runtime
-                                    .install_live_reader_for_fenced_worker_generation(
+                                    .commit_scan_after_fence(
                                         1,
                                         scan_notification_test_reader(),
-                                        FrontendWorkerKind::Scan,
+                                        scan_request.clone(),
+                                        candidates.clone()
                                     )
                                     .is_err());
                                 assert_eq!(runtime.snapshot(), before);
@@ -2417,30 +2391,34 @@ mod tests {
                         }
                         Boundary::TuneInstall | Boundary::ScanInstall => {
                             let before = runtime.snapshot();
-                            assert!(runtime
-                                .install_live_reader_for_fenced_worker_generation(
-                                    1,
-                                    scan_notification_test_reader(),
-                                    if matches!(boundary, Boundary::TuneInstall) {
-                                        FrontendWorkerKind::Tune
-                                    } else {
-                                        FrontendWorkerKind::Scan
-                                    },
-                                )
-                                .is_err());
+                            assert!(commit_test_worker(
+                                &mut runtime,
+                                1,
+                                scan_notification_test_reader(),
+                                if matches!(boundary, Boundary::TuneInstall) {
+                                    FrontendWorkerKind::Tune
+                                } else {
+                                    FrontendWorkerKind::Scan
+                                },
+                                &scan_request,
+                                &candidates
+                            )
+                            .is_err());
                             assert_eq!(runtime.snapshot(), before);
                             runtime.fence_for_worker_replacement(2).unwrap();
-                            runtime
-                                .install_live_reader_for_fenced_worker_generation(
-                                    2,
-                                    scan_notification_test_reader(),
-                                    if matches!(boundary, Boundary::TuneInstall) {
-                                        FrontendWorkerKind::Tune
-                                    } else {
-                                        FrontendWorkerKind::Scan
-                                    },
-                                )
-                                .unwrap();
+                            commit_test_worker(
+                                &mut runtime,
+                                2,
+                                scan_notification_test_reader(),
+                                if matches!(boundary, Boundary::TuneInstall) {
+                                    FrontendWorkerKind::Tune
+                                } else {
+                                    FrontendWorkerKind::Scan
+                                },
+                                &scan_request,
+                                &candidates,
+                            )
+                            .unwrap();
                         }
                         Boundary::Fence => runtime.fence_for_worker_replacement(2).unwrap(),
                     }
@@ -2452,7 +2430,7 @@ mod tests {
                     let before = runtime.snapshot();
                     if runtime.generation() == 1 {
                         assert!(runtime
-                            .complete_locked_scan_continuation(
+                            .complete_locked_scan_continuation_after_fence(
                                 2,
                                 scan_request.clone(),
                                 candidates.clone()
@@ -2593,177 +2571,141 @@ mod tests {
     #[test]
     fn scan_start_uses_each_fenced_generation_once() {
         for first_with_reader in [false, true] {
-            for second_with_reader in [false, true] {
-                for count in [1, 2] {
-                    for request_change in 0..3 {
-                        for end in 0..15 {
-                            let (mut runtime, scan_request, _) =
-                                scan_notification_test_runtime(first_with_reader, count);
-                            match end {
-                                0 => {} // 実行中
-                                1 => runtime.mark_scan_session_locked_reported(1).unwrap(),
-                                2 => {
-                                    for index in 0..count {
-                                        assert_eq!(
-                                            runtime
-                                                .advance_scan_session_after_candidate(1)
-                                                .unwrap(),
-                                            index + 1 < count
-                                        );
-                                    }
-                                }
-                                3 => runtime
-                                    .cancel_scan_session(
-                                        1,
-                                        FrontendWorkerCancelReason::StopRequested,
-                                    )
-                                    .unwrap(),
-                                4 => runtime.mark_scan_session_backend_failed(1).unwrap(),
-                                5 => runtime
-                                    .mark_scan_submit_rejected_after_boundary(
-                                        1,
-                                        HalError::Unsupported("submit"),
-                                    )
-                                    .unwrap(),
-                                6 => runtime.mark_scan_session_callback_failed(1).unwrap(),
-                                7 => runtime.clear_live_reader_and_mark_closing(),
-                                8 => runtime.clear_live_reader_and_mark_idle(),
-                                9 | 10 => runtime
-                                    .record_backend_activation_failure_after_commit(
-                                        1,
-                                        HalError::Unsupported("activate"),
-                                        end == 9,
-                                    )
-                                    .unwrap(),
-                                11 => {
-                                    runtime.clear_live_reader_and_mark_closing();
-                                    runtime.clear_live_reader_and_mark_idle();
-                                }
-                                12 => {
-                                    runtime.mark_scan_session_backend_failed(1).unwrap();
-                                    runtime.clear_live_reader_and_mark_idle();
-                                }
-                                13 => {
-                                    for index in 0..count {
-                                        assert_eq!(
-                                            runtime
-                                                .advance_scan_session_after_candidate(1)
-                                                .unwrap(),
-                                            index + 1 < count
-                                        );
-                                    }
-                                    runtime.clear_live_reader_and_mark_idle();
-                                }
-                                14 => {
-                                    runtime.mark_scan_session_callback_failed(1).unwrap();
-                                    runtime.clear_live_reader_and_mark_idle();
-                                }
-                                // 外側のendは0..15に限定され、0～14を全て処理済み。
-                                _ => unreachable!(),
-                            }
-                            // 終端後のIdleでも、開始済みの同じ世代は別要求に再利用できない。
-                            let before = runtime.snapshot();
-                            let mut second = scan_request.clone();
-                            match request_change {
-                                0 => {}
-                                1 => second.1.frequency += 6_000_000,
-                                2 => {
-                                    second.0 = maleicacid_tuner_hal2_common::FrontendScanMode::Blind
-                                }
-                                // 外側のrequest_changeは0..3に限定され、0～2を全て処理済み。
-                                _ => unreachable!(),
-                            }
-                            let result = if second_with_reader {
-                                runtime.commit_scan_after_fence(
-                                    1,
-                                    scan_notification_test_reader(),
-                                    second.clone(),
-                                    vec![second.1.clone(); count],
-                                )
-                            } else {
-                                runtime.begin_scan_session(
-                                    1,
-                                    second.clone(),
-                                    vec![second.1.clone(); count],
-                                )
-                            };
-                            assert!(
-                        result.is_err(),
-                        "{first_with_reader} {second_with_reader} {count} {request_change} {end}"
-                    );
-                            assert_eq!(runtime.snapshot(), before);
-                            assert!(runtime
-                                .commit_tune_after_fence(
-                                    1,
-                                    scan_notification_test_reader(),
-                                    second.1.clone()
-                                )
-                                .is_err());
-                            for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
-                                assert!(runtime
-                                    .install_live_reader_for_fenced_worker_generation(
-                                        1,
-                                        scan_notification_test_reader(),
-                                        kind
-                                    )
-                                    .is_err());
-                            }
-                            assert_eq!(runtime.snapshot(), before);
-                            // 正規の次世代で異なる要求を確定し、旧通知をすべて棄却する。
-                            runtime.fence_for_worker_replacement(2).unwrap();
-                            let same_locked_continuation = end == 1 && request_change == 0;
-                            if same_locked_continuation {
-                                runtime
-                                    .complete_locked_scan_continuation_after_fence(
-                                        2,
-                                        second.clone(),
-                                        vec![second.1.clone(); count],
-                                    )
-                                    .unwrap();
-                            } else if second_with_reader {
-                                runtime
-                                    .commit_scan_after_fence(
-                                        2,
-                                        scan_notification_test_reader(),
-                                        second.clone(),
-                                        vec![second.1.clone(); count],
-                                    )
-                                    .unwrap();
-                            } else {
-                                runtime
-                                    .begin_scan_session(
-                                        2,
-                                        second.clone(),
-                                        vec![second.1.clone(); count],
-                                    )
-                                    .unwrap();
-                            }
-                            assert_scan_notifications_rejected(&mut runtime, 1);
-                            let before = runtime.snapshot();
-                            assert!(runtime
-                                .record_scan_cancelled(1, FrontendWorkerCancelReason::StopRequested)
-                                .is_err());
-                            assert!(runtime
-                                .record_signal_state(1, FrontendSignalState::Locked)
-                                .is_err());
-                            assert_eq!(runtime.snapshot(), before);
-                            if same_locked_continuation {
-                                assert_eq!(
-                                    runtime
-                                        .terminal_events()
-                                        .iter()
-                                        .filter(|event| event.generation == 2
-                                            && event.kind == FrontendTerminalEventKind::ScanEnd)
-                                        .count(),
-                                    1
-                                );
-                            } else {
+            for count in [1, 2] {
+                for request_change in 0..3 {
+                    for end in 0..15 {
+                        let (mut runtime, scan_request, _) =
+                            scan_notification_test_runtime(first_with_reader, count);
+                        match end {
+                            0 => {} // 実行中
+                            1 => runtime.mark_scan_session_locked_reported(1).unwrap(),
+                            2 => {
                                 for index in 0..count {
                                     assert_eq!(
-                                        runtime.advance_scan_session_after_candidate(2).unwrap(),
+                                        runtime.advance_scan_session_after_candidate(1).unwrap(),
                                         index + 1 < count
                                     );
                                 }
+                            }
+                            3 => runtime
+                                .cancel_scan_session(1, FrontendWorkerCancelReason::StopRequested)
+                                .unwrap(),
+                            4 => runtime.mark_scan_session_backend_failed(1).unwrap(),
+                            5 => runtime
+                                .mark_scan_submit_rejected_after_boundary(
+                                    1,
+                                    HalError::Unsupported("submit"),
+                                )
+                                .unwrap(),
+                            6 => runtime.mark_scan_session_callback_failed(1).unwrap(),
+                            7 => runtime.clear_live_reader_and_mark_closing(),
+                            8 => runtime.clear_live_reader_and_mark_idle(),
+                            9 | 10 => runtime
+                                .record_backend_activation_failure_after_commit(
+                                    1,
+                                    HalError::Unsupported("activate"),
+                                    end == 9,
+                                )
+                                .unwrap(),
+                            11 => {
+                                runtime.clear_live_reader_and_mark_closing();
+                                runtime.clear_live_reader_and_mark_idle();
+                            }
+                            12 => {
+                                runtime.mark_scan_session_backend_failed(1).unwrap();
+                                runtime.clear_live_reader_and_mark_idle();
+                            }
+                            13 => {
+                                for index in 0..count {
+                                    assert_eq!(
+                                        runtime.advance_scan_session_after_candidate(1).unwrap(),
+                                        index + 1 < count
+                                    );
+                                }
+                                runtime.clear_live_reader_and_mark_idle();
+                            }
+                            14 => {
+                                runtime.mark_scan_session_callback_failed(1).unwrap();
+                                runtime.clear_live_reader_and_mark_idle();
+                            }
+                            // 外側のendは0..15に限定され、0～14を全て処理済み。
+                            _ => unreachable!(),
+                        }
+                        // 終端後のIdleでも、開始済みの同じ世代は別要求に再利用できない。
+                        let before = runtime.snapshot();
+                        let mut second = scan_request.clone();
+                        match request_change {
+                            0 => {}
+                            1 => second.1.frequency += 6_000_000,
+                            2 => second.0 = maleicacid_tuner_hal2_common::FrontendScanMode::Blind,
+                            // 外側のrequest_changeは0..3に限定され、0～2を全て処理済み。
+                            _ => unreachable!(),
+                        }
+                        let result = runtime.commit_scan_after_fence(
+                            1,
+                            scan_notification_test_reader(),
+                            second.clone(),
+                            vec![second.1.clone(); count],
+                        );
+                        assert!(
+                            result.is_err(),
+                            "{first_with_reader} {count} {request_change} {end}"
+                        );
+                        assert_eq!(runtime.snapshot(), before);
+                        assert!(runtime
+                            .commit_tune_after_fence(
+                                1,
+                                scan_notification_test_reader(),
+                                second.1.clone()
+                            )
+                            .is_err());
+                        assert_eq!(runtime.snapshot(), before);
+                        // 正規の次世代で異なる要求を確定し、旧通知をすべて棄却する。
+                        runtime.fence_for_worker_replacement(2).unwrap();
+                        let same_locked_continuation = end == 1 && request_change == 0;
+                        if same_locked_continuation {
+                            runtime
+                                .complete_locked_scan_continuation_after_fence(
+                                    2,
+                                    second.clone(),
+                                    vec![second.1.clone(); count],
+                                )
+                                .unwrap();
+                        } else {
+                            runtime
+                                .commit_scan_after_fence(
+                                    2,
+                                    scan_notification_test_reader(),
+                                    second.clone(),
+                                    vec![second.1.clone(); count],
+                                )
+                                .unwrap();
+                        }
+                        assert_scan_notifications_rejected(&mut runtime, 1);
+                        let before = runtime.snapshot();
+                        assert!(runtime
+                            .record_scan_cancelled(1, FrontendWorkerCancelReason::StopRequested)
+                            .is_err());
+                        assert!(runtime
+                            .record_signal_state(1, FrontendSignalState::Locked)
+                            .is_err());
+                        assert_eq!(runtime.snapshot(), before);
+                        if same_locked_continuation {
+                            assert_eq!(
+                                runtime
+                                    .terminal_events()
+                                    .iter()
+                                    .filter(|event| event.generation == 2
+                                        && event.kind == FrontendTerminalEventKind::ScanEnd)
+                                    .count(),
+                                1
+                            );
+                        } else {
+                            for index in 0..count {
+                                assert_eq!(
+                                    runtime.advance_scan_session_after_candidate(2).unwrap(),
+                                    index + 1 < count
+                                );
                             }
                         }
                     }
@@ -2775,96 +2717,78 @@ mod tests {
     #[test]
     fn fenced_start_validation_failure_does_not_consume_but_other_boundaries_do() {
         let (_, scan_request, candidates) = scan_notification_test_runtime(false, 1);
-        for with_reader in [false, true] {
-            let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
-            let before = runtime.snapshot();
-            assert!(runtime
-                .begin_scan_session(0, scan_request.clone(), candidates.clone())
-                .is_err());
-            assert!(runtime
-                .commit_scan_after_fence(
-                    0,
-                    scan_notification_test_reader(),
-                    scan_request.clone(),
-                    candidates.clone()
-                )
-                .is_err());
-            assert_eq!(runtime.snapshot(), before);
-            runtime.fence_for_worker_replacement(1).unwrap();
-            let prepared = runtime.snapshot();
-            let result = if with_reader {
-                runtime.commit_scan_after_fence(
-                    1,
-                    scan_notification_test_reader(),
-                    scan_request.clone(),
-                    Vec::new(),
-                )
-            } else {
-                runtime.begin_scan_session(1, scan_request.clone(), Vec::new())
-            };
-            assert!(result.is_err());
-            assert_eq!(runtime.snapshot(), prepared);
-            if with_reader {
-                runtime
-                    .commit_scan_after_fence(
-                        1,
-                        scan_notification_test_reader(),
-                        scan_request.clone(),
-                        candidates.clone(),
-                    )
-                    .unwrap();
-            } else {
-                runtime
-                    .begin_scan_session(1, scan_request.clone(), candidates.clone())
-                    .unwrap();
-            }
-            runtime.mark_scan_session_locked_reported(1).unwrap();
-            runtime.fence_for_worker_replacement(2).unwrap();
-            let before = runtime.snapshot();
-            assert!(runtime
-                .complete_locked_scan_continuation_after_fence(2, scan_request.clone(), Vec::new())
-                .is_err());
-            assert_eq!(runtime.snapshot(), before);
+        let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
+        let before = runtime.snapshot();
+        assert!(runtime
+            .commit_scan_after_fence(
+                0,
+                scan_notification_test_reader(),
+                scan_request.clone(),
+                candidates.clone()
+            )
+            .is_err());
+        assert_eq!(runtime.snapshot(), before);
+        runtime.fence_for_worker_replacement(1).unwrap();
+        let prepared = runtime.snapshot();
+        let result = runtime.commit_scan_after_fence(
+            1,
+            scan_notification_test_reader(),
+            scan_request.clone(),
+            Vec::new(),
+        );
+        assert!(result.is_err());
+        assert_eq!(runtime.snapshot(), prepared);
+        runtime
+            .commit_scan_after_fence(
+                1,
+                scan_notification_test_reader(),
+                scan_request.clone(),
+                candidates.clone(),
+            )
+            .unwrap();
+        runtime.mark_scan_session_locked_reported(1).unwrap();
+        runtime.fence_for_worker_replacement(2).unwrap();
+        let before = runtime.snapshot();
+        assert!(runtime
+            .complete_locked_scan_continuation_after_fence(2, scan_request.clone(), Vec::new())
+            .is_err());
+        assert_eq!(runtime.snapshot(), before);
+        runtime
+            .complete_locked_scan_continuation_after_fence(
+                2,
+                scan_request.clone(),
+                candidates.clone(),
+            )
+            .unwrap();
+        assert_eq!(
             runtime
-                .complete_locked_scan_continuation_after_fence(
-                    2,
-                    scan_request.clone(),
-                    candidates.clone(),
-                )
-                .unwrap();
-            assert_eq!(
-                runtime
-                    .terminal_events()
-                    .iter()
-                    .filter(|event| event.generation == 2
-                        && event.kind == FrontendTerminalEventKind::ScanEnd)
-                    .count(),
-                1
-            );
-            let before = runtime.snapshot();
-            assert!(runtime
-                .complete_locked_scan_continuation_after_fence(
-                    2,
-                    scan_request.clone(),
-                    candidates.clone()
-                )
-                .is_err());
-            assert!(runtime
-                .begin_scan_session(2, scan_request.clone(), candidates.clone())
-                .is_err());
-            assert!(runtime
-                .commit_scan_after_fence(
-                    2,
-                    scan_notification_test_reader(),
-                    scan_request.clone(),
-                    candidates.clone()
-                )
-                .is_err());
-            assert_eq!(runtime.snapshot(), before);
-        }
-        for end in 0..8 {
+                .terminal_events()
+                .iter()
+                .filter(|event| event.generation == 2
+                    && event.kind == FrontendTerminalEventKind::ScanEnd)
+                .count(),
+            1
+        );
+        let before = runtime.snapshot();
+        assert!(runtime
+            .complete_locked_scan_continuation_after_fence(
+                2,
+                scan_request.clone(),
+                candidates.clone()
+            )
+            .is_err());
+        assert!(runtime
+            .commit_scan_after_fence(
+                2,
+                scan_notification_test_reader(),
+                scan_request.clone(),
+                candidates.clone()
+            )
+            .is_err());
+        assert_eq!(runtime.snapshot(), before);
+        for end in 0..6 {
             // 開始入口ごとに別の実行時状態を構築し、拒否を独立に検査する。
-            for start in 0..5 {
+            for start in 0..2 {
                 let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
                 runtime.fence_for_worker_replacement(1).unwrap();
                 match end {
@@ -2875,7 +2799,12 @@ mod tests {
                         .unwrap(),
                     3 => {
                         runtime
-                            .begin_scan_session(1, scan_request.clone(), candidates.clone())
+                            .commit_scan_after_fence(
+                                1,
+                                scan_notification_test_reader(),
+                                scan_request.clone(),
+                                candidates.clone(),
+                            )
                             .unwrap();
                         runtime
                             .record_backend_activation_failure_after_commit(
@@ -2885,25 +2814,15 @@ mod tests {
                             )
                             .unwrap();
                     }
-                    4..=7 => {
-                        if end < 6 {
-                            runtime
-                                .commit_tune_after_fence(
-                                    1,
-                                    scan_notification_test_reader(),
-                                    candidates[0].clone(),
-                                )
-                                .unwrap();
-                        } else {
-                            runtime
-                                .install_live_reader_for_fenced_worker_generation(
-                                    1,
-                                    scan_notification_test_reader(),
-                                    FrontendWorkerKind::Tune,
-                                )
-                                .unwrap();
-                        }
-                        // 両方の選局開始入口について、無信号と送信拒否を個別に検査する。
+                    4..=5 => {
+                        runtime
+                            .commit_tune_after_fence(
+                                1,
+                                scan_notification_test_reader(),
+                                candidates[0].clone(),
+                            )
+                            .unwrap();
+                        // 選局開始後の無信号と送信拒否を個別に検査する。
                         if end % 2 == 0 {
                             runtime.mark_tune_no_signal(1).unwrap();
                         } else {
@@ -2915,7 +2834,7 @@ mod tests {
                                 .unwrap();
                         }
                     }
-                    // 外側のendは0..8に限定され、0～7を全て処理済み。
+                    // 外側のendは0..6に限定され、0～5を全て処理済み。
                     _ => unreachable!(),
                 }
                 // 閉鎖・停止失敗後にIdleへ戻す対照だけを残す。既にIdleの終端では
@@ -2927,28 +2846,18 @@ mod tests {
                 assert!(runtime.live_reader_descriptor().is_none());
                 let before = runtime.snapshot();
                 let result = match start {
-                    0 => runtime.begin_scan_session(1, scan_request.clone(), candidates.clone()),
-                    1 => runtime.commit_scan_after_fence(
+                    0 => runtime.commit_scan_after_fence(
                         1,
                         scan_notification_test_reader(),
                         scan_request.clone(),
                         candidates.clone(),
                     ),
-                    2 => runtime.commit_tune_after_fence(
+                    1 => runtime.commit_tune_after_fence(
                         1,
                         scan_notification_test_reader(),
                         candidates[0].clone(),
                     ),
-                    3 | 4 => runtime.install_live_reader_for_fenced_worker_generation(
-                        1,
-                        scan_notification_test_reader(),
-                        if start == 3 {
-                            FrontendWorkerKind::Scan
-                        } else {
-                            FrontendWorkerKind::Tune
-                        },
-                    ),
-                    // 外側のstartは0..5に限定され、0～4を全て処理済み。
+                    // 外側のstartは0..2に限定され、0～1を全て処理済み。
                     _ => unreachable!(),
                 };
                 assert!(result.is_err(), "end={end} start={start}");
@@ -2984,19 +2893,17 @@ mod tests {
                         )
                         .is_err());
                     assert_eq!(runtime.snapshot(), fenced);
-                    if with_reader {
-                        runtime
-                            .commit_scan_after_fence(
-                                1,
-                                scan_notification_test_reader(),
-                                scan_request.clone(),
-                                candidates.clone(),
-                            )
-                            .unwrap();
-                    } else {
-                        runtime
-                            .begin_scan_session(1, scan_request.clone(), candidates.clone())
-                            .unwrap();
+                    runtime
+                        .commit_scan_after_fence(
+                            1,
+                            scan_notification_test_reader(),
+                            scan_request.clone(),
+                            candidates.clone(),
+                        )
+                        .unwrap();
+                    if !with_reader {
+                        // 読取り記述子が欠けた場合も、確定済み操作の失敗を検査する。
+                        runtime.clear_live_reader_descriptor();
                     }
                     match end {
                         0 => {}
@@ -3071,8 +2978,9 @@ mod tests {
                 maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
         };
         runtime
-            .begin_scan_session(
+            .commit_scan_after_fence(
                 1,
+                scan_notification_test_reader(),
                 (
                     maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
                     request.clone(),

@@ -5100,13 +5100,11 @@ mod tests {
                 .fence_frontend_worker_replacement_generation(frontend_id, generation + 1)
                 .unwrap();
             guard
-                .registry_mut_for_test()
-                .frontend_runtime_mut(FrontendRuntimeId(frontend_id))
-                .unwrap()
-                .install_live_reader_for_fenced_worker_generation(
+                .frontend_txn()
+                .commit_frontend_tune_after_fence(
+                    frontend_id,
                     generation + 1,
-                    descriptor.clone(),
-                    kind,
+                    isdbt_request(473_142_857),
                 )
                 .unwrap();
         }

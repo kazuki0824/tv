@@ -111,26 +111,6 @@ impl TunerServiceRuntime {
         )
     }
 
-    #[cfg(test)]
-    fn transact_begin_frontend_scan_session(
-        &mut self,
-        frontend_id: i32,
-        generation: u64,
-        scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
-    ) -> Result<(), HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime_mut(crate::registry::FrontendRuntimeId(frontend_id))
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.begin_scan_session(generation, scan_request, candidates)
-    }
-
     fn transact_cancel_frontend_scan_session(
         &mut self,
         frontend_id: i32,
@@ -871,22 +851,6 @@ impl<'a> FrontendTxn<'a> {
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
         self.runtime
             .transact_close_frontend_live_data_and_unbind(frontend_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn begin_frontend_scan_session(
-        &mut self,
-        frontend_id: i32,
-        generation: u64,
-        scan_request: FrontendScanRequest,
-        candidates: Vec<FrontendTuneRequest>,
-    ) -> Result<(), HalError> {
-        self.runtime.transact_begin_frontend_scan_session(
-            frontend_id,
-            generation,
-            scan_request,
-            candidates,
-        )
     }
 
     pub(crate) fn cancel_frontend_scan_session(

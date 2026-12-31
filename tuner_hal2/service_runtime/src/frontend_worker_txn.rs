@@ -11728,10 +11728,12 @@ mod scan_contract_tests {
 
     #[test]
     fn scan_continuation_requires_next_generation_and_settles_reaper_and_power() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb_on_device;
         use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
         use maleicacid_tuner_hal2_lnb::LnbVoltage;
 
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+        let dvb_path = dvb_adapter.frontend_path();
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
         for profile in [
@@ -11744,7 +11746,12 @@ mod scan_contract_tests {
                 for (advance_count, foreign_reservation) in
                     [(0, false), (1, false), (2, false), (1, true)]
                 {
-                    let mut service = runtime_with_lnb(profile);
+                    let control = if profile == LnbRegistryProfile::EarthPt1FixedLnb {
+                        dvb_path.to_str().unwrap()
+                    } else {
+                        "/dev/null"
+                    };
+                    let mut service = runtime_with_lnb_on_device(profile, control);
                     let object = open_frontend_with_fixed_15v_for_test(
                         &mut service,
                         frontend_id,
@@ -11774,7 +11781,7 @@ mod scan_contract_tests {
                             .unwrap();
                         txn.fence_frontend_worker_replacement_generation(frontend_id.0, generation)
                             .unwrap();
-                        txn.begin_frontend_scan_session(
+                        txn.commit_frontend_scan_after_fence(
                             frontend_id.0,
                             generation,
                             (FrontendScanMode::Auto, request.clone()),

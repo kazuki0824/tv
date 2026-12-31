@@ -2005,10 +2005,11 @@ mod backend_observation_tests {
 
     #[test]
     fn observation_retains_frontend_reports_io_failure_and_loss_counters() {
-        use maleicacid_tuner_hal2_common::{FrontendDevicePath, HalErrorDetail};
-        use maleicacid_tuner_hal2_device::{
-            FrontendLivePumpReport, FrontendLiveReaderDescriptor, FrontendWorkerKind,
+        use maleicacid_tuner_hal2_common::{
+            FrontendDevicePath, FrontendIsdbtPartialReceptionRequirement, FrontendSystem,
+            FrontendTuneRequest, HalErrorDetail,
         };
+        use maleicacid_tuner_hal2_device::{FrontendLivePumpReport, FrontendLiveReaderDescriptor};
         let mut frontend = FrontendRuntime::new_with_frontend_control_fd(
             7,
             FrontendControlFd::new(
@@ -2018,13 +2019,23 @@ mod backend_observation_tests {
         );
         frontend.fence_for_worker_replacement(1).unwrap();
         frontend
-            .install_live_reader_for_fenced_worker_generation(
+            .commit_tune_after_fence(
                 1,
                 FrontendLiveReaderDescriptor::dvb_dvr_device(
                     7,
                     FrontendDevicePath::new("/dev/dvb/adapter0/dvr0"),
                 ),
-                FrontendWorkerKind::Tune,
+                FrontendTuneRequest {
+                    system: FrontendSystem::IsdbT,
+                    frequency: 473_142_857,
+                    end_frequency: None,
+                    stream_id: None,
+                    stream_id_kind: None,
+                    bandwidth_hz: Some(6_000_000),
+                    symbol_rate: None,
+                    isdbt_layer_settings: Vec::new(),
+                    partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                },
             )
             .unwrap();
         let report = FrontendLivePumpReport {
