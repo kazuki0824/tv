@@ -588,6 +588,112 @@ mod tests {
     }
 
     #[test]
+    fn root_preparation_and_runtime_rollback_failure_still_cancels_prepared_registration() {
+        use crate::registry::{DemuxRuntimeId, FrontendRuntimeId};
+        use maleicacid_tuner_hal2_common::{HalInternalKind, HalInvalidStateKind};
+
+        for request in [
+            RootOpenRequest::Demux,
+            RootOpenRequest::DemuxById(1),
+            RootOpenRequest::Descrambler,
+        ] {
+            let mut runtime = shared_power_profile_runtime(LnbRegistryProfile::Px4Device15VOnly);
+            let (other, other_id) = runtime
+                .root_open_txn()
+                .open_root_object(RootOpenRequest::DemuxById(2))
+                .unwrap();
+            assert_eq!(other_id, 2);
+            runtime.set_demux_frontend_data_source(other_id, 1).unwrap();
+            let other_demux_id = DemuxRuntimeId(other_id);
+            let other_demux = runtime.registry().demux_runtime(other_demux_id).unwrap();
+            let (other_generation, other_state) = (other_demux.generation(), other_demux.state());
+
+            let prepared = runtime.root_open_txn().prepare_request(request).unwrap();
+            assert_eq!(prepared.lifecycle, RuntimeObjectLifecycle::Prepared);
+            assert_eq!(prepared.object_kind(), request.object_kind());
+            assert_resource(&runtime, &prepared, true);
+            let id = i32::try_from(prepared.public_runtime_id().0).unwrap();
+            // runtimeの登録解除のみ先行させ、Preparedの登録は残す。
+            let cleanup = match request {
+                RootOpenRequest::Demux | RootOpenRequest::DemuxById(_) => {
+                    assert_eq!(id, 1);
+                    assert_eq!(
+                        runtime.unregister_demux_runtime(id).unwrap().unwrap().id.0,
+                        id
+                    );
+                    assert!(runtime
+                        .registry()
+                        .demux_runtime(DemuxRuntimeId(id))
+                        .is_none());
+                    HalError::cleanup_failed(
+                        "demux root object open rollback",
+                        format!("demux runtime is missing during rollback: id={id}"),
+                    )
+                }
+                RootOpenRequest::Descrambler => {
+                    assert_eq!(
+                        runtime
+                            .unregister_descrambler_runtime(id)
+                            .unwrap()
+                            .unwrap()
+                            .id
+                            .0,
+                        id
+                    );
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "descrambler session is closed",
+                    )
+                }
+                _ => unreachable!(),
+            };
+            assert_resource(&runtime, &prepared, false);
+            assert_eq!(
+                runtime.object_table().entry(prepared.object_id()),
+                Some(&prepared)
+            );
+
+            let result = runtime
+                .root_open_txn()
+                .finish_prepared_root(prepared.clone(), AidlObjectKind::Lnb);
+            assert_eq!(
+                result,
+                Err(HalError::ComposedFailure {
+                    context: "root object preparation failure",
+                    primary: Box::new(HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "object kind mismatch",
+                    )),
+                    cleanup: Box::new(cleanup),
+                }),
+                "{request:?}"
+            );
+            assert!(runtime.object_table().entry(prepared.object_id()).is_none());
+            assert_resource(&runtime, &prepared, false);
+            assert_eq!(
+                runtime.object_table().entry(other.object_id()),
+                Some(&other)
+            );
+            assert_resource(&runtime, &other, true);
+            let other_demux = runtime.registry().demux_runtime(other_demux_id).unwrap();
+            assert_eq!(other_demux.generation(), other_generation);
+            assert_eq!(other_demux.state(), other_state);
+            assert_eq!(
+                runtime.registry().frontend_bound_to_demux(other_demux_id),
+                Some(FrontendRuntimeId(1))
+            );
+
+            let (live, next_id) = runtime.root_open_txn().open_root_object(request).unwrap();
+            assert_eq!(live.lifecycle, RuntimeObjectLifecycle::Live);
+            assert_ne!(live.object_id(), prepared.object_id());
+            assert_resource(&runtime, &live, true);
+            if request != RootOpenRequest::Descrambler {
+                assert_eq!(next_id, id);
+            }
+        }
+    }
+
+    #[test]
     fn root_preparation_failure_cancels_only_the_open_from_the_issuing_runtime() {
         for profile in PROFILES {
             for request in REQUESTS {
