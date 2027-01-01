@@ -292,8 +292,7 @@ mod tests {
             .lock()
             .unwrap()
             .commit_prepared_child_object(entry.object_id(), entry.generation())
-            .unwrap();
-        entry
+            .unwrap()
     }
 
     pub(crate) fn open_committed_test_ts_raw_filter(
@@ -336,8 +335,7 @@ mod tests {
             .lock()
             .unwrap()
             .commit_prepared_child_object(entry.object_id(), entry.generation())
-            .unwrap();
-        entry
+            .unwrap()
     }
 
     pub(crate) fn commit_tune_for_test(
