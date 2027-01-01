@@ -125,6 +125,21 @@ impl TunerServiceRuntime {
 }
 
 impl<'a> FrontendTxn<'a> {
+    fn advertised_frontend_runtime_mut(
+        &mut self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<&mut maleicacid_tuner_hal2_device::FrontendRuntime, HalError> {
+        self.runtime
+            .registry
+            .frontend_runtime_mut(frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for advertised frontend",
+                )
+            })
+    }
+
     pub(crate) fn is_stable_locked_tune_reentry(
         &mut self,
         frontend_id: FrontendRuntimeId,
@@ -132,14 +147,8 @@ impl<'a> FrontendTxn<'a> {
     ) -> Result<bool, HalError> {
         let snapshot = self
             .runtime
-            .registry
-            .frontend_runtime(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?
+            .query()
+            .frontend_runtime(frontend_id)?
             .snapshot();
         let generation = match snapshot.state {
             maleicacid_tuner_hal2_device::FrontendRuntimeState::Tuning { generation }
@@ -224,16 +233,7 @@ impl<'a> FrontendTxn<'a> {
         generation: u64,
         signal_state: FrontendSignalState,
     ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.record_signal_state(generation, signal_state)
     }
 
@@ -243,16 +243,7 @@ impl<'a> FrontendTxn<'a> {
         generation: u64,
         stream_ids: Vec<i32>,
     ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.record_stream_id_list(generation, stream_ids)
     }
 
@@ -261,16 +252,7 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.record_tune_lock_qualified(generation)
     }
 
@@ -300,16 +282,7 @@ impl<'a> FrontendTxn<'a> {
         report: FrontendLivePumpReport,
         cancel_reason: Option<FrontendWorkerCancelReason>,
     ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.record_live_pump_report(generation, report, cancel_reason)
     }
 
@@ -362,14 +335,8 @@ impl<'a> FrontendTxn<'a> {
     ) -> Result<u64, HalError> {
         // 置換前の回収は既存停止票へ移し、共通ロック内では世代だけを計算する。
         self.runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?
+            .query()
+            .frontend_runtime(frontend_id)?
             .checked_next_generation()
     }
 
@@ -562,16 +529,7 @@ impl<'a> FrontendTxn<'a> {
         &mut self,
         frontend_id: FrontendRuntimeId,
     ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.clear_live_reader_and_mark_idle();
         Ok(())
     }
@@ -580,16 +538,7 @@ impl<'a> FrontendTxn<'a> {
         &mut self,
         frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.clear_live_reader_and_mark_idle();
         self.runtime.reset_and_unbind_bound_demuxes_for_frontend(
             frontend_id,
@@ -601,16 +550,7 @@ impl<'a> FrontendTxn<'a> {
         &mut self,
         frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.clear_live_reader_and_mark_closing();
         self.runtime.reset_and_unbind_bound_demuxes_for_frontend(
             frontend_id,
@@ -624,16 +564,7 @@ impl<'a> FrontendTxn<'a> {
         generation: u64,
         reason: FrontendWorkerCancelReason,
     ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.cancel_scan_session(generation, reason)
     }
 
@@ -642,16 +573,7 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<bool, HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         if generation < runtime.generation() {
             return Ok(false);
         }
@@ -663,16 +585,7 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         if generation < runtime.generation() {
             return Ok(());
         }
@@ -706,16 +619,7 @@ impl<'a> FrontendTxn<'a> {
         error: HalError,
     ) -> Result<(), HalError> {
         {
-            let runtime = self
-                .runtime
-                .registry
-                .frontend_runtime_mut(frontend_id)
-                .ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "frontend runtime is missing for advertised frontend",
-                    )
-                })?;
+            let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
             runtime.mark_tune_worker_failed(generation, error)?;
         }
         self.runtime
@@ -729,16 +633,7 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         if generation < runtime.generation() {
             return Ok(());
         }
@@ -751,16 +646,7 @@ impl<'a> FrontendTxn<'a> {
         generation: u64,
     ) -> Result<(), HalError> {
         {
-            let runtime = self
-                .runtime
-                .registry
-                .frontend_runtime_mut(frontend_id)
-                .ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "frontend runtime is missing for advertised frontend",
-                    )
-                })?;
+            let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
             runtime.mark_scan_session_backend_failed(generation)?;
         }
         self.runtime
@@ -775,16 +661,7 @@ impl<'a> FrontendTxn<'a> {
         generation: u64,
         error: HalError,
     ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.mark_scan_submit_rejected_after_boundary(generation, error)
     }
 
@@ -793,16 +670,7 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
-        let runtime = self
-            .runtime
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.mark_scan_session_callback_failed(generation)
     }
 

@@ -372,7 +372,7 @@ impl TunerServiceRuntime {
         validate_frontend_lnb_candidate(self, entry, request)
     }
 
-    pub fn validate_frontend_request_for_id(
+    pub(crate) fn validate_frontend_request_for_id(
         &self,
         frontend_id: FrontendRuntimeId,
         request: &FrontendTuneRequest,
@@ -388,7 +388,7 @@ impl TunerServiceRuntime {
         Ok(entry)
     }
 
-    pub fn backend_scan_candidates_for_entry(
+    pub(crate) fn scan_candidates_for_frontend_entry(
         &self,
         entry: &FrontendRegistryEntry,
         request: &FrontendTuneRequest,
@@ -407,15 +407,6 @@ impl TunerServiceRuntime {
             validate_backend_tune_preflight(entry, candidate)?;
         }
         Ok(candidates)
-    }
-
-    pub fn scan_candidates_for_frontend_entry(
-        &self,
-        entry: &FrontendRegistryEntry,
-        request: &FrontendTuneRequest,
-        scan_mode: FrontendScanMode,
-    ) -> Result<Vec<FrontendTuneRequest>, HalError> {
-        self.backend_scan_candidates_for_entry(entry, request, scan_mode)
     }
 }
 
