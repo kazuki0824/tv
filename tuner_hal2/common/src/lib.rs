@@ -635,6 +635,10 @@ pub enum WorkerCleanupFailureKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HalError {
     LockPoisoned(LockPoisonDiagnostic),
+    CleanupDiagnosticLockPoisoned {
+        poison: LockPoisonDiagnostic,
+        record_failure_count: u64,
+    },
     QueueEpochLockPoisoned {
         dvr_id: Option<i32>,
         poison: LockPoisonDiagnostic,
@@ -859,6 +863,7 @@ impl fmt::Display for HalError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HalError::LockPoisoned(poison) => write!(f, "ロックが汚染されています: {poison:?}"),
+            HalError::CleanupDiagnosticLockPoisoned { poison, record_failure_count } => write!(f, "後片付け診断ロックが汚染されています: {poison:?} 記録失敗回数={record_failure_count}"),
             HalError::QueueEpochLockPoisoned { dvr_id, poison } => write!(f, "DVRキューエポックのロックが汚染されています: DVR ID={dvr_id:?} {poison:?}"),
             HalError::ServiceRuntimeLockPoisoned { operation } => {
                 write!(

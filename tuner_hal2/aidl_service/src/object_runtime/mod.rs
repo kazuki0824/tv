@@ -998,16 +998,10 @@ fn finish_object_close_plan(
         }),
         Err(error) => Err(error),
     };
-    match (finish_result, record_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(primary), Err(cleanup)) => Err(compose_primary_cleanup_failure(
-            "object close diagnostic record failed after finish failure",
-            primary,
-            cleanup,
-        )),
+    if let Err(error) = record_result {
+        log::error!("object closeの診断記録に失敗しました: handle={handle:?} error={error:?}");
     }
-    .map_err(|error| log_close_hal_error(handle, "finish", error))
+    finish_result.map_err(|error| log_close_hal_error(handle, "finish", error))
 }
 
 mod drop_leak;

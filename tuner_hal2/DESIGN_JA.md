@@ -117,6 +117,7 @@ FrontendRuntimeに従属するFrontendControlFdは生成時にbackendと制御no
 | `control/src/lib.rs::WorkerRuntimeSupervisor` | `start_supervised` / `request_supervised_stop` / `request_supervised_reset` / `take_supervisor_action`と`WorkerRuntimeSupervisorStartOperation::start()`を管理状態のtyped入口とする。DVR通知側へ可変registry guardを公開せず、開始中stop/restart、active/reaping、開始失敗時の論理semanticsは`../TUNER_HAL_DESIGN_JA.md`の`WorkerRuntime`を正とする |
 | `device/src/runtime/frontend_worker.rs` | 取消し理由の読取り・書込み・終了結果への接続 |
 | `service_runtime/src/diagnostics.rs` | DVR確定後通知・通知回収・コールバック整合性診断の記録・取得・消去 |
+| `service_runtime/src/cleanup_execution.rs::SharedCleanupDiagnostics` | 既存のFrontend worker／公開object後片付け診断ごとに`PoisonTrackedMutex`を使用し、`HalError::CleanupDiagnosticLockPoisoned`でロック識別と実際の記録失敗回数を伝達する。 |
 | `demux/src/runtime/queue_runtime.rs::QueueEpochProtocol` | キュー世代の取得と待機、主処理・取消しの失敗保持。`DemuxRuntimeError::queue_runtime_error`と`service_runtime/src/boot/demux_error.rs`を通して伝達する。サービス境界ではDVR IDも保持する`HalError::QueueEpochLockPoisoned`へ写像する |
 
 ### 機器診断の取得境界

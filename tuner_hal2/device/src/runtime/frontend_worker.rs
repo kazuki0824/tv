@@ -1128,7 +1128,9 @@ impl FrontendWorkerSlot {
 
 fn owner_failure_exit(error: &HalError) -> WorkerExit {
     match error {
-        HalError::WorkerLockPoisoned { .. } | HalError::LockPoisoned(_) => {
+        HalError::WorkerLockPoisoned { .. }
+        | HalError::LockPoisoned(_)
+        | HalError::CleanupDiagnosticLockPoisoned { .. } => {
             WorkerExit::RuntimeFailure(WorkerFailureDomain::Signal.runtime_failure_kind())
         }
         _ => WorkerExit::RuntimeFailure(WorkerFailureDomain::Backend.runtime_failure_kind()),

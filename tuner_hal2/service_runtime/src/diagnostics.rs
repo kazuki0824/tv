@@ -210,7 +210,7 @@ impl PacketDeliveryFailureTotals {
     }
 }
 
-fn saturating_increment_atomic_u64(counter: &AtomicU64, owner: &'static str) {
+pub(crate) fn saturating_increment_atomic_u64(counter: &AtomicU64, owner: &'static str) {
     let previous = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         Some(value.saturating_add(1))
     });

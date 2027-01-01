@@ -3066,6 +3066,155 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
     }
 
     #[test]
+    fn stable_tune_reentry_requires_exact_request_qualified_lock_worker_and_all_demuxes() {
+        use maleicacid_tuner_hal2_common::FrontendStreamIdKind;
+        use maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest;
+        use maleicacid_tuner_hal2_device::FrontendSignalState;
+        use std::sync::mpsc;
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            NoDemux,
+            TwoOpen,
+            DifferentFrequency,
+            DifferentTsid,
+            Unqualified,
+            LockLost,
+            NoWorker,
+            OtherGeneration,
+            OneQuarantined,
+            SecondQuarantined,
+        }
+        let adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for case in [
+                Case::NoDemux,
+                Case::TwoOpen,
+                Case::DifferentFrequency,
+                Case::DifferentTsid,
+                Case::Unqualified,
+                Case::LockLost,
+                Case::NoWorker,
+                Case::OtherGeneration,
+                Case::OneQuarantined,
+                Case::SecondQuarantined,
+            ] {
+                let (mut service, _) = fixed_power_reentry_fixture(profile, false, &adapter);
+                let frontend = FrontendRuntimeId(1);
+                let request = FrontendTuneRequest {
+                    stream_id: Some(0x4010),
+                    stream_id_kind: Some(FrontendStreamIdKind::AbsoluteStreamId),
+                    ..isdbs_tune_request()
+                };
+                for i in 0..match case {
+                    Case::TwoOpen | Case::SecondQuarantined => 2,
+                    Case::OneQuarantined => 1,
+                    _ => 0,
+                } {
+                    let demux = service.allocate_demux_runtime().unwrap();
+                    service
+                        .set_demux_frontend_data_source(demux.id.0, frontend.0)
+                        .unwrap();
+                    if matches!(case, Case::OneQuarantined)
+                        || (matches!(case, Case::SecondQuarantined) && i == 1)
+                    {
+                        service
+                            .registry_mut_for_test()
+                            .demux_runtime_mut(demux.id)
+                            .unwrap()
+                            .quarantine_runtime_from_typed_request(
+                                DemuxRuntimeQuarantineRequest::new(),
+                            );
+                    }
+                }
+                service
+                    .frontend_txn()
+                    .fence_frontend_worker_replacement_generation(frontend, 1)
+                    .unwrap();
+                service
+                    .frontend_txn()
+                    .commit_frontend_tune_after_fence(frontend, 1, request.clone())
+                    .unwrap();
+                service
+                    .frontend_txn()
+                    .record_frontend_signal_state(frontend, 1, FrontendSignalState::Locked)
+                    .unwrap();
+                if !matches!(case, Case::Unqualified) {
+                    service
+                        .frontend_txn()
+                        .record_frontend_tune_lock_qualified(frontend, 1)
+                        .unwrap();
+                }
+                if matches!(case, Case::LockLost) {
+                    service
+                        .frontend_txn()
+                        .record_frontend_signal_state(frontend, 1, FrontendSignalState::NoSignal)
+                        .unwrap();
+                }
+                let release = if matches!(case, Case::NoWorker) {
+                    None
+                } else {
+                    let (release_tx, release_rx) = mpsc::channel();
+                    let generation = if matches!(case, Case::OtherGeneration) {
+                        2
+                    } else {
+                        1
+                    };
+                    start_frontend_worker_fixture(
+                        &mut service,
+                        frontend.0,
+                        FrontendWorkerKind::Tune,
+                        generation,
+                        move |_| {
+                            release_rx.recv().unwrap();
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    Some(release_tx)
+                };
+                let requested = match case {
+                    Case::DifferentFrequency => FrontendTuneRequest {
+                        frequency: 1_087_840_000,
+                        ..request.clone()
+                    },
+                    Case::DifferentTsid => FrontendTuneRequest {
+                        stream_id: Some(0x4011),
+                        ..request.clone()
+                    },
+                    _ => request.clone(),
+                };
+                let expected = if matches!(case, Case::NoDemux | Case::TwoOpen) {
+                    Some(1)
+                } else {
+                    None
+                };
+                assert_eq!(
+                    service
+                        .frontend_txn()
+                        .stable_locked_tune_reentry_generation(frontend, &requested)
+                        .unwrap(),
+                    expected,
+                    "{profile:?} {case:?}"
+                );
+                if let Some(release) = release {
+                    release.send(()).unwrap();
+                    let _outcome = service
+                        .frontend_txn()
+                        .request_worker_stop_for_join(
+                            frontend,
+                            FrontendWorkerKind::Tune,
+                            maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::StopRequested,
+                        )
+                        .complete();
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shared_rail_stable_tune_reentry_reuses_existing_fixed_lease() {
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use maleicacid_tuner_hal2_device::FrontendSignalState;
