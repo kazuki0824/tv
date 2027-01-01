@@ -4890,6 +4890,28 @@ mod tests {
         }));
     }
 
+    pub(crate) fn assert_source_filter_validation_diagnostic<'a>(
+        diagnostics: impl IntoIterator<Item = &'a PipelineDiagnostic>,
+        pid: u16,
+        filter_id: i32,
+        expected: &HalError,
+    ) {
+        let mut matching = diagnostics
+            .into_iter()
+            .filter_map(|diagnostic| match diagnostic {
+                PipelineDiagnostic::SourceFilterValidationFailure {
+                    pid: reported_pid,
+                    source_filter_id,
+                    error,
+                } if *reported_pid == test_packet_pid(pid) && *source_filter_id == filter_id => {
+                    Some(error)
+                }
+                _ => None,
+            });
+        assert_eq!(matching.next(), Some(expected));
+        assert_eq!(matching.next(), None);
+    }
+
     #[test]
     fn descrambler_packet_path_records_source_filter_generation_mismatch() {
         let mut runtime = TunerServiceRuntime::new();
@@ -4942,29 +4964,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(reports.len(), 1);
-        let diagnostic_count = reports[0]
-            .observations()
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| {
-                matches!(diagnostic, PipelineDiagnostic::SourceFilterValidationFailure {
-                    pid, source_filter_id, ..
-                } if *pid == test_packet_pid(200) && *source_filter_id == filter.id.0)
-            })
-            .count();
-        assert_eq!(diagnostic_count, 1);
-        assert_eq!(
+        let expected = HalError::invalid_state(
+            maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+            "source filter generation changed before packet descramble",
+        );
+        assert_source_filter_validation_diagnostic(
+            reports[0].observations().diagnostics,
+            200,
+            filter.id.0,
+            &expected,
+        );
+        assert_source_filter_validation_diagnostic(
             runtime
                 .packet_pipeline_diagnostics()
                 .records()
                 .iter()
-                .filter(|record| {
-                    matches!(&record.diagnostic, PipelineDiagnostic::SourceFilterValidationFailure {
-                    pid, source_filter_id, ..
-                } if *pid == test_packet_pid(200) && *source_filter_id == filter.id.0)
-                })
-                .count(),
-            1
+                .map(|record| &record.diagnostic),
+            200,
+            filter.id.0,
+            &expected,
         );
         assert!(runtime.descrambler_diagnostics().iter().any(|record| {
             descrambler_source_filter_validation_matches(
@@ -5041,29 +5059,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(reports.len(), 1);
-        let diagnostic_count = reports[0]
-            .observations()
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| {
-                matches!(diagnostic, PipelineDiagnostic::SourceFilterValidationFailure {
-                    pid, source_filter_id, ..
-                } if *pid == test_packet_pid(200) && *source_filter_id == filter.id.0)
-            })
-            .count();
-        assert_eq!(diagnostic_count, 1);
-        assert_eq!(
+        let expected = HalError::invalid_argument(
+            maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
+            "source filter PID does not match descrambler PID",
+        );
+        assert_source_filter_validation_diagnostic(
+            reports[0].observations().diagnostics,
+            200,
+            filter.id.0,
+            &expected,
+        );
+        assert_source_filter_validation_diagnostic(
             runtime
                 .packet_pipeline_diagnostics()
                 .records()
                 .iter()
-                .filter(|record| {
-                    matches!(&record.diagnostic, PipelineDiagnostic::SourceFilterValidationFailure {
-                    pid, source_filter_id, ..
-                } if *pid == test_packet_pid(200) && *source_filter_id == filter.id.0)
-                })
-                .count(),
-            1
+                .map(|record| &record.diagnostic),
+            200,
+            filter.id.0,
+            &expected,
         );
         assert!(runtime.descrambler_diagnostics().iter().any(|record| {
             descrambler_source_filter_validation_matches(

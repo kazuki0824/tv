@@ -273,7 +273,7 @@ impl TunerServiceRuntime {
                         .rollback_token_from_typed_request(
                             DemuxRuntimeRollbackTokenPrepareRequest::new(demux_id.0),
                         )
-                        .map_err(super::demux_runtime_error_to_hal)
+                        .map_err(|error| super::demux_runtime_error_to_hal(&error))
                 });
             match prepared {
                 Ok(token) => tokens.push(token),

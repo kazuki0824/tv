@@ -538,7 +538,7 @@ impl FilterCallbackDeliveryPermit {
         } = self;
         operation(filter_id, gate).map_err(|rejected| {
             FilterCallbackCompletionRejection::new(
-                demux_runtime_error_to_hal(rejected.error().clone()),
+                demux_runtime_error_to_hal(rejected.error()),
                 Self {
                     origin,
                     gate: rejected.permit,
@@ -1605,7 +1605,7 @@ impl TunerServiceRuntime {
             return demux
                 .discard_owned_undelivered_media(&order)
                 .map_err(|error| {
-                    FilterProjectionFailure::Settlement(demux_runtime_error_to_hal(error))
+                    FilterProjectionFailure::Settlement(demux_runtime_error_to_hal(&error))
                 });
         }
         let start = match demux.project_filter_callback_start(&order) {
@@ -1613,7 +1613,7 @@ impl TunerServiceRuntime {
             Err(error) => {
                 return fail_after_cleanup(
                     "Filter配送票の投影と未配送精算がともに失敗しました",
-                    demux_runtime_error_to_hal(error),
+                    demux_runtime_error_to_hal(&error),
                     self.settle_unprojected_filter_callback(order),
                 )
                 .map_err(FilterProjectionFailure::Projection);
@@ -1692,7 +1692,7 @@ impl TunerServiceRuntime {
             Err(failure) => {
                 // gate異常または移管revision枯渇は配送不能として報告する。後続も遮断される。
                 let (error, _order) = failure.into_parts();
-                Err(demux_runtime_error_to_hal(error))
+                Err(demux_runtime_error_to_hal(&error))
             }
         }
     }
@@ -1724,7 +1724,7 @@ impl TunerServiceRuntime {
         {
             return demux
                 .discard_owned_undelivered_media(order)
-                .map_err(demux_runtime_error_to_hal);
+                .map_err(|error| demux_runtime_error_to_hal(&error));
         }
         Ok(())
     }
@@ -1810,7 +1810,7 @@ impl TunerServiceRuntime {
         Ok(
             match demux
                 .plan_filter_callback_order(order)
-                .map_err(demux_runtime_error_to_hal)?
+                .map_err(|error| demux_runtime_error_to_hal(&error))?
             {
                 FilterCallbackOrderPlan::Ready => FilterCallbackDispatchPlan::Ready,
                 FilterCallbackOrderPlan::Deferred => FilterCallbackDispatchPlan::Deferred,
@@ -1924,7 +1924,7 @@ impl TunerServiceRuntime {
             }
             Err(failure) => {
                 let (error, order) = failure.into_parts();
-                (order, Some(demux_runtime_error_to_hal(error)))
+                (order, Some(demux_runtime_error_to_hal(&error)))
             }
         };
         let cleanup = self.discard_undelivered_filter_media(&FilterEventDeliverySnapshot {
@@ -1975,7 +1975,7 @@ impl TunerServiceRuntime {
             #[cfg(feature = "aidl-service-test-support")]
             FilterCallbackSnapshotDelivery::Fixture(_) => return Ok(None),
         }
-        .map_err(demux_runtime_error_to_hal)
+        .map_err(|error| demux_runtime_error_to_hal(&error))
     }
 
     pub fn begin_filter_callback_delivery(
@@ -1991,7 +1991,7 @@ impl TunerServiceRuntime {
         };
         // 他のcallbackの終了待ちにservice lockを保持しない。flushも配送完了を待たない。
         let Some(gate) = admission.acquire().map_err(|error| {
-            demux_runtime_error_to_hal(DemuxRuntimeError::queue_runtime_error(
+            demux_runtime_error_to_hal(&DemuxRuntimeError::queue_runtime_error(
                 snapshot.filter_id,
                 error,
             ))
@@ -2048,7 +2048,7 @@ impl TunerServiceRuntime {
         };
         demux
             .filter_callback_delivery_ready(permit.filter_id, &permit.gate)
-            .map_err(demux_runtime_error_to_hal)
+            .map_err(|error| demux_runtime_error_to_hal(&error))
     }
 
     /// callback直前の再照合と開始の確定。旧配送・重複・未確定IDの後続を送らない。
@@ -2061,7 +2061,7 @@ impl TunerServiceRuntime {
         };
         demux
             .begin_callback_delivery_call(permit.filter_id, &mut permit.gate, &[])
-            .map_err(demux_runtime_error_to_hal)
+            .map_err(|error| demux_runtime_error_to_hal(&error))
     }
 
     /// 同一Filterの通常通知を一回のBinder呼出しで送る場合、全票を同じ開始確定に含める。
@@ -2090,7 +2090,7 @@ impl TunerServiceRuntime {
                     &mut permit.gate,
                     std::slice::from_ref(&order),
                 )
-                .map_err(demux_runtime_error_to_hal);
+                .map_err(|error| demux_runtime_error_to_hal(&error));
         }
         let orders: Option<Vec<_>> = batch
             .iter()
@@ -2099,7 +2099,7 @@ impl TunerServiceRuntime {
         match orders {
             Some(orders) if !orders.is_empty() => demux
                 .begin_callback_delivery_call(permit.filter_id, &mut permit.gate, &orders)
-                .map_err(demux_runtime_error_to_hal),
+                .map_err(|error| demux_runtime_error_to_hal(&error)),
             _ => Ok(false),
         }
     }
@@ -3995,7 +3995,8 @@ mod raw_filter_event_projection_tests {
                     public.primary_error(),
                     HalError::FilterGateLockPoisoned { .. }
                 ));
-                let cleanup = TunerServiceRuntime::map_filter_runtime_error(cleanup_error.unwrap());
+                let cleanup =
+                    TunerServiceRuntime::map_filter_runtime_error(&cleanup_error.unwrap());
                 assert_eq!(public.cleanup_error(), Some(&cleanup));
                 assert!(matches!(cleanup, HalError::FilterGateLockPoisoned { .. }));
             }
@@ -8790,11 +8791,12 @@ mod raw_filter_event_projection_tests {
                     "source filter PID does not match descrambler PID",
                 )
             };
-            assert_eq!(history.records().iter().filter(|record| {
-                matches!(&record.diagnostic, PipelineDiagnostic::SourceFilterValidationFailure {
-                    pid, source_filter_id, error
-                } if pid.to_i32_for_aidl_boundary() == 0x100 && *source_filter_id == filter_id && *error == expected_error)
-            }).count(), 1);
+            crate::tests::assert_source_filter_validation_diagnostic(
+                history.records().iter().map(|record| &record.diagnostic),
+                0x100,
+                filter_id,
+                &expected_error,
+            );
         }
     }
 

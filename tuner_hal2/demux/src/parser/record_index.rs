@@ -132,10 +132,14 @@ impl RecordEventState {
 
     pub(crate) fn reset_input_boundary(&mut self) {
         // 入力境界は旧originの受理・保留索引を失効するが、録画済みTSの比較値は別の事実である。
-        *self = Self {
+        *self = self.input_boundary_state();
+    }
+
+    pub(crate) fn input_boundary_state(&self) -> Self {
+        Self {
             last_transport_scrambling_control: self.last_transport_scrambling_control,
             ..Self::default()
-        };
+        }
     }
 
     fn prepare_input(&mut self, origin: crate::TsInputOrigin, duplicate: bool) {

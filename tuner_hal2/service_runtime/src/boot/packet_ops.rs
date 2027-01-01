@@ -53,7 +53,7 @@ impl TunerServiceRuntime {
                         PipelineBoundaryReason::TuneStart,
                     ),
                 )
-                .map_err(|error| (demux_runtime_error_to_hal(error.error()), remaining))?;
+                .map_err(|error| (demux_runtime_error_to_hal(&error.error()), remaining))?;
             remaining = rest;
         }
         Ok(())
@@ -202,7 +202,7 @@ impl TunerServiceRuntime {
                         error.kind,
                         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure
                     );
-                    let error = demux_runtime_error_to_hal(error);
+                    let error = demux_runtime_error_to_hal(&error);
                     if settlement {
                         super::FilterProjectionFailure::Settlement(error)
                     } else {
@@ -219,6 +219,9 @@ impl TunerServiceRuntime {
             Err(FilterCallbackBatchFailure { error, snapshots }) => (snapshots, Some(error)),
         };
         FilterEventDeliverySnapshot::order_delivery_batch(&mut snapshots);
+        if let Some(error) = failure {
+            return Err(FilterCallbackBatchFailure { error, snapshots });
+        }
         let next_deadline = demux_ids
             .into_iter()
             .filter_map(|demux_id| {
@@ -227,13 +230,10 @@ impl TunerServiceRuntime {
                     .and_then(|demux| demux.next_filter_delivery_deadline())
             })
             .min();
-        match failure {
-            None => Ok(FilterCallbackBatch {
-                snapshots,
-                next_deadline,
-            }),
-            Some(error) => Err(FilterCallbackBatchFailure { error, snapshots }),
-        }
+        Ok(FilterCallbackBatch {
+            snapshots,
+            next_deadline,
+        })
     }
 
     pub(super) fn decide_descrambled_packet<'packet>(

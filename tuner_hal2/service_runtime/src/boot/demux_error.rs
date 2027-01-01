@@ -5,20 +5,20 @@ use maleicacid_tuner_hal2_common::{
 
 pub(super) fn attach_demux_isolation_error(
     primary: HalError,
-    error: maleicacid_tuner_hal2_demux::DemuxRuntimeError,
+    error: &maleicacid_tuner_hal2_demux::DemuxRuntimeError,
 ) -> HalError {
     match error.isolation_error() {
         Some(cleanup) => compose_primary_cleanup_failure(
             "demuxの主処理と回収・隔離後片付けの両方に失敗しました",
             primary,
-            demux_runtime_error_to_hal(cleanup.clone()),
+            demux_runtime_error_to_hal(cleanup),
         ),
         None => primary,
     }
 }
 
 pub(crate) fn demux_runtime_error_to_hal(
-    error: maleicacid_tuner_hal2_demux::DemuxRuntimeError,
+    error: &maleicacid_tuner_hal2_demux::DemuxRuntimeError,
 ) -> HalError {
     let primary = match error.kind {
         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::GenerationExhausted => {
@@ -184,7 +184,7 @@ mod tests {
         use maleicacid_tuner_hal2_demux::DemuxRuntimeError;
         let av = DemuxRuntimeError::av_backing_failure(19);
         assert_eq!(
-            super::demux_runtime_error_to_hal(av),
+            super::demux_runtime_error_to_hal(&av),
             HalError::AvBackingFailure {
                 filter_id: Some(19),
             }
@@ -212,7 +212,7 @@ mod tests {
             kind: QueueRuntimeErrorKind::EpochLockPoisoned(poison),
             detail: "汚染",
         };
-        let simple = super::demux_runtime_error_to_hal(DemuxRuntimeError::queue_runtime_error(
+        let simple = super::demux_runtime_error_to_hal(&DemuxRuntimeError::queue_runtime_error(
             7,
             wrap(primary),
         ));
@@ -223,7 +223,7 @@ mod tests {
                 poison: primary
             }
         );
-        let error = super::demux_runtime_error_to_hal(DemuxRuntimeError::new(
+        let error = super::demux_runtime_error_to_hal(&DemuxRuntimeError::new(
             DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
                 primary: wrap(primary),
                 rollback: wrap(cleanup),
@@ -264,7 +264,7 @@ mod tests {
                 },
                 detail: "filter gateデータロックが汚染されています",
             };
-            let error = super::demux_runtime_error_to_hal(DemuxRuntimeError::queue_runtime_error(
+            let error = super::demux_runtime_error_to_hal(&DemuxRuntimeError::queue_runtime_error(
                 17, context,
             ));
             assert_eq!(
@@ -324,7 +324,7 @@ mod tests {
                 DemuxRuntimeErrorKind::SinkLifecycle,
             ] {
                 assert_eq!(
-                    super::demux_runtime_error_to_hal(DemuxRuntimeError::new(kind, id)),
+                    super::demux_runtime_error_to_hal(&DemuxRuntimeError::new(kind, id)),
                     expected,
                     "public projection changed for {kind:?} id={id:?}"
                 );

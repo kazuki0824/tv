@@ -58,7 +58,7 @@ impl DemuxFrontendSourceFailureDiagnostic {
         demux_id: DemuxRuntimeId,
         frontend_id: FrontendRuntimeId,
         phase: &'static str,
-        error: DemuxRuntimeError,
+        error: &DemuxRuntimeError,
     ) -> Self {
         let frontend = runtime
             .registry
@@ -147,14 +147,14 @@ fn map_demux_frontend_source_failure(
         demux_id,
         frontend_id,
         phase,
-        error.clone(),
+        &error,
     );
     let fields = diagnostic.as_log_fields();
     #[cfg(target_os = "android")]
     log::error!("HAL_DEMUX_FRONTEND_SOURCE_FAILURE {fields}");
     #[cfg(not(target_os = "android"))]
     eprintln!("HAL_DEMUX_FRONTEND_SOURCE_FAILURE {fields}");
-    super::demux_runtime_error_to_hal(error)
+    super::demux_runtime_error_to_hal(&error)
 }
 
 pub(crate) struct DemuxFrontendSourceTxn {
@@ -672,12 +672,12 @@ impl TunerServiceRuntime {
                 Ok(report) => Ok(report),
                 Err(error) => {
                     let (primary, cleanup) = error.into_parts();
-                    let mut primary = super::demux_runtime_error_to_hal(primary);
+                    let mut primary = super::demux_runtime_error_to_hal(&primary);
                     if let Some(cleanup) = cleanup {
                         primary = compose_primary_cleanup_failure(
                             "playback queue read abort failed",
                             primary,
-                            super::demux_runtime_error_to_hal(cleanup),
+                            super::demux_runtime_error_to_hal(&cleanup),
                         );
                     }
                     let dropped_bytes = consume_txn.discard_for_boundary();
@@ -688,7 +688,7 @@ impl TunerServiceRuntime {
                             primary = compose_primary_cleanup_failure(
                                 "playback consume boundary discard accounting failed",
                                 primary,
-                                super::demux_runtime_error_to_hal(cleanup),
+                                super::demux_runtime_error_to_hal(&cleanup),
                             );
                         }
                         eprintln!(
@@ -1399,7 +1399,7 @@ mod demux_frontend_source_diagnostic_tests {
             demux_id,
             FrontendRuntimeId(1_000_000),
             "prepare",
-            error.clone(),
+            &error,
         );
         assert_eq!(diag.phase, "prepare");
         assert_eq!(diag.frontend_id, 1_000_000);
@@ -1441,7 +1441,7 @@ mod demux_frontend_source_diagnostic_tests {
             Err(HalError::InvalidState { .. })
         ));
         assert_eq!(
-            super::super::demux_runtime_error_to_hal(error),
+            super::super::demux_runtime_error_to_hal(&error),
             HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "demux runtimeのライフサイクルが不正です"
@@ -1457,7 +1457,7 @@ mod demux_frontend_source_diagnostic_tests {
             DemuxRuntimeId(77),
             FrontendRuntimeId(88),
             "prepare",
-            DemuxRuntimeError::invalid_state(77),
+            &DemuxRuntimeError::invalid_state(77),
         );
         assert_eq!(diagnostic.frontend_state, None);
         assert_eq!(diagnostic.frontend_generation, None);

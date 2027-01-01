@@ -214,7 +214,7 @@ fn fmq_failure_and_rollback_keep_the_primary_delivery_kind() {
             object_id: Some(17),
         };
         assert_eq!(
-            crate::boot::demux_runtime_error_to_hal(DemuxRuntimeError::fmq_delivery_failure(
+            crate::boot::demux_runtime_error_to_hal(&DemuxRuntimeError::fmq_delivery_failure(
                 17, kind
             )),
             expected
@@ -228,7 +228,7 @@ fn fmq_failure_and_rollback_keep_the_primary_delivery_kind() {
             maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed {
                 delivery, rollback: recorded,
             } if delivery == kind && recorded == rollback));
-        let composed = crate::boot::demux_runtime_error_to_hal(failure);
+        let composed = crate::boot::demux_runtime_error_to_hal(&failure);
         assert_eq!(composed.primary_error(), &expected);
         assert_eq!(
             composed.cleanup_error(),

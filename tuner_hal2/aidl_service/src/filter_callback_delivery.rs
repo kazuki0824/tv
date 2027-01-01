@@ -696,9 +696,8 @@ fn fail_before_callback_call(
                 runtime,
                 handle,
                 CallbackDeliveryFailurePhase::RuntimePolicySkip,
-                primary.clone(),
-            )
-            .and(Err::<(), _>(primary));
+                primary,
+            );
             settle_undelivered_callbacks(context, runtime, batch, recorded.err())
         }
     }

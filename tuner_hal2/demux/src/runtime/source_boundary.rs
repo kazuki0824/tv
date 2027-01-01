@@ -5,7 +5,6 @@ use super::filter::FilterSource;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceBoundaryStep {
-    ValidateEndpoint,
     ValidateSink,
     ValidateSource,
     ValidateSinkLifecycle,
@@ -223,7 +222,7 @@ impl SourceBoundaryOperation {
             source_filter_id: self.next_source,
             steps: self.steps,
             outcome: self.outcome.unwrap_or(SourceBoundaryOutcome::Failed {
-                step: SourceBoundaryStep::ValidateEndpoint,
+                step: SourceBoundaryStep::ValidateSink,
                 primary_error: DemuxRuntimeErrorKind::InvalidState,
             }),
             reset_report: self.reset_report,
@@ -234,7 +233,6 @@ impl SourceBoundaryOperation {
         mut self,
         demux: &mut DemuxRuntime,
     ) -> (Self, Result<SourceBoundaryOutcome, DemuxRuntimeError>) {
-        self.record_step(SourceBoundaryStep::ValidateEndpoint);
         self.record_step(SourceBoundaryStep::ValidateSink);
         let sink = match demux.filter_runtime(self.sink_filter_id) {
             Ok(filter) => filter,
@@ -275,6 +273,7 @@ impl SourceBoundaryOperation {
         };
         let mut validated_next_source = FilterSource::DemuxInput;
         if let Some(source_filter_id) = self.next_source {
+            self.record_step(SourceBoundaryStep::ValidateSource);
             if source_filter_id == self.sink_filter_id {
                 let err = DemuxRuntimeError::self_reference(self.sink_filter_id);
                 let outcome = SourceBoundaryOutcome::Failed {
@@ -293,7 +292,6 @@ impl SourceBoundaryOperation {
                 self.outcome = Some(outcome);
                 return (self, Err(err));
             }
-            self.record_step(SourceBoundaryStep::ValidateSource);
             let source = match demux.filter_runtime(source_filter_id) {
                 Ok(filter) => filter,
                 Err(err) => {
@@ -619,7 +617,6 @@ mod tests {
                         apply_filter_source_boundary_change(&mut demux, 20, source);
                     assert_eq!(result, Ok(SourceBoundaryOutcome::Committed));
                     let mut expected = vec![
-                        SourceBoundaryStep::ValidateEndpoint,
                         SourceBoundaryStep::ValidateSink,
                         SourceBoundaryStep::ValidateSinkLifecycle,
                         SourceBoundaryStep::PrepareRelation,
@@ -660,6 +657,48 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rejected_source_connections_report_the_actual_validation_step() {
+        for chain_length in [1, 2, 3] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            for id in 1..=chain_length {
+                demux
+                    .register_filter(configured_filter(id, 1, PipelineOpenKind::Raw))
+                    .unwrap();
+            }
+            for sink in 2..=chain_length {
+                demux.set_filter_source_non_null(sink, sink - 1).1.unwrap();
+            }
+            let before = demux.filter(1).unwrap().pipeline_view().source_filter;
+            let (report, result) =
+                apply_filter_source_boundary_change(&mut demux, 1, Some(chain_length));
+            assert_eq!(
+                result.unwrap_err().kind,
+                DemuxRuntimeErrorKind::SelfReference
+            );
+            assert_eq!(
+                report.outcome(),
+                SourceBoundaryOutcome::Failed {
+                    step: SourceBoundaryStep::ValidateSource,
+                    primary_error: DemuxRuntimeErrorKind::SelfReference,
+                }
+            );
+            assert_eq!(
+                report.steps(),
+                [
+                    SourceBoundaryStep::ValidateSink,
+                    SourceBoundaryStep::ValidateSinkLifecycle,
+                    SourceBoundaryStep::PrepareRelation,
+                    SourceBoundaryStep::ValidateSource,
+                ]
+            );
+            assert_eq!(
+                demux.filter(1).unwrap().pipeline_view().source_filter,
+                before
+            );
         }
     }
 

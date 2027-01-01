@@ -5422,8 +5422,7 @@ impl DemuxRuntime {
         {
             return Err(DemuxRuntimeError::queue_runtime_failure(self.demux_id));
         }
-        let mut prepared_pipeline = self.pipeline.clone();
-        let reset = prepared_pipeline.reset_boundary();
+        let (prepared_pipeline, reset) = self.pipeline.prepare_boundary();
         let pcr_invalidation = self.pcr_clock_anchor_store.prepare_invalidate_all();
         let mut filter_drains = Vec::with_capacity(self.filter_producer_gates.len());
         for (filter_id, gate) in &self.filter_producer_gates {

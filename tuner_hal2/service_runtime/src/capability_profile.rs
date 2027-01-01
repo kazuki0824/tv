@@ -130,7 +130,7 @@ mod tests {
             crate::TunerServiceRuntime::map_filter_runtime_error,
             crate::TunerServiceRuntime::map_dvr_runtime_error,
         ] {
-            let error = map(av.clone());
+            let error = map(&av);
             assert_eq!(error, expected);
             assert_eq!(
                 failure_domain(&error),

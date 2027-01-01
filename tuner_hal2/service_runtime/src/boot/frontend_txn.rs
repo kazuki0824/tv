@@ -244,7 +244,7 @@ impl<'a> FrontendTxn<'a> {
             }
         }
         .map_err(|failure| {
-            super::demux_runtime_error_to_hal(super::demux_rollback_issuer_failure(failure))
+            super::demux_runtime_error_to_hal(&super::demux_rollback_issuer_failure(failure))
         })
     }
 

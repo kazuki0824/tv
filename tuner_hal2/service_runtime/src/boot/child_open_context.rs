@@ -255,7 +255,7 @@ impl TunerServiceRuntime {
         let open_type = demux_runtime
             .filter_snapshot(id)
             .map(|snapshot| snapshot.open_type)
-            .map_err(Self::map_filter_runtime_error)?;
+            .map_err(|error| Self::map_filter_runtime_error(&error))?;
         let last_reference_ended = self
             .object_table
             .active_entry_for_runtime(
@@ -266,12 +266,12 @@ impl TunerServiceRuntime {
         let release_only_backing = match demux_runtime.take_filter_av_backing_for_release_only(id) {
             Ok(backing) => backing,
             Err(error) => {
-                let refusal = Self::map_filter_runtime_error(error.clone());
+                let public_error = Self::map_filter_runtime_error(&error);
                 return Err(self.record_child_unregister_failure(
                     entry_ref.owner_demux_id,
                     DemuxUnregisterTarget::Filter(FilterRuntimeId(id)),
                     error,
-                    refusal,
+                    public_error,
                 ));
             }
         };
@@ -291,15 +291,17 @@ impl TunerServiceRuntime {
                 error.with_isolation_result(demux_runtime.quarantine_runtime_from_typed_request(
                     maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
                 ));
-            let refusal = HalError::cleanup_failed(
+            let public_error = Self::map_child_remove_error(&error, || {
+                HalError::cleanup_failed(
                 "filter runtime登録解除時のowner後片付け",
                 format!("登録解除中にdemux runtimeがfilter削除を拒否しました: filter ID={id} owner demux ID={}", entry_ref.owner_demux_id),
-            );
+            )
+            });
             return Err(self.record_child_unregister_failure(
                 entry_ref.owner_demux_id,
                 DemuxUnregisterTarget::Filter(FilterRuntimeId(id)),
                 error,
-                refusal,
+                public_error,
             ));
         }
         let removed = self.registry.unregister_filter(FilterRuntimeId(id));
@@ -318,24 +320,28 @@ impl TunerServiceRuntime {
         Ok(removed)
     }
 
+    fn map_child_remove_error(
+        runtime_error: &DemuxRuntimeError,
+        refusal: impl FnOnce() -> HalError,
+    ) -> HalError {
+        match runtime_error.kind {
+            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+            | DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback { .. }
+            | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
+            | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
+                super::demux_runtime_error_to_hal(runtime_error)
+            }
+            _ => super::demux_error::attach_demux_isolation_error(refusal(), runtime_error),
+        }
+    }
+
     fn record_child_unregister_failure(
         &mut self,
         demux_id: i32,
         target: DemuxUnregisterTarget,
         runtime_error: DemuxRuntimeError,
-        refusal: HalError,
+        error: HalError,
     ) -> HalError {
-        // 後片付けは公開上の削除拒否を維持し、内部の実際の失敗対象・種別を記録する。
-        // 汚染等の型付き障害は既存の変換入口を使い、実在した隔離失敗だけを合成する。
-        let error = match runtime_error.kind {
-            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
-            | DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback { .. }
-            | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
-            | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
-                super::demux_runtime_error_to_hal(runtime_error.clone())
-            }
-            _ => super::demux_error::attach_demux_isolation_error(refusal, runtime_error.clone()),
-        };
         let diagnostic_id = self.allocate_demux_transaction_diagnostic_id();
         self.record_demux_transaction_diagnostic(
             DemuxTransactionDiagnosticRecord::ChildUnregister {
@@ -381,7 +387,7 @@ impl TunerServiceRuntime {
             })
     }
 
-    pub(crate) fn map_filter_runtime_error(error: DemuxRuntimeError) -> HalError {
+    pub(crate) fn map_filter_runtime_error(error: &DemuxRuntimeError) -> HalError {
         let primary = match error.kind {
             DemuxRuntimeErrorKind::FilterMissing => HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -418,7 +424,7 @@ impl TunerServiceRuntime {
             | DemuxRuntimeErrorKind::AvBackingFailure
             | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
             | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
-                super::demux_runtime_error_to_hal(error.primary_error())
+                super::demux_runtime_error_to_hal(&error.primary_error())
             }
             DemuxRuntimeErrorKind::PipelineFailed
             | DemuxRuntimeErrorKind::RelationCommitUnknown
@@ -467,7 +473,7 @@ impl TunerServiceRuntime {
         match result {
             Ok(_) => Ok(()),
             Err(error) => {
-                let primary = Self::map_filter_runtime_error(error);
+                let primary = Self::map_filter_runtime_error(&error);
                 let diagnostic_id = self.allocate_demux_transaction_diagnostic_id();
                 self.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::filter_configure(
@@ -490,7 +496,7 @@ impl TunerServiceRuntime {
                     ) => Err(compose_primary_cleanup_failure(
                         "filter設定の事前検査と隔離後片付けの両方に失敗しました",
                         primary,
-                        Self::map_filter_runtime_error(cleanup),
+                        Self::map_filter_runtime_error(&cleanup),
                     )),
                     Some(
                         maleicacid_tuner_hal2_demux::FilterConfigureOutcome::QuarantinedBeforeCommit {
@@ -522,7 +528,7 @@ impl TunerServiceRuntime {
             .start_filter_runtime_from_typed_request(
                 maleicacid_tuner_hal2_demux::FilterRuntimeOperationRequest::new(filter_id),
             )
-            .map_err(Self::map_filter_runtime_error)
+            .map_err(|error| Self::map_filter_runtime_error(&error))
     }
 
     pub(crate) fn transact_stop_filter_runtime(&mut self, filter_id: i32) -> Result<(), HalError> {
@@ -542,7 +548,7 @@ impl TunerServiceRuntime {
         match result {
             Ok(()) => Ok(()),
             Err(error) => {
-                let primary = Self::map_filter_runtime_error(error);
+                let primary = Self::map_filter_runtime_error(&error);
                 let diagnostic_id = self.allocate_demux_transaction_diagnostic_id();
                 self.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::filter_runtime_operation(
@@ -579,7 +585,7 @@ impl TunerServiceRuntime {
             .export_filter_av_shared_handle_from_typed_request(
                 maleicacid_tuner_hal2_demux::FilterRuntimeOperationRequest::new(filter_id),
             )
-            .map_err(Self::map_filter_runtime_error)
+            .map_err(|error| Self::map_filter_runtime_error(&error))
     }
 
     pub(crate) fn transact_release_filter_av_handle(
@@ -604,7 +610,7 @@ impl TunerServiceRuntime {
                     filter_id, descriptor, av_data_id,
                 ),
             )
-            .map_err(Self::map_filter_runtime_error)?;
+            .map_err(|error| Self::map_filter_runtime_error(&error))?;
         #[cfg(target_os = "android")]
         if matches!(
             outcome,
@@ -801,7 +807,7 @@ impl TunerServiceRuntime {
                     .and_then(|demux| {
                         demux
                             .discard_owned_undelivered_media(order)
-                            .map_err(super::demux_runtime_error_to_hal)
+                            .map_err(|error| super::demux_runtime_error_to_hal(&error))
                     });
                 // 同一票の登録簿不整合と実割当て回収失敗は別の失敗として保持する。
                 return match validation {
@@ -828,7 +834,7 @@ impl TunerServiceRuntime {
             if let Some(backing) = self.release_only_filter_av_backings.get_mut(&filter_id) {
                 let cleanup = backing
                     .discard_owned_undelivered_media(order)
-                    .map_err(super::demux_runtime_error_to_hal);
+                    .map_err(|error| super::demux_runtime_error_to_hal(&error));
                 if cleanup.is_ok() && backing.release_is_complete() {
                     drop(self.release_only_filter_av_backings.remove(&filter_id));
                     self.release_only_filter_types.remove(&filter_id);
@@ -1007,7 +1013,7 @@ impl TunerServiceRuntime {
             .mark_filter_callback_unhealthy_from_typed_request(
                 maleicacid_tuner_hal2_demux::FilterRuntimeOperationRequest::new(filter_id),
             )
-            .map_err(Self::map_filter_runtime_error)
+            .map_err(|error| Self::map_filter_runtime_error(&error))
     }
 
     pub(crate) fn transact_configure_filter_av_stream_type_request(
@@ -1027,7 +1033,7 @@ impl TunerServiceRuntime {
         };
         let snapshot = demux_runtime
             .filter_snapshot(filter_id)
-            .map_err(Self::map_filter_runtime_error)?;
+            .map_err(|error| Self::map_filter_runtime_error(&error))?;
         match snapshot.state {
             FilterRuntimeState::Open
             | FilterRuntimeState::Configured
@@ -1077,7 +1083,7 @@ impl TunerServiceRuntime {
                     },
                 ),
             )
-            .map_err(Self::map_filter_runtime_error)
+            .map_err(|error| Self::map_filter_runtime_error(&error))
     }
 
     pub(crate) fn transact_set_filter_delay_hint_request(
@@ -1097,7 +1103,7 @@ impl TunerServiceRuntime {
         };
         let snapshot = demux_runtime
             .filter_snapshot(filter_id)
-            .map_err(Self::map_filter_runtime_error)?;
+            .map_err(|error| Self::map_filter_runtime_error(&error))?;
         if snapshot.state.is_closed_or_failed() {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -1134,7 +1140,7 @@ impl TunerServiceRuntime {
             .set_filter_delay_hint_from_typed_request(
                 maleicacid_tuner_hal2_demux::FilterDelayHintRuntimeRequest::new(filter_id, hint),
             )
-            .map_err(Self::map_filter_runtime_error)
+            .map_err(|error| Self::map_filter_runtime_error(&error))
     }
 
     pub(crate) fn transact_set_filter_data_source_non_null(
@@ -1213,11 +1219,11 @@ impl TunerServiceRuntime {
                     }
                     maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
                     | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure => {
-                        super::demux_runtime_error_to_hal(err.primary_error())
+                        super::demux_runtime_error_to_hal(&err.primary_error())
                     }
                     _ => HalError::internal(maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation, format_source_boundary_report(diagnostic_id, &report)),
                 };
-                let hal_error = super::demux_error::attach_demux_isolation_error(hal_error, err);
+                let hal_error = super::demux_error::attach_demux_isolation_error(hal_error, &err);
                 self.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::source_boundary(
                         diagnostic_id,
@@ -1283,14 +1289,14 @@ impl TunerServiceRuntime {
                     }
                     maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
                     | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure => {
-                        super::demux_runtime_error_to_hal(err.primary_error())
+                        super::demux_runtime_error_to_hal(&err.primary_error())
                     }
                     _ => HalError::internal(
                         maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
                         format_source_boundary_report(diagnostic_id, &report),
                     ),
                 };
-                let hal_error = super::demux_error::attach_demux_isolation_error(hal_error, err);
+                let hal_error = super::demux_error::attach_demux_isolation_error(hal_error, &err);
                 self.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::source_boundary(
                         diagnostic_id,
@@ -1338,7 +1344,7 @@ impl TunerServiceRuntime {
             cleanup_failures.push_result(
                 demux_runtime
                     .note_playback_consume_boundary_discard(id, dropped_bytes)
-                    .map_err(Self::map_dvr_runtime_error),
+                    .map_err(|error| Self::map_dvr_runtime_error(&error)),
             );
             eprintln!(
                 "maleicacid-tuner-hal2-dvr-playback-diagnostic: dvr_id={} boundary=close dropped_bytes={}",
@@ -1352,15 +1358,17 @@ impl TunerServiceRuntime {
                 error.with_isolation_result(demux_runtime.quarantine_runtime_from_typed_request(
                     maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
                 ));
-            let refusal = HalError::cleanup_failed(
+            let public_error = Self::map_child_remove_error(&error, || {
+                HalError::cleanup_failed(
                 "DVR runtime登録解除時のowner後片付け",
                 format!("登録解除中にdemux runtimeがDVR削除を拒否しました: DVR ID={id} owner demux ID={}", entry_ref.owner_demux_id),
-            );
+            )
+            });
             let primary = self.record_child_unregister_failure(
                 entry_ref.owner_demux_id,
                 DemuxUnregisterTarget::Dvr(DvrRuntimeId(id)),
                 error,
-                refusal,
+                public_error,
             );
             return match cleanup_failures.into_result() {
                 Ok(()) => Err(primary),
@@ -1452,7 +1460,7 @@ impl TunerServiceRuntime {
         Ok(owner_demux_id)
     }
 
-    pub(crate) fn map_dvr_runtime_error(error: DemuxRuntimeError) -> HalError {
+    pub(crate) fn map_dvr_runtime_error(error: &DemuxRuntimeError) -> HalError {
         let primary = match error.kind {
             DemuxRuntimeErrorKind::DvrMissing => HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -1481,7 +1489,7 @@ impl TunerServiceRuntime {
             | DemuxRuntimeErrorKind::AvBackingFailure
             | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
             | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {
-                super::demux_runtime_error_to_hal(error.primary_error())
+                super::demux_runtime_error_to_hal(&error.primary_error())
             }
             DemuxRuntimeErrorKind::PipelineFailed
             | DemuxRuntimeErrorKind::RelationCommitUnknown
@@ -1655,7 +1663,7 @@ impl TunerServiceRuntime {
                     owner_demux_id,
                 ),
             )
-            .map_err(Self::map_dvr_runtime_error)?;
+            .map_err(|error| Self::map_dvr_runtime_error(&error))?;
         let (report, result) = demux_runtime.configure_dvr_runtime_with_typed_request(
             maleicacid_tuner_hal2_demux::DvrRuntimeConfigureRequest::new(dvr_id),
         );
@@ -1671,7 +1679,7 @@ impl TunerServiceRuntime {
                         request.packet_size,
                     ),
                 ) {
-                    let primary = Self::map_dvr_runtime_error(error);
+                    let primary = Self::map_dvr_runtime_error(&error);
                     let rollback_result = demux_runtime.restore_from_rollback_request(
                         maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackRestoreRequest::new(
                             rollback_token,
@@ -1693,7 +1701,7 @@ impl TunerServiceRuntime {
                         let composed = compose_primary_cleanup_failure(
                             "DVR configure status reporting 巻き戻しに失敗しました",
                             primary,
-                            Self::map_dvr_runtime_error(rollback_error),
+                            Self::map_dvr_runtime_error(&rollback_error),
                         );
                         self.record_demux_transaction_diagnostic(
                             DemuxTransactionDiagnosticRecord::dvr_configure(
@@ -1724,7 +1732,7 @@ impl TunerServiceRuntime {
                         ),
                     )
                     .map_err(|failure| {
-                        Self::map_dvr_runtime_error(super::demux_rollback_issuer_failure(failure))
+                        Self::map_dvr_runtime_error(&super::demux_rollback_issuer_failure(failure))
                     })
             }
             Err(error) => {
@@ -1741,11 +1749,11 @@ impl TunerServiceRuntime {
                         );
                     return Err(compose_primary_cleanup_failure(
                         "DVR設定巻き戻しtokenの後片付けに失敗しました",
-                        Self::map_dvr_runtime_error(error),
-                        Self::map_dvr_runtime_error(commit_error),
+                        Self::map_dvr_runtime_error(&error),
+                        Self::map_dvr_runtime_error(&commit_error),
                     ));
                 }
-                let primary = Self::map_dvr_runtime_error(error);
+                let primary = Self::map_dvr_runtime_error(&error);
                 let diagnostic_id = self.allocate_demux_transaction_diagnostic_id();
                 self.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::dvr_configure(
@@ -1790,7 +1798,7 @@ impl TunerServiceRuntime {
                 )
             })?
             .dvr_snapshot(dvr_id)
-            .map_err(Self::map_dvr_runtime_error)?;
+            .map_err(|error| Self::map_dvr_runtime_error(&error))?;
         if dvr_snapshot.kind == DvrKind::Playback
             && self
                 .registry
@@ -1815,7 +1823,7 @@ impl TunerServiceRuntime {
             .start_dvr_runtime_from_typed_request(
                 maleicacid_tuner_hal2_demux::DvrRuntimeOperationRequest::new(dvr_id),
             )
-            .map_err(Self::map_dvr_runtime_error)
+            .map_err(|error| Self::map_dvr_runtime_error(&error))
     }
 
     pub(crate) fn transact_attach_dvr_filter(
@@ -1837,7 +1845,7 @@ impl TunerServiceRuntime {
             .attach_dvr_filter_from_typed_request(
                 maleicacid_tuner_hal2_demux::DvrFilterLinkRequest::new(dvr_id.0, filter_id.0),
             )
-            .map_err(Self::map_dvr_runtime_error)
+            .map_err(|error| Self::map_dvr_runtime_error(&error))
     }
 
     pub(crate) fn transact_detach_dvr_filter(
@@ -1859,7 +1867,7 @@ impl TunerServiceRuntime {
             .detach_dvr_filter_from_typed_request(
                 maleicacid_tuner_hal2_demux::DvrFilterLinkRequest::new(dvr_id.0, filter_id.0),
             )
-            .map_err(Self::map_dvr_runtime_error)
+            .map_err(|error| Self::map_dvr_runtime_error(&error))
     }
 
     pub(crate) fn transact_stop_dvr_runtime(&mut self, dvr_id: i32) -> Result<(), HalError> {
@@ -1877,7 +1885,7 @@ impl TunerServiceRuntime {
             .stop_dvr_runtime_from_typed_request(
                 maleicacid_tuner_hal2_demux::DvrRuntimeOperationRequest::new(dvr_id),
             )
-            .map_err(Self::map_dvr_runtime_error)
+            .map_err(|error| Self::map_dvr_runtime_error(&error))
     }
 
     pub(crate) fn transact_set_dvr_status_check_interval(
@@ -1902,7 +1910,7 @@ impl TunerServiceRuntime {
                     interval_ms,
                 ),
             )
-            .map_err(Self::map_dvr_runtime_error)
+            .map_err(|error| Self::map_dvr_runtime_error(&error))
     }
 
     pub(crate) fn transact_mark_dvr_callback_unhealthy(
@@ -1923,7 +1931,7 @@ impl TunerServiceRuntime {
             .mark_dvr_callback_unhealthy_from_typed_request(
                 maleicacid_tuner_hal2_demux::DvrRuntimeOperationRequest::new(dvr_id),
             )
-            .map_err(Self::map_dvr_runtime_error)
+            .map_err(|error| Self::map_dvr_runtime_error(&error))
     }
 }
 

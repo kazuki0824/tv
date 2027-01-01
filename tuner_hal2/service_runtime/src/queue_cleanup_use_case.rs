@@ -73,7 +73,7 @@ impl<'a> QueueCleanupUseCase<'a> {
         match result {
             Ok(()) => Ok(()),
             Err(error) => {
-                let primary = TunerServiceRuntime::map_filter_runtime_error(error);
+                let primary = TunerServiceRuntime::map_filter_runtime_error(&error);
                 let diagnostic_id = self.runtime.allocate_demux_transaction_diagnostic_id();
                 self.runtime.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::filter_runtime_operation(
@@ -119,7 +119,7 @@ impl<'a> QueueCleanupUseCase<'a> {
         let (kind, demux_failure) = match demux_result {
             Ok(committed) => committed,
             Err(error) => {
-                let primary = TunerServiceRuntime::map_dvr_runtime_error(error);
+                let primary = TunerServiceRuntime::map_dvr_runtime_error(&error);
                 return Err(record_dvr_queue_cleanup_failure(
                     self.runtime,
                     owner_demux_id,
@@ -130,7 +130,7 @@ impl<'a> QueueCleanupUseCase<'a> {
             }
         };
         let mut primary_failure = demux_failure
-            .map(|(step, error)| (step, TunerServiceRuntime::map_dvr_runtime_error(error)));
+            .map(|(step, error)| (step, TunerServiceRuntime::map_dvr_runtime_error(&error)));
 
         if kind == DvrKind::Record {
             report.skipped(
@@ -187,7 +187,7 @@ impl<'a> QueueCleanupUseCase<'a> {
                     .map_err(|error| {
                         (
                             error.kind,
-                            TunerServiceRuntime::map_dvr_runtime_error(error),
+                            TunerServiceRuntime::map_dvr_runtime_error(&error),
                         )
                     })
             });

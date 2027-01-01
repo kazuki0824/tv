@@ -2111,22 +2111,26 @@ impl PacketPipeline {
         self.reset_record_input_boundary(filter_id);
     }
 
-    pub(crate) fn reset_boundary(&mut self) -> PipelineResetReport {
-        let residual = self.resync.drain_for_boundary();
-        self.section_assemblers.clear();
-        self.pes_assemblers.clear();
-        self.section_assembler_generations.clear();
-        self.pes_assembler_generations.clear();
-        self.continuity_trackers.clear();
-        for state in self.record_event_states.values_mut() {
-            state.reset_input_boundary();
-        }
-        self.resync = PipelineResyncState::default();
-        PipelineResetReport {
-            cleared: true,
-            residual_packets: residual.packets.len(),
-            residual_malformed_bytes: residual.malformed_bytes,
-        }
+    pub(crate) fn prepare_boundary(&self) -> (Self, PipelineResetReport) {
+        let residual = self.resync.clone().drain_for_boundary();
+        let prepared = Self {
+            record_event_states: self
+                .record_event_states
+                .iter()
+                .map(|(id, state)| (*id, state.input_boundary_state()))
+                .collect(),
+            record_index_settings: self.record_index_settings.clone(),
+            diagnostic_counters: self.diagnostic_counters,
+            ..Self::default()
+        };
+        (
+            prepared,
+            PipelineResetReport {
+                cleared: true,
+                residual_packets: residual.packets.len(),
+                residual_malformed_bytes: residual.malformed_bytes,
+            },
+        )
     }
 }
 
@@ -2972,6 +2976,69 @@ mod discontinuity_generation_tests {
         let start = 5 + adaptation_len;
         packet[start..start + payload.len()].copy_from_slice(payload);
         packet
+    }
+
+    #[test]
+    fn prepared_boundary_preserves_original_incomplete_av_and_retains_only_boundary_state() {
+        for size in [4_110, 65_550, 2_097_166] {
+            let pid = PacketPid::from_test_pid(0x140);
+            let origin = crate::TsInputOrigin::frontend(1);
+            let mut pipeline = PacketPipeline::default();
+            pipeline.note_malformed_ts_packet();
+            pipeline
+                .configure_filter(
+                    20,
+                    FilterPipelineConfig {
+                        tpid: Some(0x140),
+                        raw: false,
+                        record_index: Some(RecordIndexSettings {
+                            ts_index_mask: 1,
+                            sc_index_type: 0,
+                            sc_index_mask: 0,
+                        }),
+                    },
+                )
+                .unwrap();
+            let state = pipeline
+                .pes_assemblers
+                .entry((origin, pid, 19))
+                .or_default();
+            let header = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0];
+            let mut payload = vec![0x5a; size - header.len()];
+            let mut first = header.to_vec();
+            first.extend(payload.drain(..174));
+            assert!(state
+                .push_observed(pid, true, &first, true, None)
+                .is_empty());
+            for chunk in payload.chunks(184) {
+                assert!(state
+                    .push_observed(pid, false, chunk, true, None)
+                    .is_empty());
+            }
+            let (prepared, report) = pipeline.prepare_boundary();
+            assert!(report.cleared);
+            assert!(prepared.pes_assemblers.is_empty());
+            assert_eq!(
+                prepared.record_index_settings,
+                pipeline.record_index_settings
+            );
+            assert_eq!(
+                prepared.diagnostic_counters(),
+                pipeline.diagnostic_counters()
+            );
+            assert_eq!(prepared.record_event_states.len(), 1);
+            // 取消し後、境界前の未完成PESを最後まで受理する。
+            drop(prepared);
+            let state = pipeline.pes_assemblers.get_mut(&(origin, pid, 19)).unwrap();
+            let emitted =
+                state.push_observed(pid, true, &[0, 0, 1, 0xe1, 0, 0, 0x80, 0, 0], true, None);
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(emitted[0].payload.len(), size - header.len());
+            assert!(emitted[0].payload.iter().all(|byte| *byte == 0x5a));
+            let (prepared, _) = pipeline.prepare_boundary();
+            pipeline = prepared;
+            assert!(pipeline.pes_assemblers.is_empty());
+        }
     }
 
     #[test]
