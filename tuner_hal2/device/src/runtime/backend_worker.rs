@@ -3390,6 +3390,94 @@ mod tests {
     }
 
     #[test]
+    fn synchronous_submit_deadline_preserves_cleanup_obligation() {
+        use super::super::frontend_worker::{
+            FrontendWorkerKind, FrontendWorkerRegistry, FrontendWorkerStopOutcome,
+            FrontendWorkerStopPoll, FrontendWorkerSubmitWait,
+        };
+        for backend in [
+            FrontendBackendKind::LinuxDvb,
+            FrontendBackendKind::Px4CharDevice,
+        ] {
+            for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                let mut registry = FrontendWorkerRegistry::default();
+                let mut plan = fresh_tune_plan(backend);
+                // /dev/nullはディレクトリでないため、ロック解除後のopenは必ず失敗する。
+                plan.device_path = FrontendDevicePath::new("/dev/null/frontend0");
+                let control = FrontendControlFd::new(backend, plan.device_path.clone());
+                let plan = plan.with_frontend_control_fd(control.clone());
+                let generation = plan.generation;
+                let frontend_id = plan.frontend_id;
+                let ticket = registry
+                    .prepare_backend_submit(kind, plan.clone(), None)
+                    .unwrap();
+                let pending = thread::scope(|scope| {
+                    let lock = control.lock().unwrap();
+                    let (send, receive) = mpsc::channel();
+                    let submit = scope.spawn(move || {
+                        send.send(ticket.submit_until(Instant::now())).unwrap();
+                    });
+                    // 期限を無視する回帰でも試験自体は停止させない。
+                    let result = receive.recv_timeout(Duration::from_secs(2));
+                    let pending = match result {
+                        Ok(Ok(FrontendWorkerSubmitWait::TimedOut(pending))) => {
+                            assert_eq!(pending.worker_generation(), Some(generation));
+                            assert!(registry.has_cleanup_obligations());
+                            match pending.try_complete() {
+                                FrontendWorkerStopPoll::Pending(pending) => Some(pending),
+                                other => panic!("ロック中に回収が完了しました: {other:?}"),
+                            }
+                        }
+                        _ => None,
+                    };
+                    drop(lock);
+                    submit.join().unwrap();
+                    pending.expect("期限内に回収票を返す必要があります")
+                });
+                assert!(pending
+                    .wait_until_finished(Some(Instant::now() + Duration::from_secs(2)))
+                    .unwrap());
+                match pending.complete() {
+                    FrontendWorkerStopOutcome::BackendSubmitFailed {
+                        frontend_id: actual_id,
+                        kind: actual_kind,
+                        generation: actual_generation,
+                        failure,
+                    } => {
+                        assert_eq!(
+                            (actual_id, actual_kind, actual_generation),
+                            (frontend_id, kind, generation)
+                        );
+                        assert_eq!(failure.generation, generation);
+                        assert!(failure.rollback_succeeded);
+                        assert!(failure.cleanup_result().is_ok());
+                    }
+                    other => panic!("機器open失敗の回収結果が必要です: {other:?}"),
+                }
+                assert!(!registry.has_cleanup_obligations());
+
+                // ロックを保持しない再試行は期限内に同じopen失敗を返し、回収義務を残さない。
+                let mut next_plan = plan;
+                next_plan.generation = generation + 1;
+                let ticket = registry
+                    .prepare_backend_submit(kind, next_plan, None)
+                    .unwrap();
+                match ticket
+                    .submit_until(Instant::now() + Duration::from_secs(2))
+                    .unwrap()
+                {
+                    FrontendWorkerSubmitWait::Completed(Err(failure)) => {
+                        assert_eq!(failure.generation, generation + 1);
+                        assert!(failure.rollback_succeeded);
+                    }
+                    other => panic!("期限内に確定した結果が必要です: {other:?}"),
+                }
+                assert!(!registry.has_cleanup_obligations());
+            }
+        }
+    }
+
+    #[test]
     fn submit_deadline_retains_cleanup_ownership_until_thread_exit() {
         let generation = 100;
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();

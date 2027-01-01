@@ -382,10 +382,10 @@ impl TunerServiceRuntime {
             .ok_or(HalError::Unsupported(
                 "frontend runtime entry is not available",
             ))?;
-        validate_frontend_request_invalid_arguments_against_entry(&entry, request)?;
-        validate_frontend_request_availability_against_entry(&entry, request)?;
-        validate_frontend_lnb_candidate(self, &entry, request)?;
-        Ok(entry)
+        validate_frontend_request_invalid_arguments_against_entry(entry, request)?;
+        validate_frontend_request_availability_against_entry(entry, request)?;
+        validate_frontend_lnb_candidate(self, entry, request)?;
+        Ok(entry.clone())
     }
 
     pub fn backend_scan_candidates_for_entry(

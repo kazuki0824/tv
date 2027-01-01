@@ -1,3 +1,9 @@
+# 2027-01-01 同期submit期限の回帰試験と登録照会の簡素化（#346）
+
+- DVB／PX4とTune／Scanの全4条件で、共有制御FDのロック中に同期submitの期限超過・回収票・未完義務を検査する。解除後の巻き戻し成功と義務の解消、後続世代の期限内結果を確認する。期限無視・延長の負例で失敗することを確認した。製品の非同期workerや期限は変更しない。
+- 内部のFrontend／LNB登録照会を借用に変更し、公開オブジェクトの対象解決は既存FrontendRuntimeIdだけを返す。機器計画の所有値を必要とする実workerの入口でのみ登録を複製する。ロックを取り直す場合の再照合、AIDL応答の値型・公開契約は維持する。
+- Rust 1.81ホストworkspace単体、通常service_runtime、警告禁止のproduction型検査を確認する。Android製品Soong・実機VTS・実受信は未実行。
+
 # 2027-01-01 Frontend型のAIDL試験追従と未使用処理の整理（#346）
 
 - Android側のFMQ診断試験に既存FrontendRuntimeIdを渡す。公開ID、診断内容、試験期待値は変更しない。

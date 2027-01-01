@@ -1796,7 +1796,7 @@ fn ensure_frontend_ticket_still_targets_object(
     frontend_id: FrontendRuntimeId,
 ) -> Result<(), HalError> {
     ensure_frontend_object_still_live(guard, object_id, object_generation)?;
-    let (resolved_frontend_id, _) =
+    let resolved_frontend_id =
         resolve_frontend_object_for_method(guard, object_id, object_generation)?;
     if resolved_frontend_id != frontend_id {
         return Err(HalError::invalid_state(
@@ -2126,9 +2126,9 @@ fn resolve_frontend_object_for_method(
     runtime: &TunerServiceRuntime,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
-) -> Result<(FrontendRuntimeId, FrontendRegistryEntry), HalError> {
+) -> Result<FrontendRuntimeId, HalError> {
     let entry = runtime.frontend_entry_for_aidl_object(object_id, generation)?;
-    Ok((entry.id, entry))
+    Ok(entry.id)
 }
 
 fn ensure_frontend_object_still_live(
@@ -5532,7 +5532,7 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
             "frontend reaper受付待機後にservice runtime lockが汚染されています",
         )?;
         ensure_frontend_object_still_live(&guard, object_id, object_generation)?;
-        let (revalidated_frontend_id, _) =
+        let revalidated_frontend_id =
             resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
         if revalidated_frontend_id != frontend_id {
             return Err(HalError::internal(
@@ -5567,8 +5567,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
         object_generation,
         AidlObjectKind::Frontend,
     )?;
-    let (frontend_id, _) =
-        resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
+    let frontend_id = resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
     guard = wait_for_frontend_reaper_release(
         &runtime,
         &reaper,
@@ -6422,8 +6421,7 @@ fn start_frontend_backend_scan_session_worker_impl(
         object_generation,
         AidlObjectKind::Frontend,
     )?;
-    let (frontend_id, _) =
-        resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
+    let frontend_id = resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
     let (entry, candidates, running_scan_generation, is_locked_continuation) = loop {
         guard = wait_for_frontend_reaper_release(
             &runtime,
@@ -6488,7 +6486,7 @@ fn start_frontend_backend_scan_session_worker_impl(
             "frontend scan power preparation runtime lock poisoned",
         )?;
         ensure_frontend_object_still_live(&guard, object_id, object_generation)?;
-        let (revalidated_frontend_id, _) =
+        let revalidated_frontend_id =
             resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
         if revalidated_frontend_id != frontend_id {
             return Err(HalError::internal(
@@ -6919,8 +6917,7 @@ fn stop_frontend_object_without_join(
         object_generation,
         AidlObjectKind::Frontend,
     )?;
-    let (frontend_id, _) =
-        resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
+    let frontend_id = resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
     let replacement_generation = match reaper.pending_state(frontend_id, kind)? {
         FrontendWorkerReaperPendingState::NotPending => None,
         FrontendWorkerReaperPendingState::CleanupOnly => return Ok(()),

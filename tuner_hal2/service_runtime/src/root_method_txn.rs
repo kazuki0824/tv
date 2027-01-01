@@ -16,8 +16,8 @@ pub struct RootFrontendInfoSnapshot {
     pub capability: FrontendCapabilitySnapshot,
 }
 
-impl From<FrontendRegistryEntry> for RootFrontendInfoSnapshot {
-    fn from(entry: FrontendRegistryEntry) -> Self {
+impl From<&FrontendRegistryEntry> for RootFrontendInfoSnapshot {
+    fn from(entry: &FrontendRegistryEntry) -> Self {
         Self {
             id: entry.id.0,
             backend: entry.backend,

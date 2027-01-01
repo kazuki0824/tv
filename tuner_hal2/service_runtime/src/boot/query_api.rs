@@ -249,7 +249,7 @@ impl TunerServiceRuntime {
     pub(crate) fn frontend_entry(
         &self,
         id: FrontendRuntimeId,
-    ) -> Option<crate::registry::FrontendRegistryEntry> {
+    ) -> Option<&crate::registry::FrontendRegistryEntry> {
         self.query().frontend_entry(id)
     }
 
@@ -257,7 +257,7 @@ impl TunerServiceRuntime {
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-    ) -> Result<crate::registry::FrontendRegistryEntry, HalError> {
+    ) -> Result<&crate::registry::FrontendRegistryEntry, HalError> {
         self.query()
             .frontend_entry_for_aidl_object(object_id, generation)
     }
@@ -576,15 +576,15 @@ impl<'a> RuntimeQuery<'a> {
     pub(crate) fn frontend_entry(
         &self,
         id: FrontendRuntimeId,
-    ) -> Option<crate::registry::FrontendRegistryEntry> {
-        self.registry.frontend(id).cloned()
+    ) -> Option<&'a crate::registry::FrontendRegistryEntry> {
+        self.registry.frontend(id)
     }
 
     pub(crate) fn frontend_entry_for_aidl_object(
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-    ) -> Result<crate::registry::FrontendRegistryEntry, HalError> {
+    ) -> Result<&'a crate::registry::FrontendRegistryEntry, HalError> {
         let public_id = self
             .public_runtime_id_for_aidl_object(object_id, generation, AidlObjectKind::Frontend)
             .map_err(RuntimeObjectQueryError::into_hal_for_object_method)?;
@@ -639,8 +639,8 @@ impl<'a> RuntimeQuery<'a> {
     pub(crate) fn lnb_for_frontend_id(
         &self,
         frontend_id: FrontendRuntimeId,
-    ) -> Option<crate::registry::LnbRegistryEntry> {
-        self.registry.lnb_for_frontend(frontend_id).cloned()
+    ) -> Option<&'a crate::registry::LnbRegistryEntry> {
+        self.registry.lnb_for_frontend(frontend_id)
     }
 
     pub(crate) fn frontend_runtime_snapshot(
