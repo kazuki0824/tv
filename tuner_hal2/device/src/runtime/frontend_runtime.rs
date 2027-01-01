@@ -1690,15 +1690,49 @@ mod tests {
             .unwrap();
         assert_eq!(runtime.stream_id_list(), None);
 
-        runtime.commit_generation(2).unwrap();
-        runtime.mark_scanning();
+        let first = FrontendTuneRequest {
+            system: maleicacid_tuner_hal2_common::FrontendSystem::IsdbS,
+            frequency: 1_049_480_000,
+            end_frequency: None,
+            stream_id: None,
+            stream_id_kind: None,
+            bandwidth_hz: None,
+            symbol_rate: Some(28_860_000),
+            isdbt_layer_settings: Vec::new(),
+            partial_reception:
+                maleicacid_tuner_hal2_common::FrontendIsdbtPartialReceptionRequirement::Unspecified,
+        };
+        let second = FrontendTuneRequest {
+            frequency: 1_087_840_000,
+            ..first.clone()
+        };
+        runtime.fence_for_worker_replacement(2).unwrap();
+        runtime
+            .commit_scan_after_fence(
+                2,
+                scan_notification_test_reader(),
+                (
+                    maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                    first.clone(),
+                ),
+                vec![first, second.clone()],
+            )
+            .unwrap();
+        assert_eq!(runtime.stream_id_list(), None);
+        assert!(runtime.stream_id_list_pending());
         runtime
             .record_signal_state(2, FrontendSignalState::Locked)
             .unwrap();
         assert!(runtime.record_stream_id_list(1, vec![0x4030]).is_err());
         runtime.record_stream_id_list(2, vec![0x4030]).unwrap();
         assert_eq!(runtime.stream_id_list(), Some(&[0x4030][..]));
-        runtime.advance_scan_session_after_candidate(2).ok();
+        assert!(!runtime.stream_id_list_pending());
+        assert_eq!(
+            runtime.advance_scan_session_after_candidate(2).unwrap(),
+            Some(second)
+        );
+        assert_eq!(runtime.stream_id_list(), None);
+        assert!(runtime.stream_id_list_pending());
     }
 
     #[test]
