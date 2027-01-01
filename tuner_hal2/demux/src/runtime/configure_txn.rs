@@ -1,6 +1,6 @@
 use super::demux::{DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind};
 use super::dvr::DvrRuntimeSnapshot;
-use super::filter::{FilterRuntimeSnapshot, FilterRuntimeState, FilterSource};
+use super::filter::{FilterRuntimeState, FilterSource};
 use super::source_boundary::SourceBoundaryReport;
 use crate::config::{FilterConfig, SectionRuntimeConfig};
 use crate::packet_pipeline::{FilterPipelineConfig, PipelineOpenKind};
@@ -158,8 +158,8 @@ impl FilterConfigureTxn {
         section_config: Option<SectionRuntimeConfig>,
     ) -> (Self, Result<FilterConfigureOutcome, DemuxRuntimeError>) {
         self.record_step(FilterConfigureStep::ValidateState);
-        let snapshot: FilterRuntimeSnapshot = match demux.filter_snapshot(self.filter_id) {
-            Ok(snapshot) => snapshot,
+        let filter = match demux.filter_runtime(self.filter_id) {
+            Ok(filter) => filter,
             Err(err) => {
                 self.outcome = Some(FilterConfigureOutcome::Failed {
                     failed_step: FilterConfigureStep::ValidateState,
@@ -167,7 +167,7 @@ impl FilterConfigureTxn {
                 return (self, Err(err));
             }
         };
-        if snapshot.state.is_closed_or_failed() || snapshot.state == FilterRuntimeState::Started {
+        if filter.state().is_closed_or_failed() || filter.state() == FilterRuntimeState::Started {
             let filter_id = self.filter_id;
             self.outcome = Some(FilterConfigureOutcome::Failed {
                 failed_step: FilterConfigureStep::ValidateState,
@@ -182,7 +182,7 @@ impl FilterConfigureTxn {
             });
             return (self, Err(DemuxRuntimeError::invalid_state(filter_id)));
         }
-        if snapshot.open_kind != open_kind {
+        if filter.open_kind() != open_kind {
             let filter_id = self.filter_id;
             self.outcome = Some(FilterConfigureOutcome::Failed {
                 failed_step: FilterConfigureStep::ValidateSettings,
@@ -192,10 +192,10 @@ impl FilterConfigureTxn {
         if let FilterSource::SourceFilter {
             source_filter_id,
             source_filter_generation,
-        } = snapshot.source
+        } = filter.source()
         {
-            let source_snapshot = match demux.filter_snapshot(source_filter_id) {
-                Ok(snapshot) => snapshot,
+            let source = match demux.filter_runtime(source_filter_id) {
+                Ok(filter) => filter,
                 Err(_) => {
                     let filter_id = self.filter_id;
                     self.outcome = Some(FilterConfigureOutcome::Failed {
@@ -204,11 +204,9 @@ impl FilterConfigureTxn {
                     return (self, Err(DemuxRuntimeError::invalid_state(filter_id)));
                 }
             };
-            if source_snapshot.generation != source_filter_generation
-                || source_snapshot.state.is_closed_or_failed()
-                || source_snapshot.tpid.is_some()
-                    && config.tpid.is_some()
-                    && source_snapshot.tpid != config.tpid
+            if source.generation() != source_filter_generation
+                || source.state().is_closed_or_failed()
+                || source.tpid().is_some() && config.tpid.is_some() && source.tpid() != config.tpid
             {
                 let filter_id = self.filter_id;
                 self.outcome = Some(FilterConfigureOutcome::Failed {
@@ -224,7 +222,7 @@ impl FilterConfigureTxn {
             return (self, Err(error));
         }
         // 設定の同異にかかわらず、予約不能ならFMQ・設定を変更する前に拒否する。
-        if snapshot.has_started_once && snapshot.next_start_id.checked_add(1).is_none() {
+        if !filter.can_schedule_start_id_after_reconfigure() {
             self.outcome = Some(FilterConfigureOutcome::Failed {
                 failed_step: FilterConfigureStep::ValidateSettings,
             });
@@ -234,13 +232,10 @@ impl FilterConfigureTxn {
                 Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))),
             );
         }
-        if snapshot.pipeline_config.as_ref() == Some(&config)
-            && snapshot.pes_stream_id == pes_stream_id
-            && snapshot.section_config == section_config
-        {
+        if filter.configuration_matches(&config, pes_stream_id, section_config.as_ref()) {
             // 同一設定ではFMQと対応する未配送通知（投影済みを含む）を保持する。
             // 古いstartIdだけを新しい予約で置換する。
-            if snapshot.has_started_once {
+            if filter.has_started_once() {
                 self.record_step(FilterConfigureStep::ValidateCallbackDelivery);
                 if let Err(error) =
                     demux.validate_callback_delivery_for_same_configure(self.filter_id)

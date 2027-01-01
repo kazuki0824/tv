@@ -899,6 +899,25 @@ impl FilterRuntime {
         self.callback_unhealthy = true;
     }
 
+    pub(super) fn has_started_once(&self) -> bool {
+        self.has_started_once
+    }
+
+    pub(super) fn can_schedule_start_id_after_reconfigure(&self) -> bool {
+        !self.has_started_once || self.next_start_id.checked_add(1).is_some()
+    }
+
+    pub(super) fn configuration_matches(
+        &self,
+        config: &FilterPipelineConfig,
+        pes_stream_id: Option<i32>,
+        section_config: Option<&SectionRuntimeConfig>,
+    ) -> bool {
+        self.pipeline_config.as_ref() == Some(config)
+            && self.pes_stream_id == pes_stream_id
+            && self.section_config.as_ref() == section_config
+    }
+
     pub(crate) fn schedule_start_id_after_reconfigure(&mut self) -> Result<(), ()> {
         if !self.has_started_once {
             return Ok(());
