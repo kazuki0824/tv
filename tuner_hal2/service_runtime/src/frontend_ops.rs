@@ -2,7 +2,7 @@ use crate::boot::TunerServiceRuntime;
 use crate::diagnostics::WorkerFailureCategory;
 use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCase;
 use crate::frontend_worker_txn::{
-    record_deferred_fixed_power_release_failure, record_frontend_worker_terminal_failure,
+    record_deferred_fixed_power_release, record_frontend_worker_terminal_failure,
     start_frontend_backend_scan_session_worker, start_frontend_backend_tune_worker,
     stop_frontend_scan_object, stop_frontend_tune_object, wait_for_frontend_reaper_release,
     FrontendScanNotification, FrontendScanNotifier, FrontendTuneNotification, FrontendTuneNotifier,
@@ -903,7 +903,7 @@ impl FrontendTuneScanTxn {
         runtime: &SharedFrontendRuntime,
         frontend_id: FrontendRuntimeId,
     ) -> Result<(), HalError> {
-        Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::Close)
+        Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::Close).map(|_| ())
     }
 
     pub(crate) fn release_frontend_fixed_power_for_generation(
@@ -916,6 +916,30 @@ impl FrontendTuneScanTxn {
             frontend_id,
             FixedPowerRelease::Generation(generation),
         )
+        .map(|_| ())
+    }
+
+    pub(crate) fn release_cancelled_replacement_fixed_power(
+        runtime: &SharedFrontendRuntime,
+        frontend_id: FrontendRuntimeId,
+        generation: u64,
+        sink: &crate::frontend_worker_txn::SharedFrontendWorkerCleanupDiagnostics,
+    ) -> Result<(), HalError> {
+        let result = Self::release_fixed_power(
+            runtime,
+            frontend_id,
+            FixedPowerRelease::Generation(generation),
+        );
+        // 予約精算側へ移譲した場合は実際の解放結果をそちらで記録する。
+        if !matches!(result, Ok(false)) {
+            record_deferred_fixed_power_release(
+                sink,
+                frontend_id,
+                generation,
+                result.clone().map(|_| ()),
+            );
+        }
+        result.map(|_| ())
     }
 
     pub(crate) fn complete_locked_scan_continuation(
@@ -1018,35 +1042,36 @@ impl FrontendTuneScanTxn {
         };
         match Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::Pending(proof)) {
             Err(error) if diagnose_only => {
-                record_deferred_fixed_power_release_failure(&sink, frontend_id, generation, error);
+                record_deferred_fixed_power_release(&sink, frontend_id, generation, Err(error));
                 Ok(())
             }
             Err(error) => {
                 // 実際のOFF失敗は予約の精算元からも同じ診断に一度だけ残す。
-                record_deferred_fixed_power_release_failure(
+                record_deferred_fixed_power_release(
                     &sink,
                     frontend_id,
                     generation,
-                    error.clone(),
+                    Err(error.clone()),
                 );
                 Err(error)
             }
-            result => result,
+            result => result.map(|_| ()),
         }
     }
 
+    // 成功値は実際にleaseを解放した場合にtrue、未実行・保留の場合にfalseとする。
     fn release_fixed_power(
         runtime: &SharedFrontendRuntime,
         frontend_id: FrontendRuntimeId,
         release: FixedPowerRelease,
-    ) -> Result<(), HalError> {
+    ) -> Result<bool, HalError> {
         let (lnb_id, authority, lease_identity) = {
             let guard = TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
                 "固定給電解放の事前確認中にservice runtimeのロックが汚染されました",
             )?;
             let Some(lnb_id) = guard.registry().frontend_fixed_power_lnb(frontend_id) else {
-                return Ok(());
+                return Ok(false);
             };
             let authority = guard
                 .registry()
@@ -1054,7 +1079,7 @@ impl FrontendTuneScanTxn {
                 .ok_or_else(crate::boot::lnb_txn::missing_lnb_error)?;
             let Some(lease_identity) = guard.registry().fixed_power_lease_identity(frontend_id)
             else {
-                return Ok(());
+                return Ok(false);
             };
             (lnb_id, authority, lease_identity)
         };
@@ -1072,7 +1097,7 @@ impl FrontendTuneScanTxn {
                         .as_ref()
                         != Some(&lease_identity)
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let generation = {
                     let Some(frontend) = guard.registry().frontend_runtime(frontend_id) else {
@@ -1089,7 +1114,7 @@ impl FrontendTuneScanTxn {
                             | FrontendRuntimeState::Failed
                     ) || !release.matches_generation(generation)
                     {
-                        return Ok(());
+                        return Ok(false);
                     }
                     generation
                 };
@@ -1103,7 +1128,7 @@ impl FrontendTuneScanTxn {
                                 .as_ref()
                                 != Some(proof)
                         {
-                            return Ok(());
+                            return Ok(false);
                         }
                     }
                     FixedPowerRelease::BeginFailure { lease, .. } => {
@@ -1113,7 +1138,7 @@ impl FrontendTuneScanTxn {
                                 .fixed_power_release_evidence(frontend_id)
                                 .is_some_and(|proof| proof.generation == generation)
                         {
-                            return Ok(());
+                            return Ok(false);
                         }
                     }
                     _ => {}
@@ -1132,7 +1157,7 @@ impl FrontendTuneScanTxn {
                             "fixed LNB power close",
                             "frontend cleanup obligations remain",
                         )),
-                        _ => Ok(()),
+                        _ => Ok(false),
                     };
                 }
                 if guard.registry().fixed_power_begin_pending(frontend_id) {
@@ -1149,7 +1174,7 @@ impl FrontendTuneScanTxn {
                             "fixed LNB power close",
                             "frontend begin preparation has not completed",
                         )),
-                        _ => Ok(()),
+                        _ => Ok(false),
                     };
                 }
                 let action = match release {
@@ -1158,15 +1183,14 @@ impl FrontendTuneScanTxn {
                 };
                 if update_fixed_power_release(&mut guard, frontend_id, generation, action).is_none()
                 {
-                    return Ok(());
+                    return Ok(false);
                 }
                 match guard
                     .registry_mut()
                     .release_frontend_fixed_power_lease(frontend_id)?
                 {
-                    FixedPowerLeaseRelease::Released | FixedPowerLeaseRelease::Absent => {
-                        return Ok(())
-                    }
+                    FixedPowerLeaseRelease::Released => return Ok(true),
+                    FixedPowerLeaseRelease::Absent => return Ok(false),
                     FixedPowerLeaseRelease::RequiresOff(released_lnb_id)
                         if released_lnb_id == lnb_id => {}
                     FixedPowerLeaseRelease::RequiresOff(_) => {
@@ -1188,6 +1212,7 @@ impl FrontendTuneScanTxn {
             )?
             .lnb_control_txn()
             .finish(completed)
+            .map(|_| true)
             .map_err(crate::boot::lnb_txn::LnbTxnCompletionFailure::into_issuer_failure)
         })
     }
@@ -1263,6 +1288,7 @@ impl FrontendTuneScanTxn {
                 .fixed_power_release_evidence(frontend_id)
                 .filter(|proof| proof.generation == current_generation);
             let lease = guard.registry().fixed_power_lease_identity(frontend_id);
+            let diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
             drop(guard);
             #[cfg(test)]
             if let Some((ready, proceed)) =
@@ -1293,7 +1319,7 @@ impl FrontendTuneScanTxn {
             }
             if begin_failed && committed_continuation_generation.is_none() {
                 if let Some(lease) = lease {
-                    return Self::release_fixed_power(
+                    let released = Self::release_fixed_power(
                         runtime,
                         frontend_id,
                         FixedPowerRelease::BeginFailure {
@@ -1301,6 +1327,15 @@ impl FrontendTuneScanTxn {
                             generation: current_generation,
                         },
                     );
+                    if let Err(error) = &released {
+                        record_deferred_fixed_power_release(
+                            &diagnostic_sink,
+                            frontend_id,
+                            current_generation,
+                            Err(error.clone()),
+                        );
+                    }
+                    return released.map(|_| ());
                 }
             }
             Ok(())

@@ -4175,6 +4175,35 @@ impl DemuxRuntime {
         self.commit_stream_boundary(prepared)
     }
 
+    /// 旧frontendの世代を遮断した後、未解除の接続から古い出力が残らないことを照合する。
+    pub fn old_stream_outputs_fenced(&self) -> bool {
+        if self.filters.is_empty() && self.dvrs.is_empty() {
+            return self.filter_producer_gates.is_empty()
+                && self.filter_queue_runtimes.is_empty()
+                && self.dvr_queue_runtimes.is_empty();
+        }
+        self.state == DemuxRuntimeState::Quarantined
+            && self.filters.iter().all(|(id, filter)| {
+                self.filter_producer_gates.contains_key(id)
+                    && (!filter.queue_present() || self.filter_queue_runtimes.contains_key(id))
+            })
+            && self
+                .dvrs
+                .iter()
+                .all(|(id, dvr)| dvr.buffer_size() <= 0 || self.dvr_queue_runtimes.contains_key(id))
+            && self
+                .filter_producer_gates
+                .values()
+                .all(FilterProducerDrainGate::closed_and_drained)
+            && self
+                .filter_queue_runtimes
+                .values()
+                .all(|queue| queue.available_to_read() == Ok(0))
+            && self.dvr_queue_runtimes.values().all(|queue| {
+                queue.dvr_protocol_closed_and_drained() && queue.available_to_read() == Ok(0)
+            })
+    }
+
     pub fn quarantine_runtime_from_typed_request(
         &mut self,
         _request: DemuxRuntimeQuarantineRequest,

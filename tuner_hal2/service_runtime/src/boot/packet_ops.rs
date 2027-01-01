@@ -58,25 +58,22 @@ impl TunerServiceRuntime {
         &mut self,
         frontend_id: FrontendRuntimeId,
         reason: PipelineBoundaryReason,
-    ) -> Result<Vec<StreamBoundaryReport>, HalError> {
+    ) -> Result<(), HalError> {
         if self.registry.frontend(frontend_id).is_none() {
             return Err(HalError::Unsupported(
                 "frontend id is not available for demux unbind",
             ));
         }
         let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
-        let mut reports = Vec::with_capacity(demux_ids.len());
         for demux_id in demux_ids {
-            reports.push(
-                super::demux_filter_dvr_ops::DemuxFrontendSourceTxn::unbind(
-                    demux_id.0,
-                    frontend_id,
-                    reason,
-                )
-                .execute(self)?,
-            );
+            super::demux_filter_dvr_ops::DemuxFrontendSourceTxn::unbind(
+                demux_id.0,
+                frontend_id,
+                reason,
+            )
+            .execute(self)?;
         }
-        Ok(reports)
+        Ok(())
     }
 
     pub(crate) fn push_frontend_ts_packet_to_bound_demuxes(

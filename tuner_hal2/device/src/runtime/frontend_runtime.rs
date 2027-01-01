@@ -40,6 +40,7 @@ enum FrontendPhase {
     Scanning,
     Closing,
     Failed,
+    FailedBoundary,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -299,7 +300,7 @@ impl FrontendRuntime {
                 generation: self.generation,
             },
             FrontendPhase::Closing => FrontendRuntimeState::Closing,
-            FrontendPhase::Failed => FrontendRuntimeState::Failed,
+            FrontendPhase::Failed | FrontendPhase::FailedBoundary => FrontendRuntimeState::Failed,
         }
     }
     pub fn signal_state(&self) -> FrontendSignalState {
@@ -723,6 +724,15 @@ impl FrontendRuntime {
     pub fn mark_stop_boundary_failed(&mut self, error: HalError) {
         // 世代遮断済みの停止ではIdle成功を公開せず元の境界失敗を保持する。
         self.mark_failed(error);
+        self.phase = FrontendPhase::FailedBoundary;
+    }
+
+    pub fn stop_boundary_failure(&self) -> Option<&HalError> {
+        if self.phase == FrontendPhase::FailedBoundary {
+            self.last_error.as_ref()
+        } else {
+            None
+        }
     }
 
     pub fn clear_live_reader_and_mark_closing(&mut self) {

@@ -2,7 +2,7 @@ use super::{
     live_reader_descriptor_for_frontend_entry, FrontendLivePumpProgress, FrontendLivePumpReport,
     FrontendSignalState, FrontendTuneRequest, FrontendWorkerCancelReason, FrontendWorkerContext,
     FrontendWorkerKind, FrontendWorkerStartError, HalError, HalInternalKind, HalInvalidStateKind,
-    PipelineBoundaryReason, StreamBoundaryReport, TunerServiceRuntime,
+    PipelineBoundaryReason, TunerServiceRuntime,
 };
 #[cfg(test)]
 use super::{DemuxRuntimeId, FrontendWorkerStopOutcome};
@@ -487,7 +487,7 @@ impl<'a> FrontendTxn<'a> {
     pub(crate) fn stop_frontend_live_data_and_unbind(
         &mut self,
         frontend_id: FrontendRuntimeId,
-    ) -> Result<Vec<StreamBoundaryReport>, HalError> {
+    ) -> Result<(), HalError> {
         let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.clear_live_reader_and_mark_idle();
         let result = self.runtime.reset_and_unbind_bound_demuxes_for_frontend(
@@ -504,7 +504,7 @@ impl<'a> FrontendTxn<'a> {
     pub(crate) fn close_frontend_live_data_and_unbind(
         &mut self,
         frontend_id: FrontendRuntimeId,
-    ) -> Result<Vec<StreamBoundaryReport>, HalError> {
+    ) -> Result<(), HalError> {
         let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.clear_live_reader_and_mark_closing();
         self.runtime.reset_and_unbind_bound_demuxes_for_frontend(

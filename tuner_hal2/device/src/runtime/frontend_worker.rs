@@ -63,11 +63,6 @@ pub enum FrontendWorkerStartError {
     SpawnFailed {
         error: HalError,
     },
-    PreparedSubmitUnavailable {
-        frontend_id: FrontendRuntimeId,
-        kind: FrontendWorkerKind,
-        generation: u64,
-    },
 }
 
 /// 診断先へ渡す実終端の分類前事実。診断先はRegistry構築時に確定する。
@@ -508,10 +503,32 @@ fn cleanup_authority_failure(
 /// use maleicacid_tuner_hal2_device::FrontendWorkerStopTicket;
 /// fn wrong_kind(ticket: FrontendWorkerStopTicket) { ticket.submit_until(std::time::Instant::now()).unwrap(); }
 /// ```
+/// ```compile_fail
+/// use maleicacid_tuner_hal2_device::{FrontendWorkerPreparedSubmitTicket, FrontendWorkerStopTicket};
+/// fn wrap(ticket: FrontendWorkerStopTicket) { let _ = FrontendWorkerPreparedSubmitTicket(ticket); }
+/// ```
+/// ```compile_fail,E0451
+/// use maleicacid_tuner_hal2_device::FrontendWorkerPreparedSubmitTicket;
+/// fn forge(ticket: FrontendWorkerPreparedSubmitTicket) { let _ = FrontendWorkerPreparedSubmitTicket { ..ticket }; }
+/// ```
+/// ```compile_fail,E0382
+/// use maleicacid_tuner_hal2_device::FrontendWorkerPreparedSubmitTicket;
+/// fn reuse(ticket: FrontendWorkerPreparedSubmitTicket) { let _ = ticket.complete(); let _ = ticket.submit(); }
+/// ```
+/// ```compile_fail,E0382
+/// use maleicacid_tuner_hal2_device::FrontendWorkerPreparedSubmitTicket;
+/// fn reuse(ticket: FrontendWorkerPreparedSubmitTicket) { let _ = ticket.submit(); let _ = ticket.complete(); }
+/// ```
 /// Backend投入の準備時だけ発行し、通常停止・期限超過の回収票からは生成できない。
 #[derive(Debug)]
 #[must_use = "準備済み投入票は実行または取消してください"]
-pub struct FrontendWorkerPreparedSubmitTicket(FrontendWorkerStopTicket);
+pub struct FrontendWorkerPreparedSubmitTicket {
+    frontend_id: FrontendRuntimeId,
+    kind: FrontendWorkerKind,
+    generation: u64,
+    authority: WorkerCleanupAuthority<FrontendWorkerCleanup>,
+    diagnostic_writer: Option<FrontendDiagnosticWriter>,
+}
 
 impl FrontendWorkerPreparedSubmitTicket {
     pub fn submit(
@@ -541,19 +558,13 @@ impl FrontendWorkerPreparedSubmitTicket {
             Option<FrontendTuneRequest>,
         ) -> Result<FrontendBackendSubmitTicket, HalError>,
     ) -> Result<FrontendWorkerSubmitWait, HalError> {
-        let FrontendWorkerStopTicketKind::Retained {
+        let Self {
             frontend_id,
             kind,
             generation,
-            reason,
             authority,
-        } = self.0.kind
-        else {
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "フロントエンドbackend submitの保持権限がありません",
-            ));
-        };
+            diagnostic_writer,
+        } = self;
         let result = authority.execute(|value| {
             // 外部処理より先に結果不明の義務を置く。巻き戻し完了を観測するまで解除しない。
             let unknown = FrontendBackendSubmitFailure::indeterminate(
@@ -627,12 +638,12 @@ impl FrontendWorkerPreparedSubmitTicket {
             WorkerCleanupRun::Completed(result) => FrontendWorkerSubmitWait::Completed(result),
             WorkerCleanupRun::Pending(authority) => {
                 FrontendWorkerSubmitWait::TimedOut(FrontendWorkerStopTicket {
-                    diagnostic_writer: self.0.diagnostic_writer,
+                    diagnostic_writer,
                     kind: FrontendWorkerStopTicketKind::Retained {
                         frontend_id,
                         kind,
                         generation,
-                        reason,
+                        reason: FrontendWorkerCancelReason::StopRequested,
                         authority,
                     },
                 })
@@ -641,7 +652,17 @@ impl FrontendWorkerPreparedSubmitTicket {
     }
 
     pub fn complete(self) -> FrontendWorkerStopOutcome {
-        self.0.complete()
+        FrontendWorkerStopTicket {
+            diagnostic_writer: self.diagnostic_writer,
+            kind: FrontendWorkerStopTicketKind::Retained {
+                frontend_id: self.frontend_id,
+                kind: self.kind,
+                generation: self.generation,
+                reason: FrontendWorkerCancelReason::StopRequested,
+                authority: self.authority,
+            },
+        }
+        .complete()
     }
 }
 
@@ -1355,14 +1376,15 @@ impl FrontendWorkerRegistry {
             plan,
             previous_request: previous_request.map(Box::new),
         });
-        let ticket = self.issue_cleanup(
-            key,
-            generation,
-            FrontendWorkerCancelReason::StopRequested,
-            &owner,
-        );
+        let authority = owner.issue()?;
         self.cleanup.push((key, generation, owner));
-        Ok(FrontendWorkerPreparedSubmitTicket(ticket))
+        Ok(FrontendWorkerPreparedSubmitTicket {
+            frontend_id,
+            kind,
+            generation,
+            authority,
+            diagnostic_writer: self.diagnostic_writer.clone(),
+        })
     }
 
     #[cfg(test)]
@@ -1584,55 +1606,10 @@ impl FrontendWorkerRegistry {
         R: Into<FrontendWorkerCompletion>,
         G: FnOnce(&mut FrontendWorkerTerminal<'_>) + Send + 'static,
     {
-        let FrontendWorkerStopTicketKind::Retained {
-            frontend_id,
-            kind,
-            generation,
-            authority,
-            ..
-        } = &ticket.0.kind
-        else {
-            let (frontend_id, kind, generation) = match &ticket.0.kind {
-                FrontendWorkerStopTicketKind::Immediate(
-                    FrontendWorkerStopOutcome::StopRequestFailed {
-                        frontend_id,
-                        kind,
-                        generation,
-                        ..
-                    }
-                    | FrontendWorkerStopOutcome::Completed {
-                        frontend_id,
-                        kind,
-                        generation,
-                        ..
-                    }
-                    | FrontendWorkerStopOutcome::BackendSubmitFailed {
-                        frontend_id,
-                        kind,
-                        generation,
-                        ..
-                    },
-                ) => (*frontend_id, *kind, *generation),
-                FrontendWorkerStopTicketKind::Immediate(FrontendWorkerStopOutcome::NotRunning) => {
-                    return Err(FrontendWorkerStartError::SpawnFailed {
-                        error: HalError::internal(
-                            HalInternalKind::InvariantViolation,
-                            "準備済みバックエンド投入の実行権限が保持されていません",
-                        ),
-                    });
-                }
-                // 直前の let ... else で Retained は成功側へ分離済みであり、ここには到達しない。
-                FrontendWorkerStopTicketKind::Retained { .. } => unreachable!(),
-            };
-            return Err(FrontendWorkerStartError::PreparedSubmitUnavailable {
-                frontend_id,
-                kind,
-                generation,
-            });
-        };
-        let frontend_id = *frontend_id;
-        let kind = *kind;
-        let generation = *generation;
+        let frontend_id = ticket.frontend_id;
+        let kind = ticket.kind;
+        let generation = ticket.generation;
+        let authority = &ticket.authority;
         let key = FrontendWorkerKey { frontend_id, kind };
 
         self.cleanup.retain(|(_, _, owner)| owner.is_pending());

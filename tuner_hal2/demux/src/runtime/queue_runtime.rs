@@ -645,6 +645,14 @@ impl QueueRuntime {
         Ok((queue_identity, state.epoch))
     }
 
+    pub(super) fn dvr_protocol_closed_and_drained(&self) -> bool {
+        self.dvr_epoch.as_ref().is_some_and(|protocol| {
+            protocol.state.lock().is_ok_and(|state| {
+                state.state == QueueEpochState::Closed && state.admitted_transaction_count == 0
+            })
+        })
+    }
+
     pub(crate) fn close_dvr_protocol(&self) -> Result<(), QueueRuntimeError> {
         let protocol = self
             .dvr_epoch
@@ -1140,6 +1148,15 @@ impl FilterProducerDrainGate {
                 "イベント取得中にfilter producer gateが閉じられました",
             )),
         }
+    }
+
+    pub(super) fn closed_and_drained(&self) -> bool {
+        self.inner.check_cleanup().is_ok()
+            && self.inner.lock_data().is_ok_and(|data| {
+                data.state == GateState::Closed
+                    && data.admitted_producer_count == 0
+                    && data.pending_events.is_empty()
+            })
     }
 
     pub(crate) fn close(&self) -> Result<Vec<PipelineGeneratedEvent>, QueueRuntimeError> {
