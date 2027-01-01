@@ -15,13 +15,20 @@ use crate::{
     LnbLifecycleReason, LnbRuntime, PreparedLnbClose, PreparedLnbStateApply,
 };
 
+#[derive(Debug, PartialEq, Eq)]
+enum FixedPowerRollback {
+    Unavailable,
+    AcquisitionOnly,
+    AcquisitionAndClose,
+}
+
 #[derive(Debug)]
 struct FixedPowerLease {
     owner_identity: LnbOwnerIdentity,
     lnb_id: LnbRuntimeId,
     pending_begins: usize,
-    rollback_available: bool,
-    reopened_closed: bool,
+    // 開始予約を一度でも受理したleaseの取消権限は復活しない。
+    rollback: FixedPowerRollback,
 }
 
 /// 新規固定給電leaseだけを適用前または明示拒否後に取り消せる一回限りの票。
@@ -618,7 +625,7 @@ impl LnbRailRegistry {
                 .get(&lease.lnb_id)
                 .is_some_and(|endpoint| &endpoint.physical_key == key)
         }) {
-            lease.rollback_available = false;
+            lease.rollback = FixedPowerRollback::Unavailable;
         }
     }
 
@@ -627,10 +634,10 @@ impl LnbRailRegistry {
     fn preserve_power_after_logical_release(&mut self, id: LnbRuntimeId) {
         if self.rail_committed_voltage(id) == Some(crate::LnbVoltage::None)
             || self.rail_has_public_voltage_demand(id, None)
-            || self
-                .fixed_power_leases
-                .values()
-                .any(|lease| self.same_rail(id, lease.lnb_id) && !lease.rollback_available)
+            || self.fixed_power_leases.values().any(|lease| {
+                self.same_rail(id, lease.lnb_id)
+                    && lease.rollback == FixedPowerRollback::Unavailable
+            })
         {
             return;
         }
@@ -784,7 +791,9 @@ impl LnbRailRegistry {
             .values_mut()
             .filter(|lease| lease.lnb_id == id)
         {
-            lease.reopened_closed = false;
+            if lease.rollback == FixedPowerRollback::AcquisitionAndClose {
+                lease.rollback = FixedPowerRollback::AcquisitionOnly;
+            }
         }
         Ok(())
     }
@@ -875,7 +884,7 @@ impl LnbRailRegistry {
         if self.fixed_power_leases.values().any(|lease| {
             lease.lnb_id == lnb_id
                 && (runtime.state() == crate::LnbRuntimeState::Closed
-                    || (lease.reopened_closed && lease.rollback_available))
+                    || lease.rollback == FixedPowerRollback::AcquisitionAndClose)
         }) {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -889,8 +898,7 @@ impl LnbRailRegistry {
                 owner_identity: owner_identity.clone(),
                 lnb_id,
                 pending_begins: 0,
-                rollback_available: true,
-                reopened_closed: false,
+                rollback: FixedPowerRollback::AcquisitionOnly,
             },
         );
         Ok(FixedPowerLeaseRetention::New(FixedPowerLeaseAcquisition {
@@ -907,8 +915,7 @@ impl LnbRailRegistry {
             .get(&acquisition.frontend_id)
             .filter(|lease| {
                 lease.owner_identity == acquisition.owner_identity
-                    && lease.rollback_available
-                    && lease.pending_begins == 0
+                    && lease.rollback != FixedPowerRollback::Unavailable
                     && !self.has_initial_off_recovery(
                         lease.lnb_id,
                         InitialOffRecoveryOwner::FixedPower(acquisition.frontend_id),
@@ -955,7 +962,9 @@ impl LnbRailRegistry {
                 "fixed-power LNB cannot reopen",
             )
         })?;
-        lease.reopened_closed |= was_closed;
+        if was_closed {
+            lease.rollback = FixedPowerRollback::AcquisitionAndClose;
+        }
         Ok(())
     }
 
@@ -969,7 +978,7 @@ impl LnbRailRegistry {
             Err(error) => return Err((error, acquisition)),
         };
         let id = lease.lnb_id;
-        let reopened_closed = lease.reopened_closed;
+        let reopened_closed = lease.rollback == FixedPowerRollback::AcquisitionAndClose;
         if let Err(error) = self.ensure_rail_demand_change_allowed(id) {
             return Err((error, acquisition));
         }
@@ -1011,7 +1020,7 @@ impl LnbRailRegistry {
                 "fixed-power begin count overflow",
             )
         })?;
-        lease.rollback_available = false;
+        lease.rollback = FixedPowerRollback::Unavailable;
         Ok(FixedPowerBeginReservation {
             owner_identity: lease.owner_identity.clone(),
             frontend_id,
@@ -1081,7 +1090,7 @@ impl LnbRailRegistry {
                 "fixed-power lease has pending begins",
             ));
         }
-        if lease.reopened_closed && lease.rollback_available {
+        if lease.rollback == FixedPowerRollback::AcquisitionAndClose {
             return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "temporary fixed-power reopen requires acquisition rollback",
@@ -2934,8 +2943,16 @@ mod tests {
             assert!(rails.rollback_fixed_power_acquisition(invalid).is_err());
             assert_eq!(rails.fixed_power_lnb(frontend), Some(lnb));
         }
-        let begin = rails.reserve_fixed_power_begin(frontend).unwrap();
-        rails.finish_fixed_power_begin(begin).unwrap();
+        let first = rails.reserve_fixed_power_begin(frontend).unwrap();
+        let second = rails.reserve_fixed_power_begin(frontend).unwrap();
+        let (_, current) = rails.rollback_fixed_power_acquisition(current).unwrap_err();
+        assert!(rails.release_fixed_power_lease(frontend).is_err());
+        assert!(!rails.finish_fixed_power_begin(first).unwrap());
+        assert!(rails.fixed_power_begin_pending(frontend));
+        assert!(rails.release_fixed_power_lease(frontend).is_err());
+        assert!(rails.finish_fixed_power_begin(second).unwrap());
+        assert!(!rails.fixed_power_begin_pending(frontend));
+        rails.reopen(lnb).unwrap();
         assert!(rails.rollback_fixed_power_acquisition(current).is_err());
         assert_eq!(rails.fixed_power_lnb(frontend), Some(lnb));
     }
