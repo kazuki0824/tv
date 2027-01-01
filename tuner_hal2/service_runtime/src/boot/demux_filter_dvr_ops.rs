@@ -59,10 +59,7 @@ impl DemuxFrontendSourceFailureDiagnostic {
         let frontend = runtime
             .registry
             .frontend_runtime(frontend_id)
-            .map(|frontend| {
-                let state = frontend.snapshot().state;
-                (state, frontend.generation())
-            });
+            .map(|frontend| (frontend.state(), frontend.generation()));
         // 隔離済みのAIDLラッパーも記録が残っていれば観測対象に含める。
         // Noneは、失敗時点で接続元に対応する記録が存在しなかったことを示す。
         let objects = runtime.object_table().active_diagnostic_snapshots();
@@ -195,7 +192,7 @@ impl DemuxFrontendSourceTxn {
                         "frontend id is not available for demux source binding",
                     ));
                 };
-                match frontend_runtime.snapshot().state {
+                match frontend_runtime.state() {
                     FrontendRuntimeState::Closing | FrontendRuntimeState::Failed => {
                         return Err(HalError::invalid_state(
                             HalInvalidStateKind::InvalidLifecycle,

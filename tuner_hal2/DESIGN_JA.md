@@ -145,7 +145,7 @@ scan時の有限再観測は`service_runtime/src/frontend_worker_txn.rs::observe
 
 productionのpx4 ISDB-S TMCC observationは `service_runtime/src/frontend_worker_txn.rs` のfrontend workerだけがdevice-adaptation entryを呼び、persistent valueのownerは既存 `device/src/runtime/frontend_runtime.rs::FrontendRuntime` とする。workerは取得結果を直接mutationせず、既存の有限正規入口 `service_runtime/src/frontend_ops.rs::FrontendTuneScanTxn::accept_operation_event()` へtyped eventとして渡す。同entryがcurrent operation generationを再検証した後、`service_runtime/src/boot/frontend_txn.rs::FrontendTxn::record_frontend_stream_id_list()` から `FrontendRuntime::record_stream_id_list()` へ接続する。worker側に第二のlist cache、generation、retry registryを置かない。
 
-AIDL `STREAM_ID_LIST` queryは `ObjectMethodUseCase` のread-only query経路から `FrontendRuntime` snapshotを読むだけとし、query中にdriver I/O、worker起動、state mutationを行わない。scan `INPUT_STREAM_IDS` は同じcommitted valueから `FrontendScanNotification::InputStreamIds` を作り、既存 `FrontendTuneScanTxn::accept_operation_event` / callback delivery pathによるgeneration fenceを迂回しない。device pending (`EAGAIN`) はpersistent failure stateを新設せず未commitのまま扱い、公開semanticsは `../TUNER_HAL_DESIGN_JA.md` を正とする。
+AIDL `STREAM_ID_LIST` queryは `ObjectMethodUseCase` のread-only query経路から同一状態ロック内で `FrontendRuntime` の現在値を借用し、公開応答に必要な一覧だけを所有値へ変換する。query中にdriver I/O、worker起動、state mutationを行わない。scan `INPUT_STREAM_IDS` は同じcommitted valueから `FrontendScanNotification::InputStreamIds` を作り、既存 `FrontendTuneScanTxn::accept_operation_event` / callback delivery pathによるgeneration fenceを迂回しない。device pending (`EAGAIN`) はpersistent failure stateを新設せず未commitのまま扱い、公開semanticsは `../TUNER_HAL_DESIGN_JA.md` を正とする。
 
 ## 公開メソッドの接続規則
 

@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::registry::LnbRegistryProfile;
 use maleicacid_tuner_hal2_common::{
-    FrontendBackendKind, FrontendRuntimeId, FrontendSystem, HalError, HalInternalKind,
-    HalInvalidArgumentKind, HalInvalidStateKind,
+    FrontendBackendKind, FrontendSystem, HalError, HalInternalKind, HalInvalidArgumentKind,
+    HalInvalidStateKind,
 };
 use maleicacid_tuner_hal2_device::{FrontendRuntimeState, FrontendSignalState};
 use maleicacid_tuner_hal2_domain_request::{
@@ -297,21 +297,6 @@ enum ObjectQueryExecution {
     QueueDescriptor(QueueDescriptorExportPlan),
 }
 
-fn frontend_runtime_stream_id_list(
-    query: &crate::boot::RuntimeQuery<'_>,
-    target: ObjectMethodUseCaseTarget,
-) -> Result<Option<Vec<i32>>, HalError> {
-    let frontend_id = query.public_runtime_id_for_object_method(
-        target.object_id(),
-        target.generation(),
-        AidlObjectKind::Frontend,
-    )?;
-    Ok(query
-        .frontend_runtime(FrontendRuntimeId(frontend_id))?
-        .stream_id_list()
-        .map(<[i32]>::to_vec))
-}
-
 fn prepare_object_query_request(
     query: &crate::boot::RuntimeQuery<'_>,
     target: ObjectMethodUseCaseTarget,
@@ -348,9 +333,8 @@ fn prepare_object_query_request(
             )
             .map(ObjectQueryExecution::QueueDescriptor),
         ObjectQueryRequest::FrontendGetStatus { status_types } => {
-            let snapshot = query
+            let (snapshot, stream_id_list) = query
                 .frontend_status_query_for_aidl_object(target.object_id(), target.generation())?;
-            let stream_id_list = frontend_runtime_stream_id_list(query, target)?;
             Ok(ObjectQueryExecution::Immediate(
                 ObjectQueryResponse::FrontendStatus(
                     status_types
@@ -365,11 +349,7 @@ fn prepare_object_query_request(
                                     && stream_id_list_supported(snapshot)
                         })
                         .map(|status_type| {
-                            object_frontend_status_value(
-                                snapshot,
-                                status_type,
-                                stream_id_list.as_deref(),
-                            )
+                            object_frontend_status_value(snapshot, status_type, stream_id_list)
                         })
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
@@ -390,19 +370,14 @@ fn prepare_object_query_request(
             ))
         }
         ObjectQueryRequest::FrontendGetFrontendStatusReadiness { status_types } => {
-            let snapshot = query
+            let (snapshot, stream_id_list) = query
                 .frontend_status_query_for_aidl_object(target.object_id(), target.generation())?;
-            let stream_id_list = frontend_runtime_stream_id_list(query, target)?;
             Ok(ObjectQueryExecution::Immediate(
                 ObjectQueryResponse::FrontendStatusReadiness(
                     status_types
                         .into_iter()
                         .map(|status_type| {
-                            object_frontend_readiness_value(
-                                snapshot,
-                                status_type,
-                                stream_id_list.as_deref(),
-                            )
+                            object_frontend_readiness_value(snapshot, status_type, stream_id_list)
                         })
                         .collect(),
                 ),
@@ -985,6 +960,117 @@ mod tests {
                 0x4010, 0x4011
             ]))
         );
+    }
+
+    #[test]
+    fn public_stream_id_query_borrows_current_list_and_preserves_response_order() {
+        use maleicacid_tuner_hal2_common::{
+            FrontendIsdbtPartialReceptionRequirement, FrontendRuntimeId, FrontendTuneRequest,
+        };
+        use ObjectFrontendStatusReadinessValue::{Stable, Unstable};
+        use ObjectFrontendStatusType::{DemodLock, StreamIdList};
+        for scan in [false, true] {
+            let id = FrontendRuntimeId(1_020_001);
+            let mut service = TunerServiceRuntime::new();
+            service.boot_from_probe_results([crate::tests::available(
+                id.0,
+                FrontendBackendKind::Px4CharDevice,
+                FrontendSystem::IsdbS,
+                "/dev/pxmlt5video0",
+                Some(LnbRegistryProfile::NoPower),
+            )]);
+            let (object, _) = service
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::FrontendById(id.0))
+                .unwrap();
+            let request = FrontendTuneRequest {
+                system: FrontendSystem::IsdbS,
+                frequency: 1_049_480_000,
+                end_frequency: None,
+                stream_id: None,
+                stream_id_kind: None,
+                bandwidth_hz: None,
+                symbol_rate: Some(28_860_000),
+                isdbt_layer_settings: Vec::new(),
+                partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+            };
+            let generation = if scan {
+                crate::tests::commit_single_candidate_auto_scan_for_test(
+                    &mut service,
+                    id.0,
+                    &request,
+                )
+            } else {
+                crate::tests::commit_tune_for_test(&mut service, id.0, request)
+            };
+            let runtime = Arc::new(Mutex::new(service));
+            let query = |request| {
+                ObjectMethodUseCase::execute_query_after_live(
+                    &runtime,
+                    object.object_id(),
+                    object.generation(),
+                    AidlObjectKind::Frontend,
+                    request,
+                )
+            };
+            let status =
+                |status_types| query(ObjectQueryRequest::FrontendGetStatus { status_types });
+            let readiness = || {
+                query(ObjectQueryRequest::FrontendGetFrontendStatusReadiness {
+                    status_types: vec![StreamIdList],
+                })
+            };
+            for (signal, ids) in [
+                (FrontendSignalState::Locked, None),
+                (FrontendSignalState::Locked, Some(vec![0x4010, 0x4011])),
+                (FrontendSignalState::NoSignal, None),
+                (FrontendSignalState::Locked, None),
+                (FrontendSignalState::Locked, Some(vec![0x4020, 0x4021])),
+            ] {
+                {
+                    let mut guard = runtime.lock().unwrap();
+                    let mut txn = guard.frontend_txn();
+                    txn.record_frontend_signal_state(id, generation, signal)
+                        .unwrap();
+                    if let Some(ids) = &ids {
+                        txn.record_frontend_stream_id_list(id, generation, ids.clone())
+                            .unwrap();
+                    }
+                    let read = guard.query();
+                    let (_, borrowed) = read
+                        .frontend_status_query_for_aidl_object(
+                            object.object_id(),
+                            object.generation(),
+                        )
+                        .unwrap();
+                    assert_eq!(borrowed, ids.as_deref());
+                    if let Some(borrowed) = borrowed {
+                        assert!(std::ptr::eq(
+                            borrowed,
+                            read.frontend_runtime(id).unwrap().stream_id_list().unwrap()
+                        ));
+                    }
+                }
+                assert!(
+                    matches!(status(Vec::new()).unwrap(), ObjectQueryResponse::FrontendStatus(v) if v.is_empty())
+                );
+                assert!(
+                    matches!(status(vec![DemodLock]).unwrap(), ObjectQueryResponse::FrontendStatus(v) if v == vec![ObjectFrontendStatusValue::DemodLocked(signal == FrontendSignalState::Locked)])
+                );
+                let expected_readiness = if ids.is_some() { Stable } else { Unstable };
+                assert!(
+                    matches!(readiness().unwrap(), ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![expected_readiness])
+                );
+                let response = status(vec![StreamIdList, DemodLock, StreamIdList]);
+                if let Some(ids) = ids {
+                    assert!(
+                        matches!(response.unwrap(), ObjectQueryResponse::FrontendStatus(v) if v == vec![ObjectFrontendStatusValue::StreamIdList(ids.clone()), ObjectFrontendStatusValue::DemodLocked(true), ObjectFrontendStatusValue::StreamIdList(ids)])
+                    );
+                } else {
+                    assert!(matches!(response, Err(HalError::Unsupported(_))));
+                }
+            }
+        }
     }
 
     #[test]

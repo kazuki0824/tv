@@ -596,21 +596,24 @@ impl<'a> RuntimeQuery<'a> {
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-    ) -> Result<ObjectFrontendStatusSnapshot, HalError> {
+    ) -> Result<(ObjectFrontendStatusSnapshot, Option<&'a [i32]>), HalError> {
         let entry = self.frontend_entry_for_aidl_object(object_id, generation)?;
         let runtime = self.frontend_runtime(entry.id)?;
         let lnb_voltage = self
             .registry
             .lnb_for_frontend(entry.id)
             .and_then(|lnb| self.registry.lnb_committed_rail_voltage(lnb.id));
-        Ok(ObjectFrontendStatusSnapshot {
-            backend: entry.backend,
-            system: entry.system,
-            lnb_profile: entry.lnb_profile,
-            runtime_state: runtime.state(),
-            signal_state: runtime.signal_state(),
-            lnb_voltage,
-        })
+        Ok((
+            ObjectFrontendStatusSnapshot {
+                backend: entry.backend,
+                system: entry.system,
+                lnb_profile: entry.lnb_profile,
+                runtime_state: runtime.state(),
+                signal_state: runtime.signal_state(),
+                lnb_voltage,
+            },
+            runtime.stream_id_list(),
+        ))
     }
 
     pub(crate) fn has_demux_id(&self, id: i32) -> bool {
@@ -657,7 +660,7 @@ impl<'a> RuntimeQuery<'a> {
     pub(crate) fn frontend_runtime(
         &self,
         frontend_id: FrontendRuntimeId,
-    ) -> Result<&maleicacid_tuner_hal2_device::FrontendRuntime, HalError> {
+    ) -> Result<&'a maleicacid_tuner_hal2_device::FrontendRuntime, HalError> {
         self.registry.frontend_runtime(frontend_id).ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -679,7 +682,7 @@ impl<'a> RuntimeQuery<'a> {
                     "bound demux runtime is missing while reading tune rollback generation",
                 )
             })?;
-            generations.push((demux_id, demux.snapshot().generation()));
+            generations.push((demux_id, demux.generation()));
         }
         Ok(generations)
     }

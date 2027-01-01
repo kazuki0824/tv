@@ -357,6 +357,19 @@ impl FrontendRuntime {
         self.scan_session.as_ref()
     }
 
+    pub fn stable_locked_tune_generation(&self, request: &FrontendTuneRequest) -> Option<u64> {
+        match self.state {
+            FrontendRuntimeState::Tuning { generation }
+                if self.signal_state == FrontendSignalState::Locked
+                    && self.tune_lock_qualified
+                    && self.active_tune_request.as_ref() == Some(request) =>
+            {
+                Some(generation)
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_locked_scan_continuation(&self, request: &FrontendScanRequest) -> bool {
         self.has_locked_scan_continuation(self.generation, request)
     }

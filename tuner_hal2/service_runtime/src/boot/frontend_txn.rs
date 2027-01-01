@@ -145,20 +145,13 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: FrontendRuntimeId,
         request: &FrontendTuneRequest,
     ) -> Result<bool, HalError> {
-        let snapshot = self
+        let Some(generation) = self
             .runtime
             .query()
             .frontend_runtime(frontend_id)?
-            .snapshot();
-        let generation = match snapshot.state {
-            maleicacid_tuner_hal2_device::FrontendRuntimeState::Tuning { generation }
-                if snapshot.signal_state == FrontendSignalState::Locked
-                    && snapshot.tune_lock_qualified
-                    && snapshot.active_tune_request.as_ref() == Some(request) =>
-            {
-                generation
-            }
-            _ => return Ok(false),
+            .stable_locked_tune_generation(request)
+        else {
+            return Ok(false);
         };
         if self
             .runtime

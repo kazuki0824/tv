@@ -2418,8 +2418,7 @@ fn stream_id_list_observation_needed(
     Ok(guard
         .query()
         .frontend_runtime(frontend_id)?
-        .snapshot()
-        .stream_id_list
+        .stream_id_list()
         .is_none())
 }
 
@@ -4977,8 +4976,7 @@ fn run_frontend_backend_tune_session_worker(
                         guard
                             .query()
                             .frontend_runtime(frontend_id)?
-                            .snapshot()
-                            .live_reader_descriptor
+                            .live_reader_descriptor()
                             .is_some(),
                     )
                 };
