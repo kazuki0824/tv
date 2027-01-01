@@ -179,16 +179,17 @@ impl QueueEpochProtocol {
     }
 }
 
-// 復元票の取得時に固定する、DVR queue-epoch ownerの生存位置。
-// 新しい世代や寿命を発行せず、既存protocolの同一性とその時点の状態だけを保持する。
+// 局所的なDVR flushの試験で実queue ownerとepochを照合する。
+#[cfg(all(test, not(target_os = "android")))]
 #[derive(Debug)]
-pub(super) struct DvrRollbackQueuePosition {
+pub(super) struct DvrQueuePositionForTest {
     protocol: Arc<QueueEpochProtocol>,
     epoch: u64,
     state: QueueEpochState,
 }
 
-impl DvrRollbackQueuePosition {
+#[cfg(all(test, not(target_os = "android")))]
+impl DvrQueuePositionForTest {
     pub(super) fn same_lifetime_epoch(&self, current: &Self) -> bool {
         self.same_queue_epoch(current) && self.state == current.state
     }
@@ -411,11 +412,6 @@ impl fmt::Debug for QueueRuntime {
 }
 
 impl QueueRuntime {
-    #[cfg(test)]
-    pub(super) fn same_fmq_for_test(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.queue, &other.queue)
-    }
-
     pub(crate) fn new_filter(
         buffer_size: i32,
         configure_event_flag: bool,
@@ -670,15 +666,25 @@ impl QueueRuntime {
         .is_err());
     }
 
-    pub(super) fn rollback_dvr_position(
-        &self,
-    ) -> Result<DvrRollbackQueuePosition, QueueRuntimeError> {
+    pub(super) fn dvr_protocol_is_open(&self) -> Result<bool, QueueRuntimeError> {
         let protocol = self
             .dvr_epoch
             .as_ref()
             .ok_or_else(|| protocol_error("DVRキューのエポック制御が設定されていません"))?;
         let state = protocol.state.lock().map_err(epoch_poison)?;
-        Ok(DvrRollbackQueuePosition {
+        Ok(state.state == QueueEpochState::Open)
+    }
+
+    #[cfg(all(test, not(target_os = "android")))]
+    pub(super) fn dvr_queue_position_for_test(
+        &self,
+    ) -> Result<DvrQueuePositionForTest, QueueRuntimeError> {
+        let protocol = self
+            .dvr_epoch
+            .as_ref()
+            .ok_or_else(|| protocol_error("DVRキューのエポック制御が設定されていません"))?;
+        let state = protocol.state.lock().map_err(epoch_poison)?;
+        Ok(DvrQueuePositionForTest {
             protocol: Arc::clone(protocol),
             epoch: state.epoch,
             state: state.state,
@@ -1088,28 +1094,6 @@ impl GateData {
         self.projected_callback_orders.iter().find(|(_, entry)| {
             entry.kind != CallbackKind::Status && self.callback_allowed(entry.kind)
         })
-    }
-}
-
-// 復元票の準備時だけ取得する配送位置。既存gate ownerの値を複製して照合する。
-#[derive(Debug)]
-pub(super) struct FilterRollbackDeliveryPosition {
-    generation: u64,
-    next_order: u64,
-    record_bytes: u64,
-}
-
-impl FilterRollbackDeliveryPosition {
-    pub(super) fn changed_since(&self, previous: Option<&Self>) -> bool {
-        match previous {
-            Some(previous) => {
-                // 確定済み排出境界の後は順序番号が再び0になる。旧設定とは混在させない。
-                self.generation != previous.generation
-                    || self.next_order != previous.next_order
-                    || self.record_bytes != previous.record_bytes
-            }
-            None => self.next_order != 0 || self.record_bytes != 0,
-        }
     }
 }
 
@@ -1861,24 +1845,14 @@ impl FilterProducerDrainGate {
         drop(key);
         Ok(FilterCallbackDeferOutcome::Deferred)
     }
-    // 同一世代内の順序発行は単調増加する。録画済みbyte位置も復元票で戻せない。
-    pub(super) fn rollback_delivery_position(
-        &self,
-    ) -> Result<FilterRollbackDeliveryPosition, QueueRuntimeError> {
+    pub(super) fn validate_replacement_state(&self) -> Result<(), QueueRuntimeError> {
         self.inner.check_cleanup()?;
-        let data = self.inner.lock_data()?;
-        self.inner.check_cleanup()?;
-        Ok(FilterRollbackDeliveryPosition {
-            generation: data.filter_delivery_generation,
-            next_order: data.next_callback_order,
-            record_bytes: data.record_output_byte_offset,
-        })
+        let _data = self.inner.lock_data()?;
+        self.inner.check_cleanup()
     }
 
-    // 閉鎖済みgateには生存状態の復元票を適用できない。drain中の保留は有効なまま扱う。
-    pub(crate) fn deferred_callbacks_for_rollback(
-        &self,
-    ) -> Result<Option<bool>, QueueRuntimeError> {
+    #[cfg(test)]
+    pub(crate) fn deferred_callbacks_for_test(&self) -> Result<Option<bool>, QueueRuntimeError> {
         self.inner.check_cleanup()?;
         let data = self.inner.lock_data()?;
         self.inner.check_cleanup()?;

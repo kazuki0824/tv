@@ -448,7 +448,7 @@ Filter、DVR、TimeFilterなどの子object生成は`ChildOpenTxn`の正規入�
 
 Filterの再設定では`FilterRuntime::prepare_start_id_after_reconfigure`の検証済み予約候補を保持し、同一設定の検証または設定変更の成功後に同じ排他的借用内で消費する。新たなID採番や失敗分岐を確定時に再実装しない。下流の有無はRawの既存source relationだけを参照し、非Rawの下流探索を行わない。
 
-DVR configureは`service_runtime/src/boot/child_open_context.rs::transact_configure_dvr_runtime_request_inner`の設定値検証から単一の`DvrRuntimeConfigureRequest`を`demux/src/runtime/configure_txn.rs::configure_dvr_runtime`へ渡し、対象DVRのqueue epochと次世代の確認後に設定値・世代を同じ排他的借用中に一括確定する。他のFilter／DVRの復元位置や全Demux復元票を取得しない。世代枯渇で実際に行う隔離結果は設定診断に記録する。全Demux復元が必要な別操作の復元票は維持する。公開設定契約は`../TUNER_HAL_DESIGN_JA.md`のIDvrを正とする。
+DVR configureは`service_runtime/src/boot/child_open_context.rs::transact_configure_dvr_runtime_request_inner`の設定値検証から単一の`DvrRuntimeConfigureRequest`を`demux/src/runtime/configure_txn.rs::configure_dvr_runtime`へ渡し、対象DVRのqueue epochと次世代の確認後に設定値・世代を同じ排他的借用中に一括確定する。他のFilter／DVRの復元位置や全Demux復元票を取得しない。世代枯渇で実際に行う隔離結果は設定診断に記録する。全Demuxの復元票・保管表は持たない。各操作の実際の局所的な巻き戻しを維持する。公開設定契約は`../TUNER_HAL_DESIGN_JA.md`のIDvrを正とする。
 
 ### 入力処理
 

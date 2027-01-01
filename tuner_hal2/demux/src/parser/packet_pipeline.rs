@@ -1819,22 +1819,6 @@ impl PacketPipeline {
         }
     }
 
-    // 復元で失ってはならない入力・組立・録画解析の実状態。設定値は復元対象なので含めない。
-    pub(crate) fn same_input_history_for_rollback(&self, saved: &Self) -> bool {
-        self.section_assemblers == saved.section_assemblers
-            && self.pes_assemblers == saved.pes_assemblers
-            && self.section_assembler_generations == saved.section_assembler_generations
-            && self.pes_assembler_generations == saved.pes_assembler_generations
-            && self.continuity_trackers == saved.continuity_trackers
-            && self.record_event_states == saved.record_event_states
-    }
-
-    pub(crate) fn restore_for_rollback(&mut self, mut saved: Self) {
-        // 診断累計は入力履歴や設定の復元と独立して現行値を保持する。
-        saved.diagnostic_counters = self.diagnostic_counters;
-        *self = saved;
-    }
-
     pub(crate) fn raw_output_upstream_origin(
         &self,
         output: crate::TsInputOrigin,
@@ -2675,7 +2659,7 @@ mod continuity_duplicate_tests {
     }
 
     #[test]
-    fn rollback_preserves_all_saturated_pipeline_diagnostics() {
+    fn pipeline_diagnostic_counters_saturate_without_wrap() {
         let mut pipeline = PacketPipeline {
             diagnostic_counters: PipelineDiagnosticCounters {
                 malformed_ts_packets: u64::MAX - 1,
@@ -2686,14 +2670,11 @@ mod continuity_duplicate_tests {
             },
             ..PacketPipeline::default()
         };
-        let saved = pipeline.clone();
         for _ in 0..2 {
             pipeline.note_malformed_ts_packet();
             pipeline.diagnostic_counters.note_tei();
             pipeline.diagnostic_counters.note_duplicate();
             pipeline.diagnostic_counters.note_continuity_discontinuity();
-            assert!(pipeline.same_input_history_for_rollback(&saved));
-            pipeline.restore_for_rollback(saved.clone());
             assert_eq!(
                 pipeline.diagnostic_counters(),
                 PipelineDiagnosticCounters {

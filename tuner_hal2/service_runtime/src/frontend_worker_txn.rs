@@ -7996,22 +7996,6 @@ mod scan_contract_tests {
     }
 
     #[cfg(feature = "test-playback-fmq")]
-    fn rollback_batch_counts(
-        service: &TunerServiceRuntime,
-        ids: &[crate::registry::DemuxRuntimeId],
-    ) -> Vec<usize> {
-        ids.iter()
-            .map(|id| {
-                service
-                    .registry()
-                    .demux_runtime(*id)
-                    .unwrap()
-                    .rollback_snapshot_count_for_test()
-            })
-            .collect()
-    }
-
-    #[cfg(feature = "test-playback-fmq")]
     #[test]
     fn bound_demux_replacement_preflight_rejects_gate_failure_without_snapshot() {
         let frontend_id = FrontendRuntimeId(1_000_014);
@@ -8033,9 +8017,7 @@ mod scan_contract_tests {
                     .poison_filter_producer_gate_for_test(100 + failure as i32);
             }
             for _ in 0..3 {
-                let result = service
-                    .query()
-                    .bound_demux_ids_for_replacement(frontend_id);
+                let result = service.query().bound_demux_ids_for_replacement(frontend_id);
                 if let Some(failure) = failure {
                     assert!(matches!(result.unwrap_err(),
                         HalError::FilterGateLockPoisoned { filter_id: Some(id), .. }
@@ -8066,50 +8048,14 @@ mod scan_contract_tests {
                         assert!(!reaper.has_pending_frontend(frontend_id).unwrap());
                     }
                 } else {
-                    result.unwrap();
+                    assert_eq!(result.unwrap(), ids);
                 }
-                assert_eq!(rollback_batch_counts(&service, &ids), [0, 0, 0]);
             }
         }
     }
 
-    // 発行元のsequenceだけを比較する試験用probe。保存票は直後に同じ発行元で消費する。
-    fn probe_bound_demux_rollback_sequences(
-        service: &mut TunerServiceRuntime,
-        frontend_id: FrontendRuntimeId,
-    ) -> Vec<(crate::registry::DemuxRuntimeId, u64, Option<u64>)> {
-        use maleicacid_tuner_hal2_demux::{
-            DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackTokenPrepareRequest,
-        };
-        service
-            .registry()
-            .frontend_bound_demux_ids(frontend_id)
-            .into_iter()
-            .map(|id| {
-                let demux = service
-                    .registry_mut_for_test()
-                    .demux_runtime_mut(id)
-                    .unwrap();
-                let token = demux
-                    .rollback_token_from_typed_request(
-                        DemuxRuntimeRollbackTokenPrepareRequest::new(id.0),
-                    )
-                    .unwrap();
-                #[cfg(feature = "test-playback-fmq")]
-                let sequence = Some(token.sequence());
-                #[cfg(not(feature = "test-playback-fmq"))]
-                let sequence = None;
-                let generation = token.generation();
-                demux
-                    .commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(token))
-                    .unwrap();
-                (id, generation, sequence)
-            })
-            .collect()
-    }
-
     #[test]
-    fn full_replacement_queue_does_not_prepare_demux_rollback() {
+    fn full_replacement_queue_preserves_bound_demux_generation() {
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
@@ -8117,13 +8063,21 @@ mod scan_contract_tests {
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let (object_id, object_generation) =
             open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
-        let control = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        open_stop_kind_test_frontend(&control, frontend_id, &dvb_adapter);
-        let expected_tokens = probe_bound_demux_rollback_sequences(
-            &mut control.lock().unwrap(),
-            FrontendRuntimeId(frontend_id),
-        );
-        assert_eq!(expected_tokens.len(), 1);
+        let bound_generations = |service: &TunerServiceRuntime| {
+            service
+                .registry()
+                .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
+                .into_iter()
+                .map(|id| {
+                    (
+                        id,
+                        service.registry().demux_runtime(id).unwrap().generation(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = bound_generations(&runtime.lock().unwrap());
+        assert_eq!(expected.len(), 1);
         let (reaper, reservation) =
             reserve_full_reaper_for_test(&runtime, FrontendRuntimeId(frontend_id));
         for kind in [
@@ -8203,11 +8157,7 @@ mod scan_contract_tests {
                 .has_pending_frontend(FrontendRuntimeId(frontend_id))
                 .unwrap());
         }
-        // 同じ初期状態のDemuxが初めて発行する票と照合し、失敗時の余分な退避を検出する。
-        let mut guard = runtime.lock().unwrap();
-        let actual_tokens =
-            probe_bound_demux_rollback_sequences(&mut guard, FrontendRuntimeId(frontend_id));
-        assert_eq!(actual_tokens, expected_tokens);
+        assert_eq!(bound_generations(&runtime.lock().unwrap()), expected);
         reaper.release_replacement_reservation(reservation).unwrap();
     }
 
@@ -8736,13 +8686,6 @@ mod scan_contract_tests {
             let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
             let (object_id, object_generation) =
                 open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
-            let control = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-            open_stop_kind_test_frontend(&control, frontend_id, &dvb_adapter);
-            let expected_tokens = probe_bound_demux_rollback_sequences(
-                &mut control.lock().unwrap(),
-                FrontendRuntimeId(frontend_id),
-            );
-            assert_eq!(expected_tokens.len(), 1);
             let request = FrontendTuneRequest {
                 system: FrontendSystem::IsdbT,
                 frequency: 473_142_857,
@@ -8866,13 +8809,6 @@ mod scan_contract_tests {
                         .unwrap(),
                     demux_before
                 );
-                // 継続自体が不要な復元票を発行していないことも比較する。
-                let mut guard = runtime.lock().unwrap();
-                let actual_tokens = probe_bound_demux_rollback_sequences(
-                    &mut guard,
-                    FrontendRuntimeId(frontend_id),
-                );
-                assert_eq!(actual_tokens, expected_tokens);
             }
         }
     }
@@ -12491,7 +12427,8 @@ mod scan_contract_tests {
                         .registry_mut_for_test()
                         .demux_runtime_mut(demux)
                         .unwrap()
-                        .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new());
+                        .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new())
+                        .unwrap();
                     break;
                 }
                 assert!(Instant::now() < deadline);

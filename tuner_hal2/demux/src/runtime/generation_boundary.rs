@@ -80,10 +80,6 @@ impl StreamBoundaryTxn {
         self.generation = next_generation.0;
         true
     }
-
-    pub(crate) fn restore(&mut self, generation: u64) {
-        self.generation = generation;
-    }
 }
 
 #[cfg(test)]

@@ -325,7 +325,8 @@ impl TunerServiceRuntime {
         refusal: impl FnOnce() -> HalError,
     ) -> HalError {
         match runtime_error.kind {
-            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+            DemuxRuntimeErrorKind::AvBackingFailure
+            | DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
             | DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback { .. }
             | DemuxRuntimeErrorKind::FmqDeliveryFailed(_)
             | DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed { .. } => {

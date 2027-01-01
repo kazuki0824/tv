@@ -55,11 +55,6 @@ pub(crate) struct VideoTimestampAssociation {
 }
 
 impl VideoTimestampAssociation {
-    #[cfg(test)]
-    pub(crate) fn buffered_payload_for_test(&self) -> &[u8] {
-        &self.bytes
-    }
-
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }

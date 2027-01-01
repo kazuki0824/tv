@@ -2472,7 +2472,6 @@ mod raw_filter_event_projection_tests {
                             after.attached_record_filters,
                             before.attached_record_filters
                         );
-                        assert_eq!(demux.rollback_snapshot_count_for_test(), 0);
                     }
                 }
             }
@@ -4016,6 +4015,142 @@ mod raw_filter_event_projection_tests {
     #[test]
     fn record_dvr_unregister_preserves_actual_downstream_failure_and_isolation() {
         assert_child_unregister_preserves_actual_downstream_failure_and_isolation(true);
+    }
+
+    #[test]
+    fn raw_unregister_preserves_downstream_av_backing_primary() {
+        use crate::diagnostics::DemuxUnregisterTarget;
+        use maleicacid_tuner_hal2_demux::{AvHandleReleaseDescriptor, AvSettings};
+        let pid = 0x100;
+        for depth in 1..=3 {
+            for video in [false, true] {
+                for missing in [None, Some(0), Some(2), Some(3)] {
+                    for (own_close, drop_leak) in [(false, false), (false, true), (true, false)] {
+                        let (mut runtime, demux_id, av) = configured_raw_filter(
+                            if video {
+                                FilterOpenType::TsVideo
+                            } else {
+                                FilterOpenType::TsAudio
+                            },
+                            pid,
+                            FilterConfigKind::TsAv(AvSettings {
+                                is_passthrough: false,
+                                is_secure_memory: false,
+                            }),
+                        );
+                        let (raw, _) =
+                            attach_test_raw_chain(&mut runtime, demux_id, av, pid, depth);
+                        let mut media = Vec::new();
+                        if video {
+                            for cc in 0..4 {
+                                let pes = [
+                                    0, 0, 1, 0xe0, 0, 13, 0x80, 0x80, 5, 0x21, 0, 5, 0xbf, 0x21, 0,
+                                    0, 1, 0xb3, cc,
+                                ];
+                                let mut packet = packet_with_payload(pid as u16, true, &pes);
+                                packet[3] |= cc;
+                                let (_, snapshots) =
+                                    push_and_project(&mut runtime, demux_id, &packet);
+                                media.extend(snapshots.into_iter().filter(|s| {
+                                    matches!(s.event(), FilterEventDelivery::Media(_))
+                                }));
+                            }
+                        } else {
+                            let (_, snapshots) = push_and_project(
+                                &mut runtime,
+                                demux_id,
+                                &packet_with_payload(pid as u16, true, &callback_test_audio_pes()),
+                            );
+                            media.extend(
+                                snapshots
+                                    .into_iter()
+                                    .filter(|s| matches!(s.event(), FilterEventDelivery::Media(_))),
+                            );
+                        }
+                        assert_eq!(media.len(), 4);
+                        if let Some(index) = missing {
+                            let snapshot = &media[index];
+                            let FilterEventDelivery::Media(event) = snapshot.event() else {
+                                panic!("AV配送票であること")
+                            };
+                            runtime
+                                .release_filter_av_handle_for_any_lifecycle(
+                                    snapshot.object_id(),
+                                    snapshot.generation(),
+                                    AvHandleReleaseDescriptor::Empty,
+                                    event.data_id.0,
+                                )
+                                .unwrap();
+                        }
+                        for snapshot in media {
+                            assert!(runtime.defer_filter_callback_snapshot(snapshot).unwrap());
+                        }
+                        let removed_id = if own_close { av } else { raw };
+                        let entry = RuntimeObjectEntry {
+                            last_reference_ended: drop_leak,
+                            object_kind: AidlObjectKind::Filter,
+                            object_id: AidlObjectId(20_000 + i64::from(removed_id)),
+                            generation: AidlObjectGeneration(1),
+                            ledger_id: LedgerId(i64::from(removed_id)),
+                            ledger_generation: LedgerGeneration(1),
+                            owner: RuntimeOwnerRelation::Demux {
+                                demux: AidlObjectId(10_000 + i64::from(demux_id)),
+                                generation: AidlObjectGeneration(1),
+                            },
+                            lifecycle: RuntimeObjectLifecycle::Live,
+                        };
+                        let result = if drop_leak {
+                            runtime.unregister_public_runtime_for_drop_leak_aidl_entry(&entry)
+                        } else {
+                            runtime.unregister_public_runtime_for_closed_aidl_entry(&entry)
+                        };
+                        let diagnostics = runtime.demux_transaction_diagnostics();
+                        if missing.is_none() {
+                            result.unwrap();
+                            assert!(diagnostics.records().is_empty());
+                            assert!(runtime
+                                .registry
+                                .filter(FilterRuntimeId(removed_id))
+                                .is_none());
+                        } else {
+                            let err = result.unwrap_err();
+                            assert_eq!(
+                                err.primary_error(),
+                                &HalError::AvBackingFailure {
+                                    filter_id: Some(av)
+                                }
+                            );
+                            let [DemuxTransactionDiagnosticRecord::ChildUnregister {
+                                demux_id: recorded_demux,
+                                target,
+                                runtime_error,
+                                error,
+                                ..
+                            }] = diagnostics.records()
+                            else {
+                                panic!("登録解除診断は1件")
+                            };
+                            assert_eq!(
+                                (*recorded_demux, *target),
+                                (
+                                    demux_id,
+                                    DemuxUnregisterTarget::Filter(FilterRuntimeId(removed_id))
+                                )
+                            );
+                            assert_eq!(
+                                runtime_error.primary_error(),
+                                DemuxRuntimeError::av_backing_failure(av)
+                            );
+                            assert_eq!(error, &err);
+                            assert!(runtime
+                                .registry
+                                .filter(FilterRuntimeId(removed_id))
+                                .is_some());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "test-playback-fmq")]
@@ -6445,201 +6580,6 @@ mod raw_filter_event_projection_tests {
                                 id,
                             );
                         assert_eq!(result.is_ok(), client_owned && failed_id != Some(id), "playback={playback} depth={depth} mode={mode:?} id={id} result={result:?}");
-                    }
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "test-playback-fmq")]
-    #[test]
-    fn rollback_preserves_committed_start_id_for_same_live_filter() {
-        use maleicacid_tuner_hal2_demux::{
-            DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest,
-            DemuxRuntimeRollbackTokenPrepareRequest,
-        };
-        #[derive(Clone, Copy, Debug)]
-        enum RollbackControl {
-            RestoreBeforeCommit,
-            RestoreAfterCommit,
-            CommitAfterDelivery,
-            StaleAfterNewConfigure,
-        }
-        for playback in [false, true] {
-            for depth in 0..=1 {
-                for section in [false, true] {
-                    for prepare_after_begin in [false, true] {
-                        for disposition in [
-                            RollbackControl::RestoreBeforeCommit,
-                            RollbackControl::RestoreAfterCommit,
-                            RollbackControl::CommitAfterDelivery,
-                            RollbackControl::StaleAfterNewConfigure,
-                        ] {
-                            let config = callback_test_config(section, false);
-                            let (mut service, demux_id, filter_id) = configured_raw_filter(
-                                config.open_type,
-                                config.tpid,
-                                config.kind.clone(),
-                            );
-                            attach_test_raw_chain(
-                                &mut service,
-                                demux_id,
-                                filter_id,
-                                config.tpid,
-                                depth,
-                            );
-                            restart_callback_test_filter(&mut service, filter_id, &config);
-                            let dvr = playback
-                                .then(|| open_callback_test_playback(&mut service, demux_id));
-                            let runtime = Arc::new(Mutex::new(service));
-                            let (data, _) = callback_test_data(section, false);
-                            let receipts = callback_test_payload(&runtime, demux_id, dvr, 0, &data);
-                            let start = start_id_snapshot(&receipts, filter_id, 1);
-                            let ordinary = receipts
-                                .iter()
-                                .find(|s| {
-                                    matches!(
-                                        s.event(),
-                                        FilterEventDelivery::Pes { .. }
-                                            | FilterEventDelivery::Section { .. }
-                                    )
-                                })
-                                .unwrap();
-                            let prepare = || {
-                                runtime
-                                    .lock()
-                                    .unwrap()
-                                    .registry
-                                    .demux_runtime_mut(DemuxRuntimeId(demux_id))
-                                    .unwrap()
-                                    .rollback_token_from_typed_request(
-                                        DemuxRuntimeRollbackTokenPrepareRequest::new(demux_id),
-                                    )
-                                    .unwrap()
-                            };
-                            let mut token = (!prepare_after_begin).then(prepare);
-                            let mut permit = TunerServiceRuntime::begin_filter_callback_delivery(
-                                &runtime, start,
-                            )
-                            .unwrap()
-                            .unwrap();
-                            assert!(runtime
-                                .lock()
-                                .unwrap()
-                                .begin_filter_callback_delivery_call(&mut permit)
-                                .unwrap());
-                            if prepare_after_begin {
-                                token = Some(prepare());
-                            }
-                            if !matches!(disposition, RollbackControl::RestoreBeforeCommit) {
-                                runtime
-                                    .lock()
-                                    .unwrap()
-                                    .commit_filter_callback_delivery(permit)
-                                    .unwrap();
-                            } else {
-                                // 確定より前に復元した場合、同じ開始済みIDはまだpendingである。
-                                let mut service = runtime.lock().unwrap();
-                                let demux = service
-                                    .registry
-                                    .demux_runtime_mut(DemuxRuntimeId(demux_id))
-                                    .unwrap();
-                                demux
-                                    .restore_from_rollback_request(
-                                        DemuxRuntimeRollbackRestoreRequest::new(
-                                            token.take().unwrap(),
-                                        ),
-                                    )
-                                    .unwrap();
-                                assert_eq!(
-                                    demux.pending_filter_start_id(filter_id).unwrap(),
-                                    Some(1)
-                                );
-                                service.commit_filter_callback_delivery(permit).unwrap();
-                            }
-                            if matches!(disposition, RollbackControl::StaleAfterNewConfigure) {
-                                complete_callback_for_test(&runtime, ordinary);
-                                restart_callback_test_filter(
-                                    &mut runtime.lock().unwrap(),
-                                    filter_id,
-                                    &config,
-                                );
-                                let mut service = runtime.lock().unwrap();
-                                let demux = service
-                                    .registry
-                                    .demux_runtime_mut(DemuxRuntimeId(demux_id))
-                                    .unwrap();
-                                assert!(demux
-                                    .restore_from_rollback_request(
-                                        DemuxRuntimeRollbackRestoreRequest::new(
-                                            token.take().unwrap()
-                                        )
-                                    )
-                                    .is_err());
-                                assert_eq!(
-                                    demux.pending_filter_start_id(filter_id).unwrap(),
-                                    Some(2)
-                                );
-                                drop(service);
-                                let (fresh, _) = callback_test_data(section, true);
-                                let after =
-                                    callback_test_payload(&runtime, demux_id, dvr, 1, &fresh);
-                                assert_eq!(
-                                    start_id_snapshot(&after, filter_id, 2).event(),
-                                    &FilterEventDelivery::StartId(2)
-                                );
-                                continue;
-                            }
-                            {
-                                let mut service = runtime.lock().unwrap();
-                                let demux = service
-                                    .registry
-                                    .demux_runtime_mut(DemuxRuntimeId(demux_id))
-                                    .unwrap();
-                                if let Some(token) = token {
-                                    if matches!(disposition, RollbackControl::RestoreAfterCommit) {
-                                        demux
-                                            .restore_from_rollback_request(
-                                                DemuxRuntimeRollbackRestoreRequest::new(token),
-                                            )
-                                            .unwrap();
-                                    } else {
-                                        demux
-                                            .commit_rollback_request(
-                                                DemuxRuntimeRollbackCommitRequest::new(token),
-                                            )
-                                            .unwrap();
-                                    }
-                                }
-                                assert_eq!(demux.pending_filter_start_id(filter_id).unwrap(), None, "playback={playback} depth={depth} section={section} phase={prepare_after_begin} disposition={disposition:?}");
-                                assert!(demux
-                                    .project_filter_callback_start(
-                                        ordinary.callback_order().unwrap()
-                                    )
-                                    .unwrap()
-                                    .is_none());
-                            }
-                            assert!(matches!(
-                                runtime
-                                    .lock()
-                                    .unwrap()
-                                    .plan_filter_callback_dispatch(ordinary)
-                                    .unwrap(),
-                                FilterCallbackDispatchPlan::Ready
-                            ));
-                            complete_callback_for_test(&runtime, ordinary);
-                            restart_callback_test_filter(
-                                &mut runtime.lock().unwrap(),
-                                filter_id,
-                                &config,
-                            );
-                            let (fresh, _) = callback_test_data(section, true);
-                            let after = callback_test_payload(&runtime, demux_id, dvr, 1, &fresh);
-                            assert_eq!(
-                                start_id_snapshot(&after, filter_id, 2).event(),
-                                &FilterEventDelivery::StartId(2)
-                            );
-                        }
                     }
                 }
             }

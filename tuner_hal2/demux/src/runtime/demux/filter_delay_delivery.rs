@@ -199,7 +199,7 @@ mod tests {
             );
             assert_eq!(returned.event(), &event);
             assert!(receiver.deferred_callback_filters.is_empty());
-            assert_eq!(gate.deferred_callbacks_for_rollback().unwrap(), Some(false));
+            assert_eq!(gate.deferred_callbacks_for_test().unwrap(), Some(false));
             order = returned;
         }
         assert!(matches!(
@@ -207,7 +207,7 @@ mod tests {
             FilterCallbackDeferOutcome::Deferred
         ));
         assert!(issuer.deferred_callback_filters.contains(&7));
-        assert_eq!(gate.deferred_callbacks_for_rollback().unwrap(), Some(true));
+        assert_eq!(gate.deferred_callbacks_for_test().unwrap(), Some(true));
         let returned = gate.take_deferred_callback_orders().unwrap();
         assert_eq!(returned.len(), 1);
         assert_eq!(returned[0].event(), &event);
@@ -606,11 +606,6 @@ mod tests {
         demux.filters.insert(7, filter);
         demux.filter_producer_gates.insert(7, gate.clone());
         let before = demux.filter_snapshot(7).unwrap();
-        let token = demux
-            .rollback_token_from_typed_request(crate::DemuxRuntimeRollbackTokenPrepareRequest::new(
-                1,
-            ))
-            .unwrap();
         let drain = gate.begin_drain(FilterDrainBoundary::Flush).unwrap();
         for delayed in [false, true] {
             if delayed {
@@ -622,11 +617,6 @@ mod tests {
             }
             assert_eq!(demux.filter_snapshot(7).unwrap(), before);
         }
-        // 復元も進行中の排出を無効化しない。
-        demux
-            .restore_from_rollback_request(crate::DemuxRuntimeRollbackRestoreRequest::new(token))
-            .unwrap();
-        assert_eq!(demux.filter_snapshot(7).unwrap(), before);
         // 未確定drainは取消可能。保留中だったイベントとサイズ条件を保持する。
         drop(drain);
         let mut report = demux.take_ready_filter_callback_report().unwrap();
@@ -642,42 +632,6 @@ mod tests {
         let mut next = demux.take_ready_filter_callback_report().unwrap();
         assert!(next.generated_events.is_empty());
         assert!(next.take_callback_orders().is_empty());
-    }
-
-    #[test]
-    fn rollback_does_not_revive_a_closed_gate_or_logically_failed_filter() {
-        for close_gate in [false, true] {
-            let mut demux = DemuxRuntime::new(1, 1);
-            let mut filter = FilterRuntime::new_typed(7, 1, FilterOpenType::TsSection);
-            filter.mark_started();
-            let gate = FilterProducerDrainGate::new(4).unwrap();
-            demux.filters.insert(7, filter);
-            demux.filter_producer_gates.insert(7, gate.clone());
-            let token = demux
-                .rollback_token_from_typed_request(
-                    crate::DemuxRuntimeRollbackTokenPrepareRequest::new(1),
-                )
-                .unwrap();
-            if close_gate {
-                assert!(gate.close().unwrap().is_empty());
-                assert_eq!(gate.deferred_callbacks_for_rollback().unwrap(), None);
-            } else {
-                demux.filters.get_mut(&7).unwrap().mark_failed();
-                assert_eq!(gate.deferred_callbacks_for_rollback().unwrap(), Some(false));
-            }
-            let before = demux.filter_snapshot(7).unwrap();
-            assert_eq!(
-                demux
-                    .restore_from_rollback_request(crate::DemuxRuntimeRollbackRestoreRequest::new(
-                        token
-                    ))
-                    .unwrap_err()
-                    .error()
-                    .kind,
-                crate::DemuxRuntimeErrorKind::InvalidState
-            );
-            assert_eq!(demux.filter_snapshot(7).unwrap(), before);
-        }
     }
 
     #[test]

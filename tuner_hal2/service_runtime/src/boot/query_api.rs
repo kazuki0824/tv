@@ -609,7 +609,8 @@ impl<'a> RuntimeQuery<'a> {
                     "bound demux runtime is missing before frontend replacement",
                 )
             })?;
-            demux.validate_frontend_replacement_queue_state()
+            demux
+                .validate_frontend_replacement_queue_state()
                 .map_err(|error| super::demux_runtime_error_to_hal(&error))?;
         }
         Ok(ids)

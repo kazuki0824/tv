@@ -1,4 +1,3 @@
-use std::cell::Cell;
 #[cfg(test)]
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,7 +24,7 @@ use crate::TsInputOrigin;
 
 use super::av_sync_registry::AvSyncRegistry;
 use super::dvr::{
-    DvrDataFormat, DvrKind, DvrRuntime, DvrRuntimeSnapshot, DvrRuntimeState, DvrStatusEvent,
+    DvrDataFormat, DvrKind, DvrRuntime, DvrRuntimeSnapshot, DvrStatusEvent,
     RecordDvrFilterRelationState,
 };
 use super::filter::{
@@ -40,9 +39,8 @@ use super::pcr_clock_anchor::{
     PcrClockAnchorStore, PcrObservationOutcome, PreparedPcrInvalidation,
 };
 use super::queue_runtime::{
-    DvrQueueDrainStep, DvrRollbackQueuePosition, FilterCallbackAdmission,
-    FilterCallbackDeferOutcome, FilterCallbackEvent, FilterCallbackOrder, FilterCallbackOrderPlan,
-    FilterCallbackPermit, FilterCallbackStart, FilterRollbackDeliveryPosition,
+    DvrQueueDrainStep, FilterCallbackAdmission, FilterCallbackDeferOutcome, FilterCallbackEvent,
+    FilterCallbackOrder, FilterCallbackOrderPlan, FilterCallbackPermit, FilterCallbackStart,
     QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueEpochDrainTxn, QueueRuntime,
     QueueRuntimeError, QueueRuntimeErrorKind,
 };
@@ -205,7 +203,7 @@ pub struct FilterRuntimeOperationReport {
 }
 
 impl FilterRuntimeOperationReport {
-    pub fn new(operation: FilterRuntimeOperationKind, filter_id: i32) -> Self {
+    fn new(operation: FilterRuntimeOperationKind, filter_id: i32) -> Self {
         Self {
             operation,
             filter_id,
@@ -214,17 +212,17 @@ impl FilterRuntimeOperationReport {
         }
     }
 
-    pub fn succeeded(&mut self, step: FilterRuntimeOperationStep) {
+    fn succeeded(&mut self, step: FilterRuntimeOperationStep) {
         self.steps
             .push(FilterRuntimeOperationStepOutcome::Succeeded(step));
     }
 
-    pub fn failed(&mut self, step: FilterRuntimeOperationStep, error: DemuxRuntimeErrorKind) {
+    fn failed(&mut self, step: FilterRuntimeOperationStep, error: DemuxRuntimeErrorKind) {
         self.steps
             .push(FilterRuntimeOperationStepOutcome::Failed { step, error });
     }
 
-    pub fn skipped(
+    fn skipped(
         &mut self,
         step: FilterRuntimeOperationStep,
         reason: FilterRuntimeOperationSkipReason,
@@ -233,7 +231,7 @@ impl FilterRuntimeOperationReport {
             .push(FilterRuntimeOperationStepOutcome::Skipped { step, reason });
     }
 
-    pub fn finish(&mut self, outcome: FilterRuntimeOperationOutcome) {
+    fn finish(&mut self, outcome: FilterRuntimeOperationOutcome) {
         self.outcome = Some(outcome);
     }
 
@@ -591,91 +589,6 @@ fn av_payload_delivery_outcome_diagnostic(
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct DemuxRuntimeSnapshot {
-    state: DemuxRuntimeState,
-    stream_boundary_generation: u64,
-    pipeline: PacketPipeline,
-    filters: BTreeMap<i32, FilterRuntime>,
-    dvrs: BTreeMap<i32, DvrRuntime>,
-    filter_producer_gates: BTreeMap<i32, FilterProducerDrainGate>,
-    filter_queue_runtimes: BTreeMap<i32, QueueRuntime>,
-    dvr_queue_runtimes: BTreeMap<i32, QueueRuntime>,
-    pcr_clock_anchor_store: PcrClockAnchorStore,
-    av_sync_registry: AvSyncRegistry,
-    #[cfg(test)]
-    filter_queue_mirror: BTreeMap<i32, VecDeque<Vec<u8>>>,
-}
-
-#[derive(Clone, Debug)]
-struct DemuxRollbackIdentity(Arc<()>);
-
-impl PartialEq for DemuxRollbackIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for DemuxRollbackIdentity {}
-
-#[derive(Debug)]
-struct DemuxRollbackEntry {
-    identity: DemuxRollbackIdentity,
-    snapshot: DemuxRuntimeSnapshot,
-    delivery_positions: BTreeMap<i32, FilterRollbackDeliveryPosition>,
-    dvr_positions: BTreeMap<i32, DvrRollbackQueuePosition>,
-    incompatible_dvr_status: Cell<Option<i32>>,
-}
-
-/// 発行済みの復元票は複製できない。
-/// ```compile_fail
-/// use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
-/// fn duplicate(token: DemuxRuntimeRollbackToken) { let _ = token.clone(); }
-/// ```
-/// ```compile_fail
-/// use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackToken;
-/// fn require_copy<T: Copy>() {}
-/// require_copy::<DemuxRuntimeRollbackToken>();
-/// ```
-#[derive(Debug, Eq, PartialEq)]
-#[must_use = "復元票は復元または確定で消費する必要があります"]
-pub struct DemuxRuntimeRollbackToken {
-    identity: DemuxRollbackIdentity,
-    demux_id: i32,
-    token_id: u64,
-    generation: u64,
-}
-
-impl DemuxRuntimeRollbackToken {
-    pub const fn demux_id(&self) -> i32 {
-        self.demux_id
-    }
-
-    pub const fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    // 試験で発行回数を比較する値。別ownerで同じ番号となる場合もある。
-    #[cfg(any(test, feature = "test-playback-fmq"))]
-    pub const fn sequence(&self) -> u64 {
-        self.token_id
-    }
-
-    const fn new(
-        identity: DemuxRollbackIdentity,
-        demux_id: i32,
-        token_id: u64,
-        generation: u64,
-    ) -> Self {
-        Self {
-            identity,
-            demux_id,
-            token_id,
-            generation,
-        }
-    }
-}
-
 /// 受理されなかった完了操作では元の配送権限を呼出し元へ返す。
 /// ```compile_fail
 /// #![deny(unused_must_use)]
@@ -739,105 +652,6 @@ impl FilterCallbackDeferFailure {
     #[must_use = "返却された順序票は配送または回収する必要があります"]
     pub fn into_parts(self) -> (DemuxRuntimeError, FilterCallbackOrder) {
         (self.error, self.order)
-    }
-}
-
-/// 拒否結果に含まれる復元票は発行元へ返す必要がある。
-/// ```compile_fail
-/// #![deny(unused_must_use)]
-/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, DemuxRuntimeRollbackToken, DemuxRuntimeRollbackRestoreRequest};
-/// fn reject(receiver: &mut DemuxRuntime, token: DemuxRuntimeRollbackToken) {
-///     receiver.restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token)).unwrap_err();
-/// }
-/// ```
-/// ```compile_fail
-/// #![deny(unused_must_use)]
-/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, DemuxRuntimeRollbackToken, DemuxRuntimeRollbackCommitRequest};
-/// fn reject(receiver: &mut DemuxRuntime, token: DemuxRuntimeRollbackToken) {
-///     receiver.commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(token)).unwrap_err();
-/// }
-/// ```
-/// ```compile_fail,E0599
-/// #![deny(unused_must_use)]
-/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, DemuxRuntimeRollbackToken, DemuxRuntimeRollbackRestoreRequest};
-/// fn reject(receiver: &mut DemuxRuntime, token: DemuxRuntimeRollbackToken) {
-///     receiver.restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token)).unwrap_err().into_issuer_failure();
-/// }
-/// ```
-/// ```compile_fail,E0599
-/// #![deny(unused_must_use)]
-/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, DemuxRuntimeRollbackToken, DemuxRuntimeRollbackCommitRequest};
-/// fn reject(receiver: &mut DemuxRuntime, token: DemuxRuntimeRollbackToken) {
-///     receiver.commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(token)).unwrap_err().into_issuer_failure();
-/// }
-/// ```
-#[derive(Debug)]
-#[must_use = "拒否された復元票は発行元へ返す必要があります"]
-pub enum DemuxRuntimeRollbackFailure {
-    Rejected {
-        error: DemuxRuntimeError,
-        token: Box<DemuxRuntimeRollbackToken>,
-    },
-    Failed(DemuxRuntimeError),
-}
-
-impl DemuxRuntimeRollbackFailure {
-    /// 未消費の復元票を保持したまま診断を参照する。
-    pub fn error(&self) -> &DemuxRuntimeError {
-        match self {
-            Self::Rejected { error, .. } | Self::Failed(error) => error,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DemuxRuntimeRollbackTokenPrepareRequest {
-    demux_id: i32,
-}
-
-impl DemuxRuntimeRollbackTokenPrepareRequest {
-    pub const fn new(demux_id: i32) -> Self {
-        Self { demux_id }
-    }
-}
-
-/// ```compile_fail
-/// #![deny(unused_must_use)]
-/// use maleicacid_tuner_hal2_demux::{DemuxRuntimeRollbackRestoreRequest, DemuxRuntimeRollbackToken};
-/// fn discard(token: DemuxRuntimeRollbackToken) { DemuxRuntimeRollbackRestoreRequest::new(token); }
-/// ```
-#[derive(Debug)]
-#[must_use = "復元票を復元要求で消費する必要があります"]
-pub struct DemuxRuntimeRollbackRestoreRequest {
-    token: DemuxRuntimeRollbackToken,
-}
-
-impl DemuxRuntimeRollbackRestoreRequest {
-    pub const fn new(token: DemuxRuntimeRollbackToken) -> Self {
-        Self { token }
-    }
-}
-
-/// ```compile_fail
-/// #![deny(unused_must_use)]
-/// use maleicacid_tuner_hal2_demux::{DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackToken};
-/// fn discard(token: DemuxRuntimeRollbackToken) { DemuxRuntimeRollbackCommitRequest::new(token); }
-/// ```
-#[derive(Debug)]
-#[must_use = "復元票を確定要求で消費する必要があります"]
-pub struct DemuxRuntimeRollbackCommitRequest {
-    token: DemuxRuntimeRollbackToken,
-}
-
-impl DemuxRuntimeRollbackCommitRequest {
-    pub const fn new(token: DemuxRuntimeRollbackToken) -> Self {
-        Self { token }
-    }
-}
-
-impl DemuxRuntimeSnapshot {
-    pub fn generation(&self) -> u64 {
-        self.stream_boundary_generation
     }
 }
 
@@ -1342,8 +1156,6 @@ pub struct DemuxRuntime {
     av_data_id_allocator: Arc<AvDataIdAllocator>,
     pcr_clock_anchor_store: PcrClockAnchorStore,
     av_sync_registry: AvSyncRegistry,
-    rollback_snapshots: BTreeMap<u64, DemuxRollbackEntry>,
-    next_rollback_token_id: u64,
     #[cfg(test)]
     next_record_relation_commit_fault: Option<RecordDvrFilterRelationCommitFault>,
 }
@@ -1672,8 +1484,6 @@ impl DemuxRuntime {
             av_data_id_allocator,
             pcr_clock_anchor_store: PcrClockAnchorStore::default(),
             av_sync_registry: AvSyncRegistry::default(),
-            rollback_snapshots: BTreeMap::new(),
-            next_rollback_token_id: 1,
             #[cfg(test)]
             next_record_relation_commit_fault: None,
         }
@@ -1893,388 +1703,23 @@ impl DemuxRuntime {
         Ok(())
     }
 
-    pub fn snapshot(&self) -> DemuxRuntimeSnapshot {
-        DemuxRuntimeSnapshot {
-            state: self.state,
-            stream_boundary_generation: self.stream_boundary.generation(),
-            pipeline: self.pipeline.clone(),
-            filters: self.filters.clone(),
-            dvrs: self.dvrs.clone(),
-            filter_producer_gates: self.filter_producer_gates.clone(),
-            filter_queue_runtimes: self.filter_queue_runtimes.clone(),
-            dvr_queue_runtimes: self.dvr_queue_runtimes.clone(),
-            pcr_clock_anchor_store: self.pcr_clock_anchor_store.clone(),
-            av_sync_registry: self.av_sync_registry.clone(),
-            #[cfg(test)]
-            filter_queue_mirror: self.filter_queue_mirror.clone(),
+    /// Frontend置換による世代遮断前に既存キューの状態を読取確認する。
+    pub fn validate_frontend_replacement_queue_state(&self) -> Result<(), DemuxRuntimeError> {
+        for (id, gate) in &self.filter_producer_gates {
+            gate.validate_replacement_state()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
         }
-    }
-
-    fn rollback_filter_positions(
-        &self,
-    ) -> impl Iterator<Item = Result<(i32, FilterRollbackDeliveryPosition), DemuxRuntimeError>> + '_
-    {
-        self.filter_producer_gates.iter().map(|(id, gate)| {
-            gate.rollback_delivery_position()
-                .map(|position| (*id, position))
-                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))
-        })
-    }
-
-    fn rollback_dvr_positions(
-        &self,
-    ) -> impl Iterator<Item = Result<(i32, DvrRollbackQueuePosition), DemuxRuntimeError>> + '_ {
-        self.dvrs.iter().map(|(id, dvr)| {
-            let position = self
+        for (id, dvr) in &self.dvrs {
+            let open = self
                 .dvr_queue_runtimes
                 .get(id)
                 .ok_or_else(|| DemuxRuntimeError::queue_missing(*id))?
-                .rollback_dvr_position()
+                .dvr_protocol_is_open()
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
-            if !dvr.state().is_closed_or_failed() && !position.is_open() {
-                return Err(DemuxRuntimeError::invalid_state(*id));
-            }
-            Ok((*id, position))
-        })
-    }
-
-    /// Frontend置換による世代遮断前に既存キューの状態を読取確認する。
-    /// 変更を戻す必要がないため、保管用snapshotや復元票は発行しない。
-    pub fn validate_frontend_replacement_queue_state(&self) -> Result<(), DemuxRuntimeError> {
-        self.rollback_filter_positions()
-            .try_for_each(|position| position.map(|_| ()))?;
-        self.rollback_dvr_positions()
-            .try_for_each(|position| position.map(|_| ()))
-    }
-
-    pub fn rollback_token_from_typed_request(
-        &mut self,
-        request: DemuxRuntimeRollbackTokenPrepareRequest,
-    ) -> Result<DemuxRuntimeRollbackToken, DemuxRuntimeError> {
-        if request.demux_id != self.demux_id {
-            return Err(DemuxRuntimeError::invalid_state(request.demux_id));
-        }
-        let delivery_positions = self
-            .rollback_filter_positions()
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
-        let dvr_positions = self
-            .rollback_dvr_positions()
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
-        let token_id = self.next_rollback_token_id;
-        self.next_rollback_token_id = self
-            .next_rollback_token_id
-            .checked_add(1)
-            .ok_or(DemuxRuntimeError::generation_exhausted(Some(self.demux_id)))?;
-        let snapshot = self.snapshot();
-        let generation = snapshot.generation();
-        let identity = DemuxRollbackIdentity(Arc::new(()));
-        self.rollback_snapshots.insert(
-            token_id,
-            DemuxRollbackEntry {
-                identity: identity.clone(),
-                snapshot,
-                delivery_positions,
-                dvr_positions,
-                incompatible_dvr_status: Cell::new(None),
-            },
-        );
-        Ok(DemuxRuntimeRollbackToken::new(
-            identity,
-            self.demux_id,
-            token_id,
-            generation,
-        ))
-    }
-
-    pub fn restore_from_rollback_request(
-        &mut self,
-        request: DemuxRuntimeRollbackRestoreRequest,
-    ) -> Result<(), DemuxRuntimeRollbackFailure> {
-        self.restore_from_rollback_token(request.token)
-    }
-
-    pub fn commit_rollback_request(
-        &mut self,
-        request: DemuxRuntimeRollbackCommitRequest,
-    ) -> Result<(), DemuxRuntimeRollbackFailure> {
-        self.take_rollback_snapshot(request.token).map(|_| ())
-    }
-
-    fn take_rollback_snapshot(
-        &mut self,
-        token: DemuxRuntimeRollbackToken,
-    ) -> Result<DemuxRollbackEntry, DemuxRuntimeRollbackFailure> {
-        if token.demux_id != self.demux_id {
-            return Err(DemuxRuntimeRollbackFailure::Rejected {
-                error: DemuxRuntimeError::invalid_state(token.demux_id),
-                token: Box::new(token),
-            });
-        }
-        // 数値IDが一致しても別Demuxの票は消費しない。発行元で再試行できる。
-        let valid = self
-            .rollback_snapshots
-            .get(&token.token_id)
-            .is_some_and(|entry| {
-                entry.identity == token.identity && entry.snapshot.generation() == token.generation
-            });
-        if !valid {
-            return Err(DemuxRuntimeRollbackFailure::Rejected {
-                error: DemuxRuntimeError::invalid_state(self.demux_id),
-                token: Box::new(token),
-            });
-        }
-        self.rollback_snapshots
-            .remove(&token.token_id)
-            .ok_or(DemuxRuntimeRollbackFailure::Failed(
-                DemuxRuntimeError::invalid_state(self.demux_id),
-            ))
-    }
-
-    pub(crate) fn restore_from_rollback_token(
-        &mut self,
-        token: DemuxRuntimeRollbackToken,
-    ) -> Result<(), DemuxRuntimeRollbackFailure> {
-        let entry = self.take_rollback_snapshot(token)?;
-        if let Some(id) = entry.incompatible_dvr_status.get() {
-            return Err(DemuxRuntimeRollbackFailure::Failed(
-                DemuxRuntimeError::invalid_state(id),
-            ));
-        }
-        self.restore(
-            entry.snapshot,
-            &entry.delivery_positions,
-            &entry.dvr_positions,
-        )
-        .map_err(DemuxRuntimeRollbackFailure::Failed)?;
-        self.rollback_snapshots.clear();
-        Ok(())
-    }
-
-    // DVRのconfigureでは論理世代を変更するため、単純なgeneration比較は未確定操作の
-    // 巻き戻しまで拒否する。保存時に固定したqueue ownerと確定epochで判定する。
-    fn validate_dvr_rollback_positions(
-        &self,
-        snapshot: &DemuxRuntimeSnapshot,
-        positions: &BTreeMap<i32, DvrRollbackQueuePosition>,
-    ) -> Result<(), DemuxRuntimeError> {
-        for (id, saved) in &snapshot.dvrs {
-            let (Some(current), Some(queue), Some(saved_position)) = (
-                self.dvrs.get(id),
-                self.dvr_queue_runtimes.get(id),
-                positions.get(id),
-            ) else {
-                return Err(DemuxRuntimeError::invalid_state(*id));
-            };
-            if current.kind() != saved.kind()
-                || (current.is_callback_unhealthy() && !saved.is_callback_unhealthy())
-                // 関係の隔離は世代枯渇やcommit不明による確定障害であり、復元で解除しない。
-                || (current.record_filter_relation_state() == RecordDvrFilterRelationState::Quarantined
-                    && saved.record_filter_relation_state() != RecordDvrFilterRelationState::Quarantined)
-                || (current.state().is_closed_or_failed() && !saved.state().is_closed_or_failed())
-            {
-                return Err(DemuxRuntimeError::invalid_state(*id));
-            }
-            let position = queue
-                .rollback_dvr_position()
-                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
-            if !saved_position.same_lifetime_epoch(&position)
-                || (!saved.state().is_closed_or_failed() && !position.is_open())
-            {
+            if !dvr.state().is_closed_or_failed() && !open {
                 return Err(DemuxRuntimeError::invalid_state(*id));
             }
         }
-        Ok(())
-    }
-
-    fn restore(
-        &mut self,
-        mut snapshot: DemuxRuntimeSnapshot,
-        delivery_positions: &BTreeMap<i32, FilterRollbackDeliveryPosition>,
-        dvr_positions: &BTreeMap<i32, DvrRollbackQueuePosition>,
-    ) -> Result<(), DemuxRuntimeError> {
-        // 確定済みDemux入力境界と障害による隔離は戻せない。
-        // 子ownerが存在しない場合も隔離の事実を保持する。
-        if snapshot.stream_boundary_generation != self.generation()
-            || (self.state == DemuxRuntimeState::Quarantined
-                && snapshot.state != DemuxRuntimeState::Quarantined)
-        {
-            return Err(DemuxRuntimeError::invalid_state(self.demux_id));
-        }
-        self.validate_dvr_rollback_positions(&snapshot, dvr_positions)?;
-        for (id, saved) in &mut snapshot.dvrs {
-            let current = self
-                .dvrs
-                .get(id)
-                .ok_or_else(|| DemuxRuntimeError::invalid_state(*id))?;
-            saved.reconcile_delivery_for_rollback(current);
-        }
-
-        // snapshotのgateは現行のArcを共有する。rollbackでは古い索引の複製を戻さず、
-        // 現在の保留所有状態から派生索引を再構築する。
-        let mut deferred_callback_filters = BTreeSet::new();
-        for (filter_id, gate) in &snapshot.filter_producer_gates {
-            match gate
-                .deferred_callbacks_for_rollback()
-                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*filter_id, error))?
-            {
-                Some(true) => {
-                    deferred_callback_filters.insert(*filter_id);
-                }
-                None if snapshot
-                    .filters
-                    .get(filter_id)
-                    .is_some_and(|saved| !saved.state().is_closed_or_failed()) =>
-                {
-                    return Err(DemuxRuntimeError::invalid_state(*filter_id));
-                }
-                _ => {}
-            }
-        }
-        // 同じ生存Filterの配送確定は外部作用なのでsnapshotで取り消さない。
-        // startId採番まで変化した古い票や、除去済みおよび同じIDの別ownerは復元しない。
-        let mut incompatible_queued_payload = false;
-        for (filter_id, saved) in &mut snapshot.filters {
-            let (Some(current), Some(current_gate), Some(saved_gate)) = (
-                self.filters.get(filter_id),
-                self.filter_producer_gates.get(filter_id),
-                snapshot.filter_producer_gates.get(filter_id),
-            ) else {
-                return Err(DemuxRuntimeError::invalid_state(*filter_id));
-            };
-            // 配送状態を現行値で照合する前に、保存時点からのpayload差分を判定する。
-            incompatible_queued_payload |=
-                saved.has_incompatible_queued_payload_for_rollback(current);
-            if !current_gate.same_owner(saved_gate)
-                || (current.is_callback_unhealthy() && !saved.is_callback_unhealthy())
-                || (current.state().is_closed_or_failed() && !saved.state().is_closed_or_failed())
-                || !saved.reconcile_callback_start_for_rollback(current)
-                || !saved.reconcile_pending_delivery_for_rollback(current)
-            {
-                return Err(DemuxRuntimeError::invalid_state(*filter_id));
-            }
-        }
-        // 同じ入力世代・Filter設定では、共有gate/FMQと現在の再送・組立履歴を一緒に保持する。
-        // 異なる世代・関係・設定の履歴に復元する場合は、受理済みの新しいデータと混在させない。
-        // 新規Open ownerには入力履歴がない。既存ownerの履歴とは独立して除去できる。
-        // Open以外へ遷移したownerや実データのあるqueueは新規割当として巻き戻さない。
-        for (id, current) in self
-            .filters
-            .iter()
-            .filter(|(id, _)| !snapshot.filters.contains_key(id))
-        {
-            let position = self
-                .filter_producer_gates
-                .get(id)
-                .ok_or_else(|| DemuxRuntimeError::invalid_state(*id))?
-                .rollback_delivery_position()
-                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
-            if current.state() != FilterRuntimeState::Open
-                || current.is_callback_unhealthy()
-                || current.has_queued_payload()
-                || position.changed_since(None)
-            {
-                return Err(DemuxRuntimeError::invalid_state(*id));
-            }
-        }
-        for (id, current) in self
-            .dvrs
-            .iter()
-            .filter(|(id, _)| !snapshot.dvrs.contains_key(id))
-        {
-            if current.state() != DvrRuntimeState::Open
-                || current.is_callback_unhealthy()
-                || current.record_filter_relation_state() != RecordDvrFilterRelationState::Healthy
-                || !current.attached_record_filters().is_empty()
-                || self
-                    .dvr_queue_runtimes
-                    .get(id)
-                    .is_some_and(|queue| queue.available_to_read() != Ok(0))
-            {
-                return Err(DemuxRuntimeError::invalid_state(*id));
-            }
-        }
-        let same_packet_owners = snapshot.filters.iter().all(|(id, saved)| {
-            self.filters
-                .get(id)
-                .is_some_and(|current| saved.same_packet_history_owner(current))
-        }) && snapshot.dvrs.iter().all(|(id, saved)| {
-            self.dvrs.get(id).is_some_and(|current| {
-                saved.kind() == current.kind()
-                    && saved.record_filter_relation_generation()
-                        == current.record_filter_relation_generation()
-            })
-        });
-        if !same_packet_owners {
-            // 最終CC/TSが同じでも周回後や不連続後の組立内容は変わり得る。
-            // 旧設定を戻す場合は組立・再送・録画解析・resync等の実際の状態が一致する必要がある。
-            if !self
-                .pipeline
-                .same_input_history_for_rollback(&snapshot.pipeline)
-                || self.pcr_clock_anchor_store != snapshot.pcr_clock_anchor_store
-                || incompatible_queued_payload
-            {
-                return Err(DemuxRuntimeError::invalid_state(self.demux_id));
-            }
-            // CCは周回して同じ値に戻り得る。既存の順序発行位置と録画済みbyte位置も照合する。
-            for (id, gate) in &self.filter_producer_gates {
-                let position = gate
-                    .rollback_delivery_position()
-                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
-                if position.changed_since(delivery_positions.get(id)) {
-                    return Err(DemuxRuntimeError::invalid_state(*id));
-                }
-            }
-        }
-        // 拒否し得る検証が完了した後で、同じ入力ownerの履歴を現行Filterから移す。
-        // 直後に置換するFilterから未完AV等のpayloadを複製しない。
-        for (id, saved) in &mut snapshot.filters {
-            if let Some(current) = self.filters.get_mut(id) {
-                if saved.same_packet_history_owner(current) {
-                    saved.preserve_input_history_for_rollback(current);
-                }
-            }
-        }
-        let mut filter_av_backings = std::mem::take(&mut self.filter_av_backings);
-        filter_av_backings.retain(|filter_id, _| {
-            snapshot
-                .filters
-                .get(filter_id)
-                .is_some_and(|filter| matches!(filter.open_kind(), PipelineOpenKind::Av))
-        });
-
-        self.state = snapshot.state;
-        self.stream_boundary
-            .restore(snapshot.stream_boundary_generation);
-        if !same_packet_owners {
-            self.pipeline.restore_for_rollback(snapshot.pipeline);
-            self.pcr_clock_anchor_store = snapshot.pcr_clock_anchor_store;
-        }
-        self.filters = snapshot.filters;
-        self.dvrs = snapshot.dvrs;
-        self.filter_producer_gates = snapshot.filter_producer_gates;
-        self.deferred_callback_filters = deferred_callback_filters;
-        #[cfg(test)]
-        {
-            // 保存時と同じ実FMQは現行の読書き履歴を維持するため、試験用コピーも戻さない。
-            for (id, saved_queue) in &snapshot.filter_queue_runtimes {
-                if self
-                    .filter_queue_runtimes
-                    .get(id)
-                    .is_some_and(|current| current.same_fmq_for_test(saved_queue))
-                {
-                    if let Some(current) = self.filter_queue_mirror.remove(id) {
-                        snapshot.filter_queue_mirror.insert(*id, current);
-                    } else {
-                        snapshot.filter_queue_mirror.remove(id);
-                    }
-                }
-            }
-            self.filter_queue_mirror = snapshot.filter_queue_mirror;
-        }
-        self.filter_queue_runtimes = snapshot.filter_queue_runtimes;
-        self.dvr_queue_runtimes = snapshot.dvr_queue_runtimes;
-        self.filter_av_backings = filter_av_backings;
-        self.av_sync_registry = snapshot.av_sync_registry;
         Ok(())
     }
 
@@ -2724,11 +2169,6 @@ impl DemuxRuntime {
         self.clear_validated_filter_queue(filter_id)?;
         progress.cleared_queues.insert(filter_id);
         self.reset_filter_source_boundary(filter_id, progress)
-    }
-
-    #[cfg(any(test, feature = "test-playback-fmq"))]
-    pub fn rollback_snapshot_count_for_test(&self) -> usize {
-        self.rollback_snapshots.len()
     }
 
     #[cfg(all(not(target_os = "android"), any(test, feature = "test-playback-fmq")))]
@@ -4075,10 +3515,10 @@ impl DemuxRuntime {
                 .dvr_queue_runtimes
                 .get(&dvr_id)
                 .ok_or_else(|| DemuxRuntimeError::queue_missing(dvr_id))?;
-            let position = queue
-                .rollback_dvr_position()
+            let open = queue
+                .dvr_protocol_is_open()
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
-            if !position.is_open() {
+            if !open {
                 return Err(DemuxRuntimeError::invalid_state(dvr_id));
             }
             if !queue.capacity_matches_buffer_size(dvr.buffer_size()) {
@@ -4344,37 +3784,7 @@ impl DemuxRuntime {
         let availability = queue
             .availability_snapshot()
             .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
-        // 対象DVRの復元票がある場合は、statusを消費する前にqueueの生存位置を確認する。
-        // lock障害で受付票へ反映できないstatusを先に消費してはならない。
-        let rollback_position = self
-            .rollback_snapshots
-            .values()
-            .any(|entry| entry.dvr_positions.contains_key(&dvr_id))
-            .then(|| queue.rollback_dvr_position())
-            .transpose()
-            .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
-        let Some(observation) = dvr
-            .observe_status_for_snapshot(availability.readable_bytes, availability.writable_bytes)
-        else {
-            return Ok(None);
-        };
-        // configureで消去される現行値を復元時に比較しても、受付済みか未観測かは識別できない。
-        if let Some(position) = rollback_position {
-            for entry in self.rollback_snapshots.values() {
-                if let (Some(saved), Some(saved_position)) = (
-                    entry.snapshot.dvrs.get(&dvr_id),
-                    entry.dvr_positions.get(&dvr_id),
-                ) {
-                    if saved_position.same_queue_epoch(&position)
-                        && entry.incompatible_dvr_status.get().is_none()
-                        && !saved.retain_status_observation_for_rollback(dvr, &observation)
-                    {
-                        entry.incompatible_dvr_status.set(Some(dvr_id));
-                    }
-                }
-            }
-        }
-        Ok(observation.event())
+        Ok(dvr.status_event_for_snapshot(availability.readable_bytes, availability.writable_bytes))
     }
 
     pub fn stop_dvr_runtime_from_typed_request(
@@ -8845,7 +8255,8 @@ mod undelivered_av_tests {
                     let mut demux = DemuxRuntime::new(1, 1);
                     queue_av_cleanup_batch(&mut demux, 19, deferred, missing);
                     let (error, primary_id) = if stream {
-                        demux.stream_boundary.restore(u64::MAX);
+                        demux.stream_boundary =
+                            super::super::generation_boundary::StreamBoundaryTxn::new(u64::MAX);
                         (
                             demux
                                 .apply_stream_boundary_from_typed_request(
@@ -8968,7 +8379,7 @@ mod dvr_rollback_status_tests {
             let mut demux = DemuxRuntime::new(1, 1);
             open_dvr(&mut demux, 36, kind);
             let queue = demux.dvr_queue_runtimes.get(&36).unwrap();
-            let before = queue.rollback_dvr_position().unwrap();
+            let before = queue.dvr_queue_position_for_test().unwrap();
             let payload = [0x11, 0x22, 0x33];
             assert_eq!(queue.write_checked(&payload), Ok(payload.len()));
             demux.fail_next_dvr_clear_for_test(36);
@@ -8992,12 +8403,12 @@ mod dvr_rollback_status_tests {
                 super::super::dvr::DvrRuntimeState::Configured
             );
             let queue = demux.dvr_queue_runtimes.get(&36).unwrap();
-            assert!(before.same_lifetime_epoch(&queue.rollback_dvr_position().unwrap()));
+            assert!(before.same_lifetime_epoch(&queue.dvr_queue_position_for_test().unwrap()));
             assert_eq!(queue.available_to_read(), Ok(payload.len()));
             assert!(queue.begin_dvr_read(1).unwrap().commit().is_ok());
             demux.flush_dvr_runtime(36).unwrap();
             let queue = demux.dvr_queue_runtimes.get(&36).unwrap();
-            let after = queue.rollback_dvr_position().unwrap();
+            let after = queue.dvr_queue_position_for_test().unwrap();
             assert!(!before.same_queue_epoch(&after));
             assert!(after.is_open());
             assert_eq!(queue.available_to_read(), Ok(0));
@@ -9166,91 +8577,5 @@ mod dvr_rollback_status_tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn dvr_rollback_status_checks_epoch_before_consuming_notification() {
-        for kind in [DvrKind::Record, DvrKind::Playback] {
-            for scenario in 0..3 {
-                let mut demux = DemuxRuntime::new(1, 1);
-                open_dvr(&mut demux, 36, kind);
-                if scenario != 2 {
-                    open_dvr(&mut demux, 37, kind);
-                }
-                let _token = (scenario != 0).then(|| {
-                    demux
-                        .rollback_token_from_typed_request(
-                            DemuxRuntimeRollbackTokenPrepareRequest::new(1),
-                        )
-                        .unwrap()
-                });
-                if scenario == 2 {
-                    open_dvr(&mut demux, 37, kind);
-                }
-                if kind == DvrKind::Record {
-                    demux.dvr_mut(37).unwrap().mark_pending_data_ready();
-                }
-                let before = demux.dvr_snapshot(37).unwrap();
-                demux
-                    .dvr_queue_runtimes
-                    .get(&37)
-                    .unwrap()
-                    .poison_dvr_epoch_for_test();
-                let status = demux.dvr_status_event(37);
-                if scenario == 1 {
-                    let err = status.unwrap_err();
-                    assert_eq!(err.id, Some(37));
-                    assert!(matches!(
-                        err.kind,
-                        DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(QueueRuntimeError {
-                            kind: QueueRuntimeErrorKind::EpochLockPoisoned(_),
-                            ..
-                        })
-                    ));
-                    assert_eq!(demux.dvr_snapshot(37).unwrap(), before);
-                } else {
-                    // 復元票なし、または別DVRの票だけなら従来のstatus受付と同じ。
-                    assert_eq!(
-                        status.unwrap(),
-                        Some(if kind == DvrKind::Record {
-                            DvrStatusEvent::RecordDataReady
-                        } else {
-                            DvrStatusEvent::PlaybackSpaceAlmostEmpty
-                        })
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn dvr_rollback_status_preserves_first_incompatible_dvr() {
-        let mut demux = DemuxRuntime::new(1, 1);
-        for id in [36, 37] {
-            open_dvr(&mut demux, id, DvrKind::Playback);
-        }
-        let token = demux
-            .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
-            .unwrap();
-        for id in [37, 36] {
-            demux
-                .dvr_mut(id)
-                .unwrap()
-                .configure_settings(0, 47, 141, DvrDataFormat::Ts, 188);
-            assert_eq!(demux.dvr_status_event(id).unwrap(), None);
-        }
-        let newer = demux
-            .rollback_token_from_typed_request(DemuxRuntimeRollbackTokenPrepareRequest::new(1))
-            .unwrap();
-        let err = demux
-            .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
-            .unwrap_err();
-        let err = err.error();
-        assert_eq!(err.kind, DemuxRuntimeErrorKind::InvalidState);
-        assert_eq!(err.id, Some(37));
-        // 別の復元票は古い票の不適合によって失われない。
-        demux
-            .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(newer))
-            .unwrap();
     }
 }

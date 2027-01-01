@@ -77,18 +77,6 @@ impl DvrStatusEvent {
     }
 }
 
-// 通知maskによる抑止も含め、今回実際に消費したstatusの意味を保持する。
-pub(super) struct DvrStatusObservation {
-    status: DvrStatusEvent,
-    enabled: bool,
-}
-
-impl DvrStatusObservation {
-    pub(super) fn event(&self) -> Option<DvrStatusEvent> {
-        self.enabled.then_some(self.status)
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PlaybackStats {
     pub injected_bytes: u64,
@@ -389,45 +377,6 @@ impl DvrRuntime {
         self.callback_unhealthy = snapshot.callback_unhealthy;
     }
 
-    // FMQの読み書きと通知受付は同じqueue epochでも確定する。
-    // 設定票を戻す際も現行ownerの確定済み配送・受理状態を取り消さない。
-    pub(super) fn reconcile_delivery_for_rollback(&mut self, current: &Self) {
-        // watermarkの確定履歴は受付時に復元票へ反映済み。現行値はconfigureで消去され得る。
-        self.pending_overflow.set(current.pending_overflow.get());
-        self.pending_data_ready
-            .set(current.pending_data_ready.get());
-        self.playback_stats = current.playback_stats;
-        self.playback_flush_diagnostic = current.playback_flush_diagnostic;
-        #[cfg(test)]
-        {
-            self.playback_completion = current.playback_completion.clone();
-        }
-    }
-
-    // 保存時の設定に対して受付済みstatusを意味の変更なしで反映できるか判定する。
-    pub(super) fn retain_status_observation_for_rollback(
-        &self,
-        current: &Self,
-        observation: &DvrStatusObservation,
-    ) -> bool {
-        match observation.status {
-            DvrStatusEvent::RecordDataReady | DvrStatusEvent::RecordOverflow => {
-                // 旧maskなら通知される事象を新maskで捨てた場合（および逆）は戻せない。
-                self.status_enabled(observation.status.status_bit()) == observation.enabled
-            }
-            status => {
-                if self.status_mask != current.status_mask
-                    || self.low_threshold_bytes != current.low_threshold_bytes
-                    || self.high_threshold_bytes != current.high_threshold_bytes
-                {
-                    return false;
-                }
-                self.last_watermark_status.set(Some(status));
-                true
-            }
-        }
-    }
-
     pub fn configure_with_generation(&mut self, generation: u64) {
         self.generation = generation;
         self.queue_present = true;
@@ -527,9 +476,6 @@ impl DvrRuntime {
     pub fn set_status_check_interval_ms(&mut self, interval_ms: u64) {
         self.status_check_interval_ms = interval_ms;
     }
-    pub(super) fn is_callback_unhealthy(&self) -> bool {
-        self.callback_unhealthy
-    }
 
     pub fn mark_callback_unhealthy(&mut self) {
         self.callback_unhealthy = true;
@@ -539,32 +485,20 @@ impl DvrRuntime {
         (self.status_mask & bit) != 0
     }
 
-    #[cfg(test)]
-    fn status_event_for_snapshot(
+    pub(super) fn status_event_for_snapshot(
         &self,
         readable_bytes: usize,
         writable_bytes: usize,
     ) -> Option<DvrStatusEvent> {
-        self.observe_status_for_snapshot(readable_bytes, writable_bytes)
-            .and_then(|observation| observation.event())
-    }
-
-    pub(super) fn observe_status_for_snapshot(
-        &self,
-        readable_bytes: usize,
-        writable_bytes: usize,
-    ) -> Option<DvrStatusObservation> {
         if self.kind == DvrKind::Record && self.pending_overflow.replace(false) {
-            return Some(DvrStatusObservation {
-                status: DvrStatusEvent::RecordOverflow,
-                enabled: self.status_enabled(DVR_STATUS_BIT_3),
-            });
+            return self
+                .status_enabled(DVR_STATUS_BIT_3)
+                .then_some(DvrStatusEvent::RecordOverflow);
         }
         if self.kind == DvrKind::Record && self.pending_data_ready.replace(false) {
-            return Some(DvrStatusObservation {
-                status: DvrStatusEvent::RecordDataReady,
-                enabled: self.status_enabled(DVR_STATUS_BIT_0),
-            });
+            return self
+                .status_enabled(DVR_STATUS_BIT_0)
+                .then_some(DvrStatusEvent::RecordDataReady);
         }
 
         let policy = match self.kind {
@@ -592,10 +526,8 @@ impl DvrRuntime {
         if self.last_watermark_status.replace(Some(semantic_status)) == Some(semantic_status) {
             return None;
         }
-        Some(DvrStatusObservation {
-            status: semantic_status,
-            enabled: self.status_enabled(semantic_status.status_bit()),
-        })
+        self.status_enabled(semantic_status.status_bit())
+            .then_some(semantic_status)
     }
 
     pub fn mark_started(&mut self) {
