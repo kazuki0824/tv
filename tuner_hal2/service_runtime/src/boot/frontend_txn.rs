@@ -160,8 +160,7 @@ impl<'a> FrontendTxn<'a> {
         Ok(self
             .runtime
             .registry
-            .frontend_bound_demux_ids(frontend_id)
-            .into_iter()
+            .iter_frontend_bound_demux_ids(frontend_id)
             .all(|demux_id| {
                 self.runtime
                     .registry

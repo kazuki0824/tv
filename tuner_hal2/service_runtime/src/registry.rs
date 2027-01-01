@@ -987,13 +987,19 @@ impl RuntimeRegistry {
         self.demux_frontend_bindings.get(&demux_id).copied()
     }
 
-    pub fn frontend_bound_demux_ids(&self, frontend_id: FrontendRuntimeId) -> Vec<DemuxRuntimeId> {
+    pub(crate) fn iter_frontend_bound_demux_ids(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> impl Iterator<Item = DemuxRuntimeId> + '_ {
         self.demux_frontend_bindings
             .iter()
-            .filter_map(|(demux_id, bound_frontend)| {
+            .filter_map(move |(demux_id, bound_frontend)| {
                 (*bound_frontend == frontend_id).then_some(*demux_id)
             })
-            .collect()
+    }
+
+    pub fn frontend_bound_demux_ids(&self, frontend_id: FrontendRuntimeId) -> Vec<DemuxRuntimeId> {
+        self.iter_frontend_bound_demux_ids(frontend_id).collect()
     }
 
     pub fn quarantine_bound_demuxes_for_frontend(

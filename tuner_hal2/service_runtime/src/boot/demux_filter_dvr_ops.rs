@@ -169,12 +169,12 @@ impl DemuxFrontendSourceTxn {
     }
 
     pub(crate) const fn unbind(
-        demux_id: i32,
+        demux_id: DemuxRuntimeId,
         expected_frontend_id: FrontendRuntimeId,
         reason: PipelineBoundaryReason,
     ) -> Self {
         Self {
-            demux_id: DemuxRuntimeId(demux_id),
+            demux_id,
             mutation: DemuxFrontendSourceMutation::Unbind {
                 expected_frontend_id,
                 reason,
@@ -1498,7 +1498,7 @@ mod demux_frontend_source_diagnostic_tests {
         assert!(rendered.contains("error_kind=InvalidState"));
         assert!(matches!(
             DemuxFrontendSourceTxn::unbind(
-                demux_id.0,
+                demux_id,
                 FrontendRuntimeId(1_000_000),
                 PipelineBoundaryReason::FrontendClose,
             )

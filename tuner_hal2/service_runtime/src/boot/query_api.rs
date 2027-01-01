@@ -10,7 +10,7 @@ use maleicacid_tuner_hal2_demux::{
     DemuxRuntimeRollbackToken, DemuxRuntimeRollbackTokenPrepareRequest,
 };
 use maleicacid_tuner_hal2_demux::{
-    DvrKind, DvrRuntimeState, DvrStatusEvent, FilterRuntimeState,
+    DemuxStreamGeneration, DvrKind, DvrRuntimeState, DvrStatusEvent, FilterRuntimeState,
     QueueDescriptorExportPlan as DemuxQueueDescriptorExportPlan, QueueDescriptorExportTarget,
     QueueDescriptorQueryError, QueueDescriptorSnapshot, QueueRuntimeError,
 };
@@ -208,6 +208,23 @@ pub struct DvrStatusPollSnapshot {
     pub callback_unhealthy: bool,
     pub status_reporting_enabled: bool,
     pub is_playback: bool,
+}
+
+// 公開IDが再利用されても、別のオブジェクト寿命のストリーム世代を比較しない。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BoundDemuxGeneration {
+    pub(crate) demux_id: DemuxRuntimeId,
+    pub(crate) object_id: AidlObjectId,
+    pub(crate) object_generation: AidlObjectGeneration,
+    pub(crate) stream_generation: DemuxStreamGeneration,
+}
+
+impl BoundDemuxGeneration {
+    pub(crate) fn same_lifetime(self, other: Self) -> bool {
+        self.demux_id == other.demux_id
+            && self.object_id == other.object_id
+            && self.object_generation == other.object_generation
+    }
 }
 
 pub(crate) struct RuntimeQuery<'a> {
@@ -600,34 +617,61 @@ impl<'a> RuntimeQuery<'a> {
         &self,
         frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<DemuxRuntimeId>, HalError> {
-        let ids = self.registry.frontend_bound_demux_ids(frontend_id);
-        for id in &ids {
-            if self.registry.demux_runtime(*id).is_none() {
-                return Err(HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "bound demux runtime is missing during tune replacement",
-                ));
-            }
-        }
-        Ok(ids)
+        self.registry
+            .iter_frontend_bound_demux_ids(frontend_id)
+            .map(|id| {
+                if self.registry.demux_runtime(id).is_none() {
+                    return Err(HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "bound demux runtime is missing during tune replacement",
+                    ));
+                }
+                Ok(id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn iter_bound_demux_runtime_generations(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> impl Iterator<Item = Result<BoundDemuxGeneration, HalError>> + 'a {
+        let registry = self.registry;
+        let object_table = self.object_table;
+        registry
+            .iter_frontend_bound_demux_ids(frontend_id)
+            .map(move |demux_id| {
+                let demux = registry.demux_runtime(demux_id).ok_or_else(|| {
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "bound demux runtime is missing while reading stream generation",
+                    )
+                })?;
+                let object = object_table
+                    .active_entry_for_runtime(
+                        AidlObjectKind::Demux,
+                        maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(demux_id.0)),
+                    )
+                    .ok_or_else(|| {
+                        HalError::invalid_state(
+                            HalInvalidStateKind::InvalidLifecycle,
+                            "bound demux public object is missing while reading stream generation",
+                        )
+                    })?;
+                Ok(BoundDemuxGeneration {
+                    demux_id,
+                    object_id: object.object_id(),
+                    object_generation: object.generation(),
+                    stream_generation: DemuxStreamGeneration(demux.generation()),
+                })
+            })
     }
 
     pub(crate) fn bound_demux_runtime_generations(
         &self,
         frontend_id: FrontendRuntimeId,
-    ) -> Result<Vec<(DemuxRuntimeId, u64)>, HalError> {
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
-        let mut generations = Vec::with_capacity(demux_ids.len());
-        for demux_id in demux_ids {
-            let demux = self.registry.demux_runtime(demux_id).ok_or_else(|| {
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "bound demux runtime is missing while reading tune rollback generation",
-                )
-            })?;
-            generations.push((demux_id, demux.generation()));
-        }
-        Ok(generations)
+    ) -> Result<Vec<BoundDemuxGeneration>, HalError> {
+        self.iter_bound_demux_runtime_generations(frontend_id)
+            .collect()
     }
 
     pub(crate) fn frontend_live_reader_descriptor_for_live_pump(
@@ -641,8 +685,9 @@ impl<'a> RuntimeQuery<'a> {
         }
         if self
             .registry
-            .frontend_bound_demux_ids(frontend_id)
-            .is_empty()
+            .iter_frontend_bound_demux_ids(frontend_id)
+            .next()
+            .is_none()
         {
             return Ok(None);
         }

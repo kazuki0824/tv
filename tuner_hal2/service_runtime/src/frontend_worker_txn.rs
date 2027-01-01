@@ -2,7 +2,7 @@ use std::io::Write;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use crate::boot::prepare_frontend_demux_live_pump_from_reader;
+use crate::boot::{prepare_frontend_demux_live_pump_from_reader, BoundDemuxGeneration};
 use crate::cleanup_execution::{
     CleanupExecutionDiagnosticSnapshot, CleanupExecutionReport, CleanupExecutionStepOutcome,
     SharedCleanupDiagnostics,
@@ -1772,7 +1772,7 @@ pub(crate) fn frontend_worker_registry_with_diagnostics(
     )
 }
 
-type BoundDemuxGenerationSnapshot = Vec<(crate::registry::DemuxRuntimeId, u64)>;
+type BoundDemuxGenerationSnapshot = Vec<BoundDemuxGeneration>;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PreparedFrontendConsumerSnapshot {
@@ -1836,24 +1836,45 @@ fn current_bound_demux_generation_snapshot(
     guard: &TunerServiceRuntime,
     frontend_id: FrontendRuntimeId,
 ) -> Result<BoundDemuxGenerationSnapshot, HalError> {
-    let mut generations = guard.query().bound_demux_runtime_generations(frontend_id)?;
-    generations.sort();
-    Ok(generations)
+    guard.query().bound_demux_runtime_generations(frontend_id)
 }
 
 fn bound_demux_generations_are_fenced_at_or_after(
-    current: &BoundDemuxGenerationSnapshot,
-    expected: &BoundDemuxGenerationSnapshot,
-) -> bool {
-    expected.iter().all(|(expected_id, expected_generation)| {
-        match current
-            .iter()
-            .find(|(current_id, _)| current_id == expected_id)
-        {
-            Some((_, current_generation)) => current_generation >= expected_generation,
-            None => true,
-        }
-    })
+    guard: &TunerServiceRuntime,
+    frontend_id: FrontendRuntimeId,
+    expected: &[BoundDemuxGeneration],
+) -> Result<bool, HalError> {
+    // 閉じた個体は既に遮断済み。現存する同じ個体の世代だけを照合する。
+    guard
+        .query()
+        .iter_bound_demux_runtime_generations(frontend_id)
+        .try_fold(true, |fenced, current| {
+            let current = current?;
+            let valid = expected
+                .iter()
+                .find(|prior| current.same_lifetime(**prior))
+                .map_or(true, |prior| {
+                    current.stream_generation >= prior.stream_generation
+                });
+            Ok(fenced && valid)
+        })
+}
+
+fn bound_demux_snapshot_matches(
+    guard: &TunerServiceRuntime,
+    frontend_id: FrontendRuntimeId,
+    expected: &[BoundDemuxGeneration],
+) -> Result<bool, HalError> {
+    let mut expected = expected.iter();
+    // BTreeMap順の借用走査で全件検査する。不一致の後も欠落runtimeを見逃さない。
+    let matches = guard
+        .query()
+        .iter_bound_demux_runtime_generations(frontend_id)
+        .try_fold(true, |matches, current| {
+            let same = expected.next() == Some(&current?);
+            Ok::<_, HalError>(matches && same)
+        })?;
+    Ok(matches && expected.next().is_none())
 }
 
 #[derive(Debug)]
@@ -2470,7 +2491,7 @@ fn try_begin_frontend_demux_streaming_start(
         runtime,
         "フロントエンドlive pump開始権限確認中にservice_runtimeのロックが汚染されました",
     )?;
-    if current_bound_demux_generation_snapshot(&guard, frontend_id)? != expected.demux_generations {
+    if !bound_demux_snapshot_matches(&guard, frontend_id, &expected.demux_generations)? {
         return Ok(None);
     }
     guard.try_begin_frontend_demux_start(frontend_id)
@@ -2827,7 +2848,11 @@ fn reconcile_px4_live_pump_consumer(
             runtime,
             "live pump consumer再検証中にservice_runtimeのロックが汚染されました",
         )?;
-        !current_bound_demux_generation_snapshot(&guard, frontend_id)?.is_empty()
+        let present = guard
+            .query()
+            .iter_bound_demux_runtime_generations(frontend_id)
+            .try_fold(false, |_, current| current.map(|_| true))?;
+        present
     };
     if has_consumer {
         return Ok(());
@@ -3106,6 +3131,21 @@ mod prepared_progress_registration_failure_tests {
 }
 
 #[cfg(test)]
+fn open_frontend_worker_demux_for_test(
+    service: &mut TunerServiceRuntime,
+) -> crate::registry::DemuxRegistryEntry {
+    let (_, id) = service
+        .root_open_txn()
+        .open_root_object(crate::RootOpenRequest::Demux)
+        .unwrap();
+    service
+        .registry()
+        .demux(crate::registry::DemuxRuntimeId(id))
+        .unwrap()
+        .clone()
+}
+
+#[cfg(test)]
 mod px4_stop_before_join_tests {
     use super::*;
     #[cfg(feature = "test-px4-session")]
@@ -3244,7 +3284,7 @@ mod px4_stop_before_join_tests {
                         crate::tests::NoopFilterEventDispatcher,
                     ))
                     .unwrap();
-                let demux = service.allocate_demux_runtime().unwrap();
+                let demux = open_frontend_worker_demux_for_test(&mut service);
                 service
                     .set_demux_frontend_data_source(demux.id.0, frontend_id)
                     .unwrap();
@@ -3440,7 +3480,7 @@ mod px4_stop_before_join_tests {
                 .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
                 .map(|(entry, _)| entry)
                 .unwrap();
-            let demux = service.allocate_demux_runtime().unwrap();
+            let demux = open_frontend_worker_demux_for_test(&mut service);
             service
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
@@ -3753,7 +3793,7 @@ mod px4_stop_before_join_tests {
         service
             .install_filter_event_dispatcher(Arc::new(crate::tests::NoopFilterEventDispatcher))
             .unwrap();
-        let demux = service.allocate_demux_runtime().unwrap();
+        let demux = open_frontend_worker_demux_for_test(&mut service);
         service
             .set_demux_frontend_data_source(demux.id.0, frontend_id.0)
             .unwrap();
@@ -5246,14 +5286,14 @@ fn handle_frontend_worker_reaper_deadline(
         )?;
         let query = guard.query();
         let frontend = query.frontend_runtime(target.frontend_id())?;
-        let current_demux_generations =
-            current_bound_demux_generation_snapshot(&guard, target.frontend_id())?;
+        let demux_fenced = bound_demux_generations_are_fenced_at_or_after(
+            &guard,
+            target.frontend_id(),
+            &expected_demux_generations,
+        )?;
         let fenced = frontend.generation() >= fenced_generation
             && frontend.live_reader_descriptor().is_none()
-            && bound_demux_generations_are_fenced_at_or_after(
-                &current_demux_generations,
-                &expected_demux_generations,
-            );
+            && demux_fenced;
         if !fenced {
             guard.mark_service_critical();
             return Err(HalError::internal(
@@ -7723,7 +7763,7 @@ mod scan_contract_tests {
             .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id))
             .map(|(entry, _)| entry)
             .unwrap();
-        let demux = service.allocate_demux_runtime().unwrap();
+        let demux = open_frontend_worker_demux_for_test(&mut service);
         service
             .set_demux_frontend_data_source(demux.id.0, frontend_id)
             .unwrap();
@@ -9660,7 +9700,7 @@ mod scan_contract_tests {
                 )]),
                 ServiceBootOutcome::Ready,
             );
-            let demux = service.allocate_demux_runtime().unwrap();
+            let demux = open_frontend_worker_demux_for_test(&mut service);
             service
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
@@ -9878,7 +9918,7 @@ mod scan_contract_tests {
             );
             // 起動時に能力が再構成されるため、確定後の試験環境に期限を設定する。
             service.set_worker_reaper_deadline_for_test(1_000);
-            let demux = service.allocate_demux_runtime().unwrap();
+            let demux = open_frontend_worker_demux_for_test(&mut service);
             service
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
@@ -10022,7 +10062,7 @@ mod scan_contract_tests {
                 )]),
                 ServiceBootOutcome::Ready,
             );
-            let demux = service.allocate_demux_runtime().unwrap();
+            let demux = open_frontend_worker_demux_for_test(&mut service);
             service
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
@@ -10132,7 +10172,7 @@ mod scan_contract_tests {
                 }]),
                 ServiceBootOutcome::Ready,
             );
-            let demux = service.allocate_demux_runtime().unwrap();
+            let demux = open_frontend_worker_demux_for_test(&mut service);
             service
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
@@ -10287,7 +10327,7 @@ mod scan_contract_tests {
                 }]),
                 ServiceBootOutcome::Ready,
             );
-            let demux = service.allocate_demux_runtime().unwrap();
+            let demux = open_frontend_worker_demux_for_test(&mut service);
             service
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
@@ -10409,7 +10449,7 @@ mod scan_contract_tests {
                 }]),
                 ServiceBootOutcome::Ready,
             );
-            let demux = service.allocate_demux_runtime().unwrap();
+            let demux = open_frontend_worker_demux_for_test(&mut service);
             service
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
@@ -10534,7 +10574,7 @@ mod scan_contract_tests {
                 }]),
                 ServiceBootOutcome::Ready,
             );
-            let demux = service.allocate_demux_runtime().unwrap();
+            let demux = open_frontend_worker_demux_for_test(&mut service);
             demux.id.0
         };
         assert!(current_bound_demux_generation_snapshot(
@@ -10597,8 +10637,11 @@ mod scan_contract_tests {
             )
             .unwrap();
             assert_eq!(updated.len(), 1);
-            assert_eq!(updated[0].0, crate::registry::DemuxRuntimeId(demux_id));
-            assert!(updated[0].1 > prior[0].1);
+            assert_eq!(
+                updated[0].demux_id,
+                crate::registry::DemuxRuntimeId(demux_id)
+            );
+            assert!(updated[0].stream_generation > prior[0].stream_generation);
             assert!(try_begin_frontend_demux_streaming_start(
                 &runtime,
                 FrontendRuntimeId(frontend_id),
@@ -10633,7 +10676,10 @@ mod scan_contract_tests {
         )
         .unwrap();
         assert_eq!(rebound.len(), 1);
-        assert_eq!(rebound[0].0, crate::registry::DemuxRuntimeId(demux_id));
+        assert_eq!(
+            rebound[0].demux_id,
+            crate::registry::DemuxRuntimeId(demux_id)
+        );
         assert!(try_begin_frontend_demux_streaming_start(
             &runtime,
             FrontendRuntimeId(frontend_id),
@@ -10687,7 +10733,7 @@ mod scan_contract_tests {
                 }]),
                 ServiceBootOutcome::Ready,
             );
-            let demux = service.allocate_demux_runtime().unwrap();
+            let demux = open_frontend_worker_demux_for_test(&mut service);
             service
                 .set_demux_frontend_data_source(demux.id.0, frontend_id)
                 .unwrap();
@@ -11300,7 +11346,7 @@ mod scan_contract_tests {
             old_request.frequency = 1_087_840_000;
             let old_generation =
                 crate::tests::commit_tune_for_test(&mut service, frontend_id.0, old_request);
-            let demux = service.allocate_demux_runtime().unwrap().id;
+            let demux = open_frontend_worker_demux_for_test(&mut service).id;
             service
                 .set_demux_frontend_data_source(demux.0, frontend_id.0)
                 .unwrap();
@@ -11317,7 +11363,7 @@ mod scan_contract_tests {
                 )
                 .unwrap();
             if unfenced {
-                let other = service.allocate_demux_runtime().unwrap().id;
+                let other = open_frontend_worker_demux_for_test(&mut service).id;
                 service
                     .set_demux_frontend_data_source(other.0, frontend_id.0)
                     .unwrap();
@@ -11709,7 +11755,7 @@ mod scan_contract_tests {
                     )
                 }
             };
-            let demux = service.allocate_demux_runtime().unwrap().id;
+            let demux = open_frontend_worker_demux_for_test(&mut service).id;
             service
                 .set_demux_frontend_data_source(demux.0, frontend_id.0)
                 .unwrap();
@@ -11726,7 +11772,7 @@ mod scan_contract_tests {
                 )
                 .unwrap();
             if unfenced {
-                let other = service.allocate_demux_runtime().unwrap().id;
+                let other = open_frontend_worker_demux_for_test(&mut service).id;
                 service
                     .set_demux_frontend_data_source(other.0, frontend_id.0)
                     .unwrap();
@@ -11963,7 +12009,7 @@ mod scan_contract_tests {
                             }
                         };
                         let entries = [0, 1].map(|_| {
-                            let demux = service.allocate_demux_runtime().unwrap().id;
+                            let demux = open_frontend_worker_demux_for_test(&mut service).id;
                             service
                                 .set_demux_frontend_data_source(demux.0, frontend_id.0)
                                 .unwrap();
@@ -12142,6 +12188,323 @@ mod scan_contract_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn reaper_deadline_compares_demux_stream_generation_only_within_lifetime() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use crate::tests::start_frontend_worker_fixture;
+
+        // 4種の置換×2順序×3個体条件と、単独停止2種×3個体条件。
+        for old_kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for replacement in [
+                Some(FrontendWorkerKind::Tune),
+                Some(FrontendWorkerKind::Scan),
+                None,
+            ] {
+                for stop_before_deadline in [true, false] {
+                    if replacement.is_none() && !stop_before_deadline {
+                        continue;
+                    }
+                    for reopen in [Some(true), Some(false), None] {
+                        let frontend_id = FrontendRuntimeId(1);
+                        let lnb_id = LnbRuntimeId(10001);
+                        let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+                        service.set_worker_reaper_deadline_for_test(120);
+                        let object = open_frontend_with_fixed_15v_for_test(
+                            &mut service,
+                            frontend_id,
+                            lnb_id,
+                            Some(lnb_id),
+                        );
+                        let object_id = object.object_id();
+                        let object_generation = object.generation();
+                        let mut request = fixed_power_isdbs_request(None);
+                        let old_generation = match old_kind {
+                            FrontendWorkerKind::Tune => crate::tests::commit_tune_for_test(
+                                &mut service,
+                                frontend_id.0,
+                                request.clone(),
+                            ),
+                            FrontendWorkerKind::Scan => {
+                                crate::tests::commit_single_candidate_auto_scan_for_test(
+                                    &mut service,
+                                    frontend_id.0,
+                                    &request,
+                                )
+                            }
+                        };
+                        let (old_demux, old_id) = service
+                            .root_open_txn()
+                            .open_root_object(crate::RootOpenRequest::Demux)
+                            .unwrap();
+                        service
+                            .set_demux_frontend_data_source(old_id, frontend_id.0)
+                            .unwrap();
+                        // 新しい個体と同じ初期世代ではなく、比較誤りが露呈する世代まで進める。
+                        let ids = service
+                            .query()
+                            .bound_demux_ids_for_replacement(frontend_id)
+                            .unwrap();
+                        service
+                            .reset_bound_demuxes_for_frontend_tune_start(&ids)
+                            .unwrap();
+                        let (started_tx, started_rx) = mpsc::channel();
+                        let (release_tx, release_rx) = mpsc::channel();
+                        start_frontend_worker_fixture(
+                            &mut service,
+                            frontend_id.0,
+                            old_kind,
+                            old_generation,
+                            move |_| {
+                                started_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                        let runtime = Arc::new(Mutex::new(service));
+                        let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
+                        let (done_tx, done_rx) = mpsc::channel();
+                        let begin = replacement.map(|replacement| {
+                            let runtime = runtime.clone();
+                            request.frequency = 1_087_840_000;
+                            std::thread::spawn(move || {
+                                let result = match replacement {
+                                    FrontendWorkerKind::Tune => begin_frontend_tune(
+                                        &runtime,
+                                        object_id,
+                                        object_generation,
+                                        request,
+                                        Arc::new(|_, _, _| Ok(())),
+                                    ),
+                                    FrontendWorkerKind::Scan => begin_auto_scan_for_test(
+                                        &runtime,
+                                        object_id,
+                                        object_generation,
+                                        request,
+                                        Arc::new(|_, _, _| Ok(())),
+                                    ),
+                                };
+                                done_tx.send(result).unwrap();
+                            })
+                        });
+                        if let Some(replacement) = replacement {
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            loop {
+                                let _guard = runtime.lock().unwrap();
+                                if reaper.pending_state(frontend_id, replacement).unwrap()
+                                    == FrontendWorkerReaperPendingState::Replacement(
+                                        replacement,
+                                        old_generation + 1,
+                                    )
+                                {
+                                    break;
+                                }
+                                assert!(Instant::now() < deadline);
+                                std::thread::yield_now();
+                            }
+                        }
+                        let stop_kind = replacement.unwrap_or(old_kind);
+                        if stop_before_deadline {
+                            stop_operation_for_test(
+                                &runtime,
+                                object_id,
+                                object_generation,
+                                stop_kind,
+                            )
+                            .unwrap();
+                        }
+                        {
+                            let mut service = runtime.lock().unwrap();
+                            if let Some(same_id) = reopen {
+                                crate::object_close_txn::close_empty_demux_for_frontend_test(
+                                    &mut service,
+                                    &old_demux,
+                                );
+                                let id = if same_id {
+                                    old_id
+                                } else {
+                                    service
+                                        .capability_snapshot()
+                                        .public_demux_ids()
+                                        .unwrap()
+                                        .into_iter()
+                                        .find(|id| *id != old_id)
+                                        .unwrap()
+                                };
+                                let (new_demux, new_id) = service
+                                    .root_open_txn()
+                                    .open_root_object(crate::RootOpenRequest::DemuxById(id))
+                                    .unwrap();
+                                assert_ne!(old_demux.object_id(), new_demux.object_id());
+                                assert_eq!(new_id, id);
+                                service
+                                    .set_demux_frontend_data_source(new_id, frontend_id.0)
+                                    .unwrap();
+                            }
+                        }
+                        if replacement.is_some() {
+                            assert!(done_rx
+                                .recv_timeout(Duration::from_secs(2))
+                                .unwrap()
+                                .is_err());
+                        }
+                        if !stop_before_deadline {
+                            stop_operation_for_test(
+                                &runtime,
+                                object_id,
+                                object_generation,
+                                stop_kind,
+                            )
+                            .unwrap();
+                        }
+                        // callerのtimeoutとは別に、監督側の期限処理を確認してから物理workerを解放する。
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        loop {
+                            let guard = runtime.lock().unwrap();
+                            let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
+                            if diagnostics.records().iter().any(|record| {
+                                record.kind()
+                                    == FrontendWorkerCleanupDiagnosticKind::WorkerReaperDeadline
+                            }) {
+                                assert!(!guard.failure_state().snapshot().service_critical,
+                                    "{old_kind:?} → {replacement:?}, stop first: {stop_before_deadline}, reopen={reopen:?}");
+                                break;
+                            }
+                            assert!(Instant::now() < deadline);
+                            drop(guard);
+                            std::thread::yield_now();
+                        }
+                        release_tx.send(()).unwrap();
+                        if let Some(begin) = begin {
+                            begin.join().unwrap();
+                        }
+                        reaper
+                            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                            .unwrap();
+                        let guard = runtime.lock().unwrap();
+                        assert!(!guard.failure_state().snapshot().service_critical);
+                        assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn px4_start_rejects_reopened_same_id_and_generation_and_missing_later_runtime() {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+        let frontend_id = FrontendRuntimeId(1_000_015);
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        open_stop_kind_test_frontend(&runtime, frontend_id.0, &dvb_adapter);
+        let (old, expected, new_snapshot) = {
+            let mut service = runtime.lock().unwrap();
+            // helperで開いた個体とは別に、明示IDで開いた個体を比較対象にする。
+            let (old, id) = service
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .unwrap();
+            service
+                .set_demux_frontend_data_source(id, frontend_id.0)
+                .unwrap();
+            let expected = current_bound_demux_generation_snapshot(&service, frontend_id).unwrap();
+            crate::object_close_txn::close_empty_demux_for_frontend_test(&mut service, &old);
+            let (new, _) = service
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::DemuxById(id))
+                .unwrap();
+            service
+                .set_demux_frontend_data_source(id, frontend_id.0)
+                .unwrap();
+            let new_snapshot =
+                current_bound_demux_generation_snapshot(&service, frontend_id).unwrap();
+            assert_ne!(old.object_id(), new.object_id());
+            assert_eq!(
+                expected.last().unwrap().stream_generation,
+                new_snapshot.last().unwrap().stream_generation
+            );
+            assert_eq!(
+                expected.last().unwrap().demux_id,
+                new_snapshot.last().unwrap().demux_id
+            );
+            (old, expected, new_snapshot)
+        };
+        assert!(
+            try_begin_frontend_demux_streaming_start(
+                &runtime,
+                frontend_id,
+                &PreparedFrontendConsumerSnapshot {
+                    demux_generations: expected.clone()
+                },
+            )
+            .unwrap()
+            .is_none(),
+            "{old:?}"
+        );
+        try_begin_frontend_demux_streaming_start(
+            &runtime,
+            frontend_id,
+            &PreparedFrontendConsumerSnapshot {
+                demux_generations: new_snapshot.clone(),
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .release();
+        let mut service = runtime.lock().unwrap();
+        let rollback = service
+            .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
+            .unwrap();
+        let ids = service
+            .query()
+            .bound_demux_ids_for_replacement(frontend_id)
+            .unwrap();
+        service
+            .reset_bound_demuxes_for_frontend_tune_start(&ids)
+            .unwrap();
+        let unfenced = current_bound_demux_generation_snapshot(&service, frontend_id).unwrap();
+        for (id, token) in rollback {
+            service
+                .registry_mut_for_test()
+                .demux_runtime_mut(id)
+                .unwrap()
+                .restore_from_rollback_request(
+                    maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackRestoreRequest::new(token),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            current_bound_demux_generation_snapshot(&service, frontend_id).unwrap(),
+            new_snapshot
+        );
+        assert!(
+            !bound_demux_generations_are_fenced_at_or_after(&service, frontend_id, &unfenced)
+                .unwrap()
+        );
+        // 意図的な関係破損。先行要素の不一致があっても後続の欠落runtimeを型付きで検出する。
+        let registry = service.registry_mut_for_test();
+        let missing_id = crate::registry::DemuxRuntimeId(i32::MAX);
+        let prepared = registry
+            .prepare_demux_frontend_binding_change(missing_id, Some(frontend_id))
+            .unwrap();
+        registry
+            .commit_prepared_demux_frontend_binding_change(prepared)
+            .unwrap();
+        assert!(matches!(
+            bound_demux_snapshot_matches(&service, frontend_id, &expected),
+            Err(HalError::InvalidState { .. })
+        ));
+        assert!(matches!(
+            bound_demux_generations_are_fenced_at_or_after(&service, frontend_id, &unfenced),
+            Err(HalError::InvalidState { .. })
+        ));
+        assert!(matches!(
+            service.query().bound_demux_ids_for_replacement(frontend_id),
+            Err(HalError::InvalidState { .. })
+        ));
     }
 
     #[test]

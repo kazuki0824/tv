@@ -72,7 +72,7 @@ impl TunerServiceRuntime {
         let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
         for demux_id in demux_ids {
             super::demux_filter_dvr_ops::DemuxFrontendSourceTxn::unbind(
-                demux_id.0,
+                demux_id,
                 frontend_id,
                 reason,
             )

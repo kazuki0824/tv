@@ -2203,6 +2203,32 @@ fn finish_simulated_close(
 }
 
 #[cfg(test)]
+pub(crate) fn close_empty_demux_for_frontend_test(
+    runtime: &mut TunerServiceRuntime,
+    entry: &RuntimeObjectEntry,
+) {
+    let attempt = close_object_use_case(
+        runtime,
+        entry.object_id(),
+        entry.generation(),
+        AidlObjectKind::Demux,
+        AidlMethodCall::DemuxClose,
+    )
+    .unwrap()
+    .begin_cleanup_attempt(runtime)
+    .unwrap();
+    assert!(attempt.artifact_cleanup_commands.is_empty());
+    assert!(attempt.domain_cleanup_command.is_none());
+    unregister_public_runtime_entries(
+        runtime,
+        &attempt.cascade_entries,
+        ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister,
+    )
+    .unwrap();
+    finish_simulated_close(runtime, attempt.completion, Ok(())).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
