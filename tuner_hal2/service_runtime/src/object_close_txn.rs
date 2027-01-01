@@ -5773,6 +5773,7 @@ mod frontend_root_reopen_tests {
                 FrontendRuntimeId(2),
                 0,
             )
+            .into_result()
             .unwrap();
             let mut guard = runtime.lock().unwrap();
             assert_eq!(
@@ -5861,7 +5862,7 @@ mod frontend_root_reopen_tests {
             if prior_public_with_fixed && !owner_loss {
                 crate::frontend_ops::FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                     &runtime, crate::registry::FrontendRuntimeId(1), 0,
-                ).unwrap();
+                ).into_result().unwrap();
             }
             for _ in 0..2 {
                 let (completion, outcome) =
@@ -7219,6 +7220,7 @@ mod frontend_root_reopen_tests {
                     FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                         &runtime, frontend, 0,
                     )
+                    .into_result()
                     .unwrap();
                     {
                         let guard = runtime.lock().unwrap();
@@ -7809,6 +7811,184 @@ mod frontend_root_reopen_tests {
     }
 
     #[test]
+    fn frontend_close_records_only_actual_fixed_power_release_after_reservation_settlement() {
+        use crate::frontend_worker_txn::{
+            FrontendWorkerCleanupDiagnosticKind, FrontendWorkerCleanupStepOutcome,
+        };
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
+        use crate::{FrontendTuneScanTxn, FrontendWorkerTerminationUseCase};
+        use maleicacid_tuner_hal2_common::{
+            FrontendIsdbtPartialReceptionRequirement, FrontendSystem, FrontendTuneRequest,
+        };
+        use maleicacid_tuner_hal2_device::{FrontendWorkerCancelReason, FrontendWorkerKind};
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbElectricalState, LnbVoltage};
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        for kind in [
+            None,
+            Some(FrontendWorkerKind::Tune),
+            Some(FrontendWorkerKind::Scan),
+        ] {
+            for public_voltage in [false, true] {
+                let frontend_id = FrontendRuntimeId(1);
+                let lnb_id = LnbRuntimeId(10001);
+                let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+                let object = service
+                    .root_open_txn()
+                    .open_root_object(crate::RootOpenRequest::FrontendById(frontend_id.0))
+                    .map(|(entry, _)| entry)
+                    .unwrap();
+                let registry = service.registry_mut_for_test();
+                assert!(registry
+                    .retain_frontend_fixed_power_lease(frontend_id, lnb_id)
+                    .unwrap()
+                    .is_new());
+                let electrical = LnbElectricalState {
+                    voltage: LnbVoltage::Voltage15V,
+                    ..LnbElectricalState::safe()
+                };
+                let prepared = if public_voltage {
+                    registry.prepare_public_lnb_voltage_apply(lnb_id, electrical)
+                } else {
+                    registry.prepare_lnb_state_apply(lnb_id, electrical)
+                }
+                .unwrap();
+                registry
+                    .finish_lnb_state_apply(lnb_id, prepared, LnbBackendApplyOutcome::Applied)
+                    .unwrap();
+                if let Some(kind) = kind {
+                    let request = FrontendTuneRequest {
+                        system: FrontendSystem::IsdbS,
+                        frequency: 1_049_480_000,
+                        end_frequency: None,
+                        stream_id: None,
+                        stream_id_kind: None,
+                        bandwidth_hz: None,
+                        symbol_rate: Some(28_860_000),
+                        isdbt_layer_settings: Vec::new(),
+                        partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                    };
+                    let generation = if kind == FrontendWorkerKind::Tune {
+                        crate::tests::commit_tune_for_test(&mut service, frontend_id.0, request)
+                    } else {
+                        crate::tests::commit_single_candidate_auto_scan_for_test(
+                            &mut service,
+                            frontend_id.0,
+                            &request,
+                        )
+                    };
+                    crate::tests::start_frontend_worker_fixture(
+                        &mut service,
+                        frontend_id.0,
+                        kind,
+                        generation,
+                        move |ctx| {
+                            let deadline = Instant::now() + Duration::from_secs(2);
+                            while !ctx.cancel_pending() {
+                                assert!(Instant::now() < deadline);
+                                std::thread::yield_now();
+                            }
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                }
+                let runtime = Arc::new(Mutex::new(service));
+                let held = FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+                    &runtime,
+                    object.object_id(),
+                    object.generation(),
+                    None,
+                )
+                .unwrap();
+                assert!(runtime
+                    .lock()
+                    .unwrap()
+                    .registry()
+                    .fixed_power_begin_pending(frontend_id));
+                let mut attempt = {
+                    let mut guard = runtime.lock().unwrap();
+                    close_object_use_case(
+                        &mut guard,
+                        object.object_id(),
+                        object.generation(),
+                        AidlObjectKind::Frontend,
+                        AidlMethodCall::FrontendClose,
+                    )
+                    .unwrap()
+                    .begin_cleanup_attempt(&mut guard)
+                    .unwrap()
+                };
+                let report = FrontendWorkerTerminationUseCase::cleanup_after_close_begin(
+                    Arc::clone(&runtime),
+                    attempt.domain_cleanup_command.take().unwrap(),
+                    FrontendWorkerCancelReason::FrontendClosing,
+                )
+                .unwrap();
+                let releases = |guard: &TunerServiceRuntime| {
+                    guard
+                        .frontend_worker_cleanup_diagnostics()
+                        .unwrap()
+                        .records()
+                        .iter()
+                        .flat_map(|r| r.report().outcomes())
+                        .filter_map(|step| match step {
+                            FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
+                                operation_generation,
+                                result,
+                                ..
+                            } => Some((*operation_generation, result.is_ok())),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                };
+                let generation = {
+                    let guard = runtime.lock().unwrap();
+                    let generation = guard
+                        .query()
+                        .frontend_runtime_generation(frontend_id)
+                        .unwrap();
+                    let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
+                    let close = diagnostics
+                        .records()
+                        .iter()
+                        .find(|r| r.kind() == FrontendWorkerCleanupDiagnosticKind::FrontendClose)
+                        .unwrap();
+                    assert_eq!(close.public_error(), report.cleanup_result.as_ref().err());
+                    assert!(releases(&guard).is_empty());
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend_id),
+                        Some(lnb_id)
+                    );
+                    generation
+                };
+                assert!(report.cleanup_result.is_err());
+                let primary = HalError::Unsupported("injected other begin failure");
+                let failure = FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                    held,
+                    Err(primary.clone()),
+                    None,
+                )
+                .unwrap_err();
+                assert_eq!(failure.primary_error(), &primary);
+                assert_eq!(failure.cleanup_error().is_some(), !public_voltage);
+                let mut guard = runtime.lock().unwrap();
+                assert_eq!(releases(&guard), vec![(generation, public_voltage)]);
+                assert_eq!(
+                    guard.registry().frontend_fixed_power_lnb(frontend_id),
+                    (!public_voltage).then_some(lnb_id)
+                );
+                let finish = report.cleanup_result.map_err(|error| {
+                    ObjectCloseCleanupFailure::new(CleanupStep::ReleaseBackend, error)
+                });
+                assert!(finish_simulated_close(&mut guard, attempt.completion, finish).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn safe_recovered_drop_does_not_block_other_lnb_voltage() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
         use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
@@ -7840,6 +8020,7 @@ mod frontend_root_reopen_tests {
                     FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(
                         &runtime, frontend
                     )
+                    .into_result()
                     .is_err()
                 );
                 let mut guard = runtime.lock().unwrap();
@@ -7949,6 +8130,7 @@ mod frontend_root_reopen_tests {
                         &runtime,
                         frontend_id,
                     )
+                    .into_result()
                 };
                 if !drop_first {
                     assert!(matches!(release(), Err(HalError::Internal { .. })));

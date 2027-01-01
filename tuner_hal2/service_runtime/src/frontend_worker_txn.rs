@@ -973,9 +973,11 @@ fn frontend_replacement_failure_job(
                 generation,
                 &outcomes,
                 terminal_acceptance,
-                release_result.and_then(|result| match result {
-                    Ok(false) => None,
-                    result => Some((cleanup_generation, result.map(|_| ()))),
+                release_result.and_then(|result| {
+                    result
+                        .diagnostic_result()
+                        .cloned()
+                        .map(|outcome| (cleanup_generation, outcome))
                 }),
                 public_error,
             ) {
@@ -6674,14 +6676,14 @@ fn record_frontend_stop_reaper_completion(
             target.frontend_id(),
             generation,
         );
-        if !matches!(release, Ok(false)) {
+        if let Some(outcome) = release.diagnostic_result() {
             report.push(FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
                 target,
                 operation_generation: generation,
-                result: release.clone().map(|_| ()),
+                result: outcome.clone(),
             });
         }
-        release.map(|_| ())
+        release.into_result()
     });
     record_frontend_cleanup_diagnostic_preserving_result(
         &sink,
@@ -7576,14 +7578,14 @@ fn close_frontend_workers_and_live_data_with_sink(
             &runtime,
             frontend_id,
         );
-        if !matches!(release, Ok(false)) {
+        if let Some(outcome) = release.diagnostic_result() {
             report.push(FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
                 target,
                 operation_generation: generation,
-                result: release.clone().map(|_| ()),
+                result: outcome.clone(),
             });
         }
-        release.map(|_| ())
+        release.into_result()
     } else {
         // STOP/join失敗時には給電FDを閉じない。既存のworker cleanup義務と共にleaseを保持する。
         Ok(())
@@ -15273,6 +15275,7 @@ mod scan_contract_tests {
                     FrontendRuntimeId(1),
                     generation,
                 )
+                .into_result()
                 .unwrap();
                 let mut guard = runtime.lock().unwrap();
                 assert_eq!(

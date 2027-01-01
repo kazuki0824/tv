@@ -1697,6 +1697,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .unwrap();
         let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
         FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 0)
+            .into_result()
             .unwrap();
         {
             let mut guard = runtime.lock().unwrap();
@@ -1717,6 +1718,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             );
         }
         FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 0)
+            .into_result()
             .unwrap();
         assert_eq!(
             runtime
@@ -1727,6 +1729,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             Some(lnb_id)
         );
         FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 1)
+            .into_result()
             .unwrap();
         assert_eq!(
             runtime
@@ -1759,6 +1762,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .unwrap();
         let runtime = std::sync::Arc::new(std::sync::Mutex::new(runtime));
         FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 0)
+            .into_result()
             .unwrap();
         {
             let mut guard = runtime.lock().unwrap();
@@ -1782,6 +1786,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             );
         }
         FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend_id, 0)
+            .into_result()
             .unwrap();
         assert_eq!(
             runtime
@@ -1814,6 +1819,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 &runtime,
                 frontend_id
             )
+            .into_result()
             .is_err()
         );
         {
@@ -1831,6 +1837,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             );
         }
         FrontendTuneScanTxn::release_frontend_fixed_power_after_operation(&runtime, frontend_id)
+            .into_result()
             .unwrap();
         assert_eq!(
             runtime
@@ -1884,6 +1891,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 &runtime,
                 frontend_id
             )
+            .into_result()
             .is_err()
         );
         assert_eq!(
@@ -1925,6 +1933,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     &runtime,
                     frontend_id
                 )
+                .into_result()
                 .is_err()
             );
             let guard = runtime.lock().unwrap();
@@ -2044,6 +2053,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         frontend_id,
                         0,
                     )
+                    .into_result()
                     .unwrap();
                 }
                 for _ in 0..2 {
@@ -2258,6 +2268,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 frontend_id,
                 0,
             )
+            .into_result()
             .unwrap();
             let mut guard = runtime.lock().unwrap();
             assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
@@ -2392,6 +2403,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     frontend_id,
                     0
                 )
+                .into_result()
                 .is_err()
             );
             assert_eq!(
@@ -3408,7 +3420,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                                 &check_runtime,
                                 frontend,
                                 0,
-                            ),
+                            )
+                            .into_result(),
                             Err(HalError::CleanupFailed { .. })
                         ));
                         assert_eq!(
@@ -3489,7 +3502,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         )
                     };
                     let runtime = Arc::new(Mutex::new(service));
-                    let release = || {
+                    let release = |generation| {
                         if direct {
                             // 呼出元の判断を経ず、正規準備票と同じ物理gateだけを通す。
                             let authority = runtime
@@ -3514,13 +3527,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             })
                         } else {
                             FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
-                                &runtime, frontend, 0,
+                                &runtime, frontend, generation,
                             )
-                            .map(|_| ())
+                            .into_result()
                         }
                     };
                     let diagnostics_before = runtime.lock().unwrap().diagnostics().len();
-                    let result = release();
+                    let result = release(0);
                     if active_frontend != 3 {
                         assert!(matches!(result, Err(HalError::CleanupFailed { .. })));
                         let guard = runtime.lock().unwrap();
@@ -3539,8 +3552,18 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         );
                         drop(guard);
                         drop(retained);
+                        // 同世代の遅延回収は繰り返さず、明示的な次の停止世代でOFFを回復する。
+                        if !direct {
+                            assert!(release(0).is_ok());
+                            runtime
+                                .lock()
+                                .unwrap()
+                                .frontend_txn()
+                                .fence_frontend_worker_replacement_generation(frontend, 1)
+                                .unwrap();
+                        }
                         // 全workerの参照解放後だけ物理OFFへ進む。/dev/nullのioctlは結果不明となる。
-                        assert!(release().is_err());
+                        assert!(release(1).is_err());
                     } else {
                         assert!(result.is_err());
                         drop(retained);
@@ -3656,6 +3679,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         let runtime = Arc::new(Mutex::new(service));
         // Aの公開需要が残るのでBの固定給電はreaderを残して論理解放できる。
         FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(&runtime, frontend, 0)
+            .into_result()
             .unwrap();
         assert!(runtime
             .lock()
@@ -3851,6 +3875,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         fixed_frontend,
                         0
                     )
+                    .into_result()
                     .is_err()
                 );
                 if !assignment_first {
@@ -3963,6 +3988,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     last_frontend,
                     0,
                 )
+                .into_result()
                 .unwrap();
                 let service = runtime.lock().unwrap();
                 let registry = service.registry();
