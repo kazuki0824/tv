@@ -870,6 +870,73 @@ mod tests {
     }
 
     #[test]
+    fn public_unadvertised_stream_id_query_omits_status_and_preserves_readiness_order() {
+        use ObjectFrontendStatusReadinessValue::{Unstable, Unsupported};
+        use ObjectFrontendStatusType::{DemodLock, StreamIdList};
+        for (id, backend, system, path, lnb_profile) in [
+            (
+                1_020_002,
+                FrontendBackendKind::Px4CharDevice,
+                FrontendSystem::IsdbT,
+                "/dev/pxmlt5video1",
+                None,
+            ),
+            (
+                2_000_002,
+                FrontendBackendKind::LinuxDvb,
+                FrontendSystem::IsdbT,
+                "/dev/dvb/adapter0/frontend0",
+                None,
+            ),
+            (
+                2_000_001,
+                FrontendBackendKind::LinuxDvb,
+                FrontendSystem::IsdbS,
+                "/dev/dvb/adapter0/frontend1",
+                Some(LnbRegistryProfile::NoPower),
+            ),
+        ] {
+            let mut service = TunerServiceRuntime::new();
+            service.boot_from_probe_results([crate::tests::available(
+                id,
+                backend,
+                system,
+                path,
+                lnb_profile,
+            )]);
+            let (object, _) = service
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::FrontendById(id))
+                .unwrap();
+            let runtime = Arc::new(Mutex::new(service));
+            let query = |request| {
+                ObjectMethodUseCase::execute_query_after_live(
+                    &runtime,
+                    object.object_id(),
+                    object.generation(),
+                    AidlObjectKind::Frontend,
+                    request,
+                )
+                .unwrap()
+            };
+            let status_types = vec![StreamIdList, DemodLock, StreamIdList];
+            assert!(matches!(
+                query(ObjectQueryRequest::FrontendGetStatus { status_types: status_types.clone() }),
+                ObjectQueryResponse::FrontendStatus(values)
+                    if values == vec![ObjectFrontendStatusValue::DemodLocked(false)]
+            ));
+            assert!(
+                matches!(
+                    query(ObjectQueryRequest::FrontendGetFrontendStatusReadiness { status_types }),
+                    ObjectQueryResponse::FrontendStatusReadiness(values)
+                        if values == vec![Unsupported, Unstable, Unsupported]
+                ),
+                "backend={backend:?}, system={system:?}"
+            );
+        }
+    }
+
+    #[test]
     fn public_stream_id_query_borrows_current_list_and_preserves_response_order() {
         use crate::frontend_ops::{
             FrontendOperationEvent, FrontendOperationEventAcceptance, FrontendTuneScanTxn,
@@ -877,6 +944,7 @@ mod tests {
         use maleicacid_tuner_hal2_common::{
             FrontendIsdbtPartialReceptionRequirement, FrontendRuntimeId, FrontendTuneRequest,
         };
+        use maleicacid_tuner_hal2_device::FrontendWorkerCancelReason;
         use ObjectFrontendStatusReadinessValue::{Stable, Unavailable, Unstable};
         use ObjectFrontendStatusType::{DemodLock, StreamIdList};
         for scan in [false, true] {
@@ -913,11 +981,6 @@ mod tests {
                     crate::tests::commit_tune_for_test(service, id.0, request.clone())
                 }
             };
-            let old_generation = start(&mut service);
-            service
-                .frontend_txn()
-                .record_frontend_signal_state(id, old_generation, FrontendSignalState::Locked)
-                .unwrap();
             let runtime = Arc::new(Mutex::new(service));
             let accept_stream_ids = |operation_generation, stream_ids| {
                 FrontendTuneScanTxn::accept_operation_event(
@@ -944,6 +1007,26 @@ mod tests {
                     status_types: vec![StreamIdList],
                 })
             };
+            let assert_unavailable = || {
+                assert!(
+                    matches!(readiness().unwrap(),
+                        ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![Unavailable]
+                    ),
+                    "scan={scan}: 操作外の一覧は未確定状態ではない"
+                );
+                assert!(matches!(
+                    status(vec![StreamIdList, DemodLock, StreamIdList]),
+                    Err(HalError::Unsupported(_))
+                ));
+            };
+            assert_unavailable();
+            let old_generation = start(&mut runtime.lock().unwrap());
+            runtime
+                .lock()
+                .unwrap()
+                .frontend_txn()
+                .record_frontend_signal_state(id, old_generation, FrontendSignalState::Locked)
+                .unwrap();
             assert_eq!(
                 accept_stream_ids(old_generation, vec![0x4444]),
                 FrontendOperationEventAcceptance::Accepted
@@ -1043,6 +1126,44 @@ mod tests {
                     assert_eq!(acceptance, FrontendOperationEventAcceptance::DiscardedStale);
                 }
             }
+            // 実際の公開停止入口から確定一覧を失効させ、取得済みの場合も操作外となることを確認する。
+            ObjectMethodUseCase::execute_shared_after_live(
+                &runtime,
+                object.object_id(),
+                object.generation(),
+                AidlObjectKind::Frontend,
+                || {
+                    Ok::<_, HalError>((
+                        if scan {
+                            AidlMethodCall::FrontendStopScan
+                        } else {
+                            AidlMethodCall::FrontendStopTune
+                        },
+                        (),
+                    ))
+                },
+                |shared, token, ()| {
+                    if scan {
+                        FrontendTuneScanTxn::stop_scan(
+                            shared,
+                            object.object_id(),
+                            object.generation(),
+                            FrontendWorkerCancelReason::StopRequested,
+                            token,
+                        )
+                    } else {
+                        FrontendTuneScanTxn::stop_tune(
+                            shared,
+                            object.object_id(),
+                            object.generation(),
+                            FrontendWorkerCancelReason::StopRequested,
+                            token,
+                        )
+                    }
+                },
+            )
+            .unwrap();
+            assert_unavailable();
         }
     }
 

@@ -2291,26 +2291,6 @@ fn record_frontend_tune_lock_qualification(
     Ok(true)
 }
 
-fn frontend_uses_tmcc_stream_id_list(
-    runtime: &SharedRuntime,
-    frontend_id: FrontendRuntimeId,
-) -> Result<bool, HalError> {
-    let guard = lock_runtime(
-        runtime,
-        "service runtime lock poisoned while checking TMCC stream-id support",
-    )?;
-    let entry = guard.query().frontend_entry(frontend_id).ok_or_else(|| {
-        HalError::internal(
-            HalInternalKind::InvariantViolation,
-            "frontend registry entry is missing while checking TMCC stream-id support",
-        )
-    })?;
-    Ok(
-        entry.backend == FrontendBackendKind::Px4CharDevice
-            && entry.system == FrontendSystem::IsdbS,
-    )
-}
-
 fn observe_stream_id_list_with_retry<Observe, Wait, Cancelled>(
     attempts: usize,
     mut observe: Observe,
@@ -2381,18 +2361,29 @@ fn stream_id_list_observation_needed(
     ctx: &FrontendWorkerContext,
     frontend_id: FrontendRuntimeId,
 ) -> Result<bool, HalError> {
-    if !frontend_uses_tmcc_stream_id_list(runtime, frontend_id)? || ctx.cancel_requested() {
+    if ctx.cancel_requested() {
         return Ok(false);
     }
-    let guard = lock_runtime(
-        runtime,
-        "service runtime lock poisoned while checking committed TMCC stream IDs",
-    )?;
-    Ok(guard
-        .query()
-        .frontend_runtime(frontend_id)?
-        .stream_id_list()
-        .is_none())
+    let needed = {
+        let guard = lock_runtime(
+            runtime,
+            "service runtime lock poisoned while checking TMCC stream-id support",
+        )?;
+        let query = guard.query();
+        let entry = query.frontend_entry(frontend_id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend registry entry is missing while checking TMCC stream-id support",
+            )
+        })?;
+        entry.backend == FrontendBackendKind::Px4CharDevice
+            && entry.system == FrontendSystem::IsdbS
+            && query
+                .frontend_runtime(frontend_id)?
+                .stream_id_list()
+                .is_none()
+    };
+    Ok(needed && !ctx.cancel_requested())
 }
 
 fn observe_and_record_frontend_stream_id_list(
