@@ -511,6 +511,83 @@ mod tests {
     }
 
     #[test]
+    fn root_preparation_and_registration_rollback_failure_still_releases_new_demux() {
+        use crate::registry::{DemuxRuntimeId, FrontendRuntimeId};
+        use maleicacid_tuner_hal2_common::{HalInternalKind, HalInvalidStateKind};
+
+        let mut runtime = shared_power_profile_runtime(LnbRegistryProfile::Px4Device15VOnly);
+        let (other, other_id) = runtime
+            .root_open_txn()
+            .open_root_object(RootOpenRequest::DemuxById(2))
+            .unwrap();
+        assert_eq!(other_id, 2);
+        runtime.set_demux_frontend_data_source(other_id, 1).unwrap();
+        let other_demux_id = DemuxRuntimeId(other_id);
+        let other_demux = runtime.registry().demux_runtime(other_demux_id).unwrap();
+        let (other_generation, other_state) = (other_demux.generation(), other_demux.state());
+
+        let prepared = runtime
+            .root_open_txn()
+            .prepare_request(RootOpenRequest::Demux)
+            .unwrap();
+        assert_eq!(prepared.lifecycle, RuntimeObjectLifecycle::Prepared);
+        assert_eq!(prepared.public_runtime_id().0, 1);
+        assert_resource(&runtime, &prepared, true);
+        // 登録取消のみ先行させ、確保したDemux runtimeはそのまま残す。
+        let cancelled = runtime
+            .object_table_mut()
+            .cancel_prepared(prepared.object_id(), prepared.generation())
+            .unwrap();
+        assert_eq!(cancelled, prepared);
+        assert_resource(&runtime, &prepared, true);
+        let result = runtime
+            .root_open_txn()
+            .finish_prepared_root(prepared.clone(), AidlObjectKind::Lnb);
+        assert_eq!(
+            result,
+            Err(HalError::ComposedFailure {
+                context: "root object preparation failure",
+                primary: Box::new(HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "object kind mismatch",
+                )),
+                cleanup: Box::new(HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "AIDL object is closed or missing",
+                )),
+            })
+        );
+        assert!(runtime.object_table().entry(prepared.object_id()).is_none());
+        assert_resource(&runtime, &prepared, false);
+        assert!(runtime
+            .registry()
+            .demux_runtime(DemuxRuntimeId(1))
+            .is_none());
+        assert_eq!(
+            runtime.object_table().entry(other.object_id()),
+            Some(&other)
+        );
+        assert_resource(&runtime, &other, true);
+        let other_demux = runtime.registry().demux_runtime(other_demux_id).unwrap();
+        assert_eq!(other_demux.generation(), other_generation);
+        assert_eq!(other_demux.state(), other_state);
+        assert_eq!(
+            runtime.registry().frontend_bound_to_demux(other_demux_id),
+            Some(FrontendRuntimeId(1))
+        );
+
+        // 失敗したopenの使用枠は復帰し、次のopenが同じ公開IDを使える。
+        let (live, id) = runtime
+            .root_open_txn()
+            .open_root_object(RootOpenRequest::Demux)
+            .unwrap();
+        assert_eq!(id, 1);
+        assert_eq!(live.lifecycle, RuntimeObjectLifecycle::Live);
+        assert_ne!(live.object_id(), prepared.object_id());
+        assert_resource(&runtime, &live, true);
+    }
+
+    #[test]
     fn root_preparation_failure_cancels_only_the_open_from_the_issuing_runtime() {
         for profile in PROFILES {
             for request in REQUESTS {
