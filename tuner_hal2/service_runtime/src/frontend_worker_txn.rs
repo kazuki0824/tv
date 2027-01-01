@@ -911,7 +911,6 @@ fn frontend_replacement_failure_job(
     transferred_at: Instant,
     public_error: HalError,
 ) -> FrontendWorkerReaperJob {
-    let completion_public_error = public_error.clone();
     let deadline_diagnostic_sink = cleanup_diagnostic_sink.clone();
     FrontendWorkerReaperJob {
         caller: None,
@@ -958,7 +957,7 @@ fn frontend_replacement_failure_job(
                 generation,
                 &outcomes,
                 terminal_acceptance,
-                completion_public_error.clone(),
+                public_error,
             ) {
                 // 診断ストアが保持する失敗counterとは独立に、errorも観測可能に残す。
                 let _diagnostic_result = writeln!(
@@ -5455,7 +5454,7 @@ fn finish_committed_tune_replacement(
         accept_frontend_worker_terminal_outcomes(runtime, &mut outcomes);
     let frontend_id = transition.frontend_id;
     let generation = transition.generation;
-    let completion_diagnostic_sink = transition.cleanup_diagnostic_sink.clone();
+    let completion_diagnostic_sink = transition.cleanup_diagnostic_sink;
     let target = FrontendWorkerCleanupTarget::object(
         frontend_id,
         transition.object_id,
@@ -6004,11 +6003,10 @@ pub(crate) fn start_frontend_backend_tune_worker(
     )?;
     let entry = guard.validate_frontend_request_for_id(frontend_id, &request)?;
     FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, entry)?;
-    if guard
+    if let Some(generation) = guard
         .frontend_txn()
-        .is_stable_locked_tune_reentry(frontend_id, &request)?
+        .stable_locked_tune_reentry_generation(frontend_id, &request)?
     {
-        let generation = guard.query().frontend_runtime_generation(frontend_id)?;
         drop(guard);
         deliver_committed_tune_notification(
             &runtime,
@@ -6041,18 +6039,6 @@ pub(crate) fn start_frontend_backend_tune_worker(
     let generation = prepared.generation;
     drop(guard);
 
-    let transition = |cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics| {
-        CommittedTuneReplacement {
-            object_id,
-            object_generation,
-            frontend_id,
-            generation,
-            request,
-            tune_notifier,
-            cleanup_diagnostic_sink,
-        }
-    };
-
     finish_prepared_frontend_replacement(
         &runtime,
         &reaper,
@@ -6062,7 +6048,15 @@ pub(crate) fn start_frontend_backend_tune_worker(
         |cleanup_diagnostic_sink, outcomes, reservation| {
             finish_committed_tune_replacement(
                 &runtime,
-                transition(cleanup_diagnostic_sink),
+                CommittedTuneReplacement {
+                    object_id,
+                    object_generation,
+                    frontend_id,
+                    generation,
+                    request,
+                    tune_notifier,
+                    cleanup_diagnostic_sink,
+                },
                 outcomes,
                 &reaper,
                 reservation,
@@ -6105,7 +6099,7 @@ fn run_frontend_backend_scan_session_worker(
                     Ok(guard) => guard,
                     Err(lock_error) => {
                         let error = finish_frontend_state_restore_lock_failure_report(
-                            cleanup_diagnostic_sink.clone(),
+                            cleanup_diagnostic_sink,
                             primary,
                             lock_error,
                             "frontend scan submission failure marking failed",
@@ -6142,7 +6136,7 @@ fn run_frontend_backend_scan_session_worker(
                     Ok(guard) => guard,
                     Err(lock_error) => {
                         let error = finish_frontend_state_restore_lock_failure_report(
-                            cleanup_diagnostic_sink.clone(),
+                            cleanup_diagnostic_sink,
                             primary,
                             lock_error,
                             "frontend scan backend failure marking failed",
@@ -6311,7 +6305,7 @@ fn finish_committed_scan_replacement(
         accept_frontend_worker_terminal_outcomes(runtime, &mut outcomes);
     let frontend_id = transition.frontend_id;
     let generation = transition.generation;
-    let completion_diagnostic_sink = transition.cleanup_diagnostic_sink.clone();
+    let completion_diagnostic_sink = transition.cleanup_diagnostic_sink;
     let target = FrontendWorkerCleanupTarget::object(
         frontend_id,
         transition.object_id,
@@ -6421,7 +6415,7 @@ fn finish_committed_scan_replacement(
             first_candidate,
         );
         let scan_notifier = transition.scan_notifier;
-        let cleanup_diagnostic_sink = transition.cleanup_diagnostic_sink.clone();
+        let cleanup_diagnostic_sink = completion_diagnostic_sink.clone();
         start_frontend_replacement_worker(
             runtime,
             guard,
@@ -6602,20 +6596,6 @@ fn start_frontend_backend_scan_session_worker_impl(
     let generation = prepared.generation;
     drop(guard);
 
-    let transition = |cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics| {
-        CommittedScanReplacement {
-            object_id,
-            object_generation,
-            frontend_id,
-            generation,
-            scan_request,
-            candidates,
-            locked_continuation: is_locked_continuation,
-            scan_notifier,
-            cleanup_diagnostic_sink,
-        }
-    };
-
     finish_prepared_frontend_replacement(
         &runtime,
         &reaper,
@@ -6625,7 +6605,17 @@ fn start_frontend_backend_scan_session_worker_impl(
         |cleanup_diagnostic_sink, outcomes, reservation| {
             finish_committed_scan_replacement(
                 &runtime,
-                transition(cleanup_diagnostic_sink),
+                CommittedScanReplacement {
+                    object_id,
+                    object_generation,
+                    frontend_id,
+                    generation,
+                    scan_request,
+                    candidates,
+                    locked_continuation: is_locked_continuation,
+                    scan_notifier,
+                    cleanup_diagnostic_sink,
+                },
                 outcomes,
                 &reaper,
                 reservation,
@@ -7019,7 +7009,7 @@ fn stop_frontend_object_without_join(
         }
         Err(tickets) => {
             let completion_sink = cleanup_diagnostic_sink.clone();
-            let deadline_diagnostic_sink = cleanup_diagnostic_sink.clone();
+            let deadline_diagnostic_sink = cleanup_diagnostic_sink;
             let job = FrontendWorkerReaperJob {
                 caller: None,
                 keys: vec![(frontend_id, kind)],
@@ -11979,10 +11969,13 @@ mod scan_contract_tests {
                         },
                     )
                     .unwrap();
-                    assert!(service
-                        .frontend_txn()
-                        .is_stable_locked_tune_reentry(frontend_id, &request)
-                        .unwrap());
+                    assert_eq!(
+                        service
+                            .frontend_txn()
+                            .stable_locked_tune_reentry_generation(frontend_id, &request)
+                            .unwrap(),
+                        Some(generation)
+                    );
                     (generation, Some(release_tx))
                 } else {
                     (0, None)

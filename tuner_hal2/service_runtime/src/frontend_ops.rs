@@ -391,7 +391,7 @@ impl FrontendTuneScanTxn {
             None,
         )?;
         let result = start_frontend_backend_tune_worker(
-            std::sync::Arc::clone(&runtime),
+            runtime,
             object_id,
             object_generation,
             converted.request,
@@ -3135,10 +3135,13 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
             )
             .unwrap();
             started_rx.recv().unwrap();
-            assert!(service
-                .frontend_txn()
-                .is_stable_locked_tune_reentry(frontend_id, &request)
-                .unwrap());
+            assert_eq!(
+                service
+                    .frontend_txn()
+                    .stable_locked_tune_reentry_generation(frontend_id, &request)
+                    .unwrap(),
+                Some(1)
+            );
             if peer != Peer::Unopened {
                 crate::tests::open_lnb(&mut service, 10002);
                 if peer != Peer::DropWithoutDemand {

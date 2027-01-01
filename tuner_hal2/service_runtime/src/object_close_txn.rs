@@ -3707,6 +3707,103 @@ mod frontend_root_reopen_tests {
         }
     }
 
+    #[test]
+    fn public_lnb_close_changes_assignment_only_on_selected_close_success() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use std::sync::{Arc, Mutex};
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for (selected, off_failure) in
+                [(true, false), (false, false), (true, true), (false, true)]
+            {
+                let mut service = shared_power_profile_runtime(profile);
+                let frontend = FrontendRuntimeId(1);
+                let assigned = LnbRuntimeId(10001);
+                let target = if selected {
+                    assigned
+                } else {
+                    LnbRuntimeId(10002)
+                };
+                service.set_frontend_lnb(frontend.0, assigned.0).unwrap();
+                let entry = crate::tests::open_lnb(&mut service, target.0);
+                // peer需要がある場合のみ物理OFF不要と判定される。需要がなければ実ioctlが失敗する。
+                let demand = if off_failure {
+                    target
+                } else if selected {
+                    LnbRuntimeId(10002)
+                } else {
+                    assigned
+                };
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    demand.0,
+                    LnbVoltageRequest::Voltage15V,
+                );
+                let runtime = Arc::new(Mutex::new(service));
+                let (completion, result) = execute_lnb_close_attempt(&runtime, &entry, false);
+                let mut guard = runtime.lock().unwrap();
+                assert_eq!(
+                    result.is_err(),
+                    off_failure,
+                    "{profile:?} selected={selected} off_failure={off_failure}: {result:?}"
+                );
+                assert_eq!(
+                    guard.registry().selected_lnb_for_frontend(frontend),
+                    if selected && !off_failure {
+                        None
+                    } else {
+                        Some(assigned)
+                    }
+                );
+                let result = result.map_err(|error| {
+                    ObjectCloseCleanupFailure::new(CleanupStep::ReleaseBackend, error)
+                });
+                assert_eq!(
+                    finish_simulated_close(&mut guard, completion, result).is_err(),
+                    off_failure
+                );
+            }
+            let mut service = shared_power_profile_runtime(profile);
+            let frontend = FrontendRuntimeId(1);
+            let assigned = LnbRuntimeId(10001);
+            service.set_frontend_lnb(frontend.0, assigned.0).unwrap();
+            let entry = crate::tests::open_lnb(&mut service, assigned.0);
+            let pending = service
+                .lnb_control_txn()
+                .prepare_voltage(assigned.0, LnbVoltageRequest::Voltage15V)
+                .unwrap();
+            let runtime = Arc::new(Mutex::new(service));
+            let (completion, result) = execute_lnb_close_attempt(&runtime, &entry, false);
+            let mut guard = runtime.lock().unwrap();
+            let error = result.expect_err("給電変更保留中のcloseは準備で拒否する");
+            assert_eq!(
+                guard.registry().selected_lnb_for_frontend(frontend),
+                Some(assigned)
+            );
+            assert!(finish_simulated_close(
+                &mut guard,
+                completion,
+                Err(ObjectCloseCleanupFailure::new(
+                    CleanupStep::ReleaseBackend,
+                    error
+                ))
+            )
+            .is_err());
+            guard
+                .lnb_control_txn()
+                .finish(
+                    pending.complete_for_test(
+                        maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome::Applied,
+                    ),
+                )
+                .unwrap();
+        }
+    }
+
     fn lnb_close_fixture() -> (
         Arc<std::sync::Mutex<TunerServiceRuntime>>,
         RuntimeObjectEntry,

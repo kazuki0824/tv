@@ -129,18 +129,18 @@ impl<'a> FrontendTxn<'a> {
             })
     }
 
-    pub(crate) fn is_stable_locked_tune_reentry(
+    pub(crate) fn stable_locked_tune_reentry_generation(
         &mut self,
         frontend_id: FrontendRuntimeId,
         request: &FrontendTuneRequest,
-    ) -> Result<bool, HalError> {
+    ) -> Result<Option<u64>, HalError> {
         let Some(generation) = self
             .runtime
             .query()
             .frontend_runtime(frontend_id)?
             .stable_locked_tune_generation(request)
         else {
-            return Ok(false);
+            return Ok(None);
         };
         if self
             .runtime
@@ -148,7 +148,7 @@ impl<'a> FrontendTxn<'a> {
             .running_generation(frontend_id, FrontendWorkerKind::Tune)
             != Some(generation)
         {
-            return Ok(false);
+            return Ok(None);
         }
         Ok(self
             .runtime
@@ -162,7 +162,8 @@ impl<'a> FrontendTxn<'a> {
                     .is_some_and(|demux| {
                         demux.state() == maleicacid_tuner_hal2_demux::DemuxRuntimeState::Open
                     })
-            }))
+            })
+            .then_some(generation))
     }
 
     pub(crate) fn restore_bound_demux_runtime_rollback_tokens(

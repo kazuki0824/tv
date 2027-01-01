@@ -1874,6 +1874,14 @@ mod tests {
             maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
             request.clone(),
         );
+        let different_frequency = maleicacid_tuner_hal2_common::FrontendTuneRequest {
+            frequency: 479_142_857,
+            ..request.clone()
+        };
+        let different_auto = (
+            maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+            different_frequency.clone(),
+        );
         #[derive(Clone, Copy, Debug)]
         enum Boundary {
             Valid,
@@ -1988,6 +1996,7 @@ mod tests {
                         (3, scan_request.clone(), vec![request.clone()]),
                         (2, scan_request.clone(), vec![]),
                         (2, different_mode, vec![request.clone()]),
+                        (2, different_auto.clone(), vec![different_frequency.clone()]),
                     ] {
                         assert!(
                             complete(&mut runtime, generation, scan_request, candidates).is_err()
@@ -2029,6 +2038,49 @@ mod tests {
                     assert_eq!(runtime.snapshot(), before);
                 }
             }
+        }
+        for backend in [
+            FrontendBackendKind::Px4CharDevice,
+            FrontendBackendKind::LinuxDvb,
+        ] {
+            let mut runtime = test_runtime(7, backend);
+            runtime.fence_for_worker_replacement(1).unwrap();
+            runtime
+                .commit_scan_after_fence(
+                    1,
+                    scan_notification_test_reader(),
+                    scan_request.clone(),
+                    vec![request.clone()],
+                )
+                .unwrap();
+            runtime.mark_scan_session_locked_reported(1).unwrap();
+            assert!(!runtime.is_locked_scan_continuation(&different_auto));
+            runtime.fence_for_worker_replacement(2).unwrap();
+            let before = runtime.snapshot();
+            assert!(runtime
+                .complete_locked_scan_continuation_after_fence(
+                    2,
+                    different_auto.clone(),
+                    vec![different_frequency.clone()],
+                )
+                .is_err());
+            assert_eq!(runtime.snapshot(), before);
+            runtime
+                .commit_scan_after_fence(
+                    2,
+                    scan_notification_test_reader(),
+                    different_auto.clone(),
+                    vec![different_frequency.clone()],
+                )
+                .unwrap();
+            assert_eq!(
+                runtime.state(),
+                FrontendRuntimeState::Scanning { generation: 2 }
+            );
+            assert_eq!(
+                runtime.active_scan_session().unwrap().scan_request(),
+                &different_auto
+            );
         }
         // 実際に旧継続を失った後、Idle復帰や次の世代fenceで復活しないことを照合する。
         for transition in [Boundary::Closing, Boundary::Failed, Boundary::IdleReader] {
