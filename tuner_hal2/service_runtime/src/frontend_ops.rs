@@ -3620,46 +3620,74 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
     }
 
     #[test]
-    fn shared_rail_other_id_off_or_close_invalidates_fixed_begin_shortcut() {
-        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+    fn other_id_off_or_close_invalidates_fixed_begin_only_on_shared_rail() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use std::sync::{Arc, Mutex};
 
-        for (close, non_voltage_operation) in [
-            (false, None),
-            (true, None),
-            (false, Some(false)),
-            (true, Some(true)),
-        ] {
-            let (mut service, object) = fixed_power_reentry_fixture(
-                LnbRegistryProfile::Px4Device15VOnly,
-                true,
-                &dvb_adapter,
-            );
+        for (shared_rail, second_node, close, non_voltage_operation) in [
+            (true, "/dev/null"),
+            (true, "/dev/zero"),
+            (false, "/dev/zero"),
+        ]
+        .into_iter()
+        .flat_map(|(shared_rail, second_node)| {
+            [
+                (false, None),
+                (true, None),
+                (false, Some(false)),
+                (true, Some(true)),
+            ]
+            .map(|(close, operation)| (shared_rail, second_node, close, operation))
+        }) {
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let other_id = LnbRuntimeId(10002);
+            let mut service = power_profile_pair_runtime_on_device(
+                LnbRegistryProfile::Px4Device15VOnly,
+                "/dev/null",
+                second_node,
+                shared_rail,
+            );
+            let object = open_frontend(&mut service, frontend_id);
+            crate::tests::acquire_probe_fixed_15v(&mut service, frontend_id, lnb_id);
             crate::tests::apply_public_voltage_for_test(
                 &mut service,
                 other_id.0,
                 LnbVoltageRequest::Voltage15V,
             );
-            // 他方のOFFとcloseは現役固定給電を解除できない。
-            assert!(service
-                .lnb_control_txn()
-                .prepare_voltage(other_id.0, LnbVoltageRequest::None)
-                .is_err());
+            if shared_rail {
+                // 他方のOFFは現役固定給電を解除できない。
+                assert!(service
+                    .lnb_control_txn()
+                    .prepare_voltage(other_id.0, LnbVoltageRequest::None)
+                    .is_err());
+            }
             let runtime = Arc::new(Mutex::new(service));
-            FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
-                &runtime,
-                frontend_id,
-                0,
-            )
-            .into_result()
-            .unwrap();
+            if shared_rail {
+                FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
+                    &runtime,
+                    frontend_id,
+                    0,
+                )
+                .into_result()
+                .unwrap();
+            }
+            let expected_voltage = if shared_rail {
+                LnbVoltage::None
+            } else {
+                LnbVoltage::Voltage15V
+            };
             {
                 let mut guard = runtime.lock().unwrap();
-                assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+                assert_eq!(
+                    guard.registry().frontend_fixed_power_lnb(frontend_id),
+                    (!shared_rail).then_some(lnb_id)
+                );
+                assert_eq!(
+                    guard.registry().lnb_committed_rail_voltage(lnb_id),
+                    Some(LnbVoltage::Voltage15V)
+                );
                 if close {
                     let prepared = guard
                         .registry_mut_for_test()
@@ -3668,6 +3696,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             maleicacid_tuner_hal2_lnb::LnbLifecycleReason::PublicClose,
                         )
                         .unwrap();
+                    assert!(prepared.requires_backend_io());
                     guard
                         .registry_mut_for_test()
                         .finish_lnb_close(other_id, prepared, LnbBackendApplyOutcome::Applied)
@@ -3680,11 +3709,11 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                     );
                 }
                 let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
-                // 論理解放後、最後の別端子のOFFだけが物理レールを確定する。
-                assert_eq!(lnb.registry_state().voltage, LnbVoltage::None);
+                // 同一レールの最後の要求だけが物理OFFを確定する。別基板には波及しない。
+                assert_eq!(lnb.registry_state().voltage, expected_voltage);
                 assert_eq!(
                     guard.registry().lnb_committed_rail_voltage(lnb_id),
-                    Some(LnbVoltage::None)
+                    Some(expected_voltage)
                 );
                 assert_eq!(
                     guard
@@ -3695,9 +3724,13 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                         .voltage,
                     LnbVoltage::None
                 );
+                assert_eq!(
+                    guard.registry().lnb_committed_rail_voltage(other_id),
+                    Some(LnbVoltage::None)
+                );
             }
             if let Some(position) = non_voltage_operation {
-                // 別端子のOFF後は現在の需要なしを維持し、15Vを復活させない。
+                // 未対応操作は自身の給電状態・レール確定値を変更しない。
                 let mut guard = runtime.lock().unwrap();
                 let result = if position {
                     guard
@@ -3716,27 +3749,47 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                 };
                 assert!(matches!(result, Err(HalError::Unsupported(_))));
                 let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
-                assert_eq!(lnb.registry_state().voltage, LnbVoltage::None);
+                assert_eq!(lnb.registry_state().voltage, expected_voltage);
                 assert_eq!(
                     guard.registry().lnb_committed_rail_voltage(lnb_id),
-                    Some(LnbVoltage::None)
+                    Some(expected_voltage)
                 );
                 assert!(!lnb.has_public_voltage_demand());
                 continue;
             }
-            // 現物I/Oが必要なら /dev/null の適用失敗に到達する。古い個別状態を用いた成功は不可。
-            assert!(FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+            // 同一レールでOFFした場合は /dev/null の再適用失敗に到達する。
+            // 別レールのOFFでは自frontendの既存leaseを再利用できる。
+            let preparation = FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
                 &runtime,
                 object.object_id(),
                 object.generation(),
                 None,
-            )
-            .is_err());
+            );
+            if shared_rail {
+                assert!(preparation.is_err());
+            } else {
+                FrontendTuneScanTxn::finish_fixed_power_after_begin(
+                    preparation.unwrap(),
+                    Ok(()),
+                    None,
+                )
+                .unwrap();
+            }
             let guard = runtime.lock().unwrap();
             assert_eq!(
                 guard.registry().lnb_runtime(lnb_id).unwrap().state(),
-                LnbRuntimeState::Quarantined
+                if shared_rail {
+                    LnbRuntimeState::Quarantined
+                } else {
+                    LnbRuntimeState::Open
+                }
             );
+            if !shared_rail {
+                assert_eq!(
+                    guard.registry().lnb_committed_rail_voltage(lnb_id),
+                    Some(LnbVoltage::Voltage15V)
+                );
+            }
         }
     }
 
