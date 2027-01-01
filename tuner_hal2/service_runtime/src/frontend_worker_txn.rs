@@ -13878,29 +13878,11 @@ mod scan_contract_tests {
         .unwrap()
         .release();
         let mut service = runtime.lock().unwrap();
-        let rollback = service
-            .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
-            .unwrap();
-        let ids = service
-            .query()
-            .bound_demux_ids_for_replacement(frontend_id)
-            .unwrap();
-        service
-            .reset_bound_demuxes_for_frontend_tune_start(&ids)
-            .unwrap();
-        let unfenced = service
-            .query()
-            .bound_demux_runtime_generations(frontend_id)
-            .unwrap();
-        for (id, token) in rollback {
-            service
-                .registry_mut_for_test()
-                .demux_runtime_mut(id)
-                .unwrap()
-                .restore_from_rollback_request(
-                    maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackRestoreRequest::new(token),
-                )
-                .unwrap();
+        // 同じ公開寿命で現在より進んだ期待世代を与え、同一個体の世代巻き戻りを検出する。
+        // 全Demuxのrollback票は保持しないため、現在の実状態を巻き戻さない。
+        let mut unfenced = new_snapshot.clone();
+        for demux in &mut unfenced {
+            demux.stream_generation.0 = demux.stream_generation.0.checked_add(1).unwrap();
         }
         assert_eq!(
             service
