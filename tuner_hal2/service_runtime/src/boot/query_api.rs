@@ -117,7 +117,7 @@ impl RuntimeObjectQueryError {
         }
     }
 
-    fn into_hal_for_object_method(self) -> HalError {
+    pub(crate) fn into_hal_for_object_method(self) -> HalError {
         match self {
             Self::DuplicateObjectId => HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
@@ -190,6 +190,17 @@ pub(crate) struct RuntimeObjectPublicEntry {
 }
 
 impl RuntimeObjectPublicEntry {
+    pub(crate) fn from_checked_entry(
+        entry: &crate::RuntimeObjectEntry,
+    ) -> Result<Self, RuntimeObjectQueryError> {
+        let public_id = i32::try_from(entry.ledger_id.0)
+            .map_err(|_| RuntimeObjectQueryError::PublicIdOutOfRange)?;
+        Ok(Self {
+            public_id,
+            owner: entry.owner,
+        })
+    }
+
     pub(crate) fn public_id(&self) -> i32 {
         self.public_id
     }
@@ -475,12 +486,7 @@ impl<'a> RuntimeQuery<'a> {
             .object_table
             .entry_for_kind(object_id, generation, expected_kind)
             .map_err(RuntimeObjectQueryError::from_object_table_error)?;
-        let public_id = i32::try_from(entry.ledger_id.0)
-            .map_err(|_| RuntimeObjectQueryError::PublicIdOutOfRange)?;
-        Ok(RuntimeObjectPublicEntry {
-            public_id,
-            owner: entry.owner,
-        })
+        RuntimeObjectPublicEntry::from_checked_entry(entry)
     }
 
     pub(crate) fn public_runtime_id_for_aidl_object(
@@ -536,8 +542,16 @@ impl<'a> RuntimeQuery<'a> {
         let public_id = self
             .public_runtime_id_for_aidl_object(object_id, generation, AidlObjectKind::Frontend)
             .map_err(RuntimeObjectQueryError::into_hal_for_object_method)?;
-        self.frontend_entry(FrontendRuntimeId(public_id))
-            .ok_or_else(|| HalError::Unsupported("frontend runtime entry is not available"))
+        self.frontend_entry_for_public_id(FrontendRuntimeId(public_id))
+    }
+
+    pub(crate) fn frontend_entry_for_public_id(
+        &self,
+        id: FrontendRuntimeId,
+    ) -> Result<&'a crate::registry::FrontendRegistryEntry, HalError> {
+        self.frontend_entry(id).ok_or(HalError::Unsupported(
+            "frontend runtime entry is not available",
+        ))
     }
 
     pub(crate) fn frontend_status_query_for_aidl_object(

@@ -1741,17 +1741,14 @@ impl ChildOpenTxn<'_> {
         request: &OpenFilterRequest,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<FilterChildRuntimeOpen, HalError> {
-        dispatch.consume_for_object(
-            self.runtime,
-            owner_object_id,
-            owner_generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
-        )?;
-        let owner_demux_id = self.runtime.query().public_runtime_id_for_object_method(
-            owner_object_id,
-            owner_generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
-        )?;
+        let owner_demux_id = dispatch
+            .consume_for_object(
+                self.runtime,
+                owner_object_id,
+                owner_generation,
+                maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
+            )?
+            .public_id();
         let capacity = self
             .runtime
             .capability_snapshot
@@ -1895,17 +1892,14 @@ impl ChildOpenTxn<'_> {
         request: OpenDvrRequest,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<DvrChildRuntimeOpen, HalError> {
-        dispatch.consume_for_object(
-            self.runtime,
-            owner_object_id,
-            owner_generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
-        )?;
-        let owner_demux_id = self.runtime.query().public_runtime_id_for_object_method(
-            owner_object_id,
-            owner_generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
-        )?;
+        let owner_demux_id = dispatch
+            .consume_for_object(
+                self.runtime,
+                owner_object_id,
+                owner_generation,
+                maleicacid_tuner_hal2_domain_request::AidlObjectKind::Demux,
+            )?
+            .public_id();
         let dvr_kind = match request.kind {
             DvrOpenKind::Record => DvrKind::Record,
             DvrOpenKind::Playback => DvrKind::Playback,

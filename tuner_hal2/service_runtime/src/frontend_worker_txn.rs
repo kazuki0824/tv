@@ -6006,13 +6006,17 @@ pub(crate) fn start_frontend_backend_tune_worker(
 ) -> Result<(), HalError> {
     let reaper = ensure_frontend_worker_reaper(&runtime)?;
     let mut guard = lock_runtime(&runtime, "service runtime lock poisoned")?;
-    dispatch.consume_for_object(
-        &mut guard,
-        object_id,
-        object_generation,
-        AidlObjectKind::Frontend,
-    )?;
-    let frontend_id = resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
+    let frontend_id = FrontendRuntimeId(
+        dispatch
+            .consume_for_object(
+                &guard,
+                object_id,
+                object_generation,
+                AidlObjectKind::Frontend,
+            )?
+            .public_id(),
+    );
+    let frontend_id = guard.query().frontend_entry_for_public_id(frontend_id)?.id;
     guard = wait_for_frontend_reaper_release(
         &runtime,
         &reaper,
@@ -6512,13 +6516,17 @@ fn start_frontend_backend_scan_session_worker_impl(
 ) -> Result<(), HalError> {
     let reaper = ensure_frontend_worker_reaper(&runtime)?;
     let mut guard = lock_runtime(&runtime, "service runtime lock poisoned")?;
-    dispatch.consume_for_object(
-        &mut guard,
-        object_id,
-        object_generation,
-        AidlObjectKind::Frontend,
-    )?;
-    let frontend_id = resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
+    let frontend_id = FrontendRuntimeId(
+        dispatch
+            .consume_for_object(
+                &guard,
+                object_id,
+                object_generation,
+                AidlObjectKind::Frontend,
+            )?
+            .public_id(),
+    );
+    let frontend_id = guard.query().frontend_entry_for_public_id(frontend_id)?.id;
     let (running_scan_generation, is_locked_continuation) = loop {
         guard = wait_for_frontend_reaper_release(
             &runtime,
@@ -6858,13 +6866,17 @@ fn stop_frontend_object_without_join(
     }
     let reaper = ensure_frontend_worker_reaper(&runtime)?;
     let mut guard = lock_runtime(&runtime, "service runtime lock poisoned")?;
-    dispatch.consume_for_object(
-        &mut guard,
-        object_id,
-        object_generation,
-        AidlObjectKind::Frontend,
-    )?;
-    let frontend_id = resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
+    let frontend_id = FrontendRuntimeId(
+        dispatch
+            .consume_for_object(
+                &guard,
+                object_id,
+                object_generation,
+                AidlObjectKind::Frontend,
+            )?
+            .public_id(),
+    );
+    let frontend_id = guard.query().frontend_entry_for_public_id(frontend_id)?.id;
     if let Some((failed_kind, error)) = guard
         .query()
         .frontend_runtime(frontend_id)?

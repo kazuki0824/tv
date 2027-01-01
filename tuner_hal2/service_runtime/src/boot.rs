@@ -102,7 +102,8 @@ use maleicacid_tuner_hal2_resource_ledger::{LedgerGeneration, LedgerId};
 mod query_api;
 pub use query_api::DvrStatusPollSnapshot;
 pub(crate) use query_api::{
-    map_queue_descriptor_query_error, BoundDemuxGeneration, QueueDescriptorExportPlan, RuntimeQuery,
+    map_queue_descriptor_query_error, BoundDemuxGeneration, QueueDescriptorExportPlan,
+    RuntimeObjectPublicEntry, RuntimeQuery,
 };
 mod child_open_context;
 pub(crate) use child_open_context::{

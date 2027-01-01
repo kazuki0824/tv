@@ -1,11 +1,14 @@
 use crate::boot::TunerServiceRuntime;
 use crate::object_method_use_case::ObjectMethodExecutionToken;
-use crate::registry::{DescramblerRegistryEntry, RegistryCommitError};
+use crate::registry::{
+    DescramblerRegistryEntry, DescramblerRuntimeId, FilterRuntimeId, RegistryCommitError,
+};
 use maleicacid_tuner_hal2_common::HalError;
 use maleicacid_tuner_hal2_descrambler::{
     CasKeyReference, CasKeyResolveError, CasKeyResolver, DescramblerKeyToken,
     DescramblerKeyTokenError, ProductCasKeyResolver,
 };
+use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId};
 use std::sync::{Arc, Mutex};
 
 pub(crate) enum PreparedDescramblerKeyToken {
@@ -141,18 +144,14 @@ impl TunerServiceRuntime {
         demux_id: i32,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
-        dispatch.consume_for_object(
-            self,
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
-
-        let descrambler_id = self.query().public_runtime_id_for_object_method(
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
+        let descrambler_id = dispatch
+            .consume_for_object(
+                self,
+                object_id,
+                generation,
+                maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
+            )?
+            .public_id();
         self.set_descrambler_demux_source(descrambler_id, demux_id)
     }
 
@@ -178,18 +177,14 @@ impl TunerServiceRuntime {
         prepared: PreparedDescramblerKeyToken,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
-        dispatch.consume_for_object(
-            self,
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
-
-        let descrambler_id = self.query().public_runtime_id_for_object_method(
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
+        let descrambler_id = dispatch
+            .consume_for_object(
+                self,
+                object_id,
+                generation,
+                maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
+            )?
+            .public_id();
         self.set_descrambler_prepared_key_token(descrambler_id, prepared)
     }
 
@@ -200,17 +195,14 @@ impl TunerServiceRuntime {
         pid: u16,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
-        dispatch.consume_for_object(
-            self,
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
-        let descrambler_id = self.query().public_runtime_id_for_object_method(
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
+        let descrambler_id = dispatch
+            .consume_for_object(
+                self,
+                object_id,
+                generation,
+                maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
+            )?
+            .public_id();
         self.add_descrambler_pid_demux_input(descrambler_id, pid)
     }
 
@@ -221,18 +213,42 @@ impl TunerServiceRuntime {
         pid: u16,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
-        dispatch.consume_for_object(
-            self,
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
-        let descrambler_id = self.query().public_runtime_id_for_object_method(
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
+        let descrambler_id = dispatch
+            .consume_for_object(
+                self,
+                object_id,
+                generation,
+                maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
+            )?
+            .public_id();
         self.remove_descrambler_pid_demux_input(descrambler_id, pid)
+    }
+
+    fn descrambler_source_ids_for_object(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        source_object_id: AidlObjectId,
+        source_generation: AidlObjectGeneration,
+        dispatch: ObjectMethodExecutionToken,
+    ) -> Result<(DescramblerRuntimeId, FilterRuntimeId), HalError> {
+        let descrambler_id = dispatch
+            .consume_for_object(
+                self,
+                object_id,
+                generation,
+                maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
+            )?
+            .public_id();
+        let source_filter_id = self.query().public_runtime_id_for_object_method(
+            source_object_id,
+            source_generation,
+            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
+        )?;
+        Ok((
+            DescramblerRuntimeId(descrambler_id),
+            FilterRuntimeId(source_filter_id),
+        ))
     }
 
     pub fn add_descrambler_pid_for_object(
@@ -244,24 +260,14 @@ impl TunerServiceRuntime {
         source_generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
-        dispatch.consume_for_object(
-            self,
+        let (descrambler_id, source_filter_id) = self.descrambler_source_ids_for_object(
             object_id,
             generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
-
-        let descrambler_id = self.query().public_runtime_id_for_object_method(
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
-        let source_filter_id = self.query().public_runtime_id_for_object_method(
             source_object_id,
             source_generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
+            dispatch,
         )?;
-        self.add_descrambler_pid_non_null_source(descrambler_id, pid, source_filter_id)
+        self.add_descrambler_pid_non_null_source(descrambler_id.0, pid, source_filter_id.0)
     }
 
     pub fn remove_descrambler_pid_for_object(
@@ -273,23 +279,13 @@ impl TunerServiceRuntime {
         source_generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
-        dispatch.consume_for_object(
-            self,
+        let (descrambler_id, source_filter_id) = self.descrambler_source_ids_for_object(
             object_id,
             generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
-
-        let descrambler_id = self.query().public_runtime_id_for_object_method(
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
-        )?;
-        let source_filter_id = self.query().public_runtime_id_for_object_method(
             source_object_id,
             source_generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
+            dispatch,
         )?;
-        self.remove_descrambler_pid_non_null_source(descrambler_id, pid, source_filter_id)
+        self.remove_descrambler_pid_non_null_source(descrambler_id.0, pid, source_filter_id.0)
     }
 }

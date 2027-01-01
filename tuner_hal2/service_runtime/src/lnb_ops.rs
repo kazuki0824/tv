@@ -135,12 +135,9 @@ pub fn apply_lnb_voltage_object_use_case(
 ) -> Result<(), HalError> {
     let (lnb_id, authority) = {
         let mut guard = lock_shared_lnb_runtime(&runtime)?;
-        dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-        let lnb_id = guard.query().public_runtime_id_for_object_method(
-            object_id,
-            generation,
-            AidlObjectKind::Lnb,
-        )?;
+        let lnb_id = dispatch
+            .consume_for_object(&guard, object_id, generation, AidlObjectKind::Lnb)?
+            .public_id();
         // 物理I/O不要の未対応値は、別endpointの操作完了を待たず拒否する。
         guard
             .lnb_control_txn()
@@ -189,12 +186,9 @@ pub fn apply_lnb_tone_object_use_case(
     dispatch: ObjectMethodExecutionToken,
 ) -> Result<(), HalError> {
     let mut guard = lock_shared_lnb_runtime(&runtime)?;
-    dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-    let lnb_id = guard.query().public_runtime_id_for_object_method(
-        object_id,
-        generation,
-        AidlObjectKind::Lnb,
-    )?;
+    let lnb_id = dispatch
+        .consume_for_object(&guard, object_id, generation, AidlObjectKind::Lnb)?
+        .public_id();
     guard
         .lnb_control_txn()
         .reject_unsupported_tone(lnb_id, request)
@@ -208,12 +202,9 @@ pub fn apply_lnb_satellite_position_object_use_case(
     dispatch: ObjectMethodExecutionToken,
 ) -> Result<(), HalError> {
     let mut guard = lock_shared_lnb_runtime(&runtime)?;
-    dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-    let lnb_id = guard.query().public_runtime_id_for_object_method(
-        object_id,
-        generation,
-        AidlObjectKind::Lnb,
-    )?;
+    let lnb_id = dispatch
+        .consume_for_object(&guard, object_id, generation, AidlObjectKind::Lnb)?
+        .public_id();
     guard
         .lnb_control_txn()
         .reject_unsupported_satellite_position(lnb_id, request)
@@ -226,13 +217,10 @@ pub fn send_lnb_diseqc_object_use_case(
     payload: Vec<u8>,
     dispatch: ObjectMethodExecutionToken,
 ) -> Result<(), HalError> {
-    let mut guard = lock_shared_lnb_runtime(&runtime)?;
-    dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-    let lnb_id = guard.query().public_runtime_id_for_object_method(
-        object_id,
-        generation,
-        AidlObjectKind::Lnb,
-    )?;
+    let guard = lock_shared_lnb_runtime(&runtime)?;
+    let lnb_id = dispatch
+        .consume_for_object(&guard, object_id, generation, AidlObjectKind::Lnb)?
+        .public_id();
     guard.send_lnb_diseqc(lnb_id, &payload)
 }
 
@@ -4357,18 +4345,14 @@ impl TunerServiceRuntime {
         dispatch: ObjectMethodExecutionToken,
         registered: bool,
     ) -> Result<(), HalError> {
-        dispatch.consume_for_object(
-            self,
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,
-        )?;
-
-        let lnb_id = self.query().public_runtime_id_for_object_method(
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,
-        )?;
+        let lnb_id = dispatch
+            .consume_for_object(
+                self,
+                object_id,
+                generation,
+                maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,
+            )?
+            .public_id();
         self.lnb_mutation_context()
             .set_lnb_callback_registration(lnb_id, registered)
     }

@@ -1440,15 +1440,17 @@ pub fn set_frontend_lnb_object_use_case(
             runtime.as_ref(),
             "frontend LNB割当中にservice runtimeのロックが汚染されました",
         )?;
-        dispatch.consume_for_object(
-            &mut guard,
-            object_id,
-            object_generation,
-            AidlObjectKind::Frontend,
-        )?;
-        let current = guard
-            .query()
-            .frontend_entry_for_aidl_object(object_id, object_generation)?;
+        let current_id = FrontendRuntimeId(
+            dispatch
+                .consume_for_object(
+                    &guard,
+                    object_id,
+                    object_generation,
+                    AidlObjectKind::Frontend,
+                )?
+                .public_id(),
+        );
+        let current = guard.query().frontend_entry_for_public_id(current_id)?;
         if current.id != frontend_id {
             return Err(HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
@@ -1468,11 +1470,6 @@ impl TunerServiceRuntime {
     ) -> Result<(), HalError> {
         dispatch.consume_for_object(
             self,
-            object_id,
-            object_generation,
-            AidlObjectKind::Frontend,
-        )?;
-        self.query().public_runtime_id_for_object_method(
             object_id,
             object_generation,
             AidlObjectKind::Frontend,

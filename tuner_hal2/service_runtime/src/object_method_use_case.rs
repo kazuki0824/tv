@@ -11,7 +11,7 @@ use maleicacid_tuner_hal2_domain_request::{
 };
 
 use crate::{
-    boot::{map_queue_descriptor_query_error, QueueDescriptorExportPlan},
+    boot::{map_queue_descriptor_query_error, QueueDescriptorExportPlan, RuntimeObjectPublicEntry},
     diagnostics::QueueDescriptorQueryDiagnosticRecord,
     method_dispatch::plan_object_method_dispatch,
     object_lifecycle::aidl_object_live,
@@ -546,19 +546,23 @@ impl ObjectMethodExecutionToken {
 
     pub(crate) fn consume_for_object(
         self,
-        _runtime: &mut TunerServiceRuntime,
+        runtime: &TunerServiceRuntime,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
         object_kind: AidlObjectKind,
-    ) -> Result<(), HalError> {
-        if self.target == ObjectMethodUseCaseTarget::new(object_id, generation, object_kind) {
-            aidl_object_live(_runtime, object_id, generation, object_kind)
-        } else {
-            Err(HalError::invalid_state(
+    ) -> Result<RuntimeObjectPublicEntry, HalError> {
+        if self.target != ObjectMethodUseCaseTarget::new(object_id, generation, object_kind) {
+            return Err(HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "object method execution token target mismatch",
-            ))
+            ));
         }
+        let entry = runtime
+            .object_table()
+            .entry_for_kind(object_id, generation, object_kind)
+            .map_err(crate::error_mapping::object_table_error_to_hal)?;
+        RuntimeObjectPublicEntry::from_checked_entry(entry)
+            .map_err(|error| error.into_hal_for_object_method())
     }
 }
 
@@ -757,6 +761,258 @@ impl ObjectMethodUseCase {
         let method = build().map_err(ObjectMethodUseCaseBuildError::Builder)?;
         plan_and_dispatch_method(&mut runtime, target, method)
             .map_err(ObjectMethodUseCaseBuildError::Runtime)
+    }
+}
+
+#[cfg(test)]
+mod execution_token_tests {
+    use super::*;
+
+    #[test]
+    fn token_consumption_projects_live_entry_and_preserves_typed_validation_errors() {
+        use crate::RuntimeOwnerRelation;
+
+        let demux = AidlObjectId(10);
+        let generation = AidlObjectGeneration(1);
+        let filter = AidlObjectId(11);
+        let owner = RuntimeOwnerRelation::Demux { demux, generation };
+        for (public_id, stale, wrong_target) in [
+            (42, false, false),
+            (i64::from(i32::MAX) + 1, false, false),
+            (42, true, false),
+            (42, false, true),
+        ] {
+            let mut runtime = TunerServiceRuntime::new();
+            runtime
+                .register_aidl_object_for_runtime(
+                    AidlObjectKind::Demux,
+                    demux,
+                    generation,
+                    7,
+                    RuntimeOwnerRelation::Root,
+                )
+                .unwrap();
+            runtime
+                .register_aidl_object_for_runtime(
+                    AidlObjectKind::Filter,
+                    filter,
+                    generation,
+                    public_id,
+                    owner,
+                )
+                .unwrap();
+            let shared = Arc::new(Mutex::new(runtime));
+            let result = ObjectMethodUseCase::execute_shared_after_live(
+                &shared,
+                filter,
+                generation,
+                AidlObjectKind::Filter,
+                || Ok::<_, HalError>((AidlMethodCall::FilterStart, ())),
+                |shared, token, ()| {
+                    let mut runtime = shared.lock().unwrap();
+                    if stale {
+                        runtime
+                            .unregister_aidl_object_after_registration_failure(filter, generation)
+                            .unwrap();
+                    }
+                    token.consume_for_object(
+                        &runtime,
+                        if wrong_target { demux } else { filter },
+                        generation,
+                        AidlObjectKind::Filter,
+                    )
+                },
+            );
+            if stale || wrong_target {
+                assert!(matches!(
+                    result,
+                    Err(ObjectMethodUseCaseBuildError::Runtime(
+                        HalError::InvalidState {
+                            kind: HalInvalidStateKind::InvalidLifecycle,
+                            ..
+                        }
+                    ))
+                ));
+            } else if public_id > i64::from(i32::MAX) {
+                assert!(matches!(
+                    result,
+                    Err(ObjectMethodUseCaseBuildError::Runtime(HalError::Internal {
+                        kind: HalInternalKind::InvariantViolation,
+                        ..
+                    }))
+                ));
+            } else {
+                let entry = result.unwrap();
+                assert_eq!(entry.public_id(), 42);
+                assert_eq!(entry.owner(), owner);
+            }
+        }
+    }
+    #[test]
+    fn source_object_validation_is_shared_by_dvr_and_descrambler_method_pairs() {
+        use crate::RuntimeOwnerRelation;
+        use maleicacid_tuner_hal2_domain_request::DvrFilterLinkRequest;
+        let generation = AidlObjectGeneration(1);
+        let stale = AidlObjectGeneration(2);
+        let demux = AidlObjectId(10);
+        let other_demux = AidlObjectId(20);
+        let dvr = AidlObjectId(11);
+        let descrambler = AidlObjectId(12);
+        let filter = AidlObjectId(21);
+        let mut runtime = TunerServiceRuntime::new();
+        for (kind, id, public_id, owner) in [
+            (AidlObjectKind::Demux, demux, 1, RuntimeOwnerRelation::Root),
+            (
+                AidlObjectKind::Demux,
+                other_demux,
+                2,
+                RuntimeOwnerRelation::Root,
+            ),
+            (
+                AidlObjectKind::Dvr,
+                dvr,
+                3,
+                RuntimeOwnerRelation::Demux { demux, generation },
+            ),
+            (
+                AidlObjectKind::Descrambler,
+                descrambler,
+                4,
+                RuntimeOwnerRelation::Root,
+            ),
+            (
+                AidlObjectKind::Filter,
+                filter,
+                5,
+                RuntimeOwnerRelation::Demux {
+                    demux: other_demux,
+                    generation,
+                },
+            ),
+        ] {
+            runtime
+                .register_aidl_object_for_runtime(kind, id, generation, public_id, owner)
+                .unwrap();
+        }
+        let shared = Arc::new(Mutex::new(runtime));
+        for attach in [true, false] {
+            for source_generation in [generation, stale] {
+                let request = DvrFilterLinkRequest {
+                    filter_id: filter.0,
+                    filter_generation: source_generation.0,
+                };
+                let mut invoked = false;
+                let result = ObjectMethodUseCase::execute_after_live(
+                    &shared,
+                    dvr,
+                    generation,
+                    AidlObjectKind::Dvr,
+                    || {
+                        Ok::<_, HalError>((
+                            if attach {
+                                AidlMethodCall::DvrAttachFilter(request)
+                            } else {
+                                AidlMethodCall::DvrDetachFilter(request)
+                            },
+                            (),
+                        ))
+                    },
+                    |runtime, token, ()| {
+                        invoked = true;
+                        if attach {
+                            runtime.attach_dvr_filter_for_object(
+                                dvr,
+                                generation,
+                                filter,
+                                source_generation,
+                                token,
+                            )
+                        } else {
+                            runtime.detach_dvr_filter_for_object(
+                                dvr,
+                                generation,
+                                filter,
+                                source_generation,
+                                token,
+                            )
+                        }
+                    },
+                );
+                assert!(invoked);
+                if source_generation == stale {
+                    assert!(matches!(
+                        result,
+                        Err(ObjectMethodUseCaseBuildError::Runtime(
+                            HalError::InvalidState {
+                                kind: HalInvalidStateKind::InvalidLifecycle,
+                                ..
+                            }
+                        ))
+                    ));
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(ObjectMethodUseCaseBuildError::Runtime(
+                            HalError::InvalidArgument {
+                                kind: HalInvalidArgumentKind::NumericRange,
+                                ..
+                            }
+                        ))
+                    ));
+                }
+            }
+        }
+        for add in [true, false] {
+            let mut invoked = false;
+            let result = ObjectMethodUseCase::execute_after_live(
+                &shared,
+                descrambler,
+                generation,
+                AidlObjectKind::Descrambler,
+                || {
+                    Ok::<_, HalError>((
+                        if add {
+                            AidlMethodCall::DescramblerAddPid(200)
+                        } else {
+                            AidlMethodCall::DescramblerRemovePid(200)
+                        },
+                        (),
+                    ))
+                },
+                |runtime, token, ()| {
+                    invoked = true;
+                    if add {
+                        runtime.add_descrambler_pid_for_object(
+                            descrambler,
+                            generation,
+                            200,
+                            filter,
+                            stale,
+                            token,
+                        )
+                    } else {
+                        runtime.remove_descrambler_pid_for_object(
+                            descrambler,
+                            generation,
+                            200,
+                            filter,
+                            stale,
+                            token,
+                        )
+                    }
+                },
+            );
+            assert!(invoked);
+            assert!(matches!(
+                result,
+                Err(ObjectMethodUseCaseBuildError::Runtime(
+                    HalError::InvalidState {
+                        kind: HalInvalidStateKind::InvalidLifecycle,
+                        ..
+                    }
+                ))
+            ));
+        }
     }
 }
 
