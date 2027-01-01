@@ -701,7 +701,7 @@ mod tests {
                 0 | 1 => demux.set_filter_source_non_null(20, 10).1.map(|_| ()),
                 2 => demux.disconnect_filter_source(20).1,
                 3 => demux.flush_filter_runtime(10).map(|_| ()),
-                4 => demux.remove_filter(10).map(|_| ()),
+                4 => demux.remove_filter(10),
                 _ => panic!("未定義の試験操作"),
             }
             .unwrap_err();

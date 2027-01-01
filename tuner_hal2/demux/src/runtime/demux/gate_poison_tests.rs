@@ -61,7 +61,7 @@ fn dropped_producer_poison_reaches_demux_callers() {
                 .prepare_stream_boundary(PipelineBoundaryReason::TuneStart)
                 .map(|_| ())
         },
-        |demux| demux.remove_filter(17).map(|_| ()),
+        |demux| demux.remove_filter(17),
         |demux| demux.enqueue_filter_queue_payload(17, &[0; TS_PACKET_SIZE]),
     ];
     for operation in operations {
@@ -266,7 +266,7 @@ fn raw_source_close_commits_connection_only_after_tail_boundary() {
                     None => {}
                 }
                 let result = if remove {
-                    demux.remove_filter(1).map(|_| ())
+                    demux.remove_filter(1)
                 } else {
                     demux.disconnect_filter_source(2).1
                 };

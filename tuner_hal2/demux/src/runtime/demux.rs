@@ -11,9 +11,11 @@ use crate::av::{
     AvHandleReleaseDescriptor, AvHandleReleaseInput, AvHandleReleaseKind, AvHandleReleaseOutcome,
     AvHandleReleaseTxn, AvPayloadDeliveryOutcome, AvSharedBacking, AvSharedHandleExport,
 };
-use crate::config::{AvStreamTypeConfig, FilterDelayHint, FilterDelayReadiness, OpenFilterRequest};
 #[cfg(test)]
-use crate::config::{ConfigInputPid, FilterOpenType};
+use crate::config::ConfigInputPid;
+use crate::config::{
+    AvStreamTypeConfig, FilterDelayHint, FilterDelayReadiness, FilterOpenType, OpenFilterRequest,
+};
 use crate::packet_pipeline::{
     FilterPipelineConfig, PacketPipeline, PipelineBoundaryReason, PipelineDeliveryAction,
     PipelineDiagnostic, PipelineDiagnosticCounters, PipelineFilterView, PipelineGeneratedEvent,
@@ -161,7 +163,6 @@ pub enum FilterRuntimeOperationStep {
 pub enum FilterRuntimeOperationSkipReason {
     QueueNotPresent,
     QueueClearFailed,
-    FilterMissingForOptionalFlush,
     AlreadyStoppedOrConfigured,
     OpenStateNoop,
     StopPreservesQueue,
@@ -1821,14 +1822,11 @@ impl DemuxRuntime {
     pub fn remove_filter_from_typed_request(
         &mut self,
         request: FilterRuntimeOperationRequest,
-    ) -> Result<FilterRuntimeSnapshot, DemuxRuntimeError> {
+    ) -> Result<(), DemuxRuntimeError> {
         self.remove_filter(request.filter_id)
     }
 
-    pub(crate) fn remove_filter(
-        &mut self,
-        filter_id: i32,
-    ) -> Result<FilterRuntimeSnapshot, DemuxRuntimeError> {
+    pub(crate) fn remove_filter(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
         let source_generation = self
             .filters
             .get(&filter_id)
@@ -1868,7 +1866,7 @@ impl DemuxRuntime {
         self.unregister_av_sync_filter(filter_id);
         self.filters
             .remove(&filter_id)
-            .map(|filter| filter.snapshot())
+            .map(|_| ())
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))
     }
 
@@ -2506,6 +2504,10 @@ impl DemuxRuntime {
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))
     }
 
+    pub fn filter_open_type(&self, filter_id: i32) -> Result<FilterOpenType, DemuxRuntimeError> {
+        self.filter_runtime(filter_id).map(FilterRuntime::open_type)
+    }
+
     pub fn filter_snapshot(
         &self,
         filter_id: i32,
@@ -3010,7 +3012,10 @@ impl DemuxRuntime {
     }
 
     pub(crate) fn start_filter_runtime(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
-        let filter = self.filter_runtime(filter_id)?;
+        let filter = self
+            .filters
+            .get_mut(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
         match filter.state() {
             FilterRuntimeState::Configured | FilterRuntimeState::Stopped => {
                 if filter.queue_present() && !self.filter_queue_runtimes.contains_key(&filter_id) {
@@ -3019,10 +3024,6 @@ impl DemuxRuntime {
                 self.pipeline
                     .start_filter(filter_id)
                     .map_err(|_| DemuxRuntimeError::pipeline_failed())?;
-                let filter = self
-                    .filters
-                    .get_mut(&filter_id)
-                    .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
                 filter.mark_started();
                 Ok(())
             }
@@ -3053,12 +3054,13 @@ impl DemuxRuntime {
     ) -> (FilterRuntimeOperationReport, Result<(), DemuxRuntimeError>) {
         let mut report =
             FilterRuntimeOperationReport::new(FilterRuntimeOperationKind::Stop, filter_id);
-        let state = match self.filter_runtime(filter_id) {
-            Ok(filter) => {
+        let filter = match self.filters.get_mut(&filter_id) {
+            Some(filter) => {
                 report.succeeded(FilterRuntimeOperationStep::ValidateState);
-                filter.state()
+                filter
             }
-            Err(error) => {
+            None => {
+                let error = DemuxRuntimeError::filter_missing(filter_id);
                 report.failed(FilterRuntimeOperationStep::ValidateState, error.kind);
                 report.finish(FilterRuntimeOperationOutcome::Failed {
                     failed_step: FilterRuntimeOperationStep::ValidateState,
@@ -3066,7 +3068,7 @@ impl DemuxRuntime {
                 return (report, Err(error));
             }
         };
-        match state {
+        match filter.state() {
             FilterRuntimeState::Started => {
                 if let Err(_error) = self.pipeline.stop_filter(filter_id) {
                     let error = DemuxRuntimeError::pipeline_failed();
@@ -3085,17 +3087,6 @@ impl DemuxRuntime {
                     FilterRuntimeOperationStep::MirrorQueueClear,
                     FilterRuntimeOperationSkipReason::StopPreservesQueue,
                 );
-                let filter = match self.filters.get_mut(&filter_id) {
-                    Some(filter) => filter,
-                    None => {
-                        let error = DemuxRuntimeError::filter_missing(filter_id);
-                        report.failed(FilterRuntimeOperationStep::QueuedPayloadClear, error.kind);
-                        report.finish(FilterRuntimeOperationOutcome::Failed {
-                            failed_step: FilterRuntimeOperationStep::QueuedPayloadClear,
-                        });
-                        return (report, Err(error));
-                    }
-                };
                 report.skipped(
                     FilterRuntimeOperationStep::QueuedPayloadClear,
                     FilterRuntimeOperationSkipReason::StopPreservesQueue,
@@ -3254,19 +3245,19 @@ impl DemuxRuntime {
     fn clear_filter_payload_state_for_queue_cleanup(
         &mut self,
         plan: &FilterQueueCleanupPlan,
-    ) -> bool {
+    ) -> Result<(), DemuxRuntimeError> {
+        let filter = self
+            .filters
+            .get_mut(&plan.filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(plan.filter_id))?;
         #[cfg(test)]
         if let Some(queue) = self.filter_queue_mirror.get_mut(&plan.filter_id) {
             queue.clear();
         }
-        if let Some(filter) = self.filters.get_mut(&plan.filter_id) {
-            filter.clear_queued_payload_state();
-            filter.reset_section_delivery_state();
-            filter.reset_av_timestamp_association();
-            true
-        } else {
-            false
-        }
+        filter.clear_queued_payload_state();
+        filter.reset_section_delivery_state();
+        filter.reset_av_timestamp_association();
+        Ok(())
     }
 
     fn invalidate_filter_pcr_for_queue_cleanup(&mut self, plan: &FilterQueueCleanupPlan) {
@@ -3395,14 +3386,14 @@ impl DemuxRuntime {
         };
         report.succeeded(FilterRuntimeOperationStep::PendingEventDiscard);
 
-        if self.clear_filter_payload_state_for_queue_cleanup(&plan) {
-            report.succeeded(FilterRuntimeOperationStep::QueuedPayloadClear);
-        } else {
-            report.skipped(
-                FilterRuntimeOperationStep::QueuedPayloadClear,
-                FilterRuntimeOperationSkipReason::FilterMissingForOptionalFlush,
-            );
-        }
+        self.clear_filter_payload_state_for_queue_cleanup(&plan)
+            .inspect_err(|error| {
+                report.failed(FilterRuntimeOperationStep::QueuedPayloadClear, error.kind);
+                report.finish(FilterRuntimeOperationOutcome::Failed {
+                    failed_step: FilterRuntimeOperationStep::QueuedPayloadClear,
+                });
+            })?;
+        report.succeeded(FilterRuntimeOperationStep::QueuedPayloadClear);
 
         self.invalidate_filter_pcr_for_queue_cleanup(&plan);
         report.succeeded(FilterRuntimeOperationStep::PcrAnchorInvalidate);

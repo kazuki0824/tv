@@ -347,6 +347,9 @@ impl FilterRuntime {
     pub fn buffer_size(&self) -> i32 {
         self.buffer_size
     }
+    pub(super) fn open_type(&self) -> FilterOpenType {
+        self.open_type
+    }
     pub fn queue_present(&self) -> bool {
         self.queue_present
     }

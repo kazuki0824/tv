@@ -14055,7 +14055,7 @@ mod tests {
                                 .1
                                 .map(|_| ()),
                             3 => demux.disconnect_filter_source(root).1,
-                            _ => demux.remove_filter(root).map(|_| ()),
+                            _ => demux.remove_filter(root),
                         };
                         let error = result.unwrap_err();
                         assert_eq!(
@@ -15575,9 +15575,11 @@ mod tests {
         )));
         assert!(demux.queue_exists(23));
 
-        let removed = demux.remove_filter(23).unwrap();
-
-        assert_eq!(removed.state, FilterRuntimeState::Started);
+        assert_eq!(
+            demux.filter(23).unwrap().state(),
+            FilterRuntimeState::Started
+        );
+        demux.remove_filter(23).unwrap();
         assert!(demux.filter(23).is_none());
         assert!(!demux.queue_exists(23));
         assert!(!demux.pipeline().pes_assemblers.contains_key(&(

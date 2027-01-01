@@ -12343,7 +12343,7 @@ impl TunerServiceRuntime {
                 .and_then(|entry| {
                     self.registry
                         .demux_runtime(DemuxRuntimeId(entry.owner_demux_id))
-                        .map(|demux| demux.filter_snapshot(id).is_ok())
+                        .map(|demux| demux.filter_open_type(id).is_ok())
                 })
                 .unwrap_or(false),
             AidlObjectKind::Dvr => self

@@ -7997,31 +7997,60 @@ mod scan_contract_tests {
 
     #[cfg(feature = "test-playback-fmq")]
     #[test]
-    fn bound_demux_replacement_preflight_rejects_gate_failure_without_snapshot() {
+    fn bound_demux_replacement_preflight_rejects_queue_failure_without_snapshot() {
+        use maleicacid_tuner_hal2_demux::{DvrKind, DvrRuntimeRegistrationRequest};
         let frontend_id = FrontendRuntimeId(1_000_014);
-        for failure in [Some(0), Some(1), Some(2), None] {
+        for (dvr_kind, failure) in [None, Some(DvrKind::Playback), Some(DvrKind::Record)]
+            .into_iter()
+            .flat_map(|kind| [Some(0), Some(1), Some(2), None].map(|failure| (kind, failure)))
+        {
             let (runtime, ids, _adapter, object_id, object_generation) =
                 rollback_batch_test_runtime(frontend_id.0);
             let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
             let mut service = runtime.lock().unwrap();
+            if let Some(kind) = dvr_kind {
+                for (index, id) in ids.iter().enumerate() {
+                    service
+                        .registry_mut_for_test()
+                        .demux_runtime_mut(*id)
+                        .unwrap()
+                        .register_dvr_from_typed_request(DvrRuntimeRegistrationRequest::new(
+                            200 + index as i32,
+                            kind,
+                            4096,
+                            true,
+                        ))
+                        .unwrap();
+                }
+            }
             let before = service
                 .query()
                 .frontend_runtime(frontend_id)
                 .unwrap()
                 .generation();
             if let Some(failure) = failure {
-                service
-                    .registry()
-                    .demux_runtime(ids[failure])
-                    .unwrap()
-                    .poison_filter_producer_gate_for_test(100 + failure as i32);
+                let demux = service.registry().demux_runtime(ids[failure]).unwrap();
+                if dvr_kind.is_some() {
+                    demux.poison_dvr_epoch_for_test(200 + failure as i32);
+                } else {
+                    demux.poison_filter_producer_gate_for_test(100 + failure as i32);
+                }
             }
             for _ in 0..3 {
                 let result = service.query().bound_demux_ids_for_replacement(frontend_id);
                 if let Some(failure) = failure {
-                    assert!(matches!(result.unwrap_err(),
-                        HalError::FilterGateLockPoisoned { filter_id: Some(id), .. }
-                        if id == 100 + failure as i32));
+                    let assert_failure = |error| {
+                        if dvr_kind.is_some() {
+                            assert!(
+                                matches!(error, HalError::QueueEpochLockPoisoned { dvr_id: Some(id), .. } if id == 200 + failure as i32)
+                            );
+                        } else {
+                            assert!(
+                                matches!(error, HalError::FilterGateLockPoisoned { filter_id: Some(id), .. } if id == 100 + failure as i32)
+                            );
+                        }
+                    };
+                    assert_failure(result.unwrap_err());
                     for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
                         let prepared = prepare_frontend_worker_replacement(
                             &mut service,
@@ -8033,10 +8062,7 @@ mod scan_contract_tests {
                             None,
                             false,
                         );
-                        assert!(
-                            matches!(prepared, Err(HalError::FilterGateLockPoisoned { filter_id: Some(id), .. })
-                            if id == 100 + failure as i32)
-                        );
+                        assert_failure(prepared.err().expect("置換事前検査は失敗する"));
                         assert_eq!(
                             service
                                 .query()

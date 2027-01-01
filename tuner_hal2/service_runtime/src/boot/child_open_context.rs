@@ -253,8 +253,7 @@ impl TunerServiceRuntime {
             ));
         };
         let open_type = demux_runtime
-            .filter_snapshot(id)
-            .map(|snapshot| snapshot.open_type)
+            .filter_open_type(id)
             .map_err(|error| Self::map_filter_runtime_error(&error))?;
         let last_reference_ended = self
             .object_table

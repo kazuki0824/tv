@@ -2076,7 +2076,9 @@ impl FilterProducerDrainGate {
         self.inner.check_cleanup()?;
         Ok(data.state == GateState::Closed
             && data.admitted_producer_count == 0
-            && data.pending_events.is_empty())
+            && data.pending_events.is_empty()
+            && data.projected_callback_orders.is_empty()
+            && data.callback_in_flight.is_none())
     }
 
     pub(crate) fn close(&self) -> Result<Vec<PipelineGeneratedEvent>, QueueRuntimeError> {
@@ -2378,6 +2380,23 @@ mod dvr_queue_cleanup_tests {
         gate.inner.data.lock().unwrap().admitted_producer_count = 0;
         drop(permit);
         assert!(gate.is_closed_and_drained().is_err());
+    }
+
+    #[test]
+    fn closed_filter_gate_waits_for_started_callback_to_finish() {
+        let gate = FilterProducerDrainGate::new(4).unwrap();
+        let order = projected_notice(&gate);
+        let mut permit = gate
+            .callback_admission(&order)
+            .unwrap()
+            .acquire()
+            .unwrap()
+            .unwrap();
+        assert!(permit.mark_started().unwrap());
+        gate.close().unwrap();
+        assert!(!gate.is_closed_and_drained().unwrap());
+        drop(permit);
+        assert!(gate.is_closed_and_drained().unwrap());
     }
 
     fn projected_notice(gate: &FilterProducerDrainGate) -> FilterCallbackOrder {
