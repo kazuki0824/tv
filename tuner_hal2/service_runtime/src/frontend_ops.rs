@@ -316,9 +316,9 @@ impl FixedPowerReleaseCompletion {
 
 #[derive(Clone, Copy)]
 enum FixedPowerReleaseResultPolicy<'a> {
-    Owner,
+    FailedBegin,
     WorkerTerminal(&'a SharedFrontendWorkerCleanupDiagnostics),
-    CommittedContinuation,
+    AcceptedOperation,
     EndAcceptanceFailed,
 }
 
@@ -1027,7 +1027,7 @@ impl FrontendTuneScanTxn {
                 if preserve_end_failure {
                     FixedPowerReleaseResultPolicy::EndAcceptanceFailed
                 } else {
-                    FixedPowerReleaseResultPolicy::Owner
+                    FixedPowerReleaseResultPolicy::AcceptedOperation
                 },
             ),
             None => Ok(()),
@@ -1051,9 +1051,9 @@ impl FrontendTuneScanTxn {
         };
         let generation = proof.generation;
         let diagnose_only = match policy {
-            FixedPowerReleaseResultPolicy::Owner
+            FixedPowerReleaseResultPolicy::FailedBegin
             | FixedPowerReleaseResultPolicy::WorkerTerminal(_) => proof.continuation,
-            FixedPowerReleaseResultPolicy::CommittedContinuation => true,
+            FixedPowerReleaseResultPolicy::AcceptedOperation => true,
             FixedPowerReleaseResultPolicy::EndAcceptanceFailed => false,
         };
         let result =
@@ -1343,10 +1343,11 @@ impl FrontendTuneScanTxn {
                         && committed_continuation_generation == Some(proof.generation)
                     {
                         FixedPowerReleaseResultPolicy::EndAcceptanceFailed
-                    } else if result.is_ok() && committed_continuation_generation.is_some() {
-                        FixedPowerReleaseResultPolicy::CommittedContinuation
+                    } else if result.is_ok() {
+                        // 受理済みの通常開始も継続と同じく、終端OFF失敗で同期結果を変更しない。
+                        FixedPowerReleaseResultPolicy::AcceptedOperation
                     } else {
-                        FixedPowerReleaseResultPolicy::Owner
+                        FixedPowerReleaseResultPolicy::FailedBegin
                     };
                     return Self::release_pending_evidence(runtime, frontend_id, proof, policy);
                 }

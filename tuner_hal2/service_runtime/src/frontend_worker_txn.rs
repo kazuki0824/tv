@@ -14778,6 +14778,165 @@ mod scan_contract_tests {
     }
 
     #[test]
+    fn accepted_tune_scan_begin_is_independent_of_terminal_power_release_order() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_lnb::LnbRuntimeState;
+
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for public_voltage in [false, true] {
+                for terminal_first in [false, true] {
+                    let frontend_id = FrontendRuntimeId(1);
+                    let lnb_id = LnbRuntimeId(10001);
+                    let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+                    let object = open_frontend_with_fixed_15v_for_test(
+                        &mut service,
+                        frontend_id,
+                        lnb_id,
+                        public_voltage.then_some(lnb_id),
+                    );
+                    let runtime = Arc::new(Mutex::new(service));
+                    let prepared = FrontendTuneScanTxn::ensure_frontend_fixed_power_for_object(
+                        &runtime,
+                        object.object_id(),
+                        object.generation(),
+                        None,
+                    )
+                    .unwrap();
+                    let generation = {
+                        let mut guard = runtime.lock().unwrap();
+                        let request = fixed_power_isdbs_request(None);
+                        match kind {
+                            FrontendWorkerKind::Tune => crate::tests::commit_tune_for_test(
+                                &mut guard,
+                                frontend_id.0,
+                                request,
+                            ),
+                            FrontendWorkerKind::Scan => {
+                                crate::tests::commit_single_candidate_auto_scan_for_test(
+                                    &mut guard,
+                                    frontend_id.0,
+                                    &request,
+                                )
+                            }
+                        }
+                    };
+                    let (finish_tx, finish_rx) = mpsc::channel();
+                    let (completed_tx, completed_rx) = mpsc::channel();
+                    let worker_runtime = runtime.clone();
+                    let terminal_runtime = runtime.clone();
+                    crate::tests::start_frontend_worker_terminal_fixture(
+                        &mut runtime.lock().unwrap(),
+                        frontend_id.0,
+                        kind,
+                        generation,
+                        move |_| {
+                            finish_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            if kind == FrontendWorkerKind::Scan {
+                                let notifier: FrontendScanNotifier = Arc::new(|_, _, event| {
+                                    assert_eq!(event, FrontendScanNotification::Locked);
+                                    Ok(())
+                                });
+                                commit_and_deliver_frontend_scan_lock(
+                                    &worker_runtime,
+                                    &notifier,
+                                    frontend_id,
+                                    generation,
+                                    None,
+                                )
+                                .unwrap();
+                            }
+                            frontend_worker_execution_result(Ok(()), Some(Ok(())))
+                        },
+                        move |terminal| {
+                            finish_frontend_worker_execution(&terminal_runtime, terminal);
+                            completed_tx
+                                .send(terminal.completion().cleanup_result.clone())
+                                .unwrap();
+                        },
+                    )
+                    .unwrap();
+                    let releases = |guard: &TunerServiceRuntime| {
+                        guard
+                            .frontend_worker_cleanup_diagnostics()
+                            .unwrap()
+                            .records()
+                            .iter()
+                            .flat_map(|record| record.report().outcomes())
+                            .filter_map(|step| match step {
+                                FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
+                                    target,
+                                    operation_generation,
+                                    result,
+                                } => {
+                                    assert_eq!(target.frontend_id(), frontend_id);
+                                    Some((*operation_generation, result.clone()))
+                                }
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let release_worker = || {
+                        finish_tx.send(()).unwrap();
+                        completed_rx
+                            .recv_timeout(Duration::from_secs(2))
+                            .unwrap()
+                            .unwrap();
+                    };
+                    if terminal_first {
+                        release_worker();
+                        let guard = runtime.lock().unwrap();
+                        assert!(guard.registry().fixed_power_begin_pending(frontend_id));
+                        assert!(releases(&guard).is_empty());
+                        assert_eq!(
+                            guard.registry().frontend_fixed_power_lnb(frontend_id),
+                            Some(lnb_id)
+                        );
+                    }
+                    // 実際の開始受付後の予約精算を通す。終端の順序は受付結果を変えてはならない。
+                    let result =
+                        FrontendTuneScanTxn::finish_fixed_power_after_begin(prepared, Ok(()), None);
+                    if !terminal_first {
+                        assert!(releases(&runtime.lock().unwrap()).is_empty());
+                        release_worker();
+                    }
+                    assert_eq!(
+                        result,
+                        Ok(()),
+                        "{kind:?} public={public_voltage} terminal_first={terminal_first}"
+                    );
+                    let guard = runtime.lock().unwrap();
+                    let actual = releases(&guard);
+                    assert_eq!(actual.len(), 1);
+                    assert_eq!(actual[0].0, generation);
+                    assert_eq!(actual[0].1.is_ok(), public_voltage);
+                    assert!(!guard.registry().fixed_power_begin_pending(frontend_id));
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend_id),
+                        (!public_voltage).then_some(lnb_id)
+                    );
+                    assert_eq!(
+                        guard.registry().lnb_runtime(lnb_id).unwrap().state(),
+                        if public_voltage {
+                            LnbRuntimeState::Open
+                        } else {
+                            LnbRuntimeState::Quarantined
+                        }
+                    );
+                    if !public_voltage {
+                        let evidence = guard
+                            .registry()
+                            .fixed_power_release_evidence(frontend_id)
+                            .unwrap();
+                        assert_eq!(evidence.generation, generation);
+                        assert!(evidence.attempted);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn busy_fixed_power_begin_distinguishes_old_worker_cleanup_from_lease_lifetime() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::frontend_power_profile_runtime;
         use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
