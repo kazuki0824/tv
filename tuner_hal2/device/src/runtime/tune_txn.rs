@@ -302,7 +302,28 @@ mod tests {
             };
             let outcome = apply_backend_tune(&mut backend, &request()).unwrap_err();
             assert_eq!(outcome.step, BackendTuneStep::ApplyChannel);
-            assert_eq!(outcome.rollback_failure.unwrap().step, step);
+            assert_eq!(
+                outcome.error,
+                HalError::invalid_argument(
+                    HalInvalidArgumentKind::NumericRange,
+                    "fake step failure",
+                )
+            );
+            assert_eq!(
+                outcome.rollback_failure,
+                Some(BackendTuneRollbackFailure {
+                    step,
+                    error: HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        match step {
+                            BackendTuneRollbackStep::RollbackStopStreaming =>
+                                "rollback stop failed",
+                            BackendTuneRollbackStep::RollbackRestorePreviousState =>
+                                "rollback restore failed",
+                        },
+                    ),
+                })
+            );
             assert_eq!(backend.calls, expected_calls);
         }
     }

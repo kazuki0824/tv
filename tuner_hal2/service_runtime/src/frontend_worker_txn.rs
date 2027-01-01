@@ -787,19 +787,6 @@ fn ensure_frontend_worker_reaper(
     Ok(candidate)
 }
 
-fn release_pending_replacement_reservation(
-    reaper: &FrontendWorkerReaperHandle,
-    tickets: FrontendReplacementStops,
-) -> Result<(), HalError> {
-    match tickets {
-        Ok((_, reservation)) => reaper.release_replacement_reservation(reservation),
-        Err((tickets, reservation)) => {
-            drop(tickets);
-            reaper.release_replacement_reservation(reservation)
-        }
-    }
-}
-
 fn finish_replacement_with_reservation<T>(
     runtime: &SharedRuntime,
     reaper: &FrontendWorkerReaperHandle,
@@ -1029,9 +1016,9 @@ fn wait_for_replacement_on_reaper(
     target: FrontendWorkerCleanupTarget,
     kind: FrontendWorkerKind,
     generation: u64,
-    fenced_demux_generations: BoundDemuxGenerationSnapshot,
+    fenced_demux_generations: &mut BoundDemuxGenerationSnapshot,
     tickets: FrontendWorkerReaperTicketGroup,
-    cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
+    cleanup_diagnostic_sink: &SharedFrontendWorkerCleanupDiagnostics,
     started_at: Instant,
     deadline: Instant,
     timeout: HalError,
@@ -1084,9 +1071,9 @@ fn wait_for_replacement_on_reaper(
                 kind,
                 generation,
                 cleanup_generation,
-                fenced_demux_generations,
+                std::mem::take(fenced_demux_generations),
                 FrontendWorkerReaperTicketGroup::new(Vec::new()),
-                cleanup_diagnostic_sink,
+                cleanup_diagnostic_sink.clone(),
                 Instant::now(),
                 error.clone(),
             );
@@ -5596,25 +5583,21 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
     Ok(guard)
 }
 
-type FrontendReplacementStops = Result<
-    (
-        Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
-        FrontendWorkerReplacementReservation,
-    ),
-    (
-        FrontendWorkerReaperTicketGroup,
-        FrontendWorkerReplacementReservation,
-    ),
->;
-
 #[must_use = "置換準備票は完了処理で消費する必要があります"]
 struct PreparedFrontendReplacement {
     generation: u64,
     cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
-    tickets: FrontendReplacementStops,
+    tickets: Result<
+        Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
+        FrontendWorkerReaperTicketGroup,
+    >,
+    reservation: FrontendWorkerReplacementReservation,
     worker_reaper_deadline: Duration,
     fenced_demux_generations: BoundDemuxGenerationSnapshot,
 }
+
+#[cfg(test)]
+static_assertions::assert_not_impl_any!(PreparedFrontendReplacement: Clone, Copy);
 
 // 呼出し側が保持するservice lock下で、予約・fence・旧worker停止票・demux境界を準備する。
 fn prepare_frontend_worker_replacement(
@@ -5737,7 +5720,7 @@ fn prepare_frontend_worker_replacement(
                     return Err(public_error);
                 }
             }
-            Ok((outcomes, reservation))
+            Ok(outcomes)
         }
         Err(tickets) => {
             if let Some(error) = tickets
@@ -5760,7 +5743,7 @@ fn prepare_frontend_worker_replacement(
                 drop(tickets);
                 return Err(public_error);
             }
-            Err((tickets, reservation))
+            Err(tickets)
         }
     };
 
@@ -5776,7 +5759,8 @@ fn prepare_frontend_worker_replacement(
         .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens);
     if let Err(error) = commit_tokens_result {
         guard.mark_service_critical();
-        let release_result = release_pending_replacement_reservation(reaper, tickets);
+        drop(tickets);
+        let release_result = reaper.release_replacement_reservation(reservation);
         return fail_after_cleanup(
             match kind {
                 FrontendWorkerKind::Tune => {
@@ -5813,7 +5797,8 @@ fn prepare_frontend_worker_replacement(
                 )
             }
         };
-        let release_result = release_pending_replacement_reservation(reaper, tickets);
+        drop(tickets);
+        let release_result = reaper.release_replacement_reservation(reservation);
         return fail_after_cleanup(
             match kind {
                 FrontendWorkerKind::Tune => {
@@ -5834,7 +5819,8 @@ fn prepare_frontend_worker_replacement(
             Ok(snapshot) => snapshot,
             Err(error) => {
                 guard.mark_service_critical();
-                let release_result = release_pending_replacement_reservation(reaper, tickets);
+                drop(tickets);
+                let release_result = reaper.release_replacement_reservation(reservation);
                 return fail_after_cleanup(
                     match kind { FrontendWorkerKind::Tune => "frontend tune demux snapshot failed and replacement reservation release failed", FrontendWorkerKind::Scan => "frontend scan demux snapshot failed and replacement reservation release failed" },
                     error,
@@ -5849,6 +5835,7 @@ fn prepare_frontend_worker_replacement(
         generation,
         cleanup_diagnostic_sink,
         tickets,
+        reservation,
         worker_reaper_deadline,
         fenced_demux_generations,
     })
@@ -5870,12 +5857,13 @@ fn finish_prepared_frontend_replacement(
         generation,
         cleanup_diagnostic_sink,
         tickets,
+        reservation,
         worker_reaper_deadline,
-        fenced_demux_generations,
+        mut fenced_demux_generations,
     } = prepared;
     let (outcomes, reservation) = match tickets {
-        Ok(immediate) => immediate,
-        Err((tickets, reservation)) => {
+        Ok(outcomes) => (outcomes, reservation),
+        Err(tickets) => {
             #[cfg(test)]
             if kind == FrontendWorkerKind::Scan {
                 if let Some((ready, proceed)) =
@@ -5900,9 +5888,9 @@ fn finish_prepared_frontend_replacement(
                     target,
                     kind,
                     generation,
-                    fenced_demux_generations.clone(),
+                    &mut fenced_demux_generations,
                     tickets,
-                    cleanup_diagnostic_sink.clone(),
+                    &cleanup_diagnostic_sink,
                     wait_started_at,
                     deadline,
                     HalError::cleanup_failed(
@@ -5918,48 +5906,58 @@ fn finish_prepared_frontend_replacement(
                     reservation,
                 ),
             };
-            let (tickets, failed_at, error) = match wait_outcome {
-                FrontendWorkerStopWaitOutcome::Completed(outcomes) => {
-                    let mut reservation = Some(reservation);
-                    let result = finish(cleanup_diagnostic_sink, outcomes, &mut reservation);
-                    return finish_replacement_with_reservation(
-                        runtime,
-                        reaper,
-                        reservation,
-                        result,
-                    );
-                }
-                FrontendWorkerStopWaitOutcome::TimedOut(tickets) => (
+            let failure = match wait_outcome {
+                FrontendWorkerStopWaitOutcome::Completed(outcomes) => Ok(outcomes),
+                FrontendWorkerStopWaitOutcome::TimedOut(tickets) => Err((
                     tickets,
                     wait_started_at,
                     HalError::cleanup_failed(
                         resource,
                         "old worker did not exit before the replacement deadline",
                     ),
-                ),
+                )),
                 FrontendWorkerStopWaitOutcome::Failed { tickets, error } => {
-                    (tickets, Instant::now(), error)
+                    Err((tickets, Instant::now(), error))
                 }
             };
-            return Err(transfer_frontend_replacement_wait_failure(
-                runtime,
-                reaper,
-                reservation,
-                target,
-                kind,
-                generation,
-                fenced_demux_generations,
-                tickets,
-                cleanup_diagnostic_sink,
-                failed_at,
-                error,
-            ));
+            match failure {
+                Ok(outcomes) => (outcomes, reservation),
+                Err((tickets, failed_at, error)) => {
+                    return Err(transfer_frontend_replacement_wait_failure(
+                        runtime,
+                        reaper,
+                        reservation,
+                        target,
+                        kind,
+                        generation,
+                        fenced_demux_generations,
+                        tickets,
+                        cleanup_diagnostic_sink,
+                        failed_at,
+                        error,
+                    ));
+                }
+            }
         }
     };
     let mut reservation = Some(reservation);
     let result = finish(cleanup_diagnostic_sink, outcomes, &mut reservation);
     finish_replacement_with_reservation(runtime, reaper, reservation, result)
 }
+
+#[cfg(test)]
+const _: fn(
+    &SharedRuntime,
+    &FrontendWorkerReaperHandle,
+    FrontendWorkerCleanupTarget,
+    FrontendWorkerKind,
+    PreparedFrontendReplacement,
+    fn(
+        SharedFrontendWorkerCleanupDiagnostics,
+        Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
+        &mut Option<FrontendWorkerReplacementReservation>,
+    ) -> Result<(), HalError>,
+) -> Result<(), HalError> = finish_prepared_frontend_replacement;
 
 pub(crate) fn start_frontend_backend_tune_worker(
     runtime: SharedRuntime,
@@ -6062,15 +6060,14 @@ fn run_frontend_backend_scan_session_worker(
     backend: FrontendBackendKind,
     device_path: FrontendDevicePath,
     candidates: Vec<FrontendTuneRequest>,
-    initial_ticket: Option<FrontendWorkerStopTicket>,
-    previous_request: Option<FrontendTuneRequest>,
+    initial_ticket: FrontendWorkerStopTicket,
     target_for_worker: FrontendWorkerCleanupTarget,
     scan_notifier: FrontendScanNotifier,
     cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
     replacement_context: Option<FrontendWorkerReplacementRollbackContext>,
     cleanup_proof: &mut Option<Result<(), HalError>>,
 ) -> Result<(), HalError> {
-    let mut initial_ticket = initial_ticket;
+    let mut initial_ticket = Some(initial_ticket);
     for candidate in candidates {
         *cleanup_proof = None;
         if ctx.cancel_requested() {
@@ -6082,25 +6079,21 @@ fn run_frontend_backend_scan_session_worker(
             }
             return Ok(());
         }
-        let plan = FrontendBackendTunePlan::new(
-            ctx.frontend_id(),
-            ctx.generation(),
-            backend,
-            device_path.clone(),
-            candidate,
-        );
-        if let Err(error) = plan.validate_worker_generation(ctx.generation()) {
-            return Err(error);
-        }
         let ticket = match initial_ticket.take() {
             Some(ticket) => ticket,
             None => {
+                let plan = FrontendBackendTunePlan::new(
+                    ctx.frontend_id(),
+                    ctx.generation(),
+                    backend,
+                    device_path.clone(),
+                    candidate,
+                );
+                plan.validate_worker_generation(ctx.generation())?;
                 let mut guard = lock_runtime(&runtime, "prepare frontend scan submit")?;
-                guard.frontend_txn().prepare_backend_submit(
-                    FrontendWorkerKind::Scan,
-                    plan,
-                    previous_request.clone(),
-                )?
+                guard
+                    .frontend_txn()
+                    .prepare_backend_submit(FrontendWorkerKind::Scan, plan, None)?
             }
         };
         let terminal_deadline = frontend_terminal_deadline_at(Instant::now(), backend)?;
@@ -6435,8 +6428,7 @@ fn finish_committed_scan_replacement(
                     backend,
                     device_path,
                     candidates_for_worker,
-                    Some(ticket),
-                    None,
+                    ticket,
                     target,
                     scan_notifier,
                     cleanup_diagnostic_sink,

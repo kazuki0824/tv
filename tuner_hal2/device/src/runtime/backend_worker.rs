@@ -437,13 +437,15 @@ impl FrontendBackendSession {
         plan: &FrontendBackendTunePlan,
         previous_request: Option<FrontendTuneRequest>,
     ) -> Result<Self, FrontendBackendSubmitFailure> {
-        let mut executor = FrontendBackendTuneExecutor::open(plan.clone(), previous_request)
-            .map_err(|error| FrontendBackendSubmitFailure {
-                generation: plan.generation,
-                error,
-                rollback_succeeded: true,
-                step: None,
-                rollback_failure: None,
+        let mut executor =
+            FrontendBackendTuneExecutor::open(plan, previous_request).map_err(|error| {
+                FrontendBackendSubmitFailure {
+                    generation: plan.generation,
+                    error,
+                    rollback_succeeded: true,
+                    step: None,
+                    rollback_failure: None,
+                }
             })?;
         apply_backend_tune(&mut executor, &plan.request).map_err(|failure| {
             FrontendBackendSubmitFailure {
@@ -847,19 +849,19 @@ impl FrontendBackendSubmitTicket {
         })
     }
 
-    pub fn wait(
-        mut self,
-    ) -> Result<Result<FrontendBackendSession, FrontendBackendSubmitFailure>, HalError> {
+    pub fn wait(mut self) -> Result<FrontendBackendSession, FrontendBackendSubmitFailure> {
         let ready = self.ready.recv();
         if matches!(ready, Ok(FrontendBackendSubmitReady::Submitted)) {
             let _ = self
                 .disposition
                 .send(FrontendBackendSubmitDisposition::Claim);
         }
-        let outcome = self.join_outcome()?;
+        let outcome = self
+            .join_outcome()
+            .map_err(|error| frontend_backend_submit_thread_failure(self.generation, error))?;
         match outcome {
-            FrontendBackendSubmitThreadOutcome::Claimed(session) => Ok(Ok(session)),
-            FrontendBackendSubmitThreadOutcome::Failed(failure) => Ok(Err(failure)),
+            FrontendBackendSubmitThreadOutcome::Claimed(session) => Ok(session),
+            FrontendBackendSubmitThreadOutcome::Failed(failure) => Err(failure),
             FrontendBackendSubmitThreadOutcome::Aborted(stop_result) => {
                 let error = stop_result.err().unwrap_or_else(|| {
                     HalError::internal(
@@ -867,15 +869,15 @@ impl FrontendBackendSubmitTicket {
                         "frontend backend submitがエラーなしのabortで終了しました",
                     )
                 });
-                Ok(Err(frontend_backend_submit_thread_failure(
+                Err(frontend_backend_submit_thread_failure(
                     self.generation,
                     error,
-                )))
+                ))
             }
         }
     }
 
-    pub fn wait_until(mut self, deadline: Instant) -> Result<FrontendBackendSubmitWait, HalError> {
+    pub fn wait_until(mut self, deadline: Instant) -> FrontendBackendSubmitWait {
         let ready = match self
             .ready
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -888,7 +890,7 @@ impl FrontendBackendSubmitTicket {
                 {
                     Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
                 }
-                return Ok(FrontendBackendSubmitWait::TimedOut(self));
+                return FrontendBackendSubmitWait::TimedOut(self);
             }
             Err(RecvTimeoutError::Disconnected) => None,
         };
@@ -900,16 +902,16 @@ impl FrontendBackendSubmitTicket {
         }
         // 準備通知の種別によらず、同じ期限内にthreadの終了を確認する。
         if !matches!(self.wait_until_cleanup(Some(deadline)), Ok(true)) {
-            return Ok(FrontendBackendSubmitWait::TimedOut(self));
+            return FrontendBackendSubmitWait::TimedOut(self);
         }
         let error = match self.join_outcome() {
             Ok(FrontendBackendSubmitThreadOutcome::Failed(failure)) => {
-                return Ok(FrontendBackendSubmitWait::Completed(Err(failure)));
+                return FrontendBackendSubmitWait::Completed(Err(failure));
             }
             Ok(FrontendBackendSubmitThreadOutcome::Claimed(session))
                 if matches!(ready, Some(FrontendBackendSubmitReady::Submitted)) =>
             {
-                return Ok(FrontendBackendSubmitWait::Completed(Ok(session)));
+                return FrontendBackendSubmitWait::Completed(Ok(session));
             }
             Ok(FrontendBackendSubmitThreadOutcome::Claimed(session)) => {
                 let detail = if ready.is_some() {
@@ -937,8 +939,9 @@ impl FrontendBackendSubmitTicket {
             }
             Err(error) => error,
         };
-        Ok(FrontendBackendSubmitWait::Completed(Err(
-            frontend_backend_submit_thread_failure(self.generation, error),
+        FrontendBackendSubmitWait::Completed(Err(frontend_backend_submit_thread_failure(
+            self.generation,
+            error,
         )))
     }
 
@@ -1230,7 +1233,7 @@ enum BackendStreamingState {
 }
 
 struct FrontendBackendTuneExecutor {
-    plan: FrontendBackendTunePlan,
+    partial_reception: FrontendIsdbtPartialReceptionRequirement,
     previous_request: Option<FrontendTuneRequest>,
     kind: FrontendBackendSessionKind,
     file: Option<Arc<BackendSessionFile>>,
@@ -1241,7 +1244,7 @@ struct FrontendBackendTuneExecutor {
 
 impl FrontendBackendTuneExecutor {
     fn open(
-        plan: FrontendBackendTunePlan,
+        plan: &FrontendBackendTunePlan,
         previous_request: Option<FrontendTuneRequest>,
     ) -> Result<Self, HalError> {
         // 未束縛のplanは要求の記述に限る。選局実行では共有FDの排他を迂回しない。
@@ -1263,7 +1266,7 @@ impl FrontendBackendTuneExecutor {
             },
         };
         Ok(Self {
-            plan,
+            partial_reception: plan.request.partial_reception,
             previous_request,
             kind,
             file: Some(file),
@@ -1444,7 +1447,7 @@ impl FrontendBackendTuneExecutor {
             kind: self.kind,
             file,
             initial_signal_state: self.initial_signal_state,
-            partial_reception: self.plan.request.partial_reception,
+            partial_reception: self.partial_reception,
             px4_channel_apply_result: self.px4_channel_apply_result,
             streaming_started: AtomicBool::new(
                 self.streaming_state == BackendStreamingState::Started,
@@ -1460,7 +1463,7 @@ impl BackendTuneOps for FrontendBackendTuneExecutor {
 
     fn capture_previous_state(&mut self) -> Result<Self::Snapshot, HalError> {
         Ok(FrontendBackendRollbackSnapshot {
-            previous_request: self.previous_request.clone(),
+            previous_request: self.previous_request.take(),
         })
     }
 
@@ -1762,7 +1765,7 @@ mod tests {
     fn fresh_tune_executor(backend: FrontendBackendKind) -> FrontendBackendTuneExecutor {
         let plan = fresh_tune_plan(backend);
         let control = FrontendControlFd::new(plan.backend, plan.device_path.clone());
-        FrontendBackendTuneExecutor::open(plan.with_frontend_control_fd(control), None).unwrap()
+        FrontendBackendTuneExecutor::open(&plan.with_frontend_control_fd(control), None).unwrap()
     }
 
     #[test]
@@ -1774,7 +1777,7 @@ mod tests {
             let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
             let mut first = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
             first.frontend_id = FrontendRuntimeId(1);
-            let worker = FrontendBackendTuneExecutor::open(first, None).unwrap();
+            let worker = FrontendBackendTuneExecutor::open(&first, None).unwrap();
             let shared_fd = worker.file_fd().unwrap();
             // 同じnodeの他論理Frontendは、未束縛でも束縛済みでも物理open/ioctlへ進まない。
             let unbound = fresh_tune_plan(backend);
@@ -1833,7 +1836,7 @@ mod tests {
                 )
             );
             let bound = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
-            let replacement = FrontendBackendTuneExecutor::open(bound, None).unwrap();
+            let replacement = FrontendBackendTuneExecutor::open(&bound, None).unwrap();
             assert!(control.has_active_worker().unwrap());
             drop(replacement);
             assert!(!control.has_active_worker().unwrap());
@@ -1916,7 +1919,7 @@ mod tests {
                         fresh_tune_plan(wrong_backend).with_frontend_control_fd(control.clone());
                     tune.device_path = wrong_path;
                     assert!(matches!(
-                        FrontendBackendTuneExecutor::open(tune, None),
+                        FrontendBackendTuneExecutor::open(&tune, None),
                         Err(HalError::Internal {
                             kind: HalInternalKind::InvariantViolation,
                             ..
@@ -1926,7 +1929,7 @@ mod tests {
                 assert!(control.lock().unwrap().file.upgrade().is_none());
                 let worker = if worker_first {
                     let tune = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
-                    Some(FrontendBackendTuneExecutor::open(tune, None).unwrap())
+                    Some(FrontendBackendTuneExecutor::open(&tune, None).unwrap())
                 } else {
                     None
                 };
@@ -1957,7 +1960,7 @@ mod tests {
                     tune.device_path = wrong_path;
                     // 給電だけがFDを保持する場合も、選局入口は同じ所有先を検査する。
                     assert!(matches!(
-                        FrontendBackendTuneExecutor::open(tune, None),
+                        FrontendBackendTuneExecutor::open(&tune, None),
                         Err(HalError::Internal {
                             kind: HalInternalKind::InvariantViolation,
                             ..
@@ -1979,7 +1982,7 @@ mod tests {
                 ));
                 drop(worker);
                 let tune = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
-                let session = FrontendBackendTuneExecutor::open(tune, None)
+                let session = FrontendBackendTuneExecutor::open(&tune, None)
                     .unwrap()
                     .into_session()
                     .unwrap();
@@ -2064,7 +2067,7 @@ mod tests {
         // 最後の書込みFDが閉じればLinux DVBがOFFへ戻すため、workerがなくても
         // 同じopen file descriptionが生存することが電圧確定値の根拠になる。
         for _ in 0..2 {
-            let session = FrontendBackendTuneExecutor::open(plan.clone(), None)
+            let session = FrontendBackendTuneExecutor::open(&plan, None)
                 .unwrap()
                 .into_session()
                 .unwrap();
@@ -2102,7 +2105,7 @@ mod tests {
         );
         let plan = fresh_tune_plan(FrontendBackendKind::Px4CharDevice)
             .with_frontend_control_fd(control.clone());
-        let executor = FrontendBackendTuneExecutor::open(plan.clone(), None).unwrap();
+        let executor = FrontendBackendTuneExecutor::open(&plan, None).unwrap();
         let fd = executor.file_fd().unwrap();
         let lnb_plan = FrontendBackendLnbApplyPlan::new(
             FrontendBackendKind::Px4CharDevice,
@@ -2118,7 +2121,7 @@ mod tests {
             })
         ));
         drop(executor);
-        let next = FrontendBackendTuneExecutor::open(plan, None).unwrap();
+        let next = FrontendBackendTuneExecutor::open(&plan, None).unwrap();
         assert_eq!(next.file_fd().unwrap(), fd);
     }
 
@@ -2266,15 +2269,15 @@ mod tests {
         );
         let plan = fresh_tune_plan(FrontendBackendKind::Px4CharDevice)
             .with_frontend_control_fd(control.clone());
-        let worker = FrontendBackendTuneExecutor::open(plan.clone(), None)
+        let worker = FrontendBackendTuneExecutor::open(&plan, None)
             .unwrap()
             .into_session()
             .unwrap();
         assert_eq!(Some(worker.file.as_raw_fd()), opened);
-        assert!(FrontendBackendTuneExecutor::open(plan.clone(), None).is_err());
+        assert!(FrontendBackendTuneExecutor::open(&plan, None).is_err());
         worker.stop().unwrap();
         worker.close().unwrap();
-        let replacement = FrontendBackendTuneExecutor::open(plan, None)
+        let replacement = FrontendBackendTuneExecutor::open(&plan, None)
             .unwrap()
             .into_session()
             .unwrap();
@@ -2528,7 +2531,7 @@ mod tests {
             (FrontendBackendKind::LinuxDvb, BackendTuneStep::ApplyChannel),
         ] {
             let mut executor = fresh_tune_executor(backend);
-            let request = executor.plan.request.clone();
+            let request = fresh_tune_plan(backend).request;
             // /dev/nullは機器要求をENOTTYで拒否する。不要なSTOPがあれば巻戻しも失敗する。
             let failure = apply_backend_tune(&mut executor, &request).unwrap_err();
             assert_eq!(failure.step, expected_step);
@@ -3290,11 +3293,36 @@ mod tests {
             Err(failure)
         })
         .unwrap();
-        let failure = ticket
-            .wait()
-            .unwrap()
-            .expect_err("submitは失敗する必要があります");
+        let failure = ticket.wait().expect_err("submitは失敗する必要があります");
         assert_eq!(failure, expected);
+    }
+
+    #[test]
+    fn submit_thread_panic_preserves_indeterminate_failure_for_both_wait_modes() {
+        let generation = 100;
+        for deadline in [None, Some(Instant::now() + Duration::from_secs(2))] {
+            let ticket = FrontendBackendSubmitTicket::start_with(generation, || {
+                panic!("backend submitの終了結果を失う対照試験")
+            })
+            .unwrap();
+            let failure = match deadline {
+                None => ticket.wait().unwrap_err(),
+                Some(deadline) => match ticket.wait_until(deadline) {
+                    FrontendBackendSubmitWait::Completed(result) => result.unwrap_err(),
+                    FrontendBackendSubmitWait::TimedOut(_) => panic!("期限内の終了結果が必要です"),
+                },
+            };
+            assert_eq!(
+                failure,
+                FrontendBackendSubmitFailure::indeterminate(
+                    generation,
+                    HalError::internal(
+                        HalInternalKind::WorkerPanicOrJoinFailure,
+                        "maleicacid-frontend-submit: thread panicked",
+                    ),
+                )
+            );
+        }
     }
 
     #[test]
@@ -3404,10 +3432,7 @@ mod tests {
         })
         .unwrap();
 
-        let mut ticket = match ticket
-            .wait_until(Instant::now() + Duration::from_millis(1))
-            .unwrap()
-        {
+        let mut ticket = match ticket.wait_until(Instant::now() + Duration::from_millis(1)) {
             FrontendBackendSubmitWait::TimedOut(ticket) => ticket,
             FrontendBackendSubmitWait::Completed(_) => {
                 panic!("delayed backend submit completed before its test deadline")
@@ -3458,7 +3483,7 @@ mod tests {
                 Err(failure)
             })
             .unwrap();
-            let mut ticket = match ticket.wait_until(Instant::now()).unwrap() {
+            let mut ticket = match ticket.wait_until(Instant::now()) {
                 FrontendBackendSubmitWait::TimedOut(ticket) => ticket,
                 _ => panic!("blockされたsubmitは時間切れになる必要があります"),
             };

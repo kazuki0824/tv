@@ -558,10 +558,10 @@ impl FrontendWorkerStopTicket {
             };
             let wait = match deadline {
                 Some(deadline) => ticket.wait_until(deadline),
-                None => ticket.wait().map(FrontendBackendSubmitWait::Completed),
+                None => FrontendBackendSubmitWait::Completed(ticket.wait()),
             };
             match wait {
-                Ok(FrontendBackendSubmitWait::Completed(result)) => {
+                FrontendBackendSubmitWait::Completed(result) => {
                     if let Err(failure) = &result {
                         if !failure.rollback_succeeded {
                             *value = FrontendWorkerCleanup::Failed(
@@ -577,7 +577,7 @@ impl FrontendWorkerStopTicket {
                     }
                     WorkerCleanupProgress::Completed(result)
                 }
-                Ok(FrontendBackendSubmitWait::TimedOut(ticket)) => {
+                FrontendBackendSubmitWait::TimedOut(ticket) => {
                     *value = FrontendWorkerCleanup::BackendSubmitJoin(
                         FrontendBackendSubmitDetachedJoin {
                             frontend_id,
@@ -587,18 +587,6 @@ impl FrontendWorkerStopTicket {
                         },
                     );
                     WorkerCleanupProgress::Pending
-                }
-                Err(error) => {
-                    let failure = FrontendBackendSubmitFailure::indeterminate(generation, error);
-                    *value = FrontendWorkerCleanup::Failed(
-                        FrontendWorkerStopOutcome::BackendSubmitFailed {
-                            frontend_id,
-                            kind,
-                            generation,
-                            failure: failure.clone(),
-                        },
-                    );
-                    WorkerCleanupProgress::Quarantined(Err(failure))
                 }
             }
         })?;

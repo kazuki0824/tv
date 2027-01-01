@@ -264,17 +264,18 @@ mod tests {
         frontend_id: i32,
         request: maleicacid_tuner_hal2_common::FrontendTuneRequest,
     ) -> u64 {
-        let mut txn = service.frontend_txn();
-        let generation = txn
+        let generation = service
+            .frontend_txn()
             .prepare_frontend_worker_replacement_generation(FrontendRuntimeId(frontend_id))
             .unwrap();
-        txn.fence_frontend_worker_replacement_generation(
-            FrontendRuntimeId(frontend_id),
+        commit_frontend_worker_fixture(
+            service,
+            frontend_id,
             generation,
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Tune,
+            request,
         )
         .unwrap();
-        txn.commit_frontend_tune_after_fence(FrontendRuntimeId(frontend_id), generation, request)
-            .unwrap();
         generation
     }
 
@@ -283,23 +284,16 @@ mod tests {
         frontend_id: i32,
         request: &maleicacid_tuner_hal2_common::FrontendTuneRequest,
     ) -> u64 {
-        let mut txn = service.frontend_txn();
-        let generation = txn
+        let generation = service
+            .frontend_txn()
             .prepare_frontend_worker_replacement_generation(FrontendRuntimeId(frontend_id))
             .unwrap();
-        txn.fence_frontend_worker_replacement_generation(
-            FrontendRuntimeId(frontend_id),
+        commit_frontend_worker_fixture(
+            service,
+            frontend_id,
             generation,
-        )
-        .unwrap();
-        txn.commit_frontend_scan_after_fence(
-            FrontendRuntimeId(frontend_id),
-            generation,
-            (
-                maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
-                request.clone(),
-            ),
-            vec![request.clone()],
+            maleicacid_tuner_hal2_device::FrontendWorkerKind::Scan,
+            request.clone(),
         )
         .unwrap();
         generation

@@ -222,6 +222,10 @@ mod issuer_access_privacy_probe {
         CloseCleanupAttemptCompletion, QuarantineCleanupReport,
     };
 
+    fn forbidden_frontend_replacement(prepared: crate::frontend_worker_txn::PreparedFrontendReplacement) {
+        let _ = crate::frontend_worker_txn::PreparedFrontendReplacement { ..prepared };
+    }
+
     fn forbidden_lnb_reuse_write(mut prepared: PreparedLnbControlTxn) {
         prepared.reuse_confirmed_voltage = true;
     }
@@ -398,6 +402,8 @@ def main():
         )
     result, errors = compile_probe(ACCESS_PROBE)
     expected_private_access = [
+        ("E0603", "struct `PreparedFrontendReplacement` is private"),
+        ("E0603", "struct `PreparedFrontendReplacement` is private"),
         ("E0616", "field `target` of struct `object_close_txn::ObjectArtifactCleanupCommand` is private"),
         ("E0616", "field `entries` of struct `object_close_txn::ObjectRuntimeCleanupCommand` is private"),
         ("E0616", "field `generation` of struct `object_close_txn::CloseCleanupAuthority` is private"),

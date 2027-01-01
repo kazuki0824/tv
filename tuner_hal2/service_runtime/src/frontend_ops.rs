@@ -2326,31 +2326,24 @@ mod fixed_power_begin_tests {
                                 LnbVoltageRequest::Voltage15V,
                             );
                         }
-                        let generation = {
-                            let mut txn = target.frontend_txn();
-                            let generation = txn
-                                .prepare_frontend_worker_replacement_generation(id)
-                                .unwrap();
-                            txn.fence_frontend_worker_replacement_generation(id, generation)
-                                .unwrap();
-                            let request = isdbs_tune_request();
-                            match kind {
-                                FrontendWorkerKind::Tune => txn
-                                    .commit_frontend_tune_after_fence(id, generation, request)
-                                    .unwrap(),
-                                FrontendWorkerKind::Scan => {
-                                    txn.commit_frontend_scan_after_fence(
-                                        id,
-                                        generation,
-                                        (FrontendScanMode::Auto, request.clone()),
-                                        vec![request],
-                                    )
-                                    .unwrap();
-                                    txn.mark_frontend_scan_session_locked_reported(id, generation)
-                                        .unwrap();
-                                }
+                        let request = isdbs_tune_request();
+                        let generation = match kind {
+                            FrontendWorkerKind::Tune => {
+                                crate::tests::commit_tune_for_test(&mut target, id.0, request)
                             }
-                            generation
+                            FrontendWorkerKind::Scan => {
+                                let generation =
+                                    crate::tests::commit_single_candidate_auto_scan_for_test(
+                                        &mut target,
+                                        id.0,
+                                        &request,
+                                    );
+                                target
+                                    .frontend_txn()
+                                    .mark_frontend_scan_session_locked_reported(id, generation)
+                                    .unwrap();
+                                generation
+                            }
                         };
                         let target = Arc::new(Mutex::new(target));
                         let (finish_tx, finish_rx) = mpsc::channel();
@@ -2757,19 +2750,12 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
         let mut service = LockedScanReplacement::lock(runtime, "test continuation").unwrap();
         let tune_request = isdbs_tune_request();
         let scan_request = (FrontendScanMode::Auto, tune_request.clone());
+        let locked_generation = crate::tests::commit_single_candidate_auto_scan_for_test(
+            &mut service,
+            frontend_id.0,
+            &tune_request,
+        );
         let mut txn = service.frontend_txn();
-        let locked_generation = txn
-            .prepare_frontend_worker_replacement_generation(frontend_id)
-            .unwrap();
-        txn.fence_frontend_worker_replacement_generation(frontend_id, locked_generation)
-            .unwrap();
-        txn.commit_frontend_scan_after_fence(
-            frontend_id,
-            locked_generation,
-            scan_request.clone(),
-            vec![tune_request.clone()],
-        )
-        .unwrap();
         txn.mark_frontend_scan_session_locked_reported(frontend_id, locked_generation)
             .unwrap();
         let continuation_generation = txn

@@ -3775,8 +3775,10 @@ mod frontend_root_reopen_tests {
                 notifier_calls: Vec::new(),
             }
         }
+    }
 
-        fn execute_callback(
+    impl ObjectArtifactCleanupExecutor for CloseRecheckExecutor {
+        fn execute_callback_cleanup(
             &mut self,
             command: ObjectArtifactCleanupCommand,
         ) -> Result<(), ObjectCloseCleanupFailure> {
@@ -3793,15 +3795,6 @@ mod frontend_root_reopen_tests {
             service
                 .finish_object_close_callback_cleanup_outcome(command, result)
                 .map_err(|error| ObjectCloseCleanupFailure::new(step, error))
-        }
-    }
-
-    impl ObjectArtifactCleanupExecutor for CloseRecheckExecutor {
-        fn execute_callback_cleanup(
-            &mut self,
-            command: ObjectArtifactCleanupCommand,
-        ) -> Result<(), ObjectCloseCleanupFailure> {
-            self.execute_callback(command)
         }
         fn execute_dvr_status_notifier_cleanup(
             &mut self,
