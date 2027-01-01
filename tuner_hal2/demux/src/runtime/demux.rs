@@ -2779,7 +2779,7 @@ impl DemuxRuntime {
     pub(crate) fn enqueue_filter_queue_payload(
         &mut self,
         filter_id: i32,
-        payload: Vec<u8>,
+        payload: &[u8],
     ) -> Result<(), DemuxRuntimeError> {
         self.preflight_filter_queue_payload(filter_id, payload.len())
             .map_err(FilterQueuePayloadError::runtime_error)?;
@@ -2837,7 +2837,7 @@ impl DemuxRuntime {
     fn enqueue_filter_queue_payload_with_permit(
         &mut self,
         filter_id: i32,
-        payload: Vec<u8>,
+        payload: &[u8],
         _permit: &mut FilterProducerPermit,
     ) -> Result<bool, FilterQueuePayloadError> {
         let Some(queue) = self.filter_queue_runtimes.get(&filter_id) else {
@@ -2848,7 +2848,7 @@ impl DemuxRuntime {
         let result = FmqDeliveryTxn::new(FmqObjectKind::Filter).commit_payload(
             payload.len(),
             queue
-                .write_checked(&payload)
+                .write_checked(payload)
                 .map_err(|_| FmqFailureKind::WriteFailed),
             || {
                 queue
@@ -2863,7 +2863,7 @@ impl DemuxRuntime {
                     self.filter_queue_mirror
                         .entry(filter_id)
                         .or_default()
-                        .push_back(payload);
+                        .push_back(payload.to_vec());
                 }
                 if let Some(filter) = self.filters.get_mut(&filter_id) {
                     filter.note_payload_queued(result.bytes);
@@ -6992,7 +6992,7 @@ impl DemuxRuntime {
                     continue;
                 }
                 PipelineGeneratedEvent::DataReady { filter_id } => {
-                    (*filter_id, packet_pid, Some(packet.to_vec()), false)
+                    (*filter_id, packet_pid, Some(packet), false)
                 }
                 PipelineGeneratedEvent::SectionPayloadReady {
                     filter_id,
@@ -7000,14 +7000,14 @@ impl DemuxRuntime {
                     bytes,
                     raw,
                     ..
-                } => (*filter_id, *pid, Some(bytes.clone()), !raw),
+                } => (*filter_id, *pid, Some(bytes.as_slice()), !raw),
                 PipelineGeneratedEvent::PesPacketReady {
                     filter_id,
                     pid,
                     packet,
                     raw,
                     ..
-                } => (*filter_id, *pid, Some(packet.raw_bytes.clone()), !raw),
+                } => (*filter_id, *pid, Some(packet.raw_bytes.as_slice()), !raw),
                 PipelineGeneratedEvent::AvMedia { filter_id, .. } => {
                     (*filter_id, packet_pid, None, true)
                 }
@@ -7095,7 +7095,7 @@ impl DemuxRuntime {
                     continue;
                 }
             };
-            if let Some(payload) = payload.as_ref() {
+            if let Some(payload) = payload {
                 if let Err(error) = self.preflight_filter_queue_payload(filter_id, payload.len()) {
                     if error.is_overflow() {
                         committed_events.push(PipelineGeneratedEvent::FilterStatus {

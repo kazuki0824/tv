@@ -62,7 +62,7 @@ fn dropped_producer_poison_reaches_demux_callers() {
                 .map(|_| ())
         },
         |demux| demux.remove_filter(17).map(|_| ()),
-        |demux| demux.enqueue_filter_queue_payload(17, vec![0; TS_PACKET_SIZE]),
+        |demux| demux.enqueue_filter_queue_payload(17, &[0; TS_PACKET_SIZE]),
     ];
     for operation in operations {
         let (mut demux, gate) = configured_filter();
@@ -249,7 +249,7 @@ fn raw_source_close_commits_connection_only_after_tail_boundary() {
                     demux.start_filter_runtime(id).unwrap();
                     // FMQに実際の188byteを積み、途中失敗時に末端の未排出を観測する。
                     demux
-                        .enqueue_filter_queue_payload(id, vec![id as u8; TS_PACKET_SIZE])
+                        .enqueue_filter_queue_payload(id, &[id as u8; TS_PACKET_SIZE])
                         .unwrap();
                 }
                 if !remove {

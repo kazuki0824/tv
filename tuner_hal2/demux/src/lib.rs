@@ -7821,9 +7821,7 @@ mod tests {
             .set_filter_delay_hint(30, FilterDelayHint::TimeDelayMs(20))
             .unwrap();
 
-        demux
-            .enqueue_filter_queue_payload(30, vec![1, 2, 3])
-            .unwrap();
+        demux.enqueue_filter_queue_payload(30, &[1, 2, 3]).unwrap();
         assert_eq!(
             demux.filter_delivery_readiness_for_test(30).unwrap(),
             FilterDelayReadiness::WaitingForTime
@@ -7838,9 +7836,7 @@ mod tests {
             vec![vec![1, 2, 3]]
         );
 
-        demux
-            .enqueue_filter_queue_payload(30, vec![4, 5, 6])
-            .unwrap();
+        demux.enqueue_filter_queue_payload(30, &[4, 5, 6]).unwrap();
         assert_eq!(
             demux.filter_delivery_readiness_for_test(30).unwrap(),
             FilterDelayReadiness::WaitingForTime
@@ -7854,15 +7850,13 @@ mod tests {
             .set_filter_delay_hint(31, FilterDelayHint::DataSizeDelayBytes(5))
             .unwrap();
 
-        demux
-            .enqueue_filter_queue_payload(31, vec![1, 2, 3])
-            .unwrap();
+        demux.enqueue_filter_queue_payload(31, &[1, 2, 3]).unwrap();
         assert_eq!(
             demux.filter_delivery_readiness_for_test(31).unwrap(),
             FilterDelayReadiness::WaitingForDataSize
         );
 
-        demux.enqueue_filter_queue_payload(31, vec![4, 5]).unwrap();
+        demux.enqueue_filter_queue_payload(31, &[4, 5]).unwrap();
         assert_eq!(
             demux.filter_delivery_readiness_for_test(31).unwrap(),
             FilterDelayReadiness::Ready
@@ -7883,9 +7877,7 @@ mod tests {
             .set_filter_delay_hint(32, FilterDelayHint::DataSizeDelayBytes(3))
             .unwrap();
 
-        demux
-            .enqueue_filter_queue_payload(32, vec![1, 2, 3])
-            .unwrap();
+        demux.enqueue_filter_queue_payload(32, &[1, 2, 3]).unwrap();
         assert_eq!(
             demux.filter_delivery_readiness_for_test(32).unwrap(),
             FilterDelayReadiness::Ready
@@ -7899,9 +7891,7 @@ mod tests {
             .set_filter_delay_hint(33, FilterDelayHint::DataSizeDelayBytes(64))
             .unwrap();
 
-        demux
-            .enqueue_filter_queue_payload(33, vec![1, 2, 3])
-            .unwrap();
+        demux.enqueue_filter_queue_payload(33, &[1, 2, 3]).unwrap();
         assert_eq!(
             demux.filter_delivery_readiness_for_test(33).unwrap(),
             FilterDelayReadiness::WaitingForTime
