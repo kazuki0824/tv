@@ -541,7 +541,8 @@ impl DemuxRuntimeError {
     pub const fn queue_runtime_error(id: i32, error: QueueRuntimeError) -> Self {
         match error.kind {
             QueueRuntimeErrorKind::GateLockPoisoned { .. }
-            | QueueRuntimeErrorKind::EpochLockPoisoned(_) => Self {
+            | QueueRuntimeErrorKind::EpochLockPoisoned(_)
+            | QueueRuntimeErrorKind::ReadAvailabilityFailed => Self {
                 kind: DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(error),
                 id: Some(id),
             },

@@ -119,6 +119,12 @@ fn queue_error_to_hal(
     context: maleicacid_tuner_hal2_demux::QueueRuntimeError,
 ) -> HalError {
     match context.kind {
+        maleicacid_tuner_hal2_demux::QueueRuntimeErrorKind::ReadAvailabilityFailed => {
+            HalError::FmqDeliveryFailed {
+                kind: maleicacid_tuner_hal2_common::FmqFailureKind::ReadAvailabilityFailed,
+                object_id: id,
+            }
+        }
         maleicacid_tuner_hal2_demux::QueueRuntimeErrorKind::EpochLockPoisoned(poison) => {
             HalError::QueueEpochLockPoisoned { dvr_id: id, poison }
         }
@@ -231,6 +237,34 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn fmq_read_availability_failure_keeps_object_id_in_compound_boundary_error() {
+        use maleicacid_tuner_hal2_common::{
+            compose_primary_cleanup_failure, FmqFailureKind, HalInvalidStateKind,
+        };
+        use maleicacid_tuner_hal2_demux::{
+            DemuxRuntimeError, QueueRuntimeError, QueueRuntimeErrorKind,
+        };
+        let boundary = HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, "境界失敗");
+        for id in [17, 23] {
+            let error = super::demux_runtime_error_to_hal(DemuxRuntimeError::queue_runtime_error(
+                id,
+                QueueRuntimeError {
+                    kind: QueueRuntimeErrorKind::ReadAvailabilityFailed,
+                    detail: "FMQのavailable_to_readに失敗しました",
+                },
+            ));
+            let expected = HalError::FmqDeliveryFailed {
+                kind: FmqFailureKind::ReadAvailabilityFailed,
+                object_id: Some(id),
+            };
+            assert_eq!(error, expected);
+            let compound = compose_primary_cleanup_failure("遮断照合失敗", boundary.clone(), error);
+            assert_eq!(compound.primary_error(), &boundary);
+            assert_eq!(compound.cleanup_error(), Some(&expected));
+        }
+    }
+
     #[test]
     fn lifecycle_error_projection_keeps_public_contract_for_all_demux_variants() {
         use maleicacid_tuner_hal2_common::HalInvalidStateKind;

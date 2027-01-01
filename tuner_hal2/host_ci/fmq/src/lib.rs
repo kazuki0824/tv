@@ -128,6 +128,15 @@ impl FmqQueue {
         }
     }
 
+    // host試験用。実キューの読み取り失敗を対象queueだけに注入する。
+    pub fn host_ci_poison_queue_bytes(&self) {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self.bytes.lock().unwrap();
+            panic!("FMQのバイト列ロックを汚染");
+        }))
+        .is_err());
+    }
+
     pub fn available_to_read_result(&self) -> Result<usize, FmqQueueError> {
         self.bytes
             .lock()

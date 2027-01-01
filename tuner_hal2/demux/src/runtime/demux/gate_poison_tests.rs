@@ -199,3 +199,80 @@ fn old_output_fence_distinguishes_empty_data_active_work_and_failed_verification
         }
     }
 }
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn old_output_fence_keeps_fmq_read_availability_failure_and_target() {
+    for kind in [None, Some(DvrKind::Record), Some(DvrKind::Playback)] {
+        for bytes in [false, true] {
+            let (mut demux, id) = match kind {
+                None => (configured_filter().0, 17),
+                Some(kind) => {
+                    let mut demux = DemuxRuntime::new(1, 1);
+                    demux
+                        .register_dvr_from_open_request(23, kind, 4096, true)
+                        .unwrap();
+                    (demux, 23)
+                }
+            };
+            let queue = if kind.is_none() {
+                &demux.filter_queue_runtimes[&id]
+            } else {
+                &demux.dvr_queue_runtimes[&id]
+            };
+            if bytes {
+                queue.write_checked(&[0; TS_PACKET_SIZE]).unwrap();
+            }
+            assert_eq!(demux.old_stream_outputs_fenced(), Ok(false));
+            demux.quarantine();
+            assert_eq!(demux.old_stream_outputs_fenced(), Ok(!bytes));
+            let queue = if kind.is_none() {
+                &demux.filter_queue_runtimes[&id]
+            } else {
+                &demux.dvr_queue_runtimes[&id]
+            };
+            queue.poison_fmq_bytes_for_test();
+            let error = queue.available_to_read().unwrap_err();
+            assert_eq!(error.kind, QueueRuntimeErrorKind::ReadAvailabilityFailed);
+            assert_eq!(
+                demux.old_stream_outputs_fenced(),
+                Err(DemuxRuntimeError {
+                    kind: DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(error),
+                    id: Some(id),
+                })
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn playback_read_availability_failure_retains_type_and_failed_state() {
+    let (mut demux, _) = configured_filter();
+    demux.start_filter_runtime(17).unwrap();
+    demux
+        .register_dvr_from_open_request(23, DvrKind::Playback, 4096, true)
+        .unwrap();
+    demux.configure_dvr_runtime(23).unwrap();
+    demux.start_dvr_runtime(23).unwrap();
+    assert!(demux
+        .begin_playback_queue_read(23, TS_PACKET_SIZE)
+        .unwrap()
+        .is_none());
+    demux.dvr_queue_runtimes[&23].poison_fmq_bytes_for_test();
+    let error = demux
+        .begin_playback_queue_read(23, TS_PACKET_SIZE)
+        .unwrap_err();
+    assert_eq!(error.id, Some(23));
+    assert!(matches!(
+        error.kind,
+        DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(QueueRuntimeError {
+            kind: QueueRuntimeErrorKind::ReadAvailabilityFailed,
+            ..
+        })
+    ));
+    assert_eq!(
+        demux.dvr(23).unwrap().state(),
+        crate::runtime::DvrRuntimeState::Failed
+    );
+}

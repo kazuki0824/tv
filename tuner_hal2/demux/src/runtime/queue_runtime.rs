@@ -65,6 +65,7 @@ pub enum QueueRuntimeErrorKind {
     NativeCreateFailed,
     ExportTransient,
     DataPathFailure,
+    ReadAvailabilityFailed,
     StructuralDescriptor,
     EpochLockPoisoned(LockPoisonDiagnostic),
     GateCleanupFailed {
@@ -666,9 +667,13 @@ impl QueueRuntime {
     }
 
     pub fn available_to_read(&self) -> Result<usize, QueueRuntimeError> {
-        self.queue
-            .available_to_read_result()
-            .map_err(|err| map_data_path_error(err, "FMQのavailable_to_readに失敗しました"))
+        self.queue.available_to_read_result().map_err(|err| {
+            let mut error = map_data_path_error(err, "FMQのavailable_to_readに失敗しました");
+            if error.kind == QueueRuntimeErrorKind::DataPathFailure {
+                error.kind = QueueRuntimeErrorKind::ReadAvailabilityFailed;
+            }
+            error
+        })
     }
 
     pub fn available_to_write(&self) -> Result<usize, QueueRuntimeError> {
@@ -725,6 +730,11 @@ impl QueueRuntime {
     #[cfg(all(test, not(target_os = "android")))]
     pub(crate) fn fail_next_wakes_for_test(&self, count: usize) {
         self.queue.host_ci_fail_next_wakes(count);
+    }
+
+    #[cfg(all(test, not(target_os = "android")))]
+    pub(crate) fn poison_fmq_bytes_for_test(&self) {
+        self.queue.host_ci_poison_queue_bytes();
     }
 
     pub(crate) fn descriptor_export_handle(&self) -> QueueDescriptorExportHandle {

@@ -1014,6 +1014,7 @@ impl std::error::Error for HalError {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FmqFailureKind {
+    ReadAvailabilityFailed,
     WriteFailed,
     ShortWrite,
     EventFlagWakeFailed,
