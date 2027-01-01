@@ -4788,9 +4788,12 @@ mod frontend_root_reopen_tests {
             );
             drop(guard);
             if !success {
-                let (completion, result) = execute_lnb_close_attempt(&a, &a_object, false);
-                result.unwrap();
-                finish_simulated_close(&mut a.lock().unwrap(), completion, Ok(())).unwrap();
+                let mut guard = a.lock().unwrap();
+                let attempt = lnb_close_plan(&mut guard, &a_object)
+                    .begin_cleanup_attempt(&mut guard)
+                    .unwrap();
+                assert!(attempt.domain_cleanup_command.is_none());
+                finish_simulated_close(&mut guard, attempt.completion, Ok(())).unwrap();
             }
             // 別tableの完了票が正規試行を消費していないことを実際のcloseで確認する。
             let command = b_attempt.domain_cleanup_command.take().unwrap();
