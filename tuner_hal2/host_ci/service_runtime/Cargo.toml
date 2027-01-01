@@ -15,9 +15,9 @@ default = ["test-px4-session"]
 test-px4-session = ["maleicacid_tuner_hal2_device/test-px4-session"]
 aidl-service-test-support = []
 
-# 独立packet-path試験だけで有効化するcfg名を共有ソースの検査で認識する。
+# 本体とは別にコンパイルするホスト試験の条件を警告対象から除く。
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(packet_path_test_only)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(packet_path_test_only)', 'cfg(issuer_probe)'] }
 
 [dependencies]
 maleicacid_tuner_hal2_common = { package = "maleicacid-tuner-hal2-common-host-ci", path = "../common" }

@@ -1,0 +1,30 @@
+E0061	this function takes 2 arguments but 3 arguments were supplied	let _ = FrontendTuneScanTxn::accept_worker_terminal_from_worker(runtime, event, terminal);
+E0308	mismatched types	FrontendLnbRelationTxn::release(registry, FrontendRuntimeId(1));
+E0308	mismatched types	let _ = FrontendLnbRelationTxn::commit(registry, FrontendRuntimeId(1), LnbRuntimeId(10001));
+E0603	module `lnb_backend_adapter` is private
+E0603	struct `ObjectArtifactCleanupTarget` is private
+E0603	struct `PreparedFrontendReplacement` is private
+E0603	struct `PreparedFrontendReplacement` is private
+E0616	field `backend_result` of struct `CompletedLnbControlTxn` is private
+E0616	field `backend_result` of struct `ExecutedLnbLifecycleClose` is private
+E0616	field `cascade_entries` of struct `object_close_txn::ObjectCloseCleanupAttempt` is private
+E0616	field `cascade_entries` of struct `object_close_txn::ObjectCloseUseCasePlan` is private
+E0616	field `cascade_entries` of struct `object_close_txn::ObjectDropLeakQuarantinePlan` is private
+E0616	field `cleanup_result` of struct `object_close_txn::CloseCleanupAttemptCompletion` is private
+E0616	field `entries` of struct `object_close_txn::ObjectRuntimeCleanupCommand` is private
+E0616	field `generation` of struct `object_close_txn::CloseCleanupAuthority` is private
+E0616	field `report` of struct `object_close_txn::QuarantineCleanupReport` is private
+E0616	field `reuse_confirmed_voltage` of struct `PreparedLnbControlTxn` is private
+E0616	field `target` of struct `object_close_txn::ObjectArtifactCleanupCommand` is private
+E0624	associated function `for_root` is private	let _ = ObjectDomainCleanupCommand::for_root(fence, AidlObjectKind::Lnb);
+E0624	associated function `new` is private	ObjectCleanupExecutionFence::new(table, AidlObjectId(1), AidlObjectGeneration(1), None);
+E0624	associated function `new` is private	let _ = ObjectArtifactCleanupCommand::new(unavailable(), fence);
+E0624	associated function `new` is private	let _ = ObjectDomainCleanupCommand::new(
+E0624	associated function `new` is private	let _ = ObjectRuntimeCleanupCommand::new(Vec::new(), fence);
+E0624	associated function `new` is private	let _ = crate::object_close_txn::ObjectArtifactCleanupTarget::new(
+E0624	associated function `reserved` is private	let _ = crate::frontend_ops::FrontendFixedPowerPreparation::reserved(runtime, reservation);
+E0624	method `begin_close_cascade_with_owned_lnbs` is private	let _ = table.begin_close_cascade_with_owned_lnbs(
+E0624	method `begin_quarantine_cleanup_with_owned_lnbs` is private	let _ = table.begin_quarantine_cleanup_with_owned_lnbs(root, generation, &arbitrary_lnbs);
+E0624	method `register_verified_frontend` is private	let _ = registry.register_verified_frontend(frontend, None);
+E0624	method `register_verified_lnb` is private	let _ = registry.register_verified_lnb(lnb, key);
+E0624	method `rollback_prepared_entry` is private	let _ = runtime.root_open_txn().rollback_prepared_entry(entry);

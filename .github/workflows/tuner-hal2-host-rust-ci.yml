@@ -7,7 +7,7 @@ on:
       - "tuner_hal2/**/Cargo.toml"
       - "tuner_hal2/host_ci/Cargo.lock"
       - "tuner_hal2/host_ci/rust-toolchain.toml"
-      - "tuner_hal2/host_ci/service_runtime/check_*.py"
+      - "tuner_hal2/host_ci/service_runtime/tests/*.stderr"
       - "tuner_hal2/DESIGN_JA.md"
       - ".github/workflows/tuner-hal2-host-rust-ci.yml"
   push:
@@ -17,7 +17,7 @@ on:
       - "tuner_hal2/**/Cargo.toml"
       - "tuner_hal2/host_ci/Cargo.lock"
       - "tuner_hal2/host_ci/rust-toolchain.toml"
-      - "tuner_hal2/host_ci/service_runtime/check_*.py"
+      - "tuner_hal2/host_ci/service_runtime/tests/*.stderr"
       - "tuner_hal2/DESIGN_JA.md"
       - ".github/workflows/tuner-hal2-host-rust-ci.yml"
 
@@ -134,10 +134,31 @@ jobs:
         run: cargo test -p "${{ matrix.package }}" --lib --locked
       - name: Packageの文書試験を実行
         run: cargo test -p "${{ matrix.package }}" --doc --locked
-      - name: 発行元制約とLNB物理操作境界を静的検査
+      - name: 発行元以外からの構築・操作を拒否する診断を照合
+        if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci'
+        shell: bash
+        run: |
+          # メソッドの非公開エラーがフィールドの診断を抑制するため、2群に分ける。
+          for target in issuer_build issuer_access; do
+            output="$RUNNER_TEMP/$target.json"
+            status=0
+            cargo rustc --locked --profile check -p "${{ matrix.package }}" --test "$target" \
+              --message-format=json -- --cfg issuer_probe > "$output" || status=$?
+            test "$status" -eq 101
+            # 同名の生成関数と引数の不一致は呼び出し箇所も照合する。重複は残す。
+            jq -r '
+              select(.reason == "compiler-message") | .message
+              | select(.level == "error" and (.spans | length > 0))
+              | [.code.code, .message,
+                 (if .code.code == "E0624" or .code.code == "E0308" or .code.code == "E0061"
+                  then .spans[] | select(.is_primary) | .text[].text | sub("^ +"; "")
+                  else empty end)]
+              | @tsv
+            ' "$output" | LC_ALL=C sort | diff -u "service_runtime/tests/$target.stderr" -
+          done
+      - name: LNB物理操作境界を静的検査
         if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci'
         run: |
-          python3 service_runtime/check_frontend_issuer_privacy.py
           python3 - <<'PYCODE'
           import re
           from pathlib import Path
