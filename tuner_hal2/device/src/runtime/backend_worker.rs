@@ -519,34 +519,7 @@ impl FrontendBackendSession {
         if self.test_io.is_some() {
             return Ok(FrontendSignalState::Locked);
         }
-        match &self.kind {
-            FrontendBackendSessionKind::Px4 { control_path } => {
-                px4_signal_state_from_readback(read_px4_boolean(
-                    control_path,
-                    self.file.as_raw_fd(),
-                    PTX_GET_LOCK_STATUS,
-                    "PTX_GET_LOCK_STATUS",
-                ))
-            }
-            FrontendBackendSessionKind::Dvb { frontend_path } => {
-                let mut status: u32 = 0;
-                ioctl_ptr(
-                    "dvb",
-                    Some(frontend_path.as_path().to_path_buf()),
-                    self.file.as_raw_fd(),
-                    FE_READ_STATUS,
-                    &mut status,
-                    "FE_READ_STATUS",
-                )?;
-                if status & FE_HAS_LOCK != 0 {
-                    Ok(FrontendSignalState::Locked)
-                } else if status & FE_HAS_CARRIER != 0 {
-                    Ok(FrontendSignalState::SignalDetected)
-                } else {
-                    Ok(FrontendSignalState::NoSignal)
-                }
-            }
-        }
+        read_backend_signal_state(&self.kind, &self.file)
     }
 
     pub fn observe_tmcc_partial_reception(
@@ -1204,12 +1177,37 @@ fn dvb_lnb_voltage_mode(voltage: FrontendLnbVoltage) -> Result<u32, HalError> {
     }
 }
 
-fn initial_signal_state_from_observation(
-    result: Result<FrontendSignalState, HalError>,
-) -> FrontendSignalState {
-    match result {
-        Ok(state) => state,
-        Err(_error) => FrontendSignalState::Unknown,
+fn read_backend_signal_state(
+    kind: &FrontendBackendSessionKind,
+    file: &File,
+) -> Result<FrontendSignalState, HalError> {
+    match kind {
+        FrontendBackendSessionKind::Px4 { control_path } => {
+            px4_signal_state_from_readback(read_px4_boolean(
+                control_path,
+                file.as_raw_fd(),
+                PTX_GET_LOCK_STATUS,
+                "PTX_GET_LOCK_STATUS",
+            ))
+        }
+        FrontendBackendSessionKind::Dvb { frontend_path } => {
+            let mut status: u32 = 0;
+            ioctl_ptr(
+                "dvb",
+                Some(frontend_path.as_path().to_path_buf()),
+                file.as_raw_fd(),
+                FE_READ_STATUS,
+                &mut status,
+                "FE_READ_STATUS",
+            )?;
+            if status & FE_HAS_LOCK != 0 {
+                Ok(FrontendSignalState::Locked)
+            } else if status & FE_HAS_CARRIER != 0 {
+                Ok(FrontendSignalState::SignalDetected)
+            } else {
+                Ok(FrontendSignalState::NoSignal)
+            }
+        }
     }
 }
 
@@ -1385,37 +1383,6 @@ impl FrontendBackendTuneExecutor {
         }
     }
 
-    fn initial_signal_state_after_submit(&self) -> Result<FrontendSignalState, HalError> {
-        match &self.kind {
-            FrontendBackendSessionKind::Px4 { control_path } => {
-                px4_signal_state_from_readback(read_px4_boolean(
-                    control_path,
-                    self.file.as_raw_fd(),
-                    PTX_GET_LOCK_STATUS,
-                    "PTX_GET_LOCK_STATUS",
-                ))
-            }
-            FrontendBackendSessionKind::Dvb { frontend_path } => {
-                let mut status: u32 = 0;
-                ioctl_ptr(
-                    "dvb",
-                    Some(frontend_path.as_path().to_path_buf()),
-                    self.file.as_raw_fd(),
-                    FE_READ_STATUS,
-                    &mut status,
-                    "FE_READ_STATUS",
-                )?;
-                if status & FE_HAS_LOCK != 0 {
-                    Ok(FrontendSignalState::Locked)
-                } else if status & FE_HAS_CARRIER != 0 {
-                    Ok(FrontendSignalState::SignalDetected)
-                } else {
-                    Ok(FrontendSignalState::NoSignal)
-                }
-            }
-        }
-    }
-
     fn into_session(self) -> FrontendBackendSession {
         FrontendBackendSession {
             kind: self.kind,
@@ -1458,8 +1425,8 @@ impl BackendTuneOps for FrontendBackendTuneExecutor {
     }
 
     fn read_initial_status(&mut self) -> Result<(), HalError> {
-        self.initial_signal_state =
-            initial_signal_state_from_observation(self.initial_signal_state_after_submit());
+        self.initial_signal_state = read_backend_signal_state(&self.kind, &self.file)
+            .unwrap_or(FrontendSignalState::Unknown);
         Ok(())
     }
 
@@ -3580,14 +3547,30 @@ mod tests {
     }
 
     #[test]
-    fn dvb_initial_status_observation_failure_falls_back_to_unknown_signal() {
-        let state = initial_signal_state_from_observation(Err(HalError::IoctlFailed {
-            backend: "dvb",
-            path: None,
-            op: "FE_READ_STATUS",
-            errno: 5,
-        }));
-        assert_eq!(state, FrontendSignalState::Unknown);
+    fn initial_status_failure_is_unknown_but_later_observation_preserves_error() {
+        for (backend, backend_name, op) in [
+            (FrontendBackendKind::LinuxDvb, "dvb", "FE_READ_STATUS"),
+            (
+                FrontendBackendKind::Px4CharDevice,
+                "px4",
+                "PTX_GET_LOCK_STATUS",
+            ),
+        ] {
+            // /dev/nullの同じFDで初回と継続の実ioctl失敗を確認する。
+            let mut executor = fresh_tune_executor(backend);
+            executor.read_initial_status().unwrap();
+            let session = executor.into_session();
+            assert_eq!(session.initial_signal_state(), FrontendSignalState::Unknown);
+            assert_eq!(
+                session.observe_signal_state(),
+                Err(HalError::IoctlFailed {
+                    backend: backend_name,
+                    path: Some(PathBuf::from("/dev/null")),
+                    op,
+                    errno: ERRNO_ENOTTY,
+                })
+            );
+        }
     }
 
     #[test]
