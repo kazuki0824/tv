@@ -32,15 +32,19 @@ impl TunerServiceRuntime {
             .execute(self)
     }
 
-    pub(crate) fn reset_bound_demuxes_for_frontend_tune_start(
+    // 境界確定済みの先頭部分は再照合せず、失敗した対象から末尾までを呼出元へ返す。
+    pub(crate) fn reset_bound_demuxes_for_frontend_tune_start<'a>(
         &mut self,
-        demux_ids: &[DemuxRuntimeId],
-    ) -> Result<(), HalError> {
-        for &demux_id in demux_ids {
+        mut remaining: &'a [DemuxRuntimeId],
+    ) -> Result<(), (HalError, &'a [DemuxRuntimeId])> {
+        while let Some((&demux_id, rest)) = remaining.split_first() {
             let Some(demux_runtime) = self.registry.demux_runtime_mut(demux_id) else {
-                return Err(HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "bound demux runtime is missing during tune boundary reset",
+                return Err((
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "bound demux runtime is missing during tune boundary reset",
+                    ),
+                    remaining,
                 ));
             };
             demux_runtime
@@ -49,7 +53,8 @@ impl TunerServiceRuntime {
                         PipelineBoundaryReason::TuneStart,
                     ),
                 )
-                .map_err(demux_runtime_error_to_hal)?;
+                .map_err(|error| (demux_runtime_error_to_hal(error), remaining))?;
+            remaining = rest;
         }
         Ok(())
     }

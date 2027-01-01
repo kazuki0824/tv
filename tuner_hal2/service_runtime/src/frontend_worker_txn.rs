@@ -5723,7 +5723,7 @@ fn prepare_frontend_worker_replacement(
         guard
             .reset_bound_demuxes_for_frontend_tune_start(&demux_ids)
             .err()
-            .map(|error| {
+            .map(|(error, unconfirmed_demux_ids)| {
                 let error = match guard.frontend_txn().mark_frontend_boundary_failed(
                     frontend_id,
                     kind,
@@ -5741,9 +5741,9 @@ fn prepare_frontend_worker_replacement(
                 };
                 finalize_frontend_boundary_failure(
                     guard,
-                    frontend_id,
                     object_id,
                     object_generation,
+                    unconfirmed_demux_ids,
                     error,
                 )
             })
@@ -6699,15 +6699,14 @@ fn record_frontend_stop_reaper_completion(
 
 fn finalize_frontend_boundary_failure(
     guard: &mut TunerServiceRuntime,
-    frontend_id: FrontendRuntimeId,
     object_id: AidlObjectId,
     object_generation: AidlObjectGeneration,
+    unconfirmed_demux_ids: &[crate::registry::DemuxRuntimeId],
     primary: HalError,
 ) -> HalError {
-    let fenced = guard
-        .registry()
-        .frontend_bound_demux_ids(frontend_id)
-        .into_iter()
+    let fenced = unconfirmed_demux_ids
+        .iter()
+        .copied()
         .try_fold(true, |fenced, id| {
             match guard.registry().demux_runtime(id) {
                 Some(demux) => demux
@@ -6765,11 +6764,12 @@ fn stop_frontend_boundary(
     };
     // 未解除のDemuxの出力を照合する。旧Frontend世代はすでに遮断済みである。
     let result = result.map_err(|primary| {
+        let unconfirmed_demux_ids = guard.registry().frontend_bound_demux_ids(frontend_id);
         finalize_frontend_boundary_failure(
             guard,
-            frontend_id,
             object_id,
             object_generation,
+            &unconfirmed_demux_ids,
             primary,
         )
     });
@@ -11972,6 +11972,235 @@ mod scan_contract_tests {
                     vec![(generation + 1, public_voltage)]
                 }
             );
+        }
+    }
+
+    #[test]
+    fn replacement_boundary_failure_only_verifies_unconfirmed_demuxes() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use crate::tests::start_frontend_worker_fixture;
+        use maleicacid_tuner_hal2_demux::{
+            DemuxRuntimeQuarantineRequest, DemuxRuntimeState, FilterConfig, FilterConfigKind,
+            FilterOpenType, OpenFilterRequest,
+        };
+        use maleicacid_tuner_hal2_domain_request::{DvrOpenKind, OpenDvrRequest};
+
+        for old_kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for replacement in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                for failing_first in [false, true] {
+                    for (filter, dvr, retained_bytes) in [
+                        (false, None, false),
+                        (true, None, false),
+                        (false, Some(DvrOpenKind::Record), false),
+                        (false, Some(DvrOpenKind::Playback), false),
+                        (true, None, true),
+                    ] {
+                        let frontend_id = FrontendRuntimeId(1);
+                        let lnb_id = LnbRuntimeId(10001);
+                        let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
+                        let object = open_frontend_with_fixed_15v_for_test(
+                            &mut service,
+                            frontend_id,
+                            lnb_id,
+                            Some(lnb_id),
+                        );
+                        let mut request = fixed_power_isdbs_request(None);
+                        request.frequency = 1_087_840_000;
+                        let generation = match old_kind {
+                            FrontendWorkerKind::Tune => crate::tests::commit_tune_for_test(
+                                &mut service,
+                                frontend_id.0,
+                                request,
+                            ),
+                            FrontendWorkerKind::Scan => {
+                                crate::tests::commit_single_candidate_auto_scan_for_test(
+                                    &mut service,
+                                    frontend_id.0,
+                                    &request,
+                                )
+                            }
+                        };
+                        let entries = [0, 1].map(|_| {
+                            let demux = service.allocate_demux_runtime().unwrap().id;
+                            service
+                                .set_demux_frontend_data_source(demux.0, frontend_id.0)
+                                .unwrap();
+                            let filter_id = if filter {
+                                let entry = service.allocate_filter_runtime(demux.0).unwrap();
+                                let open_type = if retained_bytes {
+                                    FilterOpenType::TsRaw
+                                } else {
+                                    FilterOpenType::TsPes
+                                };
+                                service
+                                    .register_demux_filter_runtime(
+                                        demux.0,
+                                        entry.id.0,
+                                        &OpenFilterRequest {
+                                            open_type,
+                                            buffer_size: 4096,
+                                            callback_present: retained_bytes,
+                                        },
+                                    )
+                                    .unwrap();
+                                if retained_bytes {
+                                    service
+                                        .configure_filter_runtime_request(
+                                            entry.id.0,
+                                            FilterConfig {
+                                                open_type,
+                                                tpid: 200,
+                                                kind: FilterConfigKind::TsRaw,
+                                            },
+                                        )
+                                        .unwrap();
+                                    service.transact_start_filter_runtime(entry.id.0).unwrap();
+                                }
+                                Some(entry.id.0)
+                            } else {
+                                None
+                            };
+                            if let Some(kind) = dvr {
+                                let entry = service.allocate_dvr_runtime(demux.0).unwrap();
+                                service
+                                    .register_demux_dvr_runtime(
+                                        demux.0,
+                                        entry.id.0,
+                                        &OpenDvrRequest {
+                                            kind,
+                                            buffer_size: 4096,
+                                        },
+                                        true,
+                                    )
+                                    .unwrap();
+                            }
+                            (demux, filter_id)
+                        });
+                        let demuxes = entries.map(|(demux, _)| demux);
+                        if retained_bytes {
+                            let mut packet = [0xff; maleicacid_tuner_hal2_common::TS_PACKET_SIZE];
+                            packet[..4].copy_from_slice(&[0x47, 0, 200, 0x10]);
+                            service
+                                .push_frontend_ts_packet_to_bound_demuxes(
+                                    frontend_id,
+                                    &packet,
+                                    &crate::descrambler_key_table::DescramblerPacketKeys::default(),
+                                )
+                                .unwrap();
+                            for (id, filter_id) in entries {
+                                assert_eq!(
+                                    service
+                                        .registry()
+                                        .demux_runtime(id)
+                                        .unwrap()
+                                        .filter_snapshot(filter_id.unwrap())
+                                        .unwrap()
+                                        .queued_bytes,
+                                    packet.len(),
+                                );
+                            }
+                        }
+                        assert_eq!(
+                            service.registry().frontend_bound_demux_ids(frontend_id),
+                            demuxes,
+                        );
+                        let [failed, other] = if failing_first {
+                            demuxes
+                        } else {
+                            [demuxes[1], demuxes[0]]
+                        };
+                        service
+                            .registry_mut_for_test()
+                            .demux_runtime_mut(failed)
+                            .unwrap()
+                            .quarantine_runtime_from_typed_request(
+                                DemuxRuntimeQuarantineRequest::new(),
+                            );
+                        let failed_runtime = service.registry().demux_runtime(failed).unwrap();
+                        assert_eq!(
+                            failed_runtime.old_stream_outputs_fenced(),
+                            Ok(!retained_bytes)
+                        );
+                        let failed_generation = failed_runtime.generation();
+                        let other_runtime = service.registry().demux_runtime(other).unwrap();
+                        let other_generation = other_runtime.generation();
+                        let has_outputs = filter || dvr.is_some();
+                        assert_eq!(other_runtime.old_stream_outputs_fenced(), Ok(!has_outputs));
+                        let (release_tx, release_rx) = mpsc::channel();
+                        start_frontend_worker_fixture(
+                            &mut service,
+                            frontend_id.0,
+                            old_kind,
+                            generation,
+                            move |_| {
+                                release_rx.recv().unwrap();
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                        let runtime = Arc::new(Mutex::new(service));
+                        let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
+                        let request = fixed_power_isdbs_request(None);
+                        let result = match replacement {
+                            FrontendWorkerKind::Tune => begin_frontend_tune(
+                                &runtime,
+                                object.object_id(),
+                                object.generation(),
+                                request,
+                                Arc::new(|_, _, _| Ok(())),
+                            ),
+                            FrontendWorkerKind::Scan => begin_auto_scan_for_test(
+                                &runtime,
+                                object.object_id(),
+                                object.generation(),
+                                request,
+                                Arc::new(|_, _, _| Ok(())),
+                            ),
+                        };
+                        release_tx.send(()).unwrap();
+                        assert!(
+                            matches!(
+                                result,
+                                Err(ObjectMethodUseCaseBuildError::Runtime(ref e))
+                                    if matches!(e.primary_error(), HalError::InvalidState {
+                                        kind: HalInvalidStateKind::InvalidLifecycle, .. })
+                            ),
+                            "{result:?}"
+                        );
+                        reaper
+                            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                            .unwrap();
+                        let guard = runtime.lock().unwrap();
+                        assert_eq!(
+                            guard.object_table().entry(object.object_id()).unwrap().lifecycle,
+                            if retained_bytes || (failing_first && has_outputs) {
+                                crate::RuntimeObjectLifecycle::Quarantined
+                            } else {
+                                crate::RuntimeObjectLifecycle::Live
+                            },
+                            "{old_kind:?} → {replacement:?}, failed first: {failing_first}, filter: {filter}, DVR: {dvr:?}, retained bytes: {retained_bytes}",
+                        );
+                        let snapshot = guard
+                            .query()
+                            .frontend_runtime_snapshot(frontend_id.0)
+                            .unwrap();
+                        assert_eq!(snapshot.state, FrontendRuntimeState::Failed);
+                        assert_eq!(snapshot.generation, generation + 1);
+                        assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend_id), None);
+                        let failed_runtime = guard.registry().demux_runtime(failed).unwrap();
+                        assert_eq!(failed_runtime.generation(), failed_generation);
+                        assert_eq!(failed_runtime.state(), DemuxRuntimeState::Quarantined);
+                        let other_runtime = guard.registry().demux_runtime(other).unwrap();
+                        assert_eq!(
+                            other_runtime.generation(),
+                            other_generation + u64::from(!failing_first)
+                        );
+                        assert_eq!(other_runtime.state(), DemuxRuntimeState::Open);
+                    }
+                }
+            }
         }
     }
 
