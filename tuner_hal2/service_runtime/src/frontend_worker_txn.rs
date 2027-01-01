@@ -5724,10 +5724,11 @@ fn prepare_frontend_worker_replacement(
             .reset_bound_demuxes_for_frontend_tune_start(&demux_ids)
             .err()
             .map(|error| {
-                let error = match guard
-                    .frontend_txn()
-                    .mark_frontend_boundary_failed(frontend_id, error.clone())
-                {
+                let error = match guard.frontend_txn().mark_frontend_boundary_failed(
+                    frontend_id,
+                    kind,
+                    error.clone(),
+                ) {
                     Ok(()) => error,
                     Err(mark) => {
                         guard.mark_service_critical();
@@ -6824,15 +6825,16 @@ fn stop_frontend_object_without_join(
         AidlObjectKind::Frontend,
     )?;
     let frontend_id = resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
-    if let Some(error) = guard
+    if let Some((failed_kind, error)) = guard
         .query()
         .frontend_runtime(frontend_id)?
         .stop_boundary_failure()
     {
         // 失敗した同種停止の再呼出しを成功とせず、異種停止で境界失敗を消さない。
-        return match kind {
-            FrontendWorkerKind::Tune => Err(error.clone()),
-            FrontendWorkerKind::Scan => Ok(()),
+        return if kind == failed_kind {
+            Err(error.clone())
+        } else {
+            Ok(())
         };
     }
     let replacement_generation = match reaper.pending_state(frontend_id, kind)? {
@@ -11879,10 +11881,56 @@ mod scan_contract_tests {
                     }
                 );
             }
+            let assert_repeated_stop_preserves_boundary = || {
+                let failed_kind = replacement.unwrap_or(old_kind);
+                let other_kind = match failed_kind {
+                    FrontendWorkerKind::Tune => FrontendWorkerKind::Scan,
+                    FrontendWorkerKind::Scan => FrontendWorkerKind::Tune,
+                };
+                let expected_error = HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "demux runtimeのライフサイクルが不正です",
+                );
+                let before = runtime
+                    .lock()
+                    .unwrap()
+                    .query()
+                    .frontend_runtime_snapshot(frontend_id.0)
+                    .unwrap();
+                assert_eq!(before.generation, generation + 1);
+                assert_eq!(before.state, FrontendRuntimeState::Failed);
+                assert_eq!(before.last_error.as_ref(), Some(&expected_error));
+                for kind in [other_kind, failed_kind, other_kind, failed_kind] {
+                    let result =
+                        stop_operation_for_test(&runtime, object_id, object_generation, kind);
+                    if kind == failed_kind {
+                        assert!(matches!(
+                            result,
+                            Err(crate::object_method_use_case::ObjectMethodUseCaseBuildError::Runtime(error))
+                                if error == expected_error
+                        ));
+                    } else {
+                        assert!(result.is_ok());
+                    }
+                    let snapshot = runtime
+                        .lock()
+                        .unwrap()
+                        .query()
+                        .frontend_runtime_snapshot(frontend_id.0)
+                        .unwrap();
+                    assert_eq!(snapshot, before);
+                }
+            };
+            if !unfenced {
+                assert_repeated_stop_preserves_boundary();
+            }
             release_tx.send(()).unwrap();
             reaper
                 .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
                 .unwrap();
+            if !unfenced {
+                assert_repeated_stop_preserves_boundary();
+            }
             let mut guard = runtime.lock().unwrap();
             let snapshot = guard
                 .query()

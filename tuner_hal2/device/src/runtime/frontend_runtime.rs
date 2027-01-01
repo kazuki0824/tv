@@ -9,7 +9,7 @@ use super::tune_txn::{BackendTuneRollbackFailure, BackendTuneStep};
 use super::{
     FrontendLivePumpProgress, FrontendLivePumpProgressSnapshot, FrontendLivePumpReport,
     FrontendLiveReaderDescriptor, FrontendScanPhase, FrontendScanSession,
-    FrontendWorkerCancelReason,
+    FrontendWorkerCancelReason, FrontendWorkerKind,
 };
 
 const FRONTEND_RUNTIME_DIAGNOSTIC_CAPACITY: usize = 64;
@@ -40,7 +40,7 @@ enum FrontendPhase {
     Scanning,
     Closing,
     Failed,
-    FailedBoundary,
+    FailedBoundary(FrontendWorkerKind),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -300,7 +300,9 @@ impl FrontendRuntime {
                 generation: self.generation,
             },
             FrontendPhase::Closing => FrontendRuntimeState::Closing,
-            FrontendPhase::Failed | FrontendPhase::FailedBoundary => FrontendRuntimeState::Failed,
+            FrontendPhase::Failed | FrontendPhase::FailedBoundary(_) => {
+                FrontendRuntimeState::Failed
+            }
         }
     }
     pub fn signal_state(&self) -> FrontendSignalState {
@@ -721,17 +723,18 @@ impl FrontendRuntime {
         self.mark_idle();
     }
 
-    pub fn mark_stop_boundary_failed(&mut self, error: HalError) {
+    pub fn mark_stop_boundary_failed(&mut self, kind: FrontendWorkerKind, error: HalError) {
         // 世代遮断済みの停止ではIdle成功を公開せず元の境界失敗を保持する。
         self.mark_failed(error);
-        self.phase = FrontendPhase::FailedBoundary;
+        self.phase = FrontendPhase::FailedBoundary(kind);
     }
 
-    pub fn stop_boundary_failure(&self) -> Option<&HalError> {
-        if self.phase == FrontendPhase::FailedBoundary {
-            self.last_error.as_ref()
-        } else {
-            None
+    pub fn stop_boundary_failure(&self) -> Option<(FrontendWorkerKind, &HalError)> {
+        match self.phase {
+            FrontendPhase::FailedBoundary(kind) => {
+                self.last_error.as_ref().map(|error| (kind, error))
+            }
+            _ => None,
         }
     }
 
@@ -1141,6 +1144,28 @@ mod tests {
             .unwrap();
         assert_eq!(runtime.state(), FrontendRuntimeState::Tuning { generation });
         assert!(runtime.live_reader_descriptor().is_some());
+    }
+
+    #[test]
+    fn stop_boundary_failure_belongs_to_failed_operation_until_next_boundary() {
+        let error = HalError::Unsupported("demux boundary failure");
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for close in [false, true] {
+                let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
+                runtime.fence_for_worker_replacement(1).unwrap();
+                runtime.mark_stop_boundary_failed(kind, error.clone());
+                assert_eq!(runtime.state(), FrontendRuntimeState::Failed);
+                assert_eq!(runtime.stop_boundary_failure(), Some((kind, &error)));
+                if close {
+                    runtime.clear_live_reader_and_mark_closing();
+                    assert_eq!(runtime.state(), FrontendRuntimeState::Closing);
+                } else {
+                    runtime.fence_for_worker_replacement(2).unwrap();
+                    assert_eq!(runtime.state(), FrontendRuntimeState::Idle);
+                }
+                assert_eq!(runtime.stop_boundary_failure(), None);
+            }
+        }
     }
 
     #[test]

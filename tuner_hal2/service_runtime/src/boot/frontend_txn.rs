@@ -487,10 +487,11 @@ impl<'a> FrontendTxn<'a> {
     pub(crate) fn mark_frontend_boundary_failed(
         &mut self,
         frontend_id: FrontendRuntimeId,
+        kind: FrontendWorkerKind,
         error: HalError,
     ) -> Result<(), HalError> {
         self.advertised_frontend_runtime_mut(frontend_id)?
-            .mark_stop_boundary_failed(error);
+            .mark_stop_boundary_failed(kind, error);
         Ok(())
     }
 
@@ -505,7 +506,11 @@ impl<'a> FrontendTxn<'a> {
             PipelineBoundaryReason::FrontendUnbind,
         );
         if let Err(error) = &result {
-            self.mark_frontend_boundary_failed(frontend_id, error.clone())?;
+            self.mark_frontend_boundary_failed(
+                frontend_id,
+                FrontendWorkerKind::Tune,
+                error.clone(),
+            )?;
         }
         result
     }
