@@ -7967,10 +7967,13 @@ mod scan_contract_tests {
         SharedRuntime,
         Vec<crate::registry::DemuxRuntimeId>,
         crate::dvb_test_adapter::DvbTestAdapter,
+        AidlObjectId,
+        AidlObjectGeneration,
     ) {
         let adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        open_stop_kind_test_frontend(&runtime, frontend_id, &adapter);
+        let (object_id, object_generation) =
+            open_stop_kind_test_frontend(&runtime, frontend_id, &adapter);
         let ids = {
             let mut service = runtime.lock().unwrap();
             for _ in 0..2 {
@@ -7989,7 +7992,7 @@ mod scan_contract_tests {
             }
             ids
         };
-        (runtime, ids, adapter)
+        (runtime, ids, adapter, object_id, object_generation)
     }
 
     #[cfg(feature = "test-playback-fmq")]
@@ -8009,49 +8012,19 @@ mod scan_contract_tests {
     }
 
     #[cfg(feature = "test-playback-fmq")]
-    fn open_rollback_batch_probe_filters(
-        service: &mut TunerServiceRuntime,
-        ids: &[crate::registry::DemuxRuntimeId],
-    ) {
-        // 退避後の未使用Filterは復元で消え、確定では残る。
-        for &id in ids {
-            register_rollback_batch_section_filter(service, id, 200);
-        }
-    }
-
-    #[cfg(feature = "test-playback-fmq")]
-    fn rollback_batch_probe_filters_present(
-        service: &TunerServiceRuntime,
-        ids: &[crate::registry::DemuxRuntimeId],
-    ) -> Vec<bool> {
-        ids.iter()
-            .map(|id| {
-                match service
-                    .registry()
-                    .demux_runtime(*id)
-                    .unwrap()
-                    .filter_snapshot(200)
-                {
-                    Ok(_) => true,
-                    Err(error) => {
-                        assert_eq!(
-                            error,
-                            maleicacid_tuner_hal2_demux::DemuxRuntimeError::filter_missing(200)
-                        );
-                        false
-                    }
-                }
-            })
-            .collect()
-    }
-
-    #[cfg(feature = "test-playback-fmq")]
     #[test]
-    fn prepare_bound_demux_rollback_discards_partial_batch_on_actual_gate_failure() {
-        let frontend_id = 1_000_014;
+    fn bound_demux_replacement_preflight_rejects_gate_failure_without_snapshot() {
+        let frontend_id = FrontendRuntimeId(1_000_014);
         for failure in [Some(0), Some(1), Some(2), None] {
-            let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
+            let (runtime, ids, _adapter, object_id, object_generation) =
+                rollback_batch_test_runtime(frontend_id.0);
+            let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
             let mut service = runtime.lock().unwrap();
+            let before = service
+                .query()
+                .frontend_runtime(frontend_id)
+                .unwrap()
+                .generation();
             if let Some(failure) = failure {
                 service
                     .registry()
@@ -8061,233 +8034,78 @@ mod scan_contract_tests {
             }
             for _ in 0..3 {
                 let result = service
-                    .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id));
+                    .query()
+                    .bound_demux_ids_for_replacement(frontend_id);
                 if let Some(failure) = failure {
-                    assert!(matches!(
-                        result.unwrap_err(),
+                    assert!(matches!(result.unwrap_err(),
                         HalError::FilterGateLockPoisoned { filter_id: Some(id), .. }
-                            if id == 100 + failure as i32
-                    ));
-                } else {
-                    let tokens = result.unwrap();
-                    assert_eq!(rollback_batch_counts(&service, &ids), [1, 1, 1]);
-                    service
-                        .frontend_txn()
-                        .commit_bound_demux_runtime_rollback_tokens(tokens)
-                        .unwrap();
-                }
-                assert_eq!(
-                    rollback_batch_counts(&service, &ids),
-                    [0, 0, 0],
-                    "failure={failure:?}"
-                );
-            }
-        }
-    }
-
-    #[cfg(feature = "test-playback-fmq")]
-    #[test]
-    fn bound_demux_completion_continues_after_stale_commit_or_failed_restore() {
-        use maleicacid_tuner_hal2_demux::{
-            DemuxRuntimeRollbackRestoreRequest, DemuxRuntimeRollbackTokenPrepareRequest,
-        };
-        let frontend_id = 1_000_014;
-        for restore in [false, true] {
-            for failure in [Some(0), Some(1), Some(2), None] {
-                let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
-                let mut service = runtime.lock().unwrap();
-                let tokens = service
-                    .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-                    .unwrap();
-                assert_eq!(rollback_batch_counts(&service, &ids), [1, 1, 1]);
-                if let Some(failure) = failure {
-                    let demux = service
-                        .registry_mut_for_test()
-                        .demux_runtime_mut(ids[failure])
-                        .unwrap();
-                    if restore {
-                        demux.poison_filter_producer_gate_for_test(100 + failure as i32);
-                    } else {
-                        // 同じ発行元で後続の復元を完了して古い票を失効させる。
-                        let newer = demux
-                            .rollback_token_from_typed_request(
-                                DemuxRuntimeRollbackTokenPrepareRequest::new(ids[failure].0),
-                            )
-                            .unwrap();
-                        demux
-                            .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(
-                                newer,
-                            ))
-                            .unwrap();
-                    }
-                }
-                open_rollback_batch_probe_filters(&mut service, &ids);
-                let result = if restore {
-                    service
-                        .frontend_txn()
-                        .restore_bound_demux_runtime_rollback_tokens(tokens)
-                } else {
-                    service
-                        .frontend_txn()
-                        .commit_bound_demux_runtime_rollback_tokens(tokens)
-                };
-                if let Some(failure) = failure {
-                    let error = result.unwrap_err();
-                    if restore {
+                        if id == 100 + failure as i32));
+                    for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                        let prepared = prepare_frontend_worker_replacement(
+                            &mut service,
+                            &reaper,
+                            frontend_id,
+                            object_id,
+                            object_generation,
+                            kind,
+                            None,
+                            false,
+                        );
                         assert!(
-                            matches!(error, HalError::FilterGateLockPoisoned { filter_id: Some(id), .. }
+                            matches!(prepared, Err(HalError::FilterGateLockPoisoned { filter_id: Some(id), .. })
                             if id == 100 + failure as i32)
                         );
-                    } else {
                         assert_eq!(
-                            error,
-                            HalError::invalid_state(
-                                HalInvalidStateKind::InvalidLifecycle,
-                                "demux runtimeのライフサイクルが不正です",
-                            )
+                            service
+                                .query()
+                                .frontend_runtime(frontend_id)
+                                .unwrap()
+                                .generation(),
+                            before
                         );
+                        assert!(!reaper.has_pending_frontend(frontend_id).unwrap());
                     }
                 } else {
                     result.unwrap();
                 }
-                assert_eq!(
-                    rollback_batch_counts(&service, &ids),
-                    [0, 0, 0],
-                    "restore={restore} failure={failure:?}"
-                );
-                let expected = (0..ids.len())
-                    .map(|index| !restore || failure == Some(index))
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    rollback_batch_probe_filters_present(&service, &ids),
-                    expected,
-                    "restore={restore} failure={failure:?}"
-                );
-            }
-        }
-    }
-
-    #[cfg(feature = "test-playback-fmq")]
-    #[test]
-    fn bound_demux_completion_rejects_replaced_issuer_and_preserves_new_snapshot() {
-        use maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackTokenPrepareRequest;
-        let frontend_id = 1_000_014;
-        for restore in [false, true] {
-            for replaced in 0..3 {
-                let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
-                let mut service = runtime.lock().unwrap();
-                let tokens = service
-                    .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-                    .unwrap();
-                let registry = service.registry_mut_for_test();
-                let entry = registry.unregister_demux(ids[replaced]).unwrap().unwrap();
-                registry.register_demux(entry).unwrap();
-                service
-                    .set_demux_frontend_data_source(ids[replaced].0, frontend_id)
-                    .unwrap();
-                let replacement = service
-                    .registry_mut_for_test()
-                    .demux_runtime_mut(ids[replaced])
-                    .unwrap()
-                    .rollback_token_from_typed_request(
-                        DemuxRuntimeRollbackTokenPrepareRequest::new(ids[replaced].0),
-                    )
-                    .unwrap();
-                // 数値ID・番号・世代が一致しても、別lifetimeの票は消費しない。
-                assert_eq!(tokens[replaced].demux_id(), replacement.demux_id());
-                assert_eq!(tokens[replaced].sequence(), replacement.sequence());
-                assert_eq!(tokens[replaced].generation(), replacement.generation());
-                open_rollback_batch_probe_filters(&mut service, &ids);
-                let result = if restore {
-                    service
-                        .frontend_txn()
-                        .restore_bound_demux_runtime_rollback_tokens(tokens)
-                } else {
-                    service
-                        .frontend_txn()
-                        .commit_bound_demux_runtime_rollback_tokens(tokens)
-                };
-                assert_eq!(
-                    result.unwrap_err(),
-                    HalError::invalid_state(
-                        HalInvalidStateKind::InvalidLifecycle,
-                        "demux runtimeのライフサイクルが不正です",
-                    )
-                );
-                let mut expected = [0, 0, 0];
-                expected[replaced] = 1;
-                assert_eq!(rollback_batch_counts(&service, &ids), expected);
-                let expected_filters = (0..ids.len())
-                    .map(|index| !restore || index == replaced)
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    rollback_batch_probe_filters_present(&service, &ids),
-                    expected_filters,
-                    "restore={restore} replaced={replaced}"
-                );
-                service
-                    .frontend_txn()
-                    .commit_bound_demux_runtime_rollback_tokens(vec![replacement])
-                    .unwrap();
                 assert_eq!(rollback_batch_counts(&service, &ids), [0, 0, 0]);
-                assert_eq!(
-                    rollback_batch_probe_filters_present(&service, &ids),
-                    expected_filters
-                );
             }
         }
     }
 
-    #[cfg(feature = "test-playback-fmq")]
-    #[test]
-    fn bound_demux_completion_preserves_primary_when_issuer_disappears() {
-        let frontend_id = 1_000_014;
-        for restore in [false, true] {
-            for missing in 0..3 {
-                let (runtime, ids, _adapter) = rollback_batch_test_runtime(frontend_id);
-                let mut service = runtime.lock().unwrap();
-                let tokens = service
-                    .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-                    .unwrap();
-                service
+    // 発行元のsequenceだけを比較する試験用probe。保存票は直後に同じ発行元で消費する。
+    fn probe_bound_demux_rollback_sequences(
+        service: &mut TunerServiceRuntime,
+        frontend_id: FrontendRuntimeId,
+    ) -> Vec<(crate::registry::DemuxRuntimeId, u64, Option<u64>)> {
+        use maleicacid_tuner_hal2_demux::{
+            DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackTokenPrepareRequest,
+        };
+        service
+            .registry()
+            .frontend_bound_demux_ids(frontend_id)
+            .into_iter()
+            .map(|id| {
+                let demux = service
                     .registry_mut_for_test()
-                    .unregister_demux(ids[missing])
+                    .demux_runtime_mut(id)
                     .unwrap();
-                let remaining: Vec<_> = ids
-                    .iter()
-                    .copied()
-                    .filter(|id| *id != ids[missing])
-                    .collect();
-                open_rollback_batch_probe_filters(&mut service, &remaining);
-                let result = if restore {
-                    service
-                        .frontend_txn()
-                        .restore_bound_demux_runtime_rollback_tokens(tokens)
-                } else {
-                    service
-                        .frontend_txn()
-                        .commit_bound_demux_runtime_rollback_tokens(tokens)
-                };
-                let error = result.unwrap_err();
-                let detail = if restore {
-                    "bound demux runtime is missing while restoring tune rollback snapshot"
-                } else {
-                    "bound demux runtime is missing while committing tune boundary"
-                };
-                assert_eq!(
-                    error.primary_error(),
-                    &HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, detail)
-                );
-                assert!(error.cleanup_error().is_none());
-                // 元runtimeの保存分は解放済み。残る両発行元も取り残さない。
-                assert_eq!(rollback_batch_counts(&service, &remaining), [0, 0]);
-                assert_eq!(
-                    rollback_batch_probe_filters_present(&service, &remaining),
-                    [!restore, !restore],
-                    "restore={restore} missing={missing}"
-                );
-            }
-        }
+                let token = demux
+                    .rollback_token_from_typed_request(
+                        DemuxRuntimeRollbackTokenPrepareRequest::new(id.0),
+                    )
+                    .unwrap();
+                #[cfg(feature = "test-playback-fmq")]
+                let sequence = Some(token.sequence());
+                #[cfg(not(feature = "test-playback-fmq"))]
+                let sequence = None;
+                let generation = token.generation();
+                demux
+                    .commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(token))
+                    .unwrap();
+                (id, generation, sequence)
+            })
+            .collect()
     }
 
     #[test]
@@ -8301,11 +8119,10 @@ mod scan_contract_tests {
             open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
         let control = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         open_stop_kind_test_frontend(&control, frontend_id, &dvb_adapter);
-        let expected_tokens = control
-            .lock()
-            .unwrap()
-            .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-            .unwrap();
+        let expected_tokens = probe_bound_demux_rollback_sequences(
+            &mut control.lock().unwrap(),
+            FrontendRuntimeId(frontend_id),
+        );
         assert_eq!(expected_tokens.len(), 1);
         let (reaper, reservation) =
             reserve_full_reaper_for_test(&runtime, FrontendRuntimeId(frontend_id));
@@ -8388,39 +8205,9 @@ mod scan_contract_tests {
         }
         // 同じ初期状態のDemuxが初めて発行する票と照合し、失敗時の余分な退避を検出する。
         let mut guard = runtime.lock().unwrap();
-        let actual_tokens = guard
-            .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-            .unwrap();
-        assert_eq!(
-            actual_tokens
-                .iter()
-                .map(|token| (
-                    token.demux_id(),
-                    token.generation(),
-                    #[cfg(feature = "test-playback-fmq")]
-                    token.sequence(),
-                ))
-                .collect::<Vec<_>>(),
-            expected_tokens
-                .iter()
-                .map(|token| (
-                    token.demux_id(),
-                    token.generation(),
-                    #[cfg(feature = "test-playback-fmq")]
-                    token.sequence(),
-                ))
-                .collect::<Vec<_>>()
-        );
-        guard
-            .frontend_txn()
-            .commit_bound_demux_runtime_rollback_tokens(actual_tokens)
-            .unwrap();
-        control
-            .lock()
-            .unwrap()
-            .frontend_txn()
-            .commit_bound_demux_runtime_rollback_tokens(expected_tokens)
-            .unwrap();
+        let actual_tokens =
+            probe_bound_demux_rollback_sequences(&mut guard, FrontendRuntimeId(frontend_id));
+        assert_eq!(actual_tokens, expected_tokens);
         reaper.release_replacement_reservation(reservation).unwrap();
     }
 
@@ -8951,11 +8738,10 @@ mod scan_contract_tests {
                 open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
             let control = Arc::new(Mutex::new(TunerServiceRuntime::new()));
             open_stop_kind_test_frontend(&control, frontend_id, &dvb_adapter);
-            let expected_tokens = control
-                .lock()
-                .unwrap()
-                .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-                .unwrap();
+            let expected_tokens = probe_bound_demux_rollback_sequences(
+                &mut control.lock().unwrap(),
+                FrontendRuntimeId(frontend_id),
+            );
             assert_eq!(expected_tokens.len(), 1);
             let request = FrontendTuneRequest {
                 system: FrontendSystem::IsdbT,
@@ -9082,41 +8868,12 @@ mod scan_contract_tests {
                 );
                 // 継続自体が不要な復元票を発行していないことも比較する。
                 let mut guard = runtime.lock().unwrap();
-                let actual_tokens = guard
-                    .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-                    .unwrap();
-                assert_eq!(
-                    actual_tokens
-                        .iter()
-                        .map(|token| (
-                            token.demux_id(),
-                            token.generation(),
-                            #[cfg(feature = "test-playback-fmq")]
-                            token.sequence(),
-                        ))
-                        .collect::<Vec<_>>(),
-                    expected_tokens
-                        .iter()
-                        .map(|token| (
-                            token.demux_id(),
-                            token.generation(),
-                            #[cfg(feature = "test-playback-fmq")]
-                            token.sequence(),
-                        ))
-                        .collect::<Vec<_>>()
+                let actual_tokens = probe_bound_demux_rollback_sequences(
+                    &mut guard,
+                    FrontendRuntimeId(frontend_id),
                 );
-                guard
-                    .frontend_txn()
-                    .commit_bound_demux_runtime_rollback_tokens(actual_tokens)
-                    .unwrap();
-                drop(guard);
+                assert_eq!(actual_tokens, expected_tokens);
             }
-            control
-                .lock()
-                .unwrap()
-                .frontend_txn()
-                .commit_bound_demux_runtime_rollback_tokens(expected_tokens)
-                .unwrap();
         }
     }
 

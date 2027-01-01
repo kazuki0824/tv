@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::FrontendWorkerStopOutcome;
 use super::{
     live_reader_descriptor_for_frontend_entry, FrontendLivePumpProgress, FrontendLivePumpReport,
     FrontendSignalState, FrontendTuneRequest, FrontendWorkerCancelReason, FrontendWorkerContext,
@@ -5,18 +7,12 @@ use super::{
     PipelineBoundaryReason, TunerServiceRuntime,
 };
 #[cfg(test)]
-use super::{DemuxRuntimeId, FrontendWorkerStopOutcome};
-#[cfg(test)]
 use crate::frontend_ops::FrontendWorkerTerminalEvent;
 #[cfg(test)]
 use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCase;
 #[cfg(test)]
 use crate::frontend_worker_txn::take_registry_completed_fixture;
 use maleicacid_tuner_hal2_common::{FrontendRuntimeId, FrontendScanRequest};
-#[cfg(test)]
-use maleicacid_tuner_hal2_common::{fail_after_cleanup, FirstErrorCollector};
-#[cfg(test)]
-use maleicacid_tuner_hal2_demux::{DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest, DemuxRuntimeRollbackToken};
 use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
 use maleicacid_tuner_hal2_device::{
     BackendTuneRollbackFailure, BackendTuneStep, FrontendBackendSubmitFailure,
@@ -103,13 +99,6 @@ impl FrontendTxn<'_> {
     }
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy)]
-enum DemuxRollbackCompletion {
-    Restore,
-    Commit,
-}
-
 pub(crate) struct FrontendTxn<'a> {
     runtime: &'a mut TunerServiceRuntime,
 }
@@ -179,73 +168,6 @@ impl<'a> FrontendTxn<'a> {
                     })
             })
             .then_some(generation))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn restore_bound_demux_runtime_rollback_tokens(
-        &mut self,
-        tokens: Vec<DemuxRuntimeRollbackToken>,
-    ) -> Result<(), HalError> {
-        self.complete_bound_demux_runtime_rollback_tokens(tokens, DemuxRollbackCompletion::Restore)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn commit_bound_demux_runtime_rollback_tokens(
-        &mut self,
-        tokens: Vec<DemuxRuntimeRollbackToken>,
-    ) -> Result<(), HalError> {
-        self.complete_bound_demux_runtime_rollback_tokens(tokens, DemuxRollbackCompletion::Commit)
-    }
-
-    #[cfg(test)]
-    fn complete_bound_demux_runtime_rollback_tokens(
-        &mut self,
-        tokens: Vec<DemuxRuntimeRollbackToken>,
-        completion: DemuxRollbackCompletion,
-    ) -> Result<(), HalError> {
-        let mut failures = FirstErrorCollector::new();
-        for token in tokens {
-            failures.push_result(self.complete_demux_rollback_token(token, completion));
-        }
-        failures.into_result()
-    }
-
-    #[cfg(test)]
-    fn complete_demux_rollback_token(
-        &mut self,
-        token: DemuxRuntimeRollbackToken,
-        completion: DemuxRollbackCompletion,
-    ) -> Result<(), HalError> {
-        // 票は同じserviceのregistryから発行したもの。発行元runtimeが既に解放された
-        // 場合はsnapshotも破棄済みなので別runtimeで復元・確定しない。
-        let demux = self
-            .runtime
-            .registry
-            .demux_runtime_mut(DemuxRuntimeId(token.demux_id()))
-            .ok_or_else(|| {
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    match completion {
-                        DemuxRollbackCompletion::Restore => {
-                            "bound demux runtime is missing while restoring tune rollback snapshot"
-                        }
-                        DemuxRollbackCompletion::Commit => {
-                            "bound demux runtime is missing while committing tune boundary"
-                        }
-                    },
-                )
-            })?;
-        match completion {
-            DemuxRollbackCompletion::Restore => {
-                demux.restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
-            }
-            DemuxRollbackCompletion::Commit => {
-                demux.commit_rollback_request(DemuxRuntimeRollbackCommitRequest::new(token))
-            }
-        }
-        .map_err(|failure| {
-            super::demux_runtime_error_to_hal(&super::demux_rollback_issuer_failure(failure))
-        })
     }
 
     pub(crate) fn record_frontend_signal_state(

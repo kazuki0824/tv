@@ -19228,6 +19228,38 @@ mod tests {
     }
 
     #[test]
+    fn frontend_replacement_queue_preflight_reads_dvr_epoch_without_snapshot() {
+        for kind in [DvrKind::Record, DvrKind::Playback] {
+            for poisoned in [false, true] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_dvr(DemuxRuntime::open_dvr_runtime(33, 1, kind, 4096, true))
+                    .unwrap();
+                let before = demux.dvr_snapshot(33).unwrap();
+                if poisoned {
+                    demux.poison_dvr_epoch_for_test(33);
+                }
+                for _ in 0..2 {
+                    let result = demux.validate_frontend_replacement_queue_state();
+                    if poisoned {
+                        let error = result.unwrap_err();
+                        assert_eq!(error.id, Some(33));
+                        assert!(matches!(
+                            error.kind,
+                            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
+                        ));
+                    } else {
+                        result.unwrap();
+                    }
+                    assert_eq!(demux.dvr_snapshot(33).unwrap(), before);
+                    assert_eq!(demux.generation(), 1);
+                    assert_eq!(demux.rollback_snapshot_count_for_test(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dvr_configure_reports_actual_commit_rejection_and_generation_isolation() {
         for kind in [DvrKind::Record, DvrKind::Playback] {
             for (generation, poison, isolation_fault) in [

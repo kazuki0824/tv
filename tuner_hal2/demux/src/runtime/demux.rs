@@ -1910,6 +1910,43 @@ impl DemuxRuntime {
         }
     }
 
+    fn rollback_filter_positions(
+        &self,
+    ) -> impl Iterator<Item = Result<(i32, FilterRollbackDeliveryPosition), DemuxRuntimeError>> + '_
+    {
+        self.filter_producer_gates.iter().map(|(id, gate)| {
+            gate.rollback_delivery_position()
+                .map(|position| (*id, position))
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))
+        })
+    }
+
+    fn rollback_dvr_positions(
+        &self,
+    ) -> impl Iterator<Item = Result<(i32, DvrRollbackQueuePosition), DemuxRuntimeError>> + '_ {
+        self.dvrs.iter().map(|(id, dvr)| {
+            let position = self
+                .dvr_queue_runtimes
+                .get(id)
+                .ok_or_else(|| DemuxRuntimeError::queue_missing(*id))?
+                .rollback_dvr_position()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
+            if !dvr.state().is_closed_or_failed() && !position.is_open() {
+                return Err(DemuxRuntimeError::invalid_state(*id));
+            }
+            Ok((*id, position))
+        })
+    }
+
+    /// Frontend置換による世代遮断前に既存キューの状態を読取確認する。
+    /// 変更を戻す必要がないため、保管用snapshotや復元票は発行しない。
+    pub fn validate_frontend_replacement_queue_state(&self) -> Result<(), DemuxRuntimeError> {
+        self.rollback_filter_positions()
+            .try_for_each(|position| position.map(|_| ()))?;
+        self.rollback_dvr_positions()
+            .try_for_each(|position| position.map(|_| ()))
+    }
+
     pub fn rollback_token_from_typed_request(
         &mut self,
         request: DemuxRuntimeRollbackTokenPrepareRequest,
@@ -1918,30 +1955,11 @@ impl DemuxRuntime {
             return Err(DemuxRuntimeError::invalid_state(request.demux_id));
         }
         let delivery_positions = self
-            .filter_producer_gates
-            .iter()
-            .map(|(id, gate)| {
-                gate.rollback_delivery_position()
-                    .map(|position| (*id, position))
-                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))
-            })
+            .rollback_filter_positions()
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         let dvr_positions = self
-            .dvrs
-            .iter()
-            .map(|(id, dvr)| {
-                let position = self
-                    .dvr_queue_runtimes
-                    .get(id)
-                    .ok_or_else(|| DemuxRuntimeError::queue_missing(*id))?
-                    .rollback_dvr_position()
-                    .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
-                if !dvr.state().is_closed_or_failed() && !position.is_open() {
-                    return Err(DemuxRuntimeError::invalid_state(*id));
-                }
-                Ok((*id, position))
-            })
-            .collect::<Result<BTreeMap<_, _>, DemuxRuntimeError>>()?;
+            .rollback_dvr_positions()
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
         let token_id = self.next_rollback_token_id;
         self.next_rollback_token_id = self
             .next_rollback_token_id

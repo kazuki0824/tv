@@ -19,10 +19,10 @@ use maleicacid_tuner_hal2_demux::config::{
 };
 use maleicacid_tuner_hal2_demux::OpenFilterRequest;
 use maleicacid_tuner_hal2_demux::{
-    DemuxRuntimeError, DemuxRuntimeErrorKind, DemuxRuntimeState,
-    DvrKind, DvrRuntimeState, FilterCallbackOrderPlan, PipelineBoundaryReason, PipelineDiagnostic,
-    PipelineReport, PipelineResetReport, ReleaseOnlyFilterAvBacking, StreamBoundaryReport,
-    TsInputOrigin, TsPacketValidationError, ValidatedTsPacket,
+    DemuxRuntimeError, DemuxRuntimeErrorKind, DemuxRuntimeState, DvrKind, DvrRuntimeState,
+    FilterCallbackOrderPlan, PipelineBoundaryReason, PipelineDiagnostic, PipelineReport,
+    PipelineResetReport, ReleaseOnlyFilterAvBacking, StreamBoundaryReport, TsInputOrigin,
+    TsPacketValidationError, ValidatedTsPacket,
 };
 #[cfg(test)]
 use maleicacid_tuner_hal2_descrambler::DescramblerKeyToken;
@@ -774,21 +774,6 @@ struct DescramblePacketDecision<'a> {
 
 mod demux_error;
 pub(super) use demux_error::demux_runtime_error_to_hal;
-
-// 呼出し元は同じserviceから発行した票を同じregistryのruntimeへ返している。
-// 発行元が解放済み・置換済みの場合は旧snapshotも存在しない。
-// 別serviceの復元票を扱う公開境界ではこの変換を使用しない。
-fn demux_rollback_issuer_failure(
-    failure: maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackFailure,
-) -> maleicacid_tuner_hal2_demux::DemuxRuntimeError {
-    match failure {
-        maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackFailure::Failed(error) => error,
-        maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackFailure::Rejected { error, token } => {
-            drop(token);
-            error
-        }
-    }
-}
 
 fn descrambler_session_failure_to_hal(kind: DescramblerSessionFailureKind) -> HalError {
     match kind {
