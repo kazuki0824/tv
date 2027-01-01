@@ -827,13 +827,19 @@ fn finish_replacement_with_reservation<T>(
     }
 }
 
+struct FrontendReplacementFailure {
+    replacement_generation: u64,
+    cleanup_generation: u64,
+    public_error: HalError,
+}
+
 fn mark_frontend_replacement_wait_failure(
     runtime: &SharedRuntime,
     target: FrontendWorkerCleanupTarget,
     generation: u64,
     mut public_error: HalError,
     update_reservation: impl FnOnce() -> Result<(), HalError>,
-) -> (HalError, u64) {
+) -> FrontendReplacementFailure {
     let mut cleanup_generation = generation;
     match lock_runtime(
         runtime,
@@ -900,20 +906,27 @@ fn mark_frontend_replacement_wait_failure(
         }
     }
 
-    (public_error, cleanup_generation)
+    FrontendReplacementFailure {
+        replacement_generation: generation,
+        cleanup_generation,
+        public_error,
+    }
 }
 
 fn frontend_replacement_failure_job(
     target: FrontendWorkerCleanupTarget,
     kind: FrontendWorkerKind,
-    generation: u64,
-    cleanup_generation: u64,
+    failure: FrontendReplacementFailure,
     fenced_demux_generations: BoundDemuxGenerationSnapshot,
     tickets: FrontendWorkerReaperTicketGroup,
     cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
     transferred_at: Instant,
-    public_error: HalError,
 ) -> FrontendWorkerReaperJob {
+    let FrontendReplacementFailure {
+        replacement_generation,
+        cleanup_generation,
+        public_error,
+    } = failure;
     let deadline_diagnostic_sink = cleanup_diagnostic_sink.clone();
     FrontendWorkerReaperJob {
         caller: None,
@@ -946,7 +959,7 @@ fn frontend_replacement_failure_job(
                         target,
                         kind,
                         stopped_generation,
-                        generation,
+                        replacement_generation,
                         Err(error),
                     )
                 },
@@ -970,7 +983,7 @@ fn frontend_replacement_failure_job(
                 cleanup_diagnostic_sink,
                 target,
                 kind,
-                generation,
+                replacement_generation,
                 &outcomes,
                 terminal_acceptance,
                 release_result.and_then(|result| {
@@ -1004,20 +1017,19 @@ fn transfer_frontend_replacement_wait_failure(
     transferred_at: Instant,
     public_error: HalError,
 ) -> HalError {
-    let (public_error, cleanup_generation) =
+    let failure =
         mark_frontend_replacement_wait_failure(runtime, target, generation, public_error, || {
             reservation.update_group_value(FrontendWorkerReaperPendingState::CleanupOnly)
         });
+    let public_error = failure.public_error.clone();
     let job = frontend_replacement_failure_job(
         target,
         kind,
-        generation,
-        cleanup_generation,
+        failure,
         fenced_demux_generations,
         tickets,
         cleanup_diagnostic_sink,
         transferred_at,
-        public_error.clone(),
     );
     if let Err(transfer_error) = reaper.enqueue_with_replacement_reservation(job, reservation) {
         TunerServiceRuntime::mark_shared_service_critical(runtime);
@@ -1080,23 +1092,22 @@ fn wait_for_replacement_on_reaper(
         Ok(handoff) => Ok(handoff),
         Err(mpsc::RecvTimeoutError::Timeout) => {
             // receiverを保持したまま失敗状態へ移る。laneは同じ予約をまだ解放できない。
-            let (error, cleanup_generation) = mark_frontend_replacement_wait_failure(
+            let failure = mark_frontend_replacement_wait_failure(
                 runtime,
                 target,
                 generation,
                 timeout,
                 || reservation_update.update(FrontendWorkerReaperPendingState::CleanupOnly),
             );
+            let error = failure.public_error.clone();
             let late_job = frontend_replacement_failure_job(
                 target,
                 kind,
-                generation,
-                cleanup_generation,
+                failure,
                 std::mem::take(fenced_demux_generations),
                 FrontendWorkerReaperTicketGroup::new(Vec::new()),
                 cleanup_diagnostic_sink.clone(),
                 Instant::now(),
-                error.clone(),
             );
             if late_sender.send(late_job).is_err() {
                 TunerServiceRuntime::mark_shared_service_critical(runtime);
@@ -1832,25 +1843,29 @@ fn frontend_worker_stop_outcome_generation(outcome: &FrontendWorkerStopOutcome) 
     }
 }
 
-fn bound_demux_generations_are_fenced_at_or_after(
+fn bound_demux_has_unfenced_generation(
     guard: &TunerServiceRuntime,
     frontend_id: FrontendRuntimeId,
     expected: &[BoundDemuxGeneration],
-) -> Result<bool, HalError> {
-    // 閉じた個体は既に遮断済み。現存する同じ個体の世代だけを照合する。
-    guard
+    lookup_failures: &mut FirstErrorCollector<HalError>,
+) -> bool {
+    // 閉じた個体は既に遮断済み。照合不能な個体があっても別個体の遮断不成立を見逃さない。
+    let mut unfenced = false;
+    for current in guard
         .query()
         .iter_bound_demux_runtime_generations(frontend_id)
-        .try_fold(true, |fenced, current| {
-            let current = current?;
-            let valid = expected
-                .iter()
-                .find(|prior| current.same_lifetime(**prior))
-                .map_or(true, |prior| {
-                    current.stream_generation >= prior.stream_generation
+    {
+        match current {
+            Ok(current) => {
+                unfenced |= expected.iter().any(|prior| {
+                    current.same_lifetime(*prior)
+                        && current.stream_generation < prior.stream_generation
                 });
-            Ok(fenced && valid)
-        })
+            }
+            Err(error) => lookup_failures.push_error(error),
+        }
+    }
+    unfenced
 }
 
 fn bound_demux_snapshot_matches(
@@ -5281,28 +5296,39 @@ fn handle_frontend_worker_reaper_deadline(
             runtime,
             "service runtime lock poisoned at frontend worker reaper deadline",
         )?;
-        let query = guard.query();
-        let frontend = query.frontend_runtime(target.frontend_id())?;
-        let demux_fenced = bound_demux_generations_are_fenced_at_or_after(
+        let mut lookup_failures = FirstErrorCollector::new();
+        let frontend_unfenced = match guard.query().frontend_runtime(target.frontend_id()) {
+            Ok(frontend) => {
+                frontend.generation() < fenced_generation
+                    || frontend.live_reader_descriptor().is_some()
+            }
+            Err(error) => {
+                lookup_failures.push_error(error);
+                false
+            }
+        };
+        let demux_unfenced = bound_demux_has_unfenced_generation(
             &guard,
             target.frontend_id(),
             &expected_demux_generations,
-        )?;
-        let fenced = frontend.generation() >= fenced_generation
-            && frontend.live_reader_descriptor().is_none()
-            && demux_fenced;
-        if !fenced {
+            &mut lookup_failures,
+        );
+        if frontend_unfenced || demux_unfenced {
             guard.mark_service_critical();
-            return Err(HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend worker remained live without a valid generation fence",
-            ));
+            return fail_after_cleanup(
+                "frontend worker fence verification",
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend worker remained live without a valid generation fence",
+                ),
+                lookup_failures.into_result(),
+            );
         }
         // fence済みのstop/置換期限は物理workerの終了未確認を意味するだけで、
         // オブジェクトの恒久隔離を確定する根拠ではない。
         // 未完ticketと再利用禁止は既存reaper予約が所有し、遅延終端時に解除する。
         // 不正なfenceは上記のServiceCritical経路へ送る。
-        Ok(())
+        lookup_failures.into_result()
     })();
     let mut report = FrontendWorkerCleanupExecutionReport::new();
     report.push(deadline_step(deadline_error.clone()));
@@ -5814,13 +5840,15 @@ fn prepare_frontend_worker_replacement(
             let job = frontend_replacement_failure_job(
                 FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation),
                 kind,
-                generation,
-                generation,
+                FrontendReplacementFailure {
+                    replacement_generation: generation,
+                    cleanup_generation: generation,
+                    public_error: public_error.clone(),
+                },
                 fenced_demux_generations,
                 tickets,
                 cleanup_diagnostic_sink,
                 Instant::now(),
-                public_error.clone(),
             );
             if let Err(transfer_error) =
                 reaper.enqueue_with_replacement_reservation(job, reservation)
@@ -12044,11 +12072,31 @@ mod scan_contract_tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum DeadlineFenceCase {
+        Valid,
+        OldFrontendGeneration,
+        OldReader,
+        OldDemuxGeneration,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum MissingBoundDemux {
+        None,
+        RuntimeFirst,
+        RuntimeLast,
+        RuntimeThenObject,
+        ObjectThenRuntime,
+    }
+
     fn check_reaper_deadline_service_critical(
-        reader_remains: bool,
-        restore_old_demux_generation: bool,
-        expected_critical: bool,
+        case: DeadlineFenceCase,
+        missing: MissingBoundDemux,
+        replacement: bool,
     ) {
+        let reader_remains = case == DeadlineFenceCase::OldReader;
+        let restore_old_demux_generation = case == DeadlineFenceCase::OldDemuxGeneration;
+        let expected_critical = case != DeadlineFenceCase::Valid;
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = FrontendRuntimeId(1_000_015);
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
@@ -12076,10 +12124,18 @@ mod scan_contract_tests {
                     .frontend_txn()
                     .prepare_frontend_worker_replacement_generation(frontend_id)
                     .unwrap();
-                service
-                    .frontend_txn()
-                    .fence_frontend_worker_replacement_generation(frontend_id, next)
-                    .unwrap();
+                if case == DeadlineFenceCase::OldFrontendGeneration {
+                    // 次世代の遮断を要求したが、readerの解除だけが確定した状態。
+                    service
+                        .frontend_txn()
+                        .clear_frontend_live_reader_descriptor_and_idle(frontend_id)
+                        .unwrap();
+                } else {
+                    service
+                        .frontend_txn()
+                        .fence_frontend_worker_replacement_generation(frontend_id, next)
+                        .unwrap();
+                }
                 next
             };
             let rollback = service
@@ -12117,7 +12173,11 @@ mod scan_contract_tests {
                     .unwrap();
             }
             let frontend = service.query().frontend_runtime(frontend_id).unwrap();
-            assert_eq!(frontend.generation(), fenced_generation);
+            if case == DeadlineFenceCase::OldFrontendGeneration {
+                assert!(frontend.generation() < fenced_generation);
+            } else {
+                assert_eq!(frontend.generation(), fenced_generation);
+            }
             assert_eq!(frontend.live_reader_descriptor().is_some(), reader_remains);
             let actual = service
                 .query()
@@ -12132,6 +12192,29 @@ mod scan_contract_tests {
                 assert!(actual[0].stream_generation < expected[0].stream_generation);
             } else {
                 assert_eq!(actual[0].stream_generation, expected[0].stream_generation);
+            }
+            // 欠落を実際の結合一覧の先頭・末尾へ作る。複数欠落では異なる型付き原因を区別する。
+            let (missing_runtime, missing_object) = match missing {
+                MissingBoundDemux::None => (None, None),
+                MissingBoundDemux::RuntimeFirst => (Some(0), None),
+                MissingBoundDemux::RuntimeLast => (Some(i32::MAX), None),
+                MissingBoundDemux::RuntimeThenObject => (Some(0), Some(i32::MAX)),
+                MissingBoundDemux::ObjectThenRuntime => (Some(i32::MAX), Some(0)),
+            };
+            if let Some(id) = missing_object {
+                service.allocate_demux_runtime_for_public_id(id).unwrap();
+            }
+            for id in missing_runtime.into_iter().chain(missing_object) {
+                let registry = service.registry_mut_for_test();
+                let prepared = registry
+                    .prepare_demux_frontend_binding_change(
+                        crate::registry::DemuxRuntimeId(id),
+                        Some(frontend_id),
+                    )
+                    .unwrap();
+                registry
+                    .commit_prepared_demux_frontend_binding_change(prepared)
+                    .unwrap();
             }
             assert!(!service.failure_state().snapshot().service_critical);
             (
@@ -12151,19 +12234,30 @@ mod scan_contract_tests {
             sink,
             None,
             |error| {
-                FrontendWorkerCleanupStepOutcome::complete_stop_object(
-                    target,
-                    FrontendWorkerKind::Tune,
-                    Some(old_generation),
-                    Err(error),
-                )
+                if replacement {
+                    FrontendWorkerCleanupStepOutcome::complete_replacement(
+                        target,
+                        FrontendWorkerKind::Tune,
+                        Some(old_generation),
+                        fenced_generation,
+                        Err(error),
+                    )
+                } else {
+                    FrontendWorkerCleanupStepOutcome::complete_stop_object(
+                        target,
+                        FrontendWorkerKind::Tune,
+                        Some(old_generation),
+                        Err(error),
+                    )
+                }
             },
         );
 
         let service = runtime.lock().unwrap();
         assert_eq!(
             service.failure_state().snapshot().service_critical,
-            expected_critical
+            expected_critical,
+            "{case:?}, {missing:?}, replacement={replacement}",
         );
         let diagnostics = service.frontend_worker_cleanup_diagnostics().unwrap();
         let record = diagnostics.records().last().unwrap();
@@ -12176,39 +12270,115 @@ mod scan_contract_tests {
             "frontend worker reaper deadline",
             "worker did not exit within 10 seconds after cancellation",
         );
+        let query_error = match missing {
+            MissingBoundDemux::None => None,
+            MissingBoundDemux::ObjectThenRuntime => Some(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "bound demux public object is missing while reading stream generation",
+            )),
+            _ => Some(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "bound demux runtime is missing while reading stream generation",
+            )),
+        };
         let expected_error = if expected_critical {
-            HalError::internal(
+            let invariant = HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "frontend worker remained live without a valid generation fence",
-            )
+            );
+            match query_error {
+                Some(error) => compose_primary_cleanup_failure(
+                    "frontend worker fence verification",
+                    invariant,
+                    error,
+                ),
+                None => invariant,
+            }
         } else {
-            deadline.clone()
+            query_error.unwrap_or_else(|| deadline.clone())
         };
         assert_eq!(record.public_error(), Some(&expected_error));
-        assert!(matches!(
-            record.report().outcomes(),
-            [FrontendWorkerCleanupStepOutcome::CompleteStopObject {
-                target: recorded_target,
-                worker_kind: FrontendWorkerKind::Tune,
-                worker_generation: FrontendWorkerCleanupWorkerGeneration::Known(generation),
-                result: Err(error),
-            }] if *recorded_target == target && *generation == old_generation && *error == deadline
-        ));
+        if replacement {
+            assert!(matches!(
+                record.report().outcomes(),
+                [FrontendWorkerCleanupStepOutcome::CompleteReplacement {
+                    target: recorded_target,
+                    worker_kind: FrontendWorkerKind::Tune,
+                    stopped_worker_generation: FrontendWorkerCleanupWorkerGeneration::Known(generation),
+                    new_worker_generation,
+                    result: Err(error),
+                }] if *recorded_target == target && *generation == old_generation
+                    && *new_worker_generation == fenced_generation && *error == deadline
+            ));
+        } else {
+            assert!(matches!(
+                record.report().outcomes(),
+                [FrontendWorkerCleanupStepOutcome::CompleteStopObject {
+                    target: recorded_target,
+                    worker_kind: FrontendWorkerKind::Tune,
+                    worker_generation: FrontendWorkerCleanupWorkerGeneration::Known(generation),
+                    result: Err(error),
+                }] if *recorded_target == target && *generation == old_generation && *error == deadline
+            ));
+        }
     }
 
     #[test]
     fn reaper_deadline_service_critical_when_old_reader_remains() {
-        check_reaper_deadline_service_critical(true, false, true);
+        check_reaper_deadline_service_critical(
+            DeadlineFenceCase::OldReader,
+            MissingBoundDemux::None,
+            false,
+        );
     }
 
     #[test]
     fn reaper_deadline_service_critical_when_same_demux_lifetime_rolls_back() {
-        check_reaper_deadline_service_critical(false, true, true);
+        check_reaper_deadline_service_critical(
+            DeadlineFenceCase::OldDemuxGeneration,
+            MissingBoundDemux::None,
+            false,
+        );
     }
 
     #[test]
     fn reaper_deadline_service_critical_not_set_for_valid_fence() {
-        check_reaper_deadline_service_critical(false, false, false);
+        check_reaper_deadline_service_critical(
+            DeadlineFenceCase::Valid,
+            MissingBoundDemux::None,
+            false,
+        );
+    }
+
+    #[test]
+    fn reaper_deadline_service_critical_when_frontend_generation_is_old() {
+        check_reaper_deadline_service_critical(
+            DeadlineFenceCase::OldFrontendGeneration,
+            MissingBoundDemux::None,
+            false,
+        );
+    }
+
+    #[test]
+    fn reaper_deadline_service_critical_keeps_known_failure_and_first_lookup_error() {
+        // 各遮断不成立と正常対照 × 欠落の順序・複数欠落 × 停止・置換の報告。
+        for case in [
+            DeadlineFenceCase::Valid,
+            DeadlineFenceCase::OldFrontendGeneration,
+            DeadlineFenceCase::OldReader,
+            DeadlineFenceCase::OldDemuxGeneration,
+        ] {
+            for missing in [
+                MissingBoundDemux::RuntimeFirst,
+                MissingBoundDemux::RuntimeLast,
+                MissingBoundDemux::RuntimeThenObject,
+                MissingBoundDemux::ObjectThenRuntime,
+            ] {
+                for replacement in [false, true] {
+                    check_reaper_deadline_service_critical(case, missing, replacement);
+                }
+            }
+        }
     }
 
     #[test]
@@ -12521,10 +12691,14 @@ mod scan_contract_tests {
                 .unwrap(),
             new_snapshot
         );
-        assert!(
-            !bound_demux_generations_are_fenced_at_or_after(&service, frontend_id, &unfenced)
-                .unwrap()
-        );
+        let mut lookup_failures = FirstErrorCollector::new();
+        assert!(bound_demux_has_unfenced_generation(
+            &service,
+            frontend_id,
+            &unfenced,
+            &mut lookup_failures,
+        ));
+        lookup_failures.into_result().unwrap();
         // 意図的な関係破損。先行要素の不一致があっても後続の欠落runtimeを型付きで検出する。
         let registry = service.registry_mut_for_test();
         let missing_id = crate::registry::DemuxRuntimeId(i32::MAX);
@@ -12538,8 +12712,15 @@ mod scan_contract_tests {
             bound_demux_snapshot_matches(&service, frontend_id, &expected),
             Err(HalError::InvalidState { .. })
         ));
+        let mut lookup_failures = FirstErrorCollector::new();
+        assert!(bound_demux_has_unfenced_generation(
+            &service,
+            frontend_id,
+            &unfenced,
+            &mut lookup_failures,
+        ));
         assert!(matches!(
-            bound_demux_generations_are_fenced_at_or_after(&service, frontend_id, &unfenced),
+            lookup_failures.into_result(),
             Err(HalError::InvalidState { .. })
         ));
         assert!(matches!(
