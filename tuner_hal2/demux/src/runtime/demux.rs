@@ -4176,32 +4176,43 @@ impl DemuxRuntime {
     }
 
     /// 旧frontendの世代を遮断した後、未解除の接続から古い出力が残らないことを照合する。
-    pub fn old_stream_outputs_fenced(&self) -> bool {
+    pub fn old_stream_outputs_fenced(&self) -> Result<bool, DemuxRuntimeError> {
         if self.filters.is_empty() && self.dvrs.is_empty() {
-            return self.filter_producer_gates.is_empty()
+            return Ok(self.filter_producer_gates.is_empty()
                 && self.filter_queue_runtimes.is_empty()
-                && self.dvr_queue_runtimes.is_empty();
+                && self.dvr_queue_runtimes.is_empty());
         }
-        self.state == DemuxRuntimeState::Quarantined
-            && self.filters.iter().all(|(id, filter)| {
-                self.filter_producer_gates.contains_key(id)
-                    && (!filter.queue_present() || self.filter_queue_runtimes.contains_key(id))
-            })
-            && self
-                .dvrs
-                .iter()
-                .all(|(id, dvr)| dvr.buffer_size() <= 0 || self.dvr_queue_runtimes.contains_key(id))
-            && self
-                .filter_producer_gates
-                .values()
-                .all(FilterProducerDrainGate::closed_and_drained)
-            && self
-                .filter_queue_runtimes
-                .values()
-                .all(|queue| queue.available_to_read() == Ok(0))
-            && self.dvr_queue_runtimes.values().all(|queue| {
-                queue.dvr_protocol_closed_and_drained() && queue.available_to_read() == Ok(0)
-            })
+        if self.state != DemuxRuntimeState::Quarantined {
+            return Ok(false);
+        }
+        let mut fenced = self.filters.iter().all(|(id, filter)| {
+            self.filter_producer_gates.contains_key(id)
+                && (!filter.queue_present() || self.filter_queue_runtimes.contains_key(id))
+        }) && self
+            .dvrs
+            .iter()
+            .all(|(id, dvr)| dvr.buffer_size() <= 0 || self.dvr_queue_runtimes.contains_key(id));
+        for (id, gate) in &self.filter_producer_gates {
+            fenced &= gate
+                .is_closed_and_drained()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
+        }
+        for (id, queue) in &self.filter_queue_runtimes {
+            fenced &= queue
+                .available_to_read()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?
+                == 0;
+        }
+        for (id, queue) in &self.dvr_queue_runtimes {
+            fenced &= queue
+                .dvr_protocol_closed_and_drained()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
+            fenced &= queue
+                .available_to_read()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?
+                == 0;
+        }
+        Ok(fenced)
     }
 
     pub fn quarantine_runtime_from_typed_request(

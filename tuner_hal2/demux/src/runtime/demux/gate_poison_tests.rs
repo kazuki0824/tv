@@ -121,3 +121,81 @@ fn producer_poison_reaches_packet_delivery_diagnostic() {
         }
     }));
 }
+
+#[test]
+fn old_output_fence_distinguishes_empty_data_active_work_and_failed_verification() {
+    for pending in [false, true] {
+        for bytes in [false, true] {
+            let (mut demux, gate) = configured_filter();
+            assert_eq!(demux.old_stream_outputs_fenced(), Ok(false));
+            let producer = pending.then(|| gate.begin_producer().unwrap());
+            if bytes {
+                demux.filter_queue_runtimes[&17]
+                    .write_checked(&[0; TS_PACKET_SIZE])
+                    .unwrap();
+            }
+            demux.quarantine();
+            assert_eq!(demux.old_stream_outputs_fenced(), Ok(!pending && !bytes));
+            drop(producer);
+            if bytes {
+                let mut read = [0; TS_PACKET_SIZE];
+                assert_eq!(
+                    demux.filter_queue_runtimes[&17]
+                        .read_into(&mut read)
+                        .unwrap(),
+                    TS_PACKET_SIZE
+                );
+            }
+            assert_eq!(demux.old_stream_outputs_fenced(), Ok(true));
+            demux.filter_producer_gates.remove(&17);
+            assert_eq!(demux.old_stream_outputs_fenced(), Ok(false));
+        }
+    }
+    let (mut demux, _) = configured_filter();
+    demux.quarantine();
+    demux.filter_queue_runtimes.remove(&17);
+    assert_eq!(demux.old_stream_outputs_fenced(), Ok(false));
+    for producer_release in [false, true] {
+        let (mut demux, gate) = configured_filter();
+        let producer = producer_release.then(|| gate.begin_producer().unwrap());
+        demux.quarantine();
+        gate.poison_data_lock_for_test();
+        drop(producer);
+        assert_poison(
+            demux.old_stream_outputs_fenced().unwrap_err(),
+            producer_release,
+        );
+    }
+
+    for kind in [DvrKind::Record, DvrKind::Playback] {
+        for pending in [false, true] {
+            for bytes in [false, true] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_dvr_from_open_request(23, kind, 4096, true)
+                    .unwrap();
+                let queue = &demux.dvr_queue_runtimes[&23];
+                let transaction = pending.then(|| queue.begin_dvr_read(TS_PACKET_SIZE).unwrap());
+                if bytes {
+                    queue.write_checked(&[0; TS_PACKET_SIZE]).unwrap();
+                }
+                assert_eq!(demux.old_stream_outputs_fenced(), Ok(false));
+                demux.quarantine();
+                assert_eq!(demux.old_stream_outputs_fenced(), Ok(!pending && !bytes));
+                if let Some(transaction) = transaction {
+                    transaction.abort().unwrap();
+                }
+                if bytes {
+                    let mut read = [0; TS_PACKET_SIZE];
+                    assert_eq!(
+                        demux.dvr_queue_runtimes[&23].read_into(&mut read).unwrap(),
+                        TS_PACKET_SIZE
+                    );
+                }
+                assert_eq!(demux.old_stream_outputs_fenced(), Ok(true));
+                demux.dvr_queue_runtimes.remove(&23);
+                assert_eq!(demux.old_stream_outputs_fenced(), Ok(false));
+            }
+        }
+    }
+}

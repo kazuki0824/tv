@@ -902,21 +902,20 @@ impl FrontendTuneScanTxn {
     pub(crate) fn release_frontend_fixed_power_after_operation(
         runtime: &SharedFrontendRuntime,
         frontend_id: FrontendRuntimeId,
-    ) -> Result<(), HalError> {
-        Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::Close).map(|_| ())
+    ) -> Result<bool, HalError> {
+        Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::Close)
     }
 
     pub(crate) fn release_frontend_fixed_power_for_generation(
         runtime: &SharedFrontendRuntime,
         frontend_id: FrontendRuntimeId,
         generation: u64,
-    ) -> Result<(), HalError> {
+    ) -> Result<bool, HalError> {
         Self::release_fixed_power(
             runtime,
             frontend_id,
             FixedPowerRelease::Generation(generation),
         )
-        .map(|_| ())
     }
 
     pub(crate) fn release_cancelled_replacement_fixed_power(
@@ -1040,21 +1039,19 @@ impl FrontendTuneScanTxn {
             FixedPowerReleaseResultPolicy::CommittedContinuation => true,
             FixedPowerReleaseResultPolicy::EndAcceptanceFailed => false,
         };
-        match Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::Pending(proof)) {
-            Err(error) if diagnose_only => {
-                record_deferred_fixed_power_release(&sink, frontend_id, generation, Err(error));
-                Ok(())
-            }
-            Err(error) => {
-                // 実際のOFF失敗は予約の精算元からも同じ診断に一度だけ残す。
-                record_deferred_fixed_power_release(
-                    &sink,
-                    frontend_id,
-                    generation,
-                    Err(error.clone()),
-                );
-                Err(error)
-            }
+        let result =
+            Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::Pending(proof));
+        // 精算が実際に解放した結果だけを記録し、保留や対象消失を成功として記録しない。
+        if !matches!(result, Ok(false)) {
+            record_deferred_fixed_power_release(
+                &sink,
+                frontend_id,
+                generation,
+                result.clone().map(|_| ()),
+            );
+        }
+        match result {
+            Err(_) if diagnose_only => Ok(()),
             result => result.map(|_| ()),
         }
     }
@@ -1327,12 +1324,12 @@ impl FrontendTuneScanTxn {
                             generation: current_generation,
                         },
                     );
-                    if let Err(error) = &released {
+                    if !matches!(released, Ok(false)) {
                         record_deferred_fixed_power_release(
                             &diagnostic_sink,
                             frontend_id,
                             current_generation,
-                            Err(error.clone()),
+                            released.clone().map(|_| ()),
                         );
                     }
                     return released.map(|_| ());

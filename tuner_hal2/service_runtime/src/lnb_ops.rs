@@ -3516,6 +3516,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             FrontendTuneScanTxn::release_frontend_fixed_power_for_generation(
                                 &runtime, frontend, 0,
                             )
+                            .map(|_| ())
                         }
                     };
                     let diagnostics_before = runtime.lock().unwrap().diagnostics().len();

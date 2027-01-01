@@ -645,12 +645,13 @@ impl QueueRuntime {
         Ok((queue_identity, state.epoch))
     }
 
-    pub(super) fn dvr_protocol_closed_and_drained(&self) -> bool {
-        self.dvr_epoch.as_ref().is_some_and(|protocol| {
-            protocol.state.lock().is_ok_and(|state| {
-                state.state == QueueEpochState::Closed && state.admitted_transaction_count == 0
-            })
-        })
+    pub(super) fn dvr_protocol_closed_and_drained(&self) -> Result<bool, QueueRuntimeError> {
+        let protocol = self
+            .dvr_epoch
+            .as_ref()
+            .ok_or_else(|| protocol_error("DVRキューのエポック制御が設定されていません"))?;
+        let state = protocol.state.lock().map_err(epoch_poison)?;
+        Ok(state.state == QueueEpochState::Closed && state.admitted_transaction_count == 0)
     }
 
     pub(crate) fn close_dvr_protocol(&self) -> Result<(), QueueRuntimeError> {
@@ -1150,13 +1151,13 @@ impl FilterProducerDrainGate {
         }
     }
 
-    pub(super) fn closed_and_drained(&self) -> bool {
-        self.inner.check_cleanup().is_ok()
-            && self.inner.lock_data().is_ok_and(|data| {
-                data.state == GateState::Closed
-                    && data.admitted_producer_count == 0
-                    && data.pending_events.is_empty()
-            })
+    pub(crate) fn is_closed_and_drained(&self) -> Result<bool, QueueRuntimeError> {
+        self.inner.check_cleanup()?;
+        let data = self.inner.lock_data()?;
+        self.inner.check_cleanup()?;
+        Ok(data.state == GateState::Closed
+            && data.admitted_producer_count == 0
+            && data.pending_events.is_empty())
     }
 
     pub(crate) fn close(&self) -> Result<Vec<PipelineGeneratedEvent>, QueueRuntimeError> {
