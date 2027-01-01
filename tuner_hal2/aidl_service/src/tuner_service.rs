@@ -901,7 +901,7 @@ mod tests {
         // productionの同一診断ownerを通じて累積値を更新する。
         let mut sink = FrontendDemuxPacketSink::new(
             service.context.runtime(),
-            FrontendRuntimeId(7),
+            maleicacid_tuner_hal2_service_runtime::FrontendRuntimeId(7),
             0,
             Arc::new(DiscardFilterEvents),
         );
@@ -1028,7 +1028,12 @@ mod tests {
         packet[4] = (188 - 5 - pes.len()) as u8;
         packet[5] = 0;
         packet[188 - pes.len()..].copy_from_slice(&pes);
-        let mut sink = FrontendDemuxPacketSink::new(runtime.clone(), 7, 0, capture.clone());
+        let mut sink = FrontendDemuxPacketSink::new(
+            runtime.clone(),
+            maleicacid_tuner_hal2_service_runtime::FrontendRuntimeId(7),
+            0,
+            capture.clone(),
+        );
         sink.deliver_ts_packet(&packet).unwrap();
 
         // 映像は音声と別PIDの、PTSを持つ4個のMPEG-2 PESを配送する。

@@ -8828,24 +8828,33 @@ mod tests {
         demux.start_dvr_runtime(dvr_id).unwrap();
     }
 
+    fn feed_test_input_report(
+        demux: &mut DemuxRuntime,
+        playback: Option<i32>,
+        ts: &[u8; 188],
+    ) -> PipelineReport {
+        if let Some(id) = playback {
+            assert_eq!(
+                demux
+                    .write_playback_dvr_queue_bytes_for_test(id, ts)
+                    .unwrap(),
+                ts.len()
+            );
+            let mut consumed = demux.consume_playback_dvr_queue_for_test(id).unwrap();
+            assert_eq!(consumed.completed_packets, 1);
+            assert_eq!(consumed.packet_reports.len(), 1);
+            consumed.packet_reports.pop().unwrap()
+        } else {
+            demux.push_ts_packet_from_origin(ts, TsInputOrigin::frontend(1))
+        }
+    }
+
     fn feed_record_test_playback(
         demux: &mut DemuxRuntime,
         dvr_id: i32,
         packet: &[u8; 188],
     ) -> Vec<PipelineGeneratedEvent> {
-        assert_eq!(
-            demux
-                .write_playback_dvr_queue_bytes_for_test(dvr_id, packet)
-                .unwrap(),
-            188
-        );
-        let report = demux.consume_playback_dvr_queue_for_test(dvr_id).unwrap();
-        assert_eq!(report.completed_packets, 1);
-        report
-            .packet_reports
-            .into_iter()
-            .flat_map(|report| report.generated_events)
-            .collect()
+        feed_test_input_report(demux, Some(dvr_id), packet).generated_events
     }
 
     fn feed_test_input(
@@ -8853,14 +8862,7 @@ mod tests {
         playback_dvr_id: Option<i32>,
         packet: &[u8; 188],
     ) -> Vec<PipelineGeneratedEvent> {
-        match playback_dvr_id {
-            Some(id) => feed_record_test_playback(demux, id, packet),
-            None => {
-                demux
-                    .push_ts_packet_from_origin(packet, TsInputOrigin::frontend(1))
-                    .generated_events
-            }
-        }
+        feed_test_input_report(demux, playback_dvr_id, packet).generated_events
     }
 
     #[test]
@@ -9451,10 +9453,14 @@ mod tests {
     }
 
     // 製品と同じ1つの録画DVRへ2本目のRecordを接続する。
-    fn attach_second_record_test_filter(demux: &mut DemuxRuntime, ts_index_mask: i32) {
+    fn attach_second_record_test_filter(
+        demux: &mut DemuxRuntime,
+        filter_id: i32,
+        ts_index_mask: i32,
+    ) {
         demux
             .register_filter(open_filter_runtime_with_queue(
-                76,
+                filter_id,
                 1,
                 FilterOpenType::TsRecord,
                 None,
@@ -9462,7 +9468,7 @@ mod tests {
             .unwrap();
         demux
             .configure_filter_runtime(
-                76,
+                filter_id,
                 FilterPipelineConfig {
                     tpid: Some(0x100),
                     raw: false,
@@ -9474,8 +9480,8 @@ mod tests {
                 },
             )
             .unwrap();
-        demux.start_filter_runtime(76).unwrap();
-        demux.attach_dvr_filter(75, 76).unwrap();
+        demux.start_filter_runtime(filter_id).unwrap();
+        demux.attach_dvr_filter(75, filter_id).unwrap();
     }
 
     #[test]
@@ -9492,7 +9498,7 @@ mod tests {
                                     record_index_demux(None, mask, RECORD_SC_TYPE_NONE, 0);
                                 connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
                                 connect_raw_source_for_stop_test(&mut demux, 71, 72, 0x100);
-                                attach_second_record_test_filter(&mut demux, mask);
+                                attach_second_record_test_filter(&mut demux, 76, mask);
                                 if playback {
                                     start_record_test_playback(&mut demux, 87);
                                 }
@@ -9789,55 +9795,11 @@ mod tests {
                 0x100,
             );
         }
-        demux
-            .register_filter(open_filter_runtime_with_queue(
-                73,
-                1,
-                FilterOpenType::TsRecord,
-                None,
-            ))
-            .unwrap();
-        demux
-            .configure_filter_runtime(
-                73,
-                FilterPipelineConfig {
-                    tpid: Some(0x100),
-                    raw: false,
-                    record_index: Some(RecordIndexSettings {
-                        ts_index_mask: ts_mask,
-                        sc_index_type: RECORD_SC_TYPE_NONE,
-                        sc_index_mask: 0,
-                    }),
-                },
-            )
-            .unwrap();
-        demux.attach_dvr_filter(75, 73).unwrap();
-        demux.start_filter_runtime(73).unwrap();
+        attach_second_record_test_filter(&mut demux, 73, ts_mask);
         if let Some(id) = playback {
             start_record_test_playback(&mut demux, id);
         }
         demux
-    }
-
-    fn feed_record_delay_test_packet(
-        demux: &mut DemuxRuntime,
-        playback: Option<i32>,
-        ts: &[u8; 188],
-    ) -> PipelineReport {
-        if let Some(id) = playback {
-            assert_eq!(
-                demux
-                    .write_playback_dvr_queue_bytes_for_test(id, ts)
-                    .unwrap(),
-                ts.len()
-            );
-            let mut consumed = demux.consume_playback_dvr_queue_for_test(id).unwrap();
-            assert_eq!(consumed.completed_packets, 1);
-            assert_eq!(consumed.packet_reports.len(), 1);
-            consumed.packet_reports.pop().unwrap()
-        } else {
-            demux.push_ts_packet_from_origin(ts, TsInputOrigin::frontend(1))
-        }
     }
 
     #[test]
@@ -9929,8 +9891,7 @@ mod tests {
                                     &video_sequence_pes(pts),
                                     None,
                                 );
-                                let mut report =
-                                    feed_record_delay_test_packet(&mut demux, playback, &ts);
+                                let mut report = feed_test_input_report(&mut demux, playback, &ts);
                                 if overflow && index == pending_limit {
                                     for id in [74, sibling] {
                                         assert!(report.diagnostics.contains(
@@ -9960,6 +9921,18 @@ mod tests {
                                     assert_eq!(
                                         &delivered[..pending_limit],
                                         &expected[..pending_limit]
+                                    );
+                                }
+                                if !time_hint {
+                                    let expected_delivered = if index < pending_limit {
+                                        0
+                                    } else {
+                                        pending_limit
+                                    };
+                                    assert_eq!(delivered.len(), expected_delivered);
+                                    assert_eq!(
+                                        demux.filter_snapshot(74).unwrap().queued_bytes,
+                                        (expected.len() - expected_delivered) * 188,
                                     );
                                 }
                                 assert_eq!(sibling_delivered, expected);
@@ -10027,7 +10000,7 @@ mod tests {
                     }
                     let first = record_output_test_ts(0, &video_sequence_pes(90_000), None);
                     let next = record_output_test_ts(1, &video_sequence_pes(96_006), None);
-                    let mut before = feed_record_delay_test_packet(&mut demux, playback, &first);
+                    let mut before = feed_test_input_report(&mut demux, playback, &first);
                     assert!(before.diagnostics.is_empty());
                     let orders = before.take_callback_orders();
                     assert!(!orders
@@ -10041,7 +10014,7 @@ mod tests {
                             .unwrap();
                     }
                     demux.poison_filter_producer_gate_for_test(failed);
-                    let mut report = feed_record_delay_test_packet(&mut demux, playback, &next);
+                    let mut report = feed_test_input_report(&mut demux, playback, &next);
                     let errors: Vec<_> = report
                         .diagnostics
                         .iter()
@@ -11157,7 +11130,11 @@ mod tests {
                         RECORD_SC_TYPE_NONE,
                         0,
                     );
-                    attach_second_record_test_filter(&mut demux, DEMUX_TS_INDEX_PAYLOAD_UNIT_START);
+                    attach_second_record_test_filter(
+                        &mut demux,
+                        76,
+                        DEMUX_TS_INDEX_PAYLOAD_UNIT_START,
+                    );
                     for id in [74, 76] {
                         demux
                             .set_filter_delay_hint(id, FilterDelayHint::DataSizeDelayBytes(376))
@@ -11422,7 +11399,7 @@ mod tests {
                             0,
                             18_800,
                         );
-                        attach_second_record_test_filter(&mut demux, mask);
+                        attach_second_record_test_filter(&mut demux, 76, mask);
                         if raw {
                             connect_raw_source_for_stop_test(&mut demux, 72, 74, 0x100);
                         }
@@ -11592,7 +11569,7 @@ mod tests {
         // 失効に失敗したFilter以外にも同じDVR flush/削除の通知破棄を行う。
         for remove in [false, true] {
             let mut demux = record_output_test_demux(0, None, mask, RECORD_SC_TYPE_NONE, 0);
-            attach_second_record_test_filter(&mut demux, mask);
+            attach_second_record_test_filter(&mut demux, 76, mask);
             demux
                 .set_filter_delay_hint(76, FilterDelayHint::DataSizeDelayBytes(376))
                 .unwrap();
@@ -11670,7 +11647,7 @@ mod tests {
                 (Some(76), Some(74)),
             ] {
                 let mut demux = record_output_test_demux(0, None, mask, RECORD_SC_TYPE_NONE, 0);
-                attach_second_record_test_filter(&mut demux, mask);
+                attach_second_record_test_filter(&mut demux, 76, mask);
                 demux
                     .register_filter(open_filter_runtime_with_queue(
                         77,
@@ -15064,7 +15041,7 @@ mod tests {
                             RECORD_SC_TYPE_NONE,
                             0,
                         );
-                        attach_second_record_test_filter(&mut demux, mask);
+                        attach_second_record_test_filter(&mut demux, 76, mask);
                         demux.stop_filter_runtime(76).unwrap();
                         demux.set_filter_source_non_null(76, 72).1.unwrap();
                         demux.start_filter_runtime(76).unwrap();

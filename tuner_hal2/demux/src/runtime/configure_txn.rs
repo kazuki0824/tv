@@ -137,11 +137,11 @@ impl FilterConfigureTxn {
     pub(crate) fn outcome(&self) -> Option<FilterConfigureOutcome> {
         self.outcome.clone()
     }
-    fn report(&self) -> FilterConfigureReport {
+    fn into_report(self) -> FilterConfigureReport {
         FilterConfigureReport {
-            steps: self.steps.clone(),
-            outcome: self.outcome.clone(),
-            source_boundary_report: self.source_boundary_report.clone(),
+            steps: self.steps,
+            outcome: self.outcome,
+            source_boundary_report: self.source_boundary_report,
         }
     }
 
@@ -318,9 +318,9 @@ impl DvrConfigureTxn {
     pub(crate) fn outcome(&self) -> Option<DvrConfigureOutcome> {
         self.outcome
     }
-    fn report(&self) -> DvrConfigureReport {
+    fn into_report(self) -> DvrConfigureReport {
         DvrConfigureReport {
-            steps: self.steps.clone(),
+            steps: self.steps,
             outcome: self.outcome,
         }
     }
@@ -394,7 +394,7 @@ pub(crate) fn configure_filter_runtime(
         pes_stream_id,
         section_config,
     );
-    (txn.report(), result)
+    (txn.into_report(), result)
 }
 
 pub(crate) fn configure_dvr_runtime(
@@ -405,5 +405,5 @@ pub(crate) fn configure_dvr_runtime(
     Result<DvrConfigureOutcome, DemuxRuntimeError>,
 ) {
     let (txn, result) = DvrConfigureTxn::new(dvr_id).configure(demux);
-    (txn.report(), result)
+    (txn.into_report(), result)
 }
