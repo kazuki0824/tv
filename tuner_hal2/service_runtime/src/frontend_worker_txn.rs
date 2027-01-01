@@ -7977,7 +7977,7 @@ mod scan_contract_tests {
         let ids = {
             let mut service = runtime.lock().unwrap();
             for _ in 0..2 {
-                let demux = service.allocate_demux_runtime().unwrap();
+                let demux = open_frontend_worker_demux_for_test(&mut service);
                 service
                     .set_demux_frontend_data_source(demux.id.0, frontend_id)
                     .unwrap();
