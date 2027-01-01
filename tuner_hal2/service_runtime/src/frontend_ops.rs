@@ -2093,7 +2093,7 @@ mod fixed_power_begin_tests {
             "/dev/null"
         };
         let mut service = if shared {
-            power_profile_pair_runtime_on_device(profile, control, control, "test-lnb")
+            power_profile_pair_runtime_on_device(profile, control, control, true)
         } else {
             runtime_with_lnb_on_device(profile, control)
         };
@@ -3040,10 +3040,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                                     ("/dev/null", "/dev/zero")
                                 };
                                 let mut service = power_profile_pair_runtime_on_device(
-                                    profile,
-                                    first,
-                                    second,
-                                    "other-lnb",
+                                    profile, first, second, false,
                                 );
                                 let object = open_frontend(&mut service, frontend);
                                 confirm_fixed(&mut service, frontend, lnb);

@@ -729,7 +729,7 @@ mod tests {
                         LnbRegistryProfile::EarthPt1FixedLnb,
                         a.frontend_path().to_str().unwrap(),
                         b.frontend_path().to_str().unwrap(),
-                        if shared { "test-lnb" } else { "another-lnb" },
+                        shared,
                     );
                     let frontends = [1, 2].map(|id| {
                         service
@@ -1000,7 +1000,7 @@ mod tests {
                         profile,
                         "/dev/null",
                         "/dev/zero",
-                        "other-lnb",
+                        false,
                     );
                     let authority = service.registry().lnb_physical_io_authority(id).unwrap();
                     let wrong_authority = if other_service {

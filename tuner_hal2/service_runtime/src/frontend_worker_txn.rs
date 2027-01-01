@@ -3726,7 +3726,7 @@ mod px4_stop_before_join_tests {
             LnbRegistryProfile::Px4Device15VOnly,
             "/dev/null",
             "/dev/zero",
-            "test-lnb",
+            true,
         );
         let registry = service.registry_mut_for_test();
         assert!(registry
@@ -13241,11 +13241,41 @@ mod scan_contract_tests {
         }
     }
 
+    fn px4_fixed_15v_pair_for_test(
+        shared_rail: bool,
+        public_voltage: bool,
+    ) -> (
+        TunerServiceRuntime,
+        crate::RuntimeObjectEntry,
+        crate::RuntimeObjectEntry,
+        FrontendTuneRequest,
+    ) {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
+        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+
+        let frontend_id = FrontendRuntimeId(1);
+        let lnb_id = LnbRuntimeId(10001);
+        let mut service = power_profile_pair_runtime_on_device(
+            LnbRegistryProfile::Px4Device15VOnly,
+            "/dev/null",
+            "/dev/zero",
+            shared_rail,
+        );
+        let object = open_frontend_with_fixed_15v_for_test(
+            &mut service,
+            frontend_id,
+            lnb_id,
+            public_voltage.then_some(lnb_id),
+        );
+        let peer = crate::tests::open_lnb(&mut service, 10002);
+        let request = fixed_power_isdbs_request(Some(0x4010));
+        (service, object, peer, request)
+    }
+
     #[test]
     fn power_preparation_rechecks_shared_rail_before_scan_or_locked_tune() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
         use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
-        use crate::registry::{LnbRegistryProfile, LnbRuntimeId, AFTER_LNB_PHYSICAL_IO};
+        use crate::registry::{LnbRuntimeId, AFTER_LNB_PHYSICAL_IO};
         use maleicacid_tuner_hal2_lnb::LnbVoltage;
 
         for (shared, public_voltage) in [(true, false), (false, false), (false, true)] {
@@ -13259,20 +13289,8 @@ mod scan_contract_tests {
                 }
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
-                let mut service = power_profile_pair_runtime_on_device(
-                    LnbRegistryProfile::Px4Device15VOnly,
-                    "/dev/null",
-                    "/dev/zero",
-                    if shared { "test-lnb" } else { "another-lnb" },
-                );
-                let object = open_frontend_with_fixed_15v_for_test(
-                    &mut service,
-                    frontend_id,
-                    lnb_id,
-                    public_voltage.then_some(lnb_id),
-                );
-                let peer = crate::tests::open_lnb(&mut service, 10002);
-                let request = fixed_power_isdbs_request(Some(0x4010));
+                let (mut service, object, peer, request) =
+                    px4_fixed_15v_pair_for_test(shared, public_voltage);
                 let (release_tx, release_rx) = mpsc::channel();
                 let (cancelled_tx, cancelled_rx) = mpsc::channel();
                 let old_generation = if kind == FrontendWorkerKind::Tune {
@@ -13407,9 +13425,8 @@ mod scan_contract_tests {
 
     #[test]
     fn power_replacement_rechecks_shared_rail_after_fence_and_old_worker_reap() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
         use crate::object_method_use_case::ObjectMethodUseCaseBuildError;
-        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use crate::registry::LnbRuntimeId;
         use maleicacid_tuner_hal2_lnb::LnbVoltage;
 
         for (shared, public_voltage) in [(true, false), (false, false), (false, true)] {
@@ -13424,20 +13441,8 @@ mod scan_contract_tests {
                 }
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
-                let mut service = power_profile_pair_runtime_on_device(
-                    LnbRegistryProfile::Px4Device15VOnly,
-                    "/dev/null",
-                    "/dev/zero",
-                    if shared { "test-lnb" } else { "another-lnb" },
-                );
-                let object = open_frontend_with_fixed_15v_for_test(
-                    &mut service,
-                    frontend_id,
-                    lnb_id,
-                    public_voltage.then_some(lnb_id),
-                );
-                let peer = crate::tests::open_lnb(&mut service, 10002);
-                let mut request = fixed_power_isdbs_request(Some(0x4010));
+                let (mut service, object, peer, mut request) =
+                    px4_fixed_15v_pair_for_test(shared, public_voltage);
                 let old_generation = crate::tests::commit_tune_for_test(
                     &mut service,
                     frontend_id.0,
@@ -13576,19 +13581,10 @@ mod scan_contract_tests {
 
     #[test]
     fn locked_scan_continuation_does_not_require_confirmed_rail() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::power_profile_pair_runtime_on_device;
-        use crate::registry::{LnbRegistryProfile, LnbRuntimeId};
+        use crate::registry::LnbRuntimeId;
         let frontend_id = FrontendRuntimeId(1);
         let lnb_id = LnbRuntimeId(10001);
-        let mut service = power_profile_pair_runtime_on_device(
-            LnbRegistryProfile::Px4Device15VOnly,
-            "/dev/null",
-            "/dev/zero",
-            "test-lnb",
-        );
-        let object = open_frontend_with_fixed_15v_for_test(&mut service, frontend_id, lnb_id, None);
-        let peer = crate::tests::open_lnb(&mut service, 10002);
-        let request = fixed_power_isdbs_request(Some(0x4010));
+        let (mut service, object, peer, request) = px4_fixed_15v_pair_for_test(true, false);
         let generation = crate::tests::commit_single_candidate_auto_scan_for_test(
             &mut service,
             frontend_id.0,
@@ -13684,7 +13680,7 @@ mod scan_contract_tests {
                                     profile,
                                     "/dev/null",
                                     "/dev/zero",
-                                    "test-lnb",
+                                    true,
                                 ),
                                 None,
                             )

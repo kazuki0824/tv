@@ -8007,7 +8007,7 @@ mod frontend_root_reopen_tests {
                     profile,
                     "/dev/null",
                     if same_rail { "/dev/null" } else { "/dev/zero" },
-                    if same_rail { "test-lnb" } else { "other-lnb" },
+                    same_rail,
                 );
                 let a = LnbRuntimeId(10001);
                 let b = LnbRuntimeId(10002);

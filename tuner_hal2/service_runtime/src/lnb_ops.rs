@@ -2425,7 +2425,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 LnbRegistryProfile::EarthPt1FixedLnb,
                 "/dev/null",
                 if same_rail { "/dev/null" } else { "/dev/zero" },
-                if same_rail { "test-lnb" } else { "another-lnb" },
+                same_rail,
             );
             let original = LnbRuntimeId(10001);
             let other_lnb = LnbRuntimeId(10002);
@@ -2479,7 +2479,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     }
 
     pub(crate) fn shared_power_profile_runtime(profile: LnbRegistryProfile) -> TunerServiceRuntime {
-        power_profile_pair_runtime_on_device(profile, "/dev/null", "/dev/null", "test-lnb")
+        power_profile_pair_runtime_on_device(profile, "/dev/null", "/dev/null", true)
     }
 
     // scan/tuneのdescriptor生成まで進む試験専用。DVBでも正規node名で実際の
@@ -2503,7 +2503,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             _ => "/dev/null",
         };
         let runtime = if shared {
-            power_profile_pair_runtime_on_device(profile, control, control, "test-lnb")
+            power_profile_pair_runtime_on_device(profile, control, control, true)
         } else {
             runtime_with_lnb_on_device(profile, control)
         };
@@ -2537,7 +2537,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         profile: LnbRegistryProfile,
         device_path: &str,
         second_device_path: &str,
-        second_rail_name: &str,
+        shared_rail: bool,
     ) -> TunerServiceRuntime {
         let mut service = runtime_with_lnb_on_device(profile, device_path);
         let other = fixture_frontend_on_node(&service, 2, Some(second_device_path));
@@ -2553,7 +2553,12 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     owner_frontend_id: FrontendRuntimeId(2),
                     profile,
                 },
-                second_rail_name.into(),
+                if shared_rail {
+                    "test-lnb"
+                } else {
+                    "another-lnb"
+                }
+                .into(),
             )
             .unwrap();
         let fd = |id| {
@@ -2813,7 +2818,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     profile,
                     "/dev/null/missing",
                     "/dev/null/missing",
-                    "test-lnb",
+                    true,
                 );
                 let a = LnbRuntimeId(10000 + first);
                 let b = LnbRuntimeId(10000 + peer);
@@ -3690,10 +3695,67 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         (runtime, active_fd, reader, adapters)
     }
 
+    #[cfg(feature = "test-px4-session")]
+    fn release_reader_after_same_rail_rejection<T>(
+        service: &TunerServiceRuntime,
+        lnb: LnbRuntimeId,
+        result: Result<T, HalError>,
+        retained: &mut Option<Box<dyn std::io::Read + Send>>,
+    ) {
+        use maleicacid_tuner_hal2_common::HalInvalidStateKind;
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
+
+        assert!(matches!(
+            result,
+            Err(HalError::InvalidState {
+                kind: HalInvalidStateKind::InvalidLifecycle,
+                ..
+            })
+        ));
+        assert_eq!(
+            service.registry().lnb_runtime(lnb).unwrap().state(),
+            LnbRuntimeState::Open
+        );
+        assert_eq!(
+            service.registry().lnb_committed_rail_voltage(lnb),
+            Some(LnbVoltage::Voltage15V)
+        );
+        assert_eq!(retained.as_mut().unwrap().read(&mut [0_u8; 1]).unwrap(), 1);
+        drop(retained.take());
+    }
+
+    #[cfg(feature = "test-px4-session")]
+    fn assert_last_power_release_reader_state(
+        service: &TunerServiceRuntime,
+        lnb: LnbRuntimeId,
+        expected_state: LnbRuntimeState,
+        active_fd: &maleicacid_tuner_hal2_device::FrontendControlFd,
+        mut retained: Option<Box<dyn std::io::Read + Send>>,
+        other_rail: bool,
+    ) {
+        use maleicacid_tuner_hal2_lnb::LnbVoltage;
+
+        assert_eq!(
+            service.registry().lnb_runtime(lnb).unwrap().state(),
+            expected_state
+        );
+        assert_eq!(
+            service.registry().lnb_committed_rail_voltage(lnb),
+            Some(LnbVoltage::None)
+        );
+        assert_eq!(active_fd.has_active_worker().unwrap(), other_rail);
+        assert_eq!(retained.is_some(), other_rail);
+        if let Some(reader) = retained.as_mut() {
+            assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 1);
+        }
+        drop(retained);
+        assert!(!active_fd.has_active_worker().unwrap());
+    }
+
     #[test]
     #[cfg(feature = "test-px4-session")]
     fn last_public_close_waits_for_reader_after_logical_fixed_release() {
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason};
 
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
@@ -3717,20 +3779,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                         .lnb_mutation_context()
                         .prepare_lnb_lifecycle_close(a, reason);
                     let close = if active_frontend != 3 {
-                        assert!(
-                            close.is_err(),
-                            "same-rail control FD still belongs to a reader"
-                        );
-                        assert_eq!(
-                            guard.registry().lnb_runtime(a).unwrap().state(),
-                            LnbRuntimeState::Open
-                        );
-                        assert_eq!(
-                            guard.registry().lnb_committed_rail_voltage(a),
-                            Some(LnbVoltage::Voltage15V)
-                        );
-                        assert_eq!(retained.as_mut().unwrap().read(&mut [0_u8; 1]).unwrap(), 1);
-                        drop(retained.take());
+                        release_reader_after_same_rail_rejection(&guard, a, close, &mut retained);
                         guard
                             .lnb_mutation_context()
                             .prepare_lnb_lifecycle_close(a, reason)
@@ -3745,20 +3794,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                             close.complete_for_test(LnbBackendApplyOutcome::Applied),
                         )
                         .unwrap();
-                    assert_eq!(
-                        guard.registry().lnb_runtime(a).unwrap().state(),
-                        LnbRuntimeState::Closed
+                    assert_last_power_release_reader_state(
+                        &guard,
+                        a,
+                        LnbRuntimeState::Closed,
+                        &active_fd,
+                        retained,
+                        active_frontend == 3,
                     );
-                    assert_eq!(
-                        guard.registry().lnb_committed_rail_voltage(a),
-                        Some(LnbVoltage::None)
-                    );
-                    assert_eq!(active_fd.has_active_worker().unwrap(), active_frontend == 3);
-                    if let Some(reader) = retained.as_mut() {
-                        assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 1);
-                    }
-                    drop(retained);
-                    assert!(!active_fd.has_active_worker().unwrap());
                 }
             }
         }
@@ -3767,7 +3810,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
     #[test]
     #[cfg(feature = "test-px4-session")]
     fn last_public_voltage_off_waits_for_reader_after_logical_fixed_release() {
-        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbVoltage};
+        use maleicacid_tuner_hal2_lnb::LnbBackendApplyOutcome;
 
         for profile in [
             LnbRegistryProfile::Px4Device15VOnly,
@@ -3784,20 +3827,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .lnb_control_txn()
                     .prepare_voltage(a.0, LnbVoltageRequest::None);
                 let close = if active_frontend != 3 {
-                    assert!(
-                        close.is_err(),
-                        "same-rail control FD still belongs to a reader"
-                    );
-                    assert_eq!(
-                        guard.registry().lnb_runtime(a).unwrap().state(),
-                        LnbRuntimeState::Open
-                    );
-                    assert_eq!(
-                        guard.registry().lnb_committed_rail_voltage(a),
-                        Some(LnbVoltage::Voltage15V)
-                    );
-                    assert_eq!(retained.as_mut().unwrap().read(&mut [0_u8; 1]).unwrap(), 1);
-                    drop(retained.take());
+                    release_reader_after_same_rail_rejection(&guard, a, close, &mut retained);
                     guard
                         .lnb_control_txn()
                         .prepare_voltage(a.0, LnbVoltageRequest::None)
@@ -3810,20 +3840,14 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .lnb_control_txn()
                     .finish(close.complete_for_test(LnbBackendApplyOutcome::Applied))
                     .unwrap();
-                assert_eq!(
-                    guard.registry().lnb_runtime(a).unwrap().state(),
-                    LnbRuntimeState::Open
+                assert_last_power_release_reader_state(
+                    &guard,
+                    a,
+                    LnbRuntimeState::Open,
+                    &active_fd,
+                    retained,
+                    active_frontend == 3,
                 );
-                assert_eq!(
-                    guard.registry().lnb_committed_rail_voltage(a),
-                    Some(LnbVoltage::None)
-                );
-                assert_eq!(active_fd.has_active_worker().unwrap(), active_frontend == 3);
-                if let Some(reader) = retained.as_mut() {
-                    assert_eq!(reader.read(&mut [0_u8; 1]).unwrap(), 1);
-                }
-                drop(retained);
-                assert!(!active_fd.has_active_worker().unwrap());
             }
         }
     }
@@ -4198,7 +4222,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 LnbRegistryProfile::EarthPt1FixedLnb,
                 "/dev/null",
                 if same_rail { "/dev/null" } else { "/dev/zero" },
-                if same_rail { "test-lnb" } else { "another-lnb" },
+                same_rail,
             );
             let owner = FrontendRuntimeId(1);
             let original = LnbRuntimeId(10001);
