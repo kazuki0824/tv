@@ -1156,7 +1156,7 @@ mod tests {
             for request in [
                 RootOpenRequest::FrontendById(7),
                 RootOpenRequest::Demux,
-                RootOpenRequest::DemuxById(1),
+                RootOpenRequest::DemuxById(2),
                 RootOpenRequest::Descrambler,
             ] {
                 match request {
@@ -1178,6 +1178,78 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn root_demux_open_by_id_and_automatic_open_preserve_exclusivity() {
+        use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::Result::Result as TunerResult;
+        use std::sync::Barrier;
+
+        let service = TunerAidlService::new_without_filter_event_dispatcher_for_test(
+            runtime_with_callback_test_frontend(),
+        );
+        let published_ids = service.getDemuxIds().unwrap();
+        assert!(published_ids.contains(&1) && published_ids.contains(&2));
+        let assert_unavailable = |result: BinderResult<Strong<dyn IDemux>>| {
+            assert_eq!(
+                result
+                    .err()
+                    .expect("使用中のIDは再openできない")
+                    .service_specific_error(),
+                TunerResult::UNAVAILABLE.0
+            );
+        };
+
+        // 自動選択が返す先頭IDではなく、明示的に別のIDを先に確保する。
+        let explicit = service.openDemuxById(2).unwrap();
+        let mut ids = Vec::new();
+        let automatic = service.openDemux(&mut ids).unwrap();
+        assert_eq!(ids, vec![1]);
+        assert_unavailable(service.openDemuxById(2));
+        assert_unavailable(service.openDemuxById(1));
+        explicit.close().unwrap();
+
+        // 同じサービスの同じ空きIDを二つの呼出しが競合して確保する。
+        // 成功objectは両方の戻り値が得られるまで保持し、途中で枠を解放しない。
+        let start = Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                start.wait();
+                service
+                    .openDemuxById(2)
+                    .map_err(|error| error.service_specific_error())
+            });
+            let second = scope.spawn(|| {
+                start.wait();
+                service
+                    .openDemuxById(2)
+                    .map_err(|error| error.service_specific_error())
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        let winner = match (first, second) {
+            (Ok(winner), Err(error)) | (Err(error), Ok(winner)) => {
+                assert_eq!(error, TunerResult::UNAVAILABLE.0);
+                winner
+            }
+            _ => panic!("競合した二つのopenのうち一方だけが成功する"),
+        };
+        assert_unavailable(service.openDemuxById(2));
+        assert_unavailable(service.openDemuxById(1));
+
+        // ID2を閉じて再確保しても、先に開いたID1の枠は保持される。
+        winner.close().unwrap();
+        let reopened = service.openDemuxById(2).unwrap();
+        assert_unavailable(service.openDemuxById(1));
+
+        // 逆にID1を閉じて自動再openしても、ID2の枠が消えない。
+        automatic.close().unwrap();
+        ids.clear();
+        let automatic = service.openDemux(&mut ids).unwrap();
+        assert_eq!(ids, vec![1]);
+        assert_unavailable(service.openDemuxById(2));
+        reopened.close().unwrap();
+        automatic.close().unwrap();
     }
 
     #[test]
