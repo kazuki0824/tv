@@ -6259,10 +6259,10 @@ fn run_frontend_backend_scan_session_worker(
             ctx.cancel_requested();
             return Ok(());
         }
-        let has_next = guard
+        let Some(candidate) = guard
             .frontend_txn()
-            .advance_frontend_scan_session_after_candidate(ctx.frontend_id(), ctx.generation())?;
-        if !has_next {
+            .advance_frontend_scan_session_after_candidate(ctx.frontend_id(), ctx.generation())?
+        else {
             drop(guard);
             deliver_committed_scan_notification(
                 &runtime,
@@ -6272,20 +6272,7 @@ fn run_frontend_backend_scan_session_worker(
                 FrontendScanNotification::End,
             )?;
             return Ok(());
-        }
-        // 走査位置の更新と同じロックで確定済み候補を取得し、次の機器要求を準備する。
-        let candidate = guard
-            .query()
-            .frontend_runtime(ctx.frontend_id())?
-            .active_scan_session()
-            .and_then(|session| session.current_candidate())
-            .cloned()
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "走査継続時の確定済み候補がありません",
-                )
-            })?;
+        };
         let plan = FrontendBackendTunePlan::new(
             ctx.frontend_id(),
             ctx.generation(),
@@ -6497,7 +6484,7 @@ pub(crate) fn start_frontend_backend_scan_session_worker(
 ) -> Result<(), HalError> {
     let mut fixed_power = None;
     let result = start_frontend_backend_scan_session_worker_impl(
-        Arc::clone(&runtime),
+        runtime,
         object_id,
         object_generation,
         request,
@@ -7962,14 +7949,15 @@ mod scan_contract_tests {
                             Some(FrontendScanNotification::Locked)
                         }
                         Some(StopKindTerminalStage::ScanEnd) => {
-                            assert!(!worker_runtime
+                            assert!(worker_runtime
                                 .lock()
                                 .unwrap()
                                 .frontend_txn()
                                 .advance_frontend_scan_session_after_candidate(
                                     FrontendRuntimeId(frontend_id),
                                     generation
-                                )?);
+                                )?
+                                .is_none());
                             Some(FrontendScanNotification::End)
                         }
                         Some(StopKindTerminalStage::TuneNoSignal) => {
@@ -12403,7 +12391,7 @@ mod scan_contract_tests {
                                         None,
                                     )
                                 } else {
-                                    assert!(!worker_runtime
+                                    assert!(worker_runtime
                                         .lock()
                                         .unwrap()
                                         .frontend_txn()
@@ -12411,7 +12399,8 @@ mod scan_contract_tests {
                                             ctx.frontend_id(),
                                             ctx.generation()
                                         )
-                                        .unwrap());
+                                        .unwrap()
+                                        .is_none());
                                     deliver_committed_scan_notification(
                                         &worker_runtime,
                                         &notifier,
@@ -15574,12 +15563,13 @@ mod scan_contract_tests {
                 vec![request.clone()],
             )
             .unwrap();
-            assert!(!txn
+            assert!(txn
                 .advance_frontend_scan_session_after_candidate(
                     FrontendRuntimeId(frontend_id),
                     generation
                 )
-                .unwrap());
+                .unwrap()
+                .is_none());
             newer
         };
         let stale_scan_notifier: FrontendScanNotifier = Arc::new(|_, _, _| panic!("旧世代の通知"));
@@ -15603,13 +15593,14 @@ mod scan_contract_tests {
                 FrontendScanPhase::Running,
             );
 
-            assert!(!guard
+            assert!(guard
                 .frontend_txn()
                 .advance_frontend_scan_session_after_candidate(
                     FrontendRuntimeId(frontend_id),
                     next_scan_generation
                 )
-                .unwrap());
+                .unwrap()
+                .is_none());
             let snapshot = guard
                 .query()
                 .frontend_runtime_snapshot(frontend_id)

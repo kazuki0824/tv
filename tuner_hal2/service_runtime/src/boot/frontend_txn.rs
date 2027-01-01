@@ -544,10 +544,10 @@ impl<'a> FrontendTxn<'a> {
         &mut self,
         frontend_id: FrontendRuntimeId,
         generation: u64,
-    ) -> Result<bool, HalError> {
+    ) -> Result<Option<FrontendTuneRequest>, HalError> {
         let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         if generation < runtime.generation() {
-            return Ok(false);
+            return Ok(None);
         }
         runtime.advance_scan_session_after_candidate(generation)
     }

@@ -456,15 +456,7 @@ impl FrontendBackendSession {
                 rollback_failure: failure.rollback_failure,
             }
         })?;
-        executor
-            .into_session()
-            .map_err(|error| FrontendBackendSubmitFailure {
-                generation: plan.generation,
-                error,
-                rollback_succeeded: true,
-                step: None,
-                rollback_failure: None,
-            })
+        Ok(executor.into_session())
     }
 
     pub fn initial_signal_state(&self) -> FrontendSignalState {
@@ -1236,7 +1228,7 @@ struct FrontendBackendTuneExecutor {
     partial_reception: FrontendIsdbtPartialReceptionRequirement,
     previous_request: Option<FrontendTuneRequest>,
     kind: FrontendBackendSessionKind,
-    file: Option<Arc<BackendSessionFile>>,
+    file: Arc<BackendSessionFile>,
     streaming_state: BackendStreamingState,
     initial_signal_state: FrontendSignalState,
     px4_channel_apply_result: Option<Px4ChannelApplyResult>,
@@ -1269,30 +1261,18 @@ impl FrontendBackendTuneExecutor {
             partial_reception: plan.request.partial_reception,
             previous_request,
             kind,
-            file: Some(file),
+            file,
             streaming_state: BackendStreamingState::NotStarted,
             initial_signal_state: FrontendSignalState::Unknown,
             px4_channel_apply_result: None,
         })
     }
 
-    fn file_fd(&self) -> Result<i32, HalError> {
-        self.file
-            .as_ref()
-            .map(|file| file.as_raw_fd())
-            .ok_or_else(|| {
-                HalError::internal(
-                    maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                    "backend選局executorのfileは既に消費されています",
-                )
-            })
-    }
-
     fn stop_current(&mut self) -> Result<(), HalError> {
         if self.streaming_state == BackendStreamingState::NotStarted {
             return Ok(());
         }
-        let fd = self.file_fd()?;
+        let fd = self.file.as_raw_fd();
         match &self.kind {
             FrontendBackendSessionKind::Px4 { control_path } => {
                 px4_streaming_ioctl(control_path, fd, PTX_STOP_STREAMING, "PTX_STOP_STREAMING")
@@ -1321,7 +1301,7 @@ impl FrontendBackendTuneExecutor {
         match &self.kind {
             FrontendBackendSessionKind::Px4 { control_path } => {
                 let mapped = px4::map_tune_request_to_px4(request)?;
-                let fd = self.file_fd()?;
+                let fd = self.file.as_raw_fd();
                 // SAFETY: fdは所有中の機器FDであり、方式値は検証済み要求から当該ioctlの整数引数へ変換する。
                 let result = unsafe { ptx_set_system_mode_scalar(fd, mapped.system_code as _) };
                 result.map(|_| ()).map_err(|errno| HalError::IoctlFailed {
@@ -1347,7 +1327,7 @@ impl FrontendBackendTuneExecutor {
                 let result = ioctl_ptr(
                     "px4",
                     Some(control_path.as_path().to_path_buf()),
-                    self.file_fd()?,
+                    self.file.as_raw_fd(),
                     PTX_SET_CHANNEL,
                     &mut freq,
                     "PTX_SET_CHANNEL",
@@ -1367,7 +1347,7 @@ impl FrontendBackendTuneExecutor {
                 ioctl_ptr(
                     "dvb",
                     Some(frontend_path.as_path().to_path_buf()),
-                    self.file_fd()?,
+                    self.file.as_raw_fd(),
                     FE_SET_PROPERTY,
                     &mut props,
                     "FE_SET_PROPERTY(DTV_TUNE)",
@@ -1380,7 +1360,7 @@ impl FrontendBackendTuneExecutor {
         match &self.kind {
             FrontendBackendSessionKind::Px4 { control_path } => px4_streaming_ioctl(
                 control_path,
-                self.file_fd()?,
+                self.file.as_raw_fd(),
                 PTX_START_STREAMING,
                 "PTX_START_STREAMING",
             ),
@@ -1410,7 +1390,7 @@ impl FrontendBackendTuneExecutor {
             FrontendBackendSessionKind::Px4 { control_path } => {
                 px4_signal_state_from_readback(read_px4_boolean(
                     control_path,
-                    self.file_fd()?,
+                    self.file.as_raw_fd(),
                     PTX_GET_LOCK_STATUS,
                     "PTX_GET_LOCK_STATUS",
                 ))
@@ -1420,7 +1400,7 @@ impl FrontendBackendTuneExecutor {
                 ioctl_ptr(
                     "dvb",
                     Some(frontend_path.as_path().to_path_buf()),
-                    self.file_fd()?,
+                    self.file.as_raw_fd(),
                     FE_READ_STATUS,
                     &mut status,
                     "FE_READ_STATUS",
@@ -1436,16 +1416,10 @@ impl FrontendBackendTuneExecutor {
         }
     }
 
-    fn into_session(mut self) -> Result<FrontendBackendSession, HalError> {
-        let file = self.file.take().ok_or_else(|| {
-            HalError::internal(
-                maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                "backend選局executorのfileは既に消費されています",
-            )
-        })?;
-        Ok(FrontendBackendSession {
+    fn into_session(self) -> FrontendBackendSession {
+        FrontendBackendSession {
             kind: self.kind,
-            file,
+            file: self.file,
             initial_signal_state: self.initial_signal_state,
             partial_reception: self.partial_reception,
             px4_channel_apply_result: self.px4_channel_apply_result,
@@ -1454,7 +1428,7 @@ impl FrontendBackendTuneExecutor {
             ),
             #[cfg(feature = "test-px4-session")]
             test_io: None,
-        })
+        }
     }
 }
 
@@ -1778,7 +1752,7 @@ mod tests {
             let mut first = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
             first.frontend_id = FrontendRuntimeId(1);
             let worker = FrontendBackendTuneExecutor::open(&first, None).unwrap();
-            let shared_fd = worker.file_fd().unwrap();
+            let shared_fd = worker.file.as_raw_fd();
             // 同じnodeの他論理Frontendは、未束縛でも束縛済みでも物理open/ioctlへ進まない。
             let unbound = fresh_tune_plan(backend);
             let error =
@@ -1821,7 +1795,7 @@ mod tests {
                 }
             ));
             assert!(error.step.is_some());
-            assert_eq!(shared_fd, worker.file_fd().unwrap());
+            assert_eq!(shared_fd, worker.file.as_raw_fd());
             assert!(control.has_active_worker().unwrap());
             drop(worker);
 
@@ -1984,8 +1958,7 @@ mod tests {
                 let tune = fresh_tune_plan(backend).with_frontend_control_fd(control.clone());
                 let session = FrontendBackendTuneExecutor::open(&tune, None)
                     .unwrap()
-                    .into_session()
-                    .unwrap();
+                    .into_session();
                 assert_eq!(session.file.as_raw_fd(), retained.as_raw_fd());
                 session.close().unwrap();
             }
@@ -2069,8 +2042,7 @@ mod tests {
         for _ in 0..2 {
             let session = FrontendBackendTuneExecutor::open(&plan, None)
                 .unwrap()
-                .into_session()
-                .unwrap();
+                .into_session();
             assert_eq!(Some(session.file.as_raw_fd()), opened);
             session.close().unwrap();
             assert_eq!(
@@ -2106,7 +2078,7 @@ mod tests {
         let plan = fresh_tune_plan(FrontendBackendKind::Px4CharDevice)
             .with_frontend_control_fd(control.clone());
         let executor = FrontendBackendTuneExecutor::open(&plan, None).unwrap();
-        let fd = executor.file_fd().unwrap();
+        let fd = executor.file.as_raw_fd();
         let lnb_plan = FrontendBackendLnbApplyPlan::new(
             FrontendBackendKind::Px4CharDevice,
             FrontendDevicePath::new("/dev/null"),
@@ -2122,7 +2094,7 @@ mod tests {
         ));
         drop(executor);
         let next = FrontendBackendTuneExecutor::open(&plan, None).unwrap();
-        assert_eq!(next.file_fd().unwrap(), fd);
+        assert_eq!(next.file.as_raw_fd(), fd);
     }
 
     #[test]
@@ -2271,16 +2243,14 @@ mod tests {
             .with_frontend_control_fd(control.clone());
         let worker = FrontendBackendTuneExecutor::open(&plan, None)
             .unwrap()
-            .into_session()
-            .unwrap();
+            .into_session();
         assert_eq!(Some(worker.file.as_raw_fd()), opened);
         assert!(FrontendBackendTuneExecutor::open(&plan, None).is_err());
         worker.stop().unwrap();
         worker.close().unwrap();
         let replacement = FrontendBackendTuneExecutor::open(&plan, None)
             .unwrap()
-            .into_session()
-            .unwrap();
+            .into_session();
         assert_eq!(Some(replacement.file.as_raw_fd()), opened);
         replacement.close().unwrap();
         assert_eq!(
@@ -2592,7 +2562,7 @@ mod tests {
     fn px4_pending_result_survives_executor_commit() {
         let mut executor = fresh_tune_executor(FrontendBackendKind::Px4CharDevice);
         executor.px4_channel_apply_result = Some(Px4ChannelApplyResult::PendingUnlocked);
-        let session = executor.into_session().unwrap();
+        let session = executor.into_session();
         assert_eq!(
             session.px4_channel_apply_result(),
             Some(Px4ChannelApplyResult::PendingUnlocked)

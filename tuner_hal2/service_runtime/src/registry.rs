@@ -1509,10 +1509,9 @@ impl RuntimeRegistry {
             .selected_lnb(frontend_id)
     }
 
-    pub fn selected_frontends_for_lnb(&self, lnb_id: LnbRuntimeId) -> Vec<FrontendRuntimeId> {
-        self.lnb_registry
-            .frontend_lnb_relation
-            .selected_frontends(lnb_id)
+    pub fn selected_frontend_for_lnb(&self, lnb_id: LnbRuntimeId) -> Option<FrontendRuntimeId> {
+        let owner = self.lnb_registry.entries.get(&lnb_id)?.owner_frontend_id;
+        (self.selected_lnb_for_frontend(owner) == Some(lnb_id)).then_some(owner)
     }
 
     /// 割当と実際のI/O準備が共用する接続条件。

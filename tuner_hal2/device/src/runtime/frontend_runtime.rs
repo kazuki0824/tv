@@ -411,13 +411,22 @@ impl FrontendRuntime {
         locked_generation: u64,
         request: &FrontendScanRequest,
     ) -> bool {
-        self.state() == FrontendRuntimeState::Idle
-            && self.live_reader_descriptor.is_none()
-            && self.active_scan_session().is_some_and(|session| {
+        self.locked_scan_continuation_request(locked_generation) == Some(request)
+    }
+
+    fn locked_scan_continuation_request(
+        &self,
+        locked_generation: u64,
+    ) -> Option<&FrontendScanRequest> {
+        if self.state() != FrontendRuntimeState::Idle || self.live_reader_descriptor.is_some() {
+            return None;
+        }
+        self.active_scan_session()
+            .filter(|session| {
                 session.phase() == FrontendScanPhase::LockedReported
                     && session.generation() == locked_generation
-                    && session.scan_request() == request
             })
+            .map(|session| session.scan_request())
     }
     pub fn snapshot(&self) -> FrontendRuntimeSnapshot {
         FrontendRuntimeSnapshot {
@@ -498,9 +507,9 @@ impl FrontendRuntime {
     pub fn fence_for_worker_replacement(&mut self, generation: u64) -> Result<(), HalError> {
         let previous_generation = self.generation;
         let can_continue = previous_generation.checked_add(1) == Some(generation)
-            && self.active_scan_session().is_some_and(|session| {
-                self.has_locked_scan_continuation(previous_generation, session.scan_request())
-            });
+            && self
+                .locked_scan_continuation_request(previous_generation)
+                .is_some();
         self.commit_generation(generation)?;
         if !can_continue {
             self.discard_scan_operation();
@@ -897,12 +906,12 @@ impl FrontendRuntime {
     pub fn advance_scan_session_after_candidate(
         &mut self,
         generation: u64,
-    ) -> Result<bool, HalError> {
+    ) -> Result<Option<FrontendTuneRequest>, HalError> {
         let session =
             self.scan_session_for_current_operation(generation, &[FrontendScanPhase::Running])?;
-        let has_next = session.advance_after_candidate()?.is_some();
+        let next = session.advance_after_candidate()?.cloned();
         self.set_signal_state(FrontendSignalState::Unknown);
-        if !has_next {
+        if next.is_none() {
             self.record_terminal_event(FrontendTerminalEvent {
                 generation,
                 kind: FrontendTerminalEventKind::ScanEnd,
@@ -910,7 +919,7 @@ impl FrontendRuntime {
             });
             self.phase = FrontendPhase::Idle;
         }
-        Ok(has_next)
+        Ok(next)
     }
 
     pub fn mark_scan_session_locked_reported(&mut self, generation: u64) -> Result<(), HalError> {
@@ -2181,6 +2190,49 @@ mod tests {
         (runtime, scan_request, candidates)
     }
 
+    #[test]
+    fn scan_advance_returns_the_next_owned_candidate_in_order() {
+        for count in [1, 2, 3, 16] {
+            let first = test_tune_request();
+            let scan_request = (
+                maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+                first.clone(),
+            );
+            let candidates: Vec<_> = (0..count)
+                .map(|index| {
+                    let mut candidate = first.clone();
+                    candidate.frequency += 6_000_000 * index;
+                    candidate
+                })
+                .collect();
+            let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
+            runtime.fence_for_worker_replacement(1).unwrap();
+            runtime
+                .commit_scan_after_fence(
+                    1,
+                    scan_notification_test_reader(),
+                    scan_request,
+                    candidates.clone(),
+                )
+                .unwrap();
+            for expected in candidates.iter().skip(1) {
+                assert_eq!(
+                    runtime
+                        .advance_scan_session_after_candidate(1)
+                        .unwrap()
+                        .as_ref(),
+                    Some(expected)
+                );
+            }
+            assert_eq!(
+                runtime.advance_scan_session_after_candidate(1).unwrap(),
+                None
+            );
+            assert_eq!(runtime.state(), FrontendRuntimeState::Idle);
+            assert!(runtime.advance_scan_session_after_candidate(1).is_err());
+        }
+    }
+
     fn commit_test_worker(
         runtime: &mut FrontendRuntime,
         generation: u64,
@@ -2386,9 +2438,15 @@ mod tests {
                             runtime.mark_scan_session_locked_reported(1).unwrap()
                         }
                         FrontendScanPhase::Completed => {
-                            assert!(runtime.advance_scan_session_after_candidate(1).unwrap());
+                            assert!(runtime
+                                .advance_scan_session_after_candidate(1)
+                                .unwrap()
+                                .is_some());
                             assert_eq!(runtime.active_scan_session().unwrap().current_index(), 1);
-                            assert!(!runtime.advance_scan_session_after_candidate(1).unwrap());
+                            assert!(runtime
+                                .advance_scan_session_after_candidate(1)
+                                .unwrap()
+                                .is_none());
                         }
                         FrontendScanPhase::Cancelled => runtime
                             .cancel_scan_session(1, FrontendWorkerCancelReason::StopRequested)
@@ -2459,7 +2517,10 @@ mod tests {
                 }
             }
             let (mut runtime, _, _) = scan_notification_test_runtime(with_reader, 1);
-            assert!(!runtime.advance_scan_session_after_candidate(1).unwrap());
+            assert!(runtime
+                .advance_scan_session_after_candidate(1)
+                .unwrap()
+                .is_none());
             runtime.fence_for_worker_replacement(2).unwrap();
             assert_eq!(
                 runtime.active_scan_session().unwrap().phase(),
@@ -2499,7 +2560,10 @@ mod tests {
                             2 => {
                                 for index in 0..count {
                                     assert_eq!(
-                                        runtime.advance_scan_session_after_candidate(1).unwrap(),
+                                        runtime
+                                            .advance_scan_session_after_candidate(1)
+                                            .unwrap()
+                                            .is_some(),
                                         index + 1 < count
                                     );
                                 }
@@ -2535,7 +2599,10 @@ mod tests {
                             13 => {
                                 for index in 0..count {
                                     assert_eq!(
-                                        runtime.advance_scan_session_after_candidate(1).unwrap(),
+                                        runtime
+                                            .advance_scan_session_after_candidate(1)
+                                            .unwrap()
+                                            .is_some(),
                                         index + 1 < count
                                     );
                                 }
@@ -2617,7 +2684,10 @@ mod tests {
                         } else {
                             for index in 0..count {
                                 assert_eq!(
-                                    runtime.advance_scan_session_after_candidate(2).unwrap(),
+                                    runtime
+                                        .advance_scan_session_after_candidate(2)
+                                        .unwrap()
+                                        .is_some(),
                                     index + 1 < count
                                 );
                             }

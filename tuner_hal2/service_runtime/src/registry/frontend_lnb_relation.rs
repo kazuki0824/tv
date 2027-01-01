@@ -22,13 +22,6 @@ impl FrontendLnbRelationTxn {
         self.assignment_leases.get(&frontend_id).copied()
     }
 
-    pub(super) fn selected_frontends(&self, lnb_id: LnbRuntimeId) -> Vec<FrontendRuntimeId> {
-        self.assignment_leases
-            .iter()
-            .filter_map(|(frontend_id, lease)| (*lease == lnb_id).then_some(*frontend_id))
-            .collect()
-    }
-
     #[cfg(test)]
     pub(super) fn selected_lnbs(&self) -> impl Iterator<Item = LnbRuntimeId> + '_ {
         self.assignment_leases.values().copied()

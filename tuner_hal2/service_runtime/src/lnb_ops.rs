@@ -337,7 +337,7 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
                 "LNB close object changed runtime id before assignment release",
             ));
         }
-        for frontend_id in guard.registry().selected_frontends_for_lnb(lnb_id) {
+        if let Some(frontend_id) = guard.registry().selected_frontend_for_lnb(lnb_id) {
             crate::registry::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
         }
         Ok(())
@@ -1536,13 +1536,13 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             Some(first)
         );
         assert_eq!(
-            runtime.registry().selected_frontends_for_lnb(first),
-            vec![frontend]
+            runtime.registry().selected_frontend_for_lnb(first),
+            Some(frontend)
         );
         assert!(runtime
             .registry()
-            .selected_frontends_for_lnb(replacement)
-            .is_empty());
+            .selected_frontend_for_lnb(replacement)
+            .is_none());
         assert_eq!(
             runtime
                 .registry()
@@ -1558,10 +1558,10 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             registry.selected_lnb_for_frontend(frontend),
             Some(replacement)
         );
-        assert!(registry.selected_frontends_for_lnb(first).is_empty());
+        assert!(registry.selected_frontend_for_lnb(first).is_none());
         assert_eq!(
-            registry.selected_frontends_for_lnb(replacement),
-            vec![frontend]
+            registry.selected_frontend_for_lnb(replacement),
+            Some(frontend)
         );
         // 別の論理LNBでも同一制御ノードの物理レール参照数は共通。
         assert_eq!(registry.lnb_registry().rail_reference_count(first), Some(1));
@@ -1572,8 +1572,8 @@ pub(crate) mod wp_r11_lnb_apply_tests {
         crate::registry::FrontendLnbRelationTxn::release(&mut runtime, frontend);
         assert!(runtime
             .registry()
-            .selected_frontends_for_lnb(replacement)
-            .is_empty());
+            .selected_frontend_for_lnb(replacement)
+            .is_none());
         assert_eq!(
             runtime
                 .registry()
