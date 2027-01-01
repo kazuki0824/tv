@@ -207,6 +207,14 @@ pub struct FrontendRuntimeSnapshot {
     pub tune_lock_qualified: bool,
 }
 
+// 未確定の探索とロック喪失後を区別し、一覧と別の状態を重複保持しない。
+#[derive(Debug)]
+enum StreamIdListState {
+    Pending,
+    LockLost,
+    Committed(Vec<i32>),
+}
+
 #[derive(Debug)]
 pub struct FrontendRuntime {
     frontend_id: i32,
@@ -230,7 +238,7 @@ pub struct FrontendRuntime {
     last_error: Option<HalError>,
     active_tune_request: Option<FrontendTuneRequest>,
     signal_state: FrontendSignalState,
-    stream_id_list: Option<Vec<i32>>,
+    stream_id_list: StreamIdListState,
     tune_lock_qualified: bool,
 }
 
@@ -257,7 +265,7 @@ impl FrontendRuntime {
             last_error: None,
             active_tune_request: None,
             signal_state: FrontendSignalState::Unknown,
-            stream_id_list: None,
+            stream_id_list: StreamIdListState::Pending,
             tune_lock_qualified: false,
         }
     }
@@ -304,16 +312,13 @@ impl FrontendRuntime {
         self.generation = generation;
         self.operation_start_pending = false;
         self.active_live_pump_progress = None;
-        self.stream_id_list = None;
+        self.stream_id_list = StreamIdListState::Pending;
         self.tune_lock_qualified = false;
         Ok(())
     }
 
     pub fn live_reader_descriptor(&self) -> Option<&FrontendLiveReaderDescriptor> {
         self.live_reader_descriptor.as_ref()
-    }
-    pub fn terminal_event_min_generation(&self) -> u64 {
-        self.generation
     }
     pub fn should_accept_terminal_event(&self, generation: u64) -> bool {
         generation == self.generation
@@ -351,7 +356,13 @@ impl FrontendRuntime {
         }
     }
     pub fn stream_id_list(&self) -> Option<&[i32]> {
-        self.stream_id_list.as_deref()
+        match &self.stream_id_list {
+            StreamIdListState::Committed(ids) => Some(ids),
+            StreamIdListState::Pending | StreamIdListState::LockLost => None,
+        }
+    }
+    pub fn stream_id_list_pending(&self) -> bool {
+        matches!(self.stream_id_list, StreamIdListState::Pending)
     }
     pub fn active_scan_session(&self) -> Option<&FrontendScanSession> {
         self.scan_session.as_ref()
@@ -409,7 +420,7 @@ impl FrontendRuntime {
             last_error: self.last_error.clone(),
             active_tune_request: self.active_tune_request.clone(),
             signal_state: self.signal_state,
-            stream_id_list: self.stream_id_list.clone(),
+            stream_id_list: self.stream_id_list().map(<[i32]>::to_vec),
             tune_lock_qualified: self.tune_lock_qualified,
         }
     }
@@ -423,11 +434,20 @@ impl FrontendRuntime {
     }
 
     fn set_signal_state(&mut self, signal_state: FrontendSignalState) {
-        self.signal_state = signal_state;
         if signal_state != FrontendSignalState::Locked {
-            self.stream_id_list = None;
+            self.stream_id_list = if signal_state != FrontendSignalState::Unknown
+                && (self.signal_state == FrontendSignalState::Locked
+                    || matches!(self.stream_id_list, StreamIdListState::LockLost))
+            {
+                StreamIdListState::LockLost
+            } else {
+                StreamIdListState::Pending
+            };
             self.tune_lock_qualified = false;
+        } else if matches!(self.stream_id_list, StreamIdListState::LockLost) {
+            self.stream_id_list = StreamIdListState::Pending;
         }
+        self.signal_state = signal_state;
     }
 
     pub fn record_stream_id_list(
@@ -457,7 +477,7 @@ impl FrontendRuntime {
                 "TMCC stream-id list must contain nonzero 16-bit values",
             ));
         }
-        self.stream_id_list = Some(stream_ids);
+        self.stream_id_list = StreamIdListState::Committed(stream_ids);
         Ok(())
     }
 
@@ -1564,9 +1584,9 @@ mod tests {
             maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
             request.clone(),
         );
-        assert_eq!(runtime.terminal_event_min_generation(), 0);
+        assert_eq!(runtime.generation(), 0);
         runtime.fence_for_worker_replacement(1).unwrap();
-        assert_eq!(runtime.terminal_event_min_generation(), 1);
+        assert_eq!(runtime.generation(), 1);
         runtime
             .commit_scan_after_fence(
                 1,
@@ -1577,7 +1597,7 @@ mod tests {
             .unwrap();
         assert!(runtime.should_accept_terminal_event(1));
         runtime.fence_for_worker_replacement(3).unwrap();
-        assert_eq!(runtime.terminal_event_min_generation(), 3);
+        assert_eq!(runtime.generation(), 3);
         assert_eq!(runtime.snapshot().terminal_event_min_generation, 3);
         assert!(!runtime.should_accept_terminal_event(1));
         assert!(!runtime.should_accept_terminal_event(2));
@@ -1591,7 +1611,7 @@ mod tests {
                 vec![request],
             )
             .unwrap();
-        assert_eq!(runtime.terminal_event_min_generation(), 3);
+        assert_eq!(runtime.generation(), 3);
         assert!(runtime.should_accept_terminal_event(3));
     }
 

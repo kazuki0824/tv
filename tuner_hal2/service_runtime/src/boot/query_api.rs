@@ -596,7 +596,7 @@ impl<'a> RuntimeQuery<'a> {
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-    ) -> Result<(ObjectFrontendStatusSnapshot, Option<&'a [i32]>), HalError> {
+    ) -> Result<(ObjectFrontendStatusSnapshot, Option<&'a [i32]>, bool), HalError> {
         let entry = self.frontend_entry_for_aidl_object(object_id, generation)?;
         let runtime = self.frontend_runtime(entry.id)?;
         let lnb_voltage = self
@@ -613,6 +613,7 @@ impl<'a> RuntimeQuery<'a> {
                 lnb_voltage,
             },
             runtime.stream_id_list(),
+            runtime.stream_id_list_pending(),
         ))
     }
 

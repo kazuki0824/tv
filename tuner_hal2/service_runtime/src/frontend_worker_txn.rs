@@ -2843,7 +2843,7 @@ fn finish_started_px4_live_pump(
     #[cfg(target_os = "android")]
     log::info!(
         "HAL_LIVE_PUMP_ACTIVATED frontend={} generation={}",
-        control.frontend_id(),
+        control.frontend_id().0,
         control.generation(),
     );
     Ok(Some(FrontendLockWaitOutcome::Locked))
@@ -2892,7 +2892,7 @@ fn reconcile_px4_live_pump_consumer(
     #[cfg(target_os = "android")]
     log::warn!(
         "HAL_LIVE_PUMP_STOP frontend={} generation={} reason=bound_demux_disappeared",
-        frontend_id,
+        frontend_id.0,
         ctx.generation(),
     );
     let report = stop_stream_then_join_live_pump(live_pump, pump_cleanup_failure, || {
@@ -4989,7 +4989,7 @@ fn run_frontend_backend_tune_session_worker(
                 };
                 log::warn!(
                     "HAL_LIVE_PUMP_WAIT frontend={} generation={} reason={} bound_demuxes={:?} has_reader={} streaming_started={}",
-                    frontend_id,
+                    frontend_id.0,
                     generation,
                     reason,
                     bound_demuxes,

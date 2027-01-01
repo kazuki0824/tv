@@ -223,6 +223,7 @@ fn object_frontend_readiness_value(
     snapshot: ObjectFrontendStatusSnapshot,
     status_type: ObjectFrontendStatusType,
     stream_id_list: Option<&[i32]>,
+    stream_id_list_pending: bool,
 ) -> ObjectFrontendStatusReadinessValue {
     if matches!(status_type, ObjectFrontendStatusType::LnbVoltage)
         && !lnb_profile_supports_voltage_status(snapshot.lnb_profile)
@@ -257,10 +258,12 @@ fn object_frontend_readiness_value(
         ObjectFrontendStatusType::StreamIdList => {
             if snapshot.signal_state == FrontendSignalState::Locked && stream_id_list.is_some() {
                 ObjectFrontendStatusReadinessValue::Stable
-            } else if matches!(
-                snapshot.runtime_state,
-                FrontendRuntimeState::Tuning { .. } | FrontendRuntimeState::Scanning { .. }
-            ) {
+            } else if stream_id_list_pending
+                && matches!(
+                    snapshot.runtime_state,
+                    FrontendRuntimeState::Tuning { .. } | FrontendRuntimeState::Scanning { .. }
+                )
+            {
                 ObjectFrontendStatusReadinessValue::Unstable
             } else {
                 ObjectFrontendStatusReadinessValue::Unavailable
@@ -333,7 +336,7 @@ fn prepare_object_query_request(
             )
             .map(ObjectQueryExecution::QueueDescriptor),
         ObjectQueryRequest::FrontendGetStatus { status_types } => {
-            let (snapshot, stream_id_list) = query
+            let (snapshot, stream_id_list, _) = query
                 .frontend_status_query_for_aidl_object(target.object_id(), target.generation())?;
             Ok(ObjectQueryExecution::Immediate(
                 ObjectQueryResponse::FrontendStatus(
@@ -370,14 +373,19 @@ fn prepare_object_query_request(
             ))
         }
         ObjectQueryRequest::FrontendGetFrontendStatusReadiness { status_types } => {
-            let (snapshot, stream_id_list) = query
+            let (snapshot, stream_id_list, stream_id_list_pending) = query
                 .frontend_status_query_for_aidl_object(target.object_id(), target.generation())?;
             Ok(ObjectQueryExecution::Immediate(
                 ObjectQueryResponse::FrontendStatusReadiness(
                     status_types
                         .into_iter()
                         .map(|status_type| {
-                            object_frontend_readiness_value(snapshot, status_type, stream_id_list)
+                            object_frontend_readiness_value(
+                                snapshot,
+                                status_type,
+                                stream_id_list,
+                                stream_id_list_pending,
+                            )
                         })
                         .collect(),
                 ),
@@ -931,6 +939,7 @@ mod tests {
                 px4_satellite,
                 ObjectFrontendStatusType::StreamIdList,
                 None,
+                true,
             ),
             ObjectFrontendStatusReadinessValue::Unstable
         );
@@ -947,6 +956,7 @@ mod tests {
                 px4_satellite,
                 ObjectFrontendStatusType::StreamIdList,
                 Some(&[0x4010, 0x4011]),
+                false,
             ),
             ObjectFrontendStatusReadinessValue::Stable
         );
@@ -967,7 +977,7 @@ mod tests {
         use maleicacid_tuner_hal2_common::{
             FrontendIsdbtPartialReceptionRequirement, FrontendRuntimeId, FrontendTuneRequest,
         };
-        use ObjectFrontendStatusReadinessValue::{Stable, Unstable};
+        use ObjectFrontendStatusReadinessValue::{Stable, Unavailable, Unstable};
         use ObjectFrontendStatusType::{DemodLock, StreamIdList};
         for scan in [false, true] {
             let id = FrontendRuntimeId(1_020_001);
@@ -1020,12 +1030,28 @@ mod tests {
                     status_types: vec![StreamIdList],
                 })
             };
-            for (signal, ids) in [
-                (FrontendSignalState::Locked, None),
-                (FrontendSignalState::Locked, Some(vec![0x4010, 0x4011])),
-                (FrontendSignalState::NoSignal, None),
-                (FrontendSignalState::Locked, None),
-                (FrontendSignalState::Locked, Some(vec![0x4020, 0x4021])),
+            for (signal, ids, expected_readiness) in [
+                (FrontendSignalState::NoSignal, None, Unstable),
+                (FrontendSignalState::SignalDetected, None, Unstable),
+                (FrontendSignalState::Locked, None, Unstable),
+                (FrontendSignalState::NoSignal, None, Unavailable),
+                (FrontendSignalState::Locked, None, Unstable),
+                (
+                    FrontendSignalState::Locked,
+                    Some(vec![0x4010, 0x4011]),
+                    Stable,
+                ),
+                (FrontendSignalState::NoSignal, None, Unavailable),
+                (FrontendSignalState::SignalDetected, None, Unavailable),
+                (FrontendSignalState::Locked, None, Unstable),
+                (
+                    FrontendSignalState::Locked,
+                    Some(vec![0x4020, 0x4021]),
+                    Stable,
+                ),
+                (FrontendSignalState::SignalDetected, None, Unavailable),
+                (FrontendSignalState::Locked, None, Unstable),
+                (FrontendSignalState::Locked, Some(vec![0x4030]), Stable),
             ] {
                 {
                     let mut guard = runtime.lock().unwrap();
@@ -1037,13 +1063,14 @@ mod tests {
                             .unwrap();
                     }
                     let read = guard.query();
-                    let (_, borrowed) = read
+                    let (_, borrowed, pending) = read
                         .frontend_status_query_for_aidl_object(
                             object.object_id(),
                             object.generation(),
                         )
                         .unwrap();
                     assert_eq!(borrowed, ids.as_deref());
+                    assert_eq!(pending, expected_readiness == Unstable);
                     if let Some(borrowed) = borrowed {
                         assert!(std::ptr::eq(
                             borrowed,
@@ -1057,7 +1084,6 @@ mod tests {
                 assert!(
                     matches!(status(vec![DemodLock]).unwrap(), ObjectQueryResponse::FrontendStatus(v) if v == vec![ObjectFrontendStatusValue::DemodLocked(signal == FrontendSignalState::Locked)])
                 );
-                let expected_readiness = if ids.is_some() { Stable } else { Unstable };
                 assert!(
                     matches!(readiness().unwrap(), ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![expected_readiness])
                 );
@@ -1153,6 +1179,7 @@ mod tests {
             ),
             ObjectFrontendStatusType::LnbVoltage,
             None,
+            true,
         );
         assert_eq!(value, ObjectFrontendStatusReadinessValue::Unsupported);
     }
@@ -1208,7 +1235,7 @@ mod tests {
             Ok(ObjectFrontendStatusValue::DemodLocked(true))
         );
         assert_eq!(
-            object_frontend_readiness_value(px4, ObjectFrontendStatusType::DemodLock, None),
+            object_frontend_readiness_value(px4, ObjectFrontendStatusType::DemodLock, None, true),
             ObjectFrontendStatusReadinessValue::Stable
         );
     }

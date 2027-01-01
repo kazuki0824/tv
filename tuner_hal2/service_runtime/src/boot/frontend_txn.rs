@@ -376,18 +376,13 @@ impl<'a> FrontendTxn<'a> {
         generation: u64,
         request: FrontendTuneRequest,
     ) -> Result<(), HalError> {
-        let entry = self
-            .runtime
-            .registry
-            .frontend(frontend_id)
-            .cloned()
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend registry entry is missing at tune commit",
-                )
-            })?;
-        let reader = live_reader_descriptor_for_frontend_entry(&entry)?;
+        let entry = self.runtime.registry.frontend(frontend_id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend registry entry is missing at tune commit",
+            )
+        })?;
+        let reader = live_reader_descriptor_for_frontend_entry(entry)?;
         let runtime = self
             .runtime
             .registry
@@ -408,18 +403,13 @@ impl<'a> FrontendTxn<'a> {
         scan_request: FrontendScanRequest,
         candidates: Vec<FrontendTuneRequest>,
     ) -> Result<(), HalError> {
-        let entry = self
-            .runtime
-            .registry
-            .frontend(frontend_id)
-            .cloned()
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend registry entry is missing at scan commit",
-                )
-            })?;
-        let reader = live_reader_descriptor_for_frontend_entry(&entry)?;
+        let entry = self.runtime.registry.frontend(frontend_id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend registry entry is missing at scan commit",
+            )
+        })?;
+        let reader = live_reader_descriptor_for_frontend_entry(entry)?;
         let runtime = self
             .runtime
             .registry
