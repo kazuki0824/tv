@@ -1,17 +1,19 @@
 use maleicacid_tuner_hal2_common::{HalError, RuntimeLockKind};
 
-use crate::boot::{CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport};
+use crate::boot::{
+    CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport, FilterCallbackFailureReport,
+};
 use crate::diagnostics::WorkerFailureCategory;
 use crate::worker_runtime::WorkerTerminalResult;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ClassifiedCallbackFailure {
-    report: CallbackDeliveryFailureReport,
+pub(crate) struct ClassifiedCallbackFailure<T = CallbackDeliveryFailureReport> {
+    report: T,
     category: WorkerFailureCategory,
 }
 
-impl ClassifiedCallbackFailure {
-    pub(crate) fn into_parts(self) -> (CallbackDeliveryFailureReport, WorkerFailureCategory) {
+impl<T> ClassifiedCallbackFailure<T> {
+    pub(crate) fn into_parts(self) -> (T, WorkerFailureCategory) {
         (self.report, self.category)
     }
 }
@@ -85,9 +87,14 @@ impl WorkerFailureClassifier {
         ClassifiedCallbackFailure { report, category }
     }
 
-    pub(crate) fn classify_callback_phase(
-        phase: CallbackDeliveryFailurePhase,
-    ) -> WorkerFailureCategory {
+    pub(crate) fn classify_filter_callback(
+        report: FilterCallbackFailureReport,
+    ) -> ClassifiedCallbackFailure<FilterCallbackFailureReport> {
+        let category = Self::classify_callback_phase(report.phase);
+        ClassifiedCallbackFailure { report, category }
+    }
+
+    fn classify_callback_phase(phase: CallbackDeliveryFailurePhase) -> WorkerFailureCategory {
         match phase {
             CallbackDeliveryFailurePhase::PostDeliveryCommit => {
                 WorkerFailureCategory::CallbackCommit

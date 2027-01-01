@@ -30,6 +30,7 @@ use super::dvr::{
 };
 use super::filter::{
     FilterRuntime, FilterRuntimeSnapshot, FilterRuntimeState, FilterSource, FilterStatusEvent,
+    PreparedReconfigureStartId,
 };
 use super::filter_producer_drain_gate::{
     FilterDrainBoundary, FilterDrainTxn, FilterProducerDrainGate, FilterProducerPermit,
@@ -2370,8 +2371,9 @@ impl DemuxRuntime {
             .get(&filter_id)
             .map(FilterRuntime::generation)
             .ok_or(DemuxRuntimeError::filter_missing(filter_id))?;
-        let had_downstreams = !self.source_filter_downstream_ids(filter_id).is_empty();
-        self.disconnect_source_filter_downstreams(filter_id)?;
+        let downstream_ids = self.source_filter_downstream_ids(filter_id);
+        let had_downstreams = !downstream_ids.is_empty();
+        self.disconnect_source_filter_downstreams(filter_id, downstream_ids)?;
         let output = TsInputOrigin::SourceFilter {
             source_filter_id: filter_id,
             source_filter_generation: source_generation,
@@ -3237,7 +3239,9 @@ impl DemuxRuntime {
         {
             self.reset_raw_filter_boundary(filter_id, current_generation, true, progress)?;
         }
-        self.refresh_source_filter_downstreams(filter_id, next, progress)?;
+        if has_downstreams {
+            self.refresh_source_filter_downstreams(filter_id, next, progress)?;
+        }
         self.unregister_av_sync_filter(filter_id);
         if is_pcr_filter {
             self.register_av_sync_pcr_filter(filter_id)?;
@@ -3258,15 +3262,18 @@ impl DemuxRuntime {
         super::configure_txn::configure_filter_runtime(self, request.filter_id, request.config)
     }
 
-    pub(super) fn schedule_filter_start_id_after_reconfigure(
+    pub(super) fn commit_filter_start_id_after_reconfigure(
         &mut self,
         filter_id: i32,
+        prepared: Option<PreparedReconfigureStartId>,
     ) -> Result<(), DemuxRuntimeError> {
-        self.filters
-            .get_mut(&filter_id)
-            .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
-            .schedule_start_id_after_reconfigure()
-            .map_err(|_| DemuxRuntimeError::generation_exhausted(Some(filter_id)))
+        if let Some(prepared) = prepared {
+            self.filters
+                .get_mut(&filter_id)
+                .ok_or(DemuxRuntimeError::filter_missing(filter_id))?
+                .commit_start_id_after_reconfigure(prepared);
+        }
+        Ok(())
     }
 
     pub fn pending_filter_start_id(
@@ -5203,18 +5210,17 @@ impl DemuxRuntime {
     }
 
     fn source_filter_downstream_ids(&self, source_filter_id: i32) -> Vec<i32> {
-        self.filters
-            .values()
-            .filter_map(|filter| {
-                filter
-                    .pipeline_view()
-                    .source_filter
-                    .is_some_and(|(stored_source_filter_id, _)| {
-                        stored_source_filter_id == source_filter_id
-                    })
-                    .then_some(filter.filter_id())
-            })
-            .collect()
+        if self
+            .filters
+            .get(&source_filter_id)
+            .is_some_and(|filter| filter.open_kind() != PipelineOpenKind::Raw)
+        {
+            return Vec::new();
+        }
+        self.filters.values().filter_map(|filter| {
+            matches!(filter.source(), FilterSource::SourceFilter { source_filter_id: stored, .. } if stored == source_filter_id)
+                .then_some(filter.filter_id())
+        }).collect()
     }
 
     pub(super) fn validate_source_filter_reconfigure(
@@ -5324,9 +5330,10 @@ impl DemuxRuntime {
     fn disconnect_source_filter_downstreams(
         &mut self,
         source_filter_id: i32,
+        downstream_ids: Vec<i32>,
     ) -> Result<(), DemuxRuntimeError> {
         let mut progress = RawBoundaryProgress::default();
-        for sink_filter_id in self.source_filter_downstream_ids(source_filter_id) {
+        for sink_filter_id in downstream_ids {
             if let Err(error) = SourceBoundaryTxn::reset_existing_connection(
                 self,
                 sink_filter_id,

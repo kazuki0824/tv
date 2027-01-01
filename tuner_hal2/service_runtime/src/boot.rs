@@ -1166,13 +1166,15 @@ pub enum CallbackDeliveryFailurePhase {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FilterCallbackFailureReport {
+    pub(crate) owner_id: AidlObjectId,
+    pub(crate) owner_generation: AidlObjectGeneration,
+    pub(crate) phase: CallbackDeliveryFailurePhase,
+    pub(crate) primary: HalError,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CallbackDeliveryFailureReport {
-    Filter {
-        owner_id: AidlObjectId,
-        owner_generation: AidlObjectGeneration,
-        phase: CallbackDeliveryFailurePhase,
-        primary: HalError,
-    },
     Dvr {
         owner_id: AidlObjectId,
         owner_generation: AidlObjectGeneration,
@@ -1199,20 +1201,6 @@ pub enum CallbackDeliveryFailureReport {
 }
 
 impl CallbackDeliveryFailureReport {
-    pub fn filter(
-        owner_id: AidlObjectId,
-        owner_generation: AidlObjectGeneration,
-        phase: CallbackDeliveryFailurePhase,
-        primary: HalError,
-    ) -> Self {
-        Self::Filter {
-            owner_id,
-            owner_generation,
-            phase,
-            primary,
-        }
-    }
-
     pub fn dvr(
         owner_id: AidlObjectId,
         owner_generation: AidlObjectGeneration,
@@ -1267,8 +1255,7 @@ impl CallbackDeliveryFailureReport {
 
     pub fn phase(&self) -> CallbackDeliveryFailurePhase {
         match self {
-            Self::Filter { phase, .. }
-            | Self::Dvr { phase, .. }
+            Self::Dvr { phase, .. }
             | Self::FrontendEvent { phase, .. }
             | Self::FrontendScanEnd { phase, .. } => *phase,
         }
@@ -6142,6 +6129,7 @@ mod raw_filter_event_projection_tests {
             SingleCommitted,
             BatchCommitted,
             FlushBeforeAdmission,
+            ChangedSettings,
             FlushAfterBegin,
             Deferred,
             PrecallFailure,
@@ -6156,6 +6144,7 @@ mod raw_filter_event_projection_tests {
                     Mode::SingleCommitted,
                     Mode::BatchCommitted,
                     Mode::FlushBeforeAdmission,
+                    Mode::ChangedSettings,
                     Mode::FlushAfterBegin,
                     Mode::Deferred,
                     Mode::PrecallFailure,
@@ -6163,6 +6152,10 @@ mod raw_filter_event_projection_tests {
                     Mode::FirstConversionFailure,
                     Mode::MiddleConversionFailure,
                 ] {
+                    // PID変更は接続済みRawとのPID一致契約により直結Filterで検査する。
+                    if depth != 0 && matches!(mode, Mode::ChangedSettings) {
+                        continue;
+                    }
                     let config = FilterConfig {
                         open_type: FilterOpenType::TsAudio,
                         tpid: 0x100,
@@ -6293,6 +6286,23 @@ mod raw_filter_event_projection_tests {
                                     .defer_filter_callback_snapshot(event)
                                     .unwrap();
                             }
+                        }
+                        Mode::ChangedSettings => {
+                            let mut service = runtime.lock().unwrap();
+                            service.transact_stop_filter_runtime(filter_id).unwrap();
+                            service
+                                .configure_filter_runtime_request(
+                                    filter_id,
+                                    FilterConfig {
+                                        tpid: 0x101,
+                                        ..config.clone()
+                                    },
+                                )
+                                .unwrap();
+                            for event in media.drain(..) {
+                                service.defer_filter_callback_snapshot(event).unwrap();
+                            }
+                            service.start_filter_runtime(filter_id).unwrap();
                         }
                         Mode::Deferred => {
                             // 正常な保留移管・再投影でも同じ回収権限を使用する。
@@ -11420,8 +11430,17 @@ impl TunerServiceRuntime {
         phase: CallbackDeliveryFailurePhase,
         primary: HalError,
     ) -> HalError {
+        let classified =
+            crate::worker_failure_classifier::WorkerFailureClassifier::classify_filter_callback(
+                FilterCallbackFailureReport {
+                    owner_id,
+                    owner_generation,
+                    phase,
+                    primary,
+                },
+            );
         crate::post_commit_callback_failure_txn::PostCommitCallbackFailureTxn::new(self)
-            .execute_filter(owner_id, owner_generation, phase, primary)
+            .execute_filter(classified)
     }
 
     pub(crate) fn commit_filter_callback_failure_effects(
@@ -11463,18 +11482,6 @@ impl TunerServiceRuntime {
     ) -> Result<(), HalError> {
         let mut failures = FirstErrorCollector::new();
         match report {
-            CallbackDeliveryFailureReport::Filter {
-                owner_id,
-                owner_generation,
-                phase,
-                primary,
-            } => Err(self.commit_filter_callback_failure_effects(
-                owner_id,
-                owner_generation,
-                phase,
-                primary,
-                health_effect,
-            )),
             CallbackDeliveryFailureReport::Dvr {
                 owner_id,
                 owner_generation,

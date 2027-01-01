@@ -197,69 +197,63 @@ impl FilterConfigureTxn {
             return (self, Err(error));
         }
         // 設定の同異にかかわらず、予約不能ならFMQ・設定を変更する前に拒否する。
-        if !filter.can_schedule_start_id_after_reconfigure() {
-            self.outcome = Some(FilterConfigureOutcome::Failed {
-                failed_step: FilterConfigureStep::ValidateSettings,
-            });
-            let filter_id = self.filter_id;
-            return (
-                self,
-                Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))),
-            );
-        }
-        if filter.configuration_matches(&config, pes_stream_id, section_config.as_ref()) {
-            // 同一設定ではFMQと対応する未配送通知（投影済みを含む）を保持する。
-            // 古いstartIdだけを新しい予約で置換する。
-            if filter.has_started_once() {
-                self.record_step(FilterConfigureStep::ValidateCallbackDelivery);
-                if let Err(error) =
-                    demux.validate_callback_delivery_for_same_configure(self.filter_id)
-                {
-                    self.record_step(FilterConfigureStep::QuarantineAfterValidationFailure);
-                    self.outcome = Some(FilterConfigureOutcome::QuarantinedBeforeCommit {
-                        failed_step: FilterConfigureStep::ValidateCallbackDelivery,
-                        cleanup_error: demux.quarantine_filter_runtime(self.filter_id).err(),
-                    });
-                    return (self, Err(error));
-                }
-            }
-            if let Err(error) = demux.schedule_filter_start_id_after_reconfigure(self.filter_id) {
+        let prepared_start_id = match filter.prepare_start_id_after_reconfigure() {
+            Ok(prepared) => prepared,
+            Err(()) => {
                 self.outcome = Some(FilterConfigureOutcome::Failed {
-                    failed_step: FilterConfigureStep::Commit,
+                    failed_step: FilterConfigureStep::ValidateSettings,
                 });
-                return (self, Err(error));
+                let filter_id = self.filter_id;
+                return (
+                    self,
+                    Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))),
+                );
             }
-            self.record_step(FilterConfigureStep::Commit);
-            let outcome = FilterConfigureOutcome::Noop;
-            self.outcome = Some(outcome.clone());
-            return (self, Ok(outcome));
-        }
-        self.record_step(FilterConfigureStep::ApplySoftDemuxConfig);
-        if let Err(err) = demux.configure_filter_runtime_with_full_config(
-            self.filter_id,
-            config,
-            pes_stream_id,
-            section_config,
-        ) {
-            self.record_step(FilterConfigureStep::QuarantineAfterConfigFailure);
-            self.outcome = Some(FilterConfigureOutcome::Quarantined {
-                failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
-                cleanup_error: err.isolation_error().cloned(),
-            });
-            return (self, Err(err));
-        }
-        if let Err(error) = demux.schedule_filter_start_id_after_reconfigure(self.filter_id) {
-            let error =
-                error.with_isolation_result(demux.quarantine_filter_runtime(self.filter_id));
-            self.record_step(FilterConfigureStep::QuarantineAfterConfigFailure);
-            self.outcome = Some(FilterConfigureOutcome::Quarantined {
+        };
+        let outcome =
+            if filter.configuration_matches(&config, pes_stream_id, section_config.as_ref()) {
+                // 同一設定ではFMQと対応する未配送通知（投影済みを含む）を保持する。
+                // 古いstartIdだけを新しい予約で置換する。
+                if prepared_start_id.is_some() {
+                    self.record_step(FilterConfigureStep::ValidateCallbackDelivery);
+                    if let Err(error) =
+                        demux.validate_callback_delivery_for_same_configure(self.filter_id)
+                    {
+                        self.record_step(FilterConfigureStep::QuarantineAfterValidationFailure);
+                        self.outcome = Some(FilterConfigureOutcome::QuarantinedBeforeCommit {
+                            failed_step: FilterConfigureStep::ValidateCallbackDelivery,
+                            cleanup_error: demux.quarantine_filter_runtime(self.filter_id).err(),
+                        });
+                        return (self, Err(error));
+                    }
+                }
+                FilterConfigureOutcome::Noop
+            } else {
+                self.record_step(FilterConfigureStep::ApplySoftDemuxConfig);
+                if let Err(err) = demux.configure_filter_runtime_with_full_config(
+                    self.filter_id,
+                    config,
+                    pes_stream_id,
+                    section_config,
+                ) {
+                    self.record_step(FilterConfigureStep::QuarantineAfterConfigFailure);
+                    self.outcome = Some(FilterConfigureOutcome::Quarantined {
+                        failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
+                        cleanup_error: err.isolation_error().cloned(),
+                    });
+                    return (self, Err(err));
+                }
+                FilterConfigureOutcome::Committed
+            };
+        if let Err(error) =
+            demux.commit_filter_start_id_after_reconfigure(self.filter_id, prepared_start_id)
+        {
+            self.outcome = Some(FilterConfigureOutcome::Failed {
                 failed_step: FilterConfigureStep::Commit,
-                cleanup_error: error.isolation_error().cloned(),
             });
             return (self, Err(error));
         }
         self.record_step(FilterConfigureStep::Commit);
-        let outcome = FilterConfigureOutcome::Committed;
         self.outcome = Some(outcome.clone());
         (self, Ok(outcome))
     }

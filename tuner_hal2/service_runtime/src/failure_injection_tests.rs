@@ -635,7 +635,7 @@ fn filter_callback_artifact_lookup_failure_records_diagnostic_without_cleanup_co
 
 #[test]
 fn filter_binder_delivery_failure_composes_runtime_callback_accounting() {
-    use crate::boot::{CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport};
+    use crate::boot::CallbackDeliveryFailurePhase;
 
     let mut runtime = TunerServiceRuntime::new();
     let owner_id = AidlObjectId(94_004);
@@ -649,17 +649,13 @@ fn filter_binder_delivery_failure_composes_runtime_callback_accounting() {
     );
 
     let primary = HalError::callback_failed("IFilterCallback.onFilterEvent", "binder failure");
-    let result =
-        runtime.finish_callback_delivery_failure_use_case(CallbackDeliveryFailureReport::filter(
-            owner_id,
-            owner_generation,
-            CallbackDeliveryFailurePhase::BinderDelivery,
-            primary,
-        ));
+    let error = runtime.finish_filter_callback_delivery_failure_use_case(
+        owner_id,
+        owner_generation,
+        CallbackDeliveryFailurePhase::BinderDelivery,
+        primary,
+    );
 
-    let Err(error) = result else {
-        panic!("expected binder delivery failure");
-    };
     assert!(matches!(
         error.primary_error(),
         HalError::CallbackFailed { .. }

@@ -1253,7 +1253,7 @@ pub enum FilterCallbackEvent {
 /// ```compile_fail,E0624
 /// use maleicacid_tuner_hal2_demux::DemuxRuntime;
 /// fn reserve_during_started(demux: &mut DemuxRuntime) {
-///     let _ = demux.schedule_filter_start_id_after_reconfigure(1);
+///     let _ = demux.commit_filter_start_id_after_reconfigure(1, None);
 /// }
 /// ```
 /// ```compile_fail,E0599

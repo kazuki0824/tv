@@ -430,7 +430,7 @@ flowchart LR
 - Filter/DVR `flush()` use-caseは`QueueCleanupUseCase`へ接続し、同ownerからFilter側`FilterProducerDrainGate`またはDVR側`QueueEpochProtocol`のtyped入口を使用する。
 - Filter / Record DVR / Playback DVRのwatermark評価は単一`WatermarkClassifier`へ接続する。各domain ownerは評価開始時に`../TUNER_HAL_DESIGN_JA.md`の正本契約とcommit済みsettingsから変更不能`WatermarkPolicy`を構成してclassifier constructorへ渡し、同一評価のqueue snapshotだけを分類入口へ渡す。`WatermarkDecision`の公開statusへの射影も同書の正本契約に従い、classifierに比較条件の第二正本、直前status、statusMask、callback配送、DATA_READY/OVERFLOW、queue stateを持たせない。
 - filter lifecycle use-caseは`AvSyncRegistry`、stream boundary側は`PcrClockAnchorStore`のtyped invalidation入口へ接続し、各store内部へ直接アクセスしない。
-- post-commit callback failureを受けたdomain completion use-caseは、`WorkerFailureClassifier`で分類済みのtyped callback failureだけを`PostCommitCallbackFailureTxn`へ渡す。callbackを伴わない正常completionまたは別種failureは同Txnへ接続しない。
+- post-commit callback failureを受けたdomain completion use-caseは、`WorkerFailureClassifier`で分類済みのtyped callback failureだけを`PostCommitCallbackFailureTxn`へ渡す。Filterは`FilterCallbackFailureReport`の分類済み票を一つの確定入口へ渡し、確定結果の`HalError`を返す。callbackを伴わない正常completionまたは別種failureは同Txnへ接続しない。
 - domain worker ownerは`WorkerRuntime`のtyped入口と`WorkerFailureClassifier`を使用し、必要な場合に`WorkerRuntime`が発行・管理する従属`WorkerHandle`を使用する。`WorkerHandle`をgeneric lifecycle ownerとして扱わず、generic runtime/classifierを再実装しない。フロントエンド固有の終了手順は`FrontendWorkerTerminationUseCase`へ接続し、同手順が汎用寿命管理機構を所有しない。
 - top-level cleanup / rollback use-caseは`CleanupExecutionReport` / `SharedCleanupDiagnostics`と共通failure-composition helperへ接続し、API別・worker別helperを設けない。
 
@@ -445,6 +445,8 @@ flowchart LR
 Filter、DVR、TimeFilterなどの子object生成は`ChildOpenTxn`の正規入口へ接続する。親demuxの検証順序、登録確定点、rollback、TimeFilter非対応時の公開結果は`../TUNER_HAL_DESIGN_JA.md`の各公開APIの名前付き契約と「公開transactionのphase・確定点・失敗処理契約」の`child open`を正とする。Descramblerのroot未結合生成と`setDemuxSource()`の一回性・原子的結合は同書`IDescrambler demux結合契約`を正とし、本書では再定義しない。
 
 `IFilter.setDataSource()`は`SourceBoundaryTxn`、`IDemux.setFrontendDataSource()`は`DemuxFrontendSourceTxn`、Record DVR接続は`RecordDvrFilterRelationTxn`、descrambler PID登録は`DescramblerPidTxn`を通す。`IFrontend.setLnb()`は`FrontendLnbRelationTxn`を通し、同ownerからLNB resource ownerの割当確定入口へ接続する。CI CAM系は`../TUNER_HAL_DESIGN_JA.md`の非対応契約へ接続し、backend relationを生成しない。relationのvalidation、generation、commit/rollback semanticsは同書を正とする。
+
+Filterの再設定では`FilterRuntime::prepare_start_id_after_reconfigure`の検証済み予約候補を保持し、同一設定の検証または設定変更の成功後に同じ排他的借用内で消費する。新たなID採番や失敗分岐を確定時に再実装しない。下流の有無はRawの既存source relationだけを参照し、非Rawの下流探索を行わない。
 
 DVR configureは`service_runtime/src/boot/child_open_context.rs::transact_configure_dvr_runtime_request_inner`の設定値検証から単一の`DvrRuntimeConfigureRequest`を`demux/src/runtime/configure_txn.rs::configure_dvr_runtime`へ渡し、対象DVRのqueue epochと次世代の確認後に設定値・世代を同じ排他的借用中に一括確定する。他のFilter／DVRの復元位置や全Demux復元票を取得しない。世代枯渇で実際に行う隔離結果は設定診断に記録する。全Demux復元が必要な別操作の復元票は維持する。公開設定契約は`../TUNER_HAL_DESIGN_JA.md`のIDvrを正とする。
 

@@ -14483,6 +14483,86 @@ mod tests {
     }
 
     #[test]
+    fn table_info_same_settings_preserves_target_changed_settings_and_flush_reset_it() {
+        let v3_0 = section_table_test_pat(3, 0);
+        let v3_1 = section_table_test_pat(3, 1);
+        let v4_0 = section_table_test_pat(4, 0);
+        let v4_1 = section_table_test_pat(4, 1);
+        let packet =
+            |cc, section: &[u8]| exact_pes_ts(0, cc, true, false, &[&[0], section].concat());
+        #[derive(Clone, Copy, Debug)]
+        enum Boundary {
+            Same,
+            Changed,
+            Flush,
+        }
+        for boundary in [Boundary::Same, Boundary::Changed, Boundary::Flush] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            let id = 74;
+            demux
+                .register_filter(open_filter_runtime_with_queue(
+                    id,
+                    1,
+                    FilterOpenType::TsSection,
+                    None,
+                ))
+                .unwrap();
+            let configure = |demux: &mut DemuxRuntime, changed| {
+                let mut section = section_table_test_config();
+                if changed {
+                    section.check_crc = false;
+                }
+                FilterConfigureTxn::new(id)
+                    .configure_with_pes_stream_id(
+                        demux,
+                        PipelineOpenKind::Section,
+                        FilterPipelineConfig {
+                            tpid: Some(0),
+                            raw: false,
+                            record_index: None,
+                        },
+                        None,
+                        Some(section),
+                    )
+                    .1
+                    .unwrap()
+            };
+            configure(&mut demux, false);
+            demux.start_filter_runtime(id).unwrap();
+            feed_test_input(&mut demux, None, &packet(0, &v3_0));
+            assert_eq!(demux.read_filter_fmq_bytes_for_test(id).unwrap(), v3_0);
+            demux.stop_filter_runtime(id).unwrap();
+            if matches!(boundary, Boundary::Flush) {
+                demux.flush_filter_runtime(id).unwrap();
+            }
+            let changed = matches!(boundary, Boundary::Changed);
+            assert_eq!(
+                configure(&mut demux, changed),
+                if changed {
+                    FilterConfigureOutcome::Committed
+                } else {
+                    FilterConfigureOutcome::Noop
+                }
+            );
+            demux.start_filter_runtime(id).unwrap();
+            for (cc, section) in [(1, &v4_0), (2, &v4_1), (3, &v3_1)] {
+                feed_test_input(&mut demux, None, &packet(cc, section));
+                let same = matches!(boundary, Boundary::Same);
+                let expected = if (same && cc == 3) || (!same && cc != 3) {
+                    section.as_slice()
+                } else {
+                    &[]
+                };
+                assert_eq!(
+                    demux.read_filter_fmq_bytes_for_test(id).unwrap(),
+                    expected,
+                    "boundary={boundary:?} cc={cc}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rollback_retains_section_table_target_invalidation_independent_of_sibling_config() {
         let v3_0 = section_table_test_pat(3, 0);
         let v3_1 = section_table_test_pat(3, 1);

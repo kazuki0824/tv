@@ -3386,7 +3386,7 @@ mod tests {
 
     #[test]
     fn public_child_commit_registers_callbacks_and_close_clears_only_its_owner() {
-        use crate::boot::{CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport};
+        use crate::boot::CallbackDeliveryFailurePhase;
         use maleicacid_tuner_hal2_demux::FilterOpenType;
         use std::sync::{Arc, Mutex};
 
@@ -3452,13 +3452,13 @@ mod tests {
         assert!(!registered(&guard, &filter, AidlApi::DemuxOpenDvr));
         let primary = HalError::callback_failed("filter wake", "wake failure");
         assert_eq!(
-            guard.finish_callback_delivery_failure_use_case(CallbackDeliveryFailureReport::filter(
+            guard.finish_filter_callback_delivery_failure_use_case(
                 filter.object_id(),
                 filter.generation(),
                 CallbackDeliveryFailurePhase::RuntimePolicySkip,
                 primary.clone(),
-            )),
-            Err(primary)
+            ),
+            primary
         );
         assert_eq!(guard.filter_callback_delivery_diagnostics().len(), 1);
         for (entry, api, method) in [

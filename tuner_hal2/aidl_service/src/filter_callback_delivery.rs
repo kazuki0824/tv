@@ -323,9 +323,9 @@ fn aidl_media_timestamp_90khz(
 fn event_from_snapshot(
     snapshot: &FilterEventDeliverySnapshot,
 ) -> Result<AidlFilterCallbackDelivery, HalError> {
-    match snapshot.event().clone() {
+    match snapshot.event() {
         FilterEventDelivery::StartId(start_id) => Ok(AidlFilterCallbackDelivery::Event(
-            DemuxFilterEvent::StartId(start_id),
+            DemuxFilterEvent::StartId(*start_id),
         )),
         FilterEventDelivery::Status(status) => {
             Ok(AidlFilterCallbackDelivery::Status(match status {
@@ -358,7 +358,7 @@ fn event_from_snapshot(
                 event.metadata.dts_90khz,
                 "DTS",
             )?;
-            let av_memory = match event.event_local_file {
+            let av_memory = match &event.event_local_file {
                 Some(file) => NativeHandle {
                     fds: vec![ParcelFileDescriptor::new(file.try_clone().map_err(
                         |_| {
@@ -396,7 +396,7 @@ fn event_from_snapshot(
             version,
             section_num,
         } => {
-            let data_length = i64::try_from(data_length).map_err(|_| {
+            let data_length = i64::try_from(*data_length).map_err(|_| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "filter section event length does not fit i64",
@@ -404,9 +404,9 @@ fn event_from_snapshot(
             })?;
             Ok(AidlFilterCallbackDelivery::Event(
                 DemuxFilterEvent::Section(DemuxFilterSectionEvent {
-                    tableId: table_id,
-                    version,
-                    sectionNum: section_num,
+                    tableId: *table_id,
+                    version: *version,
+                    sectionNum: *section_num,
                     dataLength: data_length,
                     ..Default::default()
                 }),
@@ -416,7 +416,7 @@ fn event_from_snapshot(
             stream_id,
             data_length,
         } => {
-            let data_length = i32::try_from(data_length).map_err(|_| {
+            let data_length = i32::try_from(*data_length).map_err(|_| {
                 HalError::internal(
                     HalInternalKind::InvariantViolation,
                     "filter PES event length does not fit i32",
@@ -424,7 +424,7 @@ fn event_from_snapshot(
             })?;
             Ok(AidlFilterCallbackDelivery::Event(DemuxFilterEvent::Pes(
                 DemuxFilterPesEvent {
-                    streamId: stream_id,
+                    streamId: *stream_id,
                     dataLength: data_length,
                     ..Default::default()
                 },
@@ -434,7 +434,7 @@ fn event_from_snapshot(
             DemuxFilterEvent::TsRecord(DemuxFilterTsRecordEvent {
                 pid: DemuxPid::TPid(event.pid.to_i32_for_aidl_boundary()),
                 tsIndexMask: event.ts_index_mask,
-                scIndexMask: aidl_sc_index_mask_from_record_event(event),
+                scIndexMask: aidl_sc_index_mask_from_record_event(*event),
                 byteNumber: event.byte_number,
                 pts: event.pts,
                 firstMbInSlice: event.first_mb_in_slice,

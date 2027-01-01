@@ -139,6 +139,12 @@ fn all_sections_delivered(delivered: &[u64; 4], last_section_number: u8) -> bool
     (0..=last_section_number).all(|section_number| section_was_delivered(delivered, section_number))
 }
 
+#[must_use]
+pub(super) struct PreparedReconfigureStartId {
+    start_id: i32,
+    next_start_id: i32,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PendingStartId {
     Prepared(i32),
@@ -899,12 +905,17 @@ impl FilterRuntime {
         self.callback_unhealthy = true;
     }
 
-    pub(super) fn has_started_once(&self) -> bool {
-        self.has_started_once
-    }
-
-    pub(super) fn can_schedule_start_id_after_reconfigure(&self) -> bool {
-        !self.has_started_once || self.next_start_id.checked_add(1).is_some()
+    pub(super) fn prepare_start_id_after_reconfigure(
+        &self,
+    ) -> Result<Option<PreparedReconfigureStartId>, ()> {
+        if !self.has_started_once {
+            return Ok(None);
+        }
+        let next_start_id = self.next_start_id.checked_add(1).ok_or(())?;
+        Ok(Some(PreparedReconfigureStartId {
+            start_id: self.next_start_id,
+            next_start_id,
+        }))
     }
 
     pub(super) fn configuration_matches(
@@ -918,16 +929,12 @@ impl FilterRuntime {
             && self.section_config.as_ref() == section_config
     }
 
-    pub(crate) fn schedule_start_id_after_reconfigure(&mut self) -> Result<(), ()> {
-        if !self.has_started_once {
-            return Ok(());
-        }
-        // 初期値1とchecked_addだけが採番元。0に戻る経路はない。
-        let start_id = self.next_start_id;
-        let next_start_id = start_id.checked_add(1).ok_or(())?;
-        self.pending_start_id = Some(PendingStartId::Prepared(start_id));
-        self.next_start_id = next_start_id;
-        Ok(())
+    pub(super) fn commit_start_id_after_reconfigure(
+        &mut self,
+        prepared: PreparedReconfigureStartId,
+    ) {
+        self.pending_start_id = Some(PendingStartId::Prepared(prepared.start_id));
+        self.next_start_id = prepared.next_start_id;
     }
 
     // 未通知の再設定はデータ/入力境界やproducer失敗で消費しない。配送確定または次の再設定で更新する。
