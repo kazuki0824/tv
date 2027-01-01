@@ -202,6 +202,18 @@
 - 同一ロック内でobject method token消費時の検証済みentryを再利用し、ID範囲と寿命のエラー分類・ロック解放後の再照合を維持する。DVR attach/detachと非null sourceのPID追加/削除の共通検証をそれぞれの所有部分内で一元化する。
 - closeとPX4地上波Demux結合の試験準備を共用し、各試験の機器・ID・順序、公開確定、待機、失敗注入、期待値を保持する。
 
+# 2027-01-02 Record排出と旧出力遮断の区別（#344）
+
+- 閉鎖・排出済みRecordのproducer判定は処理中callbackを含めず、Frontend旧出力遮断ではcallbackも照合する。DVR flush・closeの開始前後の通知保持を検査する。廃止済み全Demux復元票のstartId規定を削除する。
+- 未実行検証：製品Soong、Android Binder、atest、実機VTS、実受信、loom。
+
+# 2027-01-02 境界失敗時の旧worker回収・給電解放診断（#346）
+
+- 停止・置換開始の境界失敗で旧出力の遮断を確認し、照合失敗の型付き原因と対象IDを保持する。置換開始で失敗しても未完停止票と予約を既存reaperへ移管する。
+- 固定給電の解放を実行した結果だけを対象世代で記録し、保留では精算側が実際の成功・失敗を一度だけ保存する。
+- 通常停止、置換取消し、置換開始失敗、Filter・Record/Playback DVRのqueue/gate状態の対照を検査する。
+- 未実行検証：製品Soong、Android Binder、atest、実機VTS、実受信、loom。
+
 # 2027-01-01 置換前のDVR検査・Filter操作の簡素化（#344）
 
 - 3接続先の既存gateとPlayback/Recordのepoch異常を対照し、置換前の拒否、世代・予約不変を検査する。

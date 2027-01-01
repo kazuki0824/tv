@@ -1031,6 +1031,12 @@ struct GateData {
 }
 
 impl GateData {
+    fn producer_closed_and_drained(&self) -> bool {
+        self.state == GateState::Closed
+            && self.admitted_producer_count == 0
+            && self.pending_events.is_empty()
+    }
+
     fn drain_pending_events(&mut self) -> Vec<PipelineGeneratedEvent> {
         let mut events = Vec::new();
         for pending in self.pending_events.drain(..) {
@@ -2074,9 +2080,15 @@ impl FilterProducerDrainGate {
         self.inner.check_cleanup()?;
         let data = self.inner.lock_data()?;
         self.inner.check_cleanup()?;
-        Ok(data.state == GateState::Closed
-            && data.admitted_producer_count == 0
-            && data.pending_events.is_empty()
+        Ok(data.producer_closed_and_drained())
+    }
+
+    // Frontendの旧出力遮断では、producer排出とは別に開始済み通知も確認する。
+    pub(super) fn old_output_is_fenced(&self) -> Result<bool, QueueRuntimeError> {
+        self.inner.check_cleanup()?;
+        let data = self.inner.lock_data()?;
+        self.inner.check_cleanup()?;
+        Ok(data.producer_closed_and_drained()
             && data.projected_callback_orders.is_empty()
             && data.callback_in_flight.is_none())
     }
@@ -2394,9 +2406,10 @@ mod dvr_queue_cleanup_tests {
             .unwrap();
         assert!(permit.mark_started().unwrap());
         gate.close().unwrap();
-        assert!(!gate.is_closed_and_drained().unwrap());
-        drop(permit);
         assert!(gate.is_closed_and_drained().unwrap());
+        assert!(!gate.old_output_is_fenced().unwrap());
+        drop(permit);
+        assert!(gate.old_output_is_fenced().unwrap());
     }
 
     fn projected_notice(gate: &FilterProducerDrainGate) -> FilterCallbackOrder {

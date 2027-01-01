@@ -6878,7 +6878,7 @@ fn finalize_frontend_boundary_failure(
                 Some(demux) => demux
                     .old_stream_outputs_fenced()
                     .map(|current| fenced && current)
-                    .map_err(crate::boot::demux_runtime_error_to_hal),
+                    .map_err(|error| crate::boot::demux_runtime_error_to_hal(&error)),
                 None => Ok(false),
             }
         });
@@ -12339,18 +12339,25 @@ mod scan_contract_tests {
         use crate::tests::start_frontend_worker_fixture;
         use maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest;
 
-        for (late, public_voltage, cleanup_failed, unfenced) in [
-            (false, true, false, false),
-            (true, true, false, false),
-            (false, false, false, false),
-            (true, false, false, false),
-            (false, false, true, false),
-            (true, false, true, false),
-            (false, true, false, true),
-            (true, true, false, true),
-            (false, false, false, true),
-            (true, false, false, true),
+        for (late, public_voltage, cleanup_failed, unfenced, poison_before_quarantine) in [
+            (false, true, false, false, None),
+            (true, true, false, false, None),
+            (false, false, false, false, None),
+            (true, false, false, false, None),
+            (false, false, true, false, None),
+            (true, false, true, false, None),
+            (false, true, false, true, None),
+            (true, true, false, true, None),
+            (false, false, false, true, None),
+            (true, false, false, true, None),
+            (false, true, false, false, Some(false)),
+            (true, true, false, false, Some(false)),
+            (false, true, false, false, Some(true)),
+            (true, true, false, false, Some(true)),
         ] {
+            if poison_before_quarantine.is_some() && !cfg!(feature = "test-playback-fmq") {
+                continue;
+            }
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
@@ -12449,26 +12456,78 @@ mod scan_contract_tests {
                         old_generation + 1,
                     )
                 {
-                    guard
+                    let owner = guard
                         .registry_mut_for_test()
                         .demux_runtime_mut(demux)
-                        .unwrap()
-                        .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new())
                         .unwrap();
+                    #[cfg(feature = "test-playback-fmq")]
+                    if poison_before_quarantine == Some(true) {
+                        owner.poison_filter_producer_gate_for_test(first_filter.id.0);
+                    }
+                    let isolated =
+                        owner.quarantine_runtime_from_typed_request(
+                            DemuxRuntimeQuarantineRequest::new(),
+                        );
+                    assert_eq!(isolated.is_err(), poison_before_quarantine == Some(true));
+                    #[cfg(feature = "test-playback-fmq")]
+                    if poison_before_quarantine == Some(false) {
+                        owner.poison_filter_producer_gate_for_test(first_filter.id.0);
+                    }
                     break;
                 }
                 assert!(Instant::now() < deadline);
                 drop(guard);
                 std::thread::yield_now();
             }
-            for _ in 0..2 {
-                assert!(stop_operation_for_test(
+            for attempt in 0..2 {
+                let failure = stop_operation_for_test(
                     &runtime,
                     object_id,
                     object_generation,
-                    FrontendWorkerKind::Tune
+                    FrontendWorkerKind::Tune,
                 )
-                .is_err());
+                .unwrap_err();
+                if attempt == 0 && poison_before_quarantine.is_some() {
+                    let crate::object_method_use_case::ObjectMethodUseCaseBuildError::Runtime(
+                        failure,
+                    ) = failure
+                    else {
+                        panic!("停止の実行時失敗が必要");
+                    };
+                    assert!(matches!(
+                        failure.primary_error(),
+                        HalError::InvalidState {
+                            kind: HalInvalidStateKind::InvalidLifecycle,
+                            ..
+                        }
+                    ));
+                    fn has_poison(error: &HalError, id: i32) -> bool {
+                        match error {
+                            HalError::FilterGateLockPoisoned {
+                                filter_id: Some(filter),
+                                poison_count: 1,
+                                counter_saturated: false,
+                                ..
+                            } => *filter == id,
+                            HalError::ComposedFailure {
+                                primary, cleanup, ..
+                            } => has_poison(primary, id) || has_poison(cleanup, id),
+                            _ => false,
+                        }
+                    }
+                    assert!(has_poison(&failure, first_filter.id.0));
+                    let guard = runtime.lock().unwrap();
+                    let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
+                    let stop = diagnostics
+                        .records()
+                        .iter()
+                        .rev()
+                        .find(|record| {
+                            record.kind() == FrontendWorkerCleanupDiagnosticKind::StopTuneObject
+                        })
+                        .unwrap();
+                    assert!(has_poison(stop.public_error().unwrap(), first_filter.id.0));
+                }
             }
             if late {
                 assert!(done_rx
@@ -12507,7 +12566,7 @@ mod scan_contract_tests {
             assert!(frontend.last_error.is_some());
             assert_eq!(
                 guard.object_table().entry(object_id).unwrap().lifecycle,
-                if unfenced {
+                if unfenced || poison_before_quarantine.is_some() {
                     crate::RuntimeObjectLifecycle::Quarantined
                 } else {
                     crate::RuntimeObjectLifecycle::Live
@@ -12820,7 +12879,8 @@ mod scan_contract_tests {
                 .registry_mut_for_test()
                 .demux_runtime_mut(demux)
                 .unwrap()
-                .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new());
+                .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new())
+                .unwrap();
             let (started_tx, started_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             start_frontend_worker_fixture(

@@ -483,6 +483,78 @@ fn independent_quarantine_still_resets_same_generation_relation() {
 }
 
 #[test]
+fn failed_record_output_drain_does_not_wait_for_admitted_callback() {
+    for started in [false, true] {
+        for close in [false, true] {
+            let mut demux = DemuxRuntime::new(1, 1);
+            let request = OpenFilterRequest {
+                open_type: FilterOpenType::TsRecord,
+                buffer_size: 4096,
+                callback_present: true,
+            };
+            demux
+                .register_filter(DemuxRuntime::open_filter_runtime_from_request(
+                    17, 1, &request, None,
+                ))
+                .unwrap();
+            demux
+                .configure_filter_runtime(
+                    17,
+                    FilterPipelineConfig {
+                        tpid: Some(0x123),
+                        raw: false,
+                        record_index: None,
+                    },
+                )
+                .unwrap();
+            demux
+                .register_dvr_from_open_request(23, DvrKind::Record, 4096, true)
+                .unwrap();
+            demux.configure_dvr_runtime(23).unwrap();
+            demux.attach_dvr_filter(23, 17).unwrap();
+            let gate = demux.filter_producer_gates[&17].clone();
+            let order = gate
+                .project_callback_order(
+                    17,
+                    FilterCallbackEvent::RecordIndex(crate::TsRecordEventData {
+                        pid: PacketPid::from_config_pid(
+                            ConfigInputPid::validate_tpid(0x123).unwrap(),
+                        ),
+                        ts_index_mask: 1,
+                        sc_index_type: 0,
+                        sc_index_mask_bits: 0,
+                        byte_number: 188,
+                        pts: 0,
+                        first_mb_in_slice: 0,
+                    }),
+                )
+                .unwrap()
+                .unwrap();
+            let mut permit = gate
+                .callback_admission(&order)
+                .unwrap()
+                .acquire()
+                .unwrap()
+                .unwrap();
+            if started {
+                assert!(permit.mark_started().unwrap());
+            }
+            demux.quarantine_filter_runtime(17).unwrap();
+            assert!(gate.is_closed_and_drained().unwrap());
+            assert!(!gate.old_output_is_fenced().unwrap());
+            if close {
+                demux.remove_dvr(23).unwrap();
+            } else {
+                demux.flush_dvr_runtime(23).unwrap();
+            }
+            assert_ne!(demux.state(), DemuxRuntimeState::Quarantined);
+            drop(permit);
+            assert!(gate.old_output_is_fenced().unwrap());
+        }
+    }
+}
+
+#[test]
 fn old_output_fence_distinguishes_empty_data_active_work_and_failed_verification() {
     for pending in [false, true] {
         for bytes in [false, true] {
@@ -494,7 +566,7 @@ fn old_output_fence_distinguishes_empty_data_active_work_and_failed_verification
                     .write_checked(&[0; TS_PACKET_SIZE])
                     .unwrap();
             }
-            demux.quarantine();
+            demux.quarantine().unwrap();
             assert_eq!(demux.old_stream_outputs_fenced(), Ok(!pending && !bytes));
             drop(producer);
             if bytes {
@@ -512,13 +584,13 @@ fn old_output_fence_distinguishes_empty_data_active_work_and_failed_verification
         }
     }
     let (mut demux, _) = configured_filter();
-    demux.quarantine();
+    demux.quarantine().unwrap();
     demux.filter_queue_runtimes.remove(&17);
     assert_eq!(demux.old_stream_outputs_fenced(), Ok(false));
     for producer_release in [false, true] {
         let (mut demux, gate) = configured_filter();
         let producer = producer_release.then(|| gate.begin_producer().unwrap());
-        demux.quarantine();
+        demux.quarantine().unwrap();
         gate.poison_data_lock_for_test();
         drop(producer);
         assert_poison(
@@ -540,7 +612,7 @@ fn old_output_fence_distinguishes_empty_data_active_work_and_failed_verification
                     queue.write_checked(&[0; TS_PACKET_SIZE]).unwrap();
                 }
                 assert_eq!(demux.old_stream_outputs_fenced(), Ok(false));
-                demux.quarantine();
+                demux.quarantine().unwrap();
                 assert_eq!(demux.old_stream_outputs_fenced(), Ok(!pending && !bytes));
                 if let Some(transaction) = transaction {
                     transaction.abort().unwrap();
@@ -557,6 +629,23 @@ fn old_output_fence_distinguishes_empty_data_active_work_and_failed_verification
                 assert_eq!(demux.old_stream_outputs_fenced(), Ok(false));
             }
         }
+    }
+    for kind in [DvrKind::Record, DvrKind::Playback] {
+        let mut demux = DemuxRuntime::new(1, 1);
+        demux
+            .register_dvr_from_open_request(23, kind, 4096, true)
+            .unwrap();
+        demux.quarantine().unwrap();
+        demux.dvr_queue_runtimes[&23].poison_dvr_epoch_for_test();
+        let failure = demux.old_stream_outputs_fenced().unwrap_err();
+        assert_eq!(failure.id, Some(23));
+        assert!(matches!(
+            failure.kind,
+            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(QueueRuntimeError {
+                kind: QueueRuntimeErrorKind::EpochLockPoisoned(_),
+                ..
+            })
+        ));
     }
 }
 

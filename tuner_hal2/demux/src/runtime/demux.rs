@@ -4961,7 +4961,7 @@ impl DemuxRuntime {
             .all(|(id, dvr)| dvr.buffer_size() <= 0 || self.dvr_queue_runtimes.contains_key(id));
         for (id, gate) in &self.filter_producer_gates {
             fenced &= gate
-                .is_closed_and_drained()
+                .old_output_is_fenced()
                 .map_err(|error| DemuxRuntimeError::queue_runtime_error(*id, error))?;
         }
         for (id, queue) in &self.filter_queue_runtimes {
