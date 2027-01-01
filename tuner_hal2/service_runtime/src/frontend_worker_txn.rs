@@ -13308,7 +13308,7 @@ mod scan_contract_tests {
         replacement: bool,
     ) {
         let reader_remains = case == DeadlineFenceCase::OldReader;
-        let restore_old_demux_generation = case == DeadlineFenceCase::OldDemuxGeneration;
+        let demux_generation_behind = case == DeadlineFenceCase::OldDemuxGeneration;
         let expected_critical = case != DeadlineFenceCase::Valid;
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = FrontendRuntimeId(1_000_015);
@@ -13351,9 +13351,6 @@ mod scan_contract_tests {
                 }
                 next
             };
-            let rollback = service
-                .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
-                .unwrap();
             let ids = service
                 .query()
                 .bound_demux_ids_for_replacement(frontend_id)
@@ -13361,29 +13358,16 @@ mod scan_contract_tests {
             service
                 .reset_bound_demuxes_for_frontend_tune_start(&ids)
                 .unwrap();
-            let expected = service
+            let mut expected = service
                 .query()
                 .bound_demux_runtime_generations(frontend_id)
                 .unwrap();
-            if restore_old_demux_generation {
-                // 期限時の期待値を採取した後、同じ個体に実際の旧世代を復元する。
-                for (id, token) in rollback {
-                    service
-                        .registry_mut_for_test()
-                        .demux_runtime_mut(id)
-                        .unwrap()
-                        .restore_from_rollback_request(
-                            maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackRestoreRequest::new(
-                                token,
-                            ),
-                        )
-                        .unwrap();
+            if demux_generation_behind {
+                // 同一公開寿命の期待世代を現在より進め、期限時のgeneration不一致を作る。
+                // 全Demuxのrollback票は保持しないため、実状態の巻き戻しは行わない。
+                for demux in &mut expected {
+                    demux.stream_generation.0 = demux.stream_generation.0.checked_add(1).unwrap();
                 }
-            } else {
-                service
-                    .frontend_txn()
-                    .commit_bound_demux_runtime_rollback_tokens(rollback)
-                    .unwrap();
             }
             let frontend = service.query().frontend_runtime(frontend_id).unwrap();
             if case == DeadlineFenceCase::OldFrontendGeneration {
@@ -13401,7 +13385,7 @@ mod scan_contract_tests {
             assert_eq!(actual[0].demux_id, expected[0].demux_id);
             assert_eq!(actual[0].object_id, expected[0].object_id);
             assert_eq!(actual[0].object_generation, expected[0].object_generation);
-            if restore_old_demux_generation {
+            if demux_generation_behind {
                 assert!(actual[0].stream_generation < expected[0].stream_generation);
             } else {
                 assert_eq!(actual[0].stream_generation, expected[0].stream_generation);
@@ -13548,7 +13532,7 @@ mod scan_contract_tests {
     }
 
     #[test]
-    fn reaper_deadline_service_critical_when_same_demux_lifetime_rolls_back() {
+    fn reaper_deadline_service_critical_when_same_demux_lifetime_generation_is_behind() {
         check_reaper_deadline_service_critical(
             DeadlineFenceCase::OldDemuxGeneration,
             MissingBoundDemux::None,
