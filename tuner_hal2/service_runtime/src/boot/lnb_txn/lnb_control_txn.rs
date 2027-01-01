@@ -3,7 +3,8 @@ use maleicacid_tuner_hal2_domain_request::{
     LnbSetSatellitePositionRequest, LnbToneRequest, LnbVoltageRequest,
 };
 use maleicacid_tuner_hal2_lnb::{
-    LnbBackendApplyOutcome, LnbCompletionFailure, LnbFailureKind, PreparedLnbStateApply,
+    LnbBackendApplyOutcome, LnbCompletionFailure, LnbElectricalState, LnbFailureKind,
+    PreparedLnbStateApply,
 };
 
 use super::lnb_backend_adapter::{
@@ -120,13 +121,14 @@ impl LnbControlTxn<'_> {
             .lnb(lnb_key)
             .map(|entry| entry.profile)
             .ok_or_else(missing_lnb_error)?;
-        let mut candidate = self
-            .runtime
+        self.runtime
             .registry()
             .lnb_runtime(lnb_key)
-            .map(|runtime| runtime.registry_state())
             .ok_or_else(missing_lnb_error)?;
-        candidate.voltage = validate_voltage_for_profile(profile, request)?;
+        let candidate = LnbElectricalState {
+            voltage: validate_voltage_for_profile(profile, request)?,
+            ..LnbElectricalState::safe()
+        };
         // 公開0Vが受理される場合は最後の物理OFFとなる。既に論理解放された
         // peerのreaderも給電を失うため、close/固定給電OFFと同様に回収を待つ。
         // 固定需要がある場合は既存のレール契約で拒否されるため、FD寿命の照会は不要。

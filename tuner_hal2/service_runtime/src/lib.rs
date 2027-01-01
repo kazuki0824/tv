@@ -1829,10 +1829,14 @@ mod tests {
 
         assert_eq!(outcome, ServiceBootOutcome::Ready);
         assert_eq!(runtime.query().lnb_ids(), vec![0]);
-        assert!(runtime
-            .query()
-            .lnb_id_by_name("maleicacid-lnb-px4-px4video0")
-            .is_some());
+        assert_eq!(
+            runtime
+                .registry()
+                .lnb(crate::registry::LnbRuntimeId(0))
+                .unwrap()
+                .owner_frontend_id,
+            FrontendRuntimeId(1_010_001)
+        );
     }
 
     #[test]
@@ -1864,6 +1868,7 @@ mod tests {
 
         assert_eq!(outcome, ServiceBootOutcome::Ready);
         let frontend = runtime
+            .query()
             .frontend_entry(FrontendRuntimeId(2_000_001))
             .unwrap();
         assert_eq!(
@@ -1920,7 +1925,7 @@ mod tests {
     }
 
     #[test]
-    fn board_rail_from_probe_is_independent_of_endpoint_name_and_order() {
+    fn board_rail_from_probe_is_independent_of_endpoint_id_and_order() {
         use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
         use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason, LnbVoltage};
         for (backend, profile, ids, paths) in [
@@ -1968,10 +1973,7 @@ mod tests {
                             .unwrap()
                             .id
                     });
-                    assert_ne!(
-                        service.registry().lnb(lnb[0]).unwrap().name,
-                        service.registry().lnb(lnb[1]).unwrap().name
-                    );
+                    assert_ne!(lnb[0], lnb[1]);
                     for i in [a, b] {
                         let route = service.registry().lnb_control_frontend(lnb[i]).unwrap();
                         assert_eq!(route.id.0, ids[if same_board { a } else { i }]);
@@ -2236,6 +2238,7 @@ mod tests {
                             assert_eq!(service.query().frontend_ids(), [second_id]);
                             assert_eq!(
                                 service
+                                    .query()
                                     .frontend_entry(FrontendRuntimeId(second_id))
                                     .unwrap()
                                     .device_path
@@ -3043,6 +3046,7 @@ mod tests {
                 ServiceBootOutcome::Ready
             );
             let first = service
+                .query()
                 .frontend_entry(FrontendRuntimeId(first_id))
                 .unwrap()
                 .clone();
@@ -3302,7 +3306,10 @@ mod tests {
             .query()
             .lnb_for_frontend_id(FrontendRuntimeId(1))
             .is_none());
-        assert!(service.frontend_entry(FrontendRuntimeId(1)).is_none());
+        assert!(service
+            .query()
+            .frontend_entry(FrontendRuntimeId(1))
+            .is_none());
         let frontend_ids = service.query().frontend_ids();
         assert!(!frontend_ids.is_empty());
         assert_eq!(service.query().lnb_ids().len(), frontend_ids.len());

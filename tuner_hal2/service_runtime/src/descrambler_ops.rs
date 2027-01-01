@@ -148,7 +148,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
         )?;
 
-        let descrambler_id = self.public_runtime_id_for_object_method(
+        let descrambler_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
@@ -185,7 +185,7 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
         )?;
 
-        let descrambler_id = self.public_runtime_id_for_object_method(
+        let descrambler_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
@@ -206,7 +206,7 @@ impl TunerServiceRuntime {
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
         )?;
-        let descrambler_id = self.public_runtime_id_for_object_method(
+        let descrambler_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
@@ -227,7 +227,7 @@ impl TunerServiceRuntime {
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
         )?;
-        let descrambler_id = self.public_runtime_id_for_object_method(
+        let descrambler_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
@@ -251,12 +251,12 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
         )?;
 
-        let descrambler_id = self.public_runtime_id_for_object_method(
+        let descrambler_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
         )?;
-        let source_filter_id = self.public_runtime_id_for_object_method(
+        let source_filter_id = self.query().public_runtime_id_for_object_method(
             source_object_id,
             source_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,
@@ -280,12 +280,12 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
         )?;
 
-        let descrambler_id = self.public_runtime_id_for_object_method(
+        let descrambler_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Descrambler,
         )?;
-        let source_filter_id = self.public_runtime_id_for_object_method(
+        let source_filter_id = self.query().public_runtime_id_for_object_method(
             source_object_id,
             source_generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Filter,

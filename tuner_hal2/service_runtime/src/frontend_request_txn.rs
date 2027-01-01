@@ -353,8 +353,7 @@ fn validate_backend_tune_preflight(
         FrontendBackendKind::LinuxDvb => {
             let normalized =
                 maleicacid_tuner_hal2_device::dvb::normalized_tune_request_from_common(request)?;
-            let pairs = maleicacid_tuner_hal2_device::dvb::tune_property_pairs(&normalized)?;
-            let _dtv_properties = pairs.to_dtv_properties();
+            maleicacid_tuner_hal2_device::dvb::tune_property_pairs(&normalized)?;
         }
     }
     Ok(())
@@ -378,6 +377,7 @@ impl TunerServiceRuntime {
         request: &FrontendTuneRequest,
     ) -> Result<&FrontendRegistryEntry, HalError> {
         let entry = self
+            .query()
             .frontend_entry(frontend_id)
             .ok_or(HalError::Unsupported(
                 "frontend runtime entry is not available",

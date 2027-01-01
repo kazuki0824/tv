@@ -64,7 +64,7 @@ fn preflight_root_method_dispatch(
     plan_object_method_dispatch(
         runtime,
         method_plan.command_plan,
-        method_plan.executable_request.clone(),
+        method_plan.executable_request,
     )
 }
 
@@ -189,6 +189,7 @@ impl RootOpenTxn<'_> {
     ) -> Result<RuntimeObjectEntry, HalError> {
         let Some(frontend) = self
             .runtime
+            .query()
             .frontend_entry(maleicacid_tuner_hal2_common::FrontendRuntimeId(frontend_id))
         else {
             return Err(HalError::invalid_argument(
@@ -196,20 +197,10 @@ impl RootOpenTxn<'_> {
                 "frontend id is not published by the capability snapshot",
             ));
         };
-        if self.runtime.has_active_frontend_lease(frontend_id) {
-            let occupant = self
-                .runtime
-                .object_table()
-                .active_entry_for_runtime(
-                    AidlObjectKind::Frontend,
-                    maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(frontend_id)),
-                )
-                .ok_or_else(|| {
-                    HalError::internal(
-                        maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
-                        "active frontend leaseにruntime object occupantがありません",
-                    )
-                })?;
+        if let Some(occupant) = self.runtime.object_table().active_entry_for_runtime(
+            AidlObjectKind::Frontend,
+            maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(frontend_id)),
+        ) {
             return Err(HalError::unsupported_detail(
                 "frontend.open",
                 format!(
@@ -248,7 +239,7 @@ impl RootOpenTxn<'_> {
         let demux_id = published_demux_ids(self.runtime.capability_snapshot())?
             .iter()
             .copied()
-            .find(|demux_id| !self.runtime.has_demux_id(*demux_id))
+            .find(|demux_id| !self.runtime.query().has_demux_id(*demux_id))
             .ok_or(HalError::Unsupported(
                 "no published demux lease is available",
             ))?;
@@ -265,7 +256,7 @@ impl RootOpenTxn<'_> {
                 "demux id is not published by the capability snapshot",
             ));
         }
-        if self.runtime.has_demux_id(demux_id) {
+        if self.runtime.query().has_demux_id(demux_id) {
             return Err(HalError::Unsupported(
                 "published demux id is already leased",
             ));
@@ -341,7 +332,7 @@ impl RootOpenTxn<'_> {
     ) -> Result<RuntimeObjectEntry, HalError> {
         preflight_root_method_dispatch(self.runtime, AidlApi::TunerOpenLnbById)?;
         let lnb_key = crate::registry::LnbRuntimeId(lnb_id);
-        if !self.runtime.has_lnb_id(lnb_id) {
+        if !self.runtime.query().has_lnb_id(lnb_id) {
             return Err(HalError::invalid_argument(
                 maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
                 "LNB id is not published by the capability snapshot",
@@ -369,10 +360,11 @@ impl RootOpenTxn<'_> {
         if self
             .runtime
             .object_table()
-            .active_public_runtime_ids(AidlObjectKind::Lnb)
-            .contains(&maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(
-                lnb_id,
-            )))
+            .active_entry_for_runtime(
+                AidlObjectKind::Lnb,
+                maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(lnb_id)),
+            )
+            .is_some()
             || !self
                 .runtime
                 .registry()
@@ -507,7 +499,7 @@ mod tests {
         let id = i32::try_from(entry.public_runtime_id().0).unwrap();
         match entry.object_kind() {
             AidlObjectKind::Frontend => assert_eq!(runtime.has_active_frontend_lease(id), exists),
-            AidlObjectKind::Demux => assert_eq!(runtime.has_demux_id(id), exists),
+            AidlObjectKind::Demux => assert_eq!(runtime.query().has_demux_id(id), exists),
             AidlObjectKind::Descrambler => assert_eq!(
                 runtime
                     .registry()

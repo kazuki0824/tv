@@ -165,7 +165,7 @@ impl FrontendWorkerTerminalEvent {
                     Ok(()) => WorkerTerminalResult::Normal(()),
                     Err(error) => WorkerTerminalResult::RuntimeFailure(error),
                 },
-                cleanup_succeeded: failure.cleanup_result().is_ok(),
+                cleanup_succeeded: failure.rollback_succeeded,
                 worker_diagnostic_owned: false,
             }),
             FrontendWorkerStopOutcome::StopRequestFailed {
@@ -696,7 +696,9 @@ impl FrontendTuneScanTxn {
                 runtime.as_ref(),
                 "固定給電の事前確認中にservice runtimeのロックが汚染されました",
             )?;
-            let frontend = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+            let frontend = guard
+                .query()
+                .frontend_entry_for_aidl_object(object_id, object_generation)?;
             let frontend_id = frontend.id;
             if frontend.satellite_power_topology != SatellitePowerTopology::InternalFixed15V {
                 return Ok(FrontendFixedPowerPreparation::NotRequired);
@@ -721,7 +723,9 @@ impl FrontendTuneScanTxn {
                     runtime.as_ref(),
                     "固定給電の準備中にservice runtimeのロックが汚染されました",
                 )?;
-                let current = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+                let current = guard
+                    .query()
+                    .frontend_entry_for_aidl_object(object_id, object_generation)?;
                 if current.id != frontend_id
                     || current.satellite_power_topology != SatellitePowerTopology::InternalFixed15V
                 {
@@ -1191,7 +1195,9 @@ impl FrontendTuneScanTxn {
             runtime.as_ref(),
             "frontend開始の事前確認中にservice runtimeのロックが汚染されました",
         )?;
-        let entry = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+        let entry = guard
+            .query()
+            .frontend_entry_for_aidl_object(object_id, object_generation)?;
         let normalized = converted
             .request
             .clone()
@@ -1335,7 +1341,9 @@ pub fn set_frontend_lnb_object_use_case(
             runtime.as_ref(),
             "frontend LNB I/O権限解決中にservice runtimeのロックが汚染されました",
         )?;
-        let frontend_entry = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+        let frontend_entry = guard
+            .query()
+            .frontend_entry_for_aidl_object(object_id, object_generation)?;
         let frontend_id = frontend_entry.id;
         let exported_lnb_id = guard
             .registry()
@@ -1365,7 +1373,9 @@ pub fn set_frontend_lnb_object_use_case(
             object_generation,
             AidlObjectKind::Frontend,
         )?;
-        let current = guard.frontend_entry_for_aidl_object(object_id, object_generation)?;
+        let current = guard
+            .query()
+            .frontend_entry_for_aidl_object(object_id, object_generation)?;
         if current.id != frontend_id {
             return Err(HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
@@ -1377,7 +1387,7 @@ pub fn set_frontend_lnb_object_use_case(
 }
 
 impl TunerServiceRuntime {
-    pub fn commit_frontend_callback_registration_for_object(
+    pub(crate) fn validate_frontend_callback_registration_for_object(
         &mut self,
         object_id: AidlObjectId,
         object_generation: AidlObjectGeneration,
@@ -1389,27 +1399,7 @@ impl TunerServiceRuntime {
             object_generation,
             AidlObjectKind::Frontend,
         )?;
-        self.public_runtime_id_for_object_method(
-            object_id,
-            object_generation,
-            AidlObjectKind::Frontend,
-        )?;
-        Ok(())
-    }
-
-    pub fn clear_frontend_callback_registration_for_object(
-        &mut self,
-        object_id: AidlObjectId,
-        object_generation: AidlObjectGeneration,
-        dispatch: ObjectMethodExecutionToken,
-    ) -> Result<(), HalError> {
-        dispatch.consume_for_object(
-            self,
-            object_id,
-            object_generation,
-            AidlObjectKind::Frontend,
-        )?;
-        self.public_runtime_id_for_object_method(
+        self.query().public_runtime_id_for_object_method(
             object_id,
             object_generation,
             AidlObjectKind::Frontend,
@@ -1970,7 +1960,10 @@ mod fixed_power_begin_tests {
                     }
                     let object = public_open.map(|id| {
                         let object = crate::tests::open_lnb(&mut service, id.0);
-                        service.commit_lnb_callback_registration(id.0).unwrap();
+                        service
+                            .lnb_mutation_context()
+                            .set_lnb_callback_registration(id.0, true)
+                            .unwrap();
                         (id, object)
                     });
                     service
@@ -1998,7 +1991,10 @@ mod fixed_power_begin_tests {
                                 .lifecycle,
                             crate::RuntimeObjectLifecycle::Live
                         );
-                        service.commit_lnb_callback_registration(id.0).unwrap();
+                        service
+                            .lnb_mutation_context()
+                            .set_lnb_callback_registration(id.0, true)
+                            .unwrap();
                     }
                 }
             }

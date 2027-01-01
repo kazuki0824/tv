@@ -188,7 +188,7 @@ fn preflight_root_method_dispatch(
     plan_object_method_dispatch(
         runtime,
         method_plan.command_plan,
-        method_plan.executable_request.clone(),
+        method_plan.executable_request,
     )
 }
 

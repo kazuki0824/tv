@@ -6,9 +6,9 @@ use maleicacid_tuner_hal2_common::{
 };
 
 use crate::apply_txn::{
-    finish_lnb_state_apply, prepare_fixed_power_off_recovery, prepare_lnb_state_apply,
+    finish_accepted_lnb_state_apply, prepare_fixed_power_off_recovery, prepare_lnb_state_apply,
 };
-use crate::lifecycle_txn::{finish_lnb_close, prepare_lnb_close_for_rail};
+use crate::lifecycle_txn::{finish_accepted_lnb_close, prepare_lnb_close_for_rail};
 use crate::runtime::LnbOwnerIdentity;
 use crate::{
     LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbFailureRecord, LnbFailureStep,
@@ -92,17 +92,15 @@ impl FixedPowerLeaseRetention {
 
 /// 固定給電leaseの寿命を比較する読み取り専用識別子。解放権限ではない。
 /// ```compile_fail
-/// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
 /// use maleicacid_tuner_hal2_lnb::FixedPowerLeaseIdentity;
 /// fn forge(identity: FixedPowerLeaseIdentity) {
-///     let _ = FixedPowerLeaseIdentity { frontend_id: FrontendRuntimeId(2), ..identity };
+///     let _ = FixedPowerLeaseIdentity(identity.0);
 /// }
 /// ```
 /// ```compile_fail,E0616
-/// use maleicacid_tuner_hal2_common::FrontendRuntimeId;
 /// use maleicacid_tuner_hal2_lnb::FixedPowerLeaseIdentity;
-/// fn alter(mut identity: FixedPowerLeaseIdentity) {
-///     identity.frontend_id = FrontendRuntimeId(2);
+/// fn alter(mut identity: FixedPowerLeaseIdentity, other: FixedPowerLeaseIdentity) {
+///     identity.0 = other.0;
 /// }
 /// ```
 /// ```compile_fail
@@ -121,10 +119,7 @@ impl FixedPowerLeaseRetention {
 /// LnbRailRegistry::default().defer_fixed_power_release_if_preparing(FrontendRuntimeId(1), 1);
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct FixedPowerLeaseIdentity {
-    frontend_id: FrontendRuntimeId,
-    owner_identity: LnbOwnerIdentity,
-}
+pub struct FixedPowerLeaseIdentity(LnbOwnerIdentity);
 
 /// 固定給電解放の判定。物理OFFが必要な間は既存leaseを保持する。
 #[must_use]
@@ -560,12 +555,6 @@ impl LnbRailRegistry {
             prepared,
             outcome,
         };
-        if !self
-            .runtime(id)
-            .is_some_and(|runtime| prepared.matches_runtime(runtime))
-        {
-            return Err(rejected(prepared));
-        }
         let release_frontend = if let Some((frontend_id, owner_identity)) = prepared.fixed_release()
         {
             if !self
@@ -587,10 +576,14 @@ impl LnbRailRegistry {
             return Err(rejected(prepared));
         };
         let runtime = &mut endpoint.runtime;
+        if !prepared.matches_runtime(runtime) {
+            return Err(rejected(prepared));
+        }
         let Some(voltage) = self.committed_voltages.get_mut(&endpoint.physical_key) else {
             return Err(rejected(prepared));
         };
-        let result = finish_lnb_state_apply(runtime, prepared, outcome);
+        let result = finish_accepted_lnb_state_apply(runtime, prepared, outcome)
+            .map_err(LnbCompletionFailure::Failed);
         match &result {
             Ok(state) => {
                 *voltage = CommittedRailVoltage::Applied(state.voltage);
@@ -598,16 +591,10 @@ impl LnbRailRegistry {
                     self.fixed_power_leases.remove(&frontend_id);
                 }
             }
-            Err(LnbCompletionFailure::Failed(failure))
-                if failure.step != LnbFailureStep::ValidateState
-                    && matches!(outcome, LnbBackendApplyOutcome::Indeterminate) =>
-            {
+            Err(_) if outcome == LnbBackendApplyOutcome::Indeterminate => {
                 *voltage = CommittedRailVoltage::Unknown
             }
-            Err(LnbCompletionFailure::Failed(failure))
-                if failure.step == LnbFailureStep::ApplyBackend
-                    && matches!(outcome, LnbBackendApplyOutcome::Rejected(_)) =>
-            {
+            Err(_) if matches!(outcome, LnbBackendApplyOutcome::Rejected(_)) => {
                 if let Some(frontend_id) = release_frontend {
                     voltage.record_initial_off_rejection(InitialOffRecoveryOwner::FixedPower(
                         frontend_id,
@@ -651,11 +638,10 @@ impl LnbRailRegistry {
     }
 
     fn close_retains_shared_rail(&self, id: LnbRuntimeId) -> Result<bool, LnbFailureRecord> {
-        if !self.endpoints.contains_key(&id)
-            || self
-                .fixed_power_leases
-                .values()
-                .any(|lease| lease.lnb_id == id)
+        if self
+            .fixed_power_leases
+            .values()
+            .any(|lease| lease.lnb_id == id)
         {
             return Err(Self::missing_runtime_failure(id));
         }
@@ -768,20 +754,14 @@ impl LnbRailRegistry {
         };
         let physical_close = prepared.requires_backend_io();
         let logical_close = prepared.is_logical_close();
-        let result = finish_lnb_close(runtime, prepared, outcome);
+        let result = finish_accepted_lnb_close(runtime, prepared, outcome);
         if physical_close {
             match &result {
                 Ok(()) => *voltage = CommittedRailVoltage::Applied(crate::LnbVoltage::None),
-                Err(failure)
-                    if failure.step != LnbFailureStep::ValidateState
-                        && matches!(outcome, LnbBackendApplyOutcome::Indeterminate) =>
-                {
+                Err(_) if outcome == LnbBackendApplyOutcome::Indeterminate => {
                     *voltage = CommittedRailVoltage::Unknown
                 }
-                Err(failure)
-                    if failure.step == LnbFailureStep::ApplyBackend
-                        && matches!(outcome, LnbBackendApplyOutcome::Rejected(_)) =>
-                {
+                Err(_) if matches!(outcome, LnbBackendApplyOutcome::Rejected(_)) => {
                     voltage.record_initial_off_rejection(InitialOffRecoveryOwner::Close(id));
                 }
                 Err(_) => {}
@@ -1079,10 +1059,7 @@ impl LnbRailRegistry {
     ) -> Option<FixedPowerLeaseIdentity> {
         self.fixed_power_leases
             .get(&frontend_id)
-            .map(|lease| FixedPowerLeaseIdentity {
-                frontend_id,
-                owner_identity: lease.owner_identity.clone(),
-            })
+            .map(|lease| FixedPowerLeaseIdentity(lease.owner_identity.clone()))
     }
 
     pub fn fixed_power_begin_pending(&self, frontend_id: FrontendRuntimeId) -> bool {

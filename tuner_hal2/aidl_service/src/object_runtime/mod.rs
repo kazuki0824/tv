@@ -921,21 +921,7 @@ impl<'a> AidlObjectArtifactCleanupExecutor<'a> {
 }
 
 impl<'a> ObjectArtifactCleanupExecutor for AidlObjectArtifactCleanupExecutor<'a> {
-    fn execute_owner_callback_cleanup(
-        &mut self,
-        command: ObjectArtifactCleanupCommand,
-    ) -> Result<(), ObjectCloseCleanupFailure> {
-        self.execute_callback_cleanup_command(command)
-    }
-
-    fn execute_descendant_callback_cleanup(
-        &mut self,
-        command: ObjectArtifactCleanupCommand,
-    ) -> Result<(), ObjectCloseCleanupFailure> {
-        self.execute_callback_cleanup_command(command)
-    }
-
-    fn execute_lnb_owner_loss_callback_cleanup(
+    fn execute_callback_cleanup(
         &mut self,
         command: ObjectArtifactCleanupCommand,
     ) -> Result<(), ObjectCloseCleanupFailure> {

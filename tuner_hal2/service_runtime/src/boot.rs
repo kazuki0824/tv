@@ -2034,7 +2034,6 @@ impl TunerServiceRuntime {
         match i32::try_from(
             self.object_table
                 .active_public_runtime_ids(AidlObjectKind::Frontend)
-                .into_iter()
                 .filter_map(|id| i32::try_from(id.0).ok())
                 .filter(|id| {
                     self.registry
@@ -2048,16 +2047,16 @@ impl TunerServiceRuntime {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn has_active_frontend_lease(&self, frontend_id: i32) -> bool {
         self.object_table
-            .active_public_runtime_ids(AidlObjectKind::Frontend)
-            .contains(&LedgerId(i64::from(frontend_id)))
+            .active_entry_for_runtime(AidlObjectKind::Frontend, LedgerId(i64::from(frontend_id)))
+            .is_some()
     }
 
     pub(crate) fn has_active_frontend_group_lease(&self, exclusive_group_id: i32) -> bool {
         self.object_table
             .active_public_runtime_ids(AidlObjectKind::Frontend)
-            .into_iter()
             .filter_map(|id| i32::try_from(id.0).ok())
             .any(|id| {
                 self.registry
@@ -2783,7 +2782,7 @@ impl TunerServiceRuntime {
     ) -> OwnerCallbackCleanupUseCaseOutcome<()> {
         let primary_result = match (owner_kind, registration_api) {
             (AidlObjectKind::Frontend, AidlApi::FrontendSetCallback) => self
-                .clear_frontend_callback_registration_for_object(
+                .validate_frontend_callback_registration_for_object(
                     owner_id,
                     owner_generation,
                     dispatch,
@@ -2829,7 +2828,7 @@ impl TunerServiceRuntime {
                 );
                 let commit_result = match (owner_kind, registration_api) {
                     (AidlObjectKind::Frontend, AidlApi::FrontendSetCallback) => self
-                        .commit_frontend_callback_registration_for_object(
+                        .validate_frontend_callback_registration_for_object(
                             owner_id,
                             owner_generation,
                             dispatch,
@@ -3316,10 +3315,13 @@ impl TunerServiceRuntime {
                         }
                     },
                 );
-                if let Err(error) = self.mark_frontend_scan_session_callback_failed(
-                    FrontendRuntimeId(frontend_id),
-                    scan_generation,
-                ) {
+                if let Err(error) = self
+                    .frontend_txn()
+                    .mark_frontend_scan_session_callback_failed(
+                        FrontendRuntimeId(frontend_id),
+                        scan_generation,
+                    )
+                {
                     self.record_frontend_callback_delivery_diagnostic(
                         FrontendCallbackDeliveryDiagnosticRecord::scan_session_accounting(
                             owner_id,

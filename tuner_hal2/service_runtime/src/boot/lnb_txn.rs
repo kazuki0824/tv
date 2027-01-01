@@ -120,25 +120,18 @@ impl<'a> LnbMutationContext<'a> {
             .map_err(map_lnb_failure)
     }
 
-    pub(crate) fn commit_lnb_callback_registration(&mut self, lnb_id: i32) -> Result<(), HalError> {
+    pub(crate) fn set_lnb_callback_registration(
+        &mut self,
+        lnb_id: i32,
+        registered: bool,
+    ) -> Result<(), HalError> {
         let lnb_key = LnbRuntimeId(lnb_id);
         if self.runtime.registry().lnb(lnb_key).is_none() {
             return Err(missing_lnb_error());
         }
         self.runtime
             .registry_mut()
-            .set_lnb_callback_registered(lnb_key, true)
-            .map_err(map_lnb_failure)
-    }
-
-    pub(crate) fn clear_lnb_callback_registration(&mut self, lnb_id: i32) -> Result<(), HalError> {
-        let lnb_key = LnbRuntimeId(lnb_id);
-        if self.runtime.registry().lnb(lnb_key).is_none() {
-            return Err(missing_lnb_error());
-        }
-        self.runtime
-            .registry_mut()
-            .set_lnb_callback_registered(lnb_key, false)
+            .set_lnb_callback_registered(lnb_key, registered)
             .map_err(map_lnb_failure)
     }
 

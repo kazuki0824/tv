@@ -246,38 +246,6 @@ impl TunerServiceRuntime {
         Ok(tokens)
     }
 
-    pub(crate) fn frontend_entry(
-        &self,
-        id: FrontendRuntimeId,
-    ) -> Option<&crate::registry::FrontendRegistryEntry> {
-        self.query().frontend_entry(id)
-    }
-
-    pub(crate) fn frontend_entry_for_aidl_object(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-    ) -> Result<&crate::registry::FrontendRegistryEntry, HalError> {
-        self.query()
-            .frontend_entry_for_aidl_object(object_id, generation)
-    }
-
-    pub(crate) fn has_demux_id(&self, id: i32) -> bool {
-        self.query().has_demux_id(id)
-    }
-
-    pub(crate) fn has_lnb_id(&self, id: i32) -> bool {
-        self.query().has_lnb_id(id)
-    }
-
-    pub(crate) fn filter_open_type(&self, filter_id: i32) -> Option<FilterOpenType> {
-        self.query().filter_open_type(filter_id)
-    }
-
-    pub(crate) fn filter_runtime_state(&self, filter_id: i32) -> Option<FilterRuntimeState> {
-        self.query().filter_runtime_state(filter_id)
-    }
-
     pub fn dvr_status_poll_snapshot_for_aidl_object(
         &self,
         object_id: AidlObjectId,
@@ -294,46 +262,6 @@ impl TunerServiceRuntime {
     ) -> Result<DvrStatusPollSnapshot, HalError> {
         self.query()
             .dvr_status_metadata_snapshot_for_aidl_object(object_id, generation)
-    }
-
-    pub(crate) fn public_entry_for_aidl_object(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        expected_kind: AidlObjectKind,
-    ) -> Result<RuntimeObjectPublicEntry, RuntimeObjectQueryError> {
-        self.query()
-            .public_entry_for_aidl_object(object_id, generation, expected_kind)
-    }
-
-    pub(crate) fn public_runtime_id_for_aidl_object(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        expected_kind: AidlObjectKind,
-    ) -> Result<i32, RuntimeObjectQueryError> {
-        self.public_entry_for_aidl_object(object_id, generation, expected_kind)
-            .map(|entry| entry.public_id())
-    }
-
-    pub(crate) fn public_runtime_id_for_object_method(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        expected_kind: AidlObjectKind,
-    ) -> Result<i32, HalError> {
-        self.public_runtime_id_for_aidl_object(object_id, generation, expected_kind)
-            .map_err(RuntimeObjectQueryError::into_hal_for_object_method)
-    }
-
-    pub(crate) fn public_entry_for_object_method(
-        &self,
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        expected_kind: AidlObjectKind,
-    ) -> Result<RuntimeObjectPublicEntry, HalError> {
-        self.public_entry_for_aidl_object(object_id, generation, expected_kind)
-            .map_err(RuntimeObjectQueryError::into_hal_for_object_method)
     }
 }
 
@@ -627,11 +555,6 @@ impl<'a> RuntimeQuery<'a> {
 
     pub(crate) fn has_lnb_id(&self, id: i32) -> bool {
         self.registry.lnb(LnbRuntimeId(id)).is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lnb_id_by_name(&self, name: &str) -> Option<i32> {
-        self.registry.lnb_by_name(name).map(|entry| entry.id.0)
     }
 
     pub(crate) fn lnb_for_frontend_id(

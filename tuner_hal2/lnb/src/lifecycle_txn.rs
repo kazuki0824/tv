@@ -108,18 +108,12 @@ pub(crate) fn prepare_lnb_close_for_rail(
     })
 }
 
-pub(crate) fn finish_lnb_close(
+/// 発行元・世代・状態をレール所有者が同じ可変借用内で照合済みの完了を確定する。
+pub(crate) fn finish_accepted_lnb_close(
     runtime: &mut LnbRuntime,
     prepared: PreparedLnbClose,
     backend_result: LnbBackendApplyOutcome,
 ) -> Result<(), LnbFailureRecord> {
-    if !prepared.matches_runtime(runtime) {
-        return Err(LnbFailureRecord {
-            lnb_id: runtime.lnb_id().0,
-            kind: LnbFailureKind::InvalidState,
-            step: LnbFailureStep::ValidateState,
-        });
-    }
     if prepared.already_released {
         // 既解放のcloseは冪等だが、実行先の明示拒否を成功へ変換しない。
         return match backend_result {

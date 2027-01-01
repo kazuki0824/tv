@@ -227,36 +227,8 @@ pub enum SatellitePowerTopology {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LnbRegistryEntry {
     pub id: LnbRuntimeId,
-    pub name: Option<String>,
     pub owner_frontend_id: FrontendRuntimeId,
     pub profile: LnbRegistryProfile,
-}
-
-fn lnb_entry_for_frontend(
-    entry: &FrontendRegistryEntry,
-    id: LnbRuntimeId,
-    profile: LnbRegistryProfile,
-) -> LnbRegistryEntry {
-    let name = match entry.backend {
-        FrontendBackendKind::Px4CharDevice => {
-            let dev = entry
-                .device_path
-                .file_name()
-                .and_then(|v| v.to_str())
-                .unwrap_or("unknown");
-            Some(format!("maleicacid-lnb-px4-{dev}"))
-        }
-        FrontendBackendKind::LinuxDvb => {
-            let path = entry.device_path.display().to_string();
-            Some(format!("maleicacid-lnb-{path}"))
-        }
-    };
-    LnbRegistryEntry {
-        id,
-        name,
-        owner_frontend_id: entry.id,
-        profile,
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -803,7 +775,11 @@ impl RuntimeRegistry {
                 .ok_or(RegistryCommitError::RuntimeIdExhausted {
                     kind: RuntimeRegistryKind::Lnb,
                 })?;
-            let lnb_entry = lnb_entry_for_frontend(&entry, id, profile);
+            let lnb_entry = LnbRegistryEntry {
+                id,
+                owner_frontend_id: entry.id,
+                profile,
+            };
             self.register_verified_lnb(lnb_entry, key)?;
         }
         self.register_verified_frontend(entry, shared_control_fd);
@@ -1089,14 +1065,6 @@ impl RuntimeRegistry {
             .entries
             .values()
             .find(|entry| entry.owner_frontend_id == frontend_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lnb_by_name(&self, name: &str) -> Option<&LnbRegistryEntry> {
-        self.lnb_registry
-            .entries
-            .values()
-            .find(|entry| entry.name.as_deref() == Some(name))
     }
 
     pub fn lnb_runtime(&self, id: LnbRuntimeId) -> Option<&LnbRuntime> {
@@ -1411,13 +1379,12 @@ impl RuntimeRegistry {
         &self,
         id: FrontendRuntimeId,
     ) -> Option<FixedPowerReleaseEvidence> {
-        let identity = self.fixed_power_lease_identity(id)?;
+        // 新規取得成功で状態を置換するため、現leaseがあれば証跡もその取得寿命に属する。
+        self.frontend_fixed_power_lnb(id)?;
         self.lnb_registry
             .fixed_power_release
             .get(&id)
-            .and_then(|state| state.evidence.as_ref())
-            .filter(|proof| proof.lease == identity)
-            .cloned()
+            .and_then(|state| state.evidence.clone())
     }
 
     /// Frontendの正規操作経路だけが発行する変更票を消費する。
@@ -1440,7 +1407,7 @@ impl RuntimeRegistry {
         if state
             .evidence
             .as_ref()
-            .is_some_and(|current| current.lease != lease || current.generation > generation)
+            .is_some_and(|current| current.generation > generation)
         {
             return None;
         }

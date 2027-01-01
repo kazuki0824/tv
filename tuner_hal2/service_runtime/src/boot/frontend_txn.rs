@@ -23,17 +23,6 @@ use maleicacid_tuner_hal2_device::{
     FrontendWorkerStopTicket,
 };
 
-impl TunerServiceRuntime {
-    pub(crate) fn mark_frontend_scan_session_callback_failed(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-    ) -> Result<(), HalError> {
-        self.frontend_txn()
-            .mark_frontend_scan_session_callback_failed(frontend_id, generation)
-    }
-}
-
 impl FrontendTxn<'_> {
     pub(crate) fn record_completed_frontend_backend_submit_failure(
         &mut self,

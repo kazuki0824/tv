@@ -86,16 +86,6 @@ impl TunerServiceRuntime {
         self.lnb_mutation_context().open_lnb_for_public_id(lnb_id)
     }
 
-    pub(crate) fn commit_lnb_callback_registration(&mut self, lnb_id: i32) -> Result<(), HalError> {
-        self.lnb_mutation_context()
-            .commit_lnb_callback_registration(lnb_id)
-    }
-
-    pub(crate) fn clear_lnb_callback_registration(&mut self, lnb_id: i32) -> Result<(), HalError> {
-        self.lnb_mutation_context()
-            .clear_lnb_callback_registration(lnb_id)
-    }
-
     pub(crate) fn record_lnb_drop_leak(&mut self, lnb_id: i32) -> Result<(), HalError> {
         self.lnb_mutation_context().record_lnb_drop_leak(lnb_id)
     }
@@ -146,7 +136,7 @@ pub fn apply_lnb_voltage_object_use_case(
     let (lnb_id, authority) = {
         let mut guard = lock_shared_lnb_runtime(&runtime)?;
         dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-        let lnb_id = guard.public_runtime_id_for_object_method(
+        let lnb_id = guard.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             AidlObjectKind::Lnb,
@@ -170,7 +160,7 @@ pub fn apply_lnb_voltage_object_use_case(
     authority.execute(|permit| {
         let prepared = {
             let mut guard = lock_shared_lnb_runtime(&runtime)?;
-            let current_lnb_id = guard.public_runtime_id_for_object_method(
+            let current_lnb_id = guard.query().public_runtime_id_for_object_method(
                 object_id,
                 generation,
                 AidlObjectKind::Lnb,
@@ -200,8 +190,11 @@ pub fn apply_lnb_tone_object_use_case(
 ) -> Result<(), HalError> {
     let mut guard = lock_shared_lnb_runtime(&runtime)?;
     dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-    let lnb_id =
-        guard.public_runtime_id_for_object_method(object_id, generation, AidlObjectKind::Lnb)?;
+    let lnb_id = guard.query().public_runtime_id_for_object_method(
+        object_id,
+        generation,
+        AidlObjectKind::Lnb,
+    )?;
     guard
         .lnb_control_txn()
         .reject_unsupported_tone(lnb_id, request)
@@ -216,8 +209,11 @@ pub fn apply_lnb_satellite_position_object_use_case(
 ) -> Result<(), HalError> {
     let mut guard = lock_shared_lnb_runtime(&runtime)?;
     dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-    let lnb_id =
-        guard.public_runtime_id_for_object_method(object_id, generation, AidlObjectKind::Lnb)?;
+    let lnb_id = guard.query().public_runtime_id_for_object_method(
+        object_id,
+        generation,
+        AidlObjectKind::Lnb,
+    )?;
     guard
         .lnb_control_txn()
         .reject_unsupported_satellite_position(lnb_id, request)
@@ -232,8 +228,11 @@ pub fn send_lnb_diseqc_object_use_case(
 ) -> Result<(), HalError> {
     let mut guard = lock_shared_lnb_runtime(&runtime)?;
     dispatch.consume_for_object(&mut guard, object_id, generation, AidlObjectKind::Lnb)?;
-    let lnb_id =
-        guard.public_runtime_id_for_object_method(object_id, generation, AidlObjectKind::Lnb)?;
+    let lnb_id = guard.query().public_runtime_id_for_object_method(
+        object_id,
+        generation,
+        AidlObjectKind::Lnb,
+    )?;
     guard.send_lnb_diseqc(lnb_id, &payload)
 }
 
@@ -469,8 +468,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .register_lnb(
                 LnbRegistryEntry {
                     id: LnbRuntimeId(10001),
-
-                    name: Some("test-lnb".to_string()),
                     owner_frontend_id: FrontendRuntimeId(1),
                     profile,
                 },
@@ -1525,8 +1522,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .register_lnb(
                 LnbRegistryEntry {
                     id: replacement,
-
-                    name: Some("other-lnb".into()),
                     owner_frontend_id: frontend,
                     profile: LnbRegistryProfile::NoPower,
                 },
@@ -2543,8 +2538,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .register_lnb(
                 LnbRegistryEntry {
                     id: LnbRuntimeId(10002),
-
-                    name: Some(second_rail_name.into()),
                     owner_frontend_id: FrontendRuntimeId(2),
                     profile,
                 },
@@ -2990,7 +2983,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                 .register_lnb(
                     LnbRegistryEntry {
                         id: LnbRuntimeId(10000 + id),
-                        name: Some(path.into()),
                         owner_frontend_id: FrontendRuntimeId(id),
                         profile,
                     },
@@ -4139,8 +4131,6 @@ pub(crate) mod wp_r11_lnb_apply_tests {
             .register_lnb(
                 LnbRegistryEntry {
                     id: LnbRuntimeId(10003),
-
-                    name: Some("another-lnb".into()),
                     owner_frontend_id: FrontendRuntimeId(3),
                     profile,
                 },
@@ -4299,19 +4289,7 @@ impl TunerServiceRuntime {
         generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
-        dispatch.consume_for_object(
-            self,
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,
-        )?;
-
-        let lnb_id = self.public_runtime_id_for_object_method(
-            object_id,
-            generation,
-            maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,
-        )?;
-        self.commit_lnb_callback_registration(lnb_id)
+        self.set_lnb_callback_registration_for_object(object_id, generation, dispatch, true)
     }
 
     pub fn clear_lnb_callback_registration_for_object(
@@ -4320,6 +4298,16 @@ impl TunerServiceRuntime {
         generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
+        self.set_lnb_callback_registration_for_object(object_id, generation, dispatch, false)
+    }
+
+    fn set_lnb_callback_registration_for_object(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        dispatch: ObjectMethodExecutionToken,
+        registered: bool,
+    ) -> Result<(), HalError> {
         dispatch.consume_for_object(
             self,
             object_id,
@@ -4327,11 +4315,12 @@ impl TunerServiceRuntime {
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,
         )?;
 
-        let lnb_id = self.public_runtime_id_for_object_method(
+        let lnb_id = self.query().public_runtime_id_for_object_method(
             object_id,
             generation,
             maleicacid_tuner_hal2_domain_request::AidlObjectKind::Lnb,
         )?;
-        self.clear_lnb_callback_registration(lnb_id)
+        self.lnb_mutation_context()
+            .set_lnb_callback_registration(lnb_id, registered)
     }
 }

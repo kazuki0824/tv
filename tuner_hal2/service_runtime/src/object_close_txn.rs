@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -21,7 +21,7 @@ use crate::method_dispatch::plan_object_method_dispatch;
 use crate::object_domain_cleanup::{
     ObjectDomainCleanupExecutor, ObjectDomainCleanupIdentity, ObjectDomainCleanupKind,
 };
-use crate::object_lifecycle::{aidl_object_closeable, AidlObjectCloseability};
+use crate::object_lifecycle::aidl_object_closeable;
 use crate::{RuntimeObjectEntry, TunerServiceRuntime};
 
 /// 既存の実行中試行または隔離報告待ちを副作用の直前に照合するための識別情報。
@@ -302,27 +302,16 @@ impl ObjectArtifactCleanupCommand {
         let object_id = self.target.object_id;
         let generation = self.target.generation;
         let result = match kind {
-            ObjectArtifactCleanupKind::OwnerCallbackRegistration => {
-                executor.execute_owner_callback_cleanup(self)
-            }
-            ObjectArtifactCleanupKind::DescendantCallbackRegistration => {
-                executor.execute_descendant_callback_cleanup(self)
-            }
-            ObjectArtifactCleanupKind::LnbOwnerLossCallbackRegistration => {
-                executor.execute_lnb_owner_loss_callback_cleanup(self)
+            ObjectArtifactCleanupKind::OwnerCallbackRegistration
+            | ObjectArtifactCleanupKind::DescendantCallbackRegistration
+            | ObjectArtifactCleanupKind::LnbOwnerLossCallbackRegistration => {
+                executor.execute_callback_cleanup(self)
             }
             ObjectArtifactCleanupKind::DvrStatusNotifier => {
                 executor.execute_dvr_status_notifier_cleanup(self)
             }
         };
         ObjectCleanupStepOutcome::artifact(kind, object_kind, object_id, generation, result)
-    }
-
-    pub fn execute_with<E: ObjectArtifactCleanupExecutor>(
-        self,
-        executor: &mut E,
-    ) -> Result<(), ObjectCloseCleanupFailure> {
-        self.execute_outcome_with(executor).into_result()
     }
 }
 
@@ -362,14 +351,7 @@ impl ObjectRuntimeCleanupCommand {
     ) -> Result<(), ObjectCloseCleanupFailure> {
         self.fence
             .validate(runtime, CleanupStep::UnregisterRuntime)?;
-        match self.kind() {
-            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister => {
-                unregister_public_runtime_entries_for_close(runtime, &self.entries)
-            }
-            ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister => {
-                unregister_public_runtime_entries_for_drop_leak(runtime, &self.entries)
-            }
-        }
+        unregister_public_runtime_entries(runtime, &self.entries, self.kind())
     }
 
     pub fn execute_outcome_with<E: ObjectCloseRuntimeExecutor>(
@@ -391,17 +373,7 @@ pub trait ObjectCloseRuntimeExecutor {
 }
 
 pub trait ObjectArtifactCleanupExecutor {
-    fn execute_owner_callback_cleanup(
-        &mut self,
-        command: ObjectArtifactCleanupCommand,
-    ) -> Result<(), ObjectCloseCleanupFailure>;
-
-    fn execute_descendant_callback_cleanup(
-        &mut self,
-        command: ObjectArtifactCleanupCommand,
-    ) -> Result<(), ObjectCloseCleanupFailure>;
-
-    fn execute_lnb_owner_loss_callback_cleanup(
+    fn execute_callback_cleanup(
         &mut self,
         command: ObjectArtifactCleanupCommand,
     ) -> Result<(), ObjectCloseCleanupFailure>;
@@ -514,24 +486,15 @@ impl ObjectCleanupStepOutcome {
     }
 
     pub fn object_kind(&self) -> Option<AidlObjectKind> {
-        match self.object_target() {
-            Some(target) => Some(target.object_kind()),
-            None => None,
-        }
+        self.object_target().map(|target| target.object_kind())
     }
 
     pub fn object_id(&self) -> Option<AidlObjectId> {
-        match self.object_target() {
-            Some(target) => Some(target.object_id()),
-            None => None,
-        }
+        self.object_target().map(|target| target.object_id())
     }
 
     pub fn generation(&self) -> Option<AidlObjectGeneration> {
-        match self.object_target() {
-            Some(target) => Some(target.generation()),
-            None => None,
-        }
+        self.object_target().map(|target| target.generation())
     }
 
     pub fn cascade_entries(&self) -> &[RuntimeObjectEntry] {
@@ -723,19 +686,20 @@ pub struct CloseCleanupAuthority {
 
 /// 通知workerをSupervisorへ移管した後も、完了義務は既存ObjectCloseTxnが保持する。
 /// 別の所有台帳は設けない。
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum QuarantinedCleanupProgress {
+#[derive(Debug, Eq, PartialEq)]
+enum CleanupObligationProgress {
+    Pending,
+    Executing(u64),
     AwaitingReport(BTreeMap<(AidlObjectId, AidlObjectGeneration), bool>),
     AwaitingJoins(BTreeSet<(AidlObjectId, AidlObjectGeneration)>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 struct CloseCleanupObligation {
     generation: AidlObjectGeneration,
     obligation_id: u64,
-    active_attempt: Option<u64>,
     recovery_requested_at: Option<Instant>,
-    quarantine: Option<QuarantinedCleanupProgress>,
+    progress: CleanupObligationProgress,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1278,18 +1242,26 @@ fn artifact_cleanup_commands_for_close_plan(
     commands
 }
 
-fn unregister_public_runtime_entries_for_close(
+fn unregister_public_runtime_entries(
     runtime: &mut TunerServiceRuntime,
     entries: &[RuntimeObjectEntry],
+    kind: ObjectRuntimeCleanupKind,
 ) -> Result<(), ObjectCloseCleanupFailure> {
     let public_runtime_entries = entries
         .iter()
-        .filter(|entry| entry_requires_public_runtime_unregister(entry))
-        .collect::<Vec<_>>();
+        .filter(|entry| entry_requires_public_runtime_unregister(entry));
+
+    // 通常close/Drop漏れで適用する検証は異なるが、全件検証を先に行う契約は共通。
     let mut preflight_collector = FirstErrorCollector::new();
-    for entry in &public_runtime_entries {
-        preflight_collector
-            .push_result(runtime.validate_public_runtime_for_closed_aidl_entry(entry));
+    for entry in public_runtime_entries.clone() {
+        preflight_collector.push_result(match kind {
+            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister => {
+                runtime.validate_public_runtime_for_closed_aidl_entry(entry)
+            }
+            ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister => {
+                runtime.validate_public_runtime_for_drop_leak_aidl_entry(entry)
+            }
+        });
     }
     preflight_collector
         .into_result()
@@ -1297,36 +1269,14 @@ fn unregister_public_runtime_entries_for_close(
 
     let mut cleanup_collector = FirstErrorCollector::new();
     for entry in public_runtime_entries {
-        cleanup_collector
-            .push_result(runtime.unregister_public_runtime_for_closed_aidl_entry(entry));
-    }
-    cleanup_collector
-        .into_result()
-        .map_err(|error| ObjectCloseCleanupFailure::new(CleanupStep::UnregisterRuntime, error))
-}
-
-fn unregister_public_runtime_entries_for_drop_leak(
-    runtime: &mut TunerServiceRuntime,
-    entries: &[RuntimeObjectEntry],
-) -> Result<(), ObjectCloseCleanupFailure> {
-    let public_runtime_entries = entries
-        .iter()
-        .filter(|entry| entry_requires_public_runtime_unregister(entry))
-        .collect::<Vec<_>>();
-
-    let mut preflight_collector = FirstErrorCollector::new();
-    for entry in &public_runtime_entries {
-        preflight_collector
-            .push_result(runtime.validate_public_runtime_for_drop_leak_aidl_entry(entry));
-    }
-    preflight_collector
-        .into_result()
-        .map_err(|error| ObjectCloseCleanupFailure::new(CleanupStep::UnregisterRuntime, error))?;
-
-    let mut cleanup_collector = FirstErrorCollector::new();
-    for entry in public_runtime_entries {
-        cleanup_collector
-            .push_result(runtime.unregister_public_runtime_for_drop_leak_aidl_entry(entry));
+        cleanup_collector.push_result(match kind {
+            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister => {
+                runtime.unregister_public_runtime_for_closed_aidl_entry(entry)
+            }
+            ObjectRuntimeCleanupKind::DropLeakPublicRuntimeUnregister => {
+                runtime.unregister_public_runtime_for_drop_leak_aidl_entry(entry)
+            }
+        });
     }
     cleanup_collector
         .into_result()
@@ -1494,10 +1444,11 @@ impl ObjectCloseTxn {
         if obligation.generation != generation {
             return None;
         }
-        obligation
-            .quarantine
-            .as_ref()
-            .map(|progress| matches!(progress, QuarantinedCleanupProgress::AwaitingJoins(_)))
+        match obligation.progress {
+            CleanupObligationProgress::AwaitingReport(_) => Some(false),
+            CleanupObligationProgress::AwaitingJoins(_) => Some(true),
+            CleanupObligationProgress::Pending | CleanupObligationProgress::Executing(_) => None,
+        }
     }
 
     pub(crate) fn begin_quarantined_cleanup(
@@ -1508,27 +1459,13 @@ impl ObjectCloseTxn {
     ) -> Result<(), ObjectCloseTxnStateError> {
         // 物理cleanupより前に正本へ義務を登録する。
         // 通知workerの回収がreportより先に終了しても完了通知を失わない。
-        if self
-            .obligations
-            .get(&object_id)
-            .is_some_and(|obligation| obligation.quarantine.is_some())
-        {
-            return Err(ObjectCloseTxnStateError::InvalidAuthority);
-        }
-        let authority = self.issue_cleanup_authority(object_id, generation)?;
-        let obligation = self
-            .obligations
-            .get_mut(&object_id)
-            .ok_or(ObjectCloseTxnStateError::InvalidAuthority)?;
-        if obligation.obligation_id != authority.obligation_id {
-            return Err(ObjectCloseTxnStateError::InvalidAuthority);
-        }
-        obligation.quarantine = Some(QuarantinedCleanupProgress::AwaitingReport(
+        let obligation = self.pending_obligation(object_id, generation)?;
+        obligation.progress = CleanupObligationProgress::AwaitingReport(
             notifier_candidates
                 .into_iter()
                 .map(|key| (key, false))
                 .collect(),
-        ));
+        );
         Ok(())
     }
 
@@ -1544,12 +1481,10 @@ impl ObjectCloseTxn {
             .obligations
             .get_mut(&object_id)
             .ok_or(ObjectCloseTxnStateError::InvalidAuthority)?;
-        if obligation.generation != generation || obligation.active_attempt.is_some() {
+        if obligation.generation != generation {
             return Err(ObjectCloseTxnStateError::InvalidAuthority);
         }
-        let Some(QuarantinedCleanupProgress::AwaitingReport(candidates)) =
-            obligation.quarantine.as_ref()
-        else {
+        let CleanupObligationProgress::AwaitingReport(candidates) = &obligation.progress else {
             return Err(ObjectCloseTxnStateError::InvalidAuthority);
         };
         let mut outstanding = BTreeSet::new();
@@ -1565,7 +1500,7 @@ impl ObjectCloseTxn {
         if finished {
             self.obligations.remove(&object_id);
         } else {
-            obligation.quarantine = Some(QuarantinedCleanupProgress::AwaitingJoins(outstanding));
+            obligation.progress = CleanupObligationProgress::AwaitingJoins(outstanding);
         }
         Ok(finished)
     }
@@ -1579,9 +1514,7 @@ impl ObjectCloseTxn {
         self.obligations
             .iter()
             .filter_map(|(object_id, obligation)| {
-                let QuarantinedCleanupProgress::AwaitingJoins(pending) =
-                    obligation.quarantine.as_ref()?
-                else {
+                let CleanupObligationProgress::AwaitingJoins(pending) = &obligation.progress else {
                     return None;
                 };
                 (pending.len() == 1 && pending.contains(&notifier))
@@ -1598,18 +1531,18 @@ impl ObjectCloseTxn {
     ) -> Vec<(AidlObjectId, AidlObjectGeneration)> {
         let mut finished = Vec::new();
         for (object_id, obligation) in &mut self.obligations {
-            match obligation.quarantine.as_mut() {
-                Some(QuarantinedCleanupProgress::AwaitingReport(candidates)) => {
+            match &mut obligation.progress {
+                CleanupObligationProgress::AwaitingReport(candidates) => {
                     if let Some(joined) = candidates.get_mut(&notifier) {
                         *joined = true;
                     }
                 }
-                Some(QuarantinedCleanupProgress::AwaitingJoins(pending)) => {
+                CleanupObligationProgress::AwaitingJoins(pending) => {
                     if pending.remove(&notifier) && pending.is_empty() {
                         finished.push((*object_id, obligation.generation));
                     }
                 }
-                None => {}
+                CleanupObligationProgress::Pending | CleanupObligationProgress::Executing(_) => {}
             }
         }
         for (object_id, _) in &finished {
@@ -1623,35 +1556,43 @@ impl ObjectCloseTxn {
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
     ) -> Result<CloseCleanupAuthorityKey, ObjectCloseTxnStateError> {
-        if let Some(obligation) = self.obligations.get(&object_id) {
-            if obligation.generation != generation
-                || obligation.active_attempt.is_some()
-                || obligation.quarantine.is_some()
-            {
-                return Err(ObjectCloseTxnStateError::InvalidAuthority);
-            }
-            return Ok(CloseCleanupAuthorityKey {
+        self.pending_obligation(object_id, generation)
+            .map(|obligation| CloseCleanupAuthorityKey {
                 obligation_id: obligation.obligation_id,
-            });
-        }
+            })
+    }
 
-        let obligation_id = self
-            .next_obligation_id
-            .checked_add(1)
-            .filter(|id| *id != 0)
-            .ok_or(ObjectCloseTxnStateError::IdentifierExhausted)?;
-        self.next_obligation_id = obligation_id;
-        self.obligations.insert(
-            object_id,
-            CloseCleanupObligation {
-                generation,
-                obligation_id,
-                active_attempt: None,
-                recovery_requested_at: None,
-                quarantine: None,
-            },
-        );
-        Ok(CloseCleanupAuthorityKey { obligation_id })
+    // 通常close/隔離とも実行中ではない同じ義務だけに権限を発行する。
+    fn pending_obligation(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> Result<&mut CloseCleanupObligation, ObjectCloseTxnStateError> {
+        match self.obligations.entry(object_id) {
+            Entry::Occupied(entry) => {
+                let obligation = entry.into_mut();
+                if obligation.generation != generation
+                    || obligation.progress != CleanupObligationProgress::Pending
+                {
+                    return Err(ObjectCloseTxnStateError::InvalidAuthority);
+                }
+                Ok(obligation)
+            }
+            Entry::Vacant(entry) => {
+                let obligation_id = self
+                    .next_obligation_id
+                    .checked_add(1)
+                    .filter(|id| *id != 0)
+                    .ok_or(ObjectCloseTxnStateError::IdentifierExhausted)?;
+                self.next_obligation_id = obligation_id;
+                Ok(entry.insert(CloseCleanupObligation {
+                    generation,
+                    obligation_id,
+                    recovery_requested_at: None,
+                    progress: CleanupObligationProgress::Pending,
+                }))
+            }
+        }
     }
 
     pub(crate) fn begin_cleanup_attempt(
@@ -1662,13 +1603,11 @@ impl ObjectCloseTxn {
     ) -> Result<CloseCleanupAttemptKey, ObjectCloseTxnStateError> {
         let obligation = self
             .obligations
-            .get(&object_id)
-            .cloned()
+            .get_mut(&object_id)
             .ok_or(ObjectCloseTxnStateError::InvalidAuthority)?;
         if obligation.generation != generation
             || obligation.obligation_id != authority.obligation_id
-            || obligation.active_attempt.is_some()
-            || obligation.quarantine.is_some()
+            || obligation.progress != CleanupObligationProgress::Pending
         {
             return Err(ObjectCloseTxnStateError::InvalidAuthority);
         }
@@ -1678,11 +1617,7 @@ impl ObjectCloseTxn {
             .filter(|id| *id != 0)
             .ok_or(ObjectCloseTxnStateError::IdentifierExhausted)?;
         self.next_attempt_id = attempt_id;
-        let obligation = self
-            .obligations
-            .get_mut(&object_id)
-            .ok_or(ObjectCloseTxnStateError::InvalidAuthority)?;
-        obligation.active_attempt = Some(attempt_id);
+        obligation.progress = CleanupObligationProgress::Executing(attempt_id);
         Ok(CloseCleanupAttemptKey {
             obligation_id: authority.obligation_id,
             attempt_id,
@@ -1696,7 +1631,8 @@ impl ObjectCloseTxn {
         generation: AidlObjectGeneration,
     ) -> bool {
         self.obligations.get(&object_id).is_some_and(|obligation| {
-            obligation.generation == generation && obligation.active_attempt.is_some()
+            obligation.generation == generation
+                && matches!(obligation.progress, CleanupObligationProgress::Executing(_))
         })
     }
 
@@ -1709,7 +1645,7 @@ impl ObjectCloseTxn {
         self.obligations.get(&object_id).is_some_and(|obligation| {
             obligation.generation == generation
                 && obligation.obligation_id == attempt.obligation_id
-                && obligation.active_attempt == Some(attempt.attempt_id)
+                && obligation.progress == CleanupObligationProgress::Executing(attempt.attempt_id)
         })
     }
 
@@ -1730,7 +1666,7 @@ impl ObjectCloseTxn {
                 .obligations
                 .get_mut(&object_id)
                 .ok_or(ObjectCloseTxnStateError::InvalidAuthority)?;
-            obligation.active_attempt = None;
+            obligation.progress = CleanupObligationProgress::Pending;
         }
         Ok(())
     }
@@ -1911,18 +1847,6 @@ fn finish_object_close_txn(
         .map_err(object_table_error_to_hal)
 }
 
-pub(crate) fn plan_object_close_method_dispatch(
-    runtime: &mut TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    object_kind: AidlObjectKind,
-    command_plan: CommandPlan,
-    executable_request: Option<RuntimeExecutableRequest>,
-) -> Result<AidlObjectCloseability, HalError> {
-    let closeability = aidl_object_closeable(runtime, object_id, generation, object_kind)?;
-    plan_object_method_dispatch(runtime, command_plan, executable_request).map(|_| closeability)
-}
-
 pub(crate) fn plan_and_begin_object_close_method_call_dispatch(
     runtime: &mut TunerServiceRuntime,
     object_id: AidlObjectId,
@@ -1938,7 +1862,7 @@ pub(crate) fn plan_and_begin_object_close_method_call_dispatch(
         generation,
         object_kind,
         method_plan.command_plan,
-        method_plan.executable_request.clone(),
+        method_plan.executable_request,
         step,
     )
 }
@@ -1952,25 +1876,15 @@ pub(crate) fn plan_and_begin_object_close_command_dispatch(
     executable_request: Option<RuntimeExecutableRequest>,
     step: CleanupStep,
 ) -> Result<CloseCleanupAuthority, HalError> {
-    match plan_object_close_method_dispatch(
-        runtime,
+    aidl_object_closeable(runtime, object_id, generation, object_kind)?;
+    plan_object_method_dispatch(runtime, command_plan, executable_request)?;
+    let (_, key) = runtime.begin_close_cascade_with_owned_lnbs(object_id, generation, step)?;
+    Ok(CloseCleanupAuthority {
+        owner: runtime.object_table().domain_cleanup_identity().clone(),
         object_id,
         generation,
-        object_kind,
-        command_plan,
-        executable_request,
-    )? {
-        AidlObjectCloseability::BeginClose => {
-            let (_, key) =
-                runtime.begin_close_cascade_with_owned_lnbs(object_id, generation, step)?;
-            Ok(CloseCleanupAuthority {
-                owner: runtime.object_table().domain_cleanup_identity().clone(),
-                object_id,
-                generation,
-                key,
-            })
-        }
-    }
+        key,
+    })
 }
 
 #[cfg(test)]
@@ -3038,8 +2952,12 @@ mod tests {
         .unwrap();
 
         // START一回性guardはrelation変更やcloseの拒否条件ではない。
-        unregister_public_runtime_entries_for_close(&mut runtime, &first.cascade_entries)
-            .expect("START中もdemuxと子filterを解除できる");
+        unregister_public_runtime_entries(
+            &mut runtime,
+            &first.cascade_entries,
+            ObjectRuntimeCleanupKind::ClosePublicRuntimeUnregister,
+        )
+        .expect("START中もdemuxと子filterを解除できる");
         assert!(runtime.registry().demux(demux.id).is_none());
         assert!(runtime.registry().filter(filter.id).is_none());
         assert!(runtime
@@ -3879,19 +3797,7 @@ mod frontend_root_reopen_tests {
     }
 
     impl ObjectArtifactCleanupExecutor for CloseRecheckExecutor {
-        fn execute_owner_callback_cleanup(
-            &mut self,
-            command: ObjectArtifactCleanupCommand,
-        ) -> Result<(), ObjectCloseCleanupFailure> {
-            self.execute_callback(command)
-        }
-        fn execute_descendant_callback_cleanup(
-            &mut self,
-            command: ObjectArtifactCleanupCommand,
-        ) -> Result<(), ObjectCloseCleanupFailure> {
-            self.execute_callback(command)
-        }
-        fn execute_lnb_owner_loss_callback_cleanup(
+        fn execute_callback_cleanup(
             &mut self,
             command: ObjectArtifactCleanupCommand,
         ) -> Result<(), ObjectCloseCleanupFailure> {
@@ -4905,7 +4811,6 @@ mod frontend_root_reopen_tests {
         let mut service = shared_power_profile_runtime(profile);
         let mut extra = service.registry().lnb(LnbRuntimeId(10001)).unwrap().clone();
         extra.id = LnbRuntimeId(10003);
-        extra.name = Some("extra".into());
         service
             .registry_mut_for_test()
             .register_lnb(extra, "test-lnb".into())
@@ -5721,23 +5626,11 @@ mod frontend_root_reopen_tests {
     }
     struct NoDropLeakArtifacts;
     impl ObjectArtifactCleanupExecutor for NoDropLeakArtifacts {
-        fn execute_owner_callback_cleanup(
+        fn execute_callback_cleanup(
             &mut self,
             _: ObjectArtifactCleanupCommand,
         ) -> Result<(), ObjectCloseCleanupFailure> {
             panic!("fixture has no registered callbacks")
-        }
-        fn execute_descendant_callback_cleanup(
-            &mut self,
-            _: ObjectArtifactCleanupCommand,
-        ) -> Result<(), ObjectCloseCleanupFailure> {
-            panic!("fixture has no descendants")
-        }
-        fn execute_lnb_owner_loss_callback_cleanup(
-            &mut self,
-            _: ObjectArtifactCleanupCommand,
-        ) -> Result<(), ObjectCloseCleanupFailure> {
-            panic!("fixture has no LNB")
         }
         fn execute_dvr_status_notifier_cleanup(
             &mut self,
@@ -5751,11 +5644,6 @@ mod frontend_root_reopen_tests {
         &mut NoDropLeakArtifacts,
     ) -> ObjectCleanupStepOutcome =
         ObjectArtifactCleanupCommand::execute_outcome_with::<NoDropLeakArtifacts>;
-    const _: fn(
-        ObjectArtifactCleanupCommand,
-        &mut NoDropLeakArtifacts,
-    ) -> Result<(), ObjectCloseCleanupFailure> =
-        ObjectArtifactCleanupCommand::execute_with::<NoDropLeakArtifacts>;
     const _: fn(
         ObjectRuntimeCleanupCommand,
         &mut DropLeakTestExecutor,
@@ -6342,8 +6230,6 @@ mod frontend_root_reopen_tests {
             .register_lnb(
                 LnbRegistryEntry {
                     id: LnbRuntimeId(10000 + id),
-
-                    name: Some(rail_name.into()),
                     owner_frontend_id: FrontendRuntimeId(id),
                     profile,
                 },

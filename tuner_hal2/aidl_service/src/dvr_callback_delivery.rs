@@ -1503,25 +1503,11 @@ mod tests {
         }
         struct PendingNotifiers;
         impl ObjectArtifactCleanupExecutor for PendingNotifiers {
-            fn execute_owner_callback_cleanup(
+            fn execute_callback_cleanup(
                 &mut self,
                 _: ObjectArtifactCleanupCommand,
             ) -> Result<(), ObjectCloseCleanupFailure> {
                 panic!("callbackを登録していません")
-            }
-
-            fn execute_descendant_callback_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                panic!("callbackを登録していません")
-            }
-
-            fn execute_lnb_owner_loss_callback_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                panic!("LNBを使用していません")
             }
 
             fn execute_dvr_status_notifier_cleanup(

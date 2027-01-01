@@ -97,9 +97,7 @@ pub(crate) fn quarantine_drop_leak_object(
     );
     let diagnostic = report.report().clone();
     let public_error = diagnostic
-        .clone()
-        .into_result()
-        .err()
+        .first_error()
         .map(ObjectCloseCleanupFailure::into_error);
     if let Err(error) = context.record_object_cleanup_diagnostic_fallback(
         ObjectCleanupDiagnosticRecord::drop_leak_terminalization(

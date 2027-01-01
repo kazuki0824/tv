@@ -6,11 +6,6 @@ use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, HalInvalidStateKin
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
 use maleicacid_tuner_hal2_resource_ledger::CleanupStep;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AidlObjectCloseability {
-    BeginClose,
-}
-
 fn invalid_close_lifecycle(lifecycle: RuntimeObjectLifecycle) -> HalError {
     let detail = match lifecycle {
         RuntimeObjectLifecycle::Prepared => {
@@ -27,26 +22,17 @@ fn invalid_close_lifecycle(lifecycle: RuntimeObjectLifecycle) -> HalError {
     HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, detail)
 }
 
-pub fn aidl_object_entry_for_kind(
-    runtime: &TunerServiceRuntime,
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    expected_kind: AidlObjectKind,
-) -> Result<RuntimeObjectEntry, HalError> {
-    runtime
-        .object_table()
-        .entry_for_kind(object_id, generation, expected_kind)
-        .cloned()
-        .map_err(object_table_error_to_hal)
-}
-
 pub fn aidl_object_live(
     runtime: &TunerServiceRuntime,
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     expected_kind: AidlObjectKind,
 ) -> Result<(), HalError> {
-    aidl_object_entry_for_kind(runtime, object_id, generation, expected_kind).map(|_| ())
+    runtime
+        .object_table()
+        .entry_for_kind(object_id, generation, expected_kind)
+        .map(|_| ())
+        .map_err(object_table_error_to_hal)
 }
 
 pub fn aidl_object_closeable(
@@ -54,7 +40,7 @@ pub fn aidl_object_closeable(
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
     expected_kind: AidlObjectKind,
-) -> Result<AidlObjectCloseability, HalError> {
+) -> Result<(), HalError> {
     let entry = runtime.object_table().entry(object_id).ok_or_else(|| {
         HalError::invalid_state(
             HalInvalidStateKind::InvalidLifecycle,
@@ -76,7 +62,7 @@ pub fn aidl_object_closeable(
     match entry.lifecycle {
         RuntimeObjectLifecycle::Live
         | RuntimeObjectLifecycle::Closing { .. }
-        | RuntimeObjectLifecycle::CleanupPending { .. } => Ok(AidlObjectCloseability::BeginClose),
+        | RuntimeObjectLifecycle::CleanupPending { .. } => Ok(()),
         RuntimeObjectLifecycle::Prepared
         | RuntimeObjectLifecycle::Closed
         | RuntimeObjectLifecycle::Quarantined => Err(invalid_close_lifecycle(entry.lifecycle)),
@@ -471,16 +457,13 @@ mod closeable_lifecycle_tests {
     #[test]
     fn aidl_object_closeable_accepts_live_and_cleanup_failed() {
         let mut runtime = runtime_with_filter();
-        assert_eq!(
-            aidl_object_closeable(
-                &runtime,
-                AidlObjectId(501),
-                AidlObjectGeneration(1),
-                AidlObjectKind::Filter,
-            )
-            .expect("live object is closeable"),
-            AidlObjectCloseability::BeginClose
-        );
+        aidl_object_closeable(
+            &runtime,
+            AidlObjectId(501),
+            AidlObjectGeneration(1),
+            AidlObjectKind::Filter,
+        )
+        .expect("live object is closeable");
 
         runtime
             .object_table_mut()
@@ -499,16 +482,13 @@ mod closeable_lifecycle_tests {
             )
             .expect("cleanup failed mark succeeds");
 
-        assert_eq!(
-            aidl_object_closeable(
-                &runtime,
-                AidlObjectId(501),
-                AidlObjectGeneration(1),
-                AidlObjectKind::Filter,
-            )
-            .expect("cleanup failed object is closeable for retry"),
-            AidlObjectCloseability::BeginClose
-        );
+        aidl_object_closeable(
+            &runtime,
+            AidlObjectId(501),
+            AidlObjectGeneration(1),
+            AidlObjectKind::Filter,
+        )
+        .expect("cleanup failed object is closeable for retry");
     }
 
     fn invalid_state_detail(error: HalError) -> String {
@@ -611,16 +591,13 @@ mod closeable_lifecycle_tests {
                 CleanupStep::UnregisterRuntime,
             )
             .expect("close開始が成功する");
-        assert_eq!(
-            aidl_object_closeable(
-                &closing,
-                AidlObjectId(501),
-                AidlObjectGeneration(1),
-                AidlObjectKind::Filter,
-            )
-            .expect("closing object remains closeable when cleanup authority was dropped"),
-            AidlObjectCloseability::BeginClose
-        );
+        aidl_object_closeable(
+            &closing,
+            AidlObjectId(501),
+            AidlObjectGeneration(1),
+            AidlObjectKind::Filter,
+        )
+        .expect("closing object remains closeable when cleanup authority was dropped");
 
         let mut quarantined = runtime_with_filter();
         quarantined

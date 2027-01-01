@@ -165,12 +165,7 @@ fn finish_frontend_worker_execution(
 
 type SharedRuntime = Arc<Mutex<TunerServiceRuntime>>;
 
-enum FrontendTuneWorkerActivation {
-    Run,
-    Abort,
-}
-
-enum FrontendScanWorkerActivation {
+enum FrontendWorkerActivation {
     Run,
     Abort,
 }
@@ -794,16 +789,7 @@ fn ensure_frontend_worker_reaper(
 
 fn release_pending_replacement_reservation(
     reaper: &FrontendWorkerReaperHandle,
-    tickets: Result<
-        (
-            Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
-            FrontendWorkerReplacementReservation,
-        ),
-        (
-            FrontendWorkerReaperTicketGroup,
-            FrontendWorkerReplacementReservation,
-        ),
-    >,
+    tickets: FrontendReplacementStops,
 ) -> Result<(), HalError> {
     match tickets {
         Ok((_, reservation)) => reaper.release_replacement_reservation(reservation),
@@ -2126,7 +2112,9 @@ fn resolve_frontend_object_for_method(
     object_id: AidlObjectId,
     generation: AidlObjectGeneration,
 ) -> Result<FrontendRuntimeId, HalError> {
-    let entry = runtime.frontend_entry_for_aidl_object(object_id, generation)?;
+    let entry = runtime
+        .query()
+        .frontend_entry_for_aidl_object(object_id, generation)?;
     Ok(entry.id)
 }
 
@@ -2326,7 +2314,7 @@ fn frontend_uses_tmcc_stream_id_list(
         runtime,
         "service runtime lock poisoned while checking TMCC stream-id support",
     )?;
-    let entry = guard.frontend_entry(frontend_id).ok_or_else(|| {
+    let entry = guard.query().frontend_entry(frontend_id).ok_or_else(|| {
         HalError::internal(
             HalInternalKind::InvariantViolation,
             "frontend registry entry is missing while checking TMCC stream-id support",
@@ -5314,6 +5302,137 @@ fn release_committed_replacement_reservation(
     })
 }
 
+// commitと起動通知・予約解放は同じservice lock内。失敗時に限って停止票を発行し、lock外で回収する。
+fn start_frontend_replacement_worker(
+    runtime: &SharedRuntime,
+    mut guard: impl std::ops::DerefMut<Target = TunerServiceRuntime>,
+    kind: FrontendWorkerKind,
+    plan: FrontendBackendTunePlan,
+    run: impl FnOnce(
+            &FrontendWorkerContext,
+            FrontendWorkerStopTicket,
+            &mut Option<Result<(), HalError>>,
+        ) -> Result<(), HalError>
+        + Send
+        + 'static,
+    commit: impl FnOnce(&mut TunerServiceRuntime) -> Result<(), HalError>,
+    reaper: &FrontendWorkerReaperHandle,
+    reservation: &mut Option<FrontendWorkerReplacementReservation>,
+) -> Result<(), HalError> {
+    let frontend_id = plan.frontend_id();
+    let ticket = guard
+        .frontend_txn()
+        .prepare_backend_submit(kind, plan, None)?;
+    let (activation_sender, activation_receiver) = mpsc::sync_channel(1);
+    #[cfg(test)]
+    let worker_barrier = START_WORKER_TEST_BARRIER.with(|barrier| barrier.borrow_mut().take());
+    let worker_job = move |ctx: FrontendWorkerContext, ticket| {
+        #[cfg(test)]
+        if let Some((resume, cancelled)) = worker_barrier {
+            resume.recv_timeout(Duration::from_secs(2)).unwrap();
+            cancelled.send(ctx.cancel_pending()).unwrap();
+        }
+        let mut cleanup_proof = None;
+        let result = match activation_receiver.recv() {
+            Ok(FrontendWorkerActivation::Run) => run(&ctx, ticket, &mut cleanup_proof),
+            Ok(FrontendWorkerActivation::Abort) => complete_prepared_submit_cleanup(ticket),
+            Err(_) => {
+                let (detail, cleanup_detail) = match kind {
+                    FrontendWorkerKind::Tune => (
+                        "フロントエンド選局ワーカーの起動チャネルが切断されました",
+                        "フロントエンド選局ワーカーの起動チャネル切断後の後片付けにも失敗しました",
+                    ),
+                    FrontendWorkerKind::Scan => (
+                        "フロントエンド走査ワーカーの起動チャネルが切断されました",
+                        "フロントエンド走査ワーカーの起動チャネル切断後の後片付けにも失敗しました",
+                    ),
+                };
+                fail_after_cleanup(
+                    cleanup_detail,
+                    HalError::internal(HalInternalKind::InvariantViolation, detail),
+                    complete_prepared_submit_cleanup(ticket),
+                )
+            }
+        };
+        frontend_worker_execution_result(result, cleanup_proof)
+    };
+    let terminal_runtime = Arc::clone(runtime);
+    if let Err(start_error) = guard.frontend_txn().start_worker_with_prepared_submit(
+        ticket,
+        worker_job,
+        move |terminal| finish_frontend_worker_execution(&terminal_runtime, terminal),
+    ) {
+        let error = map_frontend_worker_start_error(start_error);
+        let cleanup = guard.frontend_txn().request_worker_stop_for_join(
+            frontend_id,
+            kind,
+            FrontendWorkerCancelReason::StopRequested,
+        );
+        drop(guard);
+        return fail_after_cleanup(
+            match kind {
+                FrontendWorkerKind::Tune => {
+                    "frontend backend preparation cleanup failed after tune worker start failure"
+                }
+                FrontendWorkerKind::Scan => {
+                    "frontend backend preparation cleanup failed after scan worker start failure"
+                }
+            },
+            error,
+            frontend_worker_stop_result_from_outcome(&cleanup.complete()),
+        );
+    }
+    if let Err(commit_error) = commit(&mut guard) {
+        let (abort_detail, cleanup_detail, abort_cleanup_detail) = match kind {
+            FrontendWorkerKind::Tune => (
+                "frontend tune worker abort activation failed",
+                "frontend backend preparation cleanup failed after tune commit failure",
+                "frontend tune worker abort failed after commit failure",
+            ),
+            FrontendWorkerKind::Scan => (
+                "frontend scan worker abort activation failed",
+                "frontend backend preparation cleanup failed after scan commit failure",
+                "frontend scan worker abort failed after commit failure",
+            ),
+        };
+        let activation_error = activation_sender
+            .send(FrontendWorkerActivation::Abort)
+            .err()
+            .map(|_| HalError::internal(HalInternalKind::InvariantViolation, abort_detail));
+        let cleanup = guard.frontend_txn().request_worker_stop_for_join(
+            frontend_id,
+            kind,
+            FrontendWorkerCancelReason::StopRequested,
+        );
+        drop(guard);
+        let mut error = maleicacid_tuner_hal2_common::finish_cleanup_after_primary_failure(
+            cleanup_detail,
+            commit_error,
+            frontend_worker_stop_result_from_outcome(&cleanup.complete()),
+        );
+        if let Some(activation_error) = activation_error {
+            error = compose_primary_cleanup_failure(abort_cleanup_detail, error, activation_error);
+        }
+        return Err(error);
+    }
+    activation_sender
+        .send(FrontendWorkerActivation::Run)
+        .map_err(|_| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                match kind {
+                    FrontendWorkerKind::Tune => {
+                        "バックエンド起動前にフロントエンド選局ワーカーが終了しました"
+                    }
+                    FrontendWorkerKind::Scan => {
+                        "バックエンド起動前にフロントエンド走査ワーカーが終了しました"
+                    }
+                },
+            )
+        })?;
+    release_committed_replacement_reservation(&mut guard, reaper, reservation)
+}
+
 fn finish_committed_tune_replacement(
     runtime: &SharedRuntime,
     transition: CommittedTuneReplacement,
@@ -5344,7 +5463,7 @@ fn finish_committed_tune_replacement(
                 return Err(error);
             }
         }
-        let mut guard = lock_runtime(
+        let guard = lock_runtime(
             runtime,
             "service runtime lock poisoned while completing tune replacement",
         )?;
@@ -5371,6 +5490,7 @@ fn finish_committed_tune_replacement(
             );
         }
         let entry = guard
+            .query()
             .frontend_entry(frontend_id)
             .ok_or(HalError::Unsupported(
                 "frontend runtime entry is not available",
@@ -5384,110 +5504,35 @@ fn finish_committed_tune_replacement(
             FrontendDevicePath::new(entry.device_path.clone()),
             transition.request.clone(),
         );
-        let ticket =
-            guard
-                .frontend_txn()
-                .prepare_backend_submit(FrontendWorkerKind::Tune, plan, None)?;
         let runtime_for_worker = Arc::clone(runtime);
         let tune_notifier = transition.tune_notifier;
-        let (activation_sender, activation_receiver) = mpsc::sync_channel(1);
-        #[cfg(test)]
-        let worker_barrier = START_WORKER_TEST_BARRIER.with(|barrier| barrier.borrow_mut().take());
-        let worker_job = move |ctx: FrontendWorkerContext, ticket| {
-            #[cfg(test)]
-            if let Some((resume, cancelled)) = worker_barrier {
-                resume.recv_timeout(Duration::from_secs(2)).unwrap();
-                cancelled.send(ctx.cancel_pending()).unwrap();
-            }
-            let mut cleanup_proof = None;
-            let result = match activation_receiver.recv() {
-                Ok(FrontendTuneWorkerActivation::Run) => run_frontend_backend_tune_submit_worker(
-                    Arc::clone(&runtime_for_worker),
-                    &ctx,
+        start_frontend_replacement_worker(
+            runtime,
+            guard,
+            FrontendWorkerKind::Tune,
+            plan,
+            move |ctx, ticket, cleanup_proof| {
+                run_frontend_backend_tune_submit_worker(
+                    runtime_for_worker,
+                    ctx,
                     ticket,
                     backend,
                     frontend_id,
                     generation,
                     tune_notifier,
-                    &mut cleanup_proof,
-                ),
-                Ok(FrontendTuneWorkerActivation::Abort) => complete_prepared_submit_cleanup(ticket),
-                Err(_) => {
-                    let primary = HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "フロントエンド選局ワーカーの起動チャネルが切断されました",
-                    );
-                    fail_after_cleanup(
-                        "フロントエンド選局ワーカーの起動チャネル切断後の後片付けにも失敗しました",
-                        primary,
-                        complete_prepared_submit_cleanup(ticket),
-                    )
-                }
-            };
-            frontend_worker_execution_result(result, cleanup_proof)
-        };
-        let terminal_runtime = Arc::clone(runtime);
-        if let Err(start_error) = guard.frontend_txn().start_worker_with_prepared_submit(
-            ticket,
-            worker_job,
-            move |terminal| finish_frontend_worker_execution(&terminal_runtime, terminal),
-        ) {
-            let error = map_frontend_worker_start_error(start_error);
-            let cleanup = guard.frontend_txn().request_worker_stop_for_join(
-                frontend_id,
-                FrontendWorkerKind::Tune,
-                FrontendWorkerCancelReason::StopRequested,
-            );
-            drop(guard);
-            return fail_after_cleanup(
-                "frontend backend preparation cleanup failed after tune worker start failure",
-                error,
-                frontend_worker_stop_result_from_outcome(&cleanup.complete()),
-            );
-        }
-        if let Err(commit_error) = guard.frontend_txn().commit_frontend_tune_after_fence(
-            frontend_id,
-            generation,
-            transition.request,
-        ) {
-            let activation_error = activation_sender
-                .send(FrontendTuneWorkerActivation::Abort)
-                .err()
-                .map(|_| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "frontend tune worker abort activation failed",
-                    )
-                });
-            let cleanup = guard.frontend_txn().request_worker_stop_for_join(
-                frontend_id,
-                FrontendWorkerKind::Tune,
-                FrontendWorkerCancelReason::StopRequested,
-            );
-            drop(guard);
-            let mut error = maleicacid_tuner_hal2_common::finish_cleanup_after_primary_failure(
-                "frontend backend preparation cleanup failed after tune commit failure",
-                commit_error,
-                frontend_worker_stop_result_from_outcome(&cleanup.complete()),
-            );
-            if let Some(activation_error) = activation_error {
-                error = compose_primary_cleanup_failure(
-                    "frontend tune worker abort failed after commit failure",
-                    error,
-                    activation_error,
-                );
-            }
-            return Err(error);
-        }
-        activation_sender
-            .send(FrontendTuneWorkerActivation::Run)
-            .map_err(|_| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "バックエンド起動前にフロントエンド選局ワーカーが終了しました",
+                    cleanup_proof,
                 )
-            })?;
-        release_committed_replacement_reservation(&mut guard, reaper, reservation)
+            },
+            |runtime| {
+                runtime.frontend_txn().commit_frontend_tune_after_fence(
+                    frontend_id,
+                    generation,
+                    transition.request,
+                )
+            },
+            reaper,
+            reservation,
+        )
     })();
     #[cfg(test)]
     if let Some((entered, resume)) =
@@ -5551,6 +5596,371 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
     Ok(guard)
 }
 
+type FrontendReplacementStops = Result<
+    (
+        Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
+        FrontendWorkerReplacementReservation,
+    ),
+    (
+        FrontendWorkerReaperTicketGroup,
+        FrontendWorkerReplacementReservation,
+    ),
+>;
+
+#[must_use = "置換準備票は完了処理で消費する必要があります"]
+struct PreparedFrontendReplacement {
+    generation: u64,
+    cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
+    tickets: FrontendReplacementStops,
+    worker_reaper_deadline: Duration,
+    fenced_demux_generations: BoundDemuxGenerationSnapshot,
+}
+
+// 呼出し側が保持するservice lock下で、予約・fence・旧worker停止票・demux境界を準備する。
+fn prepare_frontend_worker_replacement(
+    guard: &mut TunerServiceRuntime,
+    reaper: &FrontendWorkerReaperHandle,
+    frontend_id: FrontendRuntimeId,
+    object_id: AidlObjectId,
+    object_generation: AidlObjectGeneration,
+    kind: FrontendWorkerKind,
+    running_scan_generation: Option<u64>,
+    is_locked_continuation: bool,
+) -> Result<PreparedFrontendReplacement, HalError> {
+    let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
+    let generation = guard
+        .frontend_txn()
+        .prepare_frontend_worker_replacement_generation(frontend_id)?;
+    let reservation = reaper.reserve_replacement(frontend_id, kind, generation)?;
+    let demux_rollback_tokens = if is_locked_continuation {
+        Vec::new()
+    } else {
+        guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?
+    };
+    if let Some(running_scan_generation) = running_scan_generation {
+        if let Err(error) = guard.frontend_txn().cancel_frontend_scan_session(
+            frontend_id,
+            running_scan_generation,
+            FrontendWorkerCancelReason::SupersededByNewRequest,
+        ) {
+            return fail_after_cleanup(
+                match kind {
+                    FrontendWorkerKind::Tune => {
+                        "frontend demux rollback failed after tune scan cancellation failure"
+                    }
+                    FrontendWorkerKind::Scan => {
+                        "frontend demux rollback failed after scan cancellation failure"
+                    }
+                },
+                error,
+                guard
+                    .frontend_txn()
+                    .restore_bound_demux_runtime_rollback_tokens(demux_rollback_tokens),
+            );
+        }
+    }
+    if let Err(error) = guard
+        .frontend_txn()
+        .fence_frontend_worker_replacement_generation(frontend_id, generation)
+    {
+        return fail_after_cleanup(
+            match kind {
+                FrontendWorkerKind::Tune => {
+                    "frontend demux rollback failed after tune fence failure"
+                }
+                FrontendWorkerKind::Scan => {
+                    "frontend demux rollback failed after scan fence failure"
+                }
+            },
+            error,
+            guard
+                .frontend_txn()
+                .restore_bound_demux_runtime_rollback_tokens(demux_rollback_tokens),
+        );
+    }
+    // 置換対象と異種の停止を先に発行する。診断結果の順序も従来通り。
+    let other_kind = match kind {
+        FrontendWorkerKind::Tune => FrontendWorkerKind::Scan,
+        FrontendWorkerKind::Scan => FrontendWorkerKind::Tune,
+    };
+    let tickets = FrontendWorkerReaperTicketGroup::new(
+        [other_kind, kind]
+            .into_iter()
+            .map(|worker_kind| {
+                (
+                    worker_kind,
+                    guard.frontend_txn().request_worker_stop_for_join(
+                        frontend_id,
+                        worker_kind,
+                        FrontendWorkerCancelReason::SupersededByNewRequest,
+                    ),
+                )
+            })
+            .collect(),
+    );
+    let tickets = match tickets.try_complete_immediate() {
+        Ok(outcomes) => {
+            for (_, outcome) in &outcomes {
+                if let Some(error) = frontend_worker_stop_failure(outcome) {
+                    let mut public_error = error;
+                    if let Err(commit_error) = guard
+                        .frontend_txn()
+                        .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens)
+                    {
+                        public_error = compose_primary_cleanup_failure(
+                            match kind { FrontendWorkerKind::Tune => "frontend demux rollback-token commit failed after worker stop failure", FrontendWorkerKind::Scan => "frontend demux rollback-token commit failed after scan worker stop failure" },
+                            public_error,
+                            commit_error,
+                        );
+                    }
+                    if let Err(quarantine_error) =
+                        crate::object_close_txn::quarantine_object_cascade(
+                            guard,
+                            object_id,
+                            object_generation,
+                        )
+                    {
+                        public_error = compose_primary_cleanup_failure(
+                            match kind {
+                                FrontendWorkerKind::Tune => {
+                                    "frontend quarantine failed after worker stop failure"
+                                }
+                                FrontendWorkerKind::Scan => {
+                                    "frontend quarantine failed after scan worker stop failure"
+                                }
+                            },
+                            public_error,
+                            quarantine_error,
+                        );
+                        guard.mark_service_critical();
+                    }
+                    return Err(public_error);
+                }
+            }
+            Ok((outcomes, reservation))
+        }
+        Err(tickets) => {
+            if let Some(error) = tickets
+                .completed
+                .iter()
+                .find_map(|(_, outcome)| frontend_worker_stop_failure(outcome))
+            {
+                let mut public_error = error;
+                if let Err(commit_error) = guard
+                    .frontend_txn()
+                    .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens)
+                {
+                    public_error = compose_primary_cleanup_failure(
+                        match kind { FrontendWorkerKind::Tune => "frontend demux rollback-token commit failed with pending worker stop", FrontendWorkerKind::Scan => "frontend demux rollback-token commit failed with pending scan worker stop" },
+                        public_error,
+                        commit_error,
+                    );
+                }
+                guard.mark_service_critical();
+                drop(tickets);
+                return Err(public_error);
+            }
+            Err((tickets, reservation))
+        }
+    };
+
+    let boundary_result = if is_locked_continuation {
+        Ok(())
+    } else {
+        guard
+            .reset_bound_demuxes_for_frontend_tune_start(frontend_id)
+            .map(|_| ())
+    };
+    let commit_tokens_result = guard
+        .frontend_txn()
+        .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens);
+    if let Err(error) = commit_tokens_result {
+        guard.mark_service_critical();
+        let release_result = release_pending_replacement_reservation(reaper, tickets);
+        return fail_after_cleanup(
+            match kind {
+                FrontendWorkerKind::Tune => {
+                    "frontend tune commit failed and replacement reservation release failed"
+                }
+                FrontendWorkerKind::Scan => {
+                    "frontend scan commit failed and replacement reservation release failed"
+                }
+            },
+            error,
+            release_result,
+        );
+    }
+    if let Err(error) = boundary_result {
+        let public_error = match crate::object_close_txn::quarantine_object_cascade(
+            guard,
+            object_id,
+            object_generation,
+        ) {
+            Ok(_) => error,
+            Err(quarantine_error) => {
+                guard.mark_service_critical();
+                compose_primary_cleanup_failure(
+                    match kind {
+                        FrontendWorkerKind::Tune => {
+                            "frontend quarantine failed after tune boundary failure"
+                        }
+                        FrontendWorkerKind::Scan => {
+                            "frontend quarantine failed after scan boundary failure"
+                        }
+                    },
+                    error,
+                    quarantine_error,
+                )
+            }
+        };
+        let release_result = release_pending_replacement_reservation(reaper, tickets);
+        return fail_after_cleanup(
+            match kind {
+                FrontendWorkerKind::Tune => {
+                    "frontend tune boundary failed and replacement reservation release failed"
+                }
+                FrontendWorkerKind::Scan => {
+                    "frontend scan boundary failed and replacement reservation release failed"
+                }
+            },
+            public_error,
+            release_result,
+        );
+    }
+    let worker_reaper_deadline =
+        Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
+    let fenced_demux_generations = if tickets.is_err() {
+        match current_bound_demux_generation_snapshot(guard, frontend_id) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                guard.mark_service_critical();
+                let release_result = release_pending_replacement_reservation(reaper, tickets);
+                return fail_after_cleanup(
+                    match kind { FrontendWorkerKind::Tune => "frontend tune demux snapshot failed and replacement reservation release failed", FrontendWorkerKind::Scan => "frontend scan demux snapshot failed and replacement reservation release failed" },
+                    error,
+                    release_result,
+                );
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    Ok(PreparedFrontendReplacement {
+        generation,
+        cleanup_diagnostic_sink,
+        tickets,
+        worker_reaper_deadline,
+        fenced_demux_generations,
+    })
+}
+
+fn finish_prepared_frontend_replacement(
+    runtime: &SharedRuntime,
+    reaper: &FrontendWorkerReaperHandle,
+    target: FrontendWorkerCleanupTarget,
+    kind: FrontendWorkerKind,
+    prepared: PreparedFrontendReplacement,
+    finish: impl FnOnce(
+        SharedFrontendWorkerCleanupDiagnostics,
+        Vec<(FrontendWorkerKind, FrontendWorkerStopOutcome)>,
+        &mut Option<FrontendWorkerReplacementReservation>,
+    ) -> Result<(), HalError>,
+) -> Result<(), HalError> {
+    let PreparedFrontendReplacement {
+        generation,
+        cleanup_diagnostic_sink,
+        tickets,
+        worker_reaper_deadline,
+        fenced_demux_generations,
+    } = prepared;
+    let (outcomes, reservation) = match tickets {
+        Ok(immediate) => immediate,
+        Err((tickets, reservation)) => {
+            #[cfg(test)]
+            if kind == FrontendWorkerKind::Scan {
+                if let Some((ready, proceed)) =
+                    SCAN_BEFORE_REPLACEMENT_WAIT.with(|barrier| barrier.borrow_mut().take())
+                {
+                    ready.send(()).unwrap();
+                    proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+            }
+            let resource = match kind {
+                FrontendWorkerKind::Tune => "frontend tune replacement worker stop",
+                FrontendWorkerKind::Scan => "frontend scan replacement worker stop",
+            };
+            let wait_started_at = Instant::now();
+            let (wait_outcome, reservation) = match wait_started_at
+                .checked_add(worker_reaper_deadline)
+            {
+                Some(deadline) => wait_for_replacement_on_reaper(
+                    runtime,
+                    reaper,
+                    reservation,
+                    target,
+                    kind,
+                    generation,
+                    fenced_demux_generations.clone(),
+                    tickets,
+                    cleanup_diagnostic_sink.clone(),
+                    wait_started_at,
+                    deadline,
+                    HalError::cleanup_failed(
+                        resource,
+                        "old worker did not exit before the replacement deadline",
+                    ),
+                )?,
+                None => (
+                    FrontendWorkerStopWaitOutcome::Failed {
+                        tickets,
+                        error: HalError::cleanup_failed(resource, "worker stop deadline overflow"),
+                    },
+                    reservation,
+                ),
+            };
+            let (tickets, failed_at, error) = match wait_outcome {
+                FrontendWorkerStopWaitOutcome::Completed(outcomes) => {
+                    let mut reservation = Some(reservation);
+                    let result = finish(cleanup_diagnostic_sink, outcomes, &mut reservation);
+                    return finish_replacement_with_reservation(
+                        runtime,
+                        reaper,
+                        reservation,
+                        result,
+                    );
+                }
+                FrontendWorkerStopWaitOutcome::TimedOut(tickets) => (
+                    tickets,
+                    wait_started_at,
+                    HalError::cleanup_failed(
+                        resource,
+                        "old worker did not exit before the replacement deadline",
+                    ),
+                ),
+                FrontendWorkerStopWaitOutcome::Failed { tickets, error } => {
+                    (tickets, Instant::now(), error)
+                }
+            };
+            return Err(transfer_frontend_replacement_wait_failure(
+                runtime,
+                reaper,
+                reservation,
+                target,
+                kind,
+                generation,
+                fenced_demux_generations,
+                tickets,
+                cleanup_diagnostic_sink,
+                failed_at,
+                error,
+            ));
+        }
+    };
+    let mut reservation = Some(reservation);
+    let result = finish(cleanup_diagnostic_sink, outcomes, &mut reservation);
+    finish_replacement_with_reservation(runtime, reaper, reservation, result)
+}
+
 pub(crate) fn start_frontend_backend_tune_worker(
     runtime: SharedRuntime,
     object_id: AidlObjectId,
@@ -5603,167 +6013,17 @@ pub(crate) fn start_frontend_backend_tune_worker(
             .filter(|session| session.phase() == FrontendScanPhase::Running)
             .map(|_| frontend.generation())
     };
-    let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
-    let generation = guard
-        .frontend_txn()
-        .prepare_frontend_worker_replacement_generation(frontend_id)?;
-    let reservation =
-        reaper.reserve_replacement(frontend_id, FrontendWorkerKind::Tune, generation)?;
-    let demux_rollback_tokens = guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?;
-    if let Some(running_scan_generation) = running_scan_generation {
-        if let Err(error) = guard.frontend_txn().cancel_frontend_scan_session(
-            frontend_id,
-            running_scan_generation,
-            FrontendWorkerCancelReason::SupersededByNewRequest,
-        ) {
-            return fail_after_cleanup(
-                "frontend demux rollback failed after tune scan cancellation failure",
-                error,
-                guard
-                    .frontend_txn()
-                    .restore_bound_demux_runtime_rollback_tokens(demux_rollback_tokens),
-            );
-        }
-    }
-    if let Err(error) = guard
-        .frontend_txn()
-        .fence_frontend_worker_replacement_generation(frontend_id, generation)
-    {
-        return fail_after_cleanup(
-            "frontend demux rollback failed after tune fence failure",
-            error,
-            guard
-                .frontend_txn()
-                .restore_bound_demux_runtime_rollback_tokens(demux_rollback_tokens),
-        );
-    }
-    let scan_stop_ticket = guard.frontend_txn().request_worker_stop_for_join(
+    let prepared = prepare_frontend_worker_replacement(
+        &mut guard,
+        &reaper,
         frontend_id,
-        FrontendWorkerKind::Scan,
-        FrontendWorkerCancelReason::SupersededByNewRequest,
-    );
-    let tune_stop_ticket = guard.frontend_txn().request_worker_stop_for_join(
-        frontend_id,
+        object_id,
+        object_generation,
         FrontendWorkerKind::Tune,
-        FrontendWorkerCancelReason::SupersededByNewRequest,
-    );
-    let tickets = FrontendWorkerReaperTicketGroup::new(vec![
-        (FrontendWorkerKind::Scan, scan_stop_ticket),
-        (FrontendWorkerKind::Tune, tune_stop_ticket),
-    ]);
-    let tickets = match tickets.try_complete_immediate() {
-        Ok(outcomes) => {
-            for (_, outcome) in &outcomes {
-                if let Some(error) = frontend_worker_stop_failure(outcome) {
-                    let mut public_error = error;
-                    if let Err(commit_error) = guard
-                        .frontend_txn()
-                        .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens)
-                    {
-                        public_error = compose_primary_cleanup_failure(
-                            "frontend demux rollback-token commit failed after worker stop failure",
-                            public_error,
-                            commit_error,
-                        );
-                    }
-                    if let Err(quarantine_error) =
-                        crate::object_close_txn::quarantine_object_cascade(
-                            &mut guard,
-                            object_id,
-                            object_generation,
-                        )
-                    {
-                        public_error = compose_primary_cleanup_failure(
-                            "frontend quarantine failed after worker stop failure",
-                            public_error,
-                            quarantine_error,
-                        );
-                        guard.mark_service_critical();
-                    }
-                    return Err(public_error);
-                }
-            }
-            Ok((outcomes, reservation))
-        }
-        Err(tickets) => {
-            if let Some(error) = tickets
-                .completed
-                .iter()
-                .find_map(|(_, outcome)| frontend_worker_stop_failure(outcome))
-            {
-                let mut public_error = error;
-                if let Err(commit_error) = guard
-                    .frontend_txn()
-                    .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens)
-                {
-                    public_error = compose_primary_cleanup_failure(
-                        "frontend demux rollback-token commit failed with pending worker stop",
-                        public_error,
-                        commit_error,
-                    );
-                }
-                guard.mark_service_critical();
-                drop(tickets);
-                return Err(public_error);
-            }
-            Err((tickets, reservation))
-        }
-    };
-
-    let boundary_result = guard.reset_bound_demuxes_for_frontend_tune_start(frontend_id);
-    let commit_tokens_result = guard
-        .frontend_txn()
-        .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens);
-    if let Err(error) = commit_tokens_result {
-        guard.mark_service_critical();
-        let release_result = release_pending_replacement_reservation(&reaper, tickets);
-        return fail_after_cleanup(
-            "frontend tune commit failed and replacement reservation release failed",
-            error,
-            release_result,
-        );
-    }
-    if let Err(error) = boundary_result {
-        let public_error = match crate::object_close_txn::quarantine_object_cascade(
-            &mut guard,
-            object_id,
-            object_generation,
-        ) {
-            Ok(_) => error,
-            Err(quarantine_error) => {
-                guard.mark_service_critical();
-                compose_primary_cleanup_failure(
-                    "frontend quarantine failed after tune boundary failure",
-                    error,
-                    quarantine_error,
-                )
-            }
-        };
-        let release_result = release_pending_replacement_reservation(&reaper, tickets);
-        return fail_after_cleanup(
-            "frontend tune boundary failed and replacement reservation release failed",
-            public_error,
-            release_result,
-        );
-    }
-    let worker_reaper_deadline =
-        Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
-    let fenced_demux_generations = if tickets.is_err() {
-        match current_bound_demux_generation_snapshot(&guard, frontend_id) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                guard.mark_service_critical();
-                let release_result = release_pending_replacement_reservation(&reaper, tickets);
-                return fail_after_cleanup(
-                    "frontend tune demux snapshot failed and replacement reservation release failed",
-                    error,
-                    release_result,
-                );
-            }
-        }
-    } else {
-        Vec::new()
-    };
+        running_scan_generation,
+        false,
+    )?;
+    let generation = prepared.generation;
     drop(guard);
 
     let transition = |cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics| {
@@ -5778,110 +6038,22 @@ pub(crate) fn start_frontend_backend_tune_worker(
         }
     };
 
-    match tickets {
-        Ok((outcomes, reservation)) => {
-            let mut reservation = Some(reservation);
-            let result = finish_committed_tune_replacement(
+    finish_prepared_frontend_replacement(
+        &runtime,
+        &reaper,
+        FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation),
+        FrontendWorkerKind::Tune,
+        prepared,
+        |cleanup_diagnostic_sink, outcomes, reservation| {
+            finish_committed_tune_replacement(
                 &runtime,
                 transition(cleanup_diagnostic_sink),
                 outcomes,
                 &reaper,
-                &mut reservation,
-            );
-            finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
-        }
-        Err((tickets, reservation)) => {
-            let wait_started_at = Instant::now();
-            let (wait_outcome, reservation) = match wait_started_at
-                .checked_add(worker_reaper_deadline)
-            {
-                Some(deadline) => wait_for_replacement_on_reaper(
-                    &runtime,
-                    &reaper,
-                    reservation,
-                    FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation),
-                    FrontendWorkerKind::Tune,
-                    generation,
-                    fenced_demux_generations.clone(),
-                    tickets,
-                    cleanup_diagnostic_sink.clone(),
-                    wait_started_at,
-                    deadline,
-                    HalError::cleanup_failed(
-                        "frontend tune replacement worker stop",
-                        "old worker did not exit before the replacement deadline",
-                    ),
-                )?,
-                None => (
-                    FrontendWorkerStopWaitOutcome::Failed {
-                        tickets,
-                        error: HalError::cleanup_failed(
-                            "frontend tune replacement worker stop",
-                            "worker stop deadline overflow",
-                        ),
-                    },
-                    reservation,
-                ),
-            };
-            match wait_outcome {
-                FrontendWorkerStopWaitOutcome::Completed(outcomes) => {
-                    let mut reservation = Some(reservation);
-                    let result = finish_committed_tune_replacement(
-                        &runtime,
-                        transition(cleanup_diagnostic_sink),
-                        outcomes,
-                        &reaper,
-                        &mut reservation,
-                    );
-                    finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
-                }
-                FrontendWorkerStopWaitOutcome::TimedOut(tickets) => {
-                    let target = FrontendWorkerCleanupTarget::object(
-                        frontend_id,
-                        object_id,
-                        object_generation,
-                    );
-                    let error = HalError::cleanup_failed(
-                        "frontend tune replacement worker stop",
-                        "old worker did not exit before the replacement deadline",
-                    );
-                    Err(transfer_frontend_replacement_wait_failure(
-                        &runtime,
-                        &reaper,
-                        reservation,
-                        target,
-                        FrontendWorkerKind::Tune,
-                        generation,
-                        fenced_demux_generations,
-                        tickets,
-                        cleanup_diagnostic_sink,
-                        wait_started_at,
-                        error,
-                    ))
-                }
-                FrontendWorkerStopWaitOutcome::Failed { tickets, error } => {
-                    let target = FrontendWorkerCleanupTarget::object(
-                        frontend_id,
-                        object_id,
-                        object_generation,
-                    );
-                    Err(transfer_frontend_replacement_wait_failure(
-                        &runtime,
-                        &reaper,
-                        reservation,
-                        target,
-                        FrontendWorkerKind::Tune,
-                        generation,
-                        fenced_demux_generations,
-                        tickets,
-                        cleanup_diagnostic_sink,
-                        Instant::now(),
-                        error,
-                    ))
-                }
-            }
-        }
-    }
+                reservation,
+            )
+        },
+    )
 }
 
 fn run_frontend_backend_scan_session_worker(
@@ -6226,6 +6398,7 @@ fn finish_committed_scan_replacement(
             );
         }
         let entry = guard
+            .query()
             .frontend_entry(frontend_id)
             .ok_or(HalError::Unsupported(
                 "frontend runtime entry is not available",
@@ -6247,27 +6420,18 @@ fn finish_committed_scan_replacement(
             device_path.clone(),
             first_candidate,
         );
-        let ticket =
-            guard
-                .frontend_txn()
-                .prepare_backend_submit(FrontendWorkerKind::Scan, plan, None)?;
         let scan_notifier = transition.scan_notifier;
         let cleanup_diagnostic_sink = transition.cleanup_diagnostic_sink.clone();
         let candidates_for_worker = transition.candidates.clone();
-        let (activation_sender, activation_receiver) = mpsc::sync_channel(1);
-        #[cfg(test)]
-        let worker_barrier = START_WORKER_TEST_BARRIER.with(|barrier| barrier.borrow_mut().take());
-        let worker_job = move |ctx: FrontendWorkerContext, ticket| {
-            #[cfg(test)]
-            if let Some((resume, cancelled)) = worker_barrier {
-                resume.recv_timeout(Duration::from_secs(2)).unwrap();
-                cancelled.send(ctx.cancel_pending()).unwrap();
-            }
-            let mut cleanup_proof = None;
-            let result = match activation_receiver.recv() {
-                Ok(FrontendScanWorkerActivation::Run) => run_frontend_backend_scan_session_worker(
-                    Arc::clone(&runtime_for_worker),
-                    &ctx,
+        start_frontend_replacement_worker(
+            runtime,
+            guard,
+            FrontendWorkerKind::Scan,
+            plan,
+            move |ctx, ticket, cleanup_proof| {
+                run_frontend_backend_scan_session_worker(
+                    runtime_for_worker,
+                    ctx,
                     backend,
                     device_path,
                     candidates_for_worker,
@@ -6277,86 +6441,20 @@ fn finish_committed_scan_replacement(
                     scan_notifier,
                     cleanup_diagnostic_sink,
                     replacement_context,
-                    &mut cleanup_proof,
-                ),
-                Ok(FrontendScanWorkerActivation::Abort) => complete_prepared_submit_cleanup(ticket),
-                Err(_) => {
-                    let primary = HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "フロントエンド走査ワーカーの起動チャネルが切断されました",
-                    );
-                    fail_after_cleanup(
-                        "フロントエンド走査ワーカーの起動チャネル切断後の後片付けにも失敗しました",
-                        primary,
-                        complete_prepared_submit_cleanup(ticket),
-                    )
-                }
-            };
-            frontend_worker_execution_result(result, cleanup_proof)
-        };
-        let terminal_runtime = Arc::clone(runtime);
-        if let Err(start_error) = guard.frontend_txn().start_worker_with_prepared_submit(
-            ticket,
-            worker_job,
-            move |terminal| finish_frontend_worker_execution(&terminal_runtime, terminal),
-        ) {
-            let error = map_frontend_worker_start_error(start_error);
-            let cleanup = guard.frontend_txn().request_worker_stop_for_join(
-                frontend_id,
-                FrontendWorkerKind::Scan,
-                FrontendWorkerCancelReason::StopRequested,
-            );
-            drop(guard);
-            return fail_after_cleanup(
-                "frontend backend preparation cleanup failed after scan worker start failure",
-                error,
-                frontend_worker_stop_result_from_outcome(&cleanup.complete()),
-            );
-        }
-        if let Err(commit_error) = guard.frontend_txn().commit_frontend_scan_after_fence(
-            frontend_id,
-            generation,
-            transition.scan_request,
-            transition.candidates,
-        ) {
-            let activation_error = activation_sender
-                .send(FrontendScanWorkerActivation::Abort)
-                .err()
-                .map(|_| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "frontend scan worker abort activation failed",
-                    )
-                });
-            let cleanup = guard.frontend_txn().request_worker_stop_for_join(
-                frontend_id,
-                FrontendWorkerKind::Scan,
-                FrontendWorkerCancelReason::StopRequested,
-            );
-            drop(guard);
-            let mut error = maleicacid_tuner_hal2_common::finish_cleanup_after_primary_failure(
-                "frontend backend preparation cleanup failed after scan commit failure",
-                commit_error,
-                frontend_worker_stop_result_from_outcome(&cleanup.complete()),
-            );
-            if let Some(activation_error) = activation_error {
-                error = compose_primary_cleanup_failure(
-                    "frontend scan worker abort failed after commit failure",
-                    error,
-                    activation_error,
-                );
-            }
-            return Err(error);
-        }
-        activation_sender
-            .send(FrontendScanWorkerActivation::Run)
-            .map_err(|_| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "バックエンド起動前にフロントエンド走査ワーカーが終了しました",
+                    cleanup_proof,
                 )
-            })?;
-        release_committed_replacement_reservation(&mut guard, reaper, reservation)
+            },
+            |runtime| {
+                runtime.frontend_txn().commit_frontend_scan_after_fence(
+                    frontend_id,
+                    generation,
+                    transition.scan_request,
+                    transition.candidates,
+                )
+            },
+            reaper,
+            reservation,
+        )
     })();
     if let Err(cleanup) = terminal_acceptance_result {
         result = match result {
@@ -6494,177 +6592,17 @@ fn start_frontend_backend_scan_session_worker_impl(
             ));
         }
     };
-    let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
-    let generation = guard
-        .frontend_txn()
-        .prepare_frontend_worker_replacement_generation(frontend_id)?;
-    let reservation =
-        reaper.reserve_replacement(frontend_id, FrontendWorkerKind::Scan, generation)?;
-    let demux_rollback_tokens = if is_locked_continuation {
-        Vec::new()
-    } else {
-        guard.prepare_bound_demux_runtime_rollback_tokens(frontend_id)?
-    };
-    if let Some(running_scan_generation) = running_scan_generation {
-        if let Err(error) = guard.frontend_txn().cancel_frontend_scan_session(
-            frontend_id,
-            running_scan_generation,
-            FrontendWorkerCancelReason::SupersededByNewRequest,
-        ) {
-            return fail_after_cleanup(
-                "frontend demux rollback failed after scan cancellation failure",
-                error,
-                guard
-                    .frontend_txn()
-                    .restore_bound_demux_runtime_rollback_tokens(demux_rollback_tokens),
-            );
-        }
-    }
-    if let Err(error) = guard
-        .frontend_txn()
-        .fence_frontend_worker_replacement_generation(frontend_id, generation)
-    {
-        return fail_after_cleanup(
-            "frontend demux rollback failed after scan fence failure",
-            error,
-            guard
-                .frontend_txn()
-                .restore_bound_demux_runtime_rollback_tokens(demux_rollback_tokens),
-        );
-    }
-    let tune_stop_ticket = guard.frontend_txn().request_worker_stop_for_join(
+    let prepared = prepare_frontend_worker_replacement(
+        &mut guard,
+        &reaper,
         frontend_id,
-        FrontendWorkerKind::Tune,
-        FrontendWorkerCancelReason::SupersededByNewRequest,
-    );
-    let scan_stop_ticket = guard.frontend_txn().request_worker_stop_for_join(
-        frontend_id,
+        object_id,
+        object_generation,
         FrontendWorkerKind::Scan,
-        FrontendWorkerCancelReason::SupersededByNewRequest,
-    );
-    let tickets = FrontendWorkerReaperTicketGroup::new(vec![
-        (FrontendWorkerKind::Tune, tune_stop_ticket),
-        (FrontendWorkerKind::Scan, scan_stop_ticket),
-    ]);
-    let tickets = match tickets.try_complete_immediate() {
-        Ok(outcomes) => {
-            for (_, outcome) in &outcomes {
-                if let Some(error) = frontend_worker_stop_failure(outcome) {
-                    let mut public_error = error;
-                    if let Err(commit_error) = guard
-                        .frontend_txn()
-                        .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens)
-                    {
-                        public_error = compose_primary_cleanup_failure(
-                            "frontend demux rollback-token commit failed after scan worker stop failure",
-                            public_error,
-                            commit_error,
-                        );
-                    }
-                    if let Err(quarantine_error) =
-                        crate::object_close_txn::quarantine_object_cascade(
-                            &mut guard,
-                            object_id,
-                            object_generation,
-                        )
-                    {
-                        public_error = compose_primary_cleanup_failure(
-                            "frontend quarantine failed after scan worker stop failure",
-                            public_error,
-                            quarantine_error,
-                        );
-                        guard.mark_service_critical();
-                    }
-                    return Err(public_error);
-                }
-            }
-            Ok((outcomes, reservation))
-        }
-        Err(tickets) => {
-            if let Some(error) = tickets
-                .completed
-                .iter()
-                .find_map(|(_, outcome)| frontend_worker_stop_failure(outcome))
-            {
-                let mut public_error = error;
-                if let Err(commit_error) = guard
-                    .frontend_txn()
-                    .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens)
-                {
-                    public_error = compose_primary_cleanup_failure(
-                        "frontend demux rollback-token commit failed with pending scan worker stop",
-                        public_error,
-                        commit_error,
-                    );
-                }
-                guard.mark_service_critical();
-                drop(tickets);
-                return Err(public_error);
-            }
-            Err((tickets, reservation))
-        }
-    };
-
-    let boundary_result = if is_locked_continuation {
-        Ok(())
-    } else {
-        guard
-            .reset_bound_demuxes_for_frontend_tune_start(frontend_id)
-            .map(|_| ())
-    };
-    let commit_tokens_result = guard
-        .frontend_txn()
-        .commit_bound_demux_runtime_rollback_tokens(demux_rollback_tokens);
-    if let Err(error) = commit_tokens_result {
-        guard.mark_service_critical();
-        let release_result = release_pending_replacement_reservation(&reaper, tickets);
-        return fail_after_cleanup(
-            "frontend scan commit failed and replacement reservation release failed",
-            error,
-            release_result,
-        );
-    }
-    if let Err(error) = boundary_result {
-        let public_error = match crate::object_close_txn::quarantine_object_cascade(
-            &mut guard,
-            object_id,
-            object_generation,
-        ) {
-            Ok(_) => error,
-            Err(quarantine_error) => {
-                guard.mark_service_critical();
-                compose_primary_cleanup_failure(
-                    "frontend quarantine failed after scan boundary failure",
-                    error,
-                    quarantine_error,
-                )
-            }
-        };
-        let release_result = release_pending_replacement_reservation(&reaper, tickets);
-        return fail_after_cleanup(
-            "frontend scan boundary failed and replacement reservation release failed",
-            public_error,
-            release_result,
-        );
-    }
-    let worker_reaper_deadline =
-        Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
-    let fenced_demux_generations = if tickets.is_err() {
-        match current_bound_demux_generation_snapshot(&guard, frontend_id) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                guard.mark_service_critical();
-                let release_result = release_pending_replacement_reservation(&reaper, tickets);
-                return fail_after_cleanup(
-                    "frontend scan demux snapshot failed and replacement reservation release failed",
-                    error,
-                    release_result,
-                );
-            }
-        }
-    } else {
-        Vec::new()
-    };
+        running_scan_generation,
+        is_locked_continuation,
+    )?;
+    let generation = prepared.generation;
     drop(guard);
 
     let transition = |cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics| {
@@ -6681,119 +6619,23 @@ fn start_frontend_backend_scan_session_worker_impl(
         }
     };
 
-    match tickets {
-        Ok((outcomes, reservation)) => {
-            let mut reservation = Some(reservation);
-            let result = finish_committed_scan_replacement(
+    finish_prepared_frontend_replacement(
+        &runtime,
+        &reaper,
+        FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation),
+        FrontendWorkerKind::Scan,
+        prepared,
+        |cleanup_diagnostic_sink, outcomes, reservation| {
+            finish_committed_scan_replacement(
                 &runtime,
                 transition(cleanup_diagnostic_sink),
                 outcomes,
                 &reaper,
-                &mut reservation,
+                reservation,
                 fixed_power,
-            );
-            finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
-        }
-        Err((tickets, reservation)) => {
-            #[cfg(test)]
-            if let Some((ready, proceed)) =
-                SCAN_BEFORE_REPLACEMENT_WAIT.with(|barrier| barrier.borrow_mut().take())
-            {
-                ready.send(()).unwrap();
-                proceed.recv_timeout(Duration::from_secs(2)).unwrap();
-            }
-            let wait_started_at = Instant::now();
-            let (wait_outcome, reservation) = match wait_started_at
-                .checked_add(worker_reaper_deadline)
-            {
-                Some(deadline) => wait_for_replacement_on_reaper(
-                    &runtime,
-                    &reaper,
-                    reservation,
-                    FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation),
-                    FrontendWorkerKind::Scan,
-                    generation,
-                    fenced_demux_generations.clone(),
-                    tickets,
-                    cleanup_diagnostic_sink.clone(),
-                    wait_started_at,
-                    deadline,
-                    HalError::cleanup_failed(
-                        "frontend scan replacement worker stop",
-                        "old worker did not exit before the replacement deadline",
-                    ),
-                )?,
-                None => (
-                    FrontendWorkerStopWaitOutcome::Failed {
-                        tickets,
-                        error: HalError::cleanup_failed(
-                            "frontend scan replacement worker stop",
-                            "worker stop deadline overflow",
-                        ),
-                    },
-                    reservation,
-                ),
-            };
-            match wait_outcome {
-                FrontendWorkerStopWaitOutcome::Completed(outcomes) => {
-                    let mut reservation = Some(reservation);
-                    let result = finish_committed_scan_replacement(
-                        &runtime,
-                        transition(cleanup_diagnostic_sink),
-                        outcomes,
-                        &reaper,
-                        &mut reservation,
-                        fixed_power,
-                    );
-                    finish_replacement_with_reservation(&runtime, &reaper, reservation, result)
-                }
-                FrontendWorkerStopWaitOutcome::TimedOut(tickets) => {
-                    let target = FrontendWorkerCleanupTarget::object(
-                        frontend_id,
-                        object_id,
-                        object_generation,
-                    );
-                    let error = HalError::cleanup_failed(
-                        "frontend scan replacement worker stop",
-                        "old worker did not exit before the replacement deadline",
-                    );
-                    Err(transfer_frontend_replacement_wait_failure(
-                        &runtime,
-                        &reaper,
-                        reservation,
-                        target,
-                        FrontendWorkerKind::Scan,
-                        generation,
-                        fenced_demux_generations,
-                        tickets,
-                        cleanup_diagnostic_sink,
-                        wait_started_at,
-                        error,
-                    ))
-                }
-                FrontendWorkerStopWaitOutcome::Failed { tickets, error } => {
-                    let target = FrontendWorkerCleanupTarget::object(
-                        frontend_id,
-                        object_id,
-                        object_generation,
-                    );
-                    Err(transfer_frontend_replacement_wait_failure(
-                        &runtime,
-                        &reaper,
-                        reservation,
-                        target,
-                        FrontendWorkerKind::Scan,
-                        generation,
-                        fenced_demux_generations,
-                        tickets,
-                        cleanup_diagnostic_sink,
-                        Instant::now(),
-                        error,
-                    ))
-                }
-            }
-        }
-    }
+            )
+        },
+    )
 }
 
 fn record_frontend_stop_reaper_completion(
@@ -7427,7 +7269,7 @@ pub(crate) fn cleanup_frontend_object_after_close_begin(
         let frontend_id = FrontendRuntimeId(aidl_frontend_public_runtime_id_for_domain_cleanup(
             &guard, &command,
         )?);
-        if guard.frontend_entry(frontend_id).is_none() {
+        if guard.query().frontend_entry(frontend_id).is_none() {
             return Err(HalError::Unsupported(
                 "frontend runtime entry is not available",
             ));

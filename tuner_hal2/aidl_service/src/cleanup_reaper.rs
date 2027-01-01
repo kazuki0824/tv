@@ -854,19 +854,7 @@ mod tests {
             }
         }
         impl ObjectArtifactCleanupExecutor for SimulatedCleanup {
-            fn execute_owner_callback_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                Ok(())
-            }
-            fn execute_descendant_callback_cleanup(
-                &mut self,
-                _: ObjectArtifactCleanupCommand,
-            ) -> Result<(), ObjectCloseCleanupFailure> {
-                Ok(())
-            }
-            fn execute_lnb_owner_loss_callback_cleanup(
+            fn execute_callback_cleanup(
                 &mut self,
                 _: ObjectArtifactCleanupCommand,
             ) -> Result<(), ObjectCloseCleanupFailure> {

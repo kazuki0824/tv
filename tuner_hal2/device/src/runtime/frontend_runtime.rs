@@ -31,6 +31,17 @@ pub enum FrontendRuntimeState {
     Failed,
 }
 
+// 現在世代はFrontendRuntime::generationだけに保持する。開始待ちIdleを状態として区別する。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrontendPhase {
+    Idle,
+    StartPending,
+    Tuning,
+    Scanning,
+    Closing,
+    Failed,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrontendSignalState {
     Unknown,
@@ -219,9 +230,8 @@ enum StreamIdListState {
 pub struct FrontendRuntime {
     frontend_id: i32,
     frontend_control_fd: FrontendControlFd,
-    state: FrontendRuntimeState,
+    phase: FrontendPhase,
     generation: u64,
-    operation_start_pending: bool,
     live_reader_descriptor: Option<FrontendLiveReaderDescriptor>,
     terminal_events: Vec<FrontendTerminalEvent>,
     terminal_events_dropped_count: u64,
@@ -247,9 +257,8 @@ impl FrontendRuntime {
         Self {
             frontend_id,
             frontend_control_fd: control_fd,
-            state: FrontendRuntimeState::Idle,
+            phase: FrontendPhase::Idle,
             generation: 0,
-            operation_start_pending: false,
             live_reader_descriptor: None,
             terminal_events: Vec::new(),
             terminal_events_dropped_count: 0,
@@ -281,7 +290,17 @@ impl FrontendRuntime {
         self.frontend_control_fd.backend()
     }
     pub fn state(&self) -> FrontendRuntimeState {
-        self.state
+        match self.phase {
+            FrontendPhase::Idle | FrontendPhase::StartPending => FrontendRuntimeState::Idle,
+            FrontendPhase::Tuning => FrontendRuntimeState::Tuning {
+                generation: self.generation,
+            },
+            FrontendPhase::Scanning => FrontendRuntimeState::Scanning {
+                generation: self.generation,
+            },
+            FrontendPhase::Closing => FrontendRuntimeState::Closing,
+            FrontendPhase::Failed => FrontendRuntimeState::Failed,
+        }
     }
     pub fn signal_state(&self) -> FrontendSignalState {
         self.signal_state
@@ -310,7 +329,9 @@ impl FrontendRuntime {
             ));
         }
         self.generation = generation;
-        self.operation_start_pending = false;
+        if self.phase == FrontendPhase::StartPending {
+            self.phase = FrontendPhase::Idle;
+        }
         self.active_live_pump_progress = None;
         self.stream_id_list = StreamIdListState::Pending;
         self.tune_lock_qualified = false;
@@ -369,13 +390,13 @@ impl FrontendRuntime {
     }
 
     pub fn stable_locked_tune_generation(&self, request: &FrontendTuneRequest) -> Option<u64> {
-        match self.state {
-            FrontendRuntimeState::Tuning { generation }
+        match self.phase {
+            FrontendPhase::Tuning
                 if self.signal_state == FrontendSignalState::Locked
                     && self.tune_lock_qualified
                     && self.active_tune_request.as_ref() == Some(request) =>
             {
-                Some(generation)
+                Some(self.generation)
             }
             _ => None,
         }
@@ -390,7 +411,7 @@ impl FrontendRuntime {
         locked_generation: u64,
         request: &FrontendScanRequest,
     ) -> bool {
-        self.state == FrontendRuntimeState::Idle
+        self.state() == FrontendRuntimeState::Idle
             && self.live_reader_descriptor.is_none()
             && self.active_scan_session().is_some_and(|session| {
                 session.phase() == FrontendScanPhase::LockedReported
@@ -400,9 +421,9 @@ impl FrontendRuntime {
     }
     pub fn snapshot(&self) -> FrontendRuntimeSnapshot {
         FrontendRuntimeSnapshot {
-            state: self.state,
+            state: self.state(),
             generation: self.generation,
-            operation_start_pending: self.operation_start_pending,
+            operation_start_pending: self.phase == FrontendPhase::StartPending,
             live_reader_descriptor: self.live_reader_descriptor.clone(),
             terminal_event_min_generation: self.generation,
             terminal_events: self.terminal_events.clone(),
@@ -456,14 +477,7 @@ impl FrontendRuntime {
         stream_ids: Vec<i32>,
     ) -> Result<(), HalError> {
         if generation != self.generation
-            || !matches!(
-                self.state,
-                FrontendRuntimeState::Tuning {
-                    generation: current
-                } | FrontendRuntimeState::Scanning {
-                    generation: current
-                } if current == generation
-            )
+            || !matches!(self.phase, FrontendPhase::Tuning | FrontendPhase::Scanning)
             || self.signal_state != FrontendSignalState::Locked
         {
             return Err(HalError::internal(
@@ -494,17 +508,15 @@ impl FrontendRuntime {
         self.clear_live_reader_descriptor();
         self.active_tune_request = None;
         self.set_signal_state(FrontendSignalState::Unknown);
-        self.mark_idle();
-        self.operation_start_pending = true;
+        self.phase = FrontendPhase::StartPending;
         Ok(())
     }
 
     // 終端後のIdleと開始待ちのIdleを区別し、同じ世代を再発行しない。
     fn accepts_fenced_operation_start(&self, generation: u64) -> bool {
-        self.operation_start_pending
+        self.phase == FrontendPhase::StartPending
             && generation == self.generation
             && self.live_reader_descriptor.is_none()
-            && self.state == FrontendRuntimeState::Idle
     }
 
     pub fn mark_worker_stop_pending_failure(
@@ -541,7 +553,7 @@ impl FrontendRuntime {
         self.scan_session = None;
         self.set_signal_state(FrontendSignalState::Unknown);
         self.last_error = None;
-        self.mark_tuning(generation);
+        self.mark_tuning();
         Ok(())
     }
 
@@ -563,7 +575,7 @@ impl FrontendRuntime {
         self.active_tune_request = None;
         self.set_signal_state(FrontendSignalState::Unknown);
         self.last_error = None;
-        self.mark_scanning(generation);
+        self.mark_scanning();
         self.scan_session = Some(session);
         Ok(())
     }
@@ -648,10 +660,11 @@ impl FrontendRuntime {
         push_bounded(
             &mut self.backend_failure_diagnostics,
             &mut self.backend_failure_diagnostics_dropped_count,
-            record.clone(),
+            record,
         );
         #[cfg(target_os = "android")]
-        log::error!(
+        if let Some(record) = self.backend_failure_diagnostics.last() {
+            log::error!(
             "frontend backend失敗: frontend_id={} generation={} backend={:?} step={:?} primary_error={:?} rollback_failure={:?}",
             record.frontend_id,
             record.generation,
@@ -659,7 +672,8 @@ impl FrontendRuntime {
             record.step,
             record.primary_error,
             record.rollback_failure
-        );
+            );
+        }
     }
 
     pub fn record_backend_activation_failure_after_commit(
@@ -669,14 +683,7 @@ impl FrontendRuntime {
         backend_stopped: bool,
     ) -> Result<(), HalError> {
         if generation != self.generation
-            || !matches!(
-                self.state,
-                FrontendRuntimeState::Tuning {
-                    generation: current
-                } | FrontendRuntimeState::Scanning {
-                    generation: current
-                } if current == generation
-            )
+            || !matches!(self.phase, FrontendPhase::Tuning | FrontendPhase::Scanning)
         {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -727,12 +734,7 @@ impl FrontendRuntime {
 
     pub fn record_tune_lock_qualified(&mut self, generation: u64) -> Result<(), HalError> {
         if generation != self.generation
-            || !matches!(
-                self.state,
-                FrontendRuntimeState::Tuning {
-                    generation: current
-                } if current == generation
-            )
+            || !matches!(self.phase, FrontendPhase::Tuning)
             || self.signal_state != FrontendSignalState::Locked
         {
             return Err(HalError::internal(
@@ -804,7 +806,7 @@ impl FrontendRuntime {
         allowed_phases: &[FrontendScanPhase],
     ) -> Result<&mut FrontendScanSession, HalError> {
         let accepts_generation = self.should_accept_terminal_event(generation);
-        let state = self.state;
+        let state = self.phase;
         let has_reader = self.live_reader_descriptor.is_some();
         self.scan_session
             .as_mut()
@@ -813,17 +815,16 @@ impl FrontendRuntime {
                     && session.generation() == generation
                     && allowed_phases.contains(&session.phase())
                     && match (state, session.phase()) {
+                        (FrontendPhase::Scanning, FrontendScanPhase::Running) => true,
                         (
-                            FrontendRuntimeState::Scanning {
-                                generation: current,
-                            },
-                            FrontendScanPhase::Running,
-                        ) => current == generation,
-                        (FrontendRuntimeState::Idle, FrontendScanPhase::LockedReported) => {
-                            !has_reader
-                        }
+                            FrontendPhase::Idle | FrontendPhase::StartPending,
+                            FrontendScanPhase::LockedReported,
+                        ) => !has_reader,
                         // 最終候補のEND確定後は配送失敗を記録できる。
-                        (FrontendRuntimeState::Idle, FrontendScanPhase::Completed) => true,
+                        (
+                            FrontendPhase::Idle | FrontendPhase::StartPending,
+                            FrontendScanPhase::Completed,
+                        ) => true,
                         _ => false,
                     }
             })
@@ -855,7 +856,7 @@ impl FrontendRuntime {
         });
         self.live_reader_descriptor = None;
         self.set_signal_state(FrontendSignalState::Unknown);
-        self.state = FrontendRuntimeState::Idle;
+        self.phase = FrontendPhase::Idle;
         Ok(())
     }
 
@@ -869,7 +870,7 @@ impl FrontendRuntime {
             HalInternalKind::InvariantViolation,
             "scan backend failure",
         ));
-        self.state = FrontendRuntimeState::Failed;
+        self.phase = FrontendPhase::Failed;
         Ok(())
     }
 
@@ -889,7 +890,7 @@ impl FrontendRuntime {
         self.live_reader_descriptor = None;
         self.set_signal_state(FrontendSignalState::Unknown);
         self.last_error = Some(error);
-        self.state = FrontendRuntimeState::Idle;
+        self.phase = FrontendPhase::Idle;
         Ok(())
     }
 
@@ -907,7 +908,7 @@ impl FrontendRuntime {
                 kind: FrontendTerminalEventKind::ScanEnd,
                 reason: FrontendTerminalEventReason::End,
             });
-            self.state = FrontendRuntimeState::Idle;
+            self.phase = FrontendPhase::Idle;
         }
         Ok(has_next)
     }
@@ -918,7 +919,7 @@ impl FrontendRuntime {
         session.mark_locked_reported()?;
         self.live_reader_descriptor = None;
         self.set_signal_state(FrontendSignalState::Unknown);
-        self.state = FrontendRuntimeState::Idle;
+        self.phase = FrontendPhase::Idle;
         Ok(())
     }
 
@@ -941,7 +942,6 @@ impl FrontendRuntime {
             ));
         }
         let mut session = FrontendScanSession::start(generation, scan_request, candidates)?;
-        self.operation_start_pending = false;
         session.complete();
         self.scan_session = Some(session);
         self.record_terminal_event(FrontendTerminalEvent {
@@ -951,7 +951,7 @@ impl FrontendRuntime {
         });
         self.live_reader_descriptor = None;
         self.set_signal_state(FrontendSignalState::Unknown);
-        self.state = FrontendRuntimeState::Idle;
+        self.phase = FrontendPhase::Idle;
         Ok(())
     }
 
@@ -966,12 +966,7 @@ impl FrontendRuntime {
                 "stale tune failure generation cannot be recorded",
             ));
         }
-        if !matches!(
-            self.state,
-            FrontendRuntimeState::Tuning {
-                generation: current
-            } if current == generation
-        ) {
+        if !matches!(self.phase, FrontendPhase::Tuning) {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "tune failure can only be recorded for the active tune generation",
@@ -995,12 +990,7 @@ impl FrontendRuntime {
                 "stale tune no-signal generation cannot be recorded",
             ));
         }
-        if !matches!(
-            self.state,
-            FrontendRuntimeState::Tuning {
-                generation: current
-            } if current == generation
-        ) {
+        if !matches!(self.phase, FrontendPhase::Tuning) {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "tune no-signal requires the active tune generation",
@@ -1014,7 +1004,7 @@ impl FrontendRuntime {
         self.live_reader_descriptor = None;
         self.active_tune_request = None;
         self.set_signal_state(FrontendSignalState::NoSignal);
-        self.state = FrontendRuntimeState::Idle;
+        self.phase = FrontendPhase::Idle;
         Ok(())
     }
 
@@ -1038,7 +1028,7 @@ impl FrontendRuntime {
             "scan callback delivery failed",
         ));
         self.set_signal_state(FrontendSignalState::Unknown);
-        self.state = FrontendRuntimeState::Idle;
+        self.phase = FrontendPhase::Idle;
         Ok(())
     }
 
@@ -1059,7 +1049,9 @@ impl FrontendRuntime {
     // 旧操作の遅延通知が状態を再確定しないよう、操作を失効させる。
     // 取消し・失敗の履歴と旧世代の完了履歴、確定済みの終端事象は保持する。
     fn discard_scan_operation(&mut self) {
-        self.operation_start_pending = false;
+        if self.phase == FrontendPhase::StartPending {
+            self.phase = FrontendPhase::Idle;
+        }
         if self.active_scan_session().is_some_and(|session| {
             matches!(
                 session.phase(),
@@ -1071,21 +1063,20 @@ impl FrontendRuntime {
         }
     }
 
-    pub(crate) fn mark_tuning(&mut self, generation: u64) {
+    fn mark_tuning(&mut self) {
         self.discard_scan_operation();
-        self.state = FrontendRuntimeState::Tuning { generation };
+        self.phase = FrontendPhase::Tuning;
     }
-    pub(crate) fn mark_scanning(&mut self, generation: u64) {
+    fn mark_scanning(&mut self) {
         self.discard_scan_operation();
-        self.state = FrontendRuntimeState::Scanning { generation };
+        self.phase = FrontendPhase::Scanning;
     }
     pub(crate) fn mark_idle(&mut self) {
-        self.operation_start_pending = false;
-        self.state = FrontendRuntimeState::Idle;
+        self.phase = FrontendPhase::Idle;
     }
     pub(crate) fn mark_closing(&mut self) {
         self.discard_scan_operation();
-        self.state = FrontendRuntimeState::Closing;
+        self.phase = FrontendPhase::Closing;
     }
     pub(crate) fn clear_live_reader_descriptor(&mut self) {
         self.live_reader_descriptor = None;
@@ -1093,7 +1084,7 @@ impl FrontendRuntime {
     pub(crate) fn mark_failed(&mut self, error: HalError) {
         self.discard_scan_operation();
         self.last_error = Some(error);
-        self.state = FrontendRuntimeState::Failed;
+        self.phase = FrontendPhase::Failed;
     }
 }
 
@@ -1177,7 +1168,7 @@ mod tests {
     fn live_pump_report_is_recorded_as_frontend_diagnostic() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
         runtime.commit_generation(1).unwrap();
-        runtime.mark_tuning(1);
+        runtime.mark_tuning();
         runtime
             .record_live_pump_report(
                 1,
@@ -1208,7 +1199,7 @@ mod tests {
     fn live_pump_report_records_cancel_reason_and_malformed_count() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
         runtime.commit_generation(3).unwrap();
-        runtime.mark_tuning(3);
+        runtime.mark_tuning();
         runtime
             .record_live_pump_report(
                 3,
@@ -1244,7 +1235,7 @@ mod tests {
     fn stale_live_pump_report_is_discarded_without_mutating_current_generation() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
         runtime.commit_generation(2).unwrap();
-        runtime.mark_tuning(2);
+        runtime.mark_tuning();
         let before = runtime.snapshot();
         runtime
             .record_live_pump_report(
@@ -1271,7 +1262,7 @@ mod tests {
     fn future_live_pump_report_write_failure_is_diagnostic_not_silent() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
         runtime.commit_generation(2).unwrap();
-        runtime.mark_tuning(2);
+        runtime.mark_tuning();
         let result = runtime.record_live_pump_report(
             3,
             FrontendLivePumpReport {
@@ -1308,7 +1299,7 @@ mod tests {
     fn frontend_runtime_diagnostic_histories_are_bounded() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
         runtime.commit_generation(1).unwrap();
-        runtime.mark_tuning(1);
+        runtime.mark_tuning();
         for _ in 0..(FRONTEND_RUNTIME_DIAGNOSTIC_CAPACITY + 3) {
             runtime
                 .record_live_pump_report(
@@ -1619,9 +1610,9 @@ mod tests {
     fn new_generation_rejects_stale_signal_readback() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
         runtime.commit_generation(1).unwrap();
-        runtime.mark_tuning(1);
+        runtime.mark_tuning();
         runtime.commit_generation(2).unwrap();
-        runtime.mark_tuning(2);
+        runtime.mark_tuning();
 
         assert!(runtime
             .record_signal_state(1, FrontendSignalState::Locked)
@@ -1636,7 +1627,7 @@ mod tests {
     fn stream_id_list_is_generation_bound_and_cleared_on_lock_loss() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
         runtime.commit_generation(1).unwrap();
-        runtime.mark_tuning(1);
+        runtime.mark_tuning();
         assert!(runtime.record_stream_id_list(1, vec![0x4010]).is_err());
         runtime
             .record_signal_state(1, FrontendSignalState::Locked)
@@ -1651,7 +1642,7 @@ mod tests {
         assert_eq!(runtime.stream_id_list(), None);
 
         runtime.commit_generation(2).unwrap();
-        runtime.mark_scanning(2);
+        runtime.mark_scanning();
         runtime
             .record_signal_state(2, FrontendSignalState::Locked)
             .unwrap();
@@ -1838,7 +1829,7 @@ mod tests {
     fn active_tune_failure_records_terminal_and_failed_state() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
         runtime.commit_generation(1).unwrap();
-        runtime.mark_tuning(1);
+        runtime.mark_tuning();
         runtime
             .mark_tune_worker_failed(
                 1,
@@ -1951,8 +1942,8 @@ mod tests {
                             // 不正な状態の防御を独立に確認する試験内の注入。
                             runtime.live_reader_descriptor = Some(reader);
                             match kind {
-                                FrontendWorkerKind::Tune => runtime.mark_tuning(generation),
-                                FrontendWorkerKind::Scan => runtime.mark_scanning(generation),
+                                FrontendWorkerKind::Tune => runtime.mark_tuning(),
+                                FrontendWorkerKind::Scan => runtime.mark_scanning(),
                             }
                         }
                         if matches!(boundary, Boundary::IdleReader) {

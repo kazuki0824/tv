@@ -99,7 +99,7 @@ pub struct LnbRuntime {
     owner_identity: LnbOwnerIdentity,
     lnb_id: LnbRuntimeId,
     state: LnbRuntimeState,
-    registry_state: LnbElectricalState,
+    registry_voltage: LnbVoltage,
     public_voltage_requested: Option<LnbVoltage>,
     callback_registered: bool,
     generation: u64,
@@ -109,12 +109,11 @@ pub struct LnbRuntime {
 
 impl LnbRuntime {
     pub(crate) fn new(lnb_id: LnbRuntimeId) -> Self {
-        let safe = LnbElectricalState::safe();
         Self {
             owner_identity: LnbOwnerIdentity::new(),
             lnb_id,
             state: LnbRuntimeState::Open,
-            registry_state: safe,
+            registry_voltage: LnbVoltage::None,
             public_voltage_requested: None,
             callback_registered: false,
             generation: 0,
@@ -134,7 +133,10 @@ impl LnbRuntime {
         self.state
     }
     pub fn registry_state(&self) -> LnbElectricalState {
-        self.registry_state
+        LnbElectricalState {
+            voltage: self.registry_voltage,
+            ..LnbElectricalState::safe()
+        }
     }
 
     pub fn public_voltage_demand(&self) -> Option<LnbVoltage> {
@@ -182,7 +184,7 @@ impl LnbRuntime {
                 LnbRuntimeState::Open | LnbRuntimeState::Closed | LnbRuntimeState::Failed
             ) || self.has_only_drop_leak())
         {
-            self.registry_state.voltage = LnbVoltage::None;
+            self.registry_voltage = LnbVoltage::None;
         }
     }
 
@@ -240,7 +242,7 @@ impl LnbRuntime {
         generation: u64,
         public_voltage: bool,
     ) {
-        self.registry_state = state;
+        self.registry_voltage = state.voltage;
         self.generation = generation;
         if public_voltage {
             self.public_voltage_requested =
@@ -374,7 +376,7 @@ impl LnbRuntime {
     /// 物理レールの確定値を変更せず、端子の閉鎖だけを確定する。
     pub(crate) fn commit_close(&mut self) {
         // 端子の制御候補は安全値に戻し、レールの確定値は所有者だけが更新する。
-        self.registry_state = LnbElectricalState::safe();
+        self.registry_voltage = LnbVoltage::None;
         self.public_voltage_requested = None;
         self.callback_registered = false;
         if self.drop_leak_recorded {

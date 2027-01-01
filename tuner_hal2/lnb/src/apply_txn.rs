@@ -3,7 +3,7 @@ use maleicacid_tuner_hal2_common::{FrontendRuntimeId, LnbRuntimeId};
 use crate::runtime::{
     LnbBackendApplyOutcome, LnbElectricalState, LnbOwnerIdentity, LnbRuntime, LnbRuntimeState,
 };
-use crate::{LnbCompletionFailure, LnbFailureKind, LnbFailureRecord, LnbFailureStep};
+use crate::{LnbFailureRecord, LnbFailureStep};
 
 /// ```compile_fail
 /// use maleicacid_tuner_hal2_lnb::PreparedLnbStateApply;
@@ -85,17 +85,7 @@ pub(crate) fn prepare_lnb_state_apply(
         Ok(next) => next,
         Err(_) => return Err(runtime.quarantine_generation_overflow()),
     };
-    if !public_voltage
-        && runtime
-            .public_voltage_demand()
-            .is_some_and(|voltage| voltage != target_state.voltage)
-    {
-        return Err(LnbFailureRecord {
-            lnb_id: runtime.lnb_id().0,
-            kind: LnbFailureKind::InvalidState,
-            step: LnbFailureStep::ValidateState,
-        });
-    }
+    // レール所有者が公開需要と固定給電需要の整合を照合済み。
     runtime.begin_apply()?;
     Ok(PreparedLnbStateApply {
         owner_identity: runtime.owner_identity().clone(),
@@ -125,38 +115,24 @@ pub(crate) fn prepare_fixed_power_off_recovery(
     })
 }
 
-pub(crate) fn finish_lnb_state_apply(
+/// 発行元・世代・状態をレール所有者が同じ可変借用内で照合済みの完了を確定する。
+pub(crate) fn finish_accepted_lnb_state_apply(
     runtime: &mut LnbRuntime,
     prepared: PreparedLnbStateApply,
     backend_result: LnbBackendApplyOutcome,
-) -> Result<LnbElectricalState, LnbCompletionFailure<PreparedLnbStateApply>> {
-    if !prepared.matches_runtime(runtime) {
-        return Err(LnbCompletionFailure::Rejected {
-            failure: LnbFailureRecord {
-                lnb_id: runtime.lnb_id().0,
-                kind: LnbFailureKind::InvalidState,
-                step: LnbFailureStep::ValidateState,
-            },
-            prepared,
-            outcome: backend_result,
-        });
-    }
+) -> Result<LnbElectricalState, LnbFailureRecord> {
     if let Some(original) = prepared.recovery {
         if let Some(failure) = runtime.record_recovery_failure(original, backend_result) {
-            return Err(LnbCompletionFailure::Failed(failure));
+            return Err(failure);
         }
     }
     match backend_result {
         LnbBackendApplyOutcome::Applied => {}
         LnbBackendApplyOutcome::Rejected(kind) => {
-            return Err(LnbCompletionFailure::Failed(
-                runtime.abort_rejected_apply(kind, LnbFailureStep::ApplyBackend),
-            ));
+            return Err(runtime.abort_rejected_apply(kind, LnbFailureStep::ApplyBackend));
         }
         LnbBackendApplyOutcome::Indeterminate => {
-            return Err(LnbCompletionFailure::Failed(
-                runtime.quarantine_indeterminate_backend(LnbFailureStep::ApplyBackend),
-            ));
+            return Err(runtime.quarantine_indeterminate_backend(LnbFailureStep::ApplyBackend));
         }
     }
     runtime.commit_successful_apply(

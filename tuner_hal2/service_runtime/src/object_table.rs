@@ -21,22 +21,6 @@ pub enum RuntimeOwnerRelation {
         demux: AidlObjectId,
         generation: AidlObjectGeneration,
     },
-    Filter {
-        filter: AidlObjectId,
-        generation: AidlObjectGeneration,
-    },
-    Dvr {
-        dvr: AidlObjectId,
-        generation: AidlObjectGeneration,
-    },
-    Descrambler {
-        descrambler: AidlObjectId,
-        generation: AidlObjectGeneration,
-    },
-    Lnb {
-        lnb: AidlObjectId,
-        generation: AidlObjectGeneration,
-    },
 }
 
 impl RuntimeOwnerRelation {
@@ -50,15 +34,6 @@ impl RuntimeOwnerRelation {
                 generation,
             } => Some((AidlObjectKind::Frontend, frontend, generation)),
             Self::Demux { demux, generation } => Some((AidlObjectKind::Demux, demux, generation)),
-            Self::Filter { filter, generation } => {
-                Some((AidlObjectKind::Filter, filter, generation))
-            }
-            Self::Dvr { dvr, generation } => Some((AidlObjectKind::Dvr, dvr, generation)),
-            Self::Descrambler {
-                descrambler,
-                generation,
-            } => Some((AidlObjectKind::Descrambler, descrambler, generation)),
-            Self::Lnb { lnb, generation } => Some((AidlObjectKind::Lnb, lnb, generation)),
         }
     }
 
@@ -745,35 +720,11 @@ impl RuntimeObjectTable {
         generation: AidlObjectGeneration,
         step: CleanupStep,
     ) -> Result<Vec<RuntimeObjectEntry>, RuntimeObjectTableError> {
-        self.ensure_root_ready_for_close_finalization(object_id, generation)?;
-        let mut targets = self.descendant_object_keys(object_id, generation);
-        targets.push((object_id, generation));
-        let mut changed = Vec::with_capacity(targets.len());
-        for (target_id, target_generation) in targets {
-            let mut entry = self
-                .entry_checked_any(target_id, target_generation)?
-                .clone();
-            let is_root = target_id == object_id && target_generation == generation;
-            match entry.lifecycle {
-                RuntimeObjectLifecycle::Closing { .. }
-                | RuntimeObjectLifecycle::CleanupPending { .. } => {
-                    entry.lifecycle = RuntimeObjectLifecycle::CleanupPending { step };
-                    changed.push(entry);
-                }
-                RuntimeObjectLifecycle::Closed | RuntimeObjectLifecycle::Quarantined
-                    if !is_root => {}
-                lifecycle => {
-                    return Err(RuntimeObjectTableError::InvalidLifecycle {
-                        object_id: target_id,
-                        lifecycle,
-                    });
-                }
-            }
-        }
-        for entry in &changed {
-            self.entries.insert(entry.object_id, entry.clone());
-        }
-        Ok(changed)
+        self.update_close_cascade_lifecycle(
+            object_id,
+            generation,
+            RuntimeObjectLifecycle::CleanupPending { step },
+        )
     }
 
     pub fn close_cascade_entries(
@@ -809,32 +760,19 @@ impl RuntimeObjectTable {
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
     ) -> Result<Vec<RuntimeObjectEntry>, RuntimeObjectTableError> {
-        self.ensure_root_ready_for_close_finalization(object_id, generation)?;
-        let mut targets = self.descendant_object_keys(object_id, generation);
-        targets.push((object_id, generation));
-        let mut changed = Vec::with_capacity(targets.len());
-        for (target_id, target_generation) in targets {
-            let mut entry = self
-                .entry_checked_any(target_id, target_generation)?
-                .clone();
-            let is_root = target_id == object_id && target_generation == generation;
-            match entry.lifecycle {
-                RuntimeObjectLifecycle::Closing { .. }
-                | RuntimeObjectLifecycle::CleanupPending { .. } => {
-                    entry.lifecycle = RuntimeObjectLifecycle::Closed;
-                    changed.push(entry);
-                }
-                RuntimeObjectLifecycle::Closed | RuntimeObjectLifecycle::Quarantined
-                    if !is_root => {}
-                lifecycle => {
-                    return Err(RuntimeObjectTableError::InvalidLifecycle {
-                        object_id: target_id,
-                        lifecycle,
-                    });
-                }
-            }
-        }
-        for entry in &changed {
+        self.update_close_cascade_lifecycle(object_id, generation, RuntimeObjectLifecycle::Closed)
+    }
+
+    fn update_close_cascade_lifecycle(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        lifecycle: RuntimeObjectLifecycle,
+    ) -> Result<Vec<RuntimeObjectEntry>, RuntimeObjectTableError> {
+        // 全対象を同じclose条件で検証し、失敗時は一件も変更しない。
+        let mut changed = self.close_cascade_entries(object_id, generation)?;
+        for entry in &mut changed {
+            entry.lifecycle = lifecycle;
             self.entries.insert(entry.object_id, entry.clone());
         }
         Ok(changed)
@@ -1415,15 +1353,12 @@ impl RuntimeObjectTable {
         &self,
         kind: AidlObjectKind,
         ledger_id: LedgerId,
-    ) -> Option<RuntimeObjectEntry> {
-        self.entries
-            .values()
-            .find(|entry| {
-                entry.object_kind == kind
-                    && entry.ledger_id == ledger_id
-                    && !matches!(entry.lifecycle, RuntimeObjectLifecycle::Closed)
-            })
-            .cloned()
+    ) -> Option<&RuntimeObjectEntry> {
+        self.entries.values().find(|entry| {
+            entry.object_kind == kind
+                && entry.ledger_id == ledger_id
+                && !matches!(entry.lifecycle, RuntimeObjectLifecycle::Closed)
+        })
     }
 
     pub(crate) fn active_diagnostic_snapshots(&self) -> Vec<RuntimeObjectDiagnosticSnapshot> {
@@ -1434,15 +1369,17 @@ impl RuntimeObjectTable {
             .collect()
     }
 
-    pub fn active_public_runtime_ids(&self, kind: AidlObjectKind) -> Vec<LedgerId> {
+    pub(crate) fn active_public_runtime_ids(
+        &self,
+        kind: AidlObjectKind,
+    ) -> impl Iterator<Item = LedgerId> + '_ {
         self.entries
             .values()
-            .filter(|entry| {
+            .filter(move |entry| {
                 entry.object_kind == kind
                     && !matches!(entry.lifecycle, RuntimeObjectLifecycle::Closed)
             })
             .map(|entry| entry.ledger_id)
-            .collect()
     }
 
     pub fn clear(&mut self) {

@@ -20,7 +20,7 @@ use maleicacid_tuner_hal2_common::{
 
 use super::reader::{FrontendLiveReaderDescriptor, FrontendLiveReaderDescriptorKind};
 use super::thread_result_owner::{ThreadResultOwner, ThreadResultPoll};
-use super::tune_txn::{BackendTuneOps, BackendTuneOutcome, BackendTuneStep, BackendTuneTxn};
+use super::tune_txn::{apply_backend_tune, BackendTuneOps, BackendTuneStep};
 use crate::dvb;
 use crate::dvb::abi::{
     DtvProperties, DtvProperty, DTV_CLEAR, FE_HAS_CARRIER, FE_HAS_LOCK, FE_READ_STATUS,
@@ -445,42 +445,24 @@ impl FrontendBackendSession {
                 step: None,
                 rollback_failure: None,
             })?;
-        let mut txn = BackendTuneTxn::new(plan.frontend_id, plan.generation, plan.request.clone());
-        match txn.apply(&mut executor) {
-            BackendTuneOutcome::Committed { .. } => {
-                executor
-                    .into_session()
-                    .map_err(|error| FrontendBackendSubmitFailure {
-                        generation: plan.generation,
-                        error,
-                        rollback_succeeded: true,
-                        step: None,
-                        rollback_failure: None,
-                    })
+        apply_backend_tune(&mut executor, &plan.request).map_err(|failure| {
+            FrontendBackendSubmitFailure {
+                generation: plan.generation,
+                error: failure.error,
+                rollback_succeeded: failure.rollback_failure.is_none(),
+                step: Some(failure.step),
+                rollback_failure: failure.rollback_failure,
             }
-            BackendTuneOutcome::Failed {
-                step,
-                error,
-                rollback,
-            } => Err(FrontendBackendSubmitFailure {
+        })?;
+        executor
+            .into_session()
+            .map_err(|error| FrontendBackendSubmitFailure {
                 generation: plan.generation,
                 error,
-                rollback_succeeded: rollback.succeeded(),
-                step: Some(step),
-                rollback_failure: rollback.failure().cloned(),
-            }),
-            BackendTuneOutcome::RollbackFailed {
-                step,
-                error,
-                rollback,
-            } => Err(FrontendBackendSubmitFailure {
-                generation: plan.generation,
-                error,
-                rollback_succeeded: false,
-                step: Some(step),
-                rollback_failure: rollback.failure().cloned(),
-            }),
-        }
+                rollback_succeeded: true,
+                step: None,
+                rollback_failure: None,
+            })
     }
 
     pub fn initial_signal_state(&self) -> FrontendSignalState {
@@ -894,96 +876,11 @@ impl FrontendBackendSubmitTicket {
     }
 
     pub fn wait_until(mut self, deadline: Instant) -> Result<FrontendBackendSubmitWait, HalError> {
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match self.ready.recv_timeout(wait) {
-            Ok(FrontendBackendSubmitReady::Submitted) => {
-                if self
-                    .disposition
-                    .send(FrontendBackendSubmitDisposition::Claim)
-                    .is_err()
-                {
-                    // thread終端結果を回収して、backend結果不明として分類する。
-                }
-                let finished = match self.wait_until_cleanup(Some(deadline)) {
-                    Ok(finished) => finished,
-                    Err(_) => return Ok(FrontendBackendSubmitWait::TimedOut(self)),
-                };
-                if !finished {
-                    return Ok(FrontendBackendSubmitWait::TimedOut(self));
-                }
-                let outcome = match self.join_outcome() {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        return Ok(FrontendBackendSubmitWait::Completed(Err(
-                            frontend_backend_submit_thread_failure(self.generation, error),
-                        )))
-                    }
-                };
-                match outcome {
-                    FrontendBackendSubmitThreadOutcome::Claimed(session) => {
-                        Ok(FrontendBackendSubmitWait::Completed(Ok(session)))
-                    }
-                    FrontendBackendSubmitThreadOutcome::Failed(failure) => {
-                        Ok(FrontendBackendSubmitWait::Completed(Err(failure)))
-                    }
-                    FrontendBackendSubmitThreadOutcome::Aborted(stop_result) => {
-                        let error = stop_result.err().unwrap_or_else(|| {
-                            HalError::internal(
-                                HalInternalKind::InvariantViolation,
-                                "取得後にfrontend backend submitを取り消しました",
-                            )
-                        });
-                        Ok(FrontendBackendSubmitWait::Completed(Err(
-                            frontend_backend_submit_thread_failure(self.generation, error),
-                        )))
-                    }
-                }
-            }
-            Ok(FrontendBackendSubmitReady::Failed) => {
-                let finished = match self.wait_until_cleanup(Some(deadline)) {
-                    Ok(finished) => finished,
-                    Err(_) => return Ok(FrontendBackendSubmitWait::TimedOut(self)),
-                };
-                if !finished {
-                    return Ok(FrontendBackendSubmitWait::TimedOut(self));
-                }
-                let outcome = match self.join_outcome() {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        return Ok(FrontendBackendSubmitWait::Completed(Err(
-                            frontend_backend_submit_thread_failure(self.generation, error),
-                        )))
-                    }
-                };
-                match outcome {
-                    FrontendBackendSubmitThreadOutcome::Failed(failure) => {
-                        Ok(FrontendBackendSubmitWait::Completed(Err(failure)))
-                    }
-                    FrontendBackendSubmitThreadOutcome::Claimed(session) => {
-                        let stop_result = session.close();
-                        let error = stop_result.err().unwrap_or_else(|| {
-                            HalError::internal(
-                                HalInternalKind::InvariantViolation,
-                                "frontend backend submitは失敗を報告しましたがsessionを返しました",
-                            )
-                        });
-                        Ok(FrontendBackendSubmitWait::Completed(Err(
-                            frontend_backend_submit_thread_failure(self.generation, error),
-                        )))
-                    }
-                    FrontendBackendSubmitThreadOutcome::Aborted(stop_result) => {
-                        let error = stop_result.err().unwrap_or_else(|| {
-                            HalError::internal(
-                                HalInternalKind::InvariantViolation,
-                                "frontend backend submitの失敗状態が取消しへ変化しました",
-                            )
-                        });
-                        Ok(FrontendBackendSubmitWait::Completed(Err(
-                            frontend_backend_submit_thread_failure(self.generation, error),
-                        )))
-                    }
-                }
-            }
+        let ready = match self
+            .ready
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(ready) => Some(ready),
             Err(RecvTimeoutError::Timeout) => {
                 match self
                     .disposition
@@ -991,53 +888,58 @@ impl FrontendBackendSubmitTicket {
                 {
                     Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {}
                 }
-                Ok(FrontendBackendSubmitWait::TimedOut(self))
+                return Ok(FrontendBackendSubmitWait::TimedOut(self));
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                let finished = match self.wait_until_cleanup(Some(deadline)) {
-                    Ok(finished) => finished,
-                    Err(_) => return Ok(FrontendBackendSubmitWait::TimedOut(self)),
-                };
-                if !finished {
-                    return Ok(FrontendBackendSubmitWait::TimedOut(self));
-                }
-                let outcome = match self.join_outcome() {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        return Ok(FrontendBackendSubmitWait::Completed(Err(
-                            frontend_backend_submit_thread_failure(self.generation, error),
-                        )))
-                    }
-                };
-                match outcome {
-                    FrontendBackendSubmitThreadOutcome::Failed(failure) => {
-                        Ok(FrontendBackendSubmitWait::Completed(Err(failure)))
-                    }
-                    FrontendBackendSubmitThreadOutcome::Claimed(session) => {
-                        let stop_error = session.close().err().unwrap_or_else(|| {
-                            HalError::internal(
-                                HalInternalKind::InvariantViolation,
-                                "成功後にfrontend backend submitの準備状態が切断されました",
-                            )
-                        });
-                        Ok(FrontendBackendSubmitWait::Completed(Err(
-                            frontend_backend_submit_thread_failure(self.generation, stop_error),
-                        )))
-                    }
-                    FrontendBackendSubmitThreadOutcome::Aborted(stop_result) => {
-                        let error = stop_result.err().unwrap_or_else(|| {
-                            HalError::internal(
-                                HalInternalKind::InvariantViolation,
-                                "frontend backend submitの準備状態が切断されました",
-                            )
-                        });
-                        Ok(FrontendBackendSubmitWait::Completed(Err(
-                            frontend_backend_submit_thread_failure(self.generation, error),
-                        )))
-                    }
-                }
-            }
+            Err(RecvTimeoutError::Disconnected) => None,
+        };
+        if matches!(ready, Some(FrontendBackendSubmitReady::Submitted)) {
+            // 送信先消滅時もthread終端結果を回収する。
+            let _ = self
+                .disposition
+                .send(FrontendBackendSubmitDisposition::Claim);
         }
+        // 準備通知の種別によらず、同じ期限内にthreadの終了を確認する。
+        if !matches!(self.wait_until_cleanup(Some(deadline)), Ok(true)) {
+            return Ok(FrontendBackendSubmitWait::TimedOut(self));
+        }
+        let error = match self.join_outcome() {
+            Ok(FrontendBackendSubmitThreadOutcome::Failed(failure)) => {
+                return Ok(FrontendBackendSubmitWait::Completed(Err(failure)));
+            }
+            Ok(FrontendBackendSubmitThreadOutcome::Claimed(session))
+                if matches!(ready, Some(FrontendBackendSubmitReady::Submitted)) =>
+            {
+                return Ok(FrontendBackendSubmitWait::Completed(Ok(session)));
+            }
+            Ok(FrontendBackendSubmitThreadOutcome::Claimed(session)) => {
+                let detail = if ready.is_some() {
+                    "frontend backend submitは失敗を報告しましたがsessionを返しました"
+                } else {
+                    "成功後にfrontend backend submitの準備状態が切断されました"
+                };
+                session.close().err().unwrap_or_else(|| {
+                    HalError::internal(HalInternalKind::InvariantViolation, detail)
+                })
+            }
+            Ok(FrontendBackendSubmitThreadOutcome::Aborted(stop_result)) => {
+                let detail = match ready {
+                    Some(FrontendBackendSubmitReady::Submitted) => {
+                        "取得後にfrontend backend submitを取り消しました"
+                    }
+                    Some(FrontendBackendSubmitReady::Failed) => {
+                        "frontend backend submitの失敗状態が取消しへ変化しました"
+                    }
+                    None => "frontend backend submitの準備状態が切断されました",
+                };
+                stop_result.err().unwrap_or_else(|| {
+                    HalError::internal(HalInternalKind::InvariantViolation, detail)
+                })
+            }
+            Err(error) => error,
+        };
+        Ok(FrontendBackendSubmitWait::Completed(Err(
+            frontend_backend_submit_thread_failure(self.generation, error),
+        )))
     }
 
     pub(crate) fn wait_until_cleanup(&self, deadline: Option<Instant>) -> Result<bool, HalError> {
@@ -2626,27 +2528,18 @@ mod tests {
             (FrontendBackendKind::LinuxDvb, BackendTuneStep::ApplyChannel),
         ] {
             let mut executor = fresh_tune_executor(backend);
-            let mut txn =
-                BackendTuneTxn::new(FrontendRuntimeId(10), 1, executor.plan.request.clone());
+            let request = executor.plan.request.clone();
             // /dev/nullは機器要求をENOTTYで拒否する。不要なSTOPがあれば巻戻しも失敗する。
-            match txn.apply(&mut executor) {
-                BackendTuneOutcome::Failed {
-                    step,
-                    error,
-                    rollback,
-                } => {
-                    assert_eq!(step, expected_step);
-                    assert!(matches!(
-                        error,
-                        HalError::IoctlFailed {
-                            errno: ERRNO_ENOTTY,
-                            ..
-                        }
-                    ));
-                    assert!(rollback.succeeded());
+            let failure = apply_backend_tune(&mut executor, &request).unwrap_err();
+            assert_eq!(failure.step, expected_step);
+            assert!(matches!(
+                failure.error,
+                HalError::IoctlFailed {
+                    errno: ERRNO_ENOTTY,
+                    ..
                 }
-                other => panic!("想定外の結果です: {other:?}"),
-            }
+            ));
+            assert!(failure.rollback_failure.is_none());
             assert_eq!(executor.streaming_state, BackendStreamingState::NotStarted);
         }
     }
@@ -3315,7 +3208,7 @@ mod tests {
     }
 
     #[test]
-    fn backend_tune_txn_uses_plan_generation() {
+    fn backend_tune_failure_preserves_plan_generation() {
         let request = FrontendTuneRequest {
             system: FrontendSystem::IsdbT,
             frequency: 473_142_857,
@@ -3332,11 +3225,26 @@ mod tests {
             FrontendRuntimeId(10),
             77,
             FrontendBackendKind::LinuxDvb,
-            FrontendDevicePath::new("/dev/dvb/adapter0/frontend0"),
-            request.clone(),
-        );
-        let txn = BackendTuneTxn::new(plan.frontend_id, plan.generation, request);
-        assert_eq!(txn.generation(), plan.generation);
+            FrontendDevicePath::new("/dev/null"),
+            request,
+        )
+        .with_frontend_control_fd(FrontendControlFd::new(
+            FrontendBackendKind::LinuxDvb,
+            FrontendDevicePath::new("/dev/null"),
+        ));
+        let failure =
+            FrontendBackendSession::open_and_submit_with_previous_report(&plan, None).unwrap_err();
+        assert_eq!(failure.generation, 77);
+        assert!(failure.rollback_succeeded);
+        assert_eq!(failure.step, Some(BackendTuneStep::ApplyChannel));
+        assert!(matches!(
+            failure.error,
+            HalError::IoctlFailed {
+                errno: ERRNO_ENOTTY,
+                ..
+            }
+        ));
+        assert!(failure.rollback_failure.is_none());
     }
 
     #[test]

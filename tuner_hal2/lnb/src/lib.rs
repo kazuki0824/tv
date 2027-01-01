@@ -25,12 +25,8 @@ pub enum LnbFailureKind {
 pub enum LnbFailureStep {
     ValidateState,
     MarkClosing,
-    BuildSafeState,
     AdvanceGeneration,
     ApplyBackend,
-    CommitRegistry,
-    ClearRuntimeCallbackState,
-    CommitClosed,
     DropLeakRecord,
 }
 
