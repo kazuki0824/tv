@@ -289,7 +289,7 @@ mod tests {
         };
         let boundary = HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, "境界失敗");
         for id in [17, 23] {
-            let error = super::demux_runtime_error_to_hal(DemuxRuntimeError::queue_runtime_error(
+            let error = super::demux_runtime_error_to_hal(&DemuxRuntimeError::queue_runtime_error(
                 id,
                 QueueRuntimeError {
                     kind: QueueRuntimeErrorKind::ReadAvailabilityFailed,

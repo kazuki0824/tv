@@ -13194,7 +13194,8 @@ mod scan_contract_tests {
                             .unwrap()
                             .quarantine_runtime_from_typed_request(
                                 DemuxRuntimeQuarantineRequest::new(),
-                            );
+                            )
+                            .unwrap();
                         let failed_runtime = service.registry().demux_runtime(failed).unwrap();
                         assert_eq!(
                             failed_runtime.old_stream_outputs_fenced(),

@@ -673,7 +673,7 @@ fn old_output_fence_keeps_fmq_read_availability_failure_and_target() {
                 queue.write_checked(&[0; TS_PACKET_SIZE]).unwrap();
             }
             assert_eq!(demux.old_stream_outputs_fenced(), Ok(false));
-            demux.quarantine();
+            demux.quarantine().unwrap();
             assert_eq!(demux.old_stream_outputs_fenced(), Ok(!bytes));
             let queue = if kind.is_none() {
                 &demux.filter_queue_runtimes[&id]
@@ -688,6 +688,7 @@ fn old_output_fence_keeps_fmq_read_availability_failure_and_target() {
                 Err(DemuxRuntimeError {
                     kind: DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(error),
                     id: Some(id),
+                    isolation_failure: None,
                 })
             );
         }
