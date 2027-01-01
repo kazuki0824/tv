@@ -871,6 +871,9 @@ mod tests {
 
     #[test]
     fn public_stream_id_query_borrows_current_list_and_preserves_response_order() {
+        use crate::frontend_ops::{
+            FrontendOperationEvent, FrontendOperationEventAcceptance, FrontendTuneScanTxn,
+        };
         use maleicacid_tuner_hal2_common::{
             FrontendIsdbtPartialReceptionRequirement, FrontendRuntimeId, FrontendTuneRequest,
         };
@@ -901,16 +904,30 @@ mod tests {
                 isdbt_layer_settings: Vec::new(),
                 partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
             };
-            let generation = if scan {
-                crate::tests::commit_single_candidate_auto_scan_for_test(
-                    &mut service,
-                    id.0,
-                    &request,
-                )
-            } else {
-                crate::tests::commit_tune_for_test(&mut service, id.0, request)
+            let start = |service: &mut TunerServiceRuntime| {
+                if scan {
+                    crate::tests::commit_single_candidate_auto_scan_for_test(
+                        service, id.0, &request,
+                    )
+                } else {
+                    crate::tests::commit_tune_for_test(service, id.0, request.clone())
+                }
             };
+            let old_generation = start(&mut service);
+            service
+                .frontend_txn()
+                .record_frontend_signal_state(id, old_generation, FrontendSignalState::Locked)
+                .unwrap();
             let runtime = Arc::new(Mutex::new(service));
+            let accept_stream_ids = |operation_generation, stream_ids| {
+                FrontendTuneScanTxn::accept_operation_event(
+                    &runtime,
+                    id,
+                    operation_generation,
+                    FrontendOperationEvent::StreamIdList { stream_ids },
+                )
+                .unwrap()
+            };
             let query = |request| {
                 ObjectMethodUseCase::execute_query_after_live(
                     &runtime,
@@ -927,6 +944,22 @@ mod tests {
                     status_types: vec![StreamIdList],
                 })
             };
+            assert_eq!(
+                accept_stream_ids(old_generation, vec![0x4444]),
+                FrontendOperationEventAcceptance::Accepted
+            );
+            assert!(matches!(
+                status(vec![StreamIdList]).unwrap(),
+                ObjectQueryResponse::FrontendStatus(v)
+                    if v == vec![ObjectFrontendStatusValue::StreamIdList(vec![0x4444])]
+            ));
+            assert!(matches!(
+                readiness().unwrap(),
+                ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![Stable]
+            ));
+            let generation = start(&mut runtime.lock().unwrap());
+            assert!(generation > old_generation);
+
             for (signal, ids, expected_readiness) in [
                 (FrontendSignalState::NoSignal, None, Unstable),
                 (FrontendSignalState::SignalDetected, None, Unstable),
@@ -950,15 +983,20 @@ mod tests {
                 (FrontendSignalState::Locked, None, Unstable),
                 (FrontendSignalState::Locked, Some(vec![0x4030]), Stable),
             ] {
+                runtime
+                    .lock()
+                    .unwrap()
+                    .frontend_txn()
+                    .record_frontend_signal_state(id, generation, signal)
+                    .unwrap();
+                if let Some(ids) = &ids {
+                    assert_eq!(
+                        accept_stream_ids(generation, ids.clone()),
+                        FrontendOperationEventAcceptance::Accepted
+                    );
+                }
                 {
-                    let mut guard = runtime.lock().unwrap();
-                    let mut txn = guard.frontend_txn();
-                    txn.record_frontend_signal_state(id, generation, signal)
-                        .unwrap();
-                    if let Some(ids) = &ids {
-                        txn.record_frontend_stream_id_list(id, generation, ids.clone())
-                            .unwrap();
-                    }
+                    let guard = runtime.lock().unwrap();
                     let read = guard.query();
                     let (_, borrowed, pending) = read
                         .frontend_status_query_for_aidl_object(
@@ -975,22 +1013,34 @@ mod tests {
                         ));
                     }
                 }
+                // 新世代がロック済みでも、旧世代の通知を受付けてはならない。
+                // 未確定の一覧と確定済み一覧の両方で、通知直後の公開値を調べる。
+                let stale_acceptance = (signal == FrontendSignalState::Locked)
+                    .then(|| accept_stream_ids(old_generation, vec![0x4444]));
                 assert!(
                     matches!(status(Vec::new()).unwrap(), ObjectQueryResponse::FrontendStatus(v) if v.is_empty())
                 );
                 assert!(
                     matches!(status(vec![DemodLock]).unwrap(), ObjectQueryResponse::FrontendStatus(v) if v == vec![ObjectFrontendStatusValue::DemodLocked(signal == FrontendSignalState::Locked)])
                 );
-                assert!(
-                    matches!(readiness().unwrap(), ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![expected_readiness])
-                );
+                let status_readiness = readiness().unwrap();
                 let response = status(vec![StreamIdList, DemodLock, StreamIdList]);
                 if let Some(ids) = ids {
                     assert!(
                         matches!(response.unwrap(), ObjectQueryResponse::FrontendStatus(v) if v == vec![ObjectFrontendStatusValue::StreamIdList(ids.clone()), ObjectFrontendStatusValue::DemodLocked(true), ObjectFrontendStatusValue::StreamIdList(ids)])
                     );
                 } else {
-                    assert!(matches!(response, Err(HalError::Unsupported(_))));
+                    assert!(
+                        matches!(response, Err(HalError::Unsupported(_))),
+                        "scan={scan}: 未確定の一覧を返した: {response:?}"
+                    );
+                }
+                assert!(matches!(
+                    status_readiness,
+                    ObjectQueryResponse::FrontendStatusReadiness(v) if v == vec![expected_readiness]
+                ));
+                if let Some(acceptance) = stale_acceptance {
+                    assert_eq!(acceptance, FrontendOperationEventAcceptance::DiscardedStale);
                 }
             }
         }
