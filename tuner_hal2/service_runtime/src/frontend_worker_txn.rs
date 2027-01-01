@@ -2692,7 +2692,7 @@ thread_local! {
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
 
-    static SCAN_BEFORE_REPLACEMENT_WAIT: std::cell::RefCell<
+    static FRONTEND_BEFORE_REAPER_WAIT: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
 
@@ -2724,6 +2724,16 @@ thread_local! {
     static START_FAILURE_CLEANUP_TEST_BARRIER: std::cell::RefCell<
         Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>
     > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn wait_before_frontend_reaper_for_test() {
+    if let Some((ready, proceed)) =
+        FRONTEND_BEFORE_REAPER_WAIT.with(|barrier| barrier.borrow_mut().take())
+    {
+        ready.send(()).unwrap();
+        proceed.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -5882,14 +5892,7 @@ fn finish_prepared_frontend_replacement(
         Ok(outcomes) => (outcomes, reservation),
         Err(tickets) => {
             #[cfg(test)]
-            if kind == FrontendWorkerKind::Scan {
-                if let Some((ready, proceed)) =
-                    SCAN_BEFORE_REPLACEMENT_WAIT.with(|barrier| barrier.borrow_mut().take())
-                {
-                    ready.send(()).unwrap();
-                    proceed.recv_timeout(Duration::from_secs(2)).unwrap();
-                }
-            }
+            wait_before_frontend_reaper_for_test();
             let resource = match kind {
                 FrontendWorkerKind::Tune => "frontend tune replacement worker stop",
                 FrontendWorkerKind::Scan => "frontend scan replacement worker stop",
@@ -7059,6 +7062,8 @@ fn stop_frontend_object_without_join(
             )
         }
         Err(tickets) => {
+            #[cfg(test)]
+            wait_before_frontend_reaper_for_test();
             let completion_sink = cleanup_diagnostic_sink.clone();
             let deadline_diagnostic_sink = cleanup_diagnostic_sink;
             let job = FrontendWorkerReaperJob {
@@ -12268,10 +12273,26 @@ mod scan_contract_tests {
                         let runtime = Arc::new(Mutex::new(service));
                         let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
                         let (done_tx, done_rx) = mpsc::channel();
-                        let begin = replacement.map(|replacement| {
+                        let (ready_tx, ready_rx) = mpsc::channel();
+                        let (proceed_tx, proceed_rx) = mpsc::channel();
+                        let stop_kind = replacement.unwrap_or(old_kind);
+                        let operation = {
                             let runtime = runtime.clone();
                             request.frequency = 1_087_840_000;
                             std::thread::spawn(move || {
+                                FRONTEND_BEFORE_REAPER_WAIT.with(|barrier| {
+                                    *barrier.borrow_mut() = Some((ready_tx, proceed_rx));
+                                });
+                                let Some(replacement) = replacement else {
+                                    stop_operation_for_test(
+                                        &runtime,
+                                        object_id,
+                                        object_generation,
+                                        stop_kind,
+                                    )
+                                    .unwrap();
+                                    return;
+                                };
                                 let result = match replacement {
                                     FrontendWorkerKind::Tune => begin_frontend_tune(
                                         &runtime,
@@ -12290,25 +12311,19 @@ mod scan_contract_tests {
                                 };
                                 done_tx.send(result).unwrap();
                             })
-                        });
+                        };
+                        // 予約・世代遮断後、期限の計測開始前に再結合を完了する。
+                        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                         if let Some(replacement) = replacement {
-                            let deadline = Instant::now() + Duration::from_secs(2);
-                            loop {
-                                let _guard = runtime.lock().unwrap();
-                                if reaper.pending_state(frontend_id, replacement).unwrap()
-                                    == FrontendWorkerReaperPendingState::Replacement(
-                                        replacement,
-                                        old_generation + 1,
-                                    )
-                                {
-                                    break;
-                                }
-                                assert!(Instant::now() < deadline);
-                                std::thread::yield_now();
-                            }
+                            assert_eq!(
+                                reaper.pending_state(frontend_id, replacement).unwrap(),
+                                FrontendWorkerReaperPendingState::Replacement(
+                                    replacement,
+                                    old_generation + 1,
+                                )
+                            );
                         }
-                        let stop_kind = replacement.unwrap_or(old_kind);
-                        if stop_before_deadline {
+                        if replacement.is_some() && stop_before_deadline {
                             stop_operation_for_test(
                                 &runtime,
                                 object_id,
@@ -12346,20 +12361,12 @@ mod scan_contract_tests {
                                     .unwrap();
                             }
                         }
+                        proceed_tx.send(()).unwrap();
                         if replacement.is_some() {
                             assert!(done_rx
                                 .recv_timeout(Duration::from_secs(2))
                                 .unwrap()
                                 .is_err());
-                        }
-                        if !stop_before_deadline {
-                            stop_operation_for_test(
-                                &runtime,
-                                object_id,
-                                object_generation,
-                                stop_kind,
-                            )
-                            .unwrap();
                         }
                         // callerのtimeoutとは別に、監督側の期限処理を確認してから物理workerを解放する。
                         let deadline = Instant::now() + Duration::from_secs(2);
@@ -12378,10 +12385,17 @@ mod scan_contract_tests {
                             drop(guard);
                             std::thread::yield_now();
                         }
-                        release_tx.send(()).unwrap();
-                        if let Some(begin) = begin {
-                            begin.join().unwrap();
+                        if !stop_before_deadline {
+                            stop_operation_for_test(
+                                &runtime,
+                                object_id,
+                                object_generation,
+                                stop_kind,
+                            )
+                            .unwrap();
                         }
+                        release_tx.send(()).unwrap();
+                        operation.join().unwrap();
                         reaper
                             .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
                             .unwrap();
@@ -14715,7 +14729,7 @@ mod scan_contract_tests {
                     let continuation = std::thread::spawn(move || {
                         if timeout {
                             // 置換予約とfence確定後、deadline開始前に競合要求を進める。
-                            SCAN_BEFORE_REPLACEMENT_WAIT.with(|barrier| {
+                            FRONTEND_BEFORE_REAPER_WAIT.with(|barrier| {
                                 *barrier.borrow_mut() = Some((wait_ready_tx, wait_go_rx));
                             });
                         }
