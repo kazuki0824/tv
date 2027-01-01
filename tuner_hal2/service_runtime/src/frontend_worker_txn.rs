@@ -10109,54 +10109,72 @@ mod scan_contract_tests {
             .is_some());
     }
 
+    struct NoopSink;
+    impl maleicacid_tuner_hal2_device::FrontendLivePacketSink for NoopSink {
+        fn deliver_ts_packet(
+            &mut self,
+            _packet: &[u8; maleicacid_tuner_hal2_common::TS_PACKET_SIZE],
+        ) -> Result<(), HalError> {
+            Ok(())
+        }
+    }
+
+    fn px4_terrestrial_demux_test_runtime(
+        frontend_id: i32,
+        path: &str,
+        exclusive_group_id: i32,
+    ) -> (SharedRuntime, i32) {
+        let mut service = TunerServiceRuntime::new();
+        assert_eq!(
+            service.boot_from_probe_results([FrontendProbeOutcome::Available {
+                id: FrontendRuntimeId(frontend_id),
+                backend: FrontendBackendKind::Px4CharDevice,
+                system: FrontendSystem::IsdbT,
+                path: path.into(),
+                lnb_physical_key: None,
+                lnb_profile: None,
+                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
+                capability: FrontendCapabilitySnapshot {
+                    scalar: FrontendScalarCapability {
+                        min_frequency_hz: 110_642_857,
+                        max_frequency_hz: 767_642_857,
+                        min_symbol_rate: 0,
+                        max_symbol_rate: 0,
+                        acquire_range_hz: 0,
+                    },
+                    exclusive_group_id,
+                    isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
+                        is_segment_auto: true,
+                        is_full_segment: true,
+                    }),
+                },
+            }]),
+            ServiceBootOutcome::Ready,
+        );
+        let demux = open_frontend_worker_demux_for_test(&mut service);
+        (Arc::new(Mutex::new(service)), demux.id.0)
+    }
+
+    fn bound_px4_terrestrial_demux_test_runtime(
+        frontend_id: i32,
+        path: &str,
+        exclusive_group_id: i32,
+    ) -> (SharedRuntime, i32) {
+        let (runtime, demux_id) =
+            px4_terrestrial_demux_test_runtime(frontend_id, path, exclusive_group_id);
+        runtime
+            .lock()
+            .unwrap()
+            .set_demux_frontend_data_source(demux_id, frontend_id)
+            .unwrap();
+        (runtime, demux_id)
+    }
+
     #[test]
     fn started_phase_holds_relation_guard_until_activate_finishes() {
-        struct NoopSink;
-        impl maleicacid_tuner_hal2_device::FrontendLivePacketSink for NoopSink {
-            fn deliver_ts_packet(
-                &mut self,
-                _packet: &[u8; maleicacid_tuner_hal2_common::TS_PACKET_SIZE],
-            ) -> Result<(), HalError> {
-                Ok(())
-            }
-        }
-
         let frontend_id = 1_000_000;
-        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        let demux_id = {
-            let mut service = runtime.lock().unwrap();
-            assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::Px4CharDevice,
-                    system: FrontendSystem::IsdbT,
-                    path: "/dev/px4video0".into(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 110_642_857,
-                            max_frequency_hz: 767_642_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x1000_0000,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
-                ServiceBootOutcome::Ready,
-            );
-            let demux = open_frontend_worker_demux_for_test(&mut service);
-            service
-                .set_demux_frontend_data_source(demux.id.0, frontend_id)
-                .unwrap();
-            demux.id.0
-        };
+        let (runtime, demux_id) =
+            bound_px4_terrestrial_demux_test_runtime(frontend_id, "/dev/px4video0", 0x1000_0000);
 
         let descriptor = FrontendLiveReaderDescriptor::dvb_dvr_device(
             frontend_id,
@@ -10266,52 +10284,9 @@ mod scan_contract_tests {
 
     #[test]
     fn cancel_after_start_allows_relation_change_while_prepared_cleanup_finishes() {
-        struct NoopSink;
-        impl maleicacid_tuner_hal2_device::FrontendLivePacketSink for NoopSink {
-            fn deliver_ts_packet(
-                &mut self,
-                _packet: &[u8; maleicacid_tuner_hal2_common::TS_PACKET_SIZE],
-            ) -> Result<(), HalError> {
-                Ok(())
-            }
-        }
-
         let frontend_id = 1_000_001;
-        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        let demux_id = {
-            let mut service = runtime.lock().unwrap();
-            assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::Px4CharDevice,
-                    system: FrontendSystem::IsdbT,
-                    path: "/dev/px4video1".into(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 110_642_857,
-                            max_frequency_hz: 767_642_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x1000_0001,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
-                ServiceBootOutcome::Ready,
-            );
-            let demux = open_frontend_worker_demux_for_test(&mut service);
-            service
-                .set_demux_frontend_data_source(demux.id.0, frontend_id)
-                .unwrap();
-            demux.id.0
-        };
+        let (runtime, demux_id) =
+            bound_px4_terrestrial_demux_test_runtime(frontend_id, "/dev/px4video1", 0x1000_0001);
 
         let descriptor = FrontendLiveReaderDescriptor::dvb_dvr_device(
             frontend_id,
@@ -10388,52 +10363,9 @@ mod scan_contract_tests {
 
     #[test]
     fn start_failure_allows_relation_change_while_prepared_cleanup_finishes() {
-        struct NoopSink;
-        impl maleicacid_tuner_hal2_device::FrontendLivePacketSink for NoopSink {
-            fn deliver_ts_packet(
-                &mut self,
-                _packet: &[u8; maleicacid_tuner_hal2_common::TS_PACKET_SIZE],
-            ) -> Result<(), HalError> {
-                Ok(())
-            }
-        }
-
         let frontend_id = 1_000_002;
-        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        let demux_id = {
-            let mut service = runtime.lock().unwrap();
-            assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::Px4CharDevice,
-                    system: FrontendSystem::IsdbT,
-                    path: "/dev/px4video2".into(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 110_642_857,
-                            max_frequency_hz: 767_642_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x1000_0002,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
-                ServiceBootOutcome::Ready,
-            );
-            let demux = open_frontend_worker_demux_for_test(&mut service);
-            service
-                .set_demux_frontend_data_source(demux.id.0, frontend_id)
-                .unwrap();
-            demux.id.0
-        };
+        let (runtime, demux_id) =
+            bound_px4_terrestrial_demux_test_runtime(frontend_id, "/dev/px4video2", 0x1000_0002);
 
         let descriptor = FrontendLiveReaderDescriptor::dvb_dvr_device(
             frontend_id,
@@ -10524,38 +10456,8 @@ mod scan_contract_tests {
     #[test]
     fn repeated_terrestrial_retune_fences_old_demux_generation_and_rebinds_after_loss() {
         let frontend_id = 1_000_100;
-        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        let demux_id = {
-            let mut service = runtime.lock().unwrap();
-            assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::Px4CharDevice,
-                    system: FrontendSystem::IsdbT,
-                    path: "/dev/px4video100".into(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 110_642_857,
-                            max_frequency_hz: 767_642_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x1000_0100,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
-                ServiceBootOutcome::Ready,
-            );
-            let demux = open_frontend_worker_demux_for_test(&mut service);
-            demux.id.0
-        };
+        let (runtime, demux_id) =
+            px4_terrestrial_demux_test_runtime(frontend_id, "/dev/px4video100", 0x1000_0100);
         assert!(runtime
             .lock()
             .unwrap()
@@ -10689,41 +10591,8 @@ mod scan_contract_tests {
     #[test]
     fn frontend_demux_start_guard_does_not_reject_relation_change() {
         let frontend_id = 1_000_000;
-        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        let demux_id = {
-            let mut service = runtime.lock().unwrap();
-            assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::Px4CharDevice,
-                    system: FrontendSystem::IsdbT,
-                    path: "/dev/px4video0".into(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 110_642_857,
-                            max_frequency_hz: 767_642_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x1000_0000,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
-                ServiceBootOutcome::Ready,
-            );
-            let demux = open_frontend_worker_demux_for_test(&mut service);
-            service
-                .set_demux_frontend_data_source(demux.id.0, frontend_id)
-                .unwrap();
-            demux.id.0
-        };
+        let (runtime, demux_id) =
+            bound_px4_terrestrial_demux_test_runtime(frontend_id, "/dev/px4video0", 0x1000_0000);
 
         let start_guard = runtime
             .lock()
