@@ -216,6 +216,39 @@ mod frontend_diagnostic_tests {
     };
 
     #[test]
+    fn saturated_cleanup_record_failure_preserves_typed_error() {
+        for kind in [
+            RuntimeLockKind::FrontendWorkerCleanupDiagnostics,
+            RuntimeLockKind::ObjectCleanupDiagnostics,
+        ] {
+            let sink = SharedCleanupDiagnostics::new(1, kind);
+            sink.poison_for_test();
+            sink.record_failure_count
+                .store(u64::MAX - 1, Ordering::Relaxed);
+            for count in [1, 2] {
+                assert!(matches!(
+                    sink.record(0),
+                    Err(HalError::CleanupDiagnosticLockPoisoned {
+                        poison: LockPoisonDiagnostic {
+                            lock, poison_count, counter_saturated: false,
+                        },
+                        record_failure_count: u64::MAX,
+                    }) if lock == kind && poison_count == count
+                ));
+            }
+            for result in [sink.snapshot().map(|_| ()), sink.clear()] {
+                assert!(matches!(
+                    result,
+                    Err(HalError::CleanupDiagnosticLockPoisoned {
+                        record_failure_count: u64::MAX,
+                        ..
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn worker_terminal_sink_poison_counts_actual_failure_without_breaking_cleanup() {
         let service = crate::TunerServiceRuntime::new();
         let sink = service.frontend_worker_cleanup_diagnostic_sink();

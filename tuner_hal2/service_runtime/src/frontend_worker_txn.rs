@@ -1640,7 +1640,24 @@ pub(crate) fn record_frontend_worker_terminal_failure(
 
 #[cfg(any(target_os = "android", test))]
 fn frontend_cleanup_diagnostic_is_error(record: &FrontendWorkerCleanupDiagnosticRecord) -> bool {
-    record.kind() != FrontendWorkerCleanupDiagnosticKind::WorkerReaperCompletion
+    let intrinsically_failed = match record.kind() {
+        FrontendWorkerCleanupDiagnosticKind::StopTuneObject
+        | FrontendWorkerCleanupDiagnosticKind::StopScanObject
+        | FrontendWorkerCleanupDiagnosticKind::FrontendClose
+        | FrontendWorkerCleanupDiagnosticKind::FrontendCloseOwnerLoss
+        | FrontendWorkerCleanupDiagnosticKind::WorkerReaperCompletion => false,
+        FrontendWorkerCleanupDiagnosticKind::WorkerTerminal
+        | FrontendWorkerCleanupDiagnosticKind::TuneReplacementStop
+        | FrontendWorkerCleanupDiagnosticKind::ScanReplacementStop
+        | FrontendWorkerCleanupDiagnosticKind::TuneStartRollback
+        | FrontendWorkerCleanupDiagnosticKind::TuneWorkerStartRollback
+        | FrontendWorkerCleanupDiagnosticKind::ScanStartRollback
+        | FrontendWorkerCleanupDiagnosticKind::ScanWorkerStartRollback
+        | FrontendWorkerCleanupDiagnosticKind::ScanSubmitFailureRecord
+        | FrontendWorkerCleanupDiagnosticKind::WorkerReaperDeadline
+        | FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease => true,
+    };
+    intrinsically_failed
         || record.public_error().is_some()
         || record.report().first_error().is_some()
 }
@@ -5100,20 +5117,16 @@ fn record_frontend_reaper_completion(
         new_generation,
         result.clone(),
     ));
-    let primary = result.err();
     record_frontend_cleanup_diagnostic_preserving_result(
         &sink,
         FrontendWorkerCleanupDiagnosticRecord::new(
             FrontendWorkerCleanupDiagnosticKind::WorkerReaperCompletion,
             target,
             report,
-            primary.clone(),
+            result.clone().err(),
         ),
     );
-    match primary {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    result
 }
 
 fn record_aborted_frontend_replacement_after_reap(
@@ -7224,7 +7237,7 @@ pub(crate) fn cleanup_frontend_object_after_close_begin(
         frontend_id,
     );
     let closed_lnb_ids = append_owner_loss_lnb_report(&mut report, target, lnb_outcomes);
-    let cleanup_result = report.clone().into_result();
+    let cleanup_result = report.first_error().map_or(Ok(()), Err);
     let public_error = cleanup_result.clone().err();
     let record = FrontendWorkerCleanupDiagnosticRecord::new(
         FrontendWorkerCleanupDiagnosticKind::FrontendCloseOwnerLoss,
@@ -9443,38 +9456,54 @@ mod scan_contract_tests {
     }
 
     #[test]
-    fn successful_worker_reaper_completion_is_not_error_severity() {
+    fn frontend_cleanup_severity_tracks_operation_and_actual_failure() {
+        use FrontendWorkerCleanupDiagnosticKind::*;
         let target = FrontendWorkerCleanupTarget::frontend(FrontendRuntimeId(7));
-        let mut success_report = FrontendWorkerCleanupExecutionReport::new();
-        success_report.push(FrontendWorkerCleanupStepOutcome::stop_worker(
-            target,
-            FrontendWorkerKind::Tune,
-            Some(3),
-            Ok(()),
-        ));
-        let success = FrontendWorkerCleanupDiagnosticRecord::new(
-            FrontendWorkerCleanupDiagnosticKind::WorkerReaperCompletion,
-            target,
-            success_report,
-            None,
-        );
-        assert!(!frontend_cleanup_diagnostic_is_error(&success));
-
         let failure = HalError::Unsupported("強制したcleanup失敗");
-        let mut failed_report = FrontendWorkerCleanupExecutionReport::new();
-        failed_report.push(FrontendWorkerCleanupStepOutcome::stop_worker(
-            target,
-            FrontendWorkerKind::Tune,
-            Some(3),
-            Err(failure.clone()),
-        ));
-        let failed = FrontendWorkerCleanupDiagnosticRecord::new(
-            FrontendWorkerCleanupDiagnosticKind::WorkerReaperCompletion,
-            target,
-            failed_report,
-            Some(failure),
-        );
-        assert!(frontend_cleanup_diagnostic_is_error(&failed));
+        for (kind, intrinsic_failure) in [
+            (StopTuneObject, false),
+            (StopScanObject, false),
+            (FrontendClose, false),
+            (FrontendCloseOwnerLoss, false),
+            (WorkerReaperCompletion, false),
+            (WorkerTerminal, true),
+            (TuneReplacementStop, true),
+            (ScanReplacementStop, true),
+            (TuneStartRollback, true),
+            (TuneWorkerStartRollback, true),
+            (ScanStartRollback, true),
+            (ScanWorkerStartRollback, true),
+            (ScanSubmitFailureRecord, true),
+            (WorkerReaperDeadline, true),
+            (DeferredFixedPowerRelease, true),
+        ] {
+            for step_failed in [false, true] {
+                for public_failed in [false, true] {
+                    let mut report = FrontendWorkerCleanupExecutionReport::new();
+                    report.push(FrontendWorkerCleanupStepOutcome::stop_worker(
+                        target,
+                        FrontendWorkerKind::Tune,
+                        Some(3),
+                        if step_failed {
+                            Err(failure.clone())
+                        } else {
+                            Ok(())
+                        },
+                    ));
+                    let record = FrontendWorkerCleanupDiagnosticRecord::new(
+                        kind,
+                        target,
+                        report,
+                        public_failed.then(|| failure.clone()),
+                    );
+                    assert_eq!(
+                        frontend_cleanup_diagnostic_is_error(&record),
+                        intrinsic_failure || step_failed || public_failed,
+                        "{kind:?}, {step_failed}, {public_failed}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

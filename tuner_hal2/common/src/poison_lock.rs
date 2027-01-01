@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, TryLockError};
 
@@ -89,7 +90,9 @@ impl<T> PoisonTrackedMutex<T> {
             .unwrap_or_else(|count| count);
         let poison_count = previous.saturating_add(1);
         if poison_count == u64::MAX && !self.saturation_reported.swap(true, Ordering::Relaxed) {
-            eprintln!(
+            // 計数値・型付き失敗をログ出力先の障害で変更しない。
+            let _diagnostic_result = writeln!(
+                std::io::stderr(),
                 "diagnostic_counter_saturated counter=poison_count owner={:?}",
                 self.kind
             );

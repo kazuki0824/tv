@@ -1,4 +1,5 @@
 use maleicacid_tuner_hal2_common::{PoisonTrackedMutex, RuntimeLockKind};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -215,7 +216,10 @@ pub(crate) fn saturating_increment_atomic_u64(counter: &AtomicU64, owner: &'stat
         Some(value.saturating_add(1))
     });
     if matches!(previous, Ok(value) if value >= u64::MAX - 1) {
-        eprintln!("diagnostic_counter_saturated counter=record_failure_count owner={owner} instance={counter:p}");
+        let _diagnostic_result = writeln!(
+            std::io::stderr(),
+            "diagnostic_counter_saturated counter=record_failure_count owner={owner} instance={counter:p}"
+        );
     }
 }
 
@@ -253,7 +257,8 @@ impl<T> BoundedDiagnosticStore<T> {
 
     fn increment_dropped_count(&mut self) {
         if self.dropped_count >= u64::MAX - 1 {
-            eprintln!(
+            let _diagnostic_result = writeln!(
+                std::io::stderr(),
                 "diagnostic_counter_saturated counter=dropped_count owner={} instance={:p}",
                 std::any::type_name::<Self>(),
                 self,
