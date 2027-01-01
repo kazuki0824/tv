@@ -1196,14 +1196,14 @@ impl FrontendTuneScanTxn {
             .request
             .clone()
             .normalized_for_non_blind_operation();
-        let validated = guard.validate_frontend_begin_request_for_id(
-            entry.id.0,
+        guard.validate_frontend_begin_request_for_entry(
+            &entry,
             &normalized,
             &converted.requested_settings,
             scan_mode,
         )?;
         if let Some(scan_mode) = scan_mode {
-            guard.scan_candidates_for_frontend_entry(&validated, &normalized, scan_mode)?;
+            guard.scan_candidates_for_frontend_entry(&entry, &normalized, scan_mode)?;
         }
         Ok(())
     }

@@ -598,19 +598,16 @@ impl<'a> RuntimeQuery<'a> {
         generation: AidlObjectGeneration,
     ) -> Result<ObjectFrontendStatusSnapshot, HalError> {
         let entry = self.frontend_entry_for_aidl_object(object_id, generation)?;
-        let runtime = self
-            .registry
-            .frontend_runtime(FrontendRuntimeId(entry.id.0))
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
+        let runtime = self.registry.frontend_runtime(entry.id).ok_or_else(|| {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend runtime is missing for advertised frontend",
+            )
+        })?;
         let snapshot = runtime.snapshot();
         let lnb_voltage = self
             .registry
-            .lnb_for_frontend(FrontendRuntimeId(entry.id.0))
+            .lnb_for_frontend(entry.id)
             .and_then(|lnb| self.registry.lnb_committed_rail_voltage(lnb.id));
         Ok(ObjectFrontendStatusSnapshot {
             backend: entry.backend,
@@ -641,11 +638,9 @@ impl<'a> RuntimeQuery<'a> {
 
     pub(crate) fn lnb_for_frontend_id(
         &self,
-        frontend_id: i32,
+        frontend_id: FrontendRuntimeId,
     ) -> Option<crate::registry::LnbRegistryEntry> {
-        self.registry
-            .lnb_for_frontend(FrontendRuntimeId(frontend_id))
-            .cloned()
+        self.registry.lnb_for_frontend(frontend_id).cloned()
     }
 
     pub(crate) fn frontend_runtime_snapshot(

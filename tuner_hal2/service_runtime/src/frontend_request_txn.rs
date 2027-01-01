@@ -327,7 +327,7 @@ fn validate_frontend_lnb_candidate(
             "ISDB-S frontend does not have a verified power topology",
         ));
     }
-    let lnb = runtime.query().lnb_for_frontend_id(entry.id.0);
+    let lnb = runtime.query().lnb_for_frontend_id(entry.id);
     match (entry.lnb_profile, lnb) {
         (Some(expected_profile), Some(lnb_entry)) if lnb_entry.profile == expected_profile => {
             Ok(())
@@ -361,21 +361,15 @@ fn validate_backend_tune_preflight(
 }
 
 impl TunerServiceRuntime {
-    pub fn validate_frontend_begin_request_for_id(
+    pub(crate) fn validate_frontend_begin_request_for_entry(
         &self,
-        frontend_id: i32,
+        entry: &FrontendRegistryEntry,
         request: &FrontendTuneRequest,
         requested_settings: &[FrontendRequestedSetting],
         scan_mode: Option<FrontendScanMode>,
-    ) -> Result<FrontendRegistryEntry, HalError> {
-        let entry =
-            self.frontend_entry(FrontendRuntimeId(frontend_id))
-                .ok_or(HalError::Unsupported(
-                    "frontend runtime entry is not available",
-                ))?;
-        validate_frontend_begin_contract(&entry, request, requested_settings, scan_mode)?;
-        validate_frontend_lnb_candidate(self, &entry, request)?;
-        Ok(entry)
+    ) -> Result<(), HalError> {
+        validate_frontend_begin_contract(entry, request, requested_settings, scan_mode)?;
+        validate_frontend_lnb_candidate(self, entry, request)
     }
 
     pub fn validate_frontend_request_for_id(

@@ -1146,7 +1146,6 @@ pub enum FrontendLnbVoltage {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FrontendBackendLnbApplyPlan {
-    frontend_id: i32,
     backend: FrontendBackendKind,
     device_path: FrontendDevicePath,
     voltage: FrontendLnbVoltage,
@@ -1162,14 +1161,12 @@ pub enum FrontendBackendLnbApplyOutcome {
 
 impl FrontendBackendLnbApplyPlan {
     pub fn new(
-        frontend_id: i32,
         backend: FrontendBackendKind,
         device_path: FrontendDevicePath,
         voltage: FrontendLnbVoltage,
         control_fd: FrontendControlFd,
     ) -> Self {
         Self {
-            frontend_id,
             backend,
             device_path,
             voltage,
@@ -1988,8 +1985,8 @@ mod tests {
             };
             for worker_first in [false, true] {
                 let control = FrontendControlFd::new(backend, FrontendDevicePath::new("/dev/null"));
-                let plan = |id, backend, path, voltage| {
-                    FrontendBackendLnbApplyPlan::new(id, backend, path, voltage, control.clone())
+                let plan = |backend, path, voltage| {
+                    FrontendBackendLnbApplyPlan::new(backend, path, voltage, control.clone())
                 };
                 // 未openの時点から別backend/nodeおよび生の最終成分が不正なnodeを拒否する。
                 let wrong_nodes = [(backend, missing.clone()), (other_backend, path.clone())]
@@ -2004,7 +2001,6 @@ mod tests {
                 for (wrong_backend, wrong_path) in wrong_nodes.iter().cloned() {
                     assert!(matches!(
                         apply_frontend_backend_lnb_voltage_classified(&plan(
-                            1,
                             wrong_backend,
                             wrong_path.clone(),
                             FrontendLnbVoltage::Voltage15V
@@ -2035,7 +2031,6 @@ mod tests {
                 // 実際の/dev/nullへの物理ioctlは失敗し、同じFDが結果不明として保持される。
                 assert!(matches!(
                     apply_frontend_backend_lnb_voltage_classified(&plan(
-                        1,
                         backend,
                         path.clone(),
                         FrontendLnbVoltage::Voltage15V
@@ -2046,7 +2041,6 @@ mod tests {
                 for (wrong_backend, wrong_path) in wrong_nodes {
                     assert!(matches!(
                         apply_frontend_backend_lnb_voltage_classified(&plan(
-                            2,
                             wrong_backend,
                             wrong_path.clone(),
                             FrontendLnbVoltage::None
@@ -2072,10 +2066,9 @@ mod tests {
                         control.lock().unwrap().retained_power.as_ref().unwrap()
                     ));
                 }
-                // 同じbackend/nodeの別論理IDは引き続き同じFDで物理操作できる。
+                // 同じbackend/nodeは引き続き同じFDで物理操作できる。
                 assert!(matches!(
                     apply_frontend_backend_lnb_voltage_classified(&plan(
-                        2,
                         backend,
                         path.clone(),
                         FrontendLnbVoltage::None
@@ -2113,7 +2106,6 @@ mod tests {
         );
         let plan = |voltage| {
             FrontendBackendLnbApplyPlan::new(
-                1,
                 FrontendBackendKind::LinuxDvb,
                 FrontendDevicePath::new("/dev/null"),
                 voltage,
@@ -2211,7 +2203,6 @@ mod tests {
         let executor = FrontendBackendTuneExecutor::open(plan.clone(), None).unwrap();
         let fd = executor.file_fd().unwrap();
         let lnb_plan = FrontendBackendLnbApplyPlan::new(
-            10,
             FrontendBackendKind::Px4CharDevice,
             FrontendDevicePath::new("/dev/null"),
             FrontendLnbVoltage::Voltage15V,

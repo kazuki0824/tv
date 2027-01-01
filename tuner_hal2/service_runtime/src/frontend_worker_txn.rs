@@ -1127,7 +1127,6 @@ pub enum FrontendWorkerCleanupDiagnosticKind {
     ScanReplacementStop,
     TuneStartRollback,
     TuneWorkerStartRollback,
-    TuneCommitRollback,
     TuneBackendRollbackStateRestore,
     ScanStartRollback,
     ScanWorkerStartRollback,
@@ -1222,8 +1221,6 @@ pub enum FrontendWorkerCleanupStep {
     StopLiveDataAndUnbind,
     CloseLiveDataAndUnbind,
     RestoreFrontendSnapshot,
-    TakeDemuxRollbackTokens,
-    RestoreBoundDemuxes,
     CompleteReplacement(FrontendWorkerKind),
     CompleteStopObject(FrontendWorkerKind),
     ReleaseFixedPower,
@@ -1266,14 +1263,6 @@ pub enum FrontendWorkerCleanupStepOutcome {
         result: Result<(), HalError>,
     },
     RestoreFrontendSnapshot {
-        target: FrontendWorkerCleanupTarget,
-        result: Result<(), HalError>,
-    },
-    TakeDemuxRollbackTokens {
-        target: FrontendWorkerCleanupTarget,
-        result: Result<(), HalError>,
-    },
-    RestoreBoundDemuxes {
         target: FrontendWorkerCleanupTarget,
         result: Result<(), HalError>,
     },
@@ -1435,8 +1424,6 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::StopLiveDataAndUnbind { target, .. }
             | Self::CloseLiveDataAndUnbind { target, .. }
             | Self::RestoreFrontendSnapshot { target, .. }
-            | Self::TakeDemuxRollbackTokens { target, .. }
-            | Self::RestoreBoundDemuxes { target, .. }
             | Self::CompleteReplacement { target, .. }
             | Self::CompleteStopObject { target, .. }
             | Self::ReleaseFixedPower { target, .. }
@@ -1470,8 +1457,6 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::StopLiveDataAndUnbind { .. }
             | Self::CloseLiveDataAndUnbind { .. }
             | Self::RestoreFrontendSnapshot { .. }
-            | Self::TakeDemuxRollbackTokens { .. }
-            | Self::RestoreBoundDemuxes { .. }
             | Self::ReleaseFixedPower { .. }
             | Self::EnumerateOwnedLnbs { .. }
             | Self::CloseOwnedLnb { .. }
@@ -1502,8 +1487,6 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::StopLiveDataAndUnbind { .. }
             | Self::CloseLiveDataAndUnbind { .. }
             | Self::RestoreFrontendSnapshot { .. }
-            | Self::TakeDemuxRollbackTokens { .. }
-            | Self::RestoreBoundDemuxes { .. }
             | Self::ReleaseFixedPower { .. }
             | Self::EnumerateOwnedLnbs { .. }
             | Self::CloseOwnedLnb { .. }
@@ -1531,10 +1514,6 @@ impl FrontendWorkerCleanupStepOutcome {
             Self::RestoreFrontendSnapshot { .. } => {
                 FrontendWorkerCleanupStep::RestoreFrontendSnapshot
             }
-            Self::TakeDemuxRollbackTokens { .. } => {
-                FrontendWorkerCleanupStep::TakeDemuxRollbackTokens
-            }
-            Self::RestoreBoundDemuxes { .. } => FrontendWorkerCleanupStep::RestoreBoundDemuxes,
             Self::CompleteReplacement { worker_kind, .. } => {
                 FrontendWorkerCleanupStep::CompleteReplacement(*worker_kind)
             }
@@ -1562,8 +1541,6 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::StopLiveDataAndUnbind { result, .. }
             | Self::CloseLiveDataAndUnbind { result, .. }
             | Self::RestoreFrontendSnapshot { result, .. }
-            | Self::TakeDemuxRollbackTokens { result, .. }
-            | Self::RestoreBoundDemuxes { result, .. }
             | Self::CompleteReplacement { result, .. }
             | Self::CompleteStopObject { result, .. }
             | Self::ReleaseFixedPower { result, .. }
@@ -1583,8 +1560,6 @@ impl FrontendWorkerCleanupStepOutcome {
             | Self::StopLiveDataAndUnbind { result, .. }
             | Self::CloseLiveDataAndUnbind { result, .. }
             | Self::RestoreFrontendSnapshot { result, .. }
-            | Self::TakeDemuxRollbackTokens { result, .. }
-            | Self::RestoreBoundDemuxes { result, .. }
             | Self::CompleteReplacement { result, .. }
             | Self::CompleteStopObject { result, .. }
             | Self::ReleaseFixedPower { result, .. }

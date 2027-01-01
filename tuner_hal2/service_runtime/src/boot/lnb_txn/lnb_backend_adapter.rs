@@ -155,7 +155,6 @@ impl<'permit, 'gate> ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
             let frontend = &self.snapshot.frontend;
             let outcome = if let Some(control_fd) = &frontend.control_fd {
                 let plan = FrontendBackendLnbApplyPlan::new(
-                    frontend.frontend_id.0,
                     frontend.backend,
                     FrontendDevicePath::new(frontend.device_path.clone()),
                     device_voltage(state.voltage),

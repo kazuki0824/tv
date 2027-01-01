@@ -1871,7 +1871,10 @@ mod tests {
             frontend.lnb_profile,
             Some(LnbRegistryProfile::EarthPt1FixedLnb)
         );
-        let lnb = runtime.query().lnb_for_frontend_id(2_000_001).unwrap();
+        let lnb = runtime
+            .query()
+            .lnb_for_frontend_id(FrontendRuntimeId(2_000_001))
+            .unwrap();
         assert_eq!(lnb.profile, LnbRegistryProfile::EarthPt1FixedLnb);
     }
 
@@ -1959,7 +1962,13 @@ mod tests {
                         service.boot_from_probe_results(probes.iter().cloned()),
                         ServiceBootOutcome::Ready
                     );
-                    let lnb = ids.map(|id| service.query().lnb_for_frontend_id(id).unwrap().id);
+                    let lnb = ids.map(|id| {
+                        service
+                            .query()
+                            .lnb_for_frontend_id(FrontendRuntimeId(id))
+                            .unwrap()
+                            .id
+                    });
                     assert_ne!(
                         service.registry().lnb(lnb[0]).unwrap().name,
                         service.registry().lnb(lnb[1]).unwrap().name
@@ -2234,7 +2243,10 @@ mod tests {
                                     .as_os_str(),
                                 valid_path.as_os_str()
                             );
-                            assert!(service.query().lnb_for_frontend_id(first_id).is_none());
+                            assert!(service
+                                .query()
+                                .lnb_for_frontend_id(FrontendRuntimeId(first_id))
+                                .is_none());
                             assert_eq!(
                                 service.diagnostics(),
                                 [StartupDiagnosticRecord::capability_suppressed(
@@ -2251,8 +2263,11 @@ mod tests {
                             assert_eq!(path.as_os_str(), bad_path.as_os_str());
                             if profile == Some(powered_profile) {
                                 assert_eq!(service.query().lnb_ids(), [0]);
-                                let lnb =
-                                    service.query().lnb_for_frontend_id(second_id).unwrap().id;
+                                let lnb = service
+                                    .query()
+                                    .lnb_for_frontend_id(FrontendRuntimeId(second_id))
+                                    .unwrap()
+                                    .id;
                                 let control = service.registry().lnb_control_frontend(lnb).unwrap();
                                 assert_eq!(control.id, FrontendRuntimeId(second_id));
                                 assert_eq!(control.device_path.as_os_str(), valid_path.as_os_str());
@@ -2359,7 +2374,10 @@ mod tests {
                         assert_eq!(outcome, ServiceBootOutcome::Degraded);
                         assert_eq!(service.query().frontend_ids(), [ids[a], ids[2]]);
                         assert_eq!(service.query().lnb_ids().len(), 1);
-                        assert!(service.query().lnb_for_frontend_id(ids[b]).is_none());
+                        assert!(service
+                            .query()
+                            .lnb_for_frontend_id(FrontendRuntimeId(ids[b]))
+                            .is_none());
                         assert_eq!(
                             service.diagnostics(),
                             [StartupDiagnosticRecord::capability_suppressed(
@@ -2369,7 +2387,11 @@ mod tests {
                             )]
                         );
                     }
-                    let lnb = service.query().lnb_for_frontend_id(ids[a]).unwrap().id;
+                    let lnb = service
+                        .query()
+                        .lnb_for_frontend_id(FrontendRuntimeId(ids[a]))
+                        .unwrap()
+                        .id;
                     assert_eq!(
                         service.registry().lnb_control_frontend(lnb).unwrap().id.0,
                         ids[a]
@@ -2384,7 +2406,11 @@ mod tests {
                     assert_eq!(control_fd(a), control_fd(2));
                     if same_key {
                         assert_eq!(control_fd(a), control_fd(b));
-                        let peer = service.query().lnb_for_frontend_id(ids[b]).unwrap().id;
+                        let peer = service
+                            .query()
+                            .lnb_for_frontend_id(FrontendRuntimeId(ids[b]))
+                            .unwrap()
+                            .id;
                         assert_eq!(
                             service.registry().lnb_control_frontend(peer).unwrap().id.0,
                             ids[a]
@@ -2483,8 +2509,16 @@ mod tests {
                     service.boot_from_probe_results(probes.clone()),
                     ServiceBootOutcome::Ready
                 );
-                let first = service.query().lnb_for_frontend_id(first_id).unwrap().id;
-                let second = service.query().lnb_for_frontend_id(second_id).unwrap().id;
+                let first = service
+                    .query()
+                    .lnb_for_frontend_id(FrontendRuntimeId(first_id))
+                    .unwrap()
+                    .id;
+                let second = service
+                    .query()
+                    .lnb_for_frontend_id(FrontendRuntimeId(second_id))
+                    .unwrap()
+                    .id;
                 let shared = same_backend && same_path;
                 let first_io = service.registry().lnb_physical_io_authority(first).unwrap();
                 let second_io = service
@@ -2538,7 +2572,10 @@ mod tests {
                     ServiceBootOutcome::Degraded
                 );
                 assert_eq!(service.query().frontend_ids(), [first_id]);
-                assert!(service.query().lnb_for_frontend_id(second_id).is_none());
+                assert!(service
+                    .query()
+                    .lnb_for_frontend_id(FrontendRuntimeId(second_id))
+                    .is_none());
                 assert_eq!(
                     service.diagnostics(),
                     [StartupDiagnosticRecord::capability_suppressed(
@@ -2688,7 +2725,11 @@ mod tests {
                                 CapabilitySuppressionReason::InvalidCapabilityProfile
                             )]
                         );
-                        let lnb = service.query().lnb_for_frontend_id(id).unwrap().id;
+                        let lnb = service
+                            .query()
+                            .lnb_for_frontend_id(FrontendRuntimeId(id))
+                            .unwrap()
+                            .id;
                         assert_eq!(
                             service.registry().lnb_control_frontend(lnb).unwrap().id,
                             FrontendRuntimeId(id)
@@ -3258,13 +3299,19 @@ mod tests {
             service.boot_from_probe_results(probes),
             ServiceBootOutcome::Degraded
         );
-        assert!(service.query().lnb_for_frontend_id(1).is_none());
+        assert!(service
+            .query()
+            .lnb_for_frontend_id(FrontendRuntimeId(1))
+            .is_none());
         assert!(service.frontend_entry(FrontendRuntimeId(1)).is_none());
         let frontend_ids = service.query().frontend_ids();
         assert!(!frontend_ids.is_empty());
         assert_eq!(service.query().lnb_ids().len(), frontend_ids.len());
         for id in frontend_ids {
-            assert!(service.query().lnb_for_frontend_id(id).is_some());
+            assert!(service
+                .query()
+                .lnb_for_frontend_id(FrontendRuntimeId(id))
+                .is_some());
         }
         // この件数では後続の選抜抑止診断で先行診断が押し出され得るため、
         // 全候補の診断保持は要求しない。

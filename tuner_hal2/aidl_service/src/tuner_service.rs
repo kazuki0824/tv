@@ -924,7 +924,7 @@ mod tests {
         // productionの同一診断ownerを通じて累積値を更新する。
         let mut sink = FrontendDemuxPacketSink::new(
             service.context.runtime(),
-            7,
+            FrontendRuntimeId(7),
             0,
             Arc::new(DiscardFilterEvents),
         );
