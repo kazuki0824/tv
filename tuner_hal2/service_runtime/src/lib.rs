@@ -4933,7 +4933,7 @@ mod tests {
                 > before
         );
 
-        runtime
+        let reports = runtime
             .push_frontend_ts_packet_to_bound_demuxes(
                 FrontendRuntimeId(1_000_000),
                 &scrambled_payload_packet(200),
@@ -4941,6 +4941,31 @@ mod tests {
             )
             .unwrap();
 
+        assert_eq!(reports.len(), 1);
+        let diagnostic_count = reports[0]
+            .observations()
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                matches!(diagnostic, PipelineDiagnostic::SourceFilterValidationFailure {
+                    pid, source_filter_id, ..
+                } if *pid == test_packet_pid(200) && *source_filter_id == filter.id.0)
+            })
+            .count();
+        assert_eq!(diagnostic_count, 1);
+        assert_eq!(
+            runtime
+                .packet_pipeline_diagnostics()
+                .records()
+                .iter()
+                .filter(|record| {
+                    matches!(&record.diagnostic, PipelineDiagnostic::SourceFilterValidationFailure {
+                    pid, source_filter_id, ..
+                } if *pid == test_packet_pid(200) && *source_filter_id == filter.id.0)
+                })
+                .count(),
+            1
+        );
         assert!(runtime.descrambler_diagnostics().iter().any(|record| {
             descrambler_source_filter_validation_matches(
                 record,
@@ -5007,7 +5032,7 @@ mod tests {
             )
             .unwrap();
 
-        runtime
+        let reports = runtime
             .push_frontend_ts_packet_to_bound_demuxes(
                 FrontendRuntimeId(1_000_000),
                 &scrambled_payload_packet(200),
@@ -5015,6 +5040,31 @@ mod tests {
             )
             .unwrap();
 
+        assert_eq!(reports.len(), 1);
+        let diagnostic_count = reports[0]
+            .observations()
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                matches!(diagnostic, PipelineDiagnostic::SourceFilterValidationFailure {
+                    pid, source_filter_id, ..
+                } if *pid == test_packet_pid(200) && *source_filter_id == filter.id.0)
+            })
+            .count();
+        assert_eq!(diagnostic_count, 1);
+        assert_eq!(
+            runtime
+                .packet_pipeline_diagnostics()
+                .records()
+                .iter()
+                .filter(|record| {
+                    matches!(&record.diagnostic, PipelineDiagnostic::SourceFilterValidationFailure {
+                    pid, source_filter_id, ..
+                } if *pid == test_packet_pid(200) && *source_filter_id == filter.id.0)
+                })
+                .count(),
+            1
+        );
         assert!(runtime.descrambler_diagnostics().iter().any(|record| {
             descrambler_source_filter_validation_matches(
                 record,

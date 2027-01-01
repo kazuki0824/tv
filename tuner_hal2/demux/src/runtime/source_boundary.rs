@@ -16,9 +16,7 @@ pub enum SourceBoundaryStep {
     ValidateQueue,
     PrepareRelation,
     StreamBoundary,
-    DisconnectDownstream,
     Commit,
-    RestoreSnapshot,
     Quarantine,
 }
 
@@ -32,17 +30,6 @@ pub enum SourceBoundaryOutcome {
     Failed {
         step: SourceBoundaryStep,
         primary_error: DemuxRuntimeErrorKind,
-    },
-    RolledBack {
-        primary_step: SourceBoundaryStep,
-        primary_error: DemuxRuntimeErrorKind,
-        rollback_step: SourceBoundaryStep,
-    },
-    Quarantined {
-        primary_step: SourceBoundaryStep,
-        primary_error: DemuxRuntimeErrorKind,
-        rollback_step: SourceBoundaryStep,
-        rollback_error: DemuxRuntimeErrorKind,
     },
 }
 
@@ -230,16 +217,16 @@ impl SourceBoundaryOperation {
     fn record_step(&mut self, step: SourceBoundaryStep) {
         self.steps.push(step);
     }
-    fn report(&self) -> SourceBoundaryReport {
+    fn into_report(self) -> SourceBoundaryReport {
         SourceBoundaryReport {
             sink_filter_id: self.sink_filter_id,
             source_filter_id: self.next_source,
-            steps: self.steps.clone(),
+            steps: self.steps,
             outcome: self.outcome.unwrap_or(SourceBoundaryOutcome::Failed {
                 step: SourceBoundaryStep::ValidateEndpoint,
                 primary_error: DemuxRuntimeErrorKind::InvalidState,
             }),
-            reset_report: self.reset_report.clone(),
+            reset_report: self.reset_report,
         }
     }
 
@@ -402,7 +389,6 @@ impl SourceBoundaryOperation {
             }
         }
 
-        self.record_step(SourceBoundaryStep::DisconnectDownstream);
         self.record_step(SourceBoundaryStep::Commit);
         let commit_result = demux.commit_source_relation(
             self.sink_filter_id,
@@ -441,7 +427,7 @@ pub(crate) fn apply_filter_source_boundary_change(
         None => txn,
     };
     let (txn, result) = txn.apply(demux);
-    (txn.report(), result)
+    (txn.into_report(), result)
 }
 
 pub(crate) fn connect_filter_source_boundary_change(
@@ -603,6 +589,78 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn upstream_change_reports_boundary_and_commit_without_disconnect_of_downstreams() {
+        for downstream_kind in [
+            PipelineOpenKind::Raw,
+            PipelineOpenKind::Section,
+            PipelineOpenKind::Pes,
+            PipelineOpenKind::Av,
+            PipelineOpenKind::Pcr,
+            PipelineOpenKind::Record,
+        ] {
+            for downstream_connected in [false, true] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                for filter_id in [10, 20, 40] {
+                    demux
+                        .register_filter(configured_filter(filter_id, 1, PipelineOpenKind::Raw))
+                        .unwrap();
+                }
+                demux
+                    .register_filter(configured_filter(30, 1, downstream_kind))
+                    .unwrap();
+                if downstream_connected {
+                    demux.set_filter_source_non_null(30, 20).1.unwrap();
+                }
+                for source in [Some(10), Some(40), None] {
+                    let (report, result) =
+                        apply_filter_source_boundary_change(&mut demux, 20, source);
+                    assert_eq!(result, Ok(SourceBoundaryOutcome::Committed));
+                    let mut expected = vec![
+                        SourceBoundaryStep::ValidateEndpoint,
+                        SourceBoundaryStep::ValidateSink,
+                        SourceBoundaryStep::ValidateSinkLifecycle,
+                        SourceBoundaryStep::PrepareRelation,
+                    ];
+                    if source.is_some() {
+                        expected.extend([
+                            SourceBoundaryStep::ValidateSource,
+                            SourceBoundaryStep::ValidateSourceLifecycle,
+                            SourceBoundaryStep::ValidateSourceSubtype,
+                            SourceBoundaryStep::ValidateSinkSubtype,
+                            SourceBoundaryStep::ValidatePid,
+                        ]);
+                    }
+                    expected.extend([
+                        SourceBoundaryStep::ValidateQueue,
+                        SourceBoundaryStep::StreamBoundary,
+                        SourceBoundaryStep::Commit,
+                    ]);
+                    assert_eq!(report.steps(), expected);
+                    assert_eq!(report.source_filter_id(), source);
+                    assert_eq!(
+                        demux
+                            .filter(20)
+                            .unwrap()
+                            .pipeline_view()
+                            .source_filter
+                            .map(|(id, _)| id),
+                        source
+                    );
+                    assert_eq!(
+                        demux
+                            .filter(30)
+                            .unwrap()
+                            .pipeline_view()
+                            .source_filter
+                            .map(|(id, _)| id),
+                        downstream_connected.then_some(20)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

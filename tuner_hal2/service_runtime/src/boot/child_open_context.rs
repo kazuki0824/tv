@@ -32,11 +32,10 @@ fn format_filter_configure_report(
     report: &maleicacid_tuner_hal2_demux::FilterConfigureReport,
 ) -> String {
     format!(
-        "demux runtime filter設定に失敗しました; 診断ID={}; 結果={:?}; 手順={:?}; source boundary報告={:?}",
+        "demux runtime filter設定に失敗しました; 診断ID={}; 結果={:?}; 手順={:?}",
         diagnostic_id.value(),
         report.outcome(),
-        report.steps(),
-        report.source_boundary_report()
+        report.steps()
     )
 }
 
@@ -412,10 +411,6 @@ impl TunerServiceRuntime {
             DemuxRuntimeErrorKind::GenerationExhausted => HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "filterの世代を発行できません",
-            ),
-            DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed => HalError::cleanup_failed(
-                "filter source boundaryを巻き戻せません",
-                "source boundaryの巻き戻し失敗後、demux runtimeを隔離しました",
             ),
             DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
             | DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback { .. }
@@ -1220,9 +1215,6 @@ impl TunerServiceRuntime {
                     | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure => {
                         super::demux_runtime_error_to_hal(err.primary_error())
                     }
-                    maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed => {
-                        HalError::cleanup_failed("filter source boundaryを巻き戻せません", format_source_boundary_report(diagnostic_id, &report))
-                    }
                     _ => HalError::internal(maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation, format_source_boundary_report(diagnostic_id, &report)),
                 };
                 let hal_error = super::demux_error::attach_demux_isolation_error(hal_error, err);
@@ -1292,9 +1284,6 @@ impl TunerServiceRuntime {
                     maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
                     | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure => {
                         super::demux_runtime_error_to_hal(err.primary_error())
-                    }
-                    maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed => {
-                        HalError::cleanup_failed("filter source boundaryを巻き戻せません", format_source_boundary_report(diagnostic_id, &report))
                     }
                     _ => HalError::internal(
                         maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
@@ -1485,10 +1474,6 @@ impl TunerServiceRuntime {
             DemuxRuntimeErrorKind::GenerationExhausted => HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "DVRの世代を発行できません",
-            ),
-            DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed => HalError::cleanup_failed(
-                "DVR source boundaryを巻き戻せません",
-                "source boundaryの巻き戻し失敗後、demux runtimeを隔離しました",
             ),
             DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_)
             | DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback { .. }

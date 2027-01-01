@@ -8733,6 +8733,73 @@ mod raw_filter_event_projection_tests {
 
     #[cfg(feature = "test-playback-fmq")]
     #[test]
+    fn playback_source_filter_validation_diagnostic_is_recorded_once() {
+        for generation_mismatch in [true, false] {
+            let config = callback_test_config(false, false);
+            let (mut service, demux_id, filter_id) =
+                configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
+            let (dvr_id, object_id) = open_callback_test_playback(&mut service, demux_id);
+            service.transact_stop_filter_runtime(filter_id).unwrap();
+            let descrambler_id = service.allocate_descrambler_runtime().unwrap().id.0;
+            service
+                .set_descrambler_demux_source(descrambler_id, demux_id)
+                .unwrap();
+            service
+                .add_descrambler_pid_non_null_source(descrambler_id, 0x100, filter_id)
+                .unwrap();
+            let mut reconfigured = config;
+            if generation_mismatch {
+                reconfigured.kind = FilterConfigKind::TsPes(PesSettings {
+                    stream_id: 0xe0,
+                    raw: false,
+                });
+            } else {
+                reconfigured.tpid = 0x101;
+            }
+            service
+                .configure_filter_runtime_request(filter_id, reconfigured)
+                .unwrap();
+            service.start_filter_runtime(filter_id).unwrap();
+            let mut packet =
+                packet_with_payload(0x100, true, &[0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3]);
+            packet[3] |= 0x80;
+            service
+                .registry
+                .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                .unwrap()
+                .write_playback_dvr_queue_bytes_for_test(dvr_id, &packet)
+                .unwrap();
+            let shared = Arc::new(Mutex::new(service));
+            let batch = TunerServiceRuntime::consume_playback_dvr_for_object(
+                &shared,
+                object_id,
+                AidlObjectGeneration(1),
+            )
+            .unwrap();
+            assert!(batch.snapshots.is_empty());
+            let service = shared.lock().unwrap();
+            let history = service.packet_pipeline_diagnostics();
+            let expected_error = if generation_mismatch {
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "source filter generation changed before packet descramble",
+                )
+            } else {
+                HalError::invalid_argument(
+                    HalInvalidArgumentKind::NumericRange,
+                    "source filter PID does not match descrambler PID",
+                )
+            };
+            assert_eq!(history.records().iter().filter(|record| {
+                matches!(&record.diagnostic, PipelineDiagnostic::SourceFilterValidationFailure {
+                    pid, source_filter_id, error
+                } if pid.to_i32_for_aidl_boundary() == 0x100 && *source_filter_id == filter_id && *error == expected_error)
+            }).count(), 1);
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
     fn projected_callback_transfer_preserves_large_playback_batch() {
         for packets in [31usize, 32, 256] {
             let config = callback_test_config(false, false);

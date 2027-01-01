@@ -83,12 +83,6 @@ pub(crate) fn demux_runtime_error_to_hal(
                 "demux runtimeのpipelineまたはrelation操作に失敗しました",
             )
         }
-        maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed => {
-            HalError::cleanup_failed(
-                "demux source boundaryの巻戻し",
-                "source boundary巻戻し失敗後にdemux runtimeを隔離しました",
-            )
-        }
         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
             primary,
             rollback,

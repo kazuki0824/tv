@@ -131,7 +131,6 @@ impl TunerServiceRuntime {
                     (decision.packet, decision.diagnostics)
                 }
             };
-            let pending_descrambler_diagnostics = packet_for_demux.1.clone();
             let input_observation = if self.packet_pipeline_diagnostics.limit() != 0 {
                 decision
                     .validated_input
@@ -166,7 +165,7 @@ impl TunerServiceRuntime {
                 let report = demux_runtime.push_validated_ts_packet_from_typed_request(request);
                 (demux_generation, report)
             };
-            report.extend_diagnostics(pending_descrambler_diagnostics);
+            report.extend_diagnostics(packet_for_demux.1);
             self.record_packet_pipeline_diagnostics(
                 demux_id.0,
                 demux_generation,

@@ -1198,9 +1198,7 @@ mod tests {
                 primary_error: DemuxRuntimeErrorKind::QueueMissing,
             }
         );
-        assert!(!report
-            .steps()
-            .contains(&SourceBoundaryStep::DisconnectDownstream));
+        assert!(!report.steps().contains(&SourceBoundaryStep::StreamBoundary));
         assert_eq!(demux.filter(10).unwrap().source_relation_generation(), 1);
         assert!(!demux.queue_exists(10));
     }
@@ -1240,9 +1238,7 @@ mod tests {
                 primary_error: DemuxRuntimeErrorKind::QueueMissing,
             }
         );
-        assert!(!report
-            .steps()
-            .contains(&SourceBoundaryStep::DisconnectDownstream));
+        assert!(!report.steps().contains(&SourceBoundaryStep::StreamBoundary));
         assert_eq!(
             demux.filter(41).unwrap().snapshot().source,
             FilterSource::SourceFilter {

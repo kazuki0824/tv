@@ -1,7 +1,6 @@
 use super::demux::{DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind};
 use super::dvr::DvrRuntimeSnapshot;
 use super::filter::{FilterRuntimeState, FilterSource};
-use super::source_boundary::SourceBoundaryReport;
 use crate::config::{FilterConfig, SectionRuntimeConfig};
 use crate::packet_pipeline::{FilterPipelineConfig, PipelineOpenKind};
 
@@ -20,7 +19,6 @@ pub enum FilterConfigureStep {
 pub enum DvrConfigureStep {
     ValidateState,
     ValidateSettings,
-    ClearQueue,
     ResetPlaybackAssembler,
     ApplySoftDemuxConfig,
     Commit,
@@ -66,7 +64,6 @@ pub enum DvrConfigureOutcome {
 pub struct FilterConfigureReport {
     steps: Vec<FilterConfigureStep>,
     outcome: Option<FilterConfigureOutcome>,
-    source_boundary_report: Option<SourceBoundaryReport>,
 }
 
 impl FilterConfigureReport {
@@ -76,10 +73,6 @@ impl FilterConfigureReport {
 
     pub fn outcome(&self) -> Option<FilterConfigureOutcome> {
         self.outcome.clone()
-    }
-
-    pub fn source_boundary_report(&self) -> Option<&SourceBoundaryReport> {
-        self.source_boundary_report.as_ref()
     }
 }
 
@@ -104,7 +97,6 @@ pub(crate) struct FilterConfigureTxn {
     filter_id: i32,
     steps: Vec<FilterConfigureStep>,
     outcome: Option<FilterConfigureOutcome>,
-    source_boundary_report: Option<SourceBoundaryReport>,
 }
 #[derive(Debug, Default)]
 pub(crate) struct DvrConfigureTxn {
@@ -119,7 +111,6 @@ impl FilterConfigureTxn {
             filter_id,
             steps: Vec::new(),
             outcome: None,
-            source_boundary_report: None,
         }
     }
     fn record_step(&mut self, step: FilterConfigureStep) {
@@ -133,7 +124,6 @@ impl FilterConfigureTxn {
         FilterConfigureReport {
             steps: self.steps,
             outcome: self.outcome,
-            source_boundary_report: self.source_boundary_report,
         }
     }
 

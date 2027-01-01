@@ -125,7 +125,6 @@ pub enum DemuxRuntimeErrorKind {
     CallbackProjectionAvCleanupFailed {
         projection: Option<QueueRuntimeError>,
     },
-    SourceBoundaryRollbackFailed,
     RelationCommitUnknown,
 }
 
@@ -149,7 +148,6 @@ pub enum FilterRuntimeOperationStep {
     PipelineFlush,
     QueueClear,
     PendingEventDiscard,
-    PipelineRollback,
     MirrorQueueClear,
     QueuedPayloadClear,
     PcrAnchorInvalidate,
@@ -194,10 +192,6 @@ pub enum FilterRuntimeOperationOutcome {
     },
     Failed {
         failed_step: FilterRuntimeOperationStep,
-    },
-    RolledBack {
-        failed_step: FilterRuntimeOperationStep,
-        rollback_step: FilterRuntimeOperationStep,
     },
 }
 
@@ -568,12 +562,6 @@ impl DemuxRuntimeError {
     }
     pub const fn av_backing_failure(id: i32) -> Self {
         Self::new(DemuxRuntimeErrorKind::AvBackingFailure, Some(id))
-    }
-    pub const fn source_boundary_rollback_failed(filter_id: i32) -> Self {
-        Self::new(
-            DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed,
-            Some(filter_id),
-        )
     }
     pub const fn relation_commit_unknown(dvr_id: i32) -> Self {
         Self::new(DemuxRuntimeErrorKind::RelationCommitUnknown, Some(dvr_id))

@@ -581,7 +581,7 @@ fn plan_current_callback_batch(
             // 途中で失敗しても未処理の票を呼出し元の未配送回収に残す。
             let mut remaining = std::mem::take(batch).into_iter();
             let mut deferred = false;
-            let mut failures = FirstErrorCollector::new();
+            let mut defer_result = Ok(());
             while let Some(event) = remaining.next() {
                 match service.defer_filter_callback_snapshot(event) {
                     Ok(transferred) => deferred |= transferred,
@@ -601,12 +601,11 @@ fn plan_current_callback_batch(
                             }
                         };
                         batch.extend(remaining);
-                        failures.push_error(primary);
+                        defer_result = Err(primary);
                         break;
                     }
                 }
             }
-            let defer_result = failures.into_result();
             drop(service);
             wake_after_callback_defer(runtime, deferred, defer_result)?;
         }

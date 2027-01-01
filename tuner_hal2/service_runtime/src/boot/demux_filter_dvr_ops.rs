@@ -814,8 +814,8 @@ impl TunerServiceRuntime {
                 runtime.with_playback_consume_for_object(object_id, generation, |txn, demux| {
                     txn.consume(demux, packet, output.as_ref())
                 })?;
-            for report in &mut consumed.packet_reports {
-                report.extend_diagnostics(diagnostics.clone());
+            if let Some(report) = consumed.packet_reports.first_mut() {
+                report.extend_diagnostics(diagnostics);
                 runtime.record_packet_pipeline_diagnostics(
                     demux_id,
                     demux_generation,
