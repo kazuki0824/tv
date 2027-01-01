@@ -12175,6 +12175,173 @@ mod scan_contract_tests {
         }
     }
 
+    fn check_reaper_deadline_service_critical(
+        reader_remains: bool,
+        restore_old_demux_generation: bool,
+        expected_critical: bool,
+    ) {
+        let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+        let frontend_id = FrontendRuntimeId(1_000_015);
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let (object_id, object_generation) =
+            open_stop_kind_test_frontend(&runtime, frontend_id.0, &dvb_adapter);
+        let target = FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation);
+        let (old_generation, fenced_generation, expected_demuxes, sink) = {
+            let mut service = runtime.lock().unwrap();
+            let old_generation = crate::tests::commit_tune_for_test(
+                &mut service,
+                frontend_id.0,
+                crate::tests::isdbt_request(473_142_857),
+            );
+            assert!(service
+                .query()
+                .frontend_runtime(frontend_id)
+                .unwrap()
+                .live_reader_descriptor()
+                .is_some());
+            let fenced_generation = if reader_remains {
+                // 世代そのものは不足していないが、旧readerが残る状態を検査する。
+                old_generation
+            } else {
+                let next = service
+                    .frontend_txn()
+                    .prepare_frontend_worker_replacement_generation(frontend_id)
+                    .unwrap();
+                service
+                    .frontend_txn()
+                    .fence_frontend_worker_replacement_generation(frontend_id, next)
+                    .unwrap();
+                next
+            };
+            let rollback = service
+                .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
+                .unwrap();
+            let ids = service
+                .query()
+                .bound_demux_ids_for_replacement(frontend_id)
+                .unwrap();
+            service
+                .reset_bound_demuxes_for_frontend_tune_start(&ids)
+                .unwrap();
+            let expected = service
+                .query()
+                .bound_demux_runtime_generations(frontend_id)
+                .unwrap();
+            if restore_old_demux_generation {
+                // 期限時の期待値を採取した後、同じ個体に実際の旧世代を復元する。
+                for (id, token) in rollback {
+                    service
+                        .registry_mut_for_test()
+                        .demux_runtime_mut(id)
+                        .unwrap()
+                        .restore_from_rollback_request(
+                            maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackRestoreRequest::new(
+                                token,
+                            ),
+                        )
+                        .unwrap();
+                }
+            } else {
+                service
+                    .frontend_txn()
+                    .commit_bound_demux_runtime_rollback_tokens(rollback)
+                    .unwrap();
+            }
+            let frontend = service.query().frontend_runtime(frontend_id).unwrap();
+            assert_eq!(frontend.generation(), fenced_generation);
+            assert_eq!(frontend.live_reader_descriptor().is_some(), reader_remains);
+            let actual = service
+                .query()
+                .bound_demux_runtime_generations(frontend_id)
+                .unwrap();
+            assert_eq!(actual.len(), 1);
+            assert_eq!(expected.len(), 1);
+            assert_eq!(actual[0].demux_id, expected[0].demux_id);
+            assert_eq!(actual[0].object_id, expected[0].object_id);
+            assert_eq!(actual[0].object_generation, expected[0].object_generation);
+            if restore_old_demux_generation {
+                assert!(actual[0].stream_generation < expected[0].stream_generation);
+            } else {
+                assert_eq!(actual[0].stream_generation, expected[0].stream_generation);
+            }
+            assert!(!service.failure_state().snapshot().service_critical);
+            (
+                old_generation,
+                fenced_generation,
+                expected,
+                service.frontend_worker_cleanup_diagnostic_sink(),
+            )
+        };
+
+        // 時間待ち自体を模擬せず、回収期限で本番から呼ばれる判定・診断入口を実行する。
+        handle_frontend_worker_reaper_deadline(
+            &runtime,
+            target,
+            fenced_generation,
+            expected_demuxes,
+            sink,
+            None,
+            |error| {
+                FrontendWorkerCleanupStepOutcome::complete_stop_object(
+                    target,
+                    FrontendWorkerKind::Tune,
+                    Some(old_generation),
+                    Err(error),
+                )
+            },
+        );
+
+        let service = runtime.lock().unwrap();
+        assert_eq!(
+            service.failure_state().snapshot().service_critical,
+            expected_critical
+        );
+        let diagnostics = service.frontend_worker_cleanup_diagnostics().unwrap();
+        let record = diagnostics.records().last().unwrap();
+        assert_eq!(
+            record.kind(),
+            FrontendWorkerCleanupDiagnosticKind::WorkerReaperDeadline
+        );
+        assert_eq!(record.target(), target);
+        let deadline = HalError::cleanup_failed(
+            "frontend worker reaper deadline",
+            "worker did not exit within 10 seconds after cancellation",
+        );
+        let expected_error = if expected_critical {
+            HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "frontend worker remained live without a valid generation fence",
+            )
+        } else {
+            deadline.clone()
+        };
+        assert_eq!(record.public_error(), Some(&expected_error));
+        assert!(matches!(
+            record.report().outcomes(),
+            [FrontendWorkerCleanupStepOutcome::CompleteStopObject {
+                target: recorded_target,
+                worker_kind: FrontendWorkerKind::Tune,
+                worker_generation: FrontendWorkerCleanupWorkerGeneration::Known(generation),
+                result: Err(error),
+            }] if *recorded_target == target && *generation == old_generation && *error == deadline
+        ));
+    }
+
+    #[test]
+    fn reaper_deadline_service_critical_when_old_reader_remains() {
+        check_reaper_deadline_service_critical(true, false, true);
+    }
+
+    #[test]
+    fn reaper_deadline_service_critical_when_same_demux_lifetime_rolls_back() {
+        check_reaper_deadline_service_critical(false, true, true);
+    }
+
+    #[test]
+    fn reaper_deadline_service_critical_not_set_for_valid_fence() {
+        check_reaper_deadline_service_critical(false, false, false);
+    }
+
     #[test]
     fn reaper_deadline_compares_demux_stream_generation_only_within_lifetime() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
