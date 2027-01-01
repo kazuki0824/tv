@@ -1021,8 +1021,8 @@ impl FrontendTuneScanTxn {
                 record_deferred_fixed_power_release_failure(&sink, frontend_id, generation, error);
                 Ok(())
             }
-            Err(error) if matches!(policy, FixedPowerReleaseResultPolicy::WorkerTerminal(_)) => {
-                // 後続回収でOFF失敗を操作診断に重複記録しないよう、既存の給電診断へ渡す。
+            Err(error) => {
+                // 実際のOFF失敗は予約の精算元からも同じ診断に一度だけ残す。
                 record_deferred_fixed_power_release_failure(
                     &sink,
                     frontend_id,

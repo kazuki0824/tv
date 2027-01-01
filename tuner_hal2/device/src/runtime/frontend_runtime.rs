@@ -720,6 +720,11 @@ impl FrontendRuntime {
         self.mark_idle();
     }
 
+    pub fn mark_stop_boundary_failed(&mut self, error: HalError) {
+        // 世代遮断済みの停止ではIdle成功を公開せず元の境界失敗を保持する。
+        self.mark_failed(error);
+    }
+
     pub fn clear_live_reader_and_mark_closing(&mut self) {
         self.clear_live_reader_descriptor();
         self.set_signal_state(FrontendSignalState::Unknown);

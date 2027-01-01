@@ -34,33 +34,24 @@ impl TunerServiceRuntime {
 
     pub(crate) fn reset_bound_demuxes_for_frontend_tune_start(
         &mut self,
-        frontend_id: FrontendRuntimeId,
-    ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        if self.registry.frontend(frontend_id).is_none() {
-            return Err(HalError::Unsupported(
-                "frontend id is not available for tune boundary reset",
-            ));
-        }
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
-        let mut reports = Vec::with_capacity(demux_ids.len());
-        for demux_id in demux_ids {
+        demux_ids: &[DemuxRuntimeId],
+    ) -> Result<(), HalError> {
+        for &demux_id in demux_ids {
             let Some(demux_runtime) = self.registry.demux_runtime_mut(demux_id) else {
                 return Err(HalError::invalid_state(
                     HalInvalidStateKind::InvalidLifecycle,
                     "bound demux runtime is missing during tune boundary reset",
                 ));
             };
-            reports.push(
-                demux_runtime
-                    .apply_stream_boundary_from_typed_request(
-                        maleicacid_tuner_hal2_demux::DemuxStreamBoundaryRequest::new(
-                            PipelineBoundaryReason::TuneStart,
-                        ),
-                    )
-                    .map_err(demux_runtime_error_to_hal)?,
-            );
+            demux_runtime
+                .apply_stream_boundary_from_typed_request(
+                    maleicacid_tuner_hal2_demux::DemuxStreamBoundaryRequest::new(
+                        PipelineBoundaryReason::TuneStart,
+                    ),
+                )
+                .map_err(demux_runtime_error_to_hal)?;
         }
-        Ok(reports)
+        Ok(())
     }
 
     pub(super) fn reset_and_unbind_bound_demuxes_for_frontend(

@@ -415,13 +415,30 @@ pub struct FrontendWorkerStopTicket {
     diagnostic_writer: Option<FrontendDiagnosticWriter>,
 }
 
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_device::FrontendWorkerStopTicket;
+/// fn discard(ticket: FrontendWorkerStopTicket) { ticket.try_complete(); }
+/// ```
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_device::FrontendWorkerStopTicket;
+/// fn discard(ticket: FrontendWorkerStopTicket) { ticket.try_complete_immediate(); }
+/// ```
 #[derive(Debug)]
+#[must_use = "保留中の停止票は回収または移管してください"]
 pub enum FrontendWorkerStopPoll {
     Pending(FrontendWorkerStopTicket),
     Completed(FrontendWorkerStopOutcome),
 }
 
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_device::FrontendWorkerPreparedSubmitTicket;
+/// fn discard(ticket: FrontendWorkerPreparedSubmitTicket) { ticket.submit_until(std::time::Instant::now()).unwrap(); }
+/// ```
 #[derive(Debug)]
+#[must_use = "期限超過時の停止票は回収または移管してください"]
 pub enum FrontendWorkerSubmitWait {
     Completed(Result<FrontendBackendSession, FrontendBackendSubmitFailure>),
     TimedOut(FrontendWorkerStopTicket),
@@ -480,7 +497,23 @@ fn cleanup_authority_failure(
     }
 }
 
-impl FrontendWorkerStopTicket {
+/// 通常停止票や期限超過後の回収票を投入準備票の入口へ渡せない。
+/// ```compile_fail,E0308
+/// use maleicacid_tuner_hal2_device::{FrontendWorkerRegistry, FrontendWorkerStopTicket};
+/// fn wrong_kind(registry: &mut FrontendWorkerRegistry, ticket: FrontendWorkerStopTicket) {
+///     registry.start_with_prepared_submit(ticket, |_, _| Ok(()), |_| {}).unwrap();
+/// }
+/// ```
+/// ```compile_fail,E0599
+/// use maleicacid_tuner_hal2_device::FrontendWorkerStopTicket;
+/// fn wrong_kind(ticket: FrontendWorkerStopTicket) { ticket.submit_until(std::time::Instant::now()).unwrap(); }
+/// ```
+/// Backend投入の準備時だけ発行し、通常停止・期限超過の回収票からは生成できない。
+#[derive(Debug)]
+#[must_use = "準備済み投入票は実行または取消してください"]
+pub struct FrontendWorkerPreparedSubmitTicket(FrontendWorkerStopTicket);
+
+impl FrontendWorkerPreparedSubmitTicket {
     pub fn submit(
         self,
     ) -> Result<Result<FrontendBackendSession, FrontendBackendSubmitFailure>, HalError> {
@@ -514,7 +547,7 @@ impl FrontendWorkerStopTicket {
             generation,
             reason,
             authority,
-        } = self.kind
+        } = self.0.kind
         else {
             return Err(HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -592,19 +625,27 @@ impl FrontendWorkerStopTicket {
         })?;
         Ok(match result {
             WorkerCleanupRun::Completed(result) => FrontendWorkerSubmitWait::Completed(result),
-            WorkerCleanupRun::Pending(authority) => FrontendWorkerSubmitWait::TimedOut(Self {
-                diagnostic_writer: self.diagnostic_writer,
-                kind: FrontendWorkerStopTicketKind::Retained {
-                    frontend_id,
-                    kind,
-                    generation,
-                    reason,
-                    authority,
-                },
-            }),
+            WorkerCleanupRun::Pending(authority) => {
+                FrontendWorkerSubmitWait::TimedOut(FrontendWorkerStopTicket {
+                    diagnostic_writer: self.0.diagnostic_writer,
+                    kind: FrontendWorkerStopTicketKind::Retained {
+                        frontend_id,
+                        kind,
+                        generation,
+                        reason,
+                        authority,
+                    },
+                })
+            }
         })
     }
 
+    pub fn complete(self) -> FrontendWorkerStopOutcome {
+        self.0.complete()
+    }
+}
+
+impl FrontendWorkerStopTicket {
     fn immediate(outcome: FrontendWorkerStopOutcome) -> Self {
         Self {
             kind: FrontendWorkerStopTicketKind::Immediate(outcome),
@@ -1301,7 +1342,7 @@ impl FrontendWorkerRegistry {
         kind: FrontendWorkerKind,
         plan: FrontendBackendTunePlan,
         previous_request: Option<FrontendTuneRequest>,
-    ) -> Result<FrontendWorkerStopTicket, HalError> {
+    ) -> Result<FrontendWorkerPreparedSubmitTicket, HalError> {
         let (frontend_id, generation) = plan.worker_identity();
         self.cleanup.retain(|(_, _, owner)| owner.is_pending());
         let key = FrontendWorkerKey { frontend_id, kind };
@@ -1321,7 +1362,7 @@ impl FrontendWorkerRegistry {
             &owner,
         );
         self.cleanup.push((key, generation, owner));
-        Ok(ticket)
+        Ok(FrontendWorkerPreparedSubmitTicket(ticket))
     }
 
     #[cfg(test)]
@@ -1534,12 +1575,12 @@ impl FrontendWorkerRegistry {
 
     pub fn start_with_prepared_submit<F, R, G>(
         &mut self,
-        ticket: FrontendWorkerStopTicket,
+        ticket: FrontendWorkerPreparedSubmitTicket,
         job: F,
         finish: G,
     ) -> Result<(), FrontendWorkerStartError>
     where
-        F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> R + Send + 'static,
+        F: FnOnce(FrontendWorkerContext, FrontendWorkerPreparedSubmitTicket) -> R + Send + 'static,
         R: Into<FrontendWorkerCompletion>,
         G: FnOnce(&mut FrontendWorkerTerminal<'_>) + Send + 'static,
     {
@@ -1549,9 +1590,9 @@ impl FrontendWorkerRegistry {
             generation,
             authority,
             ..
-        } = &ticket.kind
+        } = &ticket.0.kind
         else {
-            let (frontend_id, kind, generation) = match &ticket.kind {
+            let (frontend_id, kind, generation) = match &ticket.0.kind {
                 FrontendWorkerStopTicketKind::Immediate(
                     FrontendWorkerStopOutcome::StopRequestFailed {
                         frontend_id,

@@ -596,6 +596,22 @@ impl<'a> RuntimeQuery<'a> {
         })
     }
 
+    pub(crate) fn bound_demux_ids_for_replacement(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<Vec<DemuxRuntimeId>, HalError> {
+        let ids = self.registry.frontend_bound_demux_ids(frontend_id);
+        for id in &ids {
+            if self.registry.demux_runtime(*id).is_none() {
+                return Err(HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "bound demux runtime is missing during tune replacement",
+                ));
+            }
+        }
+        Ok(ids)
+    }
+
     pub(crate) fn bound_demux_runtime_generations(
         &self,
         frontend_id: FrontendRuntimeId,

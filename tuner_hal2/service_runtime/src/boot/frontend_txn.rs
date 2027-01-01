@@ -18,7 +18,7 @@ use maleicacid_tuner_hal2_demux::{DemuxRuntimeRollbackCommitRequest, DemuxRuntim
 use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
 use maleicacid_tuner_hal2_device::{
     BackendTuneRollbackFailure, BackendTuneStep, FrontendBackendSubmitFailure,
-    FrontendWorkerStopTicket,
+    FrontendWorkerPreparedSubmitTicket, FrontendWorkerStopTicket,
 };
 
 impl FrontendTxn<'_> {
@@ -490,10 +490,15 @@ impl<'a> FrontendTxn<'a> {
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
         let runtime = self.advertised_frontend_runtime_mut(frontend_id)?;
         runtime.clear_live_reader_and_mark_idle();
-        self.runtime.reset_and_unbind_bound_demuxes_for_frontend(
+        let result = self.runtime.reset_and_unbind_bound_demuxes_for_frontend(
             frontend_id,
             PipelineBoundaryReason::FrontendUnbind,
-        )
+        );
+        if let Err(error) = &result {
+            self.advertised_frontend_runtime_mut(frontend_id)?
+                .mark_stop_boundary_failed(error.clone());
+        }
+        result
     }
 
     pub(crate) fn close_frontend_live_data_and_unbind(
@@ -626,12 +631,12 @@ impl<'a> FrontendTxn<'a> {
 
     pub(crate) fn start_worker_with_prepared_submit<F, R, G>(
         &mut self,
-        ticket: FrontendWorkerStopTicket,
+        ticket: FrontendWorkerPreparedSubmitTicket,
         job: F,
         finish: G,
     ) -> Result<(), FrontendWorkerStartError>
     where
-        F: FnOnce(FrontendWorkerContext, FrontendWorkerStopTicket) -> R + Send + 'static,
+        F: FnOnce(FrontendWorkerContext, FrontendWorkerPreparedSubmitTicket) -> R + Send + 'static,
         R: Into<maleicacid_tuner_hal2_device::FrontendWorkerCompletion>,
         G: FnOnce(&mut FrontendWorkerTerminal<'_>) + Send + 'static,
     {
@@ -682,7 +687,7 @@ impl<'a> FrontendTxn<'a> {
         kind: FrontendWorkerKind,
         plan: maleicacid_tuner_hal2_device::FrontendBackendTunePlan,
         previous_request: Option<maleicacid_tuner_hal2_common::FrontendTuneRequest>,
-    ) -> Result<FrontendWorkerStopTicket, HalError> {
+    ) -> Result<FrontendWorkerPreparedSubmitTicket, HalError> {
         let control_fd = self
             .runtime
             .registry
