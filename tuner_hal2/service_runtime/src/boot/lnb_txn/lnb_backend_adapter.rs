@@ -6,12 +6,15 @@ use maleicacid_tuner_hal2_device::{
     FrontendBackendLnbApplyPlan, FrontendControlFd, FrontendLnbVoltage,
 };
 use maleicacid_tuner_hal2_lnb::{
-    LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbTone, LnbVoltage,
+    LnbBackendApplyOutcome, LnbElectricalState, LnbFailureKind, LnbFailureRecord, LnbFailureStep,
+    LnbTone, LnbVoltage,
 };
 
+use super::map_lnb_failure;
+use crate::boot::TunerServiceRuntime;
 use crate::registry::{
     FrontendRuntimeId, LnbPhysicalIoAuthority, LnbPhysicalIoPermit, LnbRegistryProfile,
-    LnbRuntimeId, RuntimeRegistry,
+    LnbRuntimeId,
 };
 use crate::{LnbBackendFailureClass, LnbBackendFailureDiagnosticRecord};
 
@@ -20,7 +23,7 @@ struct LnbFrontendIoSnapshot {
     frontend_id: FrontendRuntimeId,
     backend: FrontendBackendKind,
     device_path: std::path::PathBuf,
-    control_fd: Option<FrontendControlFd>,
+    control_fd: FrontendControlFd,
 }
 
 #[derive(Debug)]
@@ -33,27 +36,49 @@ pub(super) struct ServiceRuntimeLnbBackendSnapshot {
 
 impl ServiceRuntimeLnbBackendSnapshot {
     pub(super) fn new(
-        registry: &RuntimeRegistry,
+        service: &mut TunerServiceRuntime,
         target_lnb_id: LnbRuntimeId,
-    ) -> Result<Self, LnbFailureKind> {
+    ) -> Result<Self, HalError> {
+        let failed = |kind| {
+            map_lnb_failure(LnbFailureRecord {
+                lnb_id: target_lnb_id.0,
+                kind,
+                step: LnbFailureStep::ApplyBackend,
+            })
+        };
+        let registry = service.registry();
         let entry = registry
             .lnb(target_lnb_id)
-            .ok_or(LnbFailureKind::BackendApplyFailed)?;
-        registry.validated_lnb_frontend(entry)?;
+            .ok_or_else(|| failed(LnbFailureKind::BackendApplyFailed))?;
+        registry.validated_lnb_frontend(entry).map_err(failed)?;
         let frontend_entry = registry
             .lnb_control_frontend(target_lnb_id)
-            .ok_or(LnbFailureKind::BackendApplyFailed)?;
+            .ok_or_else(|| failed(LnbFailureKind::BackendApplyFailed))?;
+        let Some(runtime) = registry.frontend_runtime(frontend_entry.id) else {
+            let error = HalError::internal(
+                HalInternalKind::InvariantViolation,
+                "LNB voltage application requires shared control FD",
+            );
+            let record = LnbBackendFailureDiagnosticRecord {
+                lnb_id: target_lnb_id.0,
+                frontend_id: frontend_entry.id.0,
+                backend: frontend_entry.backend,
+                device_path: frontend_entry.device_path.clone(),
+                class: LnbBackendFailureClass::Rejected,
+                error: error.clone(),
+            };
+            service.record_lnb_backend_failure_diagnostic(record);
+            return Err(error);
+        };
         let frontend = LnbFrontendIoSnapshot {
             frontend_id: frontend_entry.id,
             backend: frontend_entry.backend,
             device_path: frontend_entry.device_path.clone(),
-            control_fd: registry
-                .frontend_runtime(frontend_entry.id)
-                .map(|runtime| runtime.frontend_control_fd()),
+            control_fd: runtime.frontend_control_fd(),
         };
         let authority = registry
             .lnb_physical_io_authority(target_lnb_id)
-            .ok_or(LnbFailureKind::BackendApplyFailed)?;
+            .ok_or_else(|| failed(LnbFailureKind::BackendApplyFailed))?;
         Ok(Self {
             target_lnb_id,
             profile: entry.profile,
@@ -97,11 +122,7 @@ impl<'permit, 'gate> ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
         {
             return Ok(false);
         }
-        self.snapshot
-            .frontend
-            .control_fd
-            .as_ref()
-            .map_or(Ok(false), FrontendControlFd::has_retained_power)
+        self.snapshot.frontend.control_fd.has_retained_power()
     }
 
     pub(super) fn record_rejected_control_error(
@@ -153,20 +174,13 @@ impl<'permit, 'gate> ServiceRuntimeLnbProfileAdapter<'permit, 'gate> {
         }
         if profile != LnbRegistryProfile::NoPower {
             let frontend = &self.snapshot.frontend;
-            let outcome = if let Some(control_fd) = &frontend.control_fd {
-                let plan = FrontendBackendLnbApplyPlan::new(
-                    frontend.backend,
-                    FrontendDevicePath::new(frontend.device_path.clone()),
-                    device_voltage(state.voltage),
-                    control_fd.clone(),
-                );
-                apply_frontend_backend_lnb_voltage_classified(&plan)
-            } else {
-                FrontendBackendLnbApplyOutcome::Rejected(HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "LNB voltage application requires shared control FD",
-                ))
-            };
+            let plan = FrontendBackendLnbApplyPlan::new(
+                frontend.backend,
+                FrontendDevicePath::new(frontend.device_path.clone()),
+                device_voltage(state.voltage),
+                frontend.control_fd.clone(),
+            );
+            let outcome = apply_frontend_backend_lnb_voltage_classified(&plan);
             match outcome {
                 FrontendBackendLnbApplyOutcome::Applied => {}
                 FrontendBackendLnbApplyOutcome::Rejected(error) => {
@@ -218,42 +232,173 @@ mod tests {
     use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
 
     #[test]
-    fn missing_control_fd_is_rejected_before_voltage_plan_construction() {
+    fn no_power_safe_apply_requires_no_retained_fd_or_physical_io() {
         let id = LnbRuntimeId(10001);
+        let mut service = runtime_with_lnb(LnbRegistryProfile::NoPower);
+        let authority = service.registry().lnb_physical_io_authority(id).unwrap();
+        authority
+            .execute(|permit| {
+                let snapshot = ServiceRuntimeLnbBackendSnapshot::new(&mut service, id)?;
+                assert!(!snapshot.frontend.control_fd.has_retained_power()?);
+                let mut adapter = ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit).unwrap();
+                assert_eq!(
+                    adapter.apply_lnb_state(id, LnbElectricalState::safe()),
+                    LnbBackendApplyOutcome::Applied
+                );
+                assert!(adapter.take_failure_diagnostic().is_none());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn quarantined_close_checks_owner_for_logical_and_entire_rail_for_physical() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use maleicacid_tuner_hal2_common::{
+            FrontendIsdbtPartialReceptionRequirement, FrontendStreamIdKind, FrontendSystem,
+            FrontendTuneRequest, HalInvalidStateKind,
+        };
+        use maleicacid_tuner_hal2_device::{FrontendWorkerCancelReason, FrontendWorkerKind};
+        use maleicacid_tuner_hal2_lnb::{LnbLifecycleReason, LnbRuntimeState};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let a = LnbRuntimeId(10001);
+        let b = LnbRuntimeId(10002);
+        let reason = LnbLifecycleReason::OwnerLoss;
+        let request = FrontendTuneRequest {
+            system: FrontendSystem::IsdbS,
+            frequency: 1_049_480_000,
+            end_frequency: None,
+            stream_id: Some(0x4010),
+            stream_id_kind: Some(FrontendStreamIdKind::AbsoluteStreamId),
+            bandwidth_hz: None,
+            symbol_rate: Some(28_860_000),
+            isdbt_layer_settings: Vec::new(),
+            partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+        };
         for profile in [
             LnbRegistryProfile::EarthPt1FixedLnb,
             LnbRegistryProfile::Px4Device15VOnly,
-            LnbRegistryProfile::NoPower,
         ] {
-            let service = runtime_with_lnb(profile);
-            let authority = service.registry().lnb_physical_io_authority(id).unwrap();
-            authority
-                .execute(|permit| {
-                    let mut snapshot =
-                        ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap();
-                    snapshot.frontend.control_fd = None;
-                    let mut adapter =
-                        ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit).unwrap();
-                    let state = LnbElectricalState::safe();
-                    let outcome = adapter.apply_lnb_state(id, state);
-                    let diagnostic = adapter.take_failure_diagnostic();
-                    if profile == LnbRegistryProfile::NoPower {
-                        assert_eq!(outcome, LnbBackendApplyOutcome::Applied);
-                        assert!(diagnostic.is_none());
-                    } else {
-                        assert_eq!(
-                            outcome,
-                            LnbBackendApplyOutcome::Rejected(LnbFailureKind::BackendApplyFailed)
+            for logical in [false, true] {
+                for worker_id in [1, 2] {
+                    let mut service = shared_power_profile_runtime(profile);
+                    crate::tests::apply_public_voltage_for_test(
+                        &mut service,
+                        a.0,
+                        LnbVoltageRequest::Voltage15V,
+                    );
+                    if logical {
+                        crate::tests::apply_public_voltage_for_test(
+                            &mut service,
+                            b.0,
+                            LnbVoltageRequest::Voltage15V,
                         );
-                        let record = diagnostic.unwrap();
-                        assert_eq!(record.lnb_id, id.0);
-                        assert_eq!(record.frontend_id, 1);
-                        assert_eq!(record.class, LnbBackendFailureClass::Rejected);
-                        assert!(matches!(record.error, HalError::Internal { .. }));
                     }
-                    Ok(())
-                })
-                .unwrap();
+                    let generation = crate::tests::commit_single_candidate_auto_scan_for_test(
+                        &mut service,
+                        worker_id,
+                        &request,
+                    );
+                    let (started, running) = mpsc::channel();
+                    let (release, waiting) = mpsc::channel();
+                    crate::tests::start_frontend_worker_fixture(
+                        &mut service,
+                        worker_id,
+                        FrontendWorkerKind::Scan,
+                        generation,
+                        move |_| {
+                            started.send(()).unwrap();
+                            let _ = waiting.recv();
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    running.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert!(service
+                        .has_frontend_cleanup_obligations(FrontendRuntimeId(worker_id), None));
+                    assert!(!service.registry().lnb_has_active_control_worker(a).unwrap());
+                    service.record_lnb_drop_leak(a.0).unwrap();
+                    assert_eq!(
+                        service
+                            .registry()
+                            .lnb_close_requires_quarantine_recovery(a, reason),
+                        Ok(!logical)
+                    );
+                    let authority = service.registry().lnb_physical_io_authority(a).unwrap();
+                    authority
+                        .execute(|_| {
+                            let prepared = service
+                                .lnb_mutation_context()
+                                .prepare_lnb_lifecycle_close(a, reason);
+                            if logical && worker_id == 2 {
+                                let completed = prepared
+                                    .unwrap()
+                                    .complete_for_test(LnbBackendApplyOutcome::Applied);
+                                assert_eq!(
+                                    service
+                                        .lnb_mutation_context()
+                                        .finish_lnb_lifecycle_close(completed)
+                                        .unwrap(),
+                                    LnbRuntimeState::Quarantined
+                                );
+                                assert_eq!(
+                                    service
+                                        .registry()
+                                        .lnb_runtime(a)
+                                        .unwrap()
+                                        .public_voltage_demand(),
+                                    None
+                                );
+                            } else {
+                                assert_eq!(
+                                    prepared.err(),
+                                    Some(HalError::invalid_state(
+                                        HalInvalidStateKind::InvalidLifecycle,
+                                        "LNB close recovery still has frontend cleanup obligations"
+                                    ))
+                                );
+                                assert_eq!(
+                                    service
+                                        .registry()
+                                        .lnb_runtime(a)
+                                        .unwrap()
+                                        .public_voltage_demand(),
+                                    Some(LnbVoltage::Voltage15V)
+                                );
+                            }
+                            assert_eq!(
+                                service.registry().lnb_committed_rail_voltage(a),
+                                Some(LnbVoltage::Voltage15V)
+                            );
+                            assert_eq!(
+                                service
+                                    .registry()
+                                    .lnb_runtime(b)
+                                    .unwrap()
+                                    .public_voltage_demand(),
+                                logical.then_some(LnbVoltage::Voltage15V)
+                            );
+                            Ok(())
+                        })
+                        .unwrap();
+                    let ticket = service.frontend_txn().request_worker_stop_for_join(
+                        FrontendRuntimeId(worker_id),
+                        FrontendWorkerKind::Scan,
+                        FrontendWorkerCancelReason::FrontendClosing,
+                    );
+                    release.send(()).unwrap();
+                    assert!(matches!(
+                        ticket.complete(),
+                        maleicacid_tuner_hal2_device::FrontendWorkerStopOutcome::Completed {
+                            result: Ok(()),
+                            cleanup_result: Ok(()),
+                            ..
+                        }
+                    ));
+                }
+            }
         }
     }
 
@@ -597,7 +742,7 @@ mod tests {
                     );
                     Ok((
                         control,
-                        ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap(),
+                        ServiceRuntimeLnbBackendSnapshot::new(&mut service, id).unwrap(),
                     ))
                 })
                 .unwrap();
@@ -625,8 +770,7 @@ mod tests {
 
             authority
                 .execute(|permit| {
-                    let fresh =
-                        ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id).unwrap();
+                    let fresh = ServiceRuntimeLnbBackendSnapshot::new(&mut service, id).unwrap();
                     // 旧・新どちらの読取りsnapshotも準備済み変更ではない。実ioctlを省略しない。
                     for snapshot in [snapshot, fresh] {
                         let mut adapter =
@@ -878,8 +1022,7 @@ mod tests {
                             )?;
                             assert_eq!(control.has_retained_power()?, retain_fd);
                             let snapshot =
-                                ServiceRuntimeLnbBackendSnapshot::new(service.registry(), id)
-                                    .unwrap();
+                                ServiceRuntimeLnbBackendSnapshot::new(&mut service, id).unwrap();
                             let adapter =
                                 ServiceRuntimeLnbProfileAdapter::new(snapshot, &permit).unwrap();
                             let confirmed_state = LnbElectricalState {

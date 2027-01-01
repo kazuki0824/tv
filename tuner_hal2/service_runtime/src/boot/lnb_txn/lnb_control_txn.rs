@@ -279,14 +279,7 @@ impl LnbControlTxn<'_> {
         candidate: maleicacid_tuner_hal2_lnb::LnbElectricalState,
         origin: ApplyOrigin,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        let backend = ServiceRuntimeLnbBackendSnapshot::new(self.runtime.registry(), lnb_key)
-            .map_err(|kind| {
-                map_lnb_failure(maleicacid_tuner_hal2_lnb::LnbFailureRecord {
-                    lnb_id: lnb_key.0,
-                    kind,
-                    step: maleicacid_tuner_hal2_lnb::LnbFailureStep::ApplyBackend,
-                })
-            })?;
+        let backend = ServiceRuntimeLnbBackendSnapshot::new(self.runtime, lnb_key)?;
         let registry = self.runtime.registry_mut();
         // レールの確定値を変更予約と同じregistry借用内で取得する。Applying/Closing中は
         // 同じレールへの後続の電圧変更・closeが拒否されるので、予約を跨ぐ旧snapshotは存在しない。

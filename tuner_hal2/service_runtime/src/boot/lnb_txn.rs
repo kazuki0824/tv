@@ -7,8 +7,8 @@ use maleicacid_tuner_hal2_common::{
 use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
 use maleicacid_tuner_hal2_lnb::{
     LnbBackendApplyOutcome, LnbCompletionFailure, LnbElectricalState, LnbFailureKind,
-    LnbFailureRecord, LnbFailureStep, LnbLifecycleReason, LnbRuntimeState,
-    LnbVoltage as RuntimeLnbVoltage, PreparedLnbClose,
+    LnbFailureRecord, LnbLifecycleReason, LnbRuntimeState, LnbVoltage as RuntimeLnbVoltage,
+    PreparedLnbClose,
 };
 
 use self::lnb_backend_adapter::{
@@ -166,37 +166,23 @@ impl<'a> LnbMutationContext<'a> {
             ));
         }
         if quarantined {
-            let frontend_ids: Vec<_> = self
-                .runtime
-                .registry()
-                .lnb_rail_frontend_ids(lnb_key)
-                .collect();
-            for frontend_id in frontend_ids {
-                // 論理解放でpeerの物理給電・workerには触れない。物理回収する場合だけレール全体を照合する。
-                if !physical_recovery && frontend_id != owner_frontend_id {
-                    continue;
-                }
-                // 固定給電解放と同じく正規の物理回収受付を照合し、slotの残存だけでは拒否しない。
-                if self
-                    .runtime
-                    .frontend_txn()
-                    .has_frontend_cleanup_obligations(frontend_id, None)
-                {
-                    return Err(HalError::invalid_state(
-                        HalInvalidStateKind::InvalidLifecycle,
-                        "LNB close recovery still has frontend cleanup obligations",
-                    ));
-                }
+            // 論理解放では自所有者だけ、物理回収ではレール全体の未回収義務を照合する。
+            let has_obligations = if physical_recovery {
+                registry
+                    .lnb_rail_frontend_ids(lnb_key)
+                    .any(|id| self.runtime.has_frontend_cleanup_obligations(id, None))
+            } else {
+                self.runtime
+                    .has_frontend_cleanup_obligations(owner_frontend_id, None)
+            };
+            if has_obligations {
+                return Err(HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "LNB close recovery still has frontend cleanup obligations",
+                ));
             }
         }
-        let backend = ServiceRuntimeLnbBackendSnapshot::new(self.runtime.registry(), lnb_key)
-            .map_err(|kind| {
-                map_lnb_failure(LnbFailureRecord {
-                    lnb_id: lnb_key.0,
-                    kind,
-                    step: LnbFailureStep::ApplyBackend,
-                })
-            })?;
+        let backend = ServiceRuntimeLnbBackendSnapshot::new(self.runtime, lnb_key)?;
         let runtime_close = self
             .runtime
             .registry_mut()

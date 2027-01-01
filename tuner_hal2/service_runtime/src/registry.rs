@@ -2344,6 +2344,115 @@ mod single_use_contract_tests {
     use super::*;
 
     #[test]
+    fn missing_lnb_control_runtime_rejects_preparation_without_reserving() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
+        use crate::{LnbBackendFailureClass, StartupDiagnosticRecord};
+        use maleicacid_tuner_hal2_common::HalInternalKind;
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::{LnbBackendApplyOutcome, LnbLifecycleReason};
+        let id = LnbRuntimeId(10001);
+        let frontend = FrontendRuntimeId(1);
+        for profile in [
+            LnbRegistryProfile::EarthPt1FixedLnb,
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::NoPower,
+        ] {
+            for closing in [false, true] {
+                let mut service = runtime_with_lnb(profile);
+                let runtime = service.registry().lnb_runtime(id).unwrap();
+                let before = (
+                    runtime.state(),
+                    runtime.generation(),
+                    runtime.last_failure().cloned(),
+                );
+                let voltage = service.registry().lnb_committed_rail_voltage(id);
+                let existing = service.diagnostics().len();
+                let removed = service
+                    .registry_mut_for_test()
+                    .frontend_runtimes
+                    .remove(&frontend)
+                    .unwrap();
+                let error = if closing {
+                    service
+                        .lnb_mutation_context()
+                        .prepare_lnb_lifecycle_close(id, LnbLifecycleReason::PublicClose)
+                        .err()
+                        .expect("missing control runtime must reject close preparation")
+                } else {
+                    service
+                        .lnb_control_txn()
+                        .prepare_voltage(id.0, LnbVoltageRequest::None)
+                        .err()
+                        .expect("missing control runtime must reject voltage preparation")
+                };
+                assert_eq!(
+                    error,
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "LNB voltage application requires shared control FD",
+                    )
+                );
+                let runtime = service.registry().lnb_runtime(id).unwrap();
+                assert_eq!(
+                    (
+                        runtime.state(),
+                        runtime.generation(),
+                        runtime.last_failure().cloned()
+                    ),
+                    before
+                );
+                assert_eq!(service.registry().lnb_committed_rail_voltage(id), voltage);
+                assert_eq!(service.diagnostics().len(), existing + 1);
+                let StartupDiagnosticRecord::LnbBackendFailure { record } =
+                    service.diagnostics().last().unwrap()
+                else {
+                    panic!("missing runtime must emit a typed backend diagnostic");
+                };
+                assert_eq!(record.lnb_id, id.0);
+                assert_eq!(record.frontend_id, frontend.0);
+                assert_eq!(
+                    record.backend,
+                    service.registry().frontend(frontend).unwrap().backend
+                );
+                assert_eq!(record.device_path, PathBuf::from("/dev/null"));
+                assert_eq!(record.class, LnbBackendFailureClass::Rejected);
+                assert_eq!(record.error, error);
+                assert!(service
+                    .registry_mut_for_test()
+                    .frontend_runtimes
+                    .insert(frontend, removed)
+                    .is_none());
+                // 元の保持先を戻した同じruntimeで再準備・確定でき、失敗時の予約が残っていない。
+                let authority = service.registry().lnb_physical_io_authority(id).unwrap();
+                authority
+                    .execute(|_| {
+                        if closing {
+                            let prepared = service
+                                .lnb_mutation_context()
+                                .prepare_lnb_lifecycle_close(id, LnbLifecycleReason::PublicClose)?;
+                            service
+                                .lnb_mutation_context()
+                                .finish_lnb_lifecycle_close(
+                                    prepared.complete_for_test(LnbBackendApplyOutcome::Applied),
+                                )
+                                .unwrap();
+                        } else {
+                            let prepared = service
+                                .lnb_control_txn()
+                                .prepare_voltage(id.0, LnbVoltageRequest::None)?;
+                            service
+                                .lnb_control_txn()
+                                .finish(prepared.complete_for_test(LnbBackendApplyOutcome::Applied))
+                                .unwrap();
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn frontend_demux_start_guard_is_single_use() {
         static_assertions::assert_not_impl_any!(FrontendDemuxStartGuard: Clone, Copy);
 

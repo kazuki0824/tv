@@ -106,6 +106,15 @@ pub(crate) struct FrontendTxn<'a> {
 }
 
 impl TunerServiceRuntime {
+    pub(crate) fn has_frontend_cleanup_obligations(
+        &self,
+        frontend_id: FrontendRuntimeId,
+        proven_generation: Option<u64>,
+    ) -> bool {
+        self.frontend_workers
+            .has_frontend_cleanup_obligations(frontend_id, proven_generation)
+    }
+
     pub(crate) fn frontend_txn(&mut self) -> FrontendTxn<'_> {
         FrontendTxn { runtime: self }
     }
@@ -681,7 +690,6 @@ impl<'a> FrontendTxn<'a> {
         proven_generation: Option<u64>,
     ) -> bool {
         self.runtime
-            .frontend_workers
             .has_frontend_cleanup_obligations(frontend_id, proven_generation)
     }
 
