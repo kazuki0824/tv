@@ -376,7 +376,7 @@ impl TunerServiceRuntime {
         &self,
         frontend_id: FrontendRuntimeId,
         request: &FrontendTuneRequest,
-    ) -> Result<FrontendRegistryEntry, HalError> {
+    ) -> Result<&FrontendRegistryEntry, HalError> {
         let entry = self
             .frontend_entry(frontend_id)
             .ok_or(HalError::Unsupported(
@@ -385,7 +385,7 @@ impl TunerServiceRuntime {
         validate_frontend_request_invalid_arguments_against_entry(entry, request)?;
         validate_frontend_request_availability_against_entry(entry, request)?;
         validate_frontend_lnb_candidate(self, entry, request)?;
-        Ok(entry.clone())
+        Ok(entry)
     }
 
     pub fn backend_scan_candidates_for_entry(

@@ -8,7 +8,6 @@ use crate::cleanup_execution::{
     SharedCleanupDiagnostics,
 };
 use crate::diagnostics::WorkerFailureCategory;
-use crate::registry::FrontendRegistryEntry;
 use crate::worker_failure_classifier::WorkerFailureClassifier;
 use crate::worker_runtime::{
     WorkerRuntime, WorkerRuntimeReaperGroupUpdate, WorkerRuntimeReaperQueue,
@@ -5092,7 +5091,6 @@ struct CommittedTuneReplacement {
     object_generation: AidlObjectGeneration,
     frontend_id: FrontendRuntimeId,
     generation: u64,
-    entry: FrontendRegistryEntry,
     request: FrontendTuneRequest,
     tune_notifier: FrontendTuneNotifier,
     cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
@@ -5374,12 +5372,18 @@ fn finish_committed_tune_replacement(
                 ),
             );
         }
-        FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, &transition.entry)?;
+        let entry = guard
+            .frontend_entry(frontend_id)
+            .ok_or(HalError::Unsupported(
+                "frontend runtime entry is not available",
+            ))?;
+        FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, entry)?;
+        let backend = entry.backend;
         let plan = FrontendBackendTunePlan::new(
             frontend_id,
             generation,
-            transition.entry.backend,
-            FrontendDevicePath::new(transition.entry.device_path.clone()),
+            backend,
+            FrontendDevicePath::new(entry.device_path.clone()),
             transition.request.clone(),
         );
         let ticket =
@@ -5387,7 +5391,6 @@ fn finish_committed_tune_replacement(
                 .frontend_txn()
                 .prepare_backend_submit(FrontendWorkerKind::Tune, plan, None)?;
         let runtime_for_worker = Arc::clone(runtime);
-        let backend = transition.entry.backend;
         let tune_notifier = transition.tune_notifier;
         let (activation_sender, activation_receiver) = mpsc::sync_channel(1);
         #[cfg(test)]
@@ -5577,7 +5580,7 @@ pub(crate) fn start_frontend_backend_tune_worker(
         frontend_id,
     )?;
     let entry = guard.validate_frontend_request_for_id(frontend_id, &request)?;
-    FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, &entry)?;
+    FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, entry)?;
     if guard
         .frontend_txn()
         .is_stable_locked_tune_reentry(frontend_id, &request)?
@@ -5771,7 +5774,6 @@ pub(crate) fn start_frontend_backend_tune_worker(
             object_generation,
             frontend_id,
             generation,
-            entry,
             request,
             tune_notifier,
             cleanup_diagnostic_sink,
@@ -6120,7 +6122,6 @@ struct CommittedScanReplacement {
     object_generation: AidlObjectGeneration,
     frontend_id: FrontendRuntimeId,
     generation: u64,
-    entry: FrontendRegistryEntry,
     scan_request: FrontendScanRequest,
     candidates: Vec<FrontendTuneRequest>,
     locked_continuation: bool,
@@ -6226,7 +6227,12 @@ fn finish_committed_scan_replacement(
                 Some(continuation),
             );
         }
-        FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, &transition.entry)?;
+        let entry = guard
+            .frontend_entry(frontend_id)
+            .ok_or(HalError::Unsupported(
+                "frontend runtime entry is not available",
+            ))?;
+        FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, entry)?;
         let first_candidate = transition.candidates.first().cloned().ok_or_else(|| {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -6234,8 +6240,8 @@ fn finish_committed_scan_replacement(
             )
         })?;
         let runtime_for_worker = Arc::clone(runtime);
-        let backend = transition.entry.backend;
-        let device_path = FrontendDevicePath::new(transition.entry.device_path);
+        let backend = entry.backend;
+        let device_path = FrontendDevicePath::new(entry.device_path.clone());
         let plan = FrontendBackendTunePlan::new(
             frontend_id,
             generation,
@@ -6422,7 +6428,7 @@ fn start_frontend_backend_scan_session_worker_impl(
         AidlObjectKind::Frontend,
     )?;
     let frontend_id = resolve_frontend_object_for_method(&guard, object_id, object_generation)?;
-    let (entry, candidates, running_scan_generation, is_locked_continuation) = loop {
+    let (candidates, running_scan_generation, is_locked_continuation) = loop {
         guard = wait_for_frontend_reaper_release(
             &runtime,
             &reaper,
@@ -6438,20 +6444,15 @@ fn start_frontend_backend_scan_session_worker_impl(
         // 継続ENDは物理探索を行わない。現世代の判定からfenceまで状態ロックを維持する。
         if is_locked_continuation || fixed_power.is_some() {
             if !is_locked_continuation {
-                FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, &entry)?;
+                FrontendTuneScanTxn::validate_fixed_power_before_begin(&guard, entry)?;
             }
             let candidates =
-                guard.scan_candidates_for_frontend_entry(&entry, &scan_request.1, scan_mode)?;
+                guard.scan_candidates_for_frontend_entry(entry, &scan_request.1, scan_mode)?;
             let running_scan_generation = frontend
                 .active_scan_session()
                 .filter(|session| session.phase() == FrontendScanPhase::Running)
                 .map(|_| frontend.generation());
-            break (
-                entry,
-                candidates,
-                running_scan_generation,
-                is_locked_continuation,
-            );
+            break (candidates, running_scan_generation, is_locked_continuation);
         }
         drop(guard);
         #[cfg(test)]
@@ -6674,7 +6675,6 @@ fn start_frontend_backend_scan_session_worker_impl(
             object_generation,
             frontend_id,
             generation,
-            entry,
             scan_request,
             candidates,
             locked_continuation: is_locked_continuation,
@@ -11791,7 +11791,7 @@ mod scan_contract_tests {
                         None
                     };
                     let request = fixed_power_isdbs_request(Some(0x4010));
-                    let (previous_generation, generation, entry, sink, before) = {
+                    let (previous_generation, generation, sink, before) = {
                         let mut guard = runtime.lock().unwrap();
                         let mut txn = guard.frontend_txn();
                         let generation = txn
@@ -11819,7 +11819,6 @@ mod scan_contract_tests {
                         (
                             generation,
                             next,
-                            guard.registry().frontend(frontend_id).unwrap().clone(),
                             guard.frontend_worker_cleanup_diagnostic_sink(),
                             guard
                                 .registry()
@@ -11855,7 +11854,6 @@ mod scan_contract_tests {
                             object_generation: object.generation(),
                             frontend_id,
                             generation,
-                            entry,
                             scan_request: (FrontendScanMode::Auto, request.clone()),
                             candidates: vec![request],
                             locked_continuation: true,
