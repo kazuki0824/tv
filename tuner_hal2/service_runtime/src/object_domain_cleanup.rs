@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use maleicacid_tuner_hal2_common::HalError;
-use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
+use maleicacid_tuner_hal2_domain_request::AidlObjectKind;
 
 pub use crate::object_close_txn::ObjectDomainCleanupCommand;
 
@@ -59,50 +59,6 @@ impl PartialEq for ObjectDomainCleanupIdentity {
 }
 
 impl Eq for ObjectDomainCleanupIdentity {}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ObjectDomainCleanupOutcome {
-    object_id: AidlObjectId,
-    generation: AidlObjectGeneration,
-    cleanup_kind: ObjectDomainCleanupKind,
-    result: Result<(), HalError>,
-}
-
-impl ObjectDomainCleanupOutcome {
-    pub(crate) fn completed(
-        object_id: AidlObjectId,
-        generation: AidlObjectGeneration,
-        cleanup_kind: ObjectDomainCleanupKind,
-        result: Result<(), HalError>,
-    ) -> Self {
-        Self {
-            object_id,
-            generation,
-            cleanup_kind,
-            result,
-        }
-    }
-
-    pub fn object_kind(&self) -> AidlObjectKind {
-        self.cleanup_kind.object_kind()
-    }
-
-    pub fn object_id(&self) -> AidlObjectId {
-        self.object_id
-    }
-
-    pub fn generation(&self) -> AidlObjectGeneration {
-        self.generation
-    }
-
-    pub fn cleanup_kind(&self) -> ObjectDomainCleanupKind {
-        self.cleanup_kind
-    }
-
-    pub(crate) fn result(&self) -> Result<(), HalError> {
-        self.result.clone()
-    }
-}
 
 pub trait ObjectDomainCleanupExecutor {
     fn execute_frontend_cleanup(

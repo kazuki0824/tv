@@ -7,7 +7,6 @@ use maleicacid_tuner_hal2_common::{
 
 use crate::apply_txn::{
     finish_lnb_state_apply, prepare_fixed_power_off_recovery, prepare_lnb_state_apply,
-    prepare_public_lnb_voltage_apply,
 };
 use crate::lifecycle_txn::{finish_lnb_close, prepare_lnb_close_for_rail};
 use crate::runtime::LnbOwnerIdentity;
@@ -518,11 +517,7 @@ impl LnbRailRegistry {
         let runtime = self
             .runtime_mut(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        if public_voltage {
-            prepare_public_lnb_voltage_apply(runtime, target)
-        } else {
-            prepare_lnb_state_apply(runtime, target)
-        }
+        prepare_lnb_state_apply(runtime, target, public_voltage)
     }
 
     pub fn prepare_fixed_power_off(
@@ -546,7 +541,7 @@ impl LnbRailRegistry {
         let mut prepared = match runtime.state() {
             crate::LnbRuntimeState::Quarantined => prepare_fixed_power_off_recovery(runtime),
             crate::LnbRuntimeState::Open => {
-                prepare_lnb_state_apply(runtime, LnbElectricalState::safe())
+                prepare_lnb_state_apply(runtime, LnbElectricalState::safe(), false)
             }
             _ => return Err(Self::missing_runtime_failure(id)),
         }?;
@@ -822,22 +817,14 @@ impl LnbRailRegistry {
         let runtime = self
             .runtime_mut(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        if runtime.state() != crate::LnbRuntimeState::Open {
-            return Err(LnbFailureRecord {
-                lnb_id: id.0,
-                kind: LnbFailureKind::InvalidState,
-                step: LnbFailureStep::ValidateState,
-            });
-        }
-        runtime.set_callback_registered(registered);
-        Ok(())
+        runtime.set_callback_registered(registered)
     }
 
     pub fn record_drop_leak(&mut self, id: LnbRuntimeId) -> Result<(), LnbFailureRecord> {
         let runtime = self
             .runtime_mut(id)
             .ok_or_else(|| Self::missing_runtime_failure(id))?;
-        runtime.record_unclosed_drop().map(|_| ())
+        runtime.record_unclosed_drop()
     }
 
     /// 公開制御の非対応判定では物理I/Oを開始しないため、通常の電圧適用中も公開寿命内とする。

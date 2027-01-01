@@ -114,7 +114,6 @@ pub use object_close_txn::{
 };
 pub use object_domain_cleanup::{
     ObjectDomainCleanupCommand, ObjectDomainCleanupExecutor, ObjectDomainCleanupKind,
-    ObjectDomainCleanupOutcome,
 };
 pub use object_lifecycle::{
     aidl_cleanup_recovery_requests, aidl_object_cleanup_dependency,

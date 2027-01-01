@@ -2,8 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::registry::LnbRegistryProfile;
 use maleicacid_tuner_hal2_common::{
-    FrontendBackendKind, FrontendSystem, HalError, HalInternalKind, HalInvalidArgumentKind,
-    HalInvalidStateKind,
+    FrontendBackendKind, FrontendRuntimeId, FrontendSystem, HalError, HalInternalKind,
+    HalInvalidArgumentKind, HalInvalidStateKind,
 };
 use maleicacid_tuner_hal2_device::{FrontendRuntimeState, FrontendSignalState};
 use maleicacid_tuner_hal2_domain_request::{
@@ -306,7 +306,10 @@ fn frontend_runtime_stream_id_list(
         target.generation(),
         AidlObjectKind::Frontend,
     )?;
-    Ok(query.frontend_runtime_snapshot(frontend_id)?.stream_id_list)
+    Ok(query
+        .frontend_runtime(FrontendRuntimeId(frontend_id))?
+        .stream_id_list()
+        .map(<[i32]>::to_vec))
 }
 
 fn prepare_object_query_request(

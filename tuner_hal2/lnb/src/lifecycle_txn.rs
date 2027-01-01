@@ -86,15 +86,6 @@ pub(crate) fn prepare_lnb_close_for_rail(
     let released_drop_cleanup = logical_close
         && reason == LnbLifecycleReason::OwnerLoss
         && runtime.has_released_drop_leak();
-    prepare_lnb_close_with_shared_rail(runtime, reason, logical_close, released_drop_cleanup)
-}
-
-fn prepare_lnb_close_with_shared_rail(
-    runtime: &mut LnbRuntime,
-    reason: LnbLifecycleReason,
-    logical_close: bool,
-    released_drop_cleanup: bool,
-) -> Result<PreparedLnbClose, LnbFailureRecord> {
     if logical_close
         && runtime.state() == LnbRuntimeState::Quarantined
         && !(reason == LnbLifecycleReason::OwnerLoss && runtime.has_only_drop_leak())

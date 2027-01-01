@@ -186,13 +186,19 @@ impl LnbRuntime {
         }
     }
 
-    pub(crate) fn set_callback_registered(&mut self, registered: bool) {
-        if matches!(
-            self.state,
-            LnbRuntimeState::Open | LnbRuntimeState::Applying
-        ) {
-            self.callback_registered = registered;
+    pub(crate) fn set_callback_registered(
+        &mut self,
+        registered: bool,
+    ) -> Result<(), LnbFailureRecord> {
+        if self.state != LnbRuntimeState::Open {
+            return Err(LnbFailureRecord {
+                lnb_id: self.lnb_id.0,
+                kind: LnbFailureKind::InvalidState,
+                step: LnbFailureStep::ValidateState,
+            });
         }
+        self.callback_registered = registered;
+        Ok(())
     }
 
     pub(crate) fn reopen_after_public_open(&mut self) -> Result<(), LnbFailureRecord> {
@@ -437,11 +443,9 @@ impl LnbRuntime {
         })
     }
 
-    pub(crate) fn record_unclosed_drop(
-        &mut self,
-    ) -> Result<Option<LnbFailureRecord>, LnbFailureRecord> {
+    pub(crate) fn record_unclosed_drop(&mut self) -> Result<(), LnbFailureRecord> {
         if self.state == LnbRuntimeState::Closed {
-            return Ok(None);
+            return Ok(());
         }
         if matches!(
             self.state,
@@ -457,17 +461,14 @@ impl LnbRuntime {
         }
         self.drop_leak_recorded = true;
         self.callback_registered = false;
-        let record = LnbFailureRecord {
-            lnb_id: self.lnb_id.0,
-            kind: LnbFailureKind::DropWithoutClose,
-            step: LnbFailureStep::DropLeakRecord,
-        };
         // 既に隔離された物理失敗は、漏れの記録によって上書きしない。
         if self.state != LnbRuntimeState::Quarantined {
-            self.state = LnbRuntimeState::Quarantined;
-            self.last_failure = Some(record.clone());
+            self.quarantine(
+                LnbFailureKind::DropWithoutClose,
+                LnbFailureStep::DropLeakRecord,
+            );
         }
-        Ok(Some(record))
+        Ok(())
     }
 }
 
@@ -496,8 +497,11 @@ mod tests {
     #[test]
     fn drop_leak_records_quarantine_without_backend_cleanup() {
         let mut runtime = LnbRuntime::new(LnbRuntimeId(7));
-        let record = runtime.record_unclosed_drop().unwrap().unwrap();
-        assert_eq!(record.kind, LnbFailureKind::DropWithoutClose);
+        runtime.record_unclosed_drop().unwrap();
+        assert_eq!(
+            runtime.last_failure().unwrap().kind,
+            LnbFailureKind::DropWithoutClose
+        );
         assert_eq!(runtime.state(), LnbRuntimeState::Quarantined);
         assert!(runtime.drop_leak_recorded());
     }

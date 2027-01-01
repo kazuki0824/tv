@@ -22,13 +22,14 @@ impl FrontendWorkerTerminationUseCase {
         runtime: &mut TunerServiceRuntime,
         event: FrontendWorkerTerminalEvent,
     ) -> Result<FrontendWorkerTerminalEventAcceptance, HalError> {
-        let snapshot = runtime
-            .query()
-            .frontend_runtime(event.frontend_id())?
-            .snapshot();
-        if snapshot.generation != event.owner_generation() {
-            return Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale);
-        }
+        let state = {
+            let query = runtime.query();
+            let frontend = query.frontend_runtime(event.frontend_id())?;
+            if frontend.generation() != event.owner_generation() {
+                return Ok(FrontendWorkerTerminalEventAcceptance::DiscardedStale);
+            }
+            frontend.state()
+        };
 
         let frontend_id = event.frontend_id();
         let owner_generation = event.owner_generation();
@@ -47,7 +48,7 @@ impl FrontendWorkerTerminationUseCase {
         // 状態更新の一回性は従来どおり現在世代とTuning/Scanningの判定で保つ。
 
         if matches!(
-            snapshot.state,
+            state,
             FrontendRuntimeState::Tuning { .. } | FrontendRuntimeState::Scanning { .. }
         ) {
             if let Some((_, error)) = terminal_failure {
@@ -61,7 +62,7 @@ impl FrontendWorkerTerminationUseCase {
                 }
             } else if completed_normally
                 && worker_kind == FrontendWorkerKind::Tune
-                && matches!(snapshot.state, FrontendRuntimeState::Tuning { generation } if generation == owner_generation)
+                && matches!(state, FrontendRuntimeState::Tuning { generation } if generation == owner_generation)
             {
                 // NO_SIGNALは既にIdleへ遷移済み。取消しは停止txnが所有する。
                 // 現行Tuneの正常終了(入力EOF)で監視が終わった場合、

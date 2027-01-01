@@ -32,224 +32,6 @@ impl TunerServiceRuntime {
         self.frontend_txn()
             .mark_frontend_scan_session_callback_failed(frontend_id, generation)
     }
-
-    fn transact_record_live_pump_progress(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-        progress: std::sync::Arc<FrontendLivePumpProgress>,
-    ) -> Result<(), HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for active pump progress",
-                )
-            })?;
-        runtime.record_live_pump_progress(generation, progress)
-    }
-
-    fn transact_record_live_pump_report(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-        report: FrontendLivePumpReport,
-        cancel_reason: Option<FrontendWorkerCancelReason>,
-    ) -> Result<(), HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.record_live_pump_report(generation, report, cancel_reason)
-    }
-
-    fn transact_stop_frontend_live_data_and_unbind(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-    ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.clear_live_reader_and_mark_idle();
-        self.reset_and_unbind_bound_demuxes_for_frontend(
-            frontend_id,
-            PipelineBoundaryReason::FrontendUnbind,
-        )
-    }
-
-    fn transact_close_frontend_live_data_and_unbind(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-    ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.clear_live_reader_and_mark_closing();
-        self.reset_and_unbind_bound_demuxes_for_frontend(
-            frontend_id,
-            PipelineBoundaryReason::FrontendClose,
-        )
-    }
-
-    fn transact_cancel_frontend_scan_session(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-        reason: FrontendWorkerCancelReason,
-    ) -> Result<(), HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.cancel_scan_session(generation, reason)
-    }
-
-    fn transact_advance_frontend_scan_session_after_candidate(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-    ) -> Result<bool, HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        if generation < runtime.generation() {
-            return Ok(false);
-        }
-        runtime.advance_scan_session_after_candidate(generation)
-    }
-
-    fn transact_mark_frontend_scan_session_locked_reported(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-    ) -> Result<(), HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        if generation < runtime.generation() {
-            return Ok(());
-        }
-        runtime.mark_scan_session_locked_reported(generation)
-    }
-
-    fn transact_mark_frontend_tune_worker_failed(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-        error: HalError,
-    ) -> Result<(), HalError> {
-        {
-            let runtime = self
-                .registry
-                .frontend_runtime_mut(frontend_id)
-                .ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "frontend runtime is missing for advertised frontend",
-                    )
-                })?;
-            runtime.mark_tune_worker_failed(generation, error)?;
-        }
-        self.registry
-            .quarantine_bound_demuxes_for_frontend(frontend_id);
-        Ok(())
-    }
-
-    fn transact_mark_frontend_tune_no_signal(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-    ) -> Result<(), HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        if generation < runtime.generation() {
-            return Ok(());
-        }
-        runtime.mark_tune_no_signal(generation)
-    }
-
-    fn transact_mark_frontend_scan_session_backend_failed(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-    ) -> Result<(), HalError> {
-        {
-            let runtime = self
-                .registry
-                .frontend_runtime_mut(frontend_id)
-                .ok_or_else(|| {
-                    HalError::internal(
-                        HalInternalKind::InvariantViolation,
-                        "frontend runtime is missing for advertised frontend",
-                    )
-                })?;
-            runtime.mark_scan_session_backend_failed(generation)?;
-        }
-        self.registry
-            .quarantine_bound_demuxes_for_frontend(frontend_id);
-        Ok(())
-    }
-
-    fn transact_mark_frontend_scan_submit_rejected_after_boundary(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-        generation: u64,
-        error: HalError,
-    ) -> Result<(), HalError> {
-        let runtime = self
-            .registry
-            .frontend_runtime_mut(frontend_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "frontend runtime is missing for advertised frontend",
-                )
-            })?;
-        runtime.mark_scan_submit_rejected_after_boundary(generation, error)
-    }
 }
 
 impl FrontendTxn<'_> {
@@ -498,8 +280,17 @@ impl<'a> FrontendTxn<'a> {
         generation: u64,
         progress: std::sync::Arc<FrontendLivePumpProgress>,
     ) -> Result<(), HalError> {
-        self.runtime
-            .transact_record_live_pump_progress(frontend_id, generation, progress)
+        let runtime = self
+            .runtime
+            .registry
+            .frontend_runtime_mut(frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for active pump progress",
+                )
+            })?;
+        runtime.record_live_pump_progress(generation, progress)
     }
 
     pub(crate) fn record_live_pump_report(
@@ -509,12 +300,17 @@ impl<'a> FrontendTxn<'a> {
         report: FrontendLivePumpReport,
         cancel_reason: Option<FrontendWorkerCancelReason>,
     ) -> Result<(), HalError> {
-        self.runtime.transact_record_live_pump_report(
-            frontend_id,
-            generation,
-            report,
-            cancel_reason,
-        )
+        let runtime = self
+            .runtime
+            .registry
+            .frontend_runtime_mut(frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for advertised frontend",
+                )
+            })?;
+        runtime.record_live_pump_report(generation, report, cancel_reason)
     }
 
     #[cfg(test)]
@@ -784,16 +580,42 @@ impl<'a> FrontendTxn<'a> {
         &mut self,
         frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        self.runtime
-            .transact_stop_frontend_live_data_and_unbind(frontend_id)
+        let runtime = self
+            .runtime
+            .registry
+            .frontend_runtime_mut(frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for advertised frontend",
+                )
+            })?;
+        runtime.clear_live_reader_and_mark_idle();
+        self.runtime.reset_and_unbind_bound_demuxes_for_frontend(
+            frontend_id,
+            PipelineBoundaryReason::FrontendUnbind,
+        )
     }
 
     pub(crate) fn close_frontend_live_data_and_unbind(
         &mut self,
         frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<StreamBoundaryReport>, HalError> {
-        self.runtime
-            .transact_close_frontend_live_data_and_unbind(frontend_id)
+        let runtime = self
+            .runtime
+            .registry
+            .frontend_runtime_mut(frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for advertised frontend",
+                )
+            })?;
+        runtime.clear_live_reader_and_mark_closing();
+        self.runtime.reset_and_unbind_bound_demuxes_for_frontend(
+            frontend_id,
+            PipelineBoundaryReason::FrontendClose,
+        )
     }
 
     pub(crate) fn cancel_frontend_scan_session(
@@ -802,8 +624,17 @@ impl<'a> FrontendTxn<'a> {
         generation: u64,
         reason: FrontendWorkerCancelReason,
     ) -> Result<(), HalError> {
-        self.runtime
-            .transact_cancel_frontend_scan_session(frontend_id, generation, reason)
+        let runtime = self
+            .runtime
+            .registry
+            .frontend_runtime_mut(frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for advertised frontend",
+                )
+            })?;
+        runtime.cancel_scan_session(generation, reason)
     }
 
     pub(crate) fn advance_frontend_scan_session_after_candidate(
@@ -811,8 +642,20 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<bool, HalError> {
-        self.runtime
-            .transact_advance_frontend_scan_session_after_candidate(frontend_id, generation)
+        let runtime = self
+            .runtime
+            .registry
+            .frontend_runtime_mut(frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for advertised frontend",
+                )
+            })?;
+        if generation < runtime.generation() {
+            return Ok(false);
+        }
+        runtime.advance_scan_session_after_candidate(generation)
     }
 
     pub(crate) fn mark_frontend_scan_session_locked_reported(
@@ -820,8 +663,20 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
-        self.runtime
-            .transact_mark_frontend_scan_session_locked_reported(frontend_id, generation)
+        let runtime = self
+            .runtime
+            .registry
+            .frontend_runtime_mut(frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for advertised frontend",
+                )
+            })?;
+        if generation < runtime.generation() {
+            return Ok(());
+        }
+        runtime.mark_scan_session_locked_reported(generation)
     }
 
     pub(crate) fn complete_locked_frontend_scan_continuation_after_fence(
@@ -850,8 +705,23 @@ impl<'a> FrontendTxn<'a> {
         generation: u64,
         error: HalError,
     ) -> Result<(), HalError> {
+        {
+            let runtime = self
+                .runtime
+                .registry
+                .frontend_runtime_mut(frontend_id)
+                .ok_or_else(|| {
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "frontend runtime is missing for advertised frontend",
+                    )
+                })?;
+            runtime.mark_tune_worker_failed(generation, error)?;
+        }
         self.runtime
-            .transact_mark_frontend_tune_worker_failed(frontend_id, generation, error)
+            .registry
+            .quarantine_bound_demuxes_for_frontend(frontend_id);
+        Ok(())
     }
 
     pub(crate) fn mark_frontend_tune_no_signal(
@@ -859,8 +729,20 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
-        self.runtime
-            .transact_mark_frontend_tune_no_signal(frontend_id, generation)
+        let runtime = self
+            .runtime
+            .registry
+            .frontend_runtime_mut(frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for advertised frontend",
+                )
+            })?;
+        if generation < runtime.generation() {
+            return Ok(());
+        }
+        runtime.mark_tune_no_signal(generation)
     }
 
     pub(crate) fn mark_frontend_scan_session_backend_failed(
@@ -868,8 +750,23 @@ impl<'a> FrontendTxn<'a> {
         frontend_id: FrontendRuntimeId,
         generation: u64,
     ) -> Result<(), HalError> {
+        {
+            let runtime = self
+                .runtime
+                .registry
+                .frontend_runtime_mut(frontend_id)
+                .ok_or_else(|| {
+                    HalError::internal(
+                        HalInternalKind::InvariantViolation,
+                        "frontend runtime is missing for advertised frontend",
+                    )
+                })?;
+            runtime.mark_scan_session_backend_failed(generation)?;
+        }
         self.runtime
-            .transact_mark_frontend_scan_session_backend_failed(frontend_id, generation)
+            .registry
+            .quarantine_bound_demuxes_for_frontend(frontend_id);
+        Ok(())
     }
 
     pub(crate) fn mark_frontend_scan_submit_rejected_after_boundary(
@@ -878,12 +775,17 @@ impl<'a> FrontendTxn<'a> {
         generation: u64,
         error: HalError,
     ) -> Result<(), HalError> {
-        self.runtime
-            .transact_mark_frontend_scan_submit_rejected_after_boundary(
-                frontend_id,
-                generation,
-                error,
-            )
+        let runtime = self
+            .runtime
+            .registry
+            .frontend_runtime_mut(frontend_id)
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "frontend runtime is missing for advertised frontend",
+                )
+            })?;
+        runtime.mark_scan_submit_rejected_after_boundary(generation, error)
     }
 
     pub(crate) fn mark_frontend_scan_session_callback_failed(

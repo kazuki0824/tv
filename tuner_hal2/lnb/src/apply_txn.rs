@@ -34,7 +34,6 @@ use crate::{LnbCompletionFailure, LnbFailureKind, LnbFailureRecord, LnbFailureSt
 pub struct PreparedLnbStateApply {
     owner_identity: LnbOwnerIdentity,
     lnb_id: LnbRuntimeId,
-    expected_generation: u64,
     next_generation: u64,
     target_state: LnbElectricalState,
     public_voltage: bool,
@@ -43,39 +42,6 @@ pub struct PreparedLnbStateApply {
 }
 
 impl PreparedLnbStateApply {
-    fn begin_with_generation(
-        runtime: &mut LnbRuntime,
-        target_state: LnbElectricalState,
-        next_generation: u64,
-        public_voltage: bool,
-    ) -> Result<Self, LnbFailureRecord> {
-        if !public_voltage
-            && runtime
-                .public_voltage_demand()
-                .is_some_and(|voltage| voltage != target_state.voltage)
-        {
-            return Err(LnbFailureRecord {
-                lnb_id: runtime.lnb_id().0,
-                kind: LnbFailureKind::InvalidState,
-                step: LnbFailureStep::ValidateState,
-            });
-        }
-        runtime.begin_apply()?;
-        if next_generation <= runtime.generation() {
-            return Err(runtime.quarantine_generation_overflow());
-        }
-        Ok(Self {
-            owner_identity: runtime.owner_identity().clone(),
-            lnb_id: runtime.lnb_id(),
-            expected_generation: runtime.generation(),
-            next_generation,
-            target_state,
-            public_voltage,
-            recovery: None,
-            fixed_release: None,
-        })
-    }
-
     pub(crate) fn bind_fixed_release(
         &mut self,
         frontend_id: FrontendRuntimeId,
@@ -91,7 +57,7 @@ impl PreparedLnbStateApply {
     pub(crate) fn matches_runtime(&self, runtime: &LnbRuntime) -> bool {
         runtime.owner_identity() == &self.owner_identity
             && runtime.lnb_id() == self.lnb_id
-            && runtime.generation() == self.expected_generation
+            && runtime.generation().checked_add(1) == Some(self.next_generation)
             && runtime.state()
                 == if self.recovery.is_some() {
                     LnbRuntimeState::RecoveringFixedPowerOff
@@ -109,22 +75,8 @@ impl PreparedLnbStateApply {
     }
 }
 
+/// 公開電圧要求の確定も既存の状態適用transactionへ接続する。
 pub(crate) fn prepare_lnb_state_apply(
-    runtime: &mut LnbRuntime,
-    target_state: LnbElectricalState,
-) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
-    prepare_lnb_state_apply_with_origin(runtime, target_state, false)
-}
-
-/// 公開電圧要求の確定を既存の状態適用transactionへ接続する。
-pub(crate) fn prepare_public_lnb_voltage_apply(
-    runtime: &mut LnbRuntime,
-    target_state: LnbElectricalState,
-) -> Result<PreparedLnbStateApply, LnbFailureRecord> {
-    prepare_lnb_state_apply_with_origin(runtime, target_state, true)
-}
-
-fn prepare_lnb_state_apply_with_origin(
     runtime: &mut LnbRuntime,
     target_state: LnbElectricalState,
     public_voltage: bool,
@@ -133,12 +85,27 @@ fn prepare_lnb_state_apply_with_origin(
         Ok(next) => next,
         Err(_) => return Err(runtime.quarantine_generation_overflow()),
     };
-    PreparedLnbStateApply::begin_with_generation(
-        runtime,
-        target_state,
+    if !public_voltage
+        && runtime
+            .public_voltage_demand()
+            .is_some_and(|voltage| voltage != target_state.voltage)
+    {
+        return Err(LnbFailureRecord {
+            lnb_id: runtime.lnb_id().0,
+            kind: LnbFailureKind::InvalidState,
+            step: LnbFailureStep::ValidateState,
+        });
+    }
+    runtime.begin_apply()?;
+    Ok(PreparedLnbStateApply {
+        owner_identity: runtime.owner_identity().clone(),
+        lnb_id: runtime.lnb_id(),
         next_generation,
+        target_state,
         public_voltage,
-    )
+        recovery: None,
+        fixed_release: None,
+    })
 }
 
 /// 固定給電の後片付けに限り、結果不明の適用を安全状態へ復帰させる。
@@ -150,7 +117,6 @@ pub(crate) fn prepare_fixed_power_off_recovery(
     Ok(PreparedLnbStateApply {
         owner_identity: runtime.owner_identity().clone(),
         lnb_id: runtime.lnb_id(),
-        expected_generation: runtime.generation(),
         next_generation,
         target_state: LnbElectricalState::safe(),
         public_voltage: false,

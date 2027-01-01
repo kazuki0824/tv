@@ -20,7 +20,6 @@ use crate::error_mapping::object_table_error_to_hal;
 use crate::method_dispatch::plan_object_method_dispatch;
 use crate::object_domain_cleanup::{
     ObjectDomainCleanupExecutor, ObjectDomainCleanupIdentity, ObjectDomainCleanupKind,
-    ObjectDomainCleanupOutcome,
 };
 use crate::object_lifecycle::{aidl_object_closeable, AidlObjectCloseability};
 use crate::{RuntimeObjectEntry, TunerServiceRuntime};
@@ -167,12 +166,12 @@ impl ObjectDomainCleanupCommand {
         self.cleanup_kind
     }
 
-    fn execute_with<E>(self, executor: &mut E) -> ObjectDomainCleanupOutcome
+    fn execute_with<E>(self, executor: &mut E) -> ObjectCleanupStepOutcome
     where
         E: ObjectDomainCleanupExecutor,
     {
-        let object_id = self.object_id();
-        let generation = self.generation();
+        let target =
+            ObjectCleanupObjectTarget::new(self.object_kind(), self.object_id(), self.generation());
         let cleanup_kind = self.cleanup_kind;
         let result = match cleanup_kind {
             ObjectDomainCleanupKind::Frontend | ObjectDomainCleanupKind::FrontendQuarantine => {
@@ -183,7 +182,13 @@ impl ObjectDomainCleanupCommand {
                 executor.execute_lnb_drop_leak_record(self)
             }
         };
-        ObjectDomainCleanupOutcome::completed(object_id, generation, cleanup_kind, result)
+        ObjectCleanupStepOutcome::Domain {
+            kind: cleanup_kind,
+            target,
+            result: result.map_err(|error| {
+                ObjectCloseCleanupFailure::new(CleanupStep::ReleaseBackend, error)
+            }),
+        }
     }
 }
 
@@ -193,6 +198,17 @@ pub enum ObjectArtifactCleanupKind {
     DescendantCallbackRegistration,
     LnbOwnerLossCallbackRegistration,
     DvrStatusNotifier,
+}
+
+impl ObjectArtifactCleanupKind {
+    fn step(self) -> CleanupStep {
+        match self {
+            Self::DvrStatusNotifier => CleanupStep::StopWorker,
+            Self::OwnerCallbackRegistration
+            | Self::DescendantCallbackRegistration
+            | Self::LnbOwnerLossCallbackRegistration => CleanupStep::UnregisterRuntime,
+        }
+    }
 }
 
 /// plan上の対象情報だけを保持し、実行権限はObjectCleanupExecutionFenceに従う。
@@ -248,10 +264,7 @@ impl ObjectArtifactCleanupCommand {
     }
 
     pub fn step(&self) -> CleanupStep {
-        match self.kind() {
-            ObjectArtifactCleanupKind::DvrStatusNotifier => CleanupStep::StopWorker,
-            _ => CleanupStep::UnregisterRuntime,
-        }
+        self.kind().step()
     }
 
     pub fn kind(&self) -> ObjectArtifactCleanupKind {
@@ -288,7 +301,6 @@ impl ObjectArtifactCleanupCommand {
         let object_kind = self.target.object_kind;
         let object_id = self.target.object_id;
         let generation = self.target.generation;
-        let step = self.step();
         let result = match kind {
             ObjectArtifactCleanupKind::OwnerCallbackRegistration => {
                 executor.execute_owner_callback_cleanup(self)
@@ -303,7 +315,7 @@ impl ObjectArtifactCleanupCommand {
                 executor.execute_dvr_status_notifier_cleanup(self)
             }
         };
-        ObjectCleanupStepOutcome::artifact(kind, object_kind, object_id, generation, step, result)
+        ObjectCleanupStepOutcome::artifact(kind, object_kind, object_id, generation, result)
     }
 
     pub fn execute_with<E: ObjectArtifactCleanupExecutor>(
@@ -445,13 +457,11 @@ pub enum ObjectCleanupStepOutcome {
     Artifact {
         kind: ObjectArtifactCleanupKind,
         target: ObjectCleanupObjectTarget,
-        step: CleanupStep,
         result: Result<(), ObjectCloseCleanupFailure>,
     },
     Domain {
         kind: ObjectDomainCleanupKind,
         target: ObjectCleanupObjectTarget,
-        step: CleanupStep,
         result: Result<(), ObjectCloseCleanupFailure>,
     },
     Runtime {
@@ -467,29 +477,11 @@ impl ObjectCleanupStepOutcome {
         object_kind: AidlObjectKind,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-        step: CleanupStep,
         result: Result<(), ObjectCloseCleanupFailure>,
     ) -> Self {
         Self::Artifact {
             kind,
             target: ObjectCleanupObjectTarget::new(object_kind, object_id, generation),
-            step,
-            result,
-        }
-    }
-
-    fn domain(step: CleanupStep, outcome: ObjectDomainCleanupOutcome) -> Self {
-        let result = outcome
-            .result()
-            .map_err(|error| ObjectCloseCleanupFailure::new(step, error));
-        Self::Domain {
-            kind: outcome.cleanup_kind(),
-            target: ObjectCleanupObjectTarget::new(
-                outcome.object_kind(),
-                outcome.object_id(),
-                outcome.generation(),
-            ),
-            step,
             result,
         }
     }
@@ -553,7 +545,8 @@ impl ObjectCleanupStepOutcome {
 
     pub fn step(&self) -> CleanupStep {
         match self {
-            Self::Artifact { step, .. } | Self::Domain { step, .. } => *step,
+            Self::Artifact { kind, .. } => kind.step(),
+            Self::Domain { .. } => CleanupStep::ReleaseBackend,
             Self::Runtime { .. } => CleanupStep::UnregisterRuntime,
         }
     }
@@ -817,7 +810,6 @@ const _: fn(
 pub struct ObjectCloseCleanupAttempt {
     completion: CloseCleanupAttemptIdentity,
     cascade_entries: Vec<RuntimeObjectEntry>,
-    domain_cleanup_step: CleanupStep,
     artifact_cleanup_commands: Vec<ObjectArtifactCleanupTarget>,
     domain_cleanup_command: Option<ObjectDomainCleanupCommand>,
 }
@@ -827,7 +819,6 @@ pub struct ObjectCloseCleanupAttempt {
 pub struct ObjectCloseUseCasePlan {
     authority: CloseCleanupAuthority,
     cascade_entries: Vec<RuntimeObjectEntry>,
-    domain_cleanup_step: CleanupStep,
     artifact_cleanup_commands: Vec<ObjectArtifactCleanupTarget>,
 }
 
@@ -839,7 +830,6 @@ impl ObjectCloseUseCasePlan {
         let Self {
             authority,
             cascade_entries,
-            domain_cleanup_step,
             mut artifact_cleanup_commands,
         } = self;
         if &authority.owner != runtime.object_table().domain_cleanup_identity() {
@@ -910,7 +900,6 @@ impl ObjectCloseUseCasePlan {
                 key,
             },
             cascade_entries,
-            domain_cleanup_step,
             artifact_cleanup_commands,
             domain_cleanup_command,
         })
@@ -932,7 +921,6 @@ impl ObjectCloseCleanupAttempt {
         let Self {
             completion,
             cascade_entries,
-            domain_cleanup_step,
             artifact_cleanup_commands,
             domain_cleanup_command,
         } = self;
@@ -954,11 +942,7 @@ impl ObjectCloseCleanupAttempt {
             );
         }
         if let Some(command) = domain_cleanup_command {
-            let outcome = command.execute_with(domain_executor);
-            report.push(ObjectCleanupStepOutcome::domain(
-                domain_cleanup_step,
-                outcome,
-            ));
+            report.push(command.execute_with(domain_executor));
         }
         for command in artifact_cleanup_commands {
             report.push(
@@ -1134,11 +1118,7 @@ impl ObjectDropLeakQuarantinePlan {
         } = self;
         let mut report = ObjectCleanupExecutionReport::new();
         if let Some(command) = domain_cleanup_command {
-            let outcome = command.execute_with(domain_executor);
-            report.push(ObjectCleanupStepOutcome::domain(
-                CleanupStep::ReleaseBackend,
-                outcome,
-            ));
+            report.push(command.execute_with(domain_executor));
         }
         for command in artifact_cleanup_commands {
             report.push(command.execute_outcome_with(artifact_executor));
@@ -1865,7 +1845,6 @@ fn begin_object_close_txn(
     Ok(ObjectCloseUseCasePlan {
         authority,
         cascade_entries,
-        domain_cleanup_step: CleanupStep::ReleaseBackend,
         artifact_cleanup_commands,
     })
 }
@@ -3332,7 +3311,6 @@ mod tests {
                 AidlObjectId(17),
                 AidlObjectGeneration(2),
             ),
-            step: CleanupStep::StopWorker,
             result: Err(ObjectCloseCleanupFailure::new(
                 CleanupStep::StopWorker,
                 HalError::WorkerCleanupFailed {
@@ -3371,7 +3349,6 @@ mod tests {
                 AidlObjectId(17),
                 AidlObjectGeneration(2),
             ),
-            step: CleanupStep::UnregisterRuntime,
             result: Err(ObjectCloseCleanupFailure::new(
                 CleanupStep::UnregisterRuntime,
                 HalError::cleanup_failed("callback store", "解除失敗"),
@@ -4220,6 +4197,16 @@ mod frontend_root_reopen_tests {
                             .collect::<Vec<_>>(),
                         expected,
                     );
+                    for outcome in report.outcomes() {
+                        let expected_step = match outcome.execution_kind() {
+                            ObjectCleanupExecutionKind::Domain(_) => CleanupStep::ReleaseBackend,
+                            ObjectCleanupExecutionKind::Artifact(
+                                ObjectArtifactCleanupKind::DvrStatusNotifier,
+                            ) => CleanupStep::StopWorker,
+                            _ => CleanupStep::UnregisterRuntime,
+                        };
+                        assert_eq!(outcome.step(), expected_step);
+                    }
                 };
                 let fail_id =
                     failed_callback_index.map(|index| callback_entries[index].object_id());

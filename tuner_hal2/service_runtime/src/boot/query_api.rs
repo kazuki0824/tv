@@ -1,9 +1,9 @@
 use super::{
     AidlObjectGeneration, AidlObjectId, AidlObjectKind, DemuxRuntimeId, DemuxRuntimeRollbackToken,
     DvrRuntimeId, FilterOpenType, FilterRuntimeId, FrontendLiveReaderDescriptor, FrontendRuntimeId,
-    FrontendRuntimeSnapshot, HalError, HalInternalKind, HalInvalidArgumentKind,
-    HalInvalidStateKind, LnbRuntimeId, RuntimeObjectTable, RuntimeObjectTableError,
-    RuntimeOwnerRelation, RuntimeRegistry, TunerServiceRuntime,
+    HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind, LnbRuntimeId,
+    RuntimeObjectTable, RuntimeObjectTableError, RuntimeOwnerRelation, RuntimeRegistry,
+    TunerServiceRuntime,
 };
 use crate::object_method_use_case::ObjectFrontendStatusSnapshot;
 use maleicacid_tuner_hal2_demux::{
@@ -598,13 +598,7 @@ impl<'a> RuntimeQuery<'a> {
         generation: AidlObjectGeneration,
     ) -> Result<ObjectFrontendStatusSnapshot, HalError> {
         let entry = self.frontend_entry_for_aidl_object(object_id, generation)?;
-        let runtime = self.registry.frontend_runtime(entry.id).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend runtime is missing for advertised frontend",
-            )
-        })?;
-        let snapshot = runtime.snapshot();
+        let runtime = self.frontend_runtime(entry.id)?;
         let lnb_voltage = self
             .registry
             .lnb_for_frontend(entry.id)
@@ -613,8 +607,8 @@ impl<'a> RuntimeQuery<'a> {
             backend: entry.backend,
             system: entry.system,
             lnb_profile: entry.lnb_profile,
-            runtime_state: snapshot.state,
-            signal_state: snapshot.signal_state,
+            runtime_state: runtime.state(),
+            signal_state: runtime.signal_state(),
             lnb_voltage,
         })
     }
@@ -643,10 +637,11 @@ impl<'a> RuntimeQuery<'a> {
         self.registry.lnb_for_frontend(frontend_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn frontend_runtime_snapshot(
         &self,
         frontend_id: i32,
-    ) -> Result<FrontendRuntimeSnapshot, HalError> {
+    ) -> Result<maleicacid_tuner_hal2_device::FrontendRuntimeSnapshot, HalError> {
         Ok(self
             .frontend_runtime(FrontendRuntimeId(frontend_id))?
             .snapshot())
@@ -705,12 +700,7 @@ impl<'a> RuntimeQuery<'a> {
         {
             return Ok(None);
         }
-        let runtime = self.registry.frontend_runtime(frontend_id).ok_or_else(|| {
-            HalError::internal(
-                HalInternalKind::InvariantViolation,
-                "frontend runtime is missing for advertised frontend",
-            )
-        })?;
+        let runtime = self.frontend_runtime(frontend_id)?;
         runtime
             .live_reader_descriptor()
             .cloned()

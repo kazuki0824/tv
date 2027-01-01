@@ -215,7 +215,6 @@ pub struct FrontendRuntime {
     generation: u64,
     operation_start_pending: bool,
     live_reader_descriptor: Option<FrontendLiveReaderDescriptor>,
-    terminal_event_min_generation: u64,
     terminal_events: Vec<FrontendTerminalEvent>,
     terminal_events_dropped_count: u64,
     live_pump_reports: Vec<FrontendLivePumpDiagnostic>,
@@ -223,12 +222,10 @@ pub struct FrontendRuntime {
     active_live_pump_progress: Option<Weak<FrontendLivePumpProgress>>,
     diagnostic_write_failures: Vec<FrontendDiagnosticWriteFailure>,
     diagnostic_write_failures_dropped_count: u64,
-    px4_backend_failure_diagnostics: Vec<FrontendBackendFailureDiagnostic>,
-    px4_backend_failure_diagnostics_dropped_count: u64,
-    px4_backend_failure_diagnostic_record_failure_count: u64,
-    linux_dvb_backend_failure_diagnostics: Vec<FrontendBackendFailureDiagnostic>,
-    linux_dvb_backend_failure_diagnostics_dropped_count: u64,
-    linux_dvb_backend_failure_diagnostic_record_failure_count: u64,
+    // frontendのbackendは保持FDの不変値であり、診断も自身のbackendにだけ帰属する。
+    backend_failure_diagnostics: Vec<FrontendBackendFailureDiagnostic>,
+    backend_failure_diagnostics_dropped_count: u64,
+    backend_failure_diagnostic_record_failure_count: u64,
     scan_session: Option<FrontendScanSession>,
     last_error: Option<HalError>,
     active_tune_request: Option<FrontendTuneRequest>,
@@ -246,7 +243,6 @@ impl FrontendRuntime {
             generation: 0,
             operation_start_pending: false,
             live_reader_descriptor: None,
-            terminal_event_min_generation: 0,
             terminal_events: Vec::new(),
             terminal_events_dropped_count: 0,
             live_pump_reports: Vec::new(),
@@ -254,12 +250,9 @@ impl FrontendRuntime {
             active_live_pump_progress: None,
             diagnostic_write_failures: Vec::new(),
             diagnostic_write_failures_dropped_count: 0,
-            px4_backend_failure_diagnostics: Vec::new(),
-            px4_backend_failure_diagnostics_dropped_count: 0,
-            px4_backend_failure_diagnostic_record_failure_count: 0,
-            linux_dvb_backend_failure_diagnostics: Vec::new(),
-            linux_dvb_backend_failure_diagnostics_dropped_count: 0,
-            linux_dvb_backend_failure_diagnostic_record_failure_count: 0,
+            backend_failure_diagnostics: Vec::new(),
+            backend_failure_diagnostics_dropped_count: 0,
+            backend_failure_diagnostic_record_failure_count: 0,
             scan_session: None,
             last_error: None,
             active_tune_request: None,
@@ -281,6 +274,9 @@ impl FrontendRuntime {
     }
     pub fn state(&self) -> FrontendRuntimeState {
         self.state
+    }
+    pub fn signal_state(&self) -> FrontendSignalState {
+        self.signal_state
     }
     pub fn generation(&self) -> u64 {
         self.generation
@@ -317,10 +313,10 @@ impl FrontendRuntime {
         self.live_reader_descriptor.as_ref()
     }
     pub fn terminal_event_min_generation(&self) -> u64 {
-        self.terminal_event_min_generation
+        self.generation
     }
     pub fn should_accept_terminal_event(&self, generation: u64) -> bool {
-        generation >= self.terminal_event_min_generation && generation == self.generation
+        generation == self.generation
     }
     pub fn terminal_events(&self) -> &[FrontendTerminalEvent] {
         &self.terminal_events
@@ -344,17 +340,14 @@ impl FrontendRuntime {
         &self,
         backend: FrontendBackendKind,
     ) -> (Vec<FrontendBackendFailureDiagnostic>, u64, u64) {
-        match backend {
-            FrontendBackendKind::Px4CharDevice => (
-                self.px4_backend_failure_diagnostics.clone(),
-                self.px4_backend_failure_diagnostics_dropped_count,
-                self.px4_backend_failure_diagnostic_record_failure_count,
-            ),
-            FrontendBackendKind::LinuxDvb => (
-                self.linux_dvb_backend_failure_diagnostics.clone(),
-                self.linux_dvb_backend_failure_diagnostics_dropped_count,
-                self.linux_dvb_backend_failure_diagnostic_record_failure_count,
-            ),
+        if backend == self.backend_kind() {
+            (
+                self.backend_failure_diagnostics.clone(),
+                self.backend_failure_diagnostics_dropped_count,
+                self.backend_failure_diagnostic_record_failure_count,
+            )
+        } else {
+            (Vec::new(), 0, 0)
         }
     }
     pub fn stream_id_list(&self) -> Option<&[i32]> {
@@ -387,7 +380,7 @@ impl FrontendRuntime {
             generation: self.generation,
             operation_start_pending: self.operation_start_pending,
             live_reader_descriptor: self.live_reader_descriptor.clone(),
-            terminal_event_min_generation: self.terminal_event_min_generation,
+            terminal_event_min_generation: self.generation,
             terminal_events: self.terminal_events.clone(),
             terminal_events_dropped_count: self.terminal_events_dropped_count,
             live_pump_reports: self.live_pump_reports.clone(),
@@ -465,7 +458,6 @@ impl FrontendRuntime {
         if !can_continue {
             self.discard_scan_operation();
         }
-        self.terminal_event_min_generation = generation;
         self.clear_live_reader_descriptor();
         self.active_tune_request = None;
         self.set_signal_state(FrontendSignalState::Unknown);
@@ -568,18 +560,9 @@ impl FrontendRuntime {
                 requested_backend: backend,
                 runtime_backend: self.backend_kind(),
             };
-            match self.backend_kind() {
-                FrontendBackendKind::Px4CharDevice => {
-                    self.px4_backend_failure_diagnostic_record_failure_count = self
-                        .px4_backend_failure_diagnostic_record_failure_count
-                        .saturating_add(1);
-                }
-                FrontendBackendKind::LinuxDvb => {
-                    self.linux_dvb_backend_failure_diagnostic_record_failure_count = self
-                        .linux_dvb_backend_failure_diagnostic_record_failure_count
-                        .saturating_add(1);
-                }
-            }
+            self.backend_failure_diagnostic_record_failure_count = self
+                .backend_failure_diagnostic_record_failure_count
+                .saturating_add(1);
             push_bounded(
                 &mut self.diagnostic_write_failures,
                 &mut self.diagnostic_write_failures_dropped_count,
@@ -629,18 +612,11 @@ impl FrontendRuntime {
     }
 
     fn store_backend_failure_diagnostic(&mut self, record: FrontendBackendFailureDiagnostic) {
-        match record.backend {
-            FrontendBackendKind::Px4CharDevice => push_bounded(
-                &mut self.px4_backend_failure_diagnostics,
-                &mut self.px4_backend_failure_diagnostics_dropped_count,
-                record.clone(),
-            ),
-            FrontendBackendKind::LinuxDvb => push_bounded(
-                &mut self.linux_dvb_backend_failure_diagnostics,
-                &mut self.linux_dvb_backend_failure_diagnostics_dropped_count,
-                record.clone(),
-            ),
-        }
+        push_bounded(
+            &mut self.backend_failure_diagnostics,
+            &mut self.backend_failure_diagnostics_dropped_count,
+            record.clone(),
+        );
         #[cfg(target_os = "android")]
         log::error!(
             "frontend backend失敗: frontend_id={} generation={} backend={:?} step={:?} primary_error={:?} rollback_failure={:?}",
@@ -1064,12 +1040,10 @@ impl FrontendRuntime {
 
     pub(crate) fn mark_tuning(&mut self, generation: u64) {
         self.discard_scan_operation();
-        self.terminal_event_min_generation = generation;
         self.state = FrontendRuntimeState::Tuning { generation };
     }
     pub(crate) fn mark_scanning(&mut self, generation: u64) {
         self.discard_scan_operation();
-        self.terminal_event_min_generation = generation;
         self.state = FrontendRuntimeState::Scanning { generation };
     }
     pub(crate) fn mark_idle(&mut self) {
@@ -1447,6 +1421,14 @@ mod tests {
             assert_eq!(records[0].step, Some(BackendTuneStep::ApplyChannel));
             assert_eq!(records[0].primary_error, primary_error);
             assert_eq!(records[0].rollback_failure, Some(rollback_failure));
+            let other_backend = match backend {
+                FrontendBackendKind::LinuxDvb => FrontendBackendKind::Px4CharDevice,
+                FrontendBackendKind::Px4CharDevice => FrontendBackendKind::LinuxDvb,
+            };
+            assert_eq!(
+                runtime.backend_failure_diagnostic_snapshot(other_backend),
+                (Vec::new(), 0, 0)
+            );
         }
     }
 
@@ -1507,52 +1489,97 @@ mod tests {
 
     #[test]
     fn backend_failure_diagnostic_mismatch_does_not_cross_namespaces() {
-        let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
-        runtime.commit_generation(1).unwrap();
-        assert!(runtime
-            .record_backend_failure_diagnostic(
-                1,
-                FrontendBackendKind::LinuxDvb,
-                HalError::IoctlFailed {
-                    backend: "dvb",
-                    path: Some(std::path::PathBuf::from("/dev/dvb/adapter0/frontend0")),
-                    op: "FE_SET_PROPERTY",
-                    errno: 5,
-                },
-            )
-            .is_err());
-
-        let (px4_records, _, px4_record_failures) =
-            runtime.backend_failure_diagnostic_snapshot(FrontendBackendKind::Px4CharDevice);
-        let (dvb_records, _, dvb_record_failures) =
-            runtime.backend_failure_diagnostic_snapshot(FrontendBackendKind::LinuxDvb);
-        assert!(px4_records.is_empty());
-        assert!(dvb_records.is_empty());
-        assert_eq!(px4_record_failures, 1);
-        assert_eq!(dvb_record_failures, 0);
-        assert_eq!(runtime.diagnostic_write_failures().len(), 1);
-        assert_eq!(
-            runtime.diagnostic_write_failures()[0],
-            FrontendDiagnosticWriteFailure::BackendFailureTargetMismatch {
-                frontend_id: 7,
-                requested_generation: 1,
-                runtime_generation: 1,
-                requested_backend: FrontendBackendKind::LinuxDvb,
-                runtime_backend: FrontendBackendKind::Px4CharDevice,
-            }
-        );
+        use FrontendBackendKind::{LinuxDvb, Px4CharDevice};
+        for (backend, other_backend, other_name, other_path, other_op) in [
+            (
+                Px4CharDevice,
+                LinuxDvb,
+                "dvb",
+                "/dev/dvb/adapter0/frontend0",
+                "FE_SET_PROPERTY",
+            ),
+            (
+                LinuxDvb,
+                Px4CharDevice,
+                "px4",
+                "/dev/px4video0",
+                "PTX_SET_CHANNEL",
+            ),
+        ] {
+            let mut runtime = test_runtime(7, backend);
+            runtime.commit_generation(1).unwrap();
+            assert!(runtime
+                .record_backend_failure_diagnostic(
+                    1,
+                    other_backend,
+                    HalError::IoctlFailed {
+                        backend: other_name,
+                        path: Some(std::path::PathBuf::from(other_path)),
+                        op: other_op,
+                        errno: 5,
+                    },
+                )
+                .is_err());
+            let (records, dropped, record_failures) =
+                runtime.backend_failure_diagnostic_snapshot(backend);
+            assert!(records.is_empty());
+            assert_eq!((dropped, record_failures), (0, 1));
+            assert_eq!(
+                runtime.backend_failure_diagnostic_snapshot(other_backend),
+                (Vec::new(), 0, 0)
+            );
+            assert_eq!(
+                runtime.diagnostic_write_failures(),
+                &[
+                    FrontendDiagnosticWriteFailure::BackendFailureTargetMismatch {
+                        frontend_id: 7,
+                        requested_generation: 1,
+                        runtime_generation: 1,
+                        requested_backend: other_backend,
+                        runtime_backend: backend,
+                    }
+                ]
+            );
+        }
     }
 
     #[test]
     fn new_generation_invalidates_old_terminal_events() {
         let mut runtime = test_runtime(7, FrontendBackendKind::Px4CharDevice);
-        runtime.commit_generation(1).unwrap();
-        runtime.mark_scanning(1);
+        let request = test_tune_request();
+        let scan_request = (
+            maleicacid_tuner_hal2_common::FrontendScanMode::Auto,
+            request.clone(),
+        );
+        assert_eq!(runtime.terminal_event_min_generation(), 0);
+        runtime.fence_for_worker_replacement(1).unwrap();
+        assert_eq!(runtime.terminal_event_min_generation(), 1);
+        runtime
+            .commit_scan_after_fence(
+                1,
+                scan_notification_test_reader(),
+                scan_request.clone(),
+                vec![request.clone()],
+            )
+            .unwrap();
         assert!(runtime.should_accept_terminal_event(1));
-        runtime.commit_generation(2).unwrap();
-        runtime.mark_scanning(2);
+        runtime.fence_for_worker_replacement(3).unwrap();
+        assert_eq!(runtime.terminal_event_min_generation(), 3);
+        assert_eq!(runtime.snapshot().terminal_event_min_generation, 3);
         assert!(!runtime.should_accept_terminal_event(1));
-        assert!(runtime.should_accept_terminal_event(2));
+        assert!(!runtime.should_accept_terminal_event(2));
+        assert!(!runtime.should_accept_terminal_event(4));
+        assert!(runtime.should_accept_terminal_event(3));
+        runtime
+            .commit_scan_after_fence(
+                3,
+                scan_notification_test_reader(),
+                scan_request,
+                vec![request],
+            )
+            .unwrap();
+        assert_eq!(runtime.terminal_event_min_generation(), 3);
+        assert!(runtime.should_accept_terminal_event(3));
     }
 
     #[test]

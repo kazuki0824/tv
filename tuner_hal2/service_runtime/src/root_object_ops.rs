@@ -4,7 +4,7 @@ use crate::method_dispatch::plan_object_method_dispatch;
 use crate::open_rollback::finish_open_rollback;
 use crate::root_method_txn::{is_public_demux_id, published_demux_ids};
 use crate::{RuntimeObjectEntry, RuntimeOwnerRelation};
-use maleicacid_tuner_hal2_common::{compose_primary_cleanup_failure, fail_after_cleanup, HalError};
+use maleicacid_tuner_hal2_common::{fail_after_cleanup, HalError};
 use maleicacid_tuner_hal2_domain_request::{
     AidlApi, AidlMethodAdapter, AidlMethodCall, AidlObjectKind,
 };
@@ -252,29 +252,7 @@ impl RootOpenTxn<'_> {
             .ok_or(HalError::Unsupported(
                 "no published demux lease is available",
             ))?;
-        let entry = self
-            .runtime
-            .allocate_demux_runtime_for_public_id(demux_id)
-            .map_err(|error| {
-                registry_commit_error_to_hal(error, "demux runtime allocation failed")
-            })?;
-        match register_root_object(self.runtime, AidlObjectKind::Demux, i64::from(entry.id.0)) {
-            Ok(object_entry) => Ok(object_entry),
-            Err(error) => {
-                match unregister_demux_runtime_for_open_rollback(
-                    self.runtime,
-                    entry.id.0,
-                    "demux root object rollback after AIDL registration failure",
-                ) {
-                    Ok(()) => Err(error),
-                    Err(cleanup_error) => Err(compose_primary_cleanup_failure(
-                        "demux root object registration failure",
-                        error,
-                        cleanup_error,
-                    )),
-                }
-            }
-        }
+        self.prepare_demux_for_available_id(demux_id)
     }
 
     fn prepare_demux_root_object_by_id(
@@ -292,26 +270,30 @@ impl RootOpenTxn<'_> {
                 "published demux id is already leased",
             ));
         }
+        self.prepare_demux_for_available_id(demux_id)
+    }
+
+    fn prepare_demux_for_available_id(
+        &mut self,
+        demux_id: i32,
+    ) -> Result<RuntimeObjectEntry, HalError> {
         let entry = self
             .runtime
             .allocate_demux_runtime_for_public_id(demux_id)
             .map_err(|error| {
                 registry_commit_error_to_hal(error, "demux runtime allocation failed")
             })?;
-        match register_root_object(self.runtime, AidlObjectKind::Demux, i64::from(demux_id)) {
+        match register_root_object(self.runtime, AidlObjectKind::Demux, i64::from(entry.id.0)) {
             Ok(object_entry) => Ok(object_entry),
-            Err(error) => match unregister_demux_runtime_for_open_rollback(
-                self.runtime,
-                entry.id.0,
-                "demux root object rollback after AIDL registration failure",
-            ) {
-                Ok(()) => Err(error),
-                Err(cleanup_error) => Err(compose_primary_cleanup_failure(
-                    "demux root object registration failure",
-                    error,
-                    cleanup_error,
-                )),
-            },
+            Err(error) => fail_after_cleanup(
+                "demux root object registration failure",
+                error,
+                unregister_demux_runtime_for_open_rollback(
+                    self.runtime,
+                    entry.id.0,
+                    "demux root object rollback after AIDL registration failure",
+                ),
+            ),
         }
     }
 
@@ -328,20 +310,15 @@ impl RootOpenTxn<'_> {
             i64::from(entry.id.0),
         ) {
             Ok(object_entry) => Ok(object_entry),
-            Err(error) => {
-                match unregister_descrambler_runtime_for_open_rollback(
+            Err(error) => fail_after_cleanup(
+                "descrambler root object registration failure",
+                error,
+                unregister_descrambler_runtime_for_open_rollback(
                     self.runtime,
                     entry.id.0,
                     "descrambler root object rollback after AIDL registration failure",
-                ) {
-                    Ok(()) => Err(error),
-                    Err(cleanup_error) => Err(compose_primary_cleanup_failure(
-                        "descrambler root object registration failure",
-                        error,
-                        cleanup_error,
-                    )),
-                }
-            }
+                ),
+            ),
         }
     }
 
@@ -412,14 +389,7 @@ impl RootOpenTxn<'_> {
                 "published LNB endpoint is not currently available",
             ));
         }
-        let entry = self
-            .runtime
-            .register_prepared_aidl_object_for_runtime_auto_generation(
-                AidlObjectKind::Lnb,
-                i64::from(lnb_id),
-                RuntimeOwnerRelation::Root,
-            )
-            .map_err(object_table_error_to_hal)?;
+        let entry = register_root_object(self.runtime, AidlObjectKind::Lnb, i64::from(lnb_id))?;
         let result = (|| {
             #[cfg(test)]
             if let Some(failed) = fail_prepared {
