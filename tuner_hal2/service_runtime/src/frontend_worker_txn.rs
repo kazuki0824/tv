@@ -7674,6 +7674,36 @@ mod scan_contract_tests {
         )
     }
 
+    fn dvb_isdbt_probe_for_test(
+        frontend_id: FrontendRuntimeId,
+        exclusive_group_id: i32,
+        dvb_adapter: &crate::dvb_test_adapter::DvbTestAdapter,
+    ) -> FrontendProbeOutcome {
+        FrontendProbeOutcome::Available {
+            id: frontend_id,
+            backend: FrontendBackendKind::LinuxDvb,
+            system: FrontendSystem::IsdbT,
+            path: dvb_adapter.frontend_path(),
+            lnb_physical_key: None,
+            lnb_profile: None,
+            satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
+            capability: FrontendCapabilitySnapshot {
+                scalar: FrontendScalarCapability {
+                    min_frequency_hz: 473_142_857,
+                    max_frequency_hz: 473_142_857,
+                    min_symbol_rate: 0,
+                    max_symbol_rate: 0,
+                    acquire_range_hz: 0,
+                },
+                exclusive_group_id,
+                isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
+                    is_segment_auto: true,
+                    is_full_segment: true,
+                }),
+            },
+        }
+    }
+
     fn open_stop_kind_test_frontend(
         runtime: &SharedRuntime,
         frontend_id: i32,
@@ -7681,29 +7711,11 @@ mod scan_contract_tests {
     ) -> (AidlObjectId, AidlObjectGeneration) {
         let mut service = runtime.lock().unwrap();
         assert_eq!(
-            service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                id: FrontendRuntimeId(frontend_id),
-                backend: FrontendBackendKind::LinuxDvb,
-                system: FrontendSystem::IsdbT,
-                path: dvb_adapter.frontend_path(),
-                lnb_physical_key: None,
-                lnb_profile: None,
-                satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                capability: FrontendCapabilitySnapshot {
-                    scalar: FrontendScalarCapability {
-                        min_frequency_hz: 473_142_857,
-                        max_frequency_hz: 473_142_857,
-                        min_symbol_rate: 0,
-                        max_symbol_rate: 0,
-                        acquire_range_hz: 0,
-                    },
-                    exclusive_group_id: 0x2000_0013,
-                    isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                        is_segment_auto: true,
-                        is_full_segment: true,
-                    }),
-                },
-            }]),
+            service.boot_from_probe_results([dvb_isdbt_probe_for_test(
+                FrontendRuntimeId(frontend_id),
+                0x2000_0013,
+                dvb_adapter
+            )]),
             ServiceBootOutcome::Ready,
         );
         let object = service
@@ -9378,29 +9390,11 @@ mod scan_contract_tests {
         let (object_id, object_generation, worker_generation, started_rx, cancelled_rx, release_tx) = {
             let mut service = runtime.lock().unwrap();
             assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::LinuxDvb,
-                    system: FrontendSystem::IsdbT,
-                    path: dvb_adapter.frontend_path(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 473_142_857,
-                            max_frequency_hz: 473_142_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x2000_0013,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
+                service.boot_from_probe_results([dvb_isdbt_probe_for_test(
+                    FrontendRuntimeId(frontend_id),
+                    0x2000_0013,
+                    &dvb_adapter
+                )]),
                 ServiceBootOutcome::Ready,
             );
             service.set_worker_reaper_deadline_for_test(20);
@@ -9659,29 +9653,11 @@ mod scan_contract_tests {
         let (demux_id, started_rx, cancel_seen_rx, release_tx) = {
             let mut service = runtime.lock().unwrap();
             assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::LinuxDvb,
-                    system: FrontendSystem::IsdbT,
-                    path: dvb_adapter.frontend_path(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 473_142_857,
-                            max_frequency_hz: 473_142_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x2000_0003,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
+                service.boot_from_probe_results([dvb_isdbt_probe_for_test(
+                    FrontendRuntimeId(frontend_id),
+                    0x2000_0003,
+                    &dvb_adapter
+                )]),
                 ServiceBootOutcome::Ready,
             );
             let demux = service.allocate_demux_runtime().unwrap();
@@ -9893,29 +9869,11 @@ mod scan_contract_tests {
         let (demux_id, started_rx, cancel_seen_rx, release_tx) = {
             let mut service = runtime.lock().unwrap();
             assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::LinuxDvb,
-                    system: FrontendSystem::IsdbT,
-                    path: dvb_adapter.frontend_path(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 473_142_857,
-                            max_frequency_hz: 473_142_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x2000_0006,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
+                service.boot_from_probe_results([dvb_isdbt_probe_for_test(
+                    FrontendRuntimeId(frontend_id),
+                    0x2000_0006,
+                    &dvb_adapter
+                )]),
                 ServiceBootOutcome::Ready,
             );
             // 起動時に能力が再構成されるため、確定後の試験環境に期限を設定する。
@@ -10057,29 +10015,11 @@ mod scan_contract_tests {
         let (demux_id, started_rx) = {
             let mut service = runtime.lock().unwrap();
             assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::LinuxDvb,
-                    system: FrontendSystem::IsdbT,
-                    path: dvb_adapter.frontend_path(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 473_142_857,
-                            max_frequency_hz: 473_142_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x2000_0004,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
+                service.boot_from_probe_results([dvb_isdbt_probe_for_test(
+                    FrontendRuntimeId(frontend_id),
+                    0x2000_0004,
+                    &dvb_adapter
+                )]),
                 ServiceBootOutcome::Ready,
             );
             let demux = service.allocate_demux_runtime().unwrap();
@@ -16176,29 +16116,11 @@ mod scan_contract_tests {
         let generation = {
             let mut guard = runtime.lock().unwrap();
             assert_eq!(
-                guard.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::LinuxDvb,
-                    system: FrontendSystem::IsdbT,
-                    path: dvb_adapter.frontend_path(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 473_142_857,
-                            max_frequency_hz: 473_142_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x2000_0015,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
+                guard.boot_from_probe_results([dvb_isdbt_probe_for_test(
+                    FrontendRuntimeId(frontend_id),
+                    0x2000_0015,
+                    &dvb_adapter
+                )]),
                 ServiceBootOutcome::Ready
             );
             guard
@@ -16344,29 +16266,11 @@ mod scan_contract_tests {
         let generation = {
             let mut service = runtime.lock().unwrap();
             assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::LinuxDvb,
-                    system: FrontendSystem::IsdbT,
-                    path: dvb_adapter.frontend_path(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 473_142_857,
-                            max_frequency_hz: 473_142_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x2000_0014,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
+                service.boot_from_probe_results([dvb_isdbt_probe_for_test(
+                    FrontendRuntimeId(frontend_id),
+                    0x2000_0014,
+                    &dvb_adapter
+                )]),
                 ServiceBootOutcome::Ready,
             );
             service
@@ -16511,29 +16415,11 @@ mod scan_contract_tests {
         let generation = {
             let mut service = runtime.lock().unwrap();
             assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::LinuxDvb,
-                    system: FrontendSystem::IsdbT,
-                    path: dvb_adapter.frontend_path(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 473_142_857,
-                            max_frequency_hz: 473_142_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x2000_0018,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
+                service.boot_from_probe_results([dvb_isdbt_probe_for_test(
+                    FrontendRuntimeId(frontend_id),
+                    0x2000_0018,
+                    &dvb_adapter
+                )]),
                 ServiceBootOutcome::Ready,
             );
             service
@@ -16660,29 +16546,11 @@ mod scan_contract_tests {
         let generation = {
             let mut service = runtime.lock().unwrap();
             assert_eq!(
-                service.boot_from_probe_results([FrontendProbeOutcome::Available {
-                    id: FrontendRuntimeId(frontend_id),
-                    backend: FrontendBackendKind::LinuxDvb,
-                    system: FrontendSystem::IsdbT,
-                    path: dvb_adapter.frontend_path(),
-                    lnb_physical_key: None,
-                    lnb_profile: None,
-                    satellite_power_topology: SatellitePowerTopology::UnknownOrDisabled,
-                    capability: FrontendCapabilitySnapshot {
-                        scalar: FrontendScalarCapability {
-                            min_frequency_hz: 473_142_857,
-                            max_frequency_hz: 473_142_857,
-                            min_symbol_rate: 0,
-                            max_symbol_rate: 0,
-                            acquire_range_hz: 0,
-                        },
-                        exclusive_group_id: 0x2000_0017,
-                        isdbt_segment: Some(crate::registry::IsdbtSegmentCapability {
-                            is_segment_auto: true,
-                            is_full_segment: true,
-                        }),
-                    },
-                }]),
+                service.boot_from_probe_results([dvb_isdbt_probe_for_test(
+                    FrontendRuntimeId(frontend_id),
+                    0x2000_0017,
+                    &dvb_adapter
+                )]),
                 ServiceBootOutcome::Ready,
             );
             service
