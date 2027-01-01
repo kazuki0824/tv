@@ -172,8 +172,9 @@ enum FrontendWorkerActivation {
     Abort,
 }
 
-type FrontendWorkerReaperDeadlineAction =
-    Box<dyn FnOnce(&SharedRuntime, Option<HalError>) + Send + 'static>;
+type FrontendWorkerReaperDeadlineAction = Box<
+    dyn FnOnce(&SharedRuntime, &FrontendWorkerReaperTicketGroup, Option<HalError>) + Send + 'static,
+>;
 type FrontendWorkerReaperCompletionAction = Box<
     dyn FnOnce(
             &SharedRuntime,
@@ -442,7 +443,7 @@ impl FrontendWorkerReaperJob {
             if matches!(&failure, FrontendWorkerReaperFailure::Deadline) {
                 if let Some(runtime) = &runtime {
                     if let Some(action) = job.deadline_action.take() {
-                        action(runtime, terminal_error);
+                        action(runtime, &job.tickets, terminal_error);
                     }
                     job.transferred_at = Instant::now();
                     return Some(job);
@@ -914,12 +915,6 @@ fn frontend_replacement_failure_job(
     public_error: HalError,
 ) -> FrontendWorkerReaperJob {
     let deadline_diagnostic_sink = cleanup_diagnostic_sink.clone();
-    let stopped_generation = first_reaped_worker_generation(&tickets.completed).or_else(|| {
-        tickets
-            .pending
-            .iter()
-            .find_map(|(_, ticket)| ticket.worker_generation())
-    });
     FrontendWorkerReaperJob {
         caller: None,
         keys: vec![
@@ -931,7 +926,14 @@ fn frontend_replacement_failure_job(
         accepted_completed: 0,
         acceptance_failure: None,
         transferred_at,
-        deadline_action: Some(Box::new(move |runtime, terminal_error| {
+        deadline_action: Some(Box::new(move |runtime, tickets, terminal_error| {
+            let stopped_generation =
+                first_reaped_worker_generation(&tickets.completed).or_else(|| {
+                    tickets
+                        .pending
+                        .iter()
+                        .find_map(|(_, ticket)| ticket.worker_generation())
+                });
             handle_frontend_worker_reaper_deadline(
                 runtime,
                 target,
@@ -6911,7 +6913,7 @@ fn stop_frontend_object_without_join(
                 accepted_completed: 0,
                 acceptance_failure: None,
                 transferred_at: Instant::now(),
-                deadline_action: Some(Box::new(move |runtime, terminal_error| {
+                deadline_action: Some(Box::new(move |runtime, _, terminal_error| {
                     handle_frontend_worker_reaper_deadline(
                         runtime,
                         target,
@@ -14951,7 +14953,7 @@ mod scan_contract_tests {
                 accepted_completed: 0,
                 acceptance_failure: None,
                 transferred_at: Instant::now(),
-                deadline_action: Some(Box::new(move |_, error| {
+                deadline_action: Some(Box::new(move |_, _, error| {
                     deadline_tx.send(error).unwrap();
                 })),
                 completion_action: Box::new(move |_, _, acceptance| {
@@ -15276,7 +15278,7 @@ mod scan_contract_tests {
                 accepted_completed: 0,
                 acceptance_failure: None,
                 transferred_at: Instant::now(),
-                deadline_action: Some(Box::new(move |_, error| {
+                deadline_action: Some(Box::new(move |_, _, error| {
                     // 再投入後ではなく、初回期限callback内で受理済み結果を確定する。
                     let accepted_at_first_deadline = deadline_diagnostics
                         .snapshot()
@@ -15389,7 +15391,7 @@ mod scan_contract_tests {
             accepted_completed: 0,
             acceptance_failure: None,
             transferred_at: Instant::now(),
-            deadline_action: Some(Box::new(move |_, terminal_error| {
+            deadline_action: Some(Box::new(move |_, _, terminal_error| {
                 deadline_tx.send(terminal_error).unwrap();
             })),
             completion_action: Box::new(move |_, outcomes, acceptance| {
