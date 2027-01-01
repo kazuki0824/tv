@@ -201,6 +201,17 @@
 - root準備失敗時の逆の複合失敗（登録取消成功・runtime回収失敗）を自動／指定DemuxとDescramblerで検査する。close列挙成功後の到達不能な対象欠落分岐を除き、試行開始時の再照合は維持する。
 - 同一ロック内でobject method token消費時の検証済みentryを再利用し、ID範囲と寿命のエラー分類・ロック解放後の再照合を維持する。DVR attach/detachと非null sourceのPID追加/削除の共通検証をそれぞれの所有部分内で一元化する。
 - closeとPX4地上波Demux結合の試験準備を共用し、各試験の機器・ID・順序、公開確定、待機、失敗注入、期待値を保持する。
+
+# 2027-01-01 DVR設定の対象局所化と境界・通知処理の簡素化（#344）
+
+- DVR設定とstatusを対象DVRの単一確定にし、無関係なFilter gate・DVR epochの障害を設定拒否へ波及させない。対象自身のqueue異常と世代枯渇の隔離・副因は維持し、実際に行った工程だけを報告する。全Demux復元が必要な別操作は変更しない。
+- 検証済みpacket入口の未使用resync保持、SourceBoundaryの架空の既定エラーと二重の自己参照判定を除く。Filter callback失敗の確定は必ずエラーを返す型とし、主因、副因、未配送回収および診断失敗時処理を維持する。
+- 未実行検証：製品Soong、Android Binder、atest、実機VTS、実受信、loom。
+
+# 2027-01-01 LNB closeとFrontend置換・再入の検査および簡素化（#346）
+
+- 公開LNB closeの確定前拒否・物理OFF失敗・選択／未選択端子のcloseを両backendで検査し、確定成功時だけ選択中の割当を解除する。Auto走査では同じmodeでも異なる周波数を継続確定として受理せず、状態を維持して通常走査へ移れることを検査する。
+- Tune／Scan置換の中間クロージャと不要な複製を削除し、同一Tune再通知には照合済み世代を使う。診断・回収順序・世代・要求照合を維持する。
 - 未実行検証：製品Soong、Android Binder、atest、実機VTS、実受信、loom。
 
 # 2027-01-01 Demux境界準備と診断変換の簡素化（#344）

@@ -194,7 +194,6 @@ struct SourceBoundaryOperation {
     sink_filter_id: i32,
     next_source: Option<i32>,
     steps: Vec<SourceBoundaryStep>,
-    outcome: Option<SourceBoundaryOutcome>,
     reset_report: Option<PipelineResetReport>,
 }
 
@@ -204,7 +203,6 @@ impl SourceBoundaryOperation {
             sink_filter_id,
             next_source: None,
             steps: Vec::new(),
-            outcome: None,
             reset_report: None,
         }
     }
@@ -216,15 +214,12 @@ impl SourceBoundaryOperation {
     fn record_step(&mut self, step: SourceBoundaryStep) {
         self.steps.push(step);
     }
-    fn into_report(self) -> SourceBoundaryReport {
+    fn into_report(self, outcome: SourceBoundaryOutcome) -> SourceBoundaryReport {
         SourceBoundaryReport {
             sink_filter_id: self.sink_filter_id,
             source_filter_id: self.next_source,
             steps: self.steps,
-            outcome: self.outcome.unwrap_or(SourceBoundaryOutcome::Failed {
-                step: SourceBoundaryStep::ValidateSink,
-                primary_error: DemuxRuntimeErrorKind::InvalidState,
-            }),
+            outcome,
             reset_report: self.reset_report,
         }
     }
@@ -232,7 +227,10 @@ impl SourceBoundaryOperation {
     fn apply(
         mut self,
         demux: &mut DemuxRuntime,
-    ) -> (Self, Result<SourceBoundaryOutcome, DemuxRuntimeError>) {
+    ) -> (
+        SourceBoundaryReport,
+        Result<SourceBoundaryOutcome, DemuxRuntimeError>,
+    ) {
         self.record_step(SourceBoundaryStep::ValidateSink);
         let sink = match demux.filter_runtime(self.sink_filter_id) {
             Ok(filter) => filter,
@@ -241,8 +239,7 @@ impl SourceBoundaryOperation {
                     step: SourceBoundaryStep::ValidateSink,
                     primary_error: err.kind,
                 };
-                self.outcome = Some(outcome);
-                return (self, Err(err));
+                return (self.into_report(outcome), Err(err));
             }
         };
         self.record_step(SourceBoundaryStep::ValidateSinkLifecycle);
@@ -254,8 +251,7 @@ impl SourceBoundaryOperation {
                 step: SourceBoundaryStep::ValidateSinkLifecycle,
                 primary_error: err.kind,
             };
-            self.outcome = Some(outcome);
-            return (self, Err(err));
+            return (self.into_report(outcome), Err(err));
         }
         self.record_step(SourceBoundaryStep::PrepareRelation);
         let Some(prepared_relation) = SourceBoundaryTxn::prepare(sink.source_relation_generation())
@@ -268,29 +264,18 @@ impl SourceBoundaryOperation {
                 step: SourceBoundaryStep::PrepareRelation,
                 primary_error: err.kind,
             };
-            self.outcome = Some(outcome);
-            return (self, Err(err));
+            return (self.into_report(outcome), Err(err));
         };
         let mut validated_next_source = FilterSource::DemuxInput;
         if let Some(source_filter_id) = self.next_source {
             self.record_step(SourceBoundaryStep::ValidateSource);
-            if source_filter_id == self.sink_filter_id {
-                let err = DemuxRuntimeError::self_reference(self.sink_filter_id);
-                let outcome = SourceBoundaryOutcome::Failed {
-                    step: SourceBoundaryStep::ValidateSource,
-                    primary_error: err.kind,
-                };
-                self.outcome = Some(outcome);
-                return (self, Err(err));
-            }
             if demux.source_connection_would_cycle(self.sink_filter_id, source_filter_id) {
                 let err = DemuxRuntimeError::self_reference(self.sink_filter_id);
                 let outcome = SourceBoundaryOutcome::Failed {
                     step: SourceBoundaryStep::ValidateSource,
                     primary_error: err.kind,
                 };
-                self.outcome = Some(outcome);
-                return (self, Err(err));
+                return (self.into_report(outcome), Err(err));
             }
             let source = match demux.filter_runtime(source_filter_id) {
                 Ok(filter) => filter,
@@ -299,8 +284,7 @@ impl SourceBoundaryOperation {
                         step: SourceBoundaryStep::ValidateSource,
                         primary_error: err.kind,
                     };
-                    self.outcome = Some(outcome);
-                    return (self, Err(err));
+                    return (self.into_report(outcome), Err(err));
                 }
             };
             self.record_step(SourceBoundaryStep::ValidateSourceLifecycle);
@@ -310,8 +294,7 @@ impl SourceBoundaryOperation {
                     step: SourceBoundaryStep::ValidateSourceLifecycle,
                     primary_error: err.kind,
                 };
-                self.outcome = Some(outcome);
-                return (self, Err(err));
+                return (self.into_report(outcome), Err(err));
             }
             self.record_step(SourceBoundaryStep::ValidateSourceSubtype);
             if source.open_kind() != PipelineOpenKind::Raw {
@@ -320,8 +303,7 @@ impl SourceBoundaryOperation {
                     step: SourceBoundaryStep::ValidateSourceSubtype,
                     primary_error: err.kind,
                 };
-                self.outcome = Some(outcome);
-                return (self, Err(err));
+                return (self.into_report(outcome), Err(err));
             }
             self.record_step(SourceBoundaryStep::ValidateSinkSubtype);
             if !matches!(
@@ -338,8 +320,7 @@ impl SourceBoundaryOperation {
                     step: SourceBoundaryStep::ValidateSinkSubtype,
                     primary_error: err.kind,
                 };
-                self.outcome = Some(outcome);
-                return (self, Err(err));
+                return (self.into_report(outcome), Err(err));
             }
             self.record_step(SourceBoundaryStep::ValidatePid);
             if sink.tpid().is_some() && source.tpid().is_some() && sink.tpid() != source.tpid() {
@@ -348,8 +329,7 @@ impl SourceBoundaryOperation {
                     step: SourceBoundaryStep::ValidatePid,
                     primary_error: err.kind,
                 };
-                self.outcome = Some(outcome);
-                return (self, Err(err));
+                return (self.into_report(outcome), Err(err));
             }
             validated_next_source = FilterSource::SourceFilter {
                 source_filter_id,
@@ -363,8 +343,7 @@ impl SourceBoundaryOperation {
                 step: SourceBoundaryStep::ValidateQueue,
                 primary_error: err.kind,
             };
-            self.outcome = Some(outcome);
-            return (self, Err(err));
+            return (self.into_report(outcome), Err(err));
         }
 
         self.record_step(SourceBoundaryStep::StreamBoundary);
@@ -382,8 +361,7 @@ impl SourceBoundaryOperation {
                     step: SourceBoundaryStep::StreamBoundary,
                     primary_error: err.kind,
                 };
-                self.outcome = Some(outcome);
-                return (self, Err(err));
+                return (self.into_report(outcome), Err(err));
             }
         }
 
@@ -402,12 +380,10 @@ impl SourceBoundaryOperation {
                 step: SourceBoundaryStep::Commit,
                 primary_error: err.kind,
             };
-            self.outcome = Some(outcome);
-            return (self, Err(err));
+            return (self.into_report(outcome), Err(err));
         }
         let outcome = SourceBoundaryOutcome::Committed;
-        self.outcome = Some(outcome);
-        (self, Ok(outcome))
+        (self.into_report(outcome), Ok(outcome))
     }
 }
 
@@ -424,8 +400,7 @@ pub(crate) fn apply_filter_source_boundary_change(
         Some(source_filter_id) => txn.with_new_source(source_filter_id),
         None => txn,
     };
-    let (txn, result) = txn.apply(demux);
-    (txn.into_report(), result)
+    txn.apply(demux)
 }
 
 pub(crate) fn connect_filter_source_boundary_change(

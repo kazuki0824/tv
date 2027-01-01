@@ -19,8 +19,7 @@ use maleicacid_tuner_hal2_demux::{
 };
 use maleicacid_tuner_hal2_service_runtime::{
     collect_filter_callback_av_recovery_result, CallbackDeliveryFailurePhase,
-    CallbackDeliveryFailureReport, ClassifiedWorkerTerminalResult,
-    FilterCallbackCompletionRejection, FilterCallbackDeferError,
+    ClassifiedWorkerTerminalResult, FilterCallbackCompletionRejection, FilterCallbackDeferError,
     FilterCallbackDeliveryDiagnosticPhase, FilterCallbackDeliveryDiagnosticRecord,
     FilterCallbackDispatchPlan, FilterEventDelivery, FilterEventDeliverySnapshot,
     FilterEventDispatcher, TunerServiceRuntime, WorkerContext, WorkerFailureClassifier,
@@ -131,7 +130,7 @@ fn release_undelivered_media(
         {
             Err(error)
         }
-        Err(error) => finish_filter_callback_delivery_failure(
+        Err(error) => Err(finish_filter_callback_delivery_failure(
             context,
             runtime,
             AidlObjectHandle::new(
@@ -141,7 +140,7 @@ fn release_undelivered_media(
             ),
             CallbackDeliveryFailurePhase::RuntimePolicySkip,
             error,
-        ),
+        )),
     };
     // 配送側の先頭エラーと独立して実際の回収失敗を保持する。
     collect_filter_callback_av_recovery_result(release_result, &mut recorded_error);
@@ -182,13 +181,13 @@ fn finish_undelivered_length_recovery(
             .as_ref()
             .is_some_and(|previous| previous == &error || previous.primary_error() == &error)
         {
-            let result = finish_filter_callback_delivery_failure(
+            let result = Err(finish_filter_callback_delivery_failure(
                 context,
                 runtime,
                 handle,
                 CallbackDeliveryFailurePhase::RuntimePolicySkip,
                 error,
-            );
+            ));
             return prior.map_or(result, Err);
         }
     }
@@ -483,15 +482,13 @@ fn finish_filter_callback_delivery_failure(
     handle: AidlObjectHandle,
     phase: CallbackDeliveryFailurePhase,
     primary: HalError,
-) -> Result<(), HalError> {
+) -> HalError {
     match TunerServiceRuntime::lock_shared(runtime, "filter callback失敗") {
-        Ok(mut runtime) => runtime.finish_callback_delivery_failure_use_case(
-            CallbackDeliveryFailureReport::filter(
-                handle.object_id(),
-                handle.generation(),
-                phase,
-                primary,
-            ),
+        Ok(mut runtime) => runtime.finish_filter_callback_delivery_failure_use_case(
+            handle.object_id(),
+            handle.generation(),
+            phase,
+            primary,
         ),
         Err(lock_error) => {
             let primary = maleicacid_tuner_hal2_common::compose_primary_cleanup_failure(
@@ -499,23 +496,21 @@ fn finish_filter_callback_delivery_failure(
                 primary,
                 lock_error,
             );
+            let Some(context) = context else {
+                return primary;
+            };
             let record = FilterCallbackDeliveryDiagnosticRecord::new(
                 filter_callback_diagnostic_phase(phase),
                 handle.object_id(),
                 handle.generation(),
                 primary.clone(),
             );
-            let Some(context) = context else {
-                return Err(primary);
-            };
             match context.record_filter_callback_delivery_failure_fallback(record) {
-                Ok(()) => Err(primary),
-                Err(record_error) => Err(
-                    maleicacid_tuner_hal2_common::compose_primary_cleanup_failure(
-                        "filter callback delivery fallback diagnostic record failed",
-                        primary,
-                        record_error,
-                    ),
+                Ok(()) => primary,
+                Err(record_error) => maleicacid_tuner_hal2_common::compose_primary_cleanup_failure(
+                    "filter callback delivery fallback diagnostic record failed",
+                    primary,
+                    record_error,
                 ),
             }
         }
@@ -614,14 +609,13 @@ fn plan_current_callback_batch(
     match result {
         Err(primary) => {
             // 初回計画も再計画も同じ入口で一度だけ記録する。runtime lockは既に解放済み。
-            finish_filter_callback_delivery_failure(
+            Err(finish_filter_callback_delivery_failure(
                 context,
                 runtime,
                 handle,
                 CallbackDeliveryFailurePhase::RuntimePolicySkip,
-                primary.clone(),
-            )?;
-            Err(primary)
+                primary,
+            ))
         }
         Ok(plan) => Ok(plan),
     }
@@ -698,7 +692,7 @@ fn fail_before_callback_call(
                 CallbackDeliveryFailurePhase::RuntimePolicySkip,
                 primary,
             );
-            settle_undelivered_callbacks(context, runtime, batch, recorded.err())
+            settle_undelivered_callbacks(context, runtime, batch, Some(recorded))
         }
     }
 }
@@ -785,7 +779,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                             context.as_ref(),
                             runtime,
                             batch,
-                            recorded.err(),
+                            Some(recorded),
                         ));
                         continue;
                     }
@@ -816,13 +810,13 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             let callback = match callback {
                 Ok(callback) => callback,
                 Err(primary) => {
-                    collect(finish_filter_callback_delivery_failure(
+                    collect(Err(finish_filter_callback_delivery_failure(
                         Some(&context),
                         runtime,
                         handle,
                         CallbackDeliveryFailurePhase::CallbackArtifactLookup,
                         primary,
-                    ));
+                    )));
                     collect(fail_before_callback_call(
                         Some(&context),
                         runtime,
@@ -864,26 +858,26 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                             std::slice::from_ref(snapshot),
                             None,
                         ));
-                        collect(finish_filter_callback_delivery_failure(
+                        collect(Err(finish_filter_callback_delivery_failure(
                             Some(&context),
                             runtime,
                             handle,
                             CallbackDeliveryFailurePhase::EventConversion,
                             primary,
-                        ));
+                        )));
                         return false;
                     }
                 }
                 true
             });
             if let Some(primary) = required_failure {
-                collect(finish_filter_callback_delivery_failure(
+                collect(Err(finish_filter_callback_delivery_failure(
                     Some(&context),
                     runtime,
                     handle,
                     CallbackDeliveryFailurePhase::EventConversion,
                     primary,
-                ));
+                )));
                 collect(fail_before_callback_call(
                     Some(&context),
                     runtime,
@@ -929,7 +923,7 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         Some(&context),
                         runtime,
                         batch,
-                        recorded.err(),
+                        Some(recorded),
                     ));
                     continue;
                 }
@@ -947,13 +941,13 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
             if let Err(error) = delivery_result {
                 let primary =
                     HalError::callback_failed(operation, format!("binder failure: {error:?}"));
-                collect(finish_filter_callback_delivery_failure(
+                collect(Err(finish_filter_callback_delivery_failure(
                     Some(&context),
                     runtime,
                     handle,
                     CallbackDeliveryFailurePhase::BinderDelivery,
                     primary,
-                ));
+                )));
                 continue;
             }
             {
@@ -967,13 +961,13 @@ impl FilterEventDispatcher for AidlFilterEventDispatcher {
                         .map_err(finish_rejected_issuer_callback)
                 });
                 if let Err(error) = commit_result {
-                    collect(finish_filter_callback_delivery_failure(
+                    collect(Err(finish_filter_callback_delivery_failure(
                         Some(&context),
                         runtime,
                         handle,
                         CallbackDeliveryFailurePhase::PostDeliveryCommit,
                         error,
-                    ));
+                    )));
                 }
             }
         }
@@ -1096,7 +1090,7 @@ mod tests {
                                     CallbackDeliveryFailurePhase::RuntimePolicySkip,
                                     error.clone(),
                                 ),
-                                Err(error),
+                                error,
                             );
                         }
                         let defer_result = if defer_failed {
@@ -1179,8 +1173,7 @@ mod tests {
             handle,
             CallbackDeliveryFailurePhase::PostDeliveryCommit,
             primary.clone(),
-        )
-        .unwrap_err();
+        );
         assert_eq!(error.primary_error(), &primary);
         assert_eq!(
             error.cleanup_error(),
@@ -1534,8 +1527,7 @@ mod tests {
             handle,
             CallbackDeliveryFailurePhase::RuntimePolicySkip,
             error.clone(),
-        )
-        .unwrap_err();
+        );
         let before = context
             .filter_callback_delivery_diagnostic_snapshot()
             .unwrap()

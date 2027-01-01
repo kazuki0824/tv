@@ -1657,131 +1657,32 @@ impl TunerServiceRuntime {
         }
         let (low_threshold, high_threshold) =
             Self::validate_dvr_configure_request(dvr.buffer_size, request)?;
-        let rollback_token = demux_runtime
-            .rollback_token_from_typed_request(
-                maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackTokenPrepareRequest::new(
-                    owner_demux_id,
-                ),
-            )
-            .map_err(|error| Self::map_dvr_runtime_error(&error))?;
         let (report, result) = demux_runtime.configure_dvr_runtime_with_typed_request(
-            maleicacid_tuner_hal2_demux::DvrRuntimeConfigureRequest::new(dvr_id),
+            maleicacid_tuner_hal2_demux::DvrRuntimeConfigureRequest::new(
+                dvr_id,
+                request.status_mask,
+                low_threshold,
+                high_threshold,
+                RuntimeDvrDataFormat::Ts,
+                request.packet_size,
+            ),
         );
         match result {
-            Ok(_) => {
-                if let Err(error) = demux_runtime.configure_dvr_status_reporting_from_typed_request(
-                    maleicacid_tuner_hal2_demux::DvrStatusReportingRequest::new(
-                        dvr_id,
-                        request.status_mask,
-                        low_threshold,
-                        high_threshold,
-                        RuntimeDvrDataFormat::Ts,
-                        request.packet_size,
-                    ),
-                ) {
-                    let primary = Self::map_dvr_runtime_error(&error);
-                    let rollback_result = demux_runtime.restore_from_rollback_request(
-                        maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackRestoreRequest::new(
-                            rollback_token,
-                        ),
-                    );
-                    let rollback_result = rollback_result.map_err(|failure| {
-                        super::demux_rollback_issuer_failure(failure).with_isolation_result(
-                            demux_runtime.quarantine_runtime_from_typed_request(
-                                maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
-                            ),
-                        )
-                    });
-                    let diagnostic_id = self.allocate_demux_transaction_diagnostic_id();
-                    let primary = attach_diagnostic_detail_to_public_error(
-                        primary,
-                        format_dvr_configure_report(diagnostic_id, &report),
-                    );
-                    if let Err(rollback_error) = rollback_result {
-                        let composed = compose_primary_cleanup_failure(
-                            "DVR configure status reporting 巻き戻しに失敗しました",
-                            primary,
-                            Self::map_dvr_runtime_error(&rollback_error),
-                        );
-                        self.record_demux_transaction_diagnostic(
-                            DemuxTransactionDiagnosticRecord::dvr_configure(
-                                diagnostic_id,
-                                owner_demux_id,
-                                dvr_id,
-                                report.clone(),
-                                composed.clone(),
-                            ),
-                        );
-                        return Err(composed);
-                    }
-                    self.record_demux_transaction_diagnostic(
-                        DemuxTransactionDiagnosticRecord::dvr_configure(
-                            diagnostic_id,
-                            owner_demux_id,
-                            dvr_id,
-                            report.clone(),
-                            primary.clone(),
-                        ),
-                    );
-                    return Err(primary);
-                }
-                demux_runtime
-                    .commit_rollback_request(
-                        maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackCommitRequest::new(
-                            rollback_token,
-                        ),
-                    )
-                    .map_err(|failure| {
-                        Self::map_dvr_runtime_error(&super::demux_rollback_issuer_failure(failure))
-                    })
-            }
+            Ok(_) => Ok(()),
             Err(error) => {
-                if let Err(commit_error) = demux_runtime.commit_rollback_request(
-                    maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackCommitRequest::new(
-                        rollback_token,
-                    ),
-                ) {
-                    let commit_error = super::demux_rollback_issuer_failure(commit_error)
-                        .with_isolation_result(
-                            demux_runtime.quarantine_runtime_from_typed_request(
-                                maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest::new(),
-                            ),
-                        );
-                    return Err(compose_primary_cleanup_failure(
-                        "DVR設定巻き戻しtokenの後片付けに失敗しました",
-                        Self::map_dvr_runtime_error(&error),
-                        Self::map_dvr_runtime_error(&commit_error),
-                    ));
-                }
                 let primary = Self::map_dvr_runtime_error(&error);
                 let diagnostic_id = self.allocate_demux_transaction_diagnostic_id();
+                let detail = format_dvr_configure_report(diagnostic_id, &report);
                 self.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::dvr_configure(
                         diagnostic_id,
                         owner_demux_id,
                         dvr_id,
-                        report.clone(),
+                        report,
                         primary.clone(),
                     ),
                 );
-                if matches!(
-                    report.outcome(),
-                    Some(maleicacid_tuner_hal2_demux::DvrConfigureOutcome::Quarantined { .. })
-                ) {
-                    Err(compose_primary_cleanup_failure(
-                        "DVRの設定と巻き戻しの両方に失敗しました",
-                        primary,
-                        HalError::cleanup_failed(
-                            "DVR設定の巻き戻し",
-                            format_dvr_configure_report(diagnostic_id, &report),
-                        ),
-                    ))
-                } else {
-                    Err(attach_diagnostic_detail_to_public_error(
-                        primary,
-                        format_dvr_configure_report(diagnostic_id, &report),
-                    ))
-                }
+                Err(attach_diagnostic_detail_to_public_error(primary, detail))
             }
         }
     }

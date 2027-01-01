@@ -246,7 +246,14 @@ mod tests {
             ))
             .unwrap();
         demux
-            .configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(7))
+            .configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(
+                7,
+                0,
+                0,
+                0,
+                maleicacid_tuner_hal2_demux::DvrDataFormat::Ts,
+                188,
+            ))
             .1
             .unwrap();
         demux

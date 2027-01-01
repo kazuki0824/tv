@@ -315,21 +315,17 @@ fn public_close_runtime_unregister_missing_target_is_cleanup_failure() {
 
 #[test]
 fn filter_delivery_failure_finish_use_case_owns_diagnostic_and_composition() {
-    use crate::boot::{CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport};
+    use crate::boot::CallbackDeliveryFailurePhase;
 
     let mut runtime = TunerServiceRuntime::new();
     let primary = HalError::callback_failed("IFilterCallback.onFilterEvent", "binder failure");
-    let result =
-        runtime.finish_callback_delivery_failure_use_case(CallbackDeliveryFailureReport::filter(
-            AidlObjectId(94_001),
-            AidlObjectGeneration(1),
-            CallbackDeliveryFailurePhase::BinderDelivery,
-            primary,
-        ));
+    let error = runtime.finish_filter_callback_delivery_failure_use_case(
+        AidlObjectId(94_001),
+        AidlObjectGeneration(1),
+        CallbackDeliveryFailurePhase::BinderDelivery,
+        primary,
+    );
 
-    let Err(error) = result else {
-        panic!("expected service_runtime to return callback delivery failure");
-    };
     assert!(matches!(
         error.primary_error(),
         HalError::CallbackFailed { .. }
@@ -608,7 +604,7 @@ fn owner_callback_cleanup_marking_missing_is_composed_cleanup_failure() {
 
 #[test]
 fn filter_callback_artifact_lookup_failure_records_diagnostic_without_cleanup_composition() {
-    use crate::boot::{CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport};
+    use crate::boot::CallbackDeliveryFailurePhase;
 
     let mut runtime = TunerServiceRuntime::new();
     let owner_id = AidlObjectId(94_003);
@@ -622,17 +618,13 @@ fn filter_callback_artifact_lookup_failure_records_diagnostic_without_cleanup_co
     );
 
     let primary = HalError::callback_failed("IFilterCallback.lookup", "callback artifact missing");
-    let result =
-        runtime.finish_callback_delivery_failure_use_case(CallbackDeliveryFailureReport::filter(
-            owner_id,
-            owner_generation,
-            CallbackDeliveryFailurePhase::CallbackArtifactLookup,
-            primary,
-        ));
+    let error = runtime.finish_filter_callback_delivery_failure_use_case(
+        owner_id,
+        owner_generation,
+        CallbackDeliveryFailurePhase::CallbackArtifactLookup,
+        primary,
+    );
 
-    let Err(error) = result else {
-        panic!("expected callback artifact lookup failure");
-    };
     assert!(matches!(
         error.primary_error(),
         HalError::CallbackFailed { .. }

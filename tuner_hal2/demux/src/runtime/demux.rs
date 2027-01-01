@@ -895,17 +895,6 @@ impl FilterRuntimeConfigureRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DvrRuntimeConfigureRequest {
     dvr_id: i32,
-}
-
-impl DvrRuntimeConfigureRequest {
-    pub const fn new(dvr_id: i32) -> Self {
-        Self { dvr_id }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DvrStatusReportingRequest {
-    dvr_id: i32,
     status_mask: i32,
     low_threshold_bytes: usize,
     high_threshold_bytes: usize,
@@ -913,7 +902,7 @@ pub struct DvrStatusReportingRequest {
     packet_size: i64,
 }
 
-impl DvrStatusReportingRequest {
+impl DvrRuntimeConfigureRequest {
     pub const fn new(
         dvr_id: i32,
         status_mask: i32,
@@ -1116,7 +1105,7 @@ impl RecordDvrFilterRelationTxn {
         }
         Ok(())
     }
-
+    #[cfg(test)]
     pub(super) fn restore(
         &mut self,
         filters: BTreeSet<i32>,
@@ -3077,55 +3066,6 @@ impl DemuxRuntime {
         })
     }
 
-    pub(crate) fn restore_dvr_snapshot(
-        &mut self,
-        dvr_id: i32,
-        snapshot: DvrRuntimeSnapshot,
-    ) -> Result<(), DemuxRuntimeError> {
-        self.dvrs
-            .get_mut(&dvr_id)
-            .ok_or(DemuxRuntimeError::dvr_missing(dvr_id))?
-            .restore(snapshot);
-        self.rebuild_dvr_queue_runtime(dvr_id)?;
-        Ok(())
-    }
-
-    pub fn configure_dvr_status_reporting_from_typed_request(
-        &mut self,
-        request: DvrStatusReportingRequest,
-    ) -> Result<(), DemuxRuntimeError> {
-        self.configure_dvr_status_reporting(
-            request.dvr_id,
-            request.status_mask,
-            request.low_threshold_bytes,
-            request.high_threshold_bytes,
-            request.data_format,
-            request.packet_size,
-        )
-    }
-
-    pub(crate) fn configure_dvr_status_reporting(
-        &mut self,
-        dvr_id: i32,
-        status_mask: i32,
-        low_threshold_bytes: usize,
-        high_threshold_bytes: usize,
-        data_format: DvrDataFormat,
-        packet_size: i64,
-    ) -> Result<(), DemuxRuntimeError> {
-        self.dvrs
-            .get_mut(&dvr_id)
-            .ok_or(DemuxRuntimeError::dvr_missing(dvr_id))?
-            .configure_settings(
-                status_mask,
-                low_threshold_bytes,
-                high_threshold_bytes,
-                data_format,
-                packet_size,
-            );
-        Ok(())
-    }
-
     #[cfg(test)]
     pub(crate) fn configure_filter_runtime(
         &mut self,
@@ -4090,7 +4030,10 @@ impl DemuxRuntime {
         Ok(())
     }
 
-    pub(crate) fn configure_dvr_runtime(&mut self, dvr_id: i32) -> Result<(), DemuxRuntimeError> {
+    fn configure_dvr_generation(
+        &mut self,
+        dvr_id: i32,
+    ) -> Result<&mut DvrRuntime, DemuxRuntimeError> {
         let next = {
             let dvr = self
                 .dvrs
@@ -4103,11 +4046,17 @@ impl DemuxRuntime {
                         .with_isolation_result(self.quarantine()));
                 }
             };
-            if !self
+            let queue = self
                 .dvr_queue_runtimes
                 .get(&dvr_id)
-                .is_some_and(|queue| queue.capacity_matches_buffer_size(dvr.buffer_size()))
-            {
+                .ok_or_else(|| DemuxRuntimeError::queue_missing(dvr_id))?;
+            let position = queue
+                .rollback_dvr_position()
+                .map_err(|error| DemuxRuntimeError::queue_runtime_error(dvr_id, error))?;
+            if !position.is_open() {
+                return Err(DemuxRuntimeError::invalid_state(dvr_id));
+            }
+            if !queue.capacity_matches_buffer_size(dvr.buffer_size()) {
                 return Err(DemuxRuntimeError::queue_missing(dvr_id));
             }
             next
@@ -4136,7 +4085,28 @@ impl DemuxRuntime {
         dvr.configure_with_generation(next);
         #[cfg(test)]
         dvr.install_test_playback_processing_buffer(playback_processing_buffer);
+        Ok(dvr)
+    }
+
+    pub(super) fn apply_dvr_configuration(
+        &mut self,
+        request: DvrRuntimeConfigureRequest,
+    ) -> Result<(), DemuxRuntimeError> {
+        // 失敗し得る確認は世代確定前に済ませ、設定値も同じ排他的借用内で確定する。
+        self.configure_dvr_generation(request.dvr_id)?
+            .configure_settings(
+                request.status_mask,
+                request.low_threshold_bytes,
+                request.high_threshold_bytes,
+                request.data_format,
+                request.packet_size,
+            );
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn configure_dvr_runtime(&mut self, dvr_id: i32) -> Result<(), DemuxRuntimeError> {
+        self.configure_dvr_generation(dvr_id).map(|_| ())
     }
 
     pub fn configure_dvr_runtime_with_typed_request(
@@ -4146,7 +4116,7 @@ impl DemuxRuntime {
         super::configure_txn::DvrConfigureReport,
         Result<super::configure_txn::DvrConfigureOutcome, DemuxRuntimeError>,
     ) {
-        super::configure_txn::configure_dvr_runtime(self, request.dvr_id)
+        super::configure_txn::configure_dvr_runtime(self, request)
     }
 
     #[cfg(test)]

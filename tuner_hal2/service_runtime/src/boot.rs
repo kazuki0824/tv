@@ -2380,6 +2380,133 @@ mod raw_filter_event_projection_tests {
         }));
     }
 
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn dvr_configure_only_depends_on_target_queue() {
+        use maleicacid_tuner_hal2_domain_request::DvrDataFormat;
+        #[derive(Clone, Copy)]
+        enum Fault {
+            None,
+            Filter,
+            Peer,
+            Target,
+        }
+        for (kind, configure_kind, peer_kind) in [
+            (
+                DvrOpenKind::Record,
+                DvrConfigureKind::Record,
+                DvrOpenKind::Playback,
+            ),
+            (
+                DvrOpenKind::Playback,
+                DvrConfigureKind::Playback,
+                DvrOpenKind::Record,
+            ),
+        ] {
+            for reconfigure in [false, true] {
+                for fault in [Fault::None, Fault::Filter, Fault::Peer, Fault::Target] {
+                    let (mut runtime, demux_id, filter_id) = configured_raw_filter(
+                        FilterOpenType::TsSection,
+                        0x123,
+                        FilterConfigKind::TsSection {
+                            check_crc: false,
+                            repeat: true,
+                            raw: false,
+                            length_field_bits: 12,
+                            condition: SectionCondition {
+                                kind: SectionConditionKind::SectionBits,
+                                filter: Vec::new(),
+                                mask: Vec::new(),
+                                mode: Vec::new(),
+                                table_id: None,
+                                version: None,
+                            },
+                        },
+                    );
+                    let mut register = |kind| {
+                        let id = runtime.allocate_dvr_runtime(demux_id).unwrap().id.0;
+                        runtime
+                            .register_demux_dvr_runtime(
+                                demux_id,
+                                id,
+                                &OpenDvrRequest {
+                                    kind,
+                                    buffer_size: 4096,
+                                },
+                                true,
+                            )
+                            .unwrap();
+                        id
+                    };
+                    let target = register(kind);
+                    let peer = register(peer_kind);
+                    let request = DvrConfigureRequest {
+                        kind: configure_kind,
+                        status_mask: 1,
+                        low_threshold_bytes: 188,
+                        high_threshold_bytes: 376,
+                        data_format: DvrDataFormat::Ts,
+                        packet_size: 188,
+                    };
+                    if reconfigure {
+                        runtime
+                            .configure_dvr_runtime_request(target, request)
+                            .unwrap();
+                        runtime.transact_start_dvr_runtime(target).unwrap();
+                        runtime.transact_stop_dvr_runtime(target).unwrap();
+                    }
+                    let demux = runtime
+                        .registry_mut_for_test()
+                        .demux_runtime_mut(DemuxRuntimeId(demux_id))
+                        .unwrap();
+                    let before = demux.dvr_snapshot(target).unwrap();
+                    let before_peer = demux.dvr_snapshot(peer).unwrap();
+                    match fault {
+                        Fault::None => {}
+                        Fault::Filter => demux.poison_filter_producer_gate_for_test(filter_id),
+                        Fault::Peer => demux.poison_dvr_epoch_for_test(peer),
+                        Fault::Target => demux.poison_dvr_epoch_for_test(target),
+                    }
+                    let result = runtime.configure_dvr_runtime_request(target, request);
+                    let demux = runtime
+                        .registry()
+                        .demux_runtime(DemuxRuntimeId(demux_id))
+                        .unwrap();
+                    let after = demux.dvr_snapshot(target).unwrap();
+                    assert_eq!(demux.dvr_snapshot(peer).unwrap(), before_peer);
+                    if matches!(fault, Fault::Target) {
+                        assert!(
+                            matches!(result, Err(HalError::QueueEpochLockPoisoned { .. })),
+                            "{result:?}"
+                        );
+                        assert_eq!(after, before);
+                    } else {
+                        result.unwrap();
+                        assert_eq!(after.generation, before.generation + 1);
+                        assert_eq!(
+                            after.state,
+                            maleicacid_tuner_hal2_demux::DvrRuntimeState::Configured
+                        );
+                        assert_eq!(
+                            (
+                                after.status_mask,
+                                after.low_threshold_bytes,
+                                after.high_threshold_bytes,
+                                after.packet_size
+                            ),
+                            (1, 188, 376, Some(188))
+                        );
+                        assert_eq!(
+                            after.attached_record_filters,
+                            before.attached_record_filters
+                        );
+                        assert_eq!(demux.rollback_snapshot_count_for_test(), 0);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn section_event_projects_unsigned_table_id_version_and_number() {
         let (mut runtime, demux_id, filter_id) = configured_raw_filter(
@@ -11286,6 +11413,49 @@ impl TunerServiceRuntime {
             .execute(classified)
     }
 
+    pub fn finish_filter_callback_delivery_failure_use_case(
+        &mut self,
+        owner_id: AidlObjectId,
+        owner_generation: AidlObjectGeneration,
+        phase: CallbackDeliveryFailurePhase,
+        primary: HalError,
+    ) -> HalError {
+        crate::post_commit_callback_failure_txn::PostCommitCallbackFailureTxn::new(self)
+            .execute_filter(owner_id, owner_generation, phase, primary)
+    }
+
+    pub(crate) fn commit_filter_callback_failure_effects(
+        &mut self,
+        owner_id: AidlObjectId,
+        owner_generation: AidlObjectGeneration,
+        phase: CallbackDeliveryFailurePhase,
+        primary: HalError,
+        health_effect: crate::post_commit_callback_failure_txn::CallbackHealthEffect,
+    ) -> HalError {
+        self.record_filter_callback_delivery_diagnostic(
+            FilterCallbackDeliveryDiagnosticRecord::new(
+                filter_callback_failure_diagnostic_phase(phase),
+                owner_id,
+                owner_generation,
+                primary.clone(),
+            ),
+        );
+        if health_effect
+            == crate::post_commit_callback_failure_txn::CallbackHealthEffect::MarkUnhealthy
+        {
+            if let Err(cleanup) =
+                self.mark_filter_callback_delivery_failed_use_case(owner_id, owner_generation)
+            {
+                return compose_primary_cleanup_failure(
+                    "callback delivery failure accounting failed",
+                    primary,
+                    cleanup,
+                );
+            }
+        }
+        primary
+    }
+
     pub(crate) fn commit_post_callback_failure_effects(
         &mut self,
         report: CallbackDeliveryFailureReport,
@@ -11298,33 +11468,13 @@ impl TunerServiceRuntime {
                 owner_generation,
                 phase,
                 primary,
-            } => {
-                self.record_filter_callback_delivery_diagnostic(
-                    FilterCallbackDeliveryDiagnosticRecord::new(
-                        filter_callback_failure_diagnostic_phase(phase),
-                        owner_id,
-                        owner_generation,
-                        primary.clone(),
-                    ),
-                );
-                if health_effect
-                    == crate::post_commit_callback_failure_txn::CallbackHealthEffect::MarkUnhealthy
-                {
-                    if let Err(error) = self
-                        .mark_filter_callback_delivery_failed_use_case(owner_id, owner_generation)
-                    {
-                        failures.push_error(error);
-                    }
-                }
-                match failures.into_result() {
-                    Ok(()) => Err(primary),
-                    Err(cleanup) => Err(compose_primary_cleanup_failure(
-                        "callback delivery failure accounting failed",
-                        primary,
-                        cleanup,
-                    )),
-                }
-            }
+            } => Err(self.commit_filter_callback_failure_effects(
+                owner_id,
+                owner_generation,
+                phase,
+                primary,
+                health_effect,
+            )),
             CallbackDeliveryFailureReport::Dvr {
                 owner_id,
                 owner_generation,

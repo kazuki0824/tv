@@ -11,9 +11,7 @@ use crate::parser::record_index::{
 };
 use crate::runtime::DemuxRuntimeError;
 use crate::ts_core::{PesDropReason, PesHeaderError};
-use maleicacid_tuner_hal2_common::{
-    HalError, TransportStreamPid, TsPacketCompletionBuffer, TS_PACKET_SIZE,
-};
+use maleicacid_tuner_hal2_common::{HalError, TransportStreamPid, TS_PACKET_SIZE};
 use maleicacid_tuner_hal2_descrambler::DescramblerPid;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -487,22 +485,8 @@ impl PipelineContinuityState {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PipelineResyncState {
-    inner: TsPacketCompletionBuffer,
-}
-
-impl PipelineResyncState {
-    pub fn drain_for_boundary(&mut self) -> maleicacid_tuner_hal2_common::TsPacketBufferDrain {
-        self.inner.drain_for_boundary()
-    }
-}
-
-/// TS入力からcontinuity、section/PES組立、resync状態までを所有する単一入口。
-///
-/// `DemuxHandle` はこの構造体を1つだけ保持し、assembler/tracker/resyncを
-/// 個別フィールドとして持たない。これにより stream境界、source filter経路、
-/// DVR/record配送が同じpacket pipeline状態を共有する。
+/// 検証済みTS packetのcontinuity、section/PES組立と配送を所有する単一入口。
+/// packet未満の断片は入力元のLive／Playback completion bufferで補完する。
 #[derive(Clone, Debug, Default)]
 pub struct PacketPipeline {
     pub(crate) section_assemblers:
@@ -513,7 +497,6 @@ pub struct PacketPipeline {
     pub(crate) continuity_trackers: BTreeMap<crate::TsInputOrigin, PipelineContinuityState>,
     pub(crate) record_event_states: BTreeMap<i32, RecordEventState>,
     pub(crate) record_index_settings: BTreeMap<i32, RecordIndexSettings>,
-    pub(crate) resync: PipelineResyncState,
     diagnostic_counters: PipelineDiagnosticCounters,
 }
 
@@ -1844,7 +1827,6 @@ impl PacketPipeline {
             && self.pes_assembler_generations == saved.pes_assembler_generations
             && self.continuity_trackers == saved.continuity_trackers
             && self.record_event_states == saved.record_event_states
-            && self.resync == saved.resync
     }
 
     pub(crate) fn restore_for_rollback(&mut self, mut saved: Self) {
@@ -2112,7 +2094,6 @@ impl PacketPipeline {
     }
 
     pub(crate) fn prepare_boundary(&self) -> (Self, PipelineResetReport) {
-        let residual = self.resync.clone().drain_for_boundary();
         let prepared = Self {
             record_event_states: self
                 .record_event_states
@@ -2127,8 +2108,8 @@ impl PacketPipeline {
             prepared,
             PipelineResetReport {
                 cleared: true,
-                residual_packets: residual.packets.len(),
-                residual_malformed_bytes: residual.malformed_bytes,
+                residual_packets: 0,
+                residual_malformed_bytes: 0,
             },
         )
     }

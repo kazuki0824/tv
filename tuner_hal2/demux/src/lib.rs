@@ -86,20 +86,20 @@ pub use runtime::{
     DvrQueueCleanupSkipReason, DvrQueueCleanupStep, DvrQueueCleanupStepOutcome,
     DvrRuntimeConfigureRequest, DvrRuntimeOperationRequest, DvrRuntimeRegistrationRequest,
     DvrRuntimeSnapshot, DvrRuntimeState, DvrStatusEvent, DvrStatusIntervalRuntimeRequest,
-    DvrStatusReportingRequest, FilterAvHandleReleaseRequest, FilterAvStreamTypeRuntimeRequest,
-    FilterCallbackAdmission, FilterCallbackCompletionRejection, FilterCallbackDeferFailure,
-    FilterCallbackDeferOutcome, FilterCallbackEvent, FilterCallbackOrder, FilterCallbackOrderPlan,
-    FilterCallbackPermit, FilterCallbackStart, FilterConfigureOutcome, FilterConfigureReport,
-    FilterConfigureStep, FilterDelayHintRuntimeRequest, FilterDelayReport,
-    FilterDelayReportFailure, FilterRuntimeConfigureRequest, FilterRuntimeOperationKind,
-    FilterRuntimeOperationOutcome, FilterRuntimeOperationReport, FilterRuntimeOperationRequest,
-    FilterRuntimeOperationSkipReason, FilterRuntimeOperationStep,
-    FilterRuntimeOperationStepOutcome, FilterRuntimeRegistrationRequest, FilterRuntimeSnapshot,
-    FilterRuntimeState, FilterSourceConnectRequest, FilterSourceDisconnectRequest,
-    FilterStatusEvent, PlaybackConsumeReport, PlaybackFlushDiagnostic, PlaybackQueueReadTxn,
-    PlaybackStats, QueueDescriptorExportPlan, QueueDescriptorExportTarget,
-    QueueDescriptorQueryError, QueueDescriptorSnapshot, QueueGrantorDescriptorSnapshot,
-    QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind, RecordDvrFilterRelationState,
+    FilterAvHandleReleaseRequest, FilterAvStreamTypeRuntimeRequest, FilterCallbackAdmission,
+    FilterCallbackCompletionRejection, FilterCallbackDeferFailure, FilterCallbackDeferOutcome,
+    FilterCallbackEvent, FilterCallbackOrder, FilterCallbackOrderPlan, FilterCallbackPermit,
+    FilterCallbackStart, FilterConfigureOutcome, FilterConfigureReport, FilterConfigureStep,
+    FilterDelayHintRuntimeRequest, FilterDelayReport, FilterDelayReportFailure,
+    FilterRuntimeConfigureRequest, FilterRuntimeOperationKind, FilterRuntimeOperationOutcome,
+    FilterRuntimeOperationReport, FilterRuntimeOperationRequest, FilterRuntimeOperationSkipReason,
+    FilterRuntimeOperationStep, FilterRuntimeOperationStepOutcome,
+    FilterRuntimeRegistrationRequest, FilterRuntimeSnapshot, FilterRuntimeState,
+    FilterSourceConnectRequest, FilterSourceDisconnectRequest, FilterStatusEvent,
+    PlaybackConsumeReport, PlaybackFlushDiagnostic, PlaybackQueueReadTxn, PlaybackStats,
+    QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueDescriptorQueryError,
+    QueueDescriptorSnapshot, QueueGrantorDescriptorSnapshot, QueueRuntimeError,
+    QueueRuntimeErrorKind, QueueRuntimeLockKind, RecordDvrFilterRelationState,
     ReleaseOnlyFilterAvBacking, ReleaseOnlyFilterAvRetention, SourceBoundaryOutcome,
     SourceBoundaryReport, SourceBoundaryStep, StreamBoundaryError, StreamBoundaryReport,
     ValidatedPacketIngressRequest, WatermarkClassifier, WatermarkDecision, WatermarkPolicy,
@@ -113,7 +113,7 @@ mod tests {
     use crate::packet_pipeline::{
         FilterPipelineConfig, PacketPid, PipelineBoundaryReason, PipelineOpenKind,
     };
-    use crate::runtime::configure_txn::{DvrConfigureTxn, FilterConfigureTxn};
+    use crate::runtime::configure_txn::FilterConfigureTxn;
     use crate::runtime::filter::FilterRuntime;
     use crate::runtime::filter::FilterSource;
     use crate::runtime::source_boundary::{
@@ -940,7 +940,9 @@ mod tests {
                 match boundary {
                     1 => demux.flush_dvr_runtime(dvr_id).unwrap(),
                     2 => demux.remove_dvr(dvr_id).unwrap(),
-                    3 => demux.configure_dvr_runtime(dvr_id).unwrap(),
+                    3 => {
+                        demux.configure_dvr_runtime(dvr_id).unwrap();
+                    }
                     _ => {}
                 }
                 let _ = demux.push_ts_packet_from_origin(
@@ -1872,7 +1874,17 @@ mod tests {
             ))
             .unwrap();
 
-        DvrConfigureTxn::new(28).configure(&mut demux).1.unwrap();
+        demux
+            .configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(
+                28,
+                1,
+                188,
+                376,
+                DvrDataFormat::Ts,
+                188,
+            ))
+            .1
+            .unwrap();
         let first = demux
             .dvr_queue_descriptor_export_plan(28)
             .and_then(|plan| {
@@ -1882,7 +1894,17 @@ mod tests {
             .unwrap();
         let first_identity = first_fd_identity(first);
 
-        DvrConfigureTxn::new(28).configure(&mut demux).1.unwrap();
+        demux
+            .configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(
+                28,
+                3,
+                376,
+                752,
+                DvrDataFormat::Ts,
+                188,
+            ))
+            .1
+            .unwrap();
         let second = demux
             .dvr_queue_descriptor_export_plan(28)
             .and_then(|plan| {
@@ -18976,6 +18998,11 @@ mod tests {
                     demux
                         .configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(
                             id,
+                            0,
+                            0,
+                            0,
+                            DvrDataFormat::Ts,
+                            188,
                         ))
                         .1
                         .unwrap();
@@ -19066,7 +19093,14 @@ mod tests {
                     let configure = |demux: &mut DemuxRuntime| {
                         demux
                             .configure_dvr_runtime_with_typed_request(
-                                DvrRuntimeConfigureRequest::new(id),
+                                DvrRuntimeConfigureRequest::new(
+                                    id,
+                                    0,
+                                    0,
+                                    0,
+                                    DvrDataFormat::Ts,
+                                    188,
+                                ),
                             )
                             .1
                             .unwrap();
@@ -19112,21 +19146,94 @@ mod tests {
     }
 
     #[test]
-    fn dvr_configure_txn_does_not_rollback_generation_overflow() {
-        let mut demux = DemuxRuntime::new(1, 1);
-        demux
-            .register_dvr(DemuxRuntime::open_record_dvr_runtime(33, u64::MAX))
-            .unwrap();
-        let (txn, result) = DvrConfigureTxn::new(33).configure(&mut demux);
-        assert!(result.is_err());
-        assert_eq!(
-            txn.outcome(),
-            Some(DvrConfigureOutcome::Failed {
-                failed_step: DvrConfigureStep::ApplySoftDemuxConfig
-            })
-        );
-        assert_eq!(demux.dvr(33).unwrap().state(), DvrRuntimeState::Failed);
-        assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+    fn dvr_configure_reports_actual_commit_rejection_and_generation_isolation() {
+        for kind in [DvrKind::Record, DvrKind::Playback] {
+            for (generation, poison, isolation_fault) in [
+                (1, false, false),
+                (1, true, false),
+                (u64::MAX, false, false),
+                (u64::MAX, false, true),
+            ] {
+                let mut demux = DemuxRuntime::new(1, 1);
+                demux
+                    .register_dvr(DemuxRuntime::open_dvr_runtime(
+                        33, generation, kind, 4096, true,
+                    ))
+                    .unwrap();
+                let before = demux.dvr_snapshot(33).unwrap();
+                if poison {
+                    demux.poison_dvr_epoch_for_test(33);
+                }
+                if isolation_fault {
+                    demux
+                        .register_dvr(DemuxRuntime::open_dvr_runtime(
+                            34,
+                            1,
+                            DvrKind::Record,
+                            4096,
+                            true,
+                        ))
+                        .unwrap();
+                    demux.poison_dvr_epoch_for_test(34);
+                }
+                let (report, result) = demux.configure_dvr_runtime_with_typed_request(
+                    DvrRuntimeConfigureRequest::new(33, 1, 188, 376, DvrDataFormat::Ts, 188),
+                );
+                let mut steps = vec![
+                    DvrConfigureStep::ValidateState,
+                    DvrConfigureStep::ApplySoftDemuxConfig,
+                ];
+                let expected = if generation == u64::MAX {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind, DemuxRuntimeErrorKind::GenerationExhausted);
+                    assert_eq!(demux.state(), DemuxRuntimeState::Quarantined);
+                    assert_eq!(demux.dvr(33).unwrap().state(), DvrRuntimeState::Failed);
+                    steps.push(DvrConfigureStep::QuarantineOnGenerationExhausted);
+                    if isolation_fault {
+                        let cleanup = error.isolation_error().unwrap();
+                        assert_eq!(cleanup.id, Some(34));
+                        assert!(matches!(
+                            cleanup.kind,
+                            DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(
+                                QueueRuntimeError {
+                                    kind: QueueRuntimeErrorKind::EpochLockPoisoned(_),
+                                    ..
+                                }
+                            )
+                        ));
+                    } else {
+                        assert!(error.isolation_error().is_none());
+                    }
+                    DvrConfigureOutcome::QuarantinedOnGenerationExhausted {
+                        cleanup_error: error.isolation_error().cloned(),
+                    }
+                } else if poison {
+                    assert!(result.is_err());
+                    assert_eq!(demux.dvr_snapshot(33).unwrap(), before);
+                    assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                    DvrConfigureOutcome::Failed {
+                        failed_step: DvrConfigureStep::ApplySoftDemuxConfig,
+                    }
+                } else {
+                    assert_eq!(result.unwrap(), DvrConfigureOutcome::Committed);
+                    let after = demux.dvr_snapshot(33).unwrap();
+                    assert_eq!(after.generation, generation + 1);
+                    assert_eq!(
+                        (
+                            after.status_mask,
+                            after.low_threshold_bytes,
+                            after.high_threshold_bytes,
+                            after.packet_size
+                        ),
+                        (1, 188, 376, Some(188))
+                    );
+                    steps.push(DvrConfigureStep::Commit);
+                    DvrConfigureOutcome::Committed
+                };
+                assert_eq!(report.steps(), steps);
+                assert_eq!(report.outcome(), &expected);
+            }
+        }
     }
 
     #[test]

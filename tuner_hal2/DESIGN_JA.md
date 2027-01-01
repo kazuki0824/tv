@@ -446,9 +446,12 @@ Filter、DVR、TimeFilterなどの子object生成は`ChildOpenTxn`の正規入�
 
 `IFilter.setDataSource()`は`SourceBoundaryTxn`、`IDemux.setFrontendDataSource()`は`DemuxFrontendSourceTxn`、Record DVR接続は`RecordDvrFilterRelationTxn`、descrambler PID登録は`DescramblerPidTxn`を通す。`IFrontend.setLnb()`は`FrontendLnbRelationTxn`を通し、同ownerからLNB resource ownerの割当確定入口へ接続する。CI CAM系は`../TUNER_HAL_DESIGN_JA.md`の非対応契約へ接続し、backend relationを生成しない。relationのvalidation、generation、commit/rollback semanticsは同書を正とする。
 
+DVR configureは`service_runtime/src/boot/child_open_context.rs::transact_configure_dvr_runtime_request_inner`の設定値検証から単一の`DvrRuntimeConfigureRequest`を`demux/src/runtime/configure_txn.rs::configure_dvr_runtime`へ渡し、対象DVRのqueue epochと次世代の確認後に設定値・世代を同じ排他的借用中に一括確定する。他のFilter／DVRの復元位置や全Demux復元票を取得しない。世代枯渇で実際に行う隔離結果は設定診断に記録する。全Demux復元が必要な別操作の復元票は維持する。公開設定契約は`../TUNER_HAL_DESIGN_JA.md`のIDvrを正とする。
+
 ### 入力処理
 
 TS入力originとgeneration名前空間は`../TUNER_HAL_DESIGN_JA.md`の`TsInputOrigin`／soft demux入力元契約を正とする。本書では、各パケットを型付き`TsInputOrigin`とともに`PacketPipeline`の正規入口へ入力し、`PacketPipeline`がパケット検証と入力元別の定常時continuityの正本を所有し、各Filter等の正規所有者へ配送接続する責務境界を定義する。section/PES assembler等の状態所有権とPSI/SI意味解析は`PacketPipeline`へ吸収しない。通常パケット処理の第二の正規状態所有者または正規手順所有者を設けない。
+未完TS断片の補完はLive入力とPlaybackConsumeTxnで行い、検証済みpacketを受けるPacketPipelineには別の断片バッファを保持しない。
 
 Filter/SharedFilterのqueue確定は`FilterProducerDrainGate`、DVR queue I/Oは`QueueEpochProtocol`、配送済みAV領域のallocation/leaseはAV resource ownerへ接続する。write authorityのgeneration、失効条件、配送済みAV資源の寿命は`../TUNER_HAL_DESIGN_JA.md`の同名契約・資源寿命表を正とし、本書では再定義しない。
 

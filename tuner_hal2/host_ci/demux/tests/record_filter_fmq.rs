@@ -70,7 +70,14 @@ fn record_demux(settings: RecordIndexSettings) -> DemuxRuntime {
         ))
         .expect("record DVR open must succeed");
     let (_, configured) =
-        demux.configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(2));
+        demux.configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(
+            2,
+            0,
+            0,
+            0,
+            maleicacid_tuner_hal2_demux::DvrDataFormat::Ts,
+            188,
+        ));
     configured.expect("record DVR configure must succeed");
     demux
         .attach_dvr_filter_from_typed_request(DvrFilterLinkRequest::new(2, 1))

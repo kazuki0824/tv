@@ -355,6 +355,7 @@ impl DvrRuntime {
         }
     }
 
+    #[cfg(test)]
     pub fn restore(&mut self, snapshot: DvrRuntimeSnapshot) {
         self.kind = snapshot.kind;
         self.state = snapshot.state;

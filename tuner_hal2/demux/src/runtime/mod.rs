@@ -29,7 +29,7 @@ pub use demux::{
     DvrQueueCleanupDemuxOutcome, DvrQueueCleanupOutcome, DvrQueueCleanupReport,
     DvrQueueCleanupSkipReason, DvrQueueCleanupStep, DvrQueueCleanupStepOutcome,
     DvrRuntimeConfigureRequest, DvrRuntimeOperationRequest, DvrRuntimeRegistrationRequest,
-    DvrStatusIntervalRuntimeRequest, DvrStatusReportingRequest, FilterAvHandleReleaseRequest,
+    DvrStatusIntervalRuntimeRequest, FilterAvHandleReleaseRequest,
     FilterAvStreamTypeRuntimeRequest, FilterCallbackCompletionRejection,
     FilterCallbackDeferFailure, FilterDelayHintRuntimeRequest, FilterDelayReport,
     FilterDelayReportFailure, FilterRuntimeConfigureRequest, FilterRuntimeOperationKind,
