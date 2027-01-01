@@ -10,7 +10,6 @@ use crate::frontend_ops::{
 use crate::frontend_worker_txn::{
     cleanup_frontend_object_after_close_begin, FrontendCloseCleanupReport,
 };
-use crate::worker_failure_classifier::WorkerFailureClassifier;
 use crate::ObjectDomainCleanupCommand;
 
 /// frontend固有terminal処理をまとめるcall-local orchestration。
@@ -35,14 +34,7 @@ impl FrontendWorkerTerminationUseCase {
         let owner_generation = event.owner_generation();
         let worker_kind = event.worker_kind();
         let completed_normally = event.completed_normally();
-        let terminal_failure = WorkerFailureClassifier::classify_terminal(
-            event.terminal_result().clone(),
-            "frontend worker panicked or could not be joined",
-        )
-        .into_failure();
-
-        // 記録失敗の診断はcounterへ残るが、正本state受理やcleanup資源寿命へ昇格させない。
-        let _diagnostic_result = event.record_terminal_failure(runtime, terminal_failure.as_ref());
+        let terminal_failure = event.into_terminal_failure(runtime);
 
         // 診断を先に受け取った経路があっても、現行操作の状態更新を省かない。
         // 状態更新の一回性は従来どおり現在世代とTuning/Scanningの判定で保つ。

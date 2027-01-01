@@ -10,6 +10,7 @@ use crate::frontend_worker_txn::{
 };
 use crate::object_method_use_case::ObjectMethodExecutionToken;
 use crate::registry::{FrontendRuntimeId, LnbRuntimeId, SatellitePowerTopology};
+use crate::worker_failure_classifier::WorkerFailureClassifier;
 use crate::worker_runtime::WorkerTerminalResult;
 use maleicacid_tuner_hal2_common::{
     compose_primary_cleanup_failure, fail_after_cleanup, FrontendScanMode, FrontendScanRequest,
@@ -108,25 +109,29 @@ impl FrontendWorkerTerminalEvent {
         }
     }
 
-    pub(crate) fn record_terminal_failure(
-        &self,
+    pub(crate) fn into_terminal_failure(
+        self,
         runtime: &TunerServiceRuntime,
-        failure: Option<&(WorkerFailureCategory, HalError)>,
-    ) -> Result<(), HalError> {
-        if self.worker_diagnostic_owned {
-            return Ok(());
-        }
-        let Some((category, error)) = failure else {
-            return Ok(());
-        };
-        record_frontend_worker_terminal_failure(
-            &runtime.frontend_worker_cleanup_diagnostic_sink(),
-            self.frontend_id,
-            self.worker_kind,
-            self.owner_generation,
-            *category,
-            error.clone(),
+    ) -> Option<(WorkerFailureCategory, HalError)> {
+        let failure = WorkerFailureClassifier::classify_terminal(
+            self.terminal_result,
+            "frontend worker panicked or could not be joined",
         )
+        .into_failure();
+        if !self.worker_diagnostic_owned {
+            if let Some((category, error)) = failure.as_ref() {
+                // 記録失敗は既存counterに残り、正本状態の受理とは区別する。
+                let _diagnostic_result = record_frontend_worker_terminal_failure(
+                    &runtime.frontend_worker_cleanup_diagnostic_sink(),
+                    self.frontend_id,
+                    self.worker_kind,
+                    self.owner_generation,
+                    *category,
+                    error.clone(),
+                );
+            }
+        }
+        failure
     }
 
     pub(crate) const fn frontend_id(&self) -> FrontendRuntimeId {
@@ -145,6 +150,7 @@ impl FrontendWorkerTerminalEvent {
         self.cleanup_succeeded && matches!(self.terminal_result, WorkerTerminalResult::Normal(()))
     }
 
+    #[cfg(test)]
     pub(crate) fn terminal_result(&self) -> &WorkerTerminalResult<()> {
         &self.terminal_result
     }

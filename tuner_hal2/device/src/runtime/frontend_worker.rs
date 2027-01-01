@@ -895,24 +895,26 @@ impl FrontendWorkerTerminal<'_> {
             ),
             None => error.clone(),
         });
-        self.append_terminal_failure(error);
+        self.append_terminal_failure(
+            "frontend worker failure and terminal acceptance both failed",
+            error,
+        );
     }
 
     /// 固定給電OFFの失敗はサービスの既存専用診断に記録済み。
     /// 操作終端診断用の障害情報は変更せず、公開結果だけに失敗を追加する。
     pub fn record_fixed_power_release_failure(&mut self, error: HalError) {
-        self.append_terminal_failure(error);
+        self.append_terminal_failure(
+            "frontend worker failure and fixed power release both failed",
+            error,
+        );
     }
 
-    fn append_terminal_failure(&mut self, error: HalError) {
+    fn append_terminal_failure(&mut self, context: &'static str, error: HalError) {
         self.completion.result = Err(
             match std::mem::replace(&mut self.completion.result, Ok(())) {
                 Ok(()) => error,
-                Err(primary) => compose_primary_cleanup_failure(
-                    "frontend worker failure and terminal acceptance both failed",
-                    primary,
-                    error,
-                ),
+                Err(primary) => compose_primary_cleanup_failure(context, primary, error),
             },
         );
     }
@@ -2930,7 +2932,18 @@ mod tests {
                         if cleanup_succeeded {
                             assert_eq!(error, expected_error);
                         } else {
-                            assert_eq!(error.cleanup_error(), Some(expected_error));
+                            assert_eq!(
+                                error,
+                                &HalError::composed_failure(
+                                    if acceptance_failed {
+                                        "frontend worker failure and terminal acceptance both failed"
+                                    } else {
+                                        "frontend worker failure and fixed power release both failed"
+                                    },
+                                    primary.clone(),
+                                    expected_error.clone(),
+                                )
+                            );
                         }
                     }
                     assert_eq!(

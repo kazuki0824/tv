@@ -3867,11 +3867,28 @@ mod px4_stop_before_join_tests {
             );
         }
         let off_failure = if public_voltage {
+            assert_eq!(
+                result,
+                if operation_failed {
+                    Err(HalError::Unsupported("injected operation failure"))
+                } else {
+                    Ok(())
+                }
+            );
             None
         } else {
             let error = result.as_ref().unwrap_err();
             Some(if operation_failed {
-                error.cleanup_error().unwrap()
+                let cleanup = error.cleanup_error().unwrap();
+                assert_eq!(
+                    error,
+                    &HalError::composed_failure(
+                        "frontend worker failure and fixed power release both failed",
+                        HalError::Unsupported("injected operation failure"),
+                        cleanup.clone(),
+                    )
+                );
+                cleanup
             } else {
                 error
             })
@@ -6059,7 +6076,6 @@ fn run_frontend_backend_scan_session_worker(
     ctx: &FrontendWorkerContext,
     backend: FrontendBackendKind,
     device_path: FrontendDevicePath,
-    candidates: Vec<FrontendTuneRequest>,
     initial_ticket: FrontendWorkerStopTicket,
     target_for_worker: FrontendWorkerCleanupTarget,
     scan_notifier: FrontendScanNotifier,
@@ -6067,35 +6083,16 @@ fn run_frontend_backend_scan_session_worker(
     replacement_context: Option<FrontendWorkerReplacementRollbackContext>,
     cleanup_proof: &mut Option<Result<(), HalError>>,
 ) -> Result<(), HalError> {
-    let mut initial_ticket = Some(initial_ticket);
-    for candidate in candidates {
+    let mut ticket = initial_ticket;
+    loop {
         *cleanup_proof = None;
         if ctx.cancel_requested() {
-            if let Some(ticket) = initial_ticket.take() {
-                let cleanup = ticket.complete();
-                if let Some(error) = frontend_worker_stop_failure(&cleanup) {
-                    return Err(error);
-                }
+            let cleanup = ticket.complete();
+            if let Some(error) = frontend_worker_stop_failure(&cleanup) {
+                return Err(error);
             }
             return Ok(());
         }
-        let ticket = match initial_ticket.take() {
-            Some(ticket) => ticket,
-            None => {
-                let plan = FrontendBackendTunePlan::new(
-                    ctx.frontend_id(),
-                    ctx.generation(),
-                    backend,
-                    device_path.clone(),
-                    candidate,
-                );
-                plan.validate_worker_generation(ctx.generation())?;
-                let mut guard = lock_runtime(&runtime, "prepare frontend scan submit")?;
-                guard
-                    .frontend_txn()
-                    .prepare_backend_submit(FrontendWorkerKind::Scan, plan, None)?
-            }
-        };
         let terminal_deadline = frontend_terminal_deadline_at(Instant::now(), backend)?;
         let session = match ticket.submit() {
             Ok(Ok(session)) => session,
@@ -6265,8 +6262,8 @@ fn run_frontend_backend_scan_session_worker(
         let has_next = guard
             .frontend_txn()
             .advance_frontend_scan_session_after_candidate(ctx.frontend_id(), ctx.generation())?;
-        drop(guard);
         if !has_next {
+            drop(guard);
             deliver_committed_scan_notification(
                 &runtime,
                 &scan_notifier,
@@ -6276,8 +6273,31 @@ fn run_frontend_backend_scan_session_worker(
             )?;
             return Ok(());
         }
+        // 走査位置の更新と同じロックで確定済み候補を取得し、次の機器要求を準備する。
+        let candidate = guard
+            .query()
+            .frontend_runtime(ctx.frontend_id())?
+            .active_scan_session()
+            .and_then(|session| session.current_candidate())
+            .cloned()
+            .ok_or_else(|| {
+                HalError::internal(
+                    HalInternalKind::InvariantViolation,
+                    "走査継続時の確定済み候補がありません",
+                )
+            })?;
+        let plan = FrontendBackendTunePlan::new(
+            ctx.frontend_id(),
+            ctx.generation(),
+            backend,
+            device_path.clone(),
+            candidate,
+        );
+        ticket =
+            guard
+                .frontend_txn()
+                .prepare_backend_submit(FrontendWorkerKind::Scan, plan, None)?;
     }
-    Ok(())
 }
 
 struct CommittedScanReplacement {
@@ -6415,7 +6435,6 @@ fn finish_committed_scan_replacement(
         );
         let scan_notifier = transition.scan_notifier;
         let cleanup_diagnostic_sink = transition.cleanup_diagnostic_sink.clone();
-        let candidates_for_worker = transition.candidates.clone();
         start_frontend_replacement_worker(
             runtime,
             guard,
@@ -6427,7 +6446,6 @@ fn finish_committed_scan_replacement(
                     ctx,
                     backend,
                     device_path,
-                    candidates_for_worker,
                     ticket,
                     target,
                     scan_notifier,

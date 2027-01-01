@@ -3314,13 +3314,16 @@ mod tests {
             };
             assert_eq!(
                 failure,
-                FrontendBackendSubmitFailure::indeterminate(
+                FrontendBackendSubmitFailure {
                     generation,
-                    HalError::internal(
+                    error: HalError::internal(
                         HalInternalKind::WorkerPanicOrJoinFailure,
                         "maleicacid-frontend-submit: thread panicked",
                     ),
-                )
+                    rollback_succeeded: false,
+                    step: None,
+                    rollback_failure: None,
+                }
             );
         }
     }
