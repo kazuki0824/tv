@@ -584,9 +584,11 @@ impl RuntimeObjectTable {
             let attached = linked.iter().find(|entry| {
                 entry.object_id == target_id && entry.generation == target_generation
             });
-            let mut entry = attached
-                .unwrap_or(self.entry_checked_any(target_id, target_generation)?)
-                .clone();
+            let mut entry = match attached {
+                Some(entry) => entry,
+                None => self.entry_checked_any(target_id, target_generation)?,
+            }
+            .clone();
             let is_root = target_id == object_id && target_generation == generation;
             // 独立した子の回収義務を親のclose準備で書き換えない。
             if !is_root

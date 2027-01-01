@@ -145,6 +145,26 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn poison_saturation_survives_stderr_failure() {
+        let stderr = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "poison_lock::tests::poison_is_permanent_counted_and_saturating",
+                "--nocapture",
+            ])
+            .stderr(stderr)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     #[test]
     fn poison_is_permanent_counted_and_saturating() {
         let lock = PoisonTrackedMutex::new(7, RuntimeLockKind::SupervisorWorker);

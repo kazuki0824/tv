@@ -1951,6 +1951,24 @@ mod counter_saturation_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_saturation_survives_stderr_failure() {
+        for test in [
+            "diagnostics::counter_saturation_tests::saturated_drop_count_does_not_stop_record_replacement",
+            "cleanup_execution::frontend_diagnostic_tests::saturated_cleanup_record_failure_preserves_typed_error",
+        ] {
+            let stderr = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .stderr(stderr)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{test}: {:?}", output);
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        }
+    }
+
     #[test]
     fn saturated_drop_count_does_not_stop_record_replacement() {
         let mut records = BoundedDiagnosticStore::new(1);

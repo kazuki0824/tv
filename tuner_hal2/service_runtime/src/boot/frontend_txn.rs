@@ -1,12 +1,11 @@
-#[cfg(test)]
-use super::FrontendWorkerStopOutcome;
 use super::{
-    live_reader_descriptor_for_frontend_entry, DemuxRuntimeId, DemuxRuntimeRollbackToken,
-    FrontendLivePumpProgress, FrontendLivePumpReport, FrontendSignalState, FrontendTuneRequest,
-    FrontendWorkerCancelReason, FrontendWorkerContext, FrontendWorkerKind,
-    FrontendWorkerStartError, HalError, HalInternalKind, HalInvalidStateKind,
+    live_reader_descriptor_for_frontend_entry, FrontendLivePumpProgress, FrontendLivePumpReport,
+    FrontendSignalState, FrontendTuneRequest, FrontendWorkerCancelReason, FrontendWorkerContext,
+    FrontendWorkerKind, FrontendWorkerStartError, HalError, HalInternalKind, HalInvalidStateKind,
     PipelineBoundaryReason, StreamBoundaryReport, TunerServiceRuntime,
 };
+#[cfg(test)]
+use super::{DemuxRuntimeId, FrontendWorkerStopOutcome};
 #[cfg(test)]
 use crate::frontend_ops::FrontendWorkerTerminalEvent;
 #[cfg(test)]
@@ -14,9 +13,8 @@ use crate::frontend_worker_termination_use_case::FrontendWorkerTerminationUseCas
 #[cfg(test)]
 use crate::frontend_worker_txn::take_registry_completed_fixture;
 use maleicacid_tuner_hal2_common::{FrontendRuntimeId, FrontendScanRequest};
-use maleicacid_tuner_hal2_demux::{
-    DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackRestoreRequest,
-};
+#[cfg(test)]
+use maleicacid_tuner_hal2_demux::{DemuxRuntimeRollbackCommitRequest, DemuxRuntimeRollbackToken};
 use maleicacid_tuner_hal2_device::FrontendWorkerTerminal;
 use maleicacid_tuner_hal2_device::{
     BackendTuneRollbackFailure, BackendTuneStep, FrontendBackendSubmitFailure,
@@ -166,28 +164,7 @@ impl<'a> FrontendTxn<'a> {
             .then_some(generation))
     }
 
-    pub(crate) fn restore_bound_demux_runtime_rollback_tokens(
-        &mut self,
-        tokens: Vec<(DemuxRuntimeId, DemuxRuntimeRollbackToken)>,
-    ) -> Result<(), HalError> {
-        for (demux_id, token) in tokens {
-            let demux = self
-                .runtime
-                .registry
-                .demux_runtime_mut(demux_id)
-                .ok_or_else(|| {
-                    HalError::invalid_state(
-                        HalInvalidStateKind::InvalidLifecycle,
-                        "bound demux runtime is missing while restoring tune rollback snapshot",
-                    )
-                })?;
-            demux
-                .restore_from_rollback_request(DemuxRuntimeRollbackRestoreRequest::new(token))
-                .map_err(super::demux_runtime_error_to_hal)?;
-        }
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub(crate) fn commit_bound_demux_runtime_rollback_tokens(
         &mut self,
         tokens: Vec<(DemuxRuntimeId, DemuxRuntimeRollbackToken)>,

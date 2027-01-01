@@ -379,10 +379,11 @@ impl FrontendTuneScanTxn {
         runtime: SharedFrontendRuntime,
         object_id: AidlObjectId,
         object_generation: AidlObjectGeneration,
-        converted: FrontendSettingsRequest,
+        mut converted: FrontendSettingsRequest,
         notifier: FrontendTuneNotifier,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
+        converted.request = converted.request.normalized_for_non_blind_operation();
         Self::preflight_begin(&runtime, object_id, object_generation, &converted, None)?;
         let fixed_power = Self::ensure_frontend_fixed_power_for_object(
             &runtime,
@@ -405,12 +406,13 @@ impl FrontendTuneScanTxn {
         runtime: SharedFrontendRuntime,
         object_id: AidlObjectId,
         object_generation: AidlObjectGeneration,
-        converted: FrontendSettingsRequest,
+        mut converted: FrontendSettingsRequest,
         scan_mode: FrontendScanMode,
         notifier: FrontendScanNotifier,
         dispatch: ObjectMethodExecutionToken,
     ) -> Result<(), HalError> {
-        Self::preflight_begin(
+        converted.request = converted.request.normalized_for_non_blind_operation();
+        let candidates = Self::preflight_begin(
             &runtime,
             object_id,
             object_generation,
@@ -421,8 +423,8 @@ impl FrontendTuneScanTxn {
             runtime,
             object_id,
             object_generation,
-            converted.request,
-            scan_mode,
+            (scan_mode, converted.request),
+            candidates,
             notifier,
             dispatch,
         )
@@ -1196,7 +1198,7 @@ impl FrontendTuneScanTxn {
         object_generation: AidlObjectGeneration,
         converted: &FrontendSettingsRequest,
         scan_mode: Option<FrontendScanMode>,
-    ) -> Result<(), HalError> {
+    ) -> Result<Vec<FrontendTuneRequest>, HalError> {
         let guard = TunerServiceRuntime::lock_shared(
             runtime.as_ref(),
             "frontend開始の事前確認中にservice runtimeのロックが汚染されました",
@@ -1204,20 +1206,16 @@ impl FrontendTuneScanTxn {
         let entry = guard
             .query()
             .frontend_entry_for_aidl_object(object_id, object_generation)?;
-        let normalized = converted
-            .request
-            .clone()
-            .normalized_for_non_blind_operation();
         guard.validate_frontend_begin_request_for_entry(
             entry,
-            &normalized,
+            &converted.request,
             &converted.requested_settings,
             scan_mode,
         )?;
-        if let Some(scan_mode) = scan_mode {
-            guard.scan_candidates_for_frontend_entry(entry, &normalized, scan_mode)?;
+        match scan_mode {
+            Some(mode) => guard.scan_candidates_for_frontend_entry(entry, &converted.request, mode),
+            None => Ok(Vec::new()),
         }
-        Ok(())
     }
 
     pub(crate) fn finish_fixed_power_after_begin(
@@ -3201,7 +3199,7 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                 );
                 if let Some(release) = release {
                     release.send(()).unwrap();
-                    let _outcome = service
+                    let outcome = service
                         .frontend_txn()
                         .request_worker_stop_for_join(
                             frontend,
@@ -3209,6 +3207,20 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             maleicacid_tuner_hal2_device::FrontendWorkerCancelReason::StopRequested,
                         )
                         .complete();
+                    let expected_generation = if matches!(case, Case::OtherGeneration) {
+                        2
+                    } else {
+                        1
+                    };
+                    assert!(
+                        matches!(outcome,
+                            FrontendWorkerStopOutcome::Completed {
+                                frontend_id, kind: FrontendWorkerKind::Tune, generation,
+                                result: Ok(()), cleanup_result: Ok(()), ..
+                            } if frontend_id == frontend && generation == expected_generation
+                        ),
+                        "{outcome:?}"
+                    );
                 }
             }
         }

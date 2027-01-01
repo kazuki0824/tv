@@ -394,7 +394,7 @@ impl TunerServiceRuntime {
         request: &FrontendTuneRequest,
         scan_mode: FrontendScanMode,
     ) -> Result<Vec<FrontendTuneRequest>, HalError> {
-        validate_scan_mode_against_product_profile(scan_mode)?;
+        // 呼出し元のcanonical preflightでscan modeを検証済み。
         let candidates = match entry.backend {
             FrontendBackendKind::Px4CharDevice => {
                 maleicacid_tuner_hal2_device::px4::px4_scan_requests(request)?

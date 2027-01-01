@@ -1,16 +1,18 @@
 use super::{
-    AidlObjectGeneration, AidlObjectId, AidlObjectKind, DemuxRuntimeId, DemuxRuntimeRollbackToken,
-    DvrRuntimeId, FilterOpenType, FilterRuntimeId, FrontendLiveReaderDescriptor, FrontendRuntimeId,
-    HalError, HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind, LnbRuntimeId,
-    RuntimeObjectTable, RuntimeObjectTableError, RuntimeOwnerRelation, RuntimeRegistry,
-    TunerServiceRuntime,
+    AidlObjectGeneration, AidlObjectId, AidlObjectKind, DemuxRuntimeId, DvrRuntimeId,
+    FilterOpenType, FilterRuntimeId, FrontendLiveReaderDescriptor, FrontendRuntimeId, HalError,
+    HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind, LnbRuntimeId, RuntimeObjectTable,
+    RuntimeObjectTableError, RuntimeOwnerRelation, RuntimeRegistry, TunerServiceRuntime,
 };
 use crate::object_method_use_case::ObjectFrontendStatusSnapshot;
+#[cfg(test)]
 use maleicacid_tuner_hal2_demux::{
-    DemuxRuntimeRollbackTokenPrepareRequest, DvrKind, DvrRuntimeState, DvrStatusEvent,
-    FilterRuntimeState, QueueDescriptorExportPlan as DemuxQueueDescriptorExportPlan,
-    QueueDescriptorExportTarget, QueueDescriptorQueryError, QueueDescriptorSnapshot,
-    QueueRuntimeError,
+    DemuxRuntimeRollbackToken, DemuxRuntimeRollbackTokenPrepareRequest,
+};
+use maleicacid_tuner_hal2_demux::{
+    DvrKind, DvrRuntimeState, DvrStatusEvent, FilterRuntimeState,
+    QueueDescriptorExportPlan as DemuxQueueDescriptorExportPlan, QueueDescriptorExportTarget,
+    QueueDescriptorQueryError, QueueDescriptorSnapshot, QueueRuntimeError,
 };
 
 #[derive(Debug)]
@@ -221,6 +223,7 @@ impl TunerServiceRuntime {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_bound_demux_runtime_rollback_tokens(
         &mut self,
         frontend_id: FrontendRuntimeId,
