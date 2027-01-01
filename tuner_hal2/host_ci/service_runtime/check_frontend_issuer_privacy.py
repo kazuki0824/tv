@@ -296,27 +296,24 @@ mod fixed_power_retention_probe {
 """
 
 
-def compile_probe(probe):
-    # 検査中の編集や並行実行を妨げないよう、元の作業ツリーには書き込まない。
-    with tempfile.TemporaryDirectory(prefix="tuner-hal2-issuer-privacy-") as temporary:
-        copied = Path(temporary) / HOST_CI.parent.name
-        shutil.copytree(
-            HOST_CI.parent, copied,
-            ignore=shutil.ignore_patterns("target", "__pycache__"),
-        )
-        source = copied / "service_runtime/src/lib.rs"
-        source.write_bytes(source.read_bytes() + probe.encode())
+def compile_probe(copied, target, probe):
+    source = copied / "service_runtime/src/lib.rs"
+    original = source.read_bytes()
+    try:
+        source.write_bytes(original + probe.encode())
         result = subprocess.run(
             [
                 "cargo", "check", "-p", "maleicacid-tuner-hal2-service-runtime-host-ci",
                 "--tests", "--locked", "--message-format=json",
-                "--target-dir", str(Path(temporary) / "target"),
+                "--target-dir", str(target),
             ],
             cwd=copied / HOST_CI.name,
             capture_output=True,
             text=True,
             check=False,
         )
+    finally:
+        source.write_bytes(original)
 
     errors = []
     for line in result.stdout.splitlines():
@@ -329,7 +326,18 @@ def compile_probe(probe):
 
 
 def main():
-    result, errors = compile_probe(PROBE)
+    # 検査中の編集や並行実行を妨げないよう、元の作業ツリーには書き込まない。
+    with tempfile.TemporaryDirectory(prefix="tuner-hal2-issuer-privacy-") as temporary:
+        copied = Path(temporary) / HOST_CI.parent.name
+        shutil.copytree(
+            HOST_CI.parent, copied,
+            ignore=shutil.ignore_patterns("target", "__pycache__"),
+        )
+        check_probes(copied, Path(temporary) / "target")
+
+
+def check_probes(copied, target):
+    result, errors = compile_probe(copied, target, PROBE + FIXED_POWER_RETENTION_PROBE)
     expected = {
         "FixedPowerReleaseUpdate": {"id", "lease", "generation", "action"},
         "CommittedScanContinuation": {"runtime", "frontend_id", "generation", "lease", "inherited_release"},
@@ -356,13 +364,19 @@ def main():
         if code.get("code") == "E0451" and match:
             field, name = match.groups()
             actual.setdefault(name, set()).add(field)
-    if result.returncode == 0 or len(errors) != sum(map(len, expected.values())) or actual != expected:
+    expected_retention = [("unused_must_use", "unused `FixedPowerLeaseRetention` that must be used")]
+    actual_retention = [
+        ((error.get("code") or {}).get("code"), error["message"])
+        for error in errors if (error.get("code") or {}).get("code") == "unused_must_use"
+    ]
+    if (result.returncode == 0 or actual != expected or actual_retention != expected_retention
+            or len(errors) != sum(map(len, expected.values())) + len(expected_retention)):
         raise SystemExit(
-            f"Expected only the issuer privacy errors for {expected}; got {actual}\n"
+            f"Expected issuer privacy errors {expected} and retention {expected_retention}; got {actual}, {actual_retention}\n"
             + "\n".join(error.get("rendered") or error["message"] for error in errors)
             + result.stderr
         )
-    result, errors = compile_probe(METHOD_PROBE)
+    result, errors = compile_probe(copied, target, METHOD_PROBE + ACCESS_PROBE)
     expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "new", "new", "new", "register_verified_frontend", "register_verified_lnb", "reserved", "rollback_prepared_entry"]
     actual_methods = sorted(
         match.group(1) for error in errors
@@ -389,18 +403,6 @@ def main():
         if (error.get("code") or {}).get("code") == "E0603"
         and "ObjectArtifactCleanupTarget" in error["message"]
     ]
-    if (result.returncode == 0
-            or len(private_target) != 1
-            or len(actual_terminal_mismatch) != 1
-            or len(errors) != len(expected_methods) + len(expected_raw_assignment) + 2
-            or actual_methods != expected_methods
-            or actual_raw_assignment != expected_raw_assignment):
-        raise SystemExit(
-            f"Expected only private issuer methods {expected_methods} and raw assignment errors {expected_raw_assignment}; got {actual_methods}, {actual_raw_assignment}\n"
-            + "\n".join(error.get("rendered") or error["message"] for error in errors)
-            + result.stderr
-        )
-    result, errors = compile_probe(ACCESS_PROBE)
     expected_private_access = [
         ("E0603", "struct `PreparedFrontendReplacement` is private"),
         ("E0603", "struct `PreparedFrontendReplacement` is private"),
@@ -420,22 +422,18 @@ def main():
     actual_private_access = sorted(
         ((error.get("code") or {}).get("code"), error["message"])
         for error in errors
+        if (error.get("code") or {}).get("code") in {"E0603", "E0616"}
+        and error["message"] not in private_target
     )
-    if result.returncode == 0 or actual_private_access != sorted(expected_private_access):
+    if (result.returncode == 0
+            or len(private_target) != 1
+            or len(actual_terminal_mismatch) != 1
+            or len(errors) != len(expected_methods) + len(expected_raw_assignment) + 2 + len(expected_private_access)
+            or actual_methods != expected_methods
+            or actual_raw_assignment != expected_raw_assignment
+            or actual_private_access != sorted(expected_private_access)):
         raise SystemExit(
-            f"Expected only private issuer access errors {expected_private_access}; got {actual_private_access}\n"
-            + "\n".join(error.get("rendered") or error["message"] for error in errors)
-            + result.stderr
-        )
-    result, errors = compile_probe(FIXED_POWER_RETENTION_PROBE)
-    expected_retention = [("unused_must_use", "unused `FixedPowerLeaseRetention` that must be used")]
-    actual_retention = [
-        ((error.get("code") or {}).get("code"), error["message"])
-        for error in errors
-    ]
-    if result.returncode == 0 or actual_retention != expected_retention:
-        raise SystemExit(
-            f"Expected service fixed-power retention discard error {expected_retention}; got {actual_retention}\n"
+            f"Expected only private issuer methods {expected_methods}, raw assignment errors {expected_raw_assignment}, and access errors {expected_private_access}; got {actual_methods}, {actual_raw_assignment}, {actual_private_access}\n"
             + "\n".join(error.get("rendered") or error["message"] for error in errors)
             + result.stderr
         )
