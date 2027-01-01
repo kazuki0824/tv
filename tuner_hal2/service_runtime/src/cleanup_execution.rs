@@ -215,6 +215,15 @@ mod frontend_diagnostic_tests {
         FrontendWorkerStopOutcome,
     };
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_record_failure_saturation_survives_stderr_failure() {
+        crate::diagnostics::assert_test_survives_stderr_failure(
+            module_path!(),
+            "saturated_cleanup_record_failure_preserves_typed_error",
+        );
+    }
+
     #[test]
     fn saturated_cleanup_record_failure_preserves_typed_error() {
         for kind in [
