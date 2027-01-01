@@ -601,19 +601,56 @@ impl<'a> RuntimeQuery<'a> {
         &self,
         frontend_id: FrontendRuntimeId,
     ) -> Result<Vec<DemuxRuntimeId>, HalError> {
-        let ids = self.registry.frontend_bound_demux_ids(frontend_id);
-        for &demux_id in &ids {
-            let demux = self.registry.demux_runtime(demux_id).ok_or_else(|| {
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "bound demux runtime is missing before frontend replacement",
-                )
-            })?;
-            demux
-                .validate_frontend_replacement_queue_state()
-                .map_err(|error| super::demux_runtime_error_to_hal(&error))?;
-        }
-        Ok(ids)
+        self.registry
+            .iter_frontend_bound_demux_ids(frontend_id)
+            .map(|demux_id| {
+                let demux = self.registry.demux_runtime(demux_id).ok_or_else(|| {
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "bound demux runtime is missing before frontend replacement",
+                    )
+                })?;
+                demux
+                    .validate_frontend_replacement_queue_state()
+                    .map_err(|error| super::demux_runtime_error_to_hal(&error))?;
+                Ok(demux_id)
+            })
+            .collect()
+    }
+
+    pub(crate) fn iter_bound_demux_runtime_generations(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> impl Iterator<Item = Result<BoundDemuxGeneration, HalError>> + 'a {
+        let registry = self.registry;
+        let object_table = self.object_table;
+        registry
+            .iter_frontend_bound_demux_ids(frontend_id)
+            .map(move |demux_id| {
+                let demux = registry.demux_runtime(demux_id).ok_or_else(|| {
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "bound demux runtime is missing while reading stream generation",
+                    )
+                })?;
+                let object = object_table
+                    .active_entry_for_runtime(
+                        AidlObjectKind::Demux,
+                        maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(demux_id.0)),
+                    )
+                    .ok_or_else(|| {
+                        HalError::invalid_state(
+                            HalInvalidStateKind::InvalidLifecycle,
+                            "bound demux public object is missing while reading stream generation",
+                        )
+                    })?;
+                Ok(BoundDemuxGeneration {
+                    demux_id,
+                    object_id: object.object_id(),
+                    object_generation: object.generation(),
+                    stream_generation: DemuxStreamGeneration(demux.generation()),
+                })
+            })
     }
 
     pub(crate) fn bound_demux_runtime_generations(
