@@ -3378,7 +3378,8 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             .unwrap()
                             .quarantine_runtime_from_typed_request(
                                 DemuxRuntimeQuarantineRequest::new(),
-                            );
+                            )
+                            .unwrap();
                     }
                 }
                 service

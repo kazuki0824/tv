@@ -249,8 +249,8 @@ impl FilterRuntimeOperationReport {
         &self.steps
     }
 
-    pub fn outcome(&self) -> Option<FilterRuntimeOperationOutcome> {
-        self.outcome.clone()
+    pub fn outcome(&self) -> Option<&FilterRuntimeOperationOutcome> {
+        self.outcome.as_ref()
     }
 }
 
@@ -8469,6 +8469,7 @@ mod undelivered_av_tests {
                                             FilterRuntimeOperationStep::PendingEventDiscard,
                                         cleanup_error: None,
                                     })
+                                    .as_ref()
                                 );
                             }
                         }

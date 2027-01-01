@@ -63,8 +63,8 @@ impl FilterConfigureReport {
         &self.steps
     }
 
-    pub fn outcome(&self) -> Option<FilterConfigureOutcome> {
-        self.outcome.clone()
+    pub fn outcome(&self) -> Option<&FilterConfigureOutcome> {
+        self.outcome.as_ref()
     }
 }
 

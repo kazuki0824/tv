@@ -3676,12 +3676,12 @@ mod raw_filter_event_projection_tests {
                 }
             ));
             if fault == 1 {
-                assert_eq!(cleanup_error, None);
+                assert!(cleanup_error.is_none());
                 assert!(public_error.cleanup_error().is_none());
                 assert!(error.cleanup_error().is_none());
             } else {
                 let expected = if fault == 3 { source } else { sink };
-                assert_eq!(cleanup_error.unwrap().id, Some(expected));
+                assert_eq!(cleanup_error.as_ref().unwrap().id, Some(expected));
                 assert_eq!(&public_error, error);
                 assert!(
                     matches!(error.cleanup_error(), Some(HalError::FilterGateLockPoisoned { filter_id: Some(id), .. }) if *id == expected)
@@ -4099,7 +4099,7 @@ mod raw_filter_event_projection_tests {
             let public = result.unwrap_err();
             if fault == 1 {
                 assert_eq!(demux.state(), DemuxRuntimeState::Open);
-                assert_eq!(cleanup_error, None);
+                assert!(cleanup_error.is_none());
                 assert_eq!(&public, primary);
                 assert!(public.cleanup_error().is_none());
             } else {
@@ -4110,7 +4110,7 @@ mod raw_filter_event_projection_tests {
                     HalError::FilterGateLockPoisoned { .. }
                 ));
                 let cleanup =
-                    TunerServiceRuntime::map_filter_runtime_error(&cleanup_error.unwrap());
+                    TunerServiceRuntime::map_filter_runtime_error(cleanup_error.as_ref().unwrap());
                 assert_eq!(public.cleanup_error(), Some(&cleanup));
                 assert!(matches!(cleanup, HalError::FilterGateLockPoisoned { .. }));
             }

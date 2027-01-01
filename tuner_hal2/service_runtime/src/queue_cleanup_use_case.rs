@@ -75,19 +75,17 @@ impl<'a> QueueCleanupUseCase<'a> {
             Err(error) => {
                 let primary = TunerServiceRuntime::map_filter_runtime_error(&error);
                 let diagnostic_id = self.runtime.allocate_demux_transaction_diagnostic_id();
+                let detail = format_filter_runtime_operation_report(diagnostic_id, &report);
                 self.runtime.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::filter_runtime_operation(
                         diagnostic_id,
                         owner_demux_id,
                         filter_id,
-                        report.clone(),
+                        report,
                         primary.clone(),
                     ),
                 );
-                Err(attach_diagnostic_detail_to_public_error(
-                    primary,
-                    format_filter_runtime_operation_report(diagnostic_id, &report),
-                ))
+                Err(attach_diagnostic_detail_to_public_error(primary, detail))
             }
         }
     }
@@ -385,19 +383,17 @@ fn record_dvr_queue_cleanup_failure(
     primary: HalError,
 ) -> HalError {
     let diagnostic_id = runtime.allocate_demux_transaction_diagnostic_id();
+    let detail = format_dvr_queue_cleanup_report(diagnostic_id, &report);
     runtime.record_demux_transaction_diagnostic(
         DemuxTransactionDiagnosticRecord::dvr_queue_cleanup(
             diagnostic_id,
             owner_demux_id,
             dvr_id,
-            report.clone(),
+            report,
             primary.clone(),
         ),
     );
-    attach_diagnostic_detail_to_public_error(
-        primary,
-        format_dvr_queue_cleanup_report(diagnostic_id, &report),
-    )
+    attach_diagnostic_detail_to_public_error(primary, detail)
 }
 
 #[cfg(test)]

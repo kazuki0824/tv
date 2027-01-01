@@ -6700,6 +6700,7 @@ mod tests {
                             Some(FilterConfigureOutcome::Failed {
                                 failed_step: FilterConfigureStep::ValidateSettings
                             })
+                            .as_ref()
                         );
                         assert_eq!(
                             report.steps(),
@@ -6728,7 +6729,7 @@ mod tests {
                             FilterConfigureOutcome::Noop
                         };
                         assert_eq!(result.unwrap(), expected);
-                        assert_eq!(report.outcome(), Some(expected));
+                        assert_eq!(report.outcome(), Some(&expected));
                         assert_eq!(
                             report.steps(),
                             &[
@@ -15296,7 +15297,7 @@ mod tests {
                     result.unwrap();
                     assert_eq!(
                         report.outcome(),
-                        Some(FilterRuntimeOperationOutcome::Committed)
+                        Some(&FilterRuntimeOperationOutcome::Committed)
                     );
                     assert!(report.steps().contains(
                         &FilterRuntimeOperationStepOutcome::Succeeded(
@@ -17018,6 +17019,7 @@ mod tests {
                     failed_step,
                     cleanup_error: error.isolation_error().cloned(),
                 })
+                .as_ref()
             );
             assert_eq!(
                 report.steps().last(),
@@ -17077,7 +17079,7 @@ mod tests {
                 assert_eq!(result, Ok(()));
                 assert_eq!(
                     report.outcome(),
-                    Some(FilterRuntimeOperationOutcome::Committed)
+                    Some(&FilterRuntimeOperationOutcome::Committed)
                 );
                 assert_eq!(demux.state(), DemuxRuntimeState::Open);
                 continue;
@@ -17119,10 +17121,10 @@ mod tests {
             );
             assert_eq!(cleanup_error.as_ref(), error.isolation_error());
             if fault == 1 {
-                assert_eq!(cleanup_error, None);
+                assert!(cleanup_error.is_none());
                 assert_eq!(demux.state(), DemuxRuntimeState::Open);
             } else {
-                let cleanup = cleanup_error.unwrap();
+                let cleanup = cleanup_error.as_ref().unwrap();
                 assert_eq!(cleanup.id, Some(if fault == 3 { source } else { sink }));
                 assert!(matches!(
                     cleanup.kind,
@@ -17198,7 +17200,7 @@ mod tests {
             if fault == 0 {
                 steps.push(FilterConfigureStep::Commit);
                 assert_eq!(result, Ok(FilterConfigureOutcome::Noop));
-                assert_eq!(report.outcome(), Some(FilterConfigureOutcome::Noop));
+                assert_eq!(report.outcome(), Some(&FilterConfigureOutcome::Noop));
                 assert_eq!(after.state, FilterRuntimeState::Stopped);
                 assert_eq!(demux.state(), DemuxRuntimeState::Open);
             } else {
@@ -17215,7 +17217,7 @@ mod tests {
                 assert_eq!(after.next_start_id, before.next_start_id);
                 if fault == 1 {
                     assert_eq!(primary.kind, DemuxRuntimeErrorKind::QueueRuntimeFailure);
-                    assert_eq!(cleanup_error, None);
+                    assert!(cleanup_error.is_none());
                     assert_eq!(demux.state(), DemuxRuntimeState::Open);
                 } else {
                     if fault == 2 {
@@ -17230,7 +17232,7 @@ mod tests {
                             FilterRuntimeState::Failed
                         );
                     }
-                    let cleanup = cleanup_error.unwrap();
+                    let cleanup = cleanup_error.as_ref().unwrap();
                     assert_eq!(cleanup.id, Some(if fault == 2 { id } else { sink_id }));
                     assert!(matches!(
                         cleanup.kind,

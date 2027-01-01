@@ -125,6 +125,7 @@ fn flush_fmq_failure_cancels_drain_before_isolating_filter() {
             failed_step: FilterRuntimeOperationStep::QueueClear,
             cleanup_error: None,
         })
+        .as_ref()
     );
     assert!(gate.is_closed_and_drained().unwrap());
     demux
@@ -345,6 +346,7 @@ fn flush_records_gate_failure_at_actual_commit_only_after_preparations() {
                 failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
                 cleanup_error: error.isolation_error().cloned(),
             })
+            .as_ref()
         );
         assert_eq!(error.id, Some(17));
         for step in [
@@ -404,6 +406,7 @@ fn filter_missing_during_configure_or_flush_distinguishes_absent_object_from_gat
                             cleanup_error: None,
                         }
                     })
+                    .as_ref()
                 );
             } else {
                 let (report, result) =
@@ -424,6 +427,7 @@ fn filter_missing_during_configure_or_flush_distinguishes_absent_object_from_gat
                             cleanup_error: None,
                         }
                     })
+                    .as_ref()
                 );
             }
             if !missing_object {

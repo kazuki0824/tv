@@ -475,40 +475,41 @@ impl TunerServiceRuntime {
             Err(error) => {
                 let primary = Self::map_filter_runtime_error(&error);
                 let diagnostic_id = self.allocate_demux_transaction_diagnostic_id();
-                self.record_demux_transaction_diagnostic(
-                    DemuxTransactionDiagnosticRecord::filter_configure(
-                        diagnostic_id,
-                        owner_demux_id,
-                        filter_id,
-                        report.clone(),
-                        primary.clone(),
-                    ),
-                );
-                match report.outcome() {
+                let public_error = match report.outcome() {
                     Some(maleicacid_tuner_hal2_demux::FilterConfigureOutcome::Quarantined {
                         ..
-                    }) => Err(primary),
+                    }) => primary.clone(),
                     Some(
                         maleicacid_tuner_hal2_demux::FilterConfigureOutcome::QuarantinedBeforeCommit {
                             cleanup_error: Some(cleanup),
                             ..
                         },
-                    ) => Err(compose_primary_cleanup_failure(
+                    ) => compose_primary_cleanup_failure(
                         "filter設定の事前検査と隔離後片付けの両方に失敗しました",
-                        primary,
-                        Self::map_filter_runtime_error(&cleanup),
-                    )),
+                        primary.clone(),
+                        Self::map_filter_runtime_error(cleanup),
+                    ),
                     Some(
                         maleicacid_tuner_hal2_demux::FilterConfigureOutcome::QuarantinedBeforeCommit {
                             cleanup_error: None,
                             ..
                         },
-                    ) => Err(primary),
-                    _ => Err(attach_diagnostic_detail_to_public_error(
-                        primary,
+                    ) => primary.clone(),
+                    _ => attach_diagnostic_detail_to_public_error(
+                        primary.clone(),
                         format_filter_configure_report(diagnostic_id, &report),
-                    )),
-                }
+                    ),
+                };
+                self.record_demux_transaction_diagnostic(
+                    DemuxTransactionDiagnosticRecord::filter_configure(
+                        diagnostic_id,
+                        owner_demux_id,
+                        filter_id,
+                        report,
+                        primary,
+                    ),
+                );
+                Err(public_error)
             }
         }
     }
@@ -550,19 +551,17 @@ impl TunerServiceRuntime {
             Err(error) => {
                 let primary = Self::map_filter_runtime_error(&error);
                 let diagnostic_id = self.allocate_demux_transaction_diagnostic_id();
+                let detail = format_filter_runtime_operation_report(diagnostic_id, &report);
                 self.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::filter_runtime_operation(
                         diagnostic_id,
                         owner_demux_id,
                         filter_id,
-                        report.clone(),
+                        report,
                         primary.clone(),
                     ),
                 );
-                Err(attach_diagnostic_detail_to_public_error(
-                    primary,
-                    format_filter_runtime_operation_report(diagnostic_id, &report),
-                ))
+                Err(attach_diagnostic_detail_to_public_error(primary, detail))
             }
         }
     }
