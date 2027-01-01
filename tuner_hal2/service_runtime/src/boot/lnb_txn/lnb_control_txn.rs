@@ -106,24 +106,20 @@ impl LnbControlTxn<'_> {
         lnb_id: i32,
         request: LnbVoltageRequest,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        self.prepare_voltage_with_origin(LnbRuntimeId(lnb_id), request, true)
+        self.prepare_voltage_with_origin(LnbRuntimeId(lnb_id), request, ApplyOrigin::PublicVoltage)
     }
 
     fn prepare_voltage_with_origin(
         &mut self,
         lnb_key: LnbRuntimeId,
         request: LnbVoltageRequest,
-        public_voltage: bool,
+        origin: ApplyOrigin,
     ) -> Result<PreparedLnbControlTxn, HalError> {
         let profile = self
             .runtime
             .registry()
             .lnb(lnb_key)
             .map(|entry| entry.profile)
-            .ok_or_else(missing_lnb_error)?;
-        self.runtime
-            .registry()
-            .lnb_runtime(lnb_key)
             .ok_or_else(missing_lnb_error)?;
         let candidate = LnbElectricalState {
             voltage: validate_voltage_for_profile(profile, request)?,
@@ -132,7 +128,7 @@ impl LnbControlTxn<'_> {
         // 公開0Vが受理される場合は最後の物理OFFとなる。既に論理解放された
         // peerのreaderも給電を失うため、close/固定給電OFFと同様に回収を待つ。
         // 固定需要がある場合は既存のレール契約で拒否されるため、FD寿命の照会は不要。
-        if public_voltage
+        if matches!(origin, ApplyOrigin::PublicVoltage)
             && candidate.voltage == maleicacid_tuner_hal2_lnb::LnbVoltage::None
             && profile != crate::registry::LnbRegistryProfile::NoPower
             && !self.runtime.registry().lnb_has_fixed_power_demand(lnb_key)
@@ -146,22 +142,18 @@ impl LnbControlTxn<'_> {
                 "LNB physical voltage off still has an active worker",
             ));
         }
-        self.prepare_candidate(
-            lnb_key,
-            candidate,
-            if public_voltage {
-                ApplyOrigin::PublicVoltage
-            } else {
-                ApplyOrigin::Internal
-            },
-        )
+        self.prepare_candidate(lnb_key, candidate, origin)
     }
 
     pub(crate) fn prepare_internal_fixed_15v(
         &mut self,
         lnb_id: LnbRuntimeId,
     ) -> Result<PreparedLnbControlTxn, HalError> {
-        self.prepare_voltage_with_origin(lnb_id, LnbVoltageRequest::Voltage15V, false)
+        self.prepare_voltage_with_origin(
+            lnb_id,
+            LnbVoltageRequest::Voltage15V,
+            ApplyOrigin::Internal,
+        )
     }
 
     pub(crate) fn prepare_internal_fixed_off(

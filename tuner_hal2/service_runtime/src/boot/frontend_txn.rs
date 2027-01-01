@@ -683,15 +683,6 @@ impl<'a> FrontendTxn<'a> {
             .owns_frontend_worker_context(context)
     }
 
-    pub(crate) fn has_frontend_cleanup_obligations(
-        &self,
-        frontend_id: FrontendRuntimeId,
-        proven_generation: Option<u64>,
-    ) -> bool {
-        self.runtime
-            .has_frontend_cleanup_obligations(frontend_id, proven_generation)
-    }
-
     pub(crate) fn request_worker_stop_for_join(
         &mut self,
         frontend_id: FrontendRuntimeId,

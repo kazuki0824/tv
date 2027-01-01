@@ -810,7 +810,6 @@ pub struct ObjectCloseCleanupAttempt {
 pub struct ObjectCloseUseCasePlan {
     authority: CloseCleanupAuthority,
     cascade_entries: Vec<RuntimeObjectEntry>,
-    artifact_cleanup_commands: Vec<ObjectArtifactCleanupTarget>,
 }
 
 impl ObjectCloseUseCasePlan {
@@ -821,7 +820,6 @@ impl ObjectCloseUseCasePlan {
         let Self {
             authority,
             cascade_entries,
-            mut artifact_cleanup_commands,
         } = self;
         if &authority.owner != runtime.object_table().domain_cleanup_identity() {
             return Err(HalError::invalid_state(
@@ -845,51 +843,41 @@ impl ObjectCloseUseCasePlan {
                 "object close cascade changed before cleanup attempt",
             ));
         }
-        let key = runtime
-            .object_table_mut()
-            .begin_close_cleanup_attempt(authority.object_id, authority.generation, authority.key)
-            .map_err(object_table_error_to_hal)?;
-        let root_kind = cascade_entries
+        let target = current
             .iter()
             .find(|entry| {
                 entry.object_id == authority.object_id && entry.generation == authority.generation
             })
-            .map(|entry| entry.object_kind);
-        // 計画発行後に別試行が解除済みのcallbackを再度解除しない。
-        // DVR通知workerの回収義務はcallback登録とは独立している。
-        artifact_cleanup_commands.retain(|command| match command.kind {
-            ObjectArtifactCleanupKind::OwnerCallbackRegistration
-            | ObjectArtifactCleanupKind::DescendantCallbackRegistration
-            | ObjectArtifactCleanupKind::LnbOwnerLossCallbackRegistration => {
-                callback_registration_api_for_close_parts(command.object_kind).is_some_and(|api| {
-                    runtime.has_callback_registration(
-                        command.object_kind,
-                        command.object_id,
-                        command.generation,
-                        api,
-                    )
-                })
-            }
-            ObjectArtifactCleanupKind::DvrStatusNotifier => true,
-        });
-        let domain_cleanup_command = root_kind
-            .filter(|kind| {
-                *kind != AidlObjectKind::Lnb
-                    || !runtime
-                        .object_table()
-                        .lnb_domain_close_completed(authority.object_id, authority.generation)
-            })
-            .and_then(|kind| {
-                ObjectDomainCleanupCommand::for_root(
-                    ObjectCleanupExecutionFence::new(
-                        runtime.object_table(),
-                        authority.object_id,
-                        authority.generation,
-                        Some(key),
-                    ),
-                    kind,
+            .ok_or_else(|| {
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "object close target missing",
                 )
-            });
+            })?;
+        let root_kind = target.object_kind;
+        let artifact_cleanup_commands =
+            artifact_cleanup_commands_for_close_plan(runtime, target, &current);
+        let key = runtime
+            .object_table_mut()
+            .begin_close_cleanup_attempt(authority.object_id, authority.generation, authority.key)
+            .map_err(object_table_error_to_hal)?;
+        let domain_cleanup_command = if root_kind == AidlObjectKind::Lnb
+            && runtime
+                .object_table()
+                .lnb_domain_close_completed(authority.object_id, authority.generation)
+        {
+            None
+        } else {
+            ObjectDomainCleanupCommand::for_root(
+                ObjectCleanupExecutionFence::new(
+                    runtime.object_table(),
+                    authority.object_id,
+                    authority.generation,
+                    Some(key),
+                ),
+                root_kind,
+            )
+        };
         Ok(ObjectCloseCleanupAttempt {
             completion: CloseCleanupAttemptIdentity {
                 owner: authority.owner,
@@ -1811,39 +1799,32 @@ fn begin_object_close_txn(
             };
         }
     };
-    let target = match cascade_entries
+    if !cascade_entries
         .iter()
-        .find(|entry| entry.object_id == object_id && entry.generation == generation)
-        .cloned()
+        .any(|entry| entry.object_id == object_id && entry.generation == generation)
     {
-        Some(target) => target,
-        None => {
-            let cleanup_error = HalError::cleanup_failed(
-                "object close cascade plan",
-                "target object was not present in close cascade entries",
-            );
-            return match mark_object_close_cleanup_failed_cascade(
-                runtime,
-                object_id,
-                generation,
-                CleanupStep::ReleaseLedger,
-                "object close cascade plan target missing",
-            ) {
-                Ok(()) => Err(cleanup_error),
-                Err(mark_error) => Err(compose_primary_cleanup_failure(
-                    "object close cascade target resolution failed and cleanup-failed marking failed",
-                    cleanup_error,
-                    mark_error,
-                )),
-            };
-        }
-    };
-    let artifact_cleanup_commands =
-        artifact_cleanup_commands_for_close_plan(runtime, &target, &cascade_entries);
+        let cleanup_error = HalError::cleanup_failed(
+            "object close cascade plan",
+            "target object was not present in close cascade entries",
+        );
+        return match mark_object_close_cleanup_failed_cascade(
+            runtime,
+            object_id,
+            generation,
+            CleanupStep::ReleaseLedger,
+            "object close cascade plan target missing",
+        ) {
+            Ok(()) => Err(cleanup_error),
+            Err(mark_error) => Err(compose_primary_cleanup_failure(
+                "object close cascade target resolution failed and cleanup-failed marking failed",
+                cleanup_error,
+                mark_error,
+            )),
+        };
+    }
     Ok(ObjectCloseUseCasePlan {
         authority,
         cascade_entries,
-        artifact_cleanup_commands,
     })
 }
 
@@ -4348,10 +4329,7 @@ mod frontend_root_reopen_tests {
                         parent.generation(),
                         AidlObjectKind::Demux,
                         || -> Result<_, HalError> {
-                            Ok((
-                                AidlMethodCall::DemuxOpenDvr(dvr_request.clone()),
-                                dvr_request.clone(),
-                            ))
+                            Ok((AidlMethodCall::DemuxOpenDvr(dvr_request), dvr_request))
                         },
                         |runtime, dispatch, request| {
                             runtime

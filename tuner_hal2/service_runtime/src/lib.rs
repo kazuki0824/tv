@@ -1250,11 +1250,9 @@ mod tests {
                         }
                         other => panic!("実ワーカー回収結果がありません: {other:?}"),
                     }
-                    let mut guard = runtime.lock().unwrap();
+                    let guard = runtime.lock().unwrap();
                     assert_eq!(
-                        guard
-                            .frontend_txn()
-                            .has_frontend_cleanup_obligations(FrontendRuntimeId(ID), None),
+                        guard.has_frontend_cleanup_obligations(FrontendRuntimeId(ID), None),
                         poison && !accepted
                     );
                     let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();

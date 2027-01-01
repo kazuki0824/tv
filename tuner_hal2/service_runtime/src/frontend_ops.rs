@@ -315,9 +315,8 @@ impl FixedPowerReleaseCompletion {
 }
 
 #[derive(Clone, Copy)]
-enum FixedPowerReleaseResultPolicy<'a> {
-    FailedBegin,
-    WorkerTerminal(&'a SharedFrontendWorkerCleanupDiagnostics),
+enum FixedPowerReleaseResultPolicy {
+    RespectContinuation,
     AcceptedOperation,
     EndAcceptanceFailed,
 }
@@ -650,7 +649,8 @@ impl FrontendTuneScanTxn {
                 runtime,
                 frontend_id,
                 proof,
-                FixedPowerReleaseResultPolicy::WorkerTerminal(sink),
+                sink,
+                FixedPowerReleaseResultPolicy::RespectContinuation,
             ) {
                 return FrontendWorkerTerminalEventAcceptance::AcceptedFixedPowerFailure(error);
             }
@@ -891,7 +891,7 @@ impl FrontendTuneScanTxn {
                 Err(error) => Err(error),
             }
         };
-        if let Some(preparation) = authority.execute(&attempt)? {
+        if let Some(preparation) = authority.execute(attempt)? {
             return Ok(preparation);
         }
         // 回収には物理gateとservice lockが必要となる。両方を解放して既存の期限で待つ。
@@ -1010,49 +1010,44 @@ impl FrontendTuneScanTxn {
         }
         let runtime = &continuation.runtime;
         let frontend_id = continuation.frontend_id;
-        let proof =
-            TunerServiceRuntime::lock_shared(runtime.as_ref(), "pending fixed-power release")?
-                .registry()
-                .fixed_power_release_evidence(frontend_id)
-                .filter(|proof| {
-                    proof.generation == continuation.generation
-                        && !proof.attempted
-                        && continuation.lease.as_ref() == Some(&proof.lease)
-                });
-        match proof {
-            Some(proof) => Self::release_pending_evidence(
-                runtime,
-                frontend_id,
-                proof,
-                if preserve_end_failure {
-                    FixedPowerReleaseResultPolicy::EndAcceptanceFailed
-                } else {
-                    FixedPowerReleaseResultPolicy::AcceptedOperation
-                },
-            ),
-            None => Ok(()),
-        }
+        let guard =
+            TunerServiceRuntime::lock_shared(runtime.as_ref(), "pending fixed-power release")?;
+        let proof = guard
+            .registry()
+            .fixed_power_release_evidence(frontend_id)
+            .filter(|proof| {
+                proof.generation == continuation.generation
+                    && !proof.attempted
+                    && continuation.lease.as_ref() == Some(&proof.lease)
+            });
+        let Some(proof) = proof else {
+            return Ok(());
+        };
+        let sink = guard.frontend_worker_cleanup_diagnostic_sink();
+        drop(guard);
+        Self::release_pending_evidence(
+            runtime,
+            frontend_id,
+            proof,
+            &sink,
+            if preserve_end_failure {
+                FixedPowerReleaseResultPolicy::EndAcceptanceFailed
+            } else {
+                FixedPowerReleaseResultPolicy::AcceptedOperation
+            },
+        )
     }
 
     fn release_pending_evidence(
         runtime: &SharedFrontendRuntime,
         frontend_id: FrontendRuntimeId,
         proof: crate::registry::FixedPowerReleaseEvidence,
-        policy: FixedPowerReleaseResultPolicy<'_>,
+        sink: &SharedFrontendWorkerCleanupDiagnostics,
+        policy: FixedPowerReleaseResultPolicy,
     ) -> Result<(), HalError> {
-        // 終端受付時に取得済みの診断先を使い、後続lock失敗も既存OFF診断へ渡す。
-        let sink = match policy {
-            FixedPowerReleaseResultPolicy::WorkerTerminal(sink) => sink.clone(),
-            _ => TunerServiceRuntime::lock_shared(
-                runtime.as_ref(),
-                "pending fixed-power release diagnostic",
-            )?
-            .frontend_worker_cleanup_diagnostic_sink(),
-        };
         let generation = proof.generation;
         let diagnose_only = match policy {
-            FixedPowerReleaseResultPolicy::FailedBegin
-            | FixedPowerReleaseResultPolicy::WorkerTerminal(_) => proof.continuation,
+            FixedPowerReleaseResultPolicy::RespectContinuation => proof.continuation,
             FixedPowerReleaseResultPolicy::AcceptedOperation => true,
             FixedPowerReleaseResultPolicy::EndAcceptanceFailed => false,
         };
@@ -1060,7 +1055,7 @@ impl FrontendTuneScanTxn {
             Self::release_fixed_power(runtime, frontend_id, FixedPowerRelease::Pending(proof));
         // 精算が実際に解放した結果だけを記録し、保留や対象消失を成功として記録しない。
         if let Some(outcome) = result.diagnostic_result() {
-            record_deferred_fixed_power_release(&sink, frontend_id, generation, outcome.clone());
+            record_deferred_fixed_power_release(sink, frontend_id, generation, outcome.clone());
         }
         match result.into_result() {
             Err(_) if diagnose_only => Ok(()),
@@ -1175,10 +1170,7 @@ impl FrontendTuneScanTxn {
                     FixedPowerRelease::Pending(proof) => Some(proof.generation),
                     FixedPowerRelease::BeginFailure { .. } | FixedPowerRelease::Close => None,
                 };
-                if guard
-                    .frontend_txn()
-                    .has_frontend_cleanup_obligations(frontend_id, proven_generation)
-                {
+                if guard.has_frontend_cleanup_obligations(frontend_id, proven_generation) {
                     return match release {
                         FixedPowerRelease::Close => Ok(FixedPowerReleaseCompletion::NotAttempted(
                             Err(HalError::cleanup_failed(
@@ -1347,9 +1339,15 @@ impl FrontendTuneScanTxn {
                         // 受理済みの通常開始も継続と同じく、終端OFF失敗で同期結果を変更しない。
                         FixedPowerReleaseResultPolicy::AcceptedOperation
                     } else {
-                        FixedPowerReleaseResultPolicy::FailedBegin
+                        FixedPowerReleaseResultPolicy::RespectContinuation
                     };
-                    return Self::release_pending_evidence(runtime, frontend_id, proof, policy);
+                    return Self::release_pending_evidence(
+                        runtime,
+                        frontend_id,
+                        proof,
+                        &diagnostic_sink,
+                        policy,
+                    );
                 }
                 return Ok(());
             }
@@ -2458,9 +2456,7 @@ mod fixed_power_begin_tests {
                         let ticket = {
                             let mut guard = runtime.lock().unwrap();
                             assert_eq!(
-                                guard
-                                    .frontend_txn()
-                                    .has_frontend_cleanup_obligations(id, None),
+                                guard.has_frontend_cleanup_obligations(id, None),
                                 !cleanup_succeeded
                             );
                             assert_eq!(
@@ -2666,7 +2662,6 @@ if cleanup_failed { Err(HalError::Unsupported("foreign cleanup failure")) } else
                             assert!(target
                                 .lock()
                                 .unwrap()
-                                .frontend_txn()
                                 .has_frontend_cleanup_obligations(id, None));
                         }
                         // 切離し後に実workerの終端を通し、stop所有者だけが回収票を受理する。

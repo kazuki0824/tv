@@ -1,6 +1,5 @@
 E0451	field `action` of struct `fixed_power_release_update::FixedPowerReleaseUpdate` is private
 E0451	field `artifact_cleanup_commands` of struct `object_close_txn::ObjectCloseCleanupAttempt` is private
-E0451	field `artifact_cleanup_commands` of struct `object_close_txn::ObjectCloseUseCasePlan` is private
 E0451	field `artifact_cleanup_commands` of struct `object_close_txn::ObjectDropLeakQuarantinePlan` is private
 E0451	field `authority` of struct `object_close_txn::ObjectCloseUseCasePlan` is private
 E0451	field `backend_result` of struct `CompletedLnbControlTxn` is private

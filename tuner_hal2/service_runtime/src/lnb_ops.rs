@@ -123,7 +123,7 @@ fn lock_shared_lnb_runtime(
 #[cfg(test)]
 std::thread_local! {
     static LNB_VOLTAGE_PREVALIDATED: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
 }
 
 pub fn apply_lnb_voltage_object_use_case(
@@ -3139,9 +3139,7 @@ pub(crate) mod wp_r11_lnb_apply_tests {
                     .frontend_txn()
                     .has_uncollected_frontend_cleanup(frontend, None));
                 assert_eq!(
-                    guard
-                        .frontend_txn()
-                        .has_frontend_cleanup_obligations(frontend, None),
+                    guard.has_frontend_cleanup_obligations(frontend, None),
                     !recovered
                 );
                 assert_eq!(guard.registry().frontend_fixed_power_lnb(frontend), None);

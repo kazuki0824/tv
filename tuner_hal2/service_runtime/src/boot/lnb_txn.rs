@@ -148,12 +148,11 @@ impl<'a> LnbMutationContext<'a> {
         let quarantined = registry
             .lnb_runtime(lnb_key)
             .is_some_and(|lnb| lnb.state() == LnbRuntimeState::Quarantined);
-        let physical_recovery = registry
-            .lnb_close_requires_quarantine_recovery(lnb_key, reason)
-            .map_err(map_lnb_failure)?;
         // 論理解放済みのpeerに残っているreaderも、最後の物理OFFの対象となる。
         let physical_close = if quarantined {
-            physical_recovery
+            registry
+                .lnb_close_requires_quarantine_recovery(lnb_key, reason)
+                .map_err(map_lnb_failure)?
         } else {
             registry
                 .lnb_close_requires_backend_io(lnb_key, reason)
@@ -167,7 +166,7 @@ impl<'a> LnbMutationContext<'a> {
         }
         if quarantined {
             // 論理解放では自所有者だけ、物理回収ではレール全体の未回収義務を照合する。
-            let has_obligations = if physical_recovery {
+            let has_obligations = if physical_close {
                 registry
                     .lnb_rail_frontend_ids(lnb_key)
                     .any(|id| self.runtime.has_frontend_cleanup_obligations(id, None))

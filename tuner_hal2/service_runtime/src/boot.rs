@@ -3869,32 +3869,34 @@ impl TunerServiceRuntime {
                 return (ServiceBootOutcome::Degraded, result);
             }
         };
-        for id in probed_ids {
-            if !retained_ids.contains(&id) {
-                if let Some(entry) = self.registry.frontend(id) {
-                    self.diagnostics
-                        .push(StartupDiagnosticRecord::capability_suppressed(
-                            entry.backend,
-                            entry.device_path.clone(),
-                            CapabilitySuppressionReason::RuntimeCapacityExhausted,
-                        ));
+        if retained_ids != probed_ids {
+            for id in probed_ids {
+                if !retained_ids.contains(&id) {
+                    if let Some(entry) = self.registry.frontend(id) {
+                        self.diagnostics
+                            .push(StartupDiagnosticRecord::capability_suppressed(
+                                entry.backend,
+                                entry.device_path.clone(),
+                                CapabilitySuppressionReason::RuntimeCapacityExhausted,
+                            ));
+                    }
                 }
             }
+            self.registry = match self.registry.selected_probe_registry(&retained_ids) {
+                Ok(registry) => registry,
+                Err(primary) => {
+                    self.state = ServiceState::Degraded;
+                    return (
+                        ServiceBootOutcome::Degraded,
+                        fail_after_cleanup(
+                            "起動能力の確定と診断初期化が失敗しました",
+                            primary,
+                            diagnostic_clear_result,
+                        ),
+                    );
+                }
+            };
         }
-        self.registry = match self.registry.selected_probe_registry(&retained_ids) {
-            Ok(registry) => registry,
-            Err(primary) => {
-                self.state = ServiceState::Degraded;
-                return (
-                    ServiceBootOutcome::Degraded,
-                    fail_after_cleanup(
-                        "起動能力の確定と診断初期化が失敗しました",
-                        primary,
-                        diagnostic_clear_result,
-                    ),
-                );
-            }
-        };
         self.capability_snapshot = snapshot;
 
         for system in [

@@ -1832,13 +1832,6 @@ fn frontend_worker_stop_outcome_generation(outcome: &FrontendWorkerStopOutcome) 
     }
 }
 
-fn current_bound_demux_generation_snapshot(
-    guard: &TunerServiceRuntime,
-    frontend_id: FrontendRuntimeId,
-) -> Result<BoundDemuxGenerationSnapshot, HalError> {
-    guard.query().bound_demux_runtime_generations(frontend_id)
-}
-
 fn bound_demux_generations_are_fenced_at_or_after(
     guard: &TunerServiceRuntime,
     frontend_id: FrontendRuntimeId,
@@ -2472,7 +2465,7 @@ fn live_reader_descriptor_with_bound_demux_snapshot(
     let Some(descriptor) = descriptor else {
         return Ok(None);
     };
-    let demux_generations = current_bound_demux_generation_snapshot(&guard, frontend_id)?;
+    let demux_generations = guard.query().bound_demux_runtime_generations(frontend_id)?;
     if demux_generations.is_empty() {
         return Ok(None);
     }
@@ -3706,7 +3699,6 @@ mod px4_stop_before_join_tests {
                 assert!(runtime
                     .lock()
                     .unwrap()
-                    .frontend_txn()
                     .has_frontend_cleanup_obligations(FrontendRuntimeId(frontend_id), None));
                 assert!(status().is_err());
                 assert!(
@@ -3716,7 +3708,6 @@ mod px4_stop_before_join_tests {
                 assert!(!runtime
                     .lock()
                     .unwrap()
-                    .frontend_txn()
                     .has_frontend_cleanup_obligations(FrontendRuntimeId(frontend_id), None));
                 if stale {
                     assert_eq!(
@@ -4021,10 +4012,8 @@ mod px4_stop_before_join_tests {
                 &[(FrontendWorkerKind::Tune, outcome)],
             )
             .unwrap();
-            let mut guard = runtime.lock().unwrap();
-            assert!(!guard
-                .frontend_txn()
-                .has_frontend_cleanup_obligations(frontend_id, None));
+            let guard = runtime.lock().unwrap();
+            assert!(!guard.has_frontend_cleanup_obligations(frontend_id, None));
             check_diagnostics(&guard);
             return;
         }
@@ -4042,10 +4031,8 @@ mod px4_stop_before_join_tests {
                     "{error:?}"
                 );
             }
-            let mut guard = runtime.lock().unwrap();
-            assert!(!guard
-                .frontend_txn()
-                .has_frontend_cleanup_obligations(frontend_id, None));
+            let guard = runtime.lock().unwrap();
+            assert!(!guard.has_frontend_cleanup_obligations(frontend_id, None));
             let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
             assert_eq!(
                 lnb.state(),
@@ -5020,7 +5007,7 @@ fn run_frontend_backend_tune_session_worker(
                         "live pump未開始診断中にservice runtime lockが汚染されました",
                     )?;
                     (
-                        current_bound_demux_generation_snapshot(&guard, frontend_id)?,
+                        guard.query().bound_demux_runtime_generations(frontend_id)?,
                         guard
                             .query()
                             .frontend_runtime(frontend_id)?
@@ -5353,10 +5340,7 @@ fn release_committed_replacement_reservation(
     reservation.take().map_or(Ok(()), |reservation| {
         reaper
             .release_replacement_reservation(reservation)
-            .map_err(|error| {
-                guard.mark_service_critical();
-                error
-            })
+            .inspect_err(|_| guard.mark_service_critical())
     })
 }
 
@@ -5514,7 +5498,7 @@ fn finish_committed_tune_replacement(
         transition.object_id,
         transition.object_generation,
     );
-    let mut result = (|| {
+    let result = (|| {
         for (_, outcome) in &outcomes {
             if let Some(error) = frontend_worker_stop_failure(outcome) {
                 return Err(error);
@@ -5600,16 +5584,11 @@ fn finish_committed_tune_replacement(
         entered.send(()).unwrap();
         resume.recv_timeout(Duration::from_secs(2)).unwrap();
     }
-    if let Err(cleanup) = terminal_acceptance_result {
-        result = match result {
-            Ok(()) => Err(cleanup),
-            Err(primary) => Err(compose_primary_cleanup_failure(
-                "frontend worker replacement terminal acceptance failed",
-                primary,
-                cleanup,
-            )),
-        };
-    }
+    let result = combine_terminal_acceptance(
+        "frontend worker replacement terminal acceptance failed",
+        result,
+        terminal_acceptance_result,
+    );
     record_frontend_reaper_completion(
         completion_diagnostic_sink,
         target,
@@ -5657,6 +5636,8 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
 
 #[must_use = "置換準備票は完了処理で消費する必要があります"]
 struct PreparedFrontendReplacement {
+    target: FrontendWorkerCleanupTarget,
+    kind: FrontendWorkerKind,
     generation: u64,
     cleanup_diagnostic_sink: SharedFrontendWorkerCleanupDiagnostics,
     tickets: Result<
@@ -5799,7 +5780,7 @@ fn prepare_frontend_worker_replacement(
             })
     };
     let fenced_demux_generations = if tickets.is_err() {
-        match current_bound_demux_generation_snapshot(guard, frontend_id) {
+        match guard.query().bound_demux_runtime_generations(frontend_id) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 guard.mark_service_critical();
@@ -5857,6 +5838,8 @@ fn prepare_frontend_worker_replacement(
     let worker_reaper_deadline =
         Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
     Ok(PreparedFrontendReplacement {
+        target: FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation),
+        kind,
         generation,
         cleanup_diagnostic_sink,
         tickets,
@@ -5870,8 +5853,6 @@ fn prepare_frontend_worker_replacement(
 fn finish_prepared_frontend_replacement(
     runtime: &SharedRuntime,
     reaper: &FrontendWorkerReaperHandle,
-    target: FrontendWorkerCleanupTarget,
-    kind: FrontendWorkerKind,
     prepared: PreparedFrontendReplacement,
     finish: impl FnOnce(
         SharedFrontendWorkerCleanupDiagnostics,
@@ -5880,6 +5861,8 @@ fn finish_prepared_frontend_replacement(
     ) -> Result<(), HalError>,
 ) -> Result<(), HalError> {
     let PreparedFrontendReplacement {
+        target,
+        kind,
         generation,
         cleanup_diagnostic_sink,
         tickets,
@@ -5986,8 +5969,6 @@ fn finish_prepared_frontend_replacement(
 const _: fn(
     &SharedRuntime,
     &FrontendWorkerReaperHandle,
-    FrontendWorkerCleanupTarget,
-    FrontendWorkerKind,
     PreparedFrontendReplacement,
     fn(
         SharedFrontendWorkerCleanupDiagnostics,
@@ -6062,8 +6043,6 @@ pub(crate) fn start_frontend_backend_tune_worker(
     finish_prepared_frontend_replacement(
         &runtime,
         &reaper,
-        FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation),
-        FrontendWorkerKind::Tune,
         prepared,
         |cleanup_diagnostic_sink, outcomes, reservation| {
             finish_committed_tune_replacement(
@@ -6327,7 +6306,7 @@ fn finish_committed_scan_replacement(
         transition.object_generation,
     );
     let stopped_worker_generation = first_reaped_worker_generation(&outcomes);
-    let mut result = (|| {
+    let result = (|| {
         for (_, outcome) in &outcomes {
             if let Some(error) = frontend_worker_stop_failure(outcome) {
                 return Err(error);
@@ -6459,16 +6438,11 @@ fn finish_committed_scan_replacement(
             reservation,
         )
     })();
-    if let Err(cleanup) = terminal_acceptance_result {
-        result = match result {
-            Ok(()) => Err(cleanup),
-            Err(primary) => Err(compose_primary_cleanup_failure(
-                "frontend worker replacement terminal acceptance failed",
-                primary,
-                cleanup,
-            )),
-        };
-    }
+    let result = combine_terminal_acceptance(
+        "frontend worker replacement terminal acceptance failed",
+        result,
+        terminal_acceptance_result,
+    );
     record_frontend_reaper_completion(
         completion_diagnostic_sink,
         target,
@@ -6608,8 +6582,6 @@ fn start_frontend_backend_scan_session_worker_impl(
     finish_prepared_frontend_replacement(
         &runtime,
         &reaper,
-        FrontendWorkerCleanupTarget::object(frontend_id, object_id, object_generation),
-        FrontendWorkerKind::Scan,
         prepared,
         |cleanup_diagnostic_sink, outcomes, reservation| {
             finish_committed_scan_replacement(
@@ -6634,6 +6606,17 @@ fn start_frontend_backend_scan_session_worker_impl(
     )
 }
 
+fn combine_terminal_acceptance(
+    context: &'static str,
+    result: Result<(), HalError>,
+    acceptance: Result<(), HalError>,
+) -> Result<(), HalError> {
+    match result {
+        Ok(()) => acceptance,
+        Err(primary) => fail_after_cleanup(context, primary, acceptance),
+    }
+}
+
 fn record_frontend_stop_reaper_completion(
     runtime: &SharedRuntime,
     sink: SharedFrontendWorkerCleanupDiagnostics,
@@ -6654,17 +6637,12 @@ fn record_frontend_stop_reaper_completion(
             "frontend reaper completion omitted the requested worker kind",
         )),
     };
-    let mut result = worker_result.clone();
-    if let Err(cleanup) = terminal_acceptance_result {
-        result = match result {
-            Ok(()) => Err(cleanup),
-            Err(primary) => Err(compose_primary_cleanup_failure(
-                "frontend worker stop terminal acceptance failed",
-                primary,
-                cleanup,
-            )),
-        };
-    }
+    let result = worker_result.clone();
+    let mut result = combine_terminal_acceptance(
+        "frontend worker stop terminal acceptance failed",
+        result,
+        terminal_acceptance_result,
+    );
     if result.is_err() {
         if let (Some(object_id), Some(object_generation)) =
             (target.object_id(), target.object_generation())
@@ -7017,7 +6995,7 @@ fn stop_frontend_object_without_join(
     );
     let cleanup_diagnostic_sink = guard.frontend_worker_cleanup_diagnostic_sink();
     let fenced_demux_generations = if tickets.is_err() {
-        match current_bound_demux_generation_snapshot(&guard, frontend_id) {
+        match guard.query().bound_demux_runtime_generations(frontend_id) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 guard.mark_service_critical();
@@ -7607,15 +7585,11 @@ fn close_frontend_workers_and_live_data_with_sink(
             break;
         }
     }
-    terminal_result = match (terminal_result, terminal_acceptance_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(primary), Err(cleanup)) => Err(compose_primary_cleanup_failure(
-            "frontend worker termination and terminal acceptance both failed",
-            primary,
-            cleanup,
-        )),
-    };
+    terminal_result = combine_terminal_acceptance(
+        "frontend worker termination and terminal acceptance both failed",
+        terminal_result,
+        terminal_acceptance_result,
+    );
 
     report.push(
         FrontendWorkerCleanupStepOutcome::close_live_data_and_unbind(target, close_result.clone()),
@@ -10582,31 +10556,34 @@ mod scan_contract_tests {
             let demux = open_frontend_worker_demux_for_test(&mut service);
             demux.id.0
         };
-        assert!(current_bound_demux_generation_snapshot(
-            &runtime.lock().unwrap(),
-            FrontendRuntimeId(frontend_id)
-        )
-        .unwrap()
-        .is_empty());
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .query()
+            .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
+            .unwrap()
+            .is_empty());
         runtime
             .lock()
             .unwrap()
             .set_demux_frontend_data_source(demux_id, frontend_id)
             .unwrap();
-        let first = current_bound_demux_generation_snapshot(
-            &runtime.lock().unwrap(),
-            FrontendRuntimeId(frontend_id),
-        )
-        .unwrap();
+        let first = runtime
+            .lock()
+            .unwrap()
+            .query()
+            .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
+            .unwrap();
         assert_eq!(first.len(), 1);
         // MX→NHK→MXと同じ連続同type選局では、接続を消さずdemux世代を更新する。
         let mut prior = first;
         for _ in 0..3 {
-            let current = current_bound_demux_generation_snapshot(
-                &runtime.lock().unwrap(),
-                FrontendRuntimeId(frontend_id),
-            )
-            .unwrap();
+            let current = runtime
+                .lock()
+                .unwrap()
+                .query()
+                .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
+                .unwrap();
             let expected = PreparedFrontendConsumerSnapshot {
                 demux_generations: current.clone(),
             };
@@ -10636,11 +10613,12 @@ mod scan_contract_tests {
                     .reset_bound_demuxes_for_frontend_tune_start(&ids)
                     .unwrap();
             }
-            let updated = current_bound_demux_generation_snapshot(
-                &runtime.lock().unwrap(),
-                FrontendRuntimeId(frontend_id),
-            )
-            .unwrap();
+            let updated = runtime
+                .lock()
+                .unwrap()
+                .query()
+                .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
+                .unwrap();
             assert_eq!(updated.len(), 1);
             assert_eq!(
                 updated[0].demux_id,
@@ -10664,22 +10642,24 @@ mod scan_contract_tests {
             .frontend_txn()
             .stop_frontend_live_data_and_unbind(FrontendRuntimeId(frontend_id))
             .unwrap();
-        assert!(current_bound_demux_generation_snapshot(
-            &runtime.lock().unwrap(),
-            FrontendRuntimeId(frontend_id)
-        )
-        .unwrap()
-        .is_empty());
+        assert!(runtime
+            .lock()
+            .unwrap()
+            .query()
+            .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
+            .unwrap()
+            .is_empty());
         runtime
             .lock()
             .unwrap()
             .set_demux_frontend_data_source(demux_id, frontend_id)
             .unwrap();
-        let rebound = current_bound_demux_generation_snapshot(
-            &runtime.lock().unwrap(),
-            FrontendRuntimeId(frontend_id),
-        )
-        .unwrap();
+        let rebound = runtime
+            .lock()
+            .unwrap()
+            .query()
+            .bound_demux_runtime_generations(FrontendRuntimeId(frontend_id))
+            .unwrap();
         assert_eq!(rebound.len(), 1);
         assert_eq!(
             rebound[0].demux_id,
@@ -12424,7 +12404,10 @@ mod scan_contract_tests {
             service
                 .set_demux_frontend_data_source(id, frontend_id.0)
                 .unwrap();
-            let expected = current_bound_demux_generation_snapshot(&service, frontend_id).unwrap();
+            let expected = service
+                .query()
+                .bound_demux_runtime_generations(frontend_id)
+                .unwrap();
             crate::object_close_txn::close_empty_demux_for_frontend_test(&mut service, &old);
             let (new, _) = service
                 .root_open_txn()
@@ -12433,8 +12416,10 @@ mod scan_contract_tests {
             service
                 .set_demux_frontend_data_source(id, frontend_id.0)
                 .unwrap();
-            let new_snapshot =
-                current_bound_demux_generation_snapshot(&service, frontend_id).unwrap();
+            let new_snapshot = service
+                .query()
+                .bound_demux_runtime_generations(frontend_id)
+                .unwrap();
             assert_ne!(old.object_id(), new.object_id());
             assert_eq!(
                 expected.last().unwrap().stream_generation,
@@ -12479,7 +12464,10 @@ mod scan_contract_tests {
         service
             .reset_bound_demuxes_for_frontend_tune_start(&ids)
             .unwrap();
-        let unfenced = current_bound_demux_generation_snapshot(&service, frontend_id).unwrap();
+        let unfenced = service
+            .query()
+            .bound_demux_runtime_generations(frontend_id)
+            .unwrap();
         for (id, token) in rollback {
             service
                 .registry_mut_for_test()
@@ -12491,7 +12479,10 @@ mod scan_contract_tests {
                 .unwrap();
         }
         assert_eq!(
-            current_bound_demux_generation_snapshot(&service, frontend_id).unwrap(),
+            service
+                .query()
+                .bound_demux_runtime_generations(frontend_id)
+                .unwrap(),
             new_snapshot
         );
         assert!(
@@ -13528,10 +13519,8 @@ mod scan_contract_tests {
                 close(runtime.clone())
             }
         };
-        let mut guard = runtime.lock().unwrap();
-        assert!(!guard
-            .frontend_txn()
-            .has_frontend_cleanup_obligations(frontend_id, None));
+        let guard = runtime.lock().unwrap();
+        assert!(!guard.has_frontend_cleanup_obligations(frontend_id, None));
         let record = guard.frontend_worker_cleanup_diagnostics().unwrap();
         let close = record.records().last().unwrap();
         assert_eq!(
@@ -13926,9 +13915,7 @@ mod scan_contract_tests {
                             kind,
                             old_generation + 1
                         ));
-                    assert!(!guard
-                        .frontend_txn()
-                        .has_frontend_cleanup_obligations(frontend_id, None));
+                    assert!(!guard.has_frontend_cleanup_obligations(frontend_id, None));
                     assert!(notify_rx.try_recv().is_err());
                     assert_eq!(
                         guard.registry().frontend_fixed_power_lnb(frontend_id),
@@ -14216,13 +14203,11 @@ mod scan_contract_tests {
                         } if reaped == &result));
                         accept_frontend_worker_terminal_outcomes(
                             &runtime,
-                            &mut [(FrontendWorkerKind::Scan, outcome)],
+                            &[(FrontendWorkerKind::Scan, outcome)],
                         )
                         .unwrap();
-                        let mut guard = runtime.lock().unwrap();
-                        assert!(!guard
-                            .frontend_txn()
-                            .has_frontend_cleanup_obligations(frontend_id, None));
+                        let guard = runtime.lock().unwrap();
+                        assert!(!guard.has_frontend_cleanup_obligations(frontend_id, None));
                         assert_eq!(
                             guard
                                 .query()
@@ -14477,9 +14462,7 @@ mod scan_contract_tests {
                             snapshot.scan_session.unwrap().phase(),
                             FrontendScanPhase::Completed
                         );
-                        assert!(!guard
-                            .frontend_txn()
-                            .has_frontend_cleanup_obligations(frontend_id, None));
+                        assert!(!guard.has_frontend_cleanup_obligations(frontend_id, None));
                         assert_eq!(
                             guard.registry().frontend_fixed_power_lnb(frontend_id),
                             public_id.is_none().then_some(lnb_id),
