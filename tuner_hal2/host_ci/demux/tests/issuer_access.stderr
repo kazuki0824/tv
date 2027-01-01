@@ -1,0 +1,5 @@
+E0603	struct `CommittedDvrQueueCleanup` is private
+E0603	struct `CommittedFilterQueueCleanup` is private
+E0603	struct `DvrQueueCleanupPlan` is private
+E0603	struct `FilterQueueCleanupPlan` is private
+E0603	struct `PreparedDvrFilterRelation` is private

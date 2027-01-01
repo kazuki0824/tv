@@ -7,8 +7,7 @@ on:
       - "tuner_hal2/**/Cargo.toml"
       - "tuner_hal2/host_ci/Cargo.lock"
       - "tuner_hal2/host_ci/rust-toolchain.toml"
-      - "tuner_hal2/host_ci/check_issuer_privacy.py"
-      - "tuner_hal2/host_ci/service_runtime/check_*.py"
+      - "tuner_hal2/host_ci/*/tests/*.stderr"
       - "tuner_hal2/DESIGN_JA.md"
       - ".github/workflows/tuner-hal2-host-rust-ci.yml"
   push:
@@ -18,8 +17,7 @@ on:
       - "tuner_hal2/**/Cargo.toml"
       - "tuner_hal2/host_ci/Cargo.lock"
       - "tuner_hal2/host_ci/rust-toolchain.toml"
-      - "tuner_hal2/host_ci/check_issuer_privacy.py"
-      - "tuner_hal2/host_ci/service_runtime/check_*.py"
+      - "tuner_hal2/host_ci/*/tests/*.stderr"
       - "tuner_hal2/DESIGN_JA.md"
       - ".github/workflows/tuner-hal2-host-rust-ci.yml"
 
@@ -136,13 +134,40 @@ jobs:
         run: cargo test -p "${{ matrix.package }}" --lib --locked
       - name: Packageの文書試験を実行
         run: cargo test -p "${{ matrix.package }}" --doc --locked
-      - name: 同一crate内の発行元制約をコンパイル検査
+      - name: 発行元以外からの構築・操作を拒否する診断を照合
         if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci' || matrix.package == 'maleicacid-tuner-hal2-demux-host-ci'
-        env:
-          PACKAGE: ${{ matrix.package }}
+        shell: bash
         run: |
-          crate="${PACKAGE#maleicacid-tuner-hal2-}"
-          python3 check_issuer_privacy.py "${crate%-host-ci}"
+          # 非公開メソッド・型の診断がフィールド検査を抑制するため別群に分ける。
+          crate="${{ matrix.package }}"
+          crate="${crate#maleicacid-tuner-hal2-}"
+          crate="${crate%-host-ci}"
+          crate="${crate//-/_}"
+          targets=(issuer_build issuer_access)
+          if [[ "$crate" == demux ]]; then
+            targets+=(issuer_relation)
+          fi
+          for target in "${targets[@]}"; do
+            output="$RUNNER_TEMP/$target.json"
+            status=0
+            probe=issuer_probe
+            if [[ "$crate" == demux ]]; then
+              probe="issuer_probe=\"$target\""
+            fi
+            cargo rustc --locked --profile check -p "${{ matrix.package }}" --test "$target" \
+              --message-format=json -- --cfg "$probe" > "$output" || status=$?
+            test "$status" -eq 101
+            # 同名の生成関数と引数の不一致は呼び出し箇所も照合する。重複は残す。
+            jq -r '
+              select(.reason == "compiler-message") | .message
+              | select(.level == "error" and (.spans | length > 0))
+              | [.code.code, .message,
+                 (if .code.code == "E0624" or .code.code == "E0308" or .code.code == "E0061"
+                  then .spans[] | select(.is_primary) | .text[].text | sub("^ +"; "")
+                  else empty end)]
+              | @tsv
+            ' "$output" | LC_ALL=C sort | diff -u "$crate/tests/$target.stderr" -
+          done
       - name: LNB物理操作境界を検査
         if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci'
         run: |

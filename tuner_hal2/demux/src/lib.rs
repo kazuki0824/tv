@@ -1,6 +1,6 @@
-//! tuner_hal2 demux層。
-//!
-//! parser断片は `parser/` 配下に置く。runtime所有は `runtime/` 配下で再構築し、AV shared memory処理は `av/` 配下へ分ける。
+// tuner_hal2 demux層。
+//
+// parser断片は `parser/` 配下に置く。runtime所有は `runtime/` 配下で再構築し、AV shared memory処理は `av/` 配下へ分ける。
 
 mod av;
 pub mod config;

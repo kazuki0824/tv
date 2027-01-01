@@ -14,6 +14,13 @@ mod queue_runtime;
 pub(crate) mod source_boundary;
 #[cfg(test)]
 mod transaction_contract_tests;
+// runtime内の兄弟モジュールからの構築権限をホスト負例で検査する。
+#[cfg(all(test, issuer_probe = "issuer_access"))]
+#[path = "../../../host_ci/demux/tests/fixtures/issuer_access.rs"]
+mod issuer_access_probe;
+#[cfg(all(test, issuer_probe = "issuer_relation"))]
+#[path = "../../../host_ci/demux/tests/fixtures/issuer_relation.rs"]
+mod issuer_relation_probe;
 mod watermark_classifier;
 
 pub use configure_txn::{
