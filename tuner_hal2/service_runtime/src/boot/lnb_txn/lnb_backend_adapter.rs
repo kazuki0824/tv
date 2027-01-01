@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn quarantined_close_checks_owner_for_logical_and_entire_rail_for_physical() {
-        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::frontend_power_profile_runtime;
         use maleicacid_tuner_hal2_common::{
             FrontendIsdbtPartialReceptionRequirement, FrontendStreamIdKind, FrontendSystem,
             FrontendTuneRequest, HalInvalidStateKind,
@@ -283,7 +283,8 @@ mod tests {
         ] {
             for logical in [false, true] {
                 for worker_id in [1, 2] {
-                    let mut service = shared_power_profile_runtime(profile);
+                    let (mut service, _adapter) =
+                        frontend_power_profile_runtime(profile, true, false);
                     crate::tests::apply_public_voltage_for_test(
                         &mut service,
                         a.0,
