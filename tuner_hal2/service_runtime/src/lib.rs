@@ -259,6 +259,87 @@ mod tests {
             .unwrap()
     }
 
+    // close／隔離試験が必要とする公開済みの子object。通常の公開入口と確定を通す。
+    pub(crate) fn open_committed_test_dvr(
+        runtime: &Arc<Mutex<TunerServiceRuntime>>,
+        parent: &RuntimeObjectEntry,
+        kind: DvrOpenKind,
+    ) -> RuntimeObjectEntry {
+        let request = OpenDvrRequest {
+            kind,
+            buffer_size: 188,
+        };
+        let entry = ObjectMethodUseCase::execute_after_live(
+            runtime,
+            parent.object_id(),
+            parent.generation(),
+            AidlObjectKind::Demux,
+            || -> Result<_, HalError> { Ok((AidlMethodCall::DemuxOpenDvr(request), request)) },
+            |runtime, dispatch, request| {
+                runtime
+                    .child_open_txn()
+                    .open_dvr_child_runtime_for_demux_object(
+                        parent.object_id(),
+                        parent.generation(),
+                        request,
+                        dispatch,
+                    )
+            },
+        )
+        .unwrap()
+        .runtime_entry;
+        runtime
+            .lock()
+            .unwrap()
+            .commit_prepared_child_object(entry.object_id(), entry.generation())
+            .unwrap();
+        entry
+    }
+
+    pub(crate) fn open_committed_test_ts_raw_filter(
+        runtime: &Arc<Mutex<TunerServiceRuntime>>,
+        parent: &RuntimeObjectEntry,
+        callback_present: bool,
+    ) -> RuntimeObjectEntry {
+        let request = OpenFilterRequest {
+            open_type: FilterOpenType::TsRaw,
+            buffer_size: 4096,
+            callback_present,
+        };
+        let entry = ObjectMethodUseCase::execute_after_live(
+            runtime,
+            parent.object_id(),
+            parent.generation(),
+            AidlObjectKind::Demux,
+            || -> Result<_, HalError> {
+                Ok((
+                    AidlMethodCall::DemuxOpenFilter(RuntimeExecutableRequest::OpenFilter(
+                        request.clone(),
+                    )),
+                    request,
+                ))
+            },
+            |runtime, dispatch, request| {
+                runtime
+                    .child_open_txn()
+                    .open_filter_child_runtime_for_demux_object(
+                        parent.object_id(),
+                        parent.generation(),
+                        &request,
+                        dispatch,
+                    )
+            },
+        )
+        .unwrap()
+        .runtime_entry;
+        runtime
+            .lock()
+            .unwrap()
+            .commit_prepared_child_object(entry.object_id(), entry.generation())
+            .unwrap();
+        entry
+    }
+
     pub(crate) fn commit_tune_for_test(
         service: &mut TunerServiceRuntime,
         frontend_id: i32,

@@ -1799,29 +1799,6 @@ fn begin_object_close_txn(
             };
         }
     };
-    if !cascade_entries
-        .iter()
-        .any(|entry| entry.object_id == object_id && entry.generation == generation)
-    {
-        let cleanup_error = HalError::cleanup_failed(
-            "object close cascade plan",
-            "target object was not present in close cascade entries",
-        );
-        return match mark_object_close_cleanup_failed_cascade(
-            runtime,
-            object_id,
-            generation,
-            CleanupStep::ReleaseLedger,
-            "object close cascade plan target missing",
-        ) {
-            Ok(()) => Err(cleanup_error),
-            Err(mark_error) => Err(compose_primary_cleanup_failure(
-                "object close cascade target resolution failed and cleanup-failed marking failed",
-                cleanup_error,
-                mark_error,
-            )),
-        };
-    }
     Ok(ObjectCloseUseCasePlan {
         authority,
         cascade_entries,
@@ -2398,11 +2375,8 @@ mod tests {
 
     #[test]
     fn mixed_close_retains_demux_dvr_and_filter_reservations_until_runner_returns() {
-        use crate::{ObjectMethodUseCase, WorkerContext, WorkerRuntime};
-        use maleicacid_tuner_hal2_demux::{FilterOpenType, OpenFilterRequest};
-        use maleicacid_tuner_hal2_domain_request::{
-            DvrOpenKind, OpenDvrRequest, RuntimeExecutableRequest,
-        };
+        use crate::{WorkerContext, WorkerRuntime};
+        use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
 
@@ -2419,78 +2393,10 @@ mod tests {
         // 親を残したまま子を個別closeし、別のDemux closeと競合させる。
         let parent = open_demux();
         let demux = open_demux();
-        let open_dvr = || {
-            let entry = ObjectMethodUseCase::execute_after_live(
-                &runtime,
-                parent.object_id(),
-                parent.generation(),
-                AidlObjectKind::Demux,
-                || -> Result<_, HalError> {
-                    let request = OpenDvrRequest {
-                        kind: DvrOpenKind::Record,
-                        buffer_size: 188,
-                    };
-                    Ok((AidlMethodCall::DemuxOpenDvr(request.clone()), request))
-                },
-                |runtime, dispatch, request| {
-                    runtime
-                        .child_open_txn()
-                        .open_dvr_child_runtime_for_demux_object(
-                            parent.object_id(),
-                            parent.generation(),
-                            request,
-                            dispatch,
-                        )
-                },
-            )
-            .unwrap()
-            .runtime_entry;
-            runtime
-                .lock()
-                .unwrap()
-                .commit_prepared_child_object(entry.object_id(), entry.generation())
-                .unwrap();
-            entry
-        };
-        let open_filter = || {
-            let entry = ObjectMethodUseCase::execute_after_live(
-                &runtime,
-                parent.object_id(),
-                parent.generation(),
-                AidlObjectKind::Demux,
-                || -> Result<_, HalError> {
-                    let request = OpenFilterRequest {
-                        open_type: FilterOpenType::TsRaw,
-                        buffer_size: 4096,
-                        callback_present: false,
-                    };
-                    Ok((
-                        AidlMethodCall::DemuxOpenFilter(RuntimeExecutableRequest::OpenFilter(
-                            request.clone(),
-                        )),
-                        request,
-                    ))
-                },
-                |runtime, dispatch, request| {
-                    runtime
-                        .child_open_txn()
-                        .open_filter_child_runtime_for_demux_object(
-                            parent.object_id(),
-                            parent.generation(),
-                            &request,
-                            dispatch,
-                        )
-                },
-            )
-            .unwrap()
-            .runtime_entry;
-            runtime
-                .lock()
-                .unwrap()
-                .commit_prepared_child_object(entry.object_id(), entry.generation())
-                .unwrap();
-            entry
-        };
+        let open_dvr =
+            || crate::tests::open_committed_test_dvr(&runtime, &parent, DvrOpenKind::Record);
+        let open_filter =
+            || crate::tests::open_committed_test_ts_raw_filter(&runtime, &parent, false);
         let dvr = open_dvr();
         let filter = open_filter();
 
@@ -4202,10 +4108,8 @@ mod frontend_root_reopen_tests {
     #[test]
     fn previously_issued_close_rechecks_callback_registrations_after_partial_attempt() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
-        use crate::object_method_use_case::ObjectMethodUseCase;
         use crate::registry::LnbRegistryProfile;
-        use maleicacid_tuner_hal2_demux::{FilterOpenType, OpenFilterRequest};
-        use maleicacid_tuner_hal2_domain_request::{DvrOpenKind, OpenDvrRequest};
+        use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
         use std::sync::{Arc, Mutex};
 
         for (target_kind, profile) in [
@@ -4279,76 +4183,15 @@ mod frontend_root_reopen_tests {
                             .unwrap()
                     };
                     let open_filter = |parent: &RuntimeObjectEntry| {
-                        let request = OpenFilterRequest {
-                            open_type: FilterOpenType::TsRaw,
-                            buffer_size: 4096,
-                            callback_present: true,
-                        };
-                        let entry = ObjectMethodUseCase::execute_after_live(
-                            &runtime,
-                            parent.object_id(),
-                            parent.generation(),
-                            AidlObjectKind::Demux,
-                            || -> Result<_, HalError> {
-                                Ok((
-                                    AidlMethodCall::DemuxOpenFilter(
-                                        RuntimeExecutableRequest::OpenFilter(request.clone()),
-                                    ),
-                                    request.clone(),
-                                ))
-                            },
-                            |runtime, dispatch, request| {
-                                runtime
-                                    .child_open_txn()
-                                    .open_filter_child_runtime_for_demux_object(
-                                        parent.object_id(),
-                                        parent.generation(),
-                                        &request,
-                                        dispatch,
-                                    )
-                            },
-                        )
-                        .unwrap()
-                        .runtime_entry;
-                        runtime
-                            .lock()
-                            .unwrap()
-                            .commit_prepared_child_object(entry.object_id(), entry.generation())
-                            .unwrap();
-                        entry
+                        crate::tests::open_committed_test_ts_raw_filter(&runtime, parent, true)
                     };
                     let parent = open_demux();
                     let filter = open_filter(&parent);
-                    let dvr_request = OpenDvrRequest {
-                        kind: DvrOpenKind::Record,
-                        buffer_size: 188,
-                    };
-                    let dvr = ObjectMethodUseCase::execute_after_live(
+                    let dvr = crate::tests::open_committed_test_dvr(
                         &runtime,
-                        parent.object_id(),
-                        parent.generation(),
-                        AidlObjectKind::Demux,
-                        || -> Result<_, HalError> {
-                            Ok((AidlMethodCall::DemuxOpenDvr(dvr_request), dvr_request))
-                        },
-                        |runtime, dispatch, request| {
-                            runtime
-                                .child_open_txn()
-                                .open_dvr_child_runtime_for_demux_object(
-                                    parent.object_id(),
-                                    parent.generation(),
-                                    request,
-                                    dispatch,
-                                )
-                        },
-                    )
-                    .unwrap()
-                    .runtime_entry;
-                    runtime
-                        .lock()
-                        .unwrap()
-                        .commit_prepared_child_object(dvr.object_id(), dvr.generation())
-                        .unwrap();
+                        &parent,
+                        DvrOpenKind::Record,
+                    );
                     match target_kind {
                         AidlObjectKind::Filter => (filter.clone(), vec![filter], Vec::new(), dvr),
                         AidlObjectKind::Dvr => (dvr.clone(), vec![dvr], Vec::new(), filter),

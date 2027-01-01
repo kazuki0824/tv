@@ -279,7 +279,6 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
     };
     use maleicacid_tuner_hal2_domain_request::{
         AidlMethodCall, DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrOpenKind,
-        OpenDvrRequest,
     };
     use std::sync::{mpsc, Arc, Mutex};
 
@@ -292,37 +291,9 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
         .map(|(entry, _)| entry)
         .expect("Demux公開");
 
-    let dvr = ObjectMethodUseCase::execute_after_live(
-        &runtime,
-        demux.object_id(),
-        demux.generation(),
-        AidlObjectKind::Demux,
-        || -> Result<_, HalError> {
-            let request = OpenDvrRequest {
-                kind: DvrOpenKind::Playback,
-                buffer_size: 188,
-            };
-            Ok((AidlMethodCall::DemuxOpenDvr(request.clone()), request))
-        },
-        |runtime, dispatch, request| {
-            runtime
-                .child_open_txn()
-                .open_dvr_child_runtime_for_demux_object(
-                    demux.object_id(),
-                    demux.generation(),
-                    request,
-                    dispatch,
-                )
-        },
-    )
-    .expect("Playback DVR公開");
-    let object_id = dvr.runtime_entry.object_id();
-    let generation = dvr.runtime_entry.generation();
-    runtime
-        .lock()
-        .unwrap()
-        .commit_prepared_child_object(object_id, generation)
-        .expect("DVRを公開確定する");
+    let dvr = crate::tests::open_committed_test_dvr(&runtime, &demux, DvrOpenKind::Playback);
+    let object_id = dvr.object_id();
+    let generation = dvr.generation();
 
     ObjectMethodUseCase::execute_after_live(
         &runtime,
