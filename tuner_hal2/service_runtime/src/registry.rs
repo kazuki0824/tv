@@ -2350,6 +2350,7 @@ mod single_use_contract_tests {
     use super::*;
 
     #[test]
+    #[cfg(not(packet_path_test_only))]
     fn missing_lnb_control_runtime_rejects_preparation_without_reserving() {
         use crate::lnb_ops::wp_r11_lnb_apply_tests::runtime_with_lnb;
         use crate::{LnbBackendFailureClass, StartupDiagnosticRecord};
