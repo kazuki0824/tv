@@ -502,6 +502,8 @@ def check_probes(copied, target, crate):
         ),
     }
     directory, probe, expected = probes[crate]
+    if crate == "service-runtime":
+        probe += FIXED_POWER_RETENTION_PROBE
     result, errors = compile_probe(copied, target, crate, directory, probe)
 
     actual = private_field_errors(errors)
@@ -515,14 +517,23 @@ def check_probes(copied, target, crate):
         Counter({"GateInner": 3, "CallbackOrderKey": 1, "CallbackKind": 1})
         if crate == "demux" else Counter({"FilterCallbackSnapshotDelivery": 1})
     )
+    expected_retention = (
+        [("unused_must_use", "unused `FixedPowerLeaseRetention` that must be used")]
+        if crate == "service-runtime" else []
+    )
+    actual_retention = [
+        ((error.get("code") or {}).get("code"), error["message"])
+        for error in errors if (error.get("code") or {}).get("code") == "unused_must_use"
+    ]
     if (
         result.returncode == 0
         or private_type_errors != expected_type_errors
-        or len(errors) != sum(map(len, expected.values())) + sum(expected_type_errors.values())
+        or actual_retention != expected_retention
+        or len(errors) != sum(map(len, expected.values())) + sum(expected_type_errors.values()) + len(expected_retention)
         or actual != expected
     ):
         raise SystemExit(
-            f"Expected only the issuer privacy errors for {expected}; got {actual}\n"
+            f"Expected issuer privacy errors {expected} and retention {expected_retention}; got {actual}, {actual_retention}\n"
             + "\n".join(error.get("rendered") or error["message"] for error in errors)
             + result.stderr
         )
@@ -559,7 +570,7 @@ def check_probes(copied, target, crate):
                 + result.stderr
             )
     if crate == "service-runtime":
-        result, errors = compile_probe(copied, target, crate, directory, METHOD_PROBE)
+        result, errors = compile_probe(copied, target, crate, directory, METHOD_PROBE + ACCESS_PROBE)
         expected_methods = ["begin_close_cascade_with_owned_lnbs", "begin_quarantine_cleanup_with_owned_lnbs", "for_root", "new", "new", "new", "new", "new", "register_verified_frontend", "register_verified_lnb", "reserved", "rollback_prepared_entry"]
         actual_methods = sorted(
             match.group(1) for error in errors
@@ -586,18 +597,6 @@ def check_probes(copied, target, crate):
             if (error.get("code") or {}).get("code") == "E0603"
             and "ObjectArtifactCleanupTarget" in error["message"]
         ]
-        if (result.returncode == 0
-                or len(private_target) != 1
-                or len(actual_terminal_mismatch) != 1
-                or len(errors) != len(expected_methods) + len(expected_raw_assignment) + 2
-                or actual_methods != expected_methods
-                or actual_raw_assignment != expected_raw_assignment):
-            raise SystemExit(
-                f"Expected only private issuer methods {expected_methods} and raw assignment errors {expected_raw_assignment}; got {actual_methods}, {actual_raw_assignment}\n"
-                + "\n".join(error.get("rendered") or error["message"] for error in errors)
-                + result.stderr
-            )
-        result, errors = compile_probe(copied, target, crate, directory, ACCESS_PROBE)
         expected_private_access = [
             ("E0603", "struct `PreparedFrontendReplacement` is private"),
             ("E0603", "struct `PreparedFrontendReplacement` is private"),
@@ -617,22 +616,18 @@ def check_probes(copied, target, crate):
         actual_private_access = sorted(
             ((error.get("code") or {}).get("code"), error["message"])
             for error in errors
+            if (error.get("code") or {}).get("code") in {"E0603", "E0616"}
+            and error["message"] not in private_target
         )
-        if result.returncode == 0 or actual_private_access != sorted(expected_private_access):
+        if (result.returncode == 0
+                or len(private_target) != 1
+                or len(actual_terminal_mismatch) != 1
+                or len(errors) != len(expected_methods) + len(expected_raw_assignment) + 2 + len(expected_private_access)
+                or actual_methods != expected_methods
+                or actual_raw_assignment != expected_raw_assignment
+                or actual_private_access != sorted(expected_private_access)):
             raise SystemExit(
-                f"Expected only private issuer access errors {expected_private_access}; got {actual_private_access}\n"
-                + "\n".join(error.get("rendered") or error["message"] for error in errors)
-                + result.stderr
-            )
-        result, errors = compile_probe(copied, target, crate, directory, FIXED_POWER_RETENTION_PROBE)
-        expected_retention = [("unused_must_use", "unused `FixedPowerLeaseRetention` that must be used")]
-        actual_retention = [
-            ((error.get("code") or {}).get("code"), error["message"])
-            for error in errors
-        ]
-        if result.returncode == 0 or actual_retention != expected_retention:
-            raise SystemExit(
-                f"Expected service fixed-power retention discard error {expected_retention}; got {actual_retention}\n"
+                f"Expected only private issuer methods {expected_methods}, raw assignment errors {expected_raw_assignment}, and access errors {expected_private_access}; got {actual_methods}, {actual_raw_assignment}, {actual_private_access}\n"
                 + "\n".join(error.get("rendered") or error["message"] for error in errors)
                 + result.stderr
             )
