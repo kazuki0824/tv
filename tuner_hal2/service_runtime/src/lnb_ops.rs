@@ -340,7 +340,7 @@ pub fn close_lnb_explicit_after_object_close_begin_use_case(
         if let Some(frontend_id) = guard.registry().selected_frontend_for_lnb(lnb_id) {
             crate::registry::FrontendLnbRelationTxn::release(&mut guard, frontend_id);
         }
-        Ok(())
+        command.complete_lnb_domain_close(&mut guard)
     })
 }
 

@@ -260,6 +260,8 @@ A/B/Cの分類と`Txn` / `UseCase` / `Context`の命名判定は別である。B
 | `WorkerFailureClassifier` | `service_runtime/src/worker_failure_classifier.rs::WorkerFailureClassifier` | `WorkerFailureClassifier::{classify_terminal, classify_callback, cleanup_reaper_requires_service_stop, reaper_enqueue_worker_lock_poisoned}` | owner側の別classifier、classifierによるdomain ownerの置換 |
 | `FrontendWorkerTerminationUseCase` | `service_runtime/src/frontend_worker_termination_use_case.rs::FrontendWorkerTerminationUseCase`。`device/src/runtime/frontend_worker.rs::FrontendWorkerRegistry`はフロントエンドworker状態、`control/src/lib.rs::WorkerRuntime`は汎用寿命状態を所有する | `FrontendWorkerTerminationUseCase::{accept_worker_terminal, cleanup_after_close_begin}` | ワーカー・AIDL層による所有者登録解除、リース、終了待ち・回収処理、失敗分類器の直接代替、汎用寿命管理の所有責務の吸収、別のフロントエンド終了手順所有者 |
 
+公開ILnb closeの機器側確定・割当解除後の部分回収完了は、既存ObjectCloseTxnの世代付き未完義務へObjectDomainCleanupCommandから記録する。再試行・Drop隔離の計画はこの完了情報を参照する。
+
 選局・走査の開始時は正規化済み要求と事前検査済み走査候補を同一呼出し内で引き継ぐ。待機後の対象object・世代・継続可否・給電は既存の状態ロック内で再確認する。置換前は結合Demuxの存在のみを照合し、実際のDemux変更は既存ストリーム境界処理に委譲する。変更前の未使用rollback snapshotは取得しない。
 
 ##### 共通の失敗伝達とワーカー管理の実装位置

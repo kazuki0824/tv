@@ -166,6 +166,32 @@ impl ObjectDomainCleanupCommand {
         self.cleanup_kind
     }
 
+    // 公開ILnbの物理closeと割当解除を確定した同じruntime lock内でのみ消費する。
+    pub(crate) fn complete_lnb_domain_close(
+        self,
+        runtime: &mut TunerServiceRuntime,
+    ) -> Result<(), HalError> {
+        if self.cleanup_kind != ObjectDomainCleanupKind::Lnb {
+            return Err(HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "LNB close completion requires the active LNB domain command",
+            ));
+        }
+        self.fence
+            .validate(runtime, CleanupStep::ReleaseBackend)
+            .map_err(ObjectCloseCleanupFailure::into_error)?;
+        let attempt = self.fence.close_attempt.ok_or_else(|| {
+            HalError::invalid_state(
+                HalInvalidStateKind::InvalidLifecycle,
+                "LNB close completion requires a cleanup attempt",
+            )
+        })?;
+        runtime
+            .object_table_mut()
+            .record_lnb_domain_close_completed(self.fence.object_id, self.fence.generation, attempt)
+            .map_err(object_table_error_to_hal)
+    }
+
     fn execute_with<E>(self, executor: &mut E) -> ObjectCleanupStepOutcome
     where
         E: ObjectDomainCleanupExecutor,
@@ -699,6 +725,7 @@ struct CloseCleanupObligation {
     generation: AidlObjectGeneration,
     obligation_id: u64,
     recovery_requested_at: Option<Instant>,
+    lnb_domain_close_completed: bool,
     progress: CleanupObligationProgress,
 }
 
@@ -845,17 +872,24 @@ impl ObjectCloseUseCasePlan {
             }
             ObjectArtifactCleanupKind::DvrStatusNotifier => true,
         });
-        let domain_cleanup_command = root_kind.and_then(|kind| {
-            ObjectDomainCleanupCommand::for_root(
-                ObjectCleanupExecutionFence::new(
-                    runtime.object_table(),
-                    authority.object_id,
-                    authority.generation,
-                    Some(key),
-                ),
-                kind,
-            )
-        });
+        let domain_cleanup_command = root_kind
+            .filter(|kind| {
+                *kind != AidlObjectKind::Lnb
+                    || !runtime
+                        .object_table()
+                        .lnb_domain_close_completed(authority.object_id, authority.generation)
+            })
+            .and_then(|kind| {
+                ObjectDomainCleanupCommand::for_root(
+                    ObjectCleanupExecutionFence::new(
+                        runtime.object_table(),
+                        authority.object_id,
+                        authority.generation,
+                        Some(key),
+                    ),
+                    kind,
+                )
+            });
         Ok(ObjectCloseCleanupAttempt {
             completion: CloseCleanupAttemptIdentity {
                 owner: authority.owner,
@@ -1589,6 +1623,7 @@ impl ObjectCloseTxn {
                     generation,
                     obligation_id,
                     recovery_requested_at: None,
+                    lnb_domain_close_completed: false,
                     progress: CleanupObligationProgress::Pending,
                 }))
             }
@@ -1647,6 +1682,33 @@ impl ObjectCloseTxn {
                 && obligation.obligation_id == attempt.obligation_id
                 && obligation.progress == CleanupObligationProgress::Executing(attempt.attempt_id)
         })
+    }
+
+    pub(crate) fn lnb_domain_close_completed(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> bool {
+        self.obligations.get(&object_id).is_some_and(|obligation| {
+            obligation.generation == generation && obligation.lnb_domain_close_completed
+        })
+    }
+
+    pub(crate) fn record_lnb_domain_close_completed(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        attempt: CloseCleanupAttemptKey,
+    ) -> Result<(), ObjectCloseTxnStateError> {
+        if !self.attempt_is_current(object_id, generation, attempt) {
+            return Err(ObjectCloseTxnStateError::InvalidAuthority);
+        }
+        let obligation = self
+            .obligations
+            .get_mut(&object_id)
+            .ok_or(ObjectCloseTxnStateError::InvalidAuthority)?;
+        obligation.lnb_domain_close_completed = true;
+        Ok(())
     }
 
     pub(crate) fn finish_cleanup_attempt(
@@ -1999,6 +2061,12 @@ pub fn quarantine_object_drop_leak_use_case(
     let domain_cleanup_command = cascade_entries
         .iter()
         .find(|entry| entry.object_id == object_id && entry.generation == generation)
+        .filter(|root| {
+            root.object_kind != AidlObjectKind::Lnb
+                || !runtime
+                    .object_table()
+                    .lnb_domain_close_completed(object_id, generation)
+        })
         .and_then(|root| ObjectDomainCleanupCommand::for_root(fence, root.object_kind));
     Ok(ObjectDropLeakQuarantineStart::Prepared(
         ObjectDropLeakQuarantinePlan {
@@ -3958,6 +4026,169 @@ mod frontend_root_reopen_tests {
                 ));
             }
             command.execute(&mut self.runtime.lock().unwrap())
+        }
+    }
+
+    #[test]
+    fn lnb_partial_close_retry_and_deadline_preserve_new_allocation() {
+        use crate::lnb_ops::wp_r11_lnb_apply_tests::shared_power_profile_runtime;
+        use crate::registry::{FrontendRuntimeId, LnbRegistryProfile, LnbRuntimeId};
+        use maleicacid_tuner_hal2_domain_request::LnbVoltageRequest;
+        use maleicacid_tuner_hal2_lnb::{
+            FixedPowerLeaseRetention, LnbBackendApplyOutcome, LnbElectricalState, LnbRuntimeState,
+            LnbVoltage,
+        };
+        use std::sync::{Arc, Mutex};
+
+        for profile in [
+            LnbRegistryProfile::Px4Device15VOnly,
+            LnbRegistryProfile::EarthPt1FixedLnb,
+        ] {
+            for (domain_failed, deadline, new_lease) in [
+                (false, false, false),
+                (false, false, true),
+                (false, true, false),
+                (false, true, true),
+                (true, false, false),
+                (true, true, false),
+            ] {
+                let mut service = shared_power_profile_runtime(profile);
+                let frontend = FrontendRuntimeId(1);
+                let lnb = LnbRuntimeId(10001);
+                let entry = crate::tests::open_lnb(&mut service, lnb.0);
+                crate::tests::open_lnb(&mut service, 10002);
+                crate::tests::apply_public_voltage_for_test(
+                    &mut service,
+                    10002,
+                    LnbVoltageRequest::Voltage15V,
+                );
+                register_close_recheck_callback(&mut service, &entry);
+                service.set_frontend_lnb(frontend.0, lnb.0).unwrap();
+                let runtime = Arc::new(Mutex::new(service));
+                let attempt = {
+                    let mut guard = runtime.lock().unwrap();
+                    lnb_close_plan(&mut guard, &entry)
+                        .begin_cleanup_attempt(&mut guard)
+                        .unwrap()
+                };
+                let (completion, report) = attempt.execute_cleanup_report_with_executor(
+                    &mut CloseRecheckExecutor::new(runtime.clone(), false, None),
+                    &mut CloseRecheckExecutor::new(runtime.clone(), domain_failed, None),
+                    &mut CloseRecheckExecutor::new(runtime.clone(), false, Some(entry.object_id())),
+                );
+                assert!(report.first_error().is_some());
+                {
+                    let mut guard = runtime.lock().unwrap();
+                    assert!(finish_object_close_use_case(&mut guard, completion).is_err());
+                    assert_eq!(
+                        guard
+                            .object_table()
+                            .lnb_domain_close_completed(entry.object_id(), entry.generation()),
+                        !domain_failed
+                    );
+                    if !domain_failed {
+                        assert_eq!(
+                            guard.registry().lnb_runtime(lnb).unwrap().state(),
+                            LnbRuntimeState::Closed
+                        );
+                        let FixedPowerLeaseRetention::New(acquisition) = guard
+                            .registry_mut_for_test()
+                            .retain_frontend_fixed_power_lease(frontend, lnb)
+                            .unwrap()
+                        else {
+                            panic!("new fixed power acquisition");
+                        };
+                        guard
+                            .registry_mut_for_test()
+                            .reopen_for_fixed_power_acquisition(&acquisition)
+                            .unwrap();
+                        let prepared = guard
+                            .registry_mut_for_test()
+                            .prepare_lnb_state_apply(
+                                lnb,
+                                LnbElectricalState {
+                                    voltage: LnbVoltage::Voltage15V,
+                                    ..LnbElectricalState::safe()
+                                },
+                            )
+                            .unwrap();
+                        guard
+                            .registry_mut_for_test()
+                            .finish_lnb_state_apply(lnb, prepared, LnbBackendApplyOutcome::Applied)
+                            .unwrap();
+                        guard.set_frontend_lnb(frontend.0, lnb.0).unwrap();
+                        if !new_lease {
+                            assert_eq!(
+                                guard
+                                    .registry_mut_for_test()
+                                    .release_frontend_fixed_power_lease(frontend)
+                                    .unwrap(),
+                                maleicacid_tuner_hal2_lnb::FixedPowerLeaseRelease::Released
+                            );
+                        }
+                        assert_eq!(
+                            guard.registry().lnb_runtime(lnb).unwrap().state(),
+                            LnbRuntimeState::Open
+                        );
+                    }
+                }
+                if deadline {
+                    let plan = quarantine_object_drop_leak_use_case(
+                        &mut runtime.lock().unwrap(),
+                        entry.object_id(),
+                        entry.generation(),
+                    )
+                    .unwrap()
+                    .expect_prepared();
+                    assert_eq!(plan.domain_cleanup_command.is_some(), domain_failed);
+                    let report = plan.execute_terminalization_report_with_executor(
+                        &mut CloseRecheckExecutor::new(runtime.clone(), false, None),
+                        &mut CloseRecheckExecutor::new(runtime.clone(), false, None),
+                        &mut CloseRecheckExecutor::new(runtime.clone(), false, None),
+                    );
+                    report.finish(&mut runtime.lock().unwrap()).unwrap();
+                } else {
+                    let attempt = {
+                        let mut guard = runtime.lock().unwrap();
+                        lnb_close_plan(&mut guard, &entry)
+                            .begin_cleanup_attempt(&mut guard)
+                            .unwrap()
+                    };
+                    assert_eq!(attempt.domain_cleanup_command.is_some(), domain_failed);
+                    let (completion, report) = attempt.execute_cleanup_report_with_executor(
+                        &mut CloseRecheckExecutor::new(runtime.clone(), false, None),
+                        &mut CloseRecheckExecutor::new(runtime.clone(), false, None),
+                        &mut CloseRecheckExecutor::new(runtime.clone(), false, None),
+                    );
+                    assert!(report.first_error().is_none());
+                    finish_object_close_use_case(&mut runtime.lock().unwrap(), completion).unwrap();
+                }
+                let guard = runtime.lock().unwrap();
+                assert!(!entry_has_callback_registration(&guard, &entry));
+                if !domain_failed {
+                    assert_eq!(
+                        guard.registry().lnb_runtime(lnb).unwrap().state(),
+                        LnbRuntimeState::Open
+                    );
+                    assert_eq!(
+                        guard.registry().selected_lnb_for_frontend(frontend),
+                        Some(lnb)
+                    );
+                    assert_eq!(
+                        guard.registry().frontend_fixed_power_lnb(frontend),
+                        new_lease.then_some(lnb)
+                    );
+                } else {
+                    assert_eq!(
+                        guard.registry().lnb_runtime(lnb).unwrap().state(),
+                        if deadline {
+                            LnbRuntimeState::Quarantined
+                        } else {
+                            LnbRuntimeState::Closed
+                        }
+                    );
+                }
+            }
         }
     }
 

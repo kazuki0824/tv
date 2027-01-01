@@ -680,6 +680,34 @@ impl RuntimeObjectTable {
             .attempt_is_current(object_id, generation, attempt)
     }
 
+    pub(crate) fn lnb_domain_close_completed(
+        &self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+    ) -> bool {
+        self.object_close_txn
+            .lnb_domain_close_completed(object_id, generation)
+    }
+
+    pub(crate) fn record_lnb_domain_close_completed(
+        &mut self,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        attempt: CloseCleanupAttemptKey,
+    ) -> Result<(), RuntimeObjectTableError> {
+        let entry = self.entry_checked_any(object_id, generation)?;
+        let lifecycle = entry.lifecycle;
+        if entry.object_kind != AidlObjectKind::Lnb {
+            return Err(RuntimeObjectTableError::InvalidLifecycle {
+                object_id,
+                lifecycle,
+            });
+        }
+        self.object_close_txn
+            .record_lnb_domain_close_completed(object_id, generation, attempt)
+            .map_err(|error| Self::close_txn_error(object_id, lifecycle, error))
+    }
+
     pub(crate) fn finish_close_cleanup_attempt(
         &mut self,
         object_id: AidlObjectId,
