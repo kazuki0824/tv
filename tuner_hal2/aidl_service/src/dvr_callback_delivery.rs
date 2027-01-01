@@ -371,7 +371,10 @@ fn consume_playback_dvr_once(
         handle.object_id(),
         handle.generation(),
     ) {
-        Ok(batch) => (batch.snapshots, Ok(())),
+        Ok(batch) => {
+            let (snapshots, _) = batch.into_parts();
+            (snapshots, Ok(()))
+        }
         Err(failure) => {
             let (error, snapshots) = failure.into_parts();
             (snapshots, Err(error))

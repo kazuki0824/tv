@@ -8033,7 +8033,11 @@ mod tests {
         ] {
             for depth in [0, 1, 3] {
                 for time_hint in [false, true] {
-                    for poll_first in [false, true] {
+                    for &poll_first in if raw {
+                        &[false][..]
+                    } else {
+                        &[false, true][..]
+                    } {
                         let mut demux = DemuxRuntime::new(1, 1);
                         start_repeated_length_filter(&mut demux, id, kind, pid, raw);
                         for layer in 0..depth {
@@ -8068,7 +8072,7 @@ mod tests {
                                         },
                                     )
                                     .unwrap();
-                                if time_hint && !raw {
+                                if time_hint {
                                     let deadline = demux.next_filter_delivery_deadline().unwrap();
                                     thread::sleep(
                                         deadline
@@ -8076,9 +8080,7 @@ mod tests {
                                             + Duration::from_millis(1),
                                     );
                                 }
-                                if !raw {
-                                    expected = vec![data.len(); 64];
-                                }
+                                expected = vec![data.len(); 64];
                                 if poll_first {
                                     let orders = demux
                                         .take_ready_filter_callback_report()
@@ -9815,11 +9817,9 @@ mod tests {
                             let mut demux = shared_record_delay_test_demux(
                                 layers,
                                 playback,
-                                if overflow {
-                                    (pending_limit * 188) as i32
-                                } else {
-                                    16384
-                                },
+                                ((pending_limit + if overflow { 0 } else { 2 })
+                                    * maleicacid_tuner_hal2_common::TS_PACKET_SIZE)
+                                    as i32,
                             );
                             let sibling = 73;
                             demux

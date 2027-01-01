@@ -347,10 +347,24 @@ impl FilterEventDeliverySnapshot {
 ///     runtime.poll_filter_delay_delivery().unwrap().into_parts();
 /// }
 /// ```
+/// ```compile_fail,E0616
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// fn discard(runtime: &mut TunerServiceRuntime) {
+///     runtime.poll_filter_delay_delivery().unwrap().snapshots;
+/// }
+/// ```
+/// ```compile_fail,E0616
+/// use std::sync::{Arc, Mutex};
+/// use maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime;
+/// use maleicacid_tuner_hal2_domain_request::{AidlObjectId, AidlObjectGeneration};
+/// fn discard(runtime: &Arc<Mutex<TunerServiceRuntime>>) {
+///     TunerServiceRuntime::consume_playback_dvr_for_object(runtime, AidlObjectId(1), AidlObjectGeneration(1)).unwrap().snapshots;
+/// }
+/// ```
 #[derive(Debug)]
 #[must_use = "取得済み通知を配送または回収する必要があります"]
 pub struct FilterCallbackBatch {
-    pub snapshots: Vec<FilterEventDeliverySnapshot>,
+    snapshots: Vec<FilterEventDeliverySnapshot>,
     next_deadline: Option<std::time::Instant>,
 }
 
@@ -3821,6 +3835,74 @@ mod raw_filter_event_projection_tests {
                     runtime_error.isolation_error().unwrap(),
                     public_error.cleanup_error().unwrap(),
                 );
+            }
+        }
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    #[test]
+    fn unregister_records_own_gate_failure_before_removing_filter() {
+        use crate::diagnostics::DemuxUnregisterTarget;
+        use maleicacid_tuner_hal2_demux::FilterRuntimeState;
+        for (open_type, kind) in [
+            (FilterOpenType::TsRaw, FilterConfigKind::TsRaw),
+            (
+                FilterOpenType::TsPes,
+                FilterConfigKind::TsPes(PesSettings {
+                    stream_id: 0xe0,
+                    raw: false,
+                }),
+            ),
+        ] {
+            for poison in [false, true] {
+                let (mut service, demux_id, id) =
+                    configured_raw_filter(open_type, 0x100, kind.clone());
+                if poison {
+                    service
+                        .registry
+                        .demux_runtime(DemuxRuntimeId(demux_id))
+                        .unwrap()
+                        .poison_filter_producer_gate_for_test(id);
+                }
+                let result = service.unregister_filter_runtime(id);
+                let diagnostics = service.demux_transaction_diagnostics();
+                let demux = service
+                    .registry
+                    .demux_runtime(DemuxRuntimeId(demux_id))
+                    .unwrap();
+                assert_eq!(demux.state(), DemuxRuntimeState::Open);
+                if poison {
+                    let returned = result.unwrap_err();
+                    assert!(
+                        matches!(returned, HalError::FilterGateLockPoisoned { filter_id: Some(target), .. } if target == id)
+                    );
+                    let [DemuxTransactionDiagnosticRecord::ChildUnregister {
+                        demux_id: owner,
+                        target,
+                        runtime_error,
+                        error,
+                        ..
+                    }] = diagnostics.records()
+                    else {
+                        panic!("準備中の登録解除失敗を1件記録すること");
+                    };
+                    assert_eq!(
+                        (*owner, *target),
+                        (demux_id, DemuxUnregisterTarget::Filter(FilterRuntimeId(id)))
+                    );
+                    assert_eq!(runtime_error.id, Some(id));
+                    assert!(runtime_error.isolation_error().is_none());
+                    assert_eq!(error, &returned);
+                    assert!(service.registry.filter(FilterRuntimeId(id)).is_some());
+                    assert_eq!(
+                        demux.filter_snapshot(id).unwrap().state,
+                        FilterRuntimeState::Started
+                    );
+                } else {
+                    assert!(result.unwrap().is_some());
+                    assert!(diagnostics.records().is_empty());
+                    assert!(service.registry.filter(FilterRuntimeId(id)).is_none());
+                }
             }
         }
     }

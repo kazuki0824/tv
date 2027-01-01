@@ -132,7 +132,7 @@ FrontendRuntimeに従属するFrontendControlFdは生成時にbackendと制御no
 | フロントエンドワーカーの終了・後始末の障害 | `TunerServiceRuntime::frontend_worker_cleanup_diagnostics()` |
 | DVR確定後通知・通知回収・コールバック整合性診断 | `AidlServiceContext`が保持する既存の共有診断参照の`snapshot()` |
 | 破棄時の診断 | `AidlServiceContext::drop_leak_error_diagnostic_snapshot()`と記録失敗回数 |
-| demux配下の操作・取消し・登録解除の障害 | `TunerServiceRuntime::demux_transaction_diagnostics()`。登録解除は`child_open_context.rs::record_child_unregister_failure`で削除対象と実際に失敗した下流の型付き`DemuxRuntimeError`（隔離失敗を含む）を同じ記録へ保存する |
+| demux配下の操作・取消し・登録解除の障害 | `TunerServiceRuntime::demux_transaction_diagnostics()`。登録解除は`child_open_context.rs::record_child_unregister_failure`で削除対象と実際に失敗した準備・削除・隔離の型付き`DemuxRuntimeError`を同じ記録へ保存する |
 
 `FrontendBackendDiagnosticSnapshot`と`FrontendDiagnosticSnapshot`の取得入口を`ServiceDiagnosticSnapshot`へ集約する。各snapshotの保持先・記録処理・状態変更権限は既存所有者に残し、コールバックの取得入口を呼ぶ前にサービス状態ロックを解放し、出力I/Oも全ロックの解放後に行う。領域別取得失敗と取得済み記録の論理semanticsは`../TUNER_HAL_DESIGN_JA.md`の「診断可観測性の固定」を正とする。
 

@@ -171,9 +171,9 @@ impl SourceBoundaryTxn {
         if progress.relation_processed(sink_filter_id) {
             return Ok(());
         }
-        let snapshot = demux.filter_snapshot(sink_filter_id)?;
+        let filter = demux.filter_runtime(sink_filter_id)?;
         if !matches!(
-            snapshot.source,
+            filter.source(),
             FilterSource::SourceFilter {
                 source_filter_id: stored_source_filter_id,
                 ..
@@ -181,7 +181,7 @@ impl SourceBoundaryTxn {
         ) {
             return Ok(());
         }
-        let prepared = Self::prepare(snapshot.source_relation_generation)
+        let prepared = Self::prepare(filter.source_relation_generation())
             .ok_or_else(|| DemuxRuntimeError::generation_exhausted(Some(sink_filter_id)))?;
         demux.reset_connected_source_output_boundary(
             sink_filter_id,
@@ -249,8 +249,8 @@ impl SourceBoundaryOperation {
     ) -> (Self, Result<SourceBoundaryOutcome, DemuxRuntimeError>) {
         self.record_step(SourceBoundaryStep::ValidateEndpoint);
         self.record_step(SourceBoundaryStep::ValidateSink);
-        let sink_snapshot = match demux.filter_snapshot(self.sink_filter_id) {
-            Ok(snapshot) => snapshot,
+        let sink = match demux.filter_runtime(self.sink_filter_id) {
+            Ok(filter) => filter,
             Err(err) => {
                 let outcome = SourceBoundaryOutcome::Failed {
                     step: SourceBoundaryStep::ValidateSink,
@@ -261,8 +261,8 @@ impl SourceBoundaryOperation {
             }
         };
         self.record_step(SourceBoundaryStep::ValidateSinkLifecycle);
-        if sink_snapshot.state.is_closed_or_failed()
-            || sink_snapshot.state == super::filter::FilterRuntimeState::Started
+        if sink.state().is_closed_or_failed()
+            || sink.state() == super::filter::FilterRuntimeState::Started
         {
             let err = DemuxRuntimeError::sink_lifecycle(self.sink_filter_id);
             let outcome = SourceBoundaryOutcome::Failed {
@@ -273,8 +273,7 @@ impl SourceBoundaryOperation {
             return (self, Err(err));
         }
         self.record_step(SourceBoundaryStep::PrepareRelation);
-        let Some(prepared_relation) =
-            SourceBoundaryTxn::prepare(sink_snapshot.source_relation_generation)
+        let Some(prepared_relation) = SourceBoundaryTxn::prepare(sink.source_relation_generation())
         else {
             let err = DemuxRuntimeError::generation_exhausted(Some(self.sink_filter_id));
             self.record_step(SourceBoundaryStep::Quarantine);
@@ -308,8 +307,8 @@ impl SourceBoundaryOperation {
                 return (self, Err(err));
             }
             self.record_step(SourceBoundaryStep::ValidateSource);
-            let source_snapshot = match demux.filter_snapshot(source_filter_id) {
-                Ok(snapshot) => snapshot,
+            let source = match demux.filter_runtime(source_filter_id) {
+                Ok(filter) => filter,
                 Err(err) => {
                     let outcome = SourceBoundaryOutcome::Failed {
                         step: SourceBoundaryStep::ValidateSource,
@@ -320,7 +319,7 @@ impl SourceBoundaryOperation {
                 }
             };
             self.record_step(SourceBoundaryStep::ValidateSourceLifecycle);
-            if source_snapshot.state.is_closed_or_failed() {
+            if source.state().is_closed_or_failed() {
                 let err = DemuxRuntimeError::source_lifecycle(source_filter_id);
                 let outcome = SourceBoundaryOutcome::Failed {
                     step: SourceBoundaryStep::ValidateSourceLifecycle,
@@ -330,7 +329,7 @@ impl SourceBoundaryOperation {
                 return (self, Err(err));
             }
             self.record_step(SourceBoundaryStep::ValidateSourceSubtype);
-            if source_snapshot.open_kind != PipelineOpenKind::Raw {
+            if source.open_kind() != PipelineOpenKind::Raw {
                 let err = DemuxRuntimeError::invalid_source_subtype(source_filter_id);
                 let outcome = SourceBoundaryOutcome::Failed {
                     step: SourceBoundaryStep::ValidateSourceSubtype,
@@ -341,7 +340,7 @@ impl SourceBoundaryOperation {
             }
             self.record_step(SourceBoundaryStep::ValidateSinkSubtype);
             if !matches!(
-                sink_snapshot.open_kind,
+                sink.open_kind(),
                 PipelineOpenKind::Raw
                     | PipelineOpenKind::Section
                     | PipelineOpenKind::Pes
@@ -358,10 +357,7 @@ impl SourceBoundaryOperation {
                 return (self, Err(err));
             }
             self.record_step(SourceBoundaryStep::ValidatePid);
-            if sink_snapshot.tpid.is_some()
-                && source_snapshot.tpid.is_some()
-                && sink_snapshot.tpid != source_snapshot.tpid
-            {
+            if sink.tpid().is_some() && source.tpid().is_some() && sink.tpid() != source.tpid() {
                 let err = DemuxRuntimeError::pid_mismatch(source_filter_id);
                 let outcome = SourceBoundaryOutcome::Failed {
                     step: SourceBoundaryStep::ValidatePid,
@@ -372,7 +368,7 @@ impl SourceBoundaryOperation {
             }
             validated_next_source = FilterSource::SourceFilter {
                 source_filter_id,
-                source_filter_generation: source_snapshot.generation,
+                source_filter_generation: source.generation(),
             };
         }
 

@@ -150,18 +150,7 @@ impl DemuxRuntime {
     pub fn next_filter_delivery_deadline(&self) -> Option<std::time::Instant> {
         self.filters
             .values()
-            .filter_map(|filter| {
-                // Raw TS/Section/PESのstatusはFMQ確定と同時に通知され、遅延保留に置かれない。
-                // 空の取得でqueued_bytesを消費しないため、Rawだけの期限から再起床しない。
-                if !filter.state().is_started() || filter.has_immediate_payload_notifications() {
-                    return None;
-                }
-                let snapshot = filter.snapshot();
-                if snapshot.queued_bytes == 0 {
-                    return None;
-                }
-                snapshot.delivery_not_before
-            })
+            .filter_map(|filter| filter.next_delivery_deadline())
             .min()
     }
 }

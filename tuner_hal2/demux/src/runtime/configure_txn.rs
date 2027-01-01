@@ -11,12 +11,8 @@ pub enum FilterConfigureStep {
     ValidateSettings,
     ValidateCallbackDelivery,
     QuarantineAfterValidationFailure,
-    ClearOldFmq,
-    ClearOldAvBacking,
-    DisconnectOldSource,
     ApplySoftDemuxConfig,
     Commit,
-    RollbackSoftDemuxConfig,
     QuarantineAfterConfigFailure,
 }
 
@@ -42,10 +38,6 @@ pub enum FilterConfigureOutcome {
     QuarantinedBeforeCommit {
         failed_step: FilterConfigureStep,
         cleanup_error: Option<DemuxRuntimeError>,
-    },
-    RolledBack {
-        failed_step: FilterConfigureStep,
-        rollback_step: FilterConfigureStep,
     },
     Quarantined {
         failed_step: FilterConfigureStep,

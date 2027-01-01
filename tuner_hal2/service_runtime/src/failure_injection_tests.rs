@@ -428,7 +428,8 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
     assert!(
         TunerServiceRuntime::consume_playback_dvr_for_object(&runtime, object_id, generation)
             .expect("隔離前は本物のPlayback消費入口が利用可能")
-            .snapshots
+            .into_parts()
+            .0
             .is_empty()
     );
 
@@ -449,7 +450,7 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
                 object_id,
                 generation,
             )
-            .map(|batch| assert!(batch.snapshots.is_empty()))
+            .map(|batch| assert!(batch.into_parts().0.is_empty()))
             .map_err(|failure| {
                 let (error, snapshots) = failure.into_parts();
                 assert!(snapshots.is_empty());

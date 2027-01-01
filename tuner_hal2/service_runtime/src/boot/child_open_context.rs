@@ -264,9 +264,18 @@ impl TunerServiceRuntime {
                 maleicacid_tuner_hal2_resource_ledger::LedgerId(i64::from(id)),
             )
             .is_some_and(|entry| entry.last_reference_ended);
-        let release_only_backing = demux_runtime
-            .take_filter_av_backing_for_release_only(id)
-            .map_err(Self::map_filter_runtime_error)?;
+        let release_only_backing = match demux_runtime.take_filter_av_backing_for_release_only(id) {
+            Ok(backing) => backing,
+            Err(error) => {
+                let refusal = Self::map_filter_runtime_error(error.clone());
+                return Err(self.record_child_unregister_failure(
+                    entry_ref.owner_demux_id,
+                    DemuxUnregisterTarget::Filter(FilterRuntimeId(id)),
+                    error,
+                    refusal,
+                ));
+            }
+        };
         if let Err(error) = demux_runtime.remove_filter_from_typed_request(
             maleicacid_tuner_hal2_demux::FilterRuntimeOperationRequest::new(id),
         ) {

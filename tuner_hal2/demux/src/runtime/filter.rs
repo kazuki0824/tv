@@ -374,6 +374,17 @@ impl FilterRuntime {
                 ))
     }
 
+    pub(super) fn next_delivery_deadline(&self) -> Option<Instant> {
+        // Rawの即時通知や保留のないFilterでは配送待機期限を作らない。
+        if !self.state.is_started()
+            || self.has_immediate_payload_notifications()
+            || self.queued_bytes == 0
+        {
+            return None;
+        }
+        self.delivery_not_before
+    }
+
     pub(crate) fn delivery_readiness(&self) -> FilterDelayReadiness {
         self.delay_hints.delivery_readiness(
             self.delivery_not_before
@@ -788,7 +799,6 @@ impl FilterRuntime {
         Some(status)
     }
 
-    #[cfg(test)]
     pub(crate) const fn source_relation_generation(&self) -> u64 {
         self.source_relation.generation()
     }
@@ -830,6 +840,14 @@ impl FilterRuntime {
     #[cfg(test)]
     pub(crate) fn take_pipeline_view_calls_for_test() -> usize {
         PIPELINE_VIEW_CALLS_FOR_TEST.with(|count| count.replace(0))
+    }
+
+    pub(super) fn source(&self) -> FilterSource {
+        self.source_relation.source()
+    }
+
+    pub(super) fn tpid(&self) -> Option<i32> {
+        self.tpid
     }
 
     pub fn pipeline_view(&self) -> PipelineFilterView {

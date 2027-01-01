@@ -277,7 +277,8 @@ pub(super) struct PreparedStreamBoundary {
 #[must_use = "この準備済み一回限り権限は型付き完了入口で消費する必要があります"]
 struct FilterQueueCleanupPlan {
     filter_id: i32,
-    snapshot: FilterRuntimeSnapshot,
+    queue_present: bool,
+    generation: u64,
     next_source_generation: Option<u64>,
     drain: FilterDrainTxn,
 }
@@ -3059,14 +3060,20 @@ impl DemuxRuntime {
         self.filter_av_backings.remove(&filter_id).is_some()
     }
 
+    pub(super) fn filter_runtime(
+        &self,
+        filter_id: i32,
+    ) -> Result<&FilterRuntime, DemuxRuntimeError> {
+        self.filters
+            .get(&filter_id)
+            .ok_or(DemuxRuntimeError::filter_missing(filter_id))
+    }
+
     pub fn filter_snapshot(
         &self,
         filter_id: i32,
     ) -> Result<FilterRuntimeSnapshot, DemuxRuntimeError> {
-        self.filters
-            .get(&filter_id)
-            .map(FilterRuntime::snapshot)
-            .ok_or(DemuxRuntimeError::filter_missing(filter_id))
+        self.filter_runtime(filter_id).map(FilterRuntime::snapshot)
     }
 
     pub fn dvr_snapshot(&self, dvr_id: i32) -> Result<DvrRuntimeSnapshot, DemuxRuntimeError> {
@@ -3610,10 +3617,10 @@ impl DemuxRuntime {
     }
 
     pub(crate) fn start_filter_runtime(&mut self, filter_id: i32) -> Result<(), DemuxRuntimeError> {
-        let snapshot = self.filter_snapshot(filter_id)?;
-        match snapshot.state {
+        let filter = self.filter_runtime(filter_id)?;
+        match filter.state() {
             FilterRuntimeState::Configured | FilterRuntimeState::Stopped => {
-                if snapshot.queue_present && !self.filter_queue_runtimes.contains_key(&filter_id) {
+                if filter.queue_present() && !self.filter_queue_runtimes.contains_key(&filter_id) {
                     return Err(DemuxRuntimeError::queue_missing(filter_id));
                 }
                 self.pipeline
@@ -3653,10 +3660,10 @@ impl DemuxRuntime {
     ) -> (FilterRuntimeOperationReport, Result<(), DemuxRuntimeError>) {
         let mut report =
             FilterRuntimeOperationReport::new(FilterRuntimeOperationKind::Stop, filter_id);
-        let snapshot = match self.filter_snapshot(filter_id) {
-            Ok(snapshot) => {
+        let state = match self.filter_runtime(filter_id) {
+            Ok(filter) => {
                 report.succeeded(FilterRuntimeOperationStep::ValidateState);
-                snapshot
+                filter.state()
             }
             Err(error) => {
                 report.failed(FilterRuntimeOperationStep::ValidateState, error.kind);
@@ -3666,7 +3673,7 @@ impl DemuxRuntime {
                 return (report, Err(error));
             }
         };
-        match snapshot.state {
+        match state {
             FilterRuntimeState::Started => {
                 if let Err(_error) = self.pipeline.stop_filter(filter_id) {
                     let error = DemuxRuntimeError::pipeline_failed();
@@ -3742,12 +3749,12 @@ impl DemuxRuntime {
         report: &mut FilterRuntimeOperationReport,
     ) -> Result<FilterQueueCleanupPlan, DemuxRuntimeError> {
         let filter_id = request.filter_id;
-        let snapshot = self
-            .filter_snapshot(filter_id)
-            .and_then(|snapshot| match snapshot.state {
+        let (queue_present, generation) = self
+            .filter_runtime(filter_id)
+            .and_then(|filter| match filter.state() {
                 FilterRuntimeState::Configured
                 | FilterRuntimeState::Started
-                | FilterRuntimeState::Stopped => Ok(snapshot),
+                | FilterRuntimeState::Stopped => Ok((filter.queue_present(), filter.generation())),
                 FilterRuntimeState::Open => Err(DemuxRuntimeError::invalid_state(filter_id)),
                 FilterRuntimeState::Closing
                 | FilterRuntimeState::CleanupFailed
@@ -3764,7 +3771,7 @@ impl DemuxRuntime {
         let next_source_generation = if self.source_filter_downstream_ids(filter_id).is_empty() {
             None
         } else {
-            match next_generation(snapshot.generation) {
+            match next_generation(generation) {
                 Ok(next) => {
                     report.succeeded(FilterRuntimeOperationStep::SourceGenerationPrepare);
                     Some(next)
@@ -3816,7 +3823,8 @@ impl DemuxRuntime {
         };
         Ok(FilterQueueCleanupPlan {
             filter_id,
-            snapshot,
+            queue_present,
+            generation,
             next_source_generation,
             drain,
         })
@@ -3830,7 +3838,7 @@ impl DemuxRuntime {
         &mut self,
         plan: &FilterQueueCleanupPlan,
     ) -> Result<bool, DemuxRuntimeError> {
-        if !plan.snapshot.queue_present {
+        if !plan.queue_present {
             return Ok(false);
         }
         self.clear_filter_queue_runtime(plan.filter_id)?;
@@ -3878,9 +3886,10 @@ impl DemuxRuntime {
     ) -> Result<CommittedFilterQueueCleanup, DemuxRuntimeError> {
         let FilterQueueCleanupPlan {
             filter_id,
-            snapshot,
+            generation,
             next_source_generation,
             drain,
+            ..
         } = plan;
         if let Err(error) = drain.commit() {
             return Err(DemuxRuntimeError::queue_runtime_error(filter_id, error)
@@ -3889,7 +3898,7 @@ impl DemuxRuntime {
         Ok(CommittedFilterQueueCleanup {
             filter_id,
             source_generation: next_source_generation
-                .map(|next_generation| (snapshot.generation, next_generation)),
+                .map(|next_generation| (generation, next_generation)),
         })
     }
 
@@ -5256,8 +5265,8 @@ impl DemuxRuntime {
         next_tpid: Option<i32>,
     ) -> Result<(), DemuxRuntimeError> {
         for sink_filter_id in self.source_filter_downstream_ids(source_filter_id) {
-            let sink = self.filter_snapshot(sink_filter_id)?;
-            if sink.tpid.is_some() && next_tpid.is_some() && sink.tpid != next_tpid {
+            let sink = self.filter_runtime(sink_filter_id)?;
+            if sink.tpid().is_some() && next_tpid.is_some() && sink.tpid() != next_tpid {
                 return Err(DemuxRuntimeError::pid_mismatch(source_filter_id));
             }
         }
@@ -5275,10 +5284,10 @@ impl DemuxRuntime {
             if current == sink_filter_id || !visited.insert(current) {
                 return true;
             }
-            let Ok(snapshot) = self.filter_snapshot(current) else {
+            let Ok(filter) = self.filter_runtime(current) else {
                 return false;
             };
-            match snapshot.source {
+            match filter.source() {
                 FilterSource::DemuxInput => return false,
                 FilterSource::SourceFilter {
                     source_filter_id, ..
@@ -5294,12 +5303,12 @@ impl DemuxRuntime {
         disconnect: bool,
         progress: &mut RawBoundaryProgress,
     ) -> Result<(), DemuxRuntimeError> {
-        let snapshot = self.filter_snapshot(sink_filter_id)?;
+        let queue_present = self.filter_runtime(sink_filter_id)?.queue_present();
         let drain = if progress.queue_processed(sink_filter_id) {
             None
         } else {
             let mut drain = self.begin_filter_output_boundary_drain(sink_filter_id)?;
-            if snapshot.queue_present {
+            if queue_present {
                 self.clear_filter_queue_runtime(sink_filter_id)?;
             }
             if let Some(drain) = drain.as_mut() {
