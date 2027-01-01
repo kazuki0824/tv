@@ -13066,17 +13066,25 @@ mod scan_contract_tests {
         frontend_id: FrontendRuntimeId,
         lnb_id: crate::registry::LnbRuntimeId,
         public_voltage: bool,
+        worker: Option<(FrontendWorkerKind, mpsc::Sender<()>, mpsc::Receiver<bool>)>,
+        worker_first: bool,
     ) {
         use maleicacid_tuner_hal2_lnb::{
             LnbFailureKind, LnbFailureRecord, LnbFailureStep, LnbRuntimeState, LnbVoltage,
         };
-        let (had_lease, count_before) = {
+        // workerが存在する場合は呼出元のbarrierで止まっている。世代と既存記録の
+        // 間にworker終端が入らない状態で、今回の解放の期待値を固定する。
+        let (operation_generation, count_before) = {
             let guard = runtime.lock().unwrap();
+            assert_eq!(
+                guard.registry().frontend_fixed_power_lnb(frontend_id),
+                Some(lnb_id)
+            );
             (
                 guard
-                    .registry()
-                    .frontend_fixed_power_lnb(frontend_id)
-                    .is_some(),
+                    .query()
+                    .frontend_runtime_generation(frontend_id)
+                    .unwrap(),
                 guard
                     .frontend_worker_cleanup_diagnostics()
                     .unwrap()
@@ -13084,11 +13092,125 @@ mod scan_contract_tests {
                     .len(),
             )
         };
-        let result = close_frontend_workers_and_live_data(
-            runtime.clone(),
-            frontend_id,
-            FrontendWorkerCancelReason::FrontendClosing,
-        );
+        let expected_release = if public_voltage {
+            Ok(())
+        } else {
+            Err(crate::boot::lnb_txn::map_lnb_failure(LnbFailureRecord {
+                lnb_id: lnb_id.0,
+                kind: LnbFailureKind::BackendApplyFailed,
+                step: LnbFailureStep::ApplyBackend,
+            }))
+        };
+        let target = FrontendWorkerCleanupTarget::frontend(frontend_id);
+        let observed_releases = |guard: &TunerServiceRuntime| {
+            guard
+                .frontend_worker_cleanup_diagnostics()
+                .unwrap()
+                .records()
+                .iter()
+                .skip(count_before)
+                .flat_map(|record| {
+                    record.report().outcomes().iter().filter_map(move |step| {
+                        if let FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
+                            target,
+                            operation_generation,
+                            result,
+                        } = step
+                        {
+                            Some((
+                                record.kind(),
+                                *target,
+                                *operation_generation,
+                                result.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut expected_releases = Vec::new();
+        let close_generation = operation_generation + 1;
+        let worker_kind = worker.as_ref().map(|(kind, _, _)| *kind);
+        let close = move |shared: SharedRuntime| {
+            close_frontend_workers_and_live_data(
+                shared,
+                frontend_id,
+                FrontendWorkerCancelReason::FrontendClosing,
+            )
+        };
+        let result = match worker {
+            Some((kind, resume, cancelled)) if worker_first => {
+                // 実worker終端を先に完了させ、同じ世代での解放だけを検査してからcloseする。
+                resume.send(()).unwrap();
+                assert!(!cancelled.recv_timeout(Duration::from_secs(2)).unwrap());
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let mut guard = runtime.lock().unwrap();
+                    if !guard
+                        .frontend_txn()
+                        .is_frontend_worker_running_for_generation(
+                            frontend_id,
+                            kind,
+                            operation_generation,
+                        )
+                    {
+                        expected_releases.push((
+                            FrontendWorkerCleanupDiagnosticKind::DeferredFixedPowerRelease,
+                            target,
+                            operation_generation,
+                            expected_release.clone(),
+                        ));
+                        assert_eq!(observed_releases(&guard), expected_releases);
+                        assert_eq!(
+                            guard
+                                .query()
+                                .frontend_runtime_generation(frontend_id)
+                                .unwrap(),
+                            operation_generation
+                        );
+                        assert_eq!(
+                            guard.registry().frontend_fixed_power_lnb(frontend_id),
+                            (!public_voltage).then_some(lnb_id)
+                        );
+                        break;
+                    }
+                    drop(guard);
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                close(runtime.clone())
+            }
+            Some((_, resume, cancelled)) => {
+                // closeの世代fenceと停止要求を同じ状態ロックで確認してからworkerを進める。
+                let shared = runtime.clone();
+                let close_thread = std::thread::spawn(move || close(shared));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let guard = runtime.lock().unwrap();
+                    if guard
+                        .query()
+                        .frontend_runtime_generation(frontend_id)
+                        .unwrap()
+                        == close_generation
+                    {
+                        assert!(observed_releases(&guard).is_empty());
+                        break;
+                    }
+                    drop(guard);
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                resume.send(()).unwrap();
+                assert!(cancelled.recv_timeout(Duration::from_secs(2)).unwrap());
+                close_thread.join().unwrap()
+            }
+            None => {
+                assert!(!worker_first);
+                close(runtime.clone())
+            }
+        };
         let mut guard = runtime.lock().unwrap();
         assert!(!guard
             .frontend_txn()
@@ -13099,43 +13221,40 @@ mod scan_contract_tests {
             close.kind(),
             FrontendWorkerCleanupDiagnosticKind::FrontendClose
         );
-        assert_eq!(close.frontend_id(), frontend_id.0);
+        assert_eq!(close.target(), target);
         assert_eq!(close.public_error(), result.as_ref().err());
+        assert_eq!(
+            guard
+                .query()
+                .frontend_runtime_generation(frontend_id)
+                .unwrap(),
+            close_generation
+        );
+        let close_releases = !worker_first || !public_voltage;
+        if close_releases {
+            expected_releases.push((
+                FrontendWorkerCleanupDiagnosticKind::FrontendClose,
+                target,
+                close_generation,
+                expected_release,
+            ));
+        }
+        assert_eq!(observed_releases(&guard), expected_releases);
         let steps = close.report().outcomes();
-        let release_steps = record
-            .records()
-            .iter()
-            .skip(count_before)
-            .flat_map(|entry| entry.report().outcomes())
-            .filter_map(|step| match step {
-                FrontendWorkerCleanupStepOutcome::ReleaseFixedPower {
-                    operation_generation,
-                    result,
-                    ..
-                } => Some((*operation_generation, result)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            release_steps.len(),
-            usize::from(had_lease),
-            "{release_steps:?}"
-        );
-        assert_eq!(
-            steps.len(),
-            4 + usize::from(matches!(
-                steps.last(),
-                Some(FrontendWorkerCleanupStepOutcome::ReleaseFixedPower { .. })
-            )),
-            "{steps:?}"
-        );
-        // worker完了順によって停止記録は前後するが、両workerと共通後始末は成功必須。
+        assert_eq!(steps.len(), 4 + usize::from(close_releases), "{steps:?}");
+        // worker回収と明示closeは異なる世代・工程として別々に確認する。
         for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
-            assert!(steps.iter().any(|step| matches!(
+            let expected_generation = if worker_kind == Some(kind) {
+                FrontendWorkerCleanupWorkerGeneration::Known(operation_generation)
+            } else {
+                FrontendWorkerCleanupWorkerGeneration::NotAvailable
+            };
+            assert_eq!(steps.iter().filter(|step| matches!(
                 step,
-                FrontendWorkerCleanupStepOutcome::StopWorker { worker_kind, result: Ok(()), .. }
-                    if *worker_kind == kind
-            )));
+                FrontendWorkerCleanupStepOutcome::StopWorker {
+                    worker_kind, worker_generation, result: Ok(()), target: step_target
+                } if *worker_kind == kind && *worker_generation == expected_generation && *step_target == target
+            )).count(), 1, "{steps:?}");
         }
         assert!(steps.iter().any(|step| matches!(
             step,
@@ -13145,16 +13264,6 @@ mod scan_contract_tests {
             step,
             FrontendWorkerCleanupStepOutcome::CloseLiveDataAndUnbind { result: Ok(()), .. }
         )));
-        if let Some((generation, release)) = release_steps.first() {
-            assert_eq!(
-                *generation,
-                guard
-                    .query()
-                    .frontend_runtime_generation(frontend_id)
-                    .unwrap()
-            );
-            assert_eq!(*release, &result);
-        }
         assert_eq!(close.report().first_error(), result.clone().err());
         let lnb = guard.registry().lnb_runtime(lnb_id).unwrap();
         if public_voltage {
@@ -13200,7 +13309,14 @@ mod scan_contract_tests {
         use maleicacid_tuner_hal2_lnb::LnbVoltage;
 
         for (shared, public_voltage) in [(true, false), (false, false), (false, true)] {
-            for kind in [FrontendWorkerKind::Scan, FrontendWorkerKind::Tune] {
+            for (kind, worker_first) in [
+                (FrontendWorkerKind::Scan, false),
+                (FrontendWorkerKind::Scan, true),
+                (FrontendWorkerKind::Tune, false),
+            ] {
+                if shared && worker_first {
+                    continue;
+                }
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
                 let mut service = power_profile_pair_runtime_on_device(
@@ -13218,7 +13334,8 @@ mod scan_contract_tests {
                 let peer = crate::tests::open_lnb(&mut service, 10002);
                 let request = fixed_power_isdbs_request(Some(0x4010));
                 let (release_tx, release_rx) = mpsc::channel();
-                let (old_generation, release) = if kind == FrontendWorkerKind::Tune {
+                let (cancelled_tx, cancelled_rx) = mpsc::channel();
+                let old_generation = if kind == FrontendWorkerKind::Tune {
                     let generation = crate::tests::commit_tune_for_test(
                         &mut service,
                         frontend_id.0,
@@ -13238,8 +13355,9 @@ mod scan_contract_tests {
                         frontend_id.0,
                         kind,
                         generation,
-                        move |_| {
-                            release_rx.recv().unwrap();
+                        move |ctx| {
+                            release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            cancelled_tx.send(ctx.cancel_pending()).unwrap();
                             Ok(())
                         },
                     )
@@ -13251,9 +13369,14 @@ mod scan_contract_tests {
                             .unwrap(),
                         Some(generation)
                     );
-                    (generation, Some(release_tx))
+                    generation
                 } else {
-                    (0, None)
+                    if !shared {
+                        START_WORKER_TEST_BARRIER.with(|barrier| {
+                            *barrier.borrow_mut() = Some((release_rx, cancelled_tx));
+                        });
+                    }
+                    0
                 };
                 let runtime = Arc::new(Mutex::new(service));
                 let failure_runtime = runtime.clone();
@@ -13324,11 +13447,20 @@ mod scan_contract_tests {
                         assert!(notify_rx.try_recv().is_err());
                     }
                 }
-                if let Some(release) = release {
-                    release.send(()).unwrap();
-                }
                 // 未確認の実波結果ではなく、開始受付結果・世代・通知を検証した。
-                assert_fixed_power_fixture_close(runtime, frontend_id, lnb_id, public_voltage);
+                let worker = (kind == FrontendWorkerKind::Tune || !shared).then_some((
+                    kind,
+                    release_tx,
+                    cancelled_rx,
+                ));
+                assert_fixed_power_fixture_close(
+                    runtime,
+                    frontend_id,
+                    lnb_id,
+                    public_voltage,
+                    worker,
+                    worker_first,
+                );
             }
         }
     }
@@ -13341,7 +13473,15 @@ mod scan_contract_tests {
         use maleicacid_tuner_hal2_lnb::LnbVoltage;
 
         for (shared, public_voltage) in [(true, false), (false, false), (false, true)] {
-            for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for (kind, worker_first) in [
+                (FrontendWorkerKind::Tune, false),
+                (FrontendWorkerKind::Scan, false),
+                (FrontendWorkerKind::Tune, true),
+                (FrontendWorkerKind::Scan, true),
+            ] {
+                if shared && worker_first {
+                    continue;
+                }
                 let frontend_id = FrontendRuntimeId(1);
                 let lnb_id = LnbRuntimeId(10001);
                 let mut service = power_profile_pair_runtime_on_device(
@@ -13481,13 +13621,15 @@ mod scan_contract_tests {
                     );
                 }
                 drop(guard);
-                if !shared {
-                    worker_resume_tx.send(()).unwrap();
-                    assert!(!worker_cancelled_rx
-                        .recv_timeout(Duration::from_secs(2))
-                        .unwrap());
-                }
-                assert_fixed_power_fixture_close(runtime, frontend_id, lnb_id, public_voltage);
+                let worker = (!shared).then_some((kind, worker_resume_tx, worker_cancelled_rx));
+                assert_fixed_power_fixture_close(
+                    runtime,
+                    frontend_id,
+                    lnb_id,
+                    public_voltage,
+                    worker,
+                    worker_first,
+                );
             }
         }
     }
