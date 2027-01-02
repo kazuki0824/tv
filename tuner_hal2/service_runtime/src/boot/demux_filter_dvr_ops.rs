@@ -1241,7 +1241,11 @@ mod demux_frontend_source_diagnostic_tests {
                         )
                     }
                 };
-                let filter = runtime.allocate_filter_runtime(demux_id.0).unwrap().id.0;
+                let filter = runtime
+                    .transact_allocate_filter_runtime(demux_id.0)
+                    .unwrap()
+                    .id
+                    .0;
                 runtime
                     .register_demux_filter_runtime(
                         demux_id.0,
@@ -1254,7 +1258,7 @@ mod demux_frontend_source_diagnostic_tests {
                     )
                     .unwrap();
                 runtime
-                    .configure_filter_runtime_request(
+                    .transact_configure_filter_runtime_request(
                         filter,
                         FilterConfig {
                             open_type: FilterOpenType::TsAudio,
@@ -1266,7 +1270,7 @@ mod demux_frontend_source_diagnostic_tests {
                         },
                     )
                     .unwrap();
-                runtime.start_filter_runtime(filter).unwrap();
+                runtime.transact_start_filter_runtime(filter).unwrap();
                 let object = AidlObjectId(2201);
                 let object_generation = AidlObjectGeneration(10);
                 runtime

@@ -2396,7 +2396,11 @@ mod raw_filter_event_projection_tests {
                         },
                     );
                     let mut register = |kind| {
-                        let id = runtime.allocate_dvr_runtime(demux_id).unwrap().id.0;
+                        let id = runtime
+                            .transact_allocate_dvr_runtime(demux_id)
+                            .unwrap()
+                            .id
+                            .0;
                         runtime
                             .register_demux_dvr_runtime(
                                 demux_id,
@@ -2422,7 +2426,7 @@ mod raw_filter_event_projection_tests {
                     };
                     if reconfigure {
                         runtime
-                            .configure_dvr_runtime_request(target, request)
+                            .transact_configure_dvr_runtime_request(target, request)
                             .unwrap();
                         runtime.transact_start_dvr_runtime(target).unwrap();
                         runtime.transact_stop_dvr_runtime(target).unwrap();
@@ -2439,7 +2443,7 @@ mod raw_filter_event_projection_tests {
                         Fault::Peer => demux.poison_dvr_epoch_for_test(peer),
                         Fault::Target => demux.poison_dvr_epoch_for_test(target),
                     }
-                    let result = runtime.configure_dvr_runtime_request(target, request);
+                    let result = runtime.transact_configure_dvr_runtime_request(target, request);
                     let demux = runtime
                         .registry()
                         .demux_runtime(DemuxRuntimeId(demux_id))
@@ -2636,7 +2640,11 @@ mod raw_filter_event_projection_tests {
         let mut top = filter_id;
         let mut leaf_source = None;
         for _ in 0..depth {
-            let source_id = runtime.allocate_filter_runtime(demux_id).unwrap().id.0;
+            let source_id = runtime
+                .transact_allocate_filter_runtime(demux_id)
+                .unwrap()
+                .id
+                .0;
             runtime
                 .register_demux_filter_runtime(
                     demux_id,
@@ -2649,7 +2657,7 @@ mod raw_filter_event_projection_tests {
                 )
                 .unwrap();
             runtime
-                .configure_filter_runtime_request(
+                .transact_configure_filter_runtime_request(
                     source_id,
                     FilterConfig {
                         open_type: FilterOpenType::TsRaw,
@@ -2660,10 +2668,10 @@ mod raw_filter_event_projection_tests {
                 .unwrap();
             runtime.transact_stop_filter_runtime(top).unwrap();
             runtime
-                .set_filter_data_source_non_null(demux_id, top, source_id)
+                .transact_set_filter_data_source_non_null(demux_id, top, source_id)
                 .unwrap();
-            runtime.start_filter_runtime(source_id).unwrap();
-            runtime.start_filter_runtime(top).unwrap();
+            runtime.transact_start_filter_runtime(source_id).unwrap();
+            runtime.transact_start_filter_runtime(top).unwrap();
             if leaf_source.is_none() {
                 leaf_source = Some(source_id);
             }
@@ -2718,7 +2726,7 @@ mod raw_filter_event_projection_tests {
                         attach_test_raw_chain(&mut runtime, demux_id, filter_id, pid, depth);
                     runtime.transact_stop_filter_runtime(filter_id).unwrap();
                     runtime
-                        .configure_filter_runtime_request(filter_id, config.clone())
+                        .transact_configure_filter_runtime_request(filter_id, config.clone())
                         .unwrap();
                     let shared = Arc::new(Mutex::new(runtime));
                     let mut runtime = shared.lock().unwrap();
@@ -2748,7 +2756,7 @@ mod raw_filter_event_projection_tests {
                         p
                     };
                     if already_notified {
-                        runtime.start_filter_runtime(filter_id).unwrap();
+                        runtime.transact_start_filter_runtime(filter_id).unwrap();
                         let (_, snapshots) = push_and_project(&mut runtime, demux_id, &packet(0));
                         let start = snapshots
                             .iter()
@@ -2768,18 +2776,18 @@ mod raw_filter_event_projection_tests {
                             .execute()
                             .unwrap(),
                         Boundary::SourceRemove => {
-                            runtime.unregister_filter_runtime(top).unwrap();
+                            runtime.transact_unregister_filter_runtime(top).unwrap();
                         }
                         Boundary::SourceStopStart => {
                             if depth > 0 {
                                 runtime.transact_stop_filter_runtime(top).unwrap();
-                                runtime.start_filter_runtime(top).unwrap();
+                                runtime.transact_start_filter_runtime(top).unwrap();
                             }
                         }
                         Boundary::SourceConfigure => {
                             runtime.transact_stop_filter_runtime(top).unwrap();
                             runtime
-                                .configure_filter_runtime_request(
+                                .transact_configure_filter_runtime_request(
                                     top,
                                     FilterConfig {
                                         open_type: FilterOpenType::TsRaw,
@@ -2788,7 +2796,7 @@ mod raw_filter_event_projection_tests {
                                     },
                                 )
                                 .unwrap();
-                            runtime.start_filter_runtime(top).unwrap();
+                            runtime.transact_start_filter_runtime(top).unwrap();
                         }
                         Boundary::StreamBoundary => {
                             use maleicacid_tuner_hal2_demux::{
@@ -2808,12 +2816,12 @@ mod raw_filter_event_projection_tests {
                         }
                         Boundary::Disconnect => {
                             runtime
-                                .disconnect_filter_data_source(demux_id, filter_id)
+                                .transact_disconnect_filter_data_source(demux_id, filter_id)
                                 .unwrap();
                         }
                     }
                     assert_eq!(pending(&runtime), (!already_notified).then_some(1));
-                    runtime.start_filter_runtime(filter_id).unwrap();
+                    runtime.transact_start_filter_runtime(filter_id).unwrap();
                     let (_, snapshots) = push_and_project(&mut runtime, demux_id, &packet(1));
                     if !already_notified {
                         let start = snapshots
@@ -2852,7 +2860,11 @@ mod raw_filter_event_projection_tests {
     ) -> i32 {
         let generation = AidlObjectGeneration(1);
         let demux_object_id = AidlObjectId(10_000 + i64::from(demux_id));
-        let second = runtime.allocate_filter_runtime(demux_id).unwrap().id.0;
+        let second = runtime
+            .transact_allocate_filter_runtime(demux_id)
+            .unwrap()
+            .id
+            .0;
         runtime
             .register_demux_filter_runtime(
                 demux_id,
@@ -2865,14 +2877,14 @@ mod raw_filter_event_projection_tests {
             )
             .unwrap();
         runtime
-            .configure_filter_runtime_request(second, config.clone())
+            .transact_configure_filter_runtime_request(second, config.clone())
             .unwrap();
         if let Some(source) = source {
             runtime
-                .set_filter_data_source_non_null(demux_id, second, source)
+                .transact_set_filter_data_source_non_null(demux_id, second, source)
                 .unwrap();
         }
-        runtime.start_filter_runtime(second).unwrap();
+        runtime.transact_start_filter_runtime(second).unwrap();
         runtime
             .object_table
             .insert(RuntimeObjectEntry {
@@ -2909,7 +2921,11 @@ mod raw_filter_event_projection_tests {
         use maleicacid_tuner_hal2_domain_request::{DvrDataFormat, OpenDvrRequest};
         let generation = AidlObjectGeneration(1);
         let demux_object_id = AidlObjectId(10_000 + i64::from(demux_id));
-        let dvr_id = runtime.allocate_dvr_runtime(demux_id).unwrap().id.0;
+        let dvr_id = runtime
+            .transact_allocate_dvr_runtime(demux_id)
+            .unwrap()
+            .id
+            .0;
         runtime
             .register_demux_dvr_runtime(
                 demux_id,
@@ -2922,7 +2938,7 @@ mod raw_filter_event_projection_tests {
             )
             .unwrap();
         runtime
-            .configure_dvr_runtime_request(
+            .transact_configure_dvr_runtime_request(
                 dvr_id,
                 DvrConfigureRequest {
                     kind: DvrConfigureKind::Playback,
@@ -3010,9 +3026,9 @@ mod raw_filter_event_projection_tests {
     ) {
         runtime.transact_stop_filter_runtime(id).unwrap();
         runtime
-            .configure_filter_runtime_request(id, config.clone())
+            .transact_configure_filter_runtime_request(id, config.clone())
             .unwrap();
-        runtime.start_filter_runtime(id).unwrap();
+        runtime.transact_start_filter_runtime(id).unwrap();
     }
 
     #[cfg(feature = "test-playback-fmq")]
@@ -3095,12 +3111,15 @@ mod raw_filter_event_projection_tests {
                                 }
                                 service.transact_stop_filter_runtime(filter_id).unwrap();
                                 service
-                                    .configure_filter_runtime_request(filter_id, config.clone())
+                                    .transact_configure_filter_runtime_request(
+                                        filter_id,
+                                        config.clone(),
+                                    )
                                     .unwrap();
                                 for snapshot in media {
                                     service.defer_filter_callback_snapshot(snapshot).unwrap();
                                 }
-                                service.start_filter_runtime(filter_id).unwrap();
+                                service.transact_start_filter_runtime(filter_id).unwrap();
                                 let close_plan = (fault == 3).then(|| {
                                     close_object_use_case(
                                         &mut service,
@@ -3328,7 +3347,11 @@ mod raw_filter_event_projection_tests {
                     let source = if disconnect {
                         top
                     } else {
-                        let source = service.allocate_filter_runtime(demux_id).unwrap().id.0;
+                        let source = service
+                            .transact_allocate_filter_runtime(demux_id)
+                            .unwrap()
+                            .id
+                            .0;
                         service
                             .register_demux_filter_runtime(
                                 demux_id,
@@ -3341,7 +3364,7 @@ mod raw_filter_event_projection_tests {
                             )
                             .unwrap();
                         service
-                            .configure_filter_runtime_request(
+                            .transact_configure_filter_runtime_request(
                                 source,
                                 FilterConfig {
                                     open_type: FilterOpenType::TsRaw,
@@ -3707,7 +3730,7 @@ mod raw_filter_event_projection_tests {
                     )
                 };
                 let target = if record {
-                    let dvr = runtime.allocate_dvr_runtime(demux_id).unwrap().id;
+                    let dvr = runtime.transact_allocate_dvr_runtime(demux_id).unwrap().id;
                     runtime
                         .register_demux_dvr_runtime(
                             demux_id,
@@ -3720,7 +3743,7 @@ mod raw_filter_event_projection_tests {
                         )
                         .unwrap();
                     runtime
-                        .configure_dvr_runtime_request(
+                        .transact_configure_dvr_runtime_request(
                             dvr.0,
                             DvrConfigureRequest {
                                 kind: DvrConfigureKind::Record,
@@ -3818,10 +3841,10 @@ mod raw_filter_event_projection_tests {
             );
             let result = match target {
                 DemuxUnregisterTarget::Filter(id) => runtime
-                    .unregister_filter_runtime(id.0)
+                    .transact_unregister_filter_runtime(id.0)
                     .map(|removed| removed.is_some()),
                 DemuxUnregisterTarget::Dvr(id) => runtime
-                    .unregister_dvr_runtime(id.0)
+                    .transact_unregister_dvr_runtime(id.0)
                     .map(|removed| removed.is_some()),
             };
             let records = runtime.demux_transaction_diagnostics();
@@ -3964,7 +3987,7 @@ mod raw_filter_event_projection_tests {
                         .unwrap()
                         .poison_filter_producer_gate_for_test(id);
                 }
-                let result = service.unregister_filter_runtime(id);
+                let result = service.transact_unregister_filter_runtime(id);
                 let diagnostics = service.demux_transaction_diagnostics();
                 let demux = service
                     .registry
@@ -4179,7 +4202,8 @@ mod raw_filter_event_projection_tests {
                 2 => demux.poison_filter_producer_gate_for_test(filter_id),
                 _ => {}
             }
-            let result = service.configure_filter_runtime_request(filter_id, config.clone());
+            let result =
+                service.transact_configure_filter_runtime_request(filter_id, config.clone());
             let diagnostic = service.demux_transaction_diagnostics();
             let demux = service
                 .registry
@@ -4304,7 +4328,7 @@ mod raw_filter_event_projection_tests {
             FilterRuntimeRegistrationRequest,
         };
         // 独立gateに同じfilter IDを持たせる不変条件違反を注入する。
-        let id = service.allocate_demux_runtime().unwrap().id.0;
+        let id = service.transact_allocate_demux_runtime().unwrap().id.0;
         let wrong = service
             .registry
             .demux_runtime_mut(DemuxRuntimeId(id))
@@ -5103,12 +5127,15 @@ mod raw_filter_event_projection_tests {
                                 if stage == Stage::Reprojected {
                                     service.transact_stop_filter_runtime(filter_id).unwrap();
                                     service
-                                        .configure_filter_runtime_request(filter_id, config.clone())
+                                        .transact_configure_filter_runtime_request(
+                                            filter_id,
+                                            config.clone(),
+                                        )
                                         .unwrap();
                                     for snapshot in events.drain(..) {
                                         service.defer_filter_callback_snapshot(snapshot).unwrap();
                                     }
-                                    service.start_filter_runtime(filter_id).unwrap();
+                                    service.transact_start_filter_runtime(filter_id).unwrap();
                                     events = service
                                         .poll_filter_delay_delivery()
                                         .unwrap()
@@ -5452,12 +5479,12 @@ mod raw_filter_event_projection_tests {
                         let mut service = runtime.lock().unwrap();
                         service.transact_stop_filter_runtime(filter_id).unwrap();
                         service
-                            .configure_filter_runtime_request(filter_id, config)
+                            .transact_configure_filter_runtime_request(filter_id, config)
                             .unwrap();
                         for snapshot in media.drain(..) {
                             service.defer_filter_callback_snapshot(snapshot).unwrap();
                         }
-                        service.start_filter_runtime(filter_id).unwrap();
+                        service.transact_start_filter_runtime(filter_id).unwrap();
                         let before_close = if extraction == 2 {
                             service.poll_filter_delay_delivery().unwrap().snapshots
                         } else {
@@ -6413,7 +6440,7 @@ mod raw_filter_event_projection_tests {
                             let mut service = runtime.lock().unwrap();
                             service.transact_stop_filter_runtime(filter_id).unwrap();
                             service
-                                .configure_filter_runtime_request(
+                                .transact_configure_filter_runtime_request(
                                     filter_id,
                                     FilterConfig {
                                         tpid: 0x101,
@@ -6424,7 +6451,7 @@ mod raw_filter_event_projection_tests {
                             for event in media.drain(..) {
                                 service.defer_filter_callback_snapshot(event).unwrap();
                             }
-                            service.start_filter_runtime(filter_id).unwrap();
+                            service.transact_start_filter_runtime(filter_id).unwrap();
                         }
                         Mode::Deferred => {
                             // 正常な保留移管・再投影でも同じ回収権限を使用する。
@@ -6432,12 +6459,15 @@ mod raw_filter_event_projection_tests {
                                 let mut service = runtime.lock().unwrap();
                                 service.transact_stop_filter_runtime(filter_id).unwrap();
                                 service
-                                    .configure_filter_runtime_request(filter_id, config.clone())
+                                    .transact_configure_filter_runtime_request(
+                                        filter_id,
+                                        config.clone(),
+                                    )
                                     .unwrap();
                                 for event in media.drain(..) {
                                     service.defer_filter_callback_snapshot(event).unwrap();
                                 }
-                                service.start_filter_runtime(filter_id).unwrap();
+                                service.transact_start_filter_runtime(filter_id).unwrap();
                             }
                             let FilterCallbackBatch {
                                 snapshots: ready,
@@ -6611,7 +6641,7 @@ mod raw_filter_event_projection_tests {
                         );
                         restart_callback_test_filter(&mut runtime, filter_id, &config);
                         runtime
-                            .set_filter_delay_hint_request(
+                            .transact_set_filter_delay_hint_request(
                                 filter_id,
                                 FilterDelayHintRequest {
                                     kind: FilterDelayHintKind::DataSizeDelayBytes,
@@ -6643,7 +6673,7 @@ mod raw_filter_event_projection_tests {
                         let delayed = {
                             let mut guard = runtime.lock().unwrap();
                             guard
-                                .set_filter_delay_hint_request(
+                                .transact_set_filter_delay_hint_request(
                                     filter_id,
                                     FilterDelayHintRequest {
                                         kind: FilterDelayHintKind::DataSizeDelayBytes,
@@ -6960,7 +6990,7 @@ mod raw_filter_event_projection_tests {
     ) {
         runtime.transact_stop_filter_runtime(filter_id).unwrap();
         runtime
-            .configure_filter_runtime_request(filter_id, config)
+            .transact_configure_filter_runtime_request(filter_id, config)
             .unwrap();
         let mut deferred = 0;
         for snapshot in snapshots.into_iter().filter(|s| {
@@ -6978,7 +7008,7 @@ mod raw_filter_event_projection_tests {
             deferred += 1;
         }
         assert_eq!(deferred, 1);
-        runtime.start_filter_runtime(filter_id).unwrap();
+        runtime.transact_start_filter_runtime(filter_id).unwrap();
     }
 
     #[cfg(feature = "test-playback-fmq")]
@@ -6991,7 +7021,7 @@ mod raw_filter_event_projection_tests {
                 configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
             attach_test_raw_chain(&mut service, demux_id, filter_id, config.tpid, depth);
             service
-                .set_filter_delay_hint_request(
+                .transact_set_filter_delay_hint_request(
                     filter_id,
                     FilterDelayHintRequest {
                         kind: FilterDelayHintKind::DataSizeDelayBytes,
@@ -7015,7 +7045,7 @@ mod raw_filter_event_projection_tests {
             let ready = {
                 let mut guard = runtime.lock().unwrap();
                 guard
-                    .set_filter_delay_hint_request(
+                    .transact_set_filter_delay_hint_request(
                         filter_id,
                         FilterDelayHintRequest {
                             kind: FilterDelayHintKind::DataSizeDelayBytes,
@@ -7094,7 +7124,7 @@ mod raw_filter_event_projection_tests {
             };
             let set_delay = move |runtime: &mut TunerServiceRuntime, filter_id, value| {
                 runtime
-                    .set_filter_delay_hint_request(
+                    .transact_set_filter_delay_hint_request(
                         filter_id,
                         FilterDelayHintRequest { kind, value },
                     )
@@ -7454,7 +7484,7 @@ mod raw_filter_event_projection_tests {
                             };
                             let delay = |service: &mut TunerServiceRuntime, filter_id, value| {
                                 service
-                                    .set_filter_delay_hint_request(
+                                    .transact_set_filter_delay_hint_request(
                                         filter_id,
                                         FilterDelayHintRequest {
                                             kind: FilterDelayHintKind::TimeDelayMs,
@@ -8422,7 +8452,7 @@ mod raw_filter_event_projection_tests {
                         if mode == 2 {
                             let mut service = runtime.lock().unwrap();
                             service.transact_stop_filter_runtime(filter_id).unwrap();
-                            service.start_filter_runtime(filter_id).unwrap();
+                            service.transact_start_filter_runtime(filter_id).unwrap();
                         } else {
                             restart_callback_test_filter(
                                 &mut runtime.lock().unwrap(),
@@ -8543,12 +8573,18 @@ mod raw_filter_event_projection_tests {
                             let mut service = runtime.lock().unwrap();
                             service.transact_stop_filter_runtime(filter_id).unwrap();
                             service
-                                .configure_filter_runtime_request(filter_id, config.clone())
+                                .transact_configure_filter_runtime_request(
+                                    filter_id,
+                                    config.clone(),
+                                )
                                 .unwrap();
                             if consecutive {
                                 // ID1の配送は許可済みだが未呼び出し。同一設定の再設定が連続2回成功するとID3だけが予約される。
                                 service
-                                    .configure_filter_runtime_request(filter_id, config.clone())
+                                    .transact_configure_filter_runtime_request(
+                                        filter_id,
+                                        config.clone(),
+                                    )
                                     .unwrap();
                             }
                         }
@@ -8601,7 +8637,7 @@ mod raw_filter_event_projection_tests {
                         runtime
                             .lock()
                             .unwrap()
-                            .start_filter_runtime(filter_id)
+                            .transact_start_filter_runtime(filter_id)
                             .unwrap();
                         let mut lengths = Vec::new();
                         if acquired {
@@ -8805,8 +8841,14 @@ mod raw_filter_event_projection_tests {
                 configured_raw_filter(config.open_type, config.tpid, config.kind.clone());
             let (dvr_id, object_id) = open_callback_test_playback(&mut service, demux_id);
             service.transact_stop_filter_runtime(filter_id).unwrap();
-            let descrambler_id = service.allocate_descrambler_runtime().unwrap().id.0;
+            let descrambler_id = service
+                .descrambler_mutation_context()
+                .allocate_descrambler_runtime()
+                .unwrap()
+                .id
+                .0;
             service
+                .descrambler_mutation_context()
                 .set_descrambler_demux_source(descrambler_id, demux_id)
                 .unwrap();
             service
@@ -8827,9 +8869,9 @@ mod raw_filter_event_projection_tests {
                 reconfigured.tpid = 0x101;
             }
             service
-                .configure_filter_runtime_request(filter_id, reconfigured)
+                .transact_configure_filter_runtime_request(filter_id, reconfigured)
                 .unwrap();
-            service.start_filter_runtime(filter_id).unwrap();
+            service.transact_start_filter_runtime(filter_id).unwrap();
             let mut packet =
                 packet_with_payload(0x100, true, &[0, 0, 1, 0xe0, 0, 6, 0x80, 0, 0, 1, 2, 3]);
             packet[3] |= 0x80;
@@ -8915,7 +8957,7 @@ mod raw_filter_event_projection_tests {
                 let mut service = runtime.lock().unwrap();
                 service.transact_stop_filter_runtime(filter_id).unwrap();
                 service
-                    .configure_filter_runtime_request(filter_id, config.clone())
+                    .transact_configure_filter_runtime_request(filter_id, config.clone())
                     .unwrap();
                 for snapshot in snapshots {
                     assert!(matches!(
@@ -8929,7 +8971,7 @@ mod raw_filter_event_projection_tests {
                     .unwrap()
                     .snapshots
                     .is_empty());
-                service.start_filter_runtime(filter_id).unwrap();
+                service.transact_start_filter_runtime(filter_id).unwrap();
             }
             let FilterCallbackBatch {
                 snapshots: reprojected,
@@ -9141,7 +9183,7 @@ mod raw_filter_event_projection_tests {
                         if mode == 1 {
                             let mut service = runtime.lock().unwrap();
                             service.transact_stop_filter_runtime(filter_id).unwrap();
-                            service.start_filter_runtime(filter_id).unwrap();
+                            service.transact_start_filter_runtime(filter_id).unwrap();
                         } else {
                             restart_callback_test_filter(
                                 &mut runtime.lock().unwrap(),
@@ -9297,17 +9339,17 @@ mod raw_filter_event_projection_tests {
             let mut service = runtime.lock().unwrap();
             service.transact_stop_filter_runtime(filter_id).unwrap();
             service
-                .configure_filter_runtime_request(filter_id, config.clone())
+                .transact_configure_filter_runtime_request(filter_id, config.clone())
                 .unwrap();
             assert!(service
-                .configure_filter_runtime_request(filter_id, invalid.clone())
+                .transact_configure_filter_runtime_request(filter_id, invalid.clone())
                 .is_err());
             // 失敗した再設定は元の予約を保持する。configureの予約はstartまでは配送しない。
             assert!(matches!(
                 service.plan_filter_callback_dispatch(old_data).unwrap(),
                 FilterCallbackDispatchPlan::Deferred
             ));
-            service.start_filter_runtime(filter_id).unwrap();
+            service.transact_start_filter_runtime(filter_id).unwrap();
         }
         let started = callback_test_input(&runtime, demux_id, None, 1);
         let explicit_start = start_id_snapshot(&started, filter_id, 1);
@@ -9319,7 +9361,7 @@ mod raw_filter_event_projection_tests {
             let mut service = runtime.lock().unwrap();
             service.transact_stop_filter_runtime(filter_id).unwrap();
             assert!(service
-                .configure_filter_runtime_request(filter_id, invalid)
+                .transact_configure_filter_runtime_request(filter_id, invalid)
                 .is_err());
             // 一度startした後のstopでは、未通知IDが保留データより後にならない。
             let FilterCallbackDispatchPlan::StartId(start) =
@@ -9406,7 +9448,7 @@ mod raw_filter_event_projection_tests {
                     for &id in &filters {
                         runtime.transact_stop_filter_runtime(id).unwrap();
                         runtime
-                            .configure_filter_runtime_request(id, config.clone())
+                            .transact_configure_filter_runtime_request(id, config.clone())
                             .unwrap();
                     }
                     if depth == 0 {
@@ -9421,7 +9463,7 @@ mod raw_filter_event_projection_tests {
                             .unwrap();
                     }
                     for &id in &filters {
-                        runtime.start_filter_runtime(id).unwrap();
+                        runtime.transact_start_filter_runtime(id).unwrap();
                     }
                     let (dvr_id, dvr_object_id) =
                         open_callback_test_playback(&mut runtime, demux_id);
@@ -9758,7 +9800,11 @@ mod raw_filter_event_projection_tests {
                 sc_index_mask: 1 << 3,
             }),
         );
-        let dvr = runtime.allocate_dvr_runtime(demux_id).unwrap().id.0;
+        let dvr = runtime
+            .transact_allocate_dvr_runtime(demux_id)
+            .unwrap()
+            .id
+            .0;
         runtime
             .register_demux_dvr_runtime(
                 demux_id,
@@ -9771,7 +9817,7 @@ mod raw_filter_event_projection_tests {
             )
             .unwrap();
         runtime
-            .configure_dvr_runtime_request(
+            .transact_configure_dvr_runtime_request(
                 dvr,
                 DvrConfigureRequest {
                     kind: DvrConfigureKind::Record,
@@ -12253,7 +12299,7 @@ impl TunerServiceRuntime {
                 }),
             ),
         ] {
-            self.configure_filter_runtime_request(
+            self.transact_configure_filter_runtime_request(
                 config.0,
                 FilterConfig {
                     open_type: config.1,

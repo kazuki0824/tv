@@ -419,8 +419,12 @@ mod tests {
             let faults = [0, 1];
             for fault in faults {
                 let mut runtime = TunerServiceRuntime::new();
-                let demux_id = runtime.allocate_demux_runtime().unwrap().id;
-                let dvr_id = runtime.allocate_dvr_runtime(demux_id.0).unwrap().id.0;
+                let demux_id = runtime.transact_allocate_demux_runtime().unwrap().id;
+                let dvr_id = runtime
+                    .transact_allocate_dvr_runtime(demux_id.0)
+                    .unwrap()
+                    .id
+                    .0;
                 runtime
                     .register_demux_dvr_runtime(
                         demux_id.0,
@@ -434,7 +438,7 @@ mod tests {
                     .unwrap();
                 if fault != 0 {
                     runtime
-                        .configure_dvr_runtime_request(
+                        .transact_configure_dvr_runtime_request(
                             dvr_id,
                             DvrConfigureRequest {
                                 kind: configure_kind,
