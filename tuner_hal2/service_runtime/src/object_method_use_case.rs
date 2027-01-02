@@ -837,7 +837,7 @@ mod execution_token_tests {
     fn invoke_descrambler_pid(
         shared: &SharedObjectMethodRuntime,
         (descrambler, generation): (AidlObjectId, AidlObjectGeneration),
-        (filter, source_generation): (AidlObjectId, AidlObjectGeneration),
+        source_filter: Option<(AidlObjectId, AidlObjectGeneration)>,
         pid: u16,
         add: bool,
     ) -> Result<(), ObjectMethodUseCaseBuildError<HalError>> {
@@ -859,24 +859,37 @@ mod execution_token_tests {
             },
             |runtime, token, ()| {
                 invoked = true;
-                if add {
-                    runtime.add_descrambler_pid_for_object(
+                match (add, source_filter) {
+                    (true, Some((filter, source_generation))) => runtime
+                        .add_descrambler_pid_for_object(
+                            descrambler,
+                            generation,
+                            pid,
+                            filter,
+                            source_generation,
+                            token,
+                        ),
+                    (false, Some((filter, source_generation))) => runtime
+                        .remove_descrambler_pid_for_object(
+                            descrambler,
+                            generation,
+                            pid,
+                            filter,
+                            source_generation,
+                            token,
+                        ),
+                    (true, None) => runtime.add_descrambler_pid_demux_input_for_object(
                         descrambler,
                         generation,
                         pid,
-                        filter,
-                        source_generation,
                         token,
-                    )
-                } else {
-                    runtime.remove_descrambler_pid_for_object(
+                    ),
+                    (false, None) => runtime.remove_descrambler_pid_demux_input_for_object(
                         descrambler,
                         generation,
                         pid,
-                        filter,
-                        source_generation,
                         token,
-                    )
+                    ),
                 }
             },
         );
@@ -1045,7 +1058,7 @@ mod execution_token_tests {
             let result = invoke_descrambler_pid(
                 &shared,
                 (descrambler, generation),
-                (filter, stale),
+                Some((filter, stale)),
                 200,
                 add,
             );
@@ -1210,7 +1223,7 @@ mod execution_token_tests {
             invoke_descrambler_pid(
                 &shared,
                 (descrambler.object_id(), descrambler.generation()),
-                (filter.object_id(), filter.generation()),
+                Some((filter.object_id(), filter.generation())),
                 200,
                 add,
             )
@@ -1222,6 +1235,75 @@ mod execution_token_tests {
                 add.then_some(std::slice::from_ref(&expected_claim)),
             );
         }
+    }
+    #[test]
+    fn descrambler_public_demux_input_add_and_remove_preserve_other_pid_claims() {
+        use maleicacid_tuner_hal2_descrambler::DescramblerPidClaim;
+        let shared = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let (demux_id, descrambler, descrambler_id, demux_generation) = {
+            let mut runtime = shared.lock().unwrap();
+            let (_, demux_id) = runtime
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::Demux)
+                .unwrap();
+            let (descrambler, descrambler_id) = runtime
+                .root_open_txn()
+                .open_root_object(crate::RootOpenRequest::Descrambler)
+                .unwrap();
+            runtime
+                .descrambler_mutation_context()
+                .set_descrambler_demux_source(descrambler_id, demux_id)
+                .unwrap();
+            let generation = runtime
+                .registry()
+                .demux_runtime(crate::registry::DemuxRuntimeId(demux_id))
+                .unwrap()
+                .generation();
+            (demux_id, descrambler, descrambler_id, generation)
+        };
+        let invoke = |pid, add| {
+            invoke_descrambler_pid(
+                &shared,
+                (descrambler.object_id(), descrambler.generation()),
+                None,
+                pid,
+                add,
+            )
+            .unwrap();
+        };
+        let assert_claims = |pids: &[u16]| {
+            let runtime = shared.lock().unwrap();
+            let descrambler_runtime = runtime
+                .registry()
+                .descrambler_runtime(crate::registry::DescramblerRuntimeId(descrambler_id))
+                .unwrap();
+            let mut actual = descrambler_runtime
+                .resolved_claim_set_for_demux(demux_id, demux_generation, |_| None)
+                .map(|set| set.into_parts().0)
+                .unwrap_or_default();
+            let mut expected: Vec<_> = pids
+                .iter()
+                .map(|pid| DescramblerPidClaim::from_demux_input(*pid).unwrap())
+                .collect();
+            actual.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(actual, expected);
+        };
+        assert_claims(&[]);
+        invoke(200, true);
+        assert_claims(&[200]);
+        for pid in [0, 0x1ffe] {
+            invoke(pid, true);
+            assert_claims(&[200, pid]);
+            invoke(pid, true);
+            assert_claims(&[200, pid]);
+            invoke(pid, false);
+            assert_claims(&[200]);
+            invoke(pid, false);
+            assert_claims(&[200]);
+        }
+        invoke(200, false);
+        assert_claims(&[]);
     }
 }
 
