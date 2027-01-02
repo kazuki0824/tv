@@ -2374,6 +2374,79 @@ mod tests {
     }
 
     #[test]
+    fn live_dvr_notifier_reregistration_requires_successful_join_receipt() {
+        use crate::WorkerReaperRelease;
+        use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
+        use std::sync::Mutex;
+
+        for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
+            for fail_join in [false, true] {
+                let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                let (demux, _) = runtime
+                    .lock()
+                    .unwrap()
+                    .root_open_txn()
+                    .open_root_object(crate::RootOpenRequest::Demux)
+                    .unwrap();
+                let dvr = crate::tests::open_committed_test_dvr(&runtime, &demux, kind);
+                let worker = DvrNotifierStart::register(
+                    &mut runtime.lock().unwrap(),
+                    dvr.object_id(),
+                    dvr.generation(),
+                )
+                .unwrap()
+                .spawn(
+                    "live-dvr-notifier-receipt".into(),
+                    |_| Ok(()),
+                    move || {
+                        if fail_join {
+                            panic!("実join失敗の注入");
+                        }
+                    },
+                )
+                .unwrap();
+                let (terminal, receipt) = worker.join(|error| panic!("回収監視失敗: {error:?}"));
+                let mut service = runtime.lock().unwrap();
+                // closeを開始せず、Live判定で先に拒否されない状態で登録結果を検査する。
+                receipt.finish(&mut service).unwrap();
+                let release = |service: &TunerServiceRuntime| {
+                    service
+                        .object_table()
+                        .dvr_notifier_cleanup_release(dvr.object_id(), dvr.generation())
+                };
+                if fail_join {
+                    let crate::ClassifiedWorkerTerminalResult::Failure { error, .. } = terminal
+                    else {
+                        panic!("実join失敗を観測する")
+                    };
+                    assert_eq!(release(&service), Err(error.clone()));
+                    assert!(DvrNotifierStart::register(
+                        &mut service,
+                        dvr.object_id(),
+                        dvr.generation()
+                    )
+                    .is_err());
+                    assert_eq!(release(&service), Err(error));
+                } else {
+                    assert!(matches!(
+                        release(&service),
+                        Ok(WorkerReaperRelease::Released(Some(_)))
+                    ));
+                    let next =
+                        DvrNotifierStart::register(&mut service, dvr.object_id(), dvr.generation())
+                            .unwrap();
+                    assert_eq!(release(&service), Ok(WorkerReaperRelease::Pending));
+                    next.cancel_unstarted(&mut service);
+                    assert!(matches!(
+                        release(&service),
+                        Ok(WorkerReaperRelease::Released(Some(_)))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn current_dvr_close_can_observe_join_receipt_and_preserves_actual_join_error() {
         use maleicacid_tuner_hal2_domain_request::DvrOpenKind;
         use std::sync::Mutex;
