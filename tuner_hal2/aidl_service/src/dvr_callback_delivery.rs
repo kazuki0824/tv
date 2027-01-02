@@ -18,7 +18,7 @@ use maleicacid_tuner_hal2_service_runtime::{
     DvrPostCommitNotificationDiagnosticRecord, DvrPostCommitNotificationFailureKind,
     DvrPostCommitNotificationPhase, DvrStatusNotifierCleanupDiagnosticRecord,
     DvrStatusPollSnapshot, ObjectArtifactCleanupCommand, ObjectCloseCleanupFailure,
-    TunerServiceRuntime, WorkerFailureClassifier, WorkerRuntime, WorkerRuntimeOwnerFailure,
+    TunerServiceRuntime, WorkerFailureClassifier, WorkerReaperRelease, WorkerRuntime, WorkerRuntimeOwnerFailure,
     WorkerRuntimeSupervisor, WorkerRuntimeSupervisorAction, WorkerRuntimeSupervisorActiveEntry,
     WorkerRuntimeSupervisorReapingEntry, WorkerRuntimeSupervisorStartDisposition,
     WorkerRuntimeSupervisorStartOperation, WorkerRuntimeSupervisorStopDisposition,
@@ -1248,22 +1248,26 @@ pub(crate) fn finish_dvr_status_notifier_cleanup(
     wait_deadline: Option<Instant>,
 ) -> Result<(), HalError> {
     let mut disposition = DvrStatusNotifierStopDisposition::Complete;
-    let mut remains_pending = || {
+    let mut observe = || {
         disposition = context
             .dvr_status_notifier_supervisor()
             .signal_stop(handle)?;
         let runtime = context.runtime();
         let runtime = TunerServiceRuntime::lock_shared(&runtime, "DVR通知worker回収完了確認")?;
-        let awaiting_join = command
-            .dvr_notifier_cleanup_pending(&runtime)
+        let release = command
+            .dvr_notifier_cleanup_release(&runtime)
             .map_err(ObjectCloseCleanupFailure::into_error)?;
         // supervisorがjobを取り出した後も、実joinの完了票を受理するまで未完。
-        Ok(disposition != DvrStatusNotifierStopDisposition::Complete || awaiting_join)
+        Ok(if disposition != DvrStatusNotifierStopDisposition::Complete {
+            WorkerReaperRelease::Pending
+        } else {
+            release
+        })
     };
     if let Some(deadline) = wait_deadline {
         if WorkerRuntime::wait_for_reaper_release(
-            deadline.saturating_duration_since(Instant::now()),
-            remains_pending,
+            deadline,
+            observe,
         )? {
             return Ok(());
         }
@@ -1273,7 +1277,7 @@ pub(crate) fn finish_dvr_status_notifier_cleanup(
         ));
     }
     // 自律retry・隔離では自分の回収処理を待機しない。
-    if !remains_pending()? {
+    if matches!(observe()?, WorkerReaperRelease::Released(_)) {
         return Ok(());
     }
     match disposition {

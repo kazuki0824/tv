@@ -1267,7 +1267,7 @@ mod tests {
         let child_key = CleanupJobKey::from_handle(child);
         queue.enqueue_reserved(job, [(parent_key, job)]).unwrap();
         queue
-            .wait_until_released([&parent_key, &child_key], Duration::from_secs(10))
+            .wait_until_released([&parent_key, &child_key], std::time::Instant::now() + Duration::from_secs(10))
             .unwrap();
         assert!(!queue.any_pending([&parent_key, &child_key]).unwrap());
         assert!(!state.snapshot().service_critical);

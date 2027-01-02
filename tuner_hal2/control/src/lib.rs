@@ -1057,6 +1057,8 @@ impl<T> WorkerRuntime<T> {
 struct WorkerRuntimeReaperGroup<K> {
     keys: Vec<K>,
     submission_update_pending: bool,
+    // 解放時刻の証跡は待機元だけが保有でき、解放済みgroupの台帳は残さない。
+    released_at: std::sync::Arc<std::sync::OnceLock<std::time::Instant>>,
 }
 
 struct WorkerRuntimeReaperPendingState<K, V> {
@@ -1239,6 +1241,7 @@ where
             WorkerRuntimeReaperGroup {
                 keys,
                 submission_update_pending: false,
+                released_at: std::sync::Arc::new(std::sync::OnceLock::new()),
             },
         );
         Ok(group_id)
@@ -1312,6 +1315,8 @@ where
         for key in group.keys {
             state.entries.remove(&key);
         }
+        // 同一lock内の全キー解放完了を時刻で確定する。
+        group.released_at.get_or_init(std::time::Instant::now);
         Ok(())
     }
 
@@ -1338,9 +1343,40 @@ where
     pub fn wait_until_released<const N: usize>(
         &self,
         keys: [&K; N],
-        budget: std::time::Duration,
+        deadline: std::time::Instant,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
-        if WorkerRuntime::wait_for_reaper_release(budget, || self.any_pending(keys))? {
+        let mut receipts = Vec::<std::sync::Arc<std::sync::OnceLock<std::time::Instant>>>::new();
+        let mut last_released = None;
+        if WorkerRuntime::wait_for_reaper_release(deadline, || {
+            let state = self.lock_state()?;
+            for group in state
+                .groups
+                .values()
+                .filter(|group| keys.iter().any(|key| group.keys.contains(key)))
+            {
+                if !receipts
+                    .iter()
+                    .any(|receipt| std::sync::Arc::ptr_eq(receipt, &group.released_at))
+                {
+                    receipts.push(std::sync::Arc::clone(&group.released_at));
+                }
+            }
+            receipts.retain(|receipt| {
+                if let Some(&released) = receipt.get() {
+                    last_released = Some(
+                        last_released.map_or(released, |old: std::time::Instant| old.max(released)),
+                    );
+                    false
+                } else {
+                    true
+                }
+            });
+            Ok(if keys.iter().any(|key| state.entries.contains_key(key)) {
+                WorkerReaperRelease::Pending
+            } else {
+                WorkerReaperRelease::Released(last_released)
+            })
+        })? {
             Ok(())
         } else {
             Err(maleicacid_tuner_hal2_common::HalError::cleanup_failed(
@@ -1437,38 +1473,45 @@ type WorkerReaperOwnedRunner<K, V, J> = dyn Fn(
     + Sync
     + 'static;
 
+/// 回収の正本が持つ確定時刻。未登録の初回照会など時刻証跡がない場合は観測時刻を使う。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerReaperRelease {
+    Pending,
+    Released(Option<std::time::Instant>),
+}
+
 impl WorkerRuntime<()> {
     /// 既存の回収所有者が完了するまで、状態ロックを保持せずに待機する。
     /// falseは期限超過であり、確認関数の失敗とは区別する。
     pub fn wait_for_reaper_release(
-        budget: std::time::Duration,
-        mut remains_pending: impl FnMut() -> Result<bool, maleicacid_tuner_hal2_common::HalError>,
+        deadline: std::time::Instant,
+        mut observe: impl FnMut() -> Result<WorkerReaperRelease, maleicacid_tuner_hal2_common::HalError>,
     ) -> Result<bool, maleicacid_tuner_hal2_common::HalError> {
         let started = std::time::Instant::now();
-        if !remains_pending()? {
-            return Ok(true);
-        }
+        let mut pending_observed = false;
         loop {
-            let Some(remaining) = budget.checked_sub(started.elapsed()) else {
-                return Ok(false);
-            };
+            match observe()? {
+                WorkerReaperRelease::Released(at) => {
+                    // ゼロ予算の初回照会は既に完了しているかだけを検査する。
+                    if deadline <= started && !pending_observed && at.is_none() {
+                        return Ok(true);
+                    }
+                    // 既に未完を確認した場合、待機開始前の旧回収時刻を使わない。
+                    let released = at
+                        .filter(|at| !pending_observed || *at >= started)
+                        .unwrap_or_else(std::time::Instant::now);
+                    return Ok(released <= deadline);
+                }
+                WorkerReaperRelease::Pending => pending_observed = true,
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return Ok(false);
             }
+            // 最終区間の後も再照会し、観測時刻でなく回収の確定時刻で判定する。
             std::thread::sleep(
                 remaining.min(std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS)),
             );
-            if started.elapsed() >= budget {
-                return Ok(false);
-            }
-            let pending = remains_pending()?;
-            // 再照会のロック取得に要した時間も既存の予算に含める。
-            if started.elapsed() >= budget {
-                return Ok(false);
-            }
-            if !pending {
-                return Ok(true);
-            }
         }
     }
 
@@ -2026,9 +2069,9 @@ where
     pub fn wait_until_released<const N: usize>(
         &self,
         keys: [&K; N],
-        budget: std::time::Duration,
+        deadline: std::time::Instant,
     ) -> Result<(), maleicacid_tuner_hal2_common::HalError> {
-        self.pending.wait_until_released(keys, budget)
+        self.pending.wait_until_released(keys, deadline)
     }
 }
 
@@ -3887,7 +3930,10 @@ mod tests {
         for key in [1, 2] {
             let started = Instant::now();
             assert!(matches!(
-                pending.wait_until_released([&key], Duration::from_millis(5)),
+                pending.wait_until_released(
+                    [&key],
+                    std::time::Instant::now() + Duration::from_millis(5)
+                ),
                 Err(maleicacid_tuner_hal2_common::HalError::CleanupFailed { .. })
             ));
             assert!(started.elapsed() < Duration::from_secs(1));
@@ -3896,77 +3942,152 @@ mod tests {
         }
         pending.release_group(group).unwrap();
         assert!(pending
-            .wait_until_released([&1, &2], Duration::ZERO)
+            .wait_until_released([&1, &2], std::time::Instant::now())
             .is_ok());
     }
 
     #[test]
     fn reaper_release_observation_does_not_extend_pending_deadline() {
         use std::sync::mpsc;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
 
         let budget = Duration::from_millis(100);
-        for late in [false, true] {
-            let pending = WorkerRuntimeReaperPending::new(1);
-            let group = pending.reserve_group([(1, 1), (2, 2)]).unwrap();
-            std::thread::scope(|scope| {
-                let (start_tx, start_rx) = mpsc::channel();
-                let (locked_tx, locked_rx) = mpsc::channel();
-                let (observe_tx, observe_rx) = mpsc::channel();
-                let pending = &pending;
-                let lock_holder = scope.spawn(move || {
-                    start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                    let _guard = pending.lock_state().unwrap();
-                    locked_tx.send(()).unwrap();
-                    observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                    if late {
-                        std::thread::sleep(budget);
-                    }
-                });
-                let mut observed = false;
-                let result = WorkerRuntime::wait_for_reaper_release(budget, || {
-                    if observed {
-                        observe_tx.send(()).unwrap();
-                        // 実予約の解放が別スレッドの状態ロック解放を待つ。
-                        pending.release_group(group)?;
-                    } else {
-                        assert!(pending.any_pending([&1, &2])?);
+        for first_query in [false, true] {
+            for late in [false, true] {
+                let pending = WorkerRuntimeReaperPending::new(1);
+                let group = pending.reserve_group([(1, 1), (2, 2)]).unwrap();
+                let receipt = pending.state.lock().unwrap().groups[&group]
+                    .released_at
+                    .clone();
+                std::thread::scope(|scope| {
+                    let (start_tx, start_rx) = mpsc::channel();
+                    let (locked_tx, locked_rx) = mpsc::channel();
+                    let (observe_tx, observe_rx) = mpsc::channel();
+                    let pending = &pending;
+                    let holder = scope.spawn(move || {
+                        start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        let _guard = pending.lock_state().unwrap();
+                        locked_tx.send(()).unwrap();
+                        observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        if late {
+                            std::thread::sleep(budget);
+                        }
+                    });
+                    if first_query {
                         start_tx.send(()).unwrap();
                         locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                        observed = true;
-                        return Ok(true);
                     }
-                    pending.any_pending([&1, &2])
+                    let mut observed = first_query;
+                    let deadline = Instant::now() + budget;
+                    let result = WorkerRuntime::wait_for_reaper_release(deadline, || {
+                        if observed {
+                            observe_tx.send(()).unwrap();
+                            pending.release_group(group)?;
+                            Ok(WorkerReaperRelease::Released(receipt.get().copied()))
+                        } else {
+                            assert!(pending.any_pending([&1, &2])?);
+                            start_tx.send(()).unwrap();
+                            locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            observed = true;
+                            Ok(WorkerReaperRelease::Pending)
+                        }
+                    });
+                    holder.join().unwrap();
+                    assert_eq!(result, Ok(!late));
                 });
-                lock_holder.join().unwrap();
-                assert_eq!(result, Ok(!late));
+                assert!(pending
+                    .wait_until_released([&1, &2], Instant::now())
+                    .is_ok());
+                let next = pending.reserve_group([(1, 3), (2, 4)]).unwrap();
+                pending.release_group(next).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn reaper_wait_accepts_receipt_at_deadline_not_observer_time() {
+        use std::time::{Duration, Instant};
+        // 最終poll区間(10 ms未満)の実予約解放を、期限後に再照会する。
+        let pending = WorkerRuntimeReaperPending::new(1);
+        let group = pending.reserve_group([(1, 1), (2, 2)]).unwrap();
+        let receipt = pending.state.lock().unwrap().groups[&group]
+            .released_at
+            .clone();
+        let deadline = Instant::now() + Duration::from_millis(7);
+        let mut first = true;
+        let result = WorkerRuntime::wait_for_reaper_release(deadline, || {
+            if first {
+                first = false;
+                assert!(pending.any_pending([&1, &2])?);
+                // sleep前に解放し、確認関数の戻りをPendingのまま遅らせる。
+                pending.release_group(group)?;
+                assert!(*receipt.get().unwrap() <= deadline);
+                Ok(WorkerReaperRelease::Pending)
+            } else {
+                assert!(Instant::now() >= deadline);
+                Ok(WorkerReaperRelease::Released(receipt.get().copied()))
+            }
+        });
+        assert_eq!(result, Ok(true));
+        assert!(pending
+            .wait_until_released([&1, &2], Instant::now())
+            .is_ok());
+    }
+
+    #[test]
+    fn reaper_wait_uses_actual_group_receipts_across_renewal() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        for late in [false, true] {
+            let pending = WorkerRuntimeReaperPending::new(2);
+            let first = pending.reserve_group([(1, 1)]).unwrap();
+            let second = pending.reserve_group([(2, 2)]).unwrap();
+            let receipt = pending.state.lock().unwrap().groups[&second]
+                .released_at
+                .clone();
+            let deadline = Instant::now() + Duration::from_millis(100);
+            std::thread::scope(|scope| {
+                let pending_ref = &pending;
+                let receipt_ref = &receipt;
+                let release = scope.spawn(move || {
+                    // 実waitがgroupの完了証跡を保持してから再投入、解放を進める。
+                    while Arc::strong_count(receipt_ref) < 3 {
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                    let renewed = pending_ref.renew_group_id(second).unwrap();
+                    pending_ref.release_group(first).unwrap();
+                    if late {
+                        std::thread::sleep(
+                            deadline.saturating_duration_since(Instant::now())
+                                + Duration::from_millis(2),
+                        );
+                    }
+                    pending_ref.release_group(renewed).unwrap();
+                });
+                let result = pending.wait_until_released([&1, &2], deadline);
+                release.join().unwrap();
+                assert_eq!(result.is_ok(), *receipt.get().unwrap() <= deadline);
             });
-            // 期限超過でも後続の回収・新規予約は妨げない。
             assert!(pending
-                .wait_until_released([&1, &2], Duration::ZERO)
+                .wait_until_released([&1, &2], Instant::now())
                 .is_ok());
-            let next = pending.reserve_group([(1, 3), (2, 4)]).unwrap();
-            pending.release_group(next).unwrap();
         }
     }
 
     #[test]
     fn reaper_release_observation_preserves_typed_failure() {
         use maleicacid_tuner_hal2_common::HalError;
-        use std::time::Duration;
-
-        let budget = Duration::from_millis(100);
-        for late in [false, true] {
+        use std::time::{Duration, Instant};
+        for budget in [Duration::from_millis(7), Duration::from_millis(100)] {
             let mut observed = false;
-            let result = WorkerRuntime::wait_for_reaper_release(budget, || {
+            let result = WorkerRuntime::wait_for_reaper_release(Instant::now() + budget, || {
                 if observed {
-                    if late {
-                        std::thread::sleep(budget);
-                    }
                     return Err(HalError::WorkerReaperPanicked);
                 }
                 observed = true;
-                Ok(true)
+                Ok(WorkerReaperRelease::Pending)
             });
             assert_eq!(result, Err(HalError::WorkerReaperPanicked));
         }
@@ -4011,7 +4132,7 @@ mod tests {
         resume_tx.send(()).unwrap();
         assert!(completed_rx.recv_timeout(Duration::from_secs(2)).unwrap());
         queue
-            .wait_until_released([&7], Duration::from_secs(2))
+            .wait_until_released([&7], std::time::Instant::now() + Duration::from_secs(2))
             .unwrap();
         assert_eq!(queue.pending_value(&7).unwrap(), None);
     }
@@ -4201,7 +4322,7 @@ mod tests {
             assert_eq!(queue.pending_value(&12).unwrap(), None);
             finish_tx.send(()).unwrap();
             queue
-                .wait_until_released([&7, &8], Duration::from_secs(2))
+                .wait_until_released([&7, &8], std::time::Instant::now() + Duration::from_secs(2))
                 .unwrap();
             queue.release_reservation(other).unwrap();
         }
@@ -4225,7 +4346,10 @@ mod tests {
         finish_tx.send(()).unwrap();
         finish_tx.send(()).unwrap();
         queue
-            .wait_until_released([&7, &8, &10, &12], Duration::from_secs(2))
+            .wait_until_released(
+                [&7, &8, &10, &12],
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
             .unwrap();
     }
 
@@ -4286,8 +4410,11 @@ mod tests {
         let pending = queue.pending.clone();
         let (tx, rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            tx.send(pending.wait_until_released([&1], Duration::from_secs(30)))
-                .unwrap();
+            tx.send(
+                pending
+                    .wait_until_released([&1], std::time::Instant::now() + Duration::from_secs(30)),
+            )
+            .unwrap();
         });
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(3)).unwrap(),

@@ -297,10 +297,10 @@ impl ObjectArtifactCleanupCommand {
         self.target.kind
     }
 
-    pub fn dvr_notifier_cleanup_pending(
+    pub fn dvr_notifier_cleanup_release(
         &self,
         runtime: &TunerServiceRuntime,
-    ) -> Result<bool, ObjectCloseCleanupFailure> {
+    ) -> Result<crate::WorkerReaperRelease, ObjectCloseCleanupFailure> {
         self.validate_execution(runtime)?;
         if self.kind() != ObjectArtifactCleanupKind::DvrStatusNotifier {
             return Err(ObjectCloseCleanupFailure::new(
@@ -313,7 +313,7 @@ impl ObjectArtifactCleanupCommand {
         }
         runtime
             .object_table()
-            .dvr_notifier_cleanup_pending(self.object_id(), self.generation())
+            .dvr_notifier_cleanup_release(self.object_id(), self.generation())
             .map_err(|error| ObjectCloseCleanupFailure::new(self.step(), error))
     }
 
@@ -1328,6 +1328,8 @@ fn artifact_cleanup_commands_for_close_plan(
 #[derive(Debug)]
 enum DvrNotifierRegistration {
     Pending(Weak<()>),
+    // 現行objectの受理済み完了票だけを保持し、次の起動またはobject消滅で置換する。
+    JoinedAt(Instant),
     JoinFailed(HalError),
 }
 
@@ -1382,7 +1384,7 @@ impl ObjectCloseTxn {
         }
     }
 
-    pub(crate) fn clear_dvr_notifier_registration(&mut self, object_id: AidlObjectId) {
+    fn clear_dvr_notifier_registration(&mut self, object_id: AidlObjectId) {
         self.dvr_notifier_registrations.remove(&object_id);
     }
 
@@ -1391,7 +1393,11 @@ impl ObjectCloseTxn {
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
     ) -> Result<DvrNotifierStart, HalError> {
-        if self.dvr_notifier_registrations.contains_key(&object_id) {
+        if self
+            .dvr_notifier_registrations
+            .get(&object_id)
+            .is_some_and(|entry| !matches!(entry, DvrNotifierRegistration::JoinedAt(_)))
+        {
             return Err(HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::InvariantViolation,
                 "同一DVR ownerの通知workerが既に登録されています",
@@ -1418,20 +1424,33 @@ impl ObjectCloseTxn {
             })
     }
 
-    pub(crate) fn dvr_notifier_cleanup_pending(
+    pub(crate) fn dvr_notifier_cleanup_release(
         &self,
         object_id: AidlObjectId,
-    ) -> Result<bool, HalError> {
+    ) -> Result<crate::WorkerReaperRelease, HalError> {
+        use crate::WorkerReaperRelease;
         match self.dvr_notifier_registrations.get(&object_id) {
-            None => Ok(false),
+            None => Ok(WorkerReaperRelease::Released(None)),
+            Some(DvrNotifierRegistration::JoinedAt(at)) => {
+                Ok(WorkerReaperRelease::Released(Some(*at)))
+            }
             Some(DvrNotifierRegistration::Pending(identity)) if identity.upgrade().is_some() => {
-                Ok(true)
+                Ok(WorkerReaperRelease::Pending)
             }
             Some(DvrNotifierRegistration::Pending(_)) => Err(HalError::internal(
                 maleicacid_tuner_hal2_common::HalInternalKind::WorkerPanicOrJoinFailure,
                 "DVR通知workerの回収完了票を受理できませんでした",
             )),
             Some(DvrNotifierRegistration::JoinFailed(error)) => Err(error.clone()),
+        }
+    }
+
+    pub(crate) fn record_dvr_notifier_released(&mut self, registration: &DvrNotifierStart) {
+        if self.matches_dvr_notifier(registration) {
+            self.dvr_notifier_registrations.insert(
+                registration.object_id,
+                DvrNotifierRegistration::JoinedAt(Instant::now()),
+            );
         }
     }
 
@@ -2357,123 +2376,171 @@ mod tests {
         use std::sync::Mutex;
         use std::time::Duration;
 
-        for (fail_join, late_receipt) in [(false, false), (false, true), (true, false)] {
-            let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-            let (demux, _) = runtime
-                .lock()
-                .unwrap()
-                .root_open_txn()
-                .open_root_object(crate::RootOpenRequest::Demux)
-                .unwrap();
-            let dvr =
-                crate::tests::open_committed_test_dvr(&runtime, &demux, DvrOpenKind::Playback);
-            let worker = DvrNotifierStart::register(
-                &mut runtime.lock().unwrap(),
-                dvr.object_id(),
-                dvr.generation(),
-            )
-            .unwrap()
-            .spawn(
-                "dvr-notifier-receipt".to_string(),
-                |cancel| {
-                    while !cancel.stop_requested() {
-                        cancel.wait_until(None);
-                    }
-                    Ok(())
-                },
-                move || {
-                    if fail_join {
-                        panic!("実thread join失敗の注入");
-                    }
-                },
-            )
-            .unwrap();
-            let mut attempt = {
-                let mut service = runtime.lock().unwrap();
-                close_object_use_case(
-                    &mut service,
-                    dvr.object_id(),
-                    dvr.generation(),
-                    AidlObjectKind::Dvr,
-                    AidlMethodCall::DvrClose,
-                )
-                .unwrap()
-                .begin_cleanup_attempt(&mut service)
-                .unwrap()
-            };
-            let target = attempt.artifact_cleanup_commands.pop().unwrap();
-            assert_eq!(target.kind, ObjectArtifactCleanupKind::DvrStatusNotifier);
-            let command = ObjectArtifactCleanupCommand::new(
-                target,
-                ObjectCleanupExecutionFence::new(
-                    runtime.lock().unwrap().object_table(),
-                    dvr.object_id(),
-                    dvr.generation(),
-                    Some(attempt.completion.key),
-                ),
-            );
-            let pending = || {
-                command
-                    .dvr_notifier_cleanup_pending(&runtime.lock().unwrap())
-                    .map_err(ObjectCloseCleanupFailure::into_error)
-            };
-            assert!(pending().unwrap());
-            assert!(
-                !crate::WorkerRuntime::wait_for_reaper_release(Duration::ZERO, pending).unwrap()
-            );
-            worker.request_stop();
-            let (terminal, receipt) = worker.join(|error| panic!("unexpected notice: {error:?}"));
-            assert!(pending().unwrap(), "物理join後も完了票受理までは未完");
-            if fail_join {
-                receipt.finish(&mut runtime.lock().unwrap()).unwrap();
-                let crate::ClassifiedWorkerTerminalResult::Failure { error, .. } = terminal else {
-                    panic!("実join失敗を観測する")
-                };
-                assert_eq!(pending(), Err(error));
-                assert!(DvrNotifierStart::register(
+        use crate::WorkerReaperRelease;
+        // Playback/Recordの両方で通常・異常join、初回／再照会／最終区間を確認する。
+        for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
+            for (fail_join, late_receipt, first_query, final_interval) in [
+                (false, false, false, false),
+                (false, true, false, false),
+                (false, true, true, false),
+                (false, false, true, false),
+                (false, false, false, true),
+                (true, false, false, true),
+            ] {
+                let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                let (demux, _) = runtime
+                    .lock()
+                    .unwrap()
+                    .root_open_txn()
+                    .open_root_object(crate::RootOpenRequest::Demux)
+                    .unwrap();
+                let dvr = crate::tests::open_committed_test_dvr(&runtime, &demux, kind);
+                let worker = DvrNotifierStart::register(
                     &mut runtime.lock().unwrap(),
                     dvr.object_id(),
-                    dvr.generation()
+                    dvr.generation(),
                 )
-                .is_err());
-            } else {
-                use std::sync::mpsc;
-                let budget = Duration::from_millis(100);
-                let (start_tx, start_rx) = mpsc::channel();
-                let (locked_tx, locked_rx) = mpsc::channel();
-                let (observe_tx, observe_rx) = mpsc::channel();
-                std::thread::scope(|scope| {
-                    let runtime = &runtime;
-                    let accept = scope.spawn(move || {
-                        start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                        let mut service = runtime.lock().unwrap();
-                        locked_tx.send(()).unwrap();
-                        // 再照会の開始後、状態ロックを保持したまま完了票受理を遅らせる。
-                        observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                        if late_receipt {
-                            std::thread::sleep(budget);
+                .unwrap()
+                .spawn(
+                    "dvr-notifier-receipt".to_string(),
+                    |cancel| {
+                        while !cancel.stop_requested() {
+                            cancel.wait_until(None);
                         }
-                        receipt.finish(&mut service).unwrap();
-                    });
-                    let mut first = true;
-                    let result = crate::WorkerRuntime::wait_for_reaper_release(budget, || {
-                        if first {
-                            first = false;
-                            assert!(pending()?);
-                            start_tx.send(()).unwrap();
-                            locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                            Ok(true)
+                        Ok(())
+                    },
+                    move || {
+                        if fail_join {
+                            panic!("実thread join失敗の注入");
+                        }
+                    },
+                )
+                .unwrap();
+                let mut attempt = {
+                    let mut service = runtime.lock().unwrap();
+                    close_object_use_case(
+                        &mut service,
+                        dvr.object_id(),
+                        dvr.generation(),
+                        AidlObjectKind::Dvr,
+                        AidlMethodCall::DvrClose,
+                    )
+                    .unwrap()
+                    .begin_cleanup_attempt(&mut service)
+                    .unwrap()
+                };
+                let target = attempt.artifact_cleanup_commands.pop().unwrap();
+                assert_eq!(target.kind, ObjectArtifactCleanupKind::DvrStatusNotifier);
+                let command = ObjectArtifactCleanupCommand::new(
+                    target,
+                    ObjectCleanupExecutionFence::new(
+                        runtime.lock().unwrap().object_table(),
+                        dvr.object_id(),
+                        dvr.generation(),
+                        Some(attempt.completion.key),
+                    ),
+                );
+                let pending = || {
+                    command
+                        .dvr_notifier_cleanup_release(&runtime.lock().unwrap())
+                        .map_err(ObjectCloseCleanupFailure::into_error)
+                };
+                assert_eq!(pending(), Ok(WorkerReaperRelease::Pending));
+                assert!(
+                    !crate::WorkerRuntime::wait_for_reaper_release(Instant::now(), pending)
+                        .unwrap()
+                );
+                worker.request_stop();
+                let (terminal, receipt) =
+                    worker.join(|error| panic!("unexpected notice: {error:?}"));
+                assert_eq!(
+                    pending(),
+                    Ok(WorkerReaperRelease::Pending),
+                    "物理join後も完了票受理までは未完"
+                );
+                if final_interval {
+                    let deadline = Instant::now() + Duration::from_millis(7);
+                    let mut receipt = Some(receipt);
+                    let result = crate::WorkerRuntime::wait_for_reaper_release(deadline, || {
+                        if let Some(receipt) = receipt.take() {
+                            assert_eq!(pending()?, WorkerReaperRelease::Pending);
+                            receipt.finish(&mut runtime.lock().unwrap())?;
+                            assert!(Instant::now() <= deadline);
+                            Ok(WorkerReaperRelease::Pending)
                         } else {
-                            observe_tx.send(()).unwrap();
                             pending()
                         }
                     });
-                    accept.join().unwrap();
-                    assert_eq!(result, Ok(!late_receipt));
-                });
-                assert!(
-                    crate::WorkerRuntime::wait_for_reaper_release(Duration::ZERO, pending).unwrap()
-                );
+                    if fail_join {
+                        let crate::ClassifiedWorkerTerminalResult::Failure { error, .. } = terminal
+                        else {
+                            panic!("実join失敗を観測する")
+                        };
+                        assert_eq!(result, Err(error.clone()));
+                        assert_eq!(pending(), Err(error));
+                    } else {
+                        assert_eq!(result, Ok(true));
+                        assert!(crate::WorkerRuntime::wait_for_reaper_release(
+                            Instant::now(),
+                            pending
+                        )
+                        .unwrap());
+                    }
+                    if fail_join {
+                        assert!(DvrNotifierStart::register(
+                            &mut runtime.lock().unwrap(),
+                            dvr.object_id(),
+                            dvr.generation()
+                        )
+                        .is_err());
+                    }
+                } else {
+                    use std::sync::mpsc;
+                    let budget = Duration::from_millis(100);
+                    let (start_tx, start_rx) = mpsc::channel();
+                    let (locked_tx, locked_rx) = mpsc::channel();
+                    let (observe_tx, observe_rx) = mpsc::channel();
+                    std::thread::scope(|scope| {
+                        let runtime = &runtime;
+                        let accept = scope.spawn(move || {
+                            start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            let mut service = runtime.lock().unwrap();
+                            locked_tx.send(()).unwrap();
+                            // 再照会の開始後、状態ロックを保持したまま完了票受理を遅らせる。
+                            observe_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            if late_receipt {
+                                std::thread::sleep(budget);
+                            }
+                            receipt.finish(&mut service).unwrap();
+                        });
+                        if first_query {
+                            start_tx.send(()).unwrap();
+                            locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
+                        let mut first = !first_query;
+                        let result = crate::WorkerRuntime::wait_for_reaper_release(
+                            Instant::now() + budget,
+                            || {
+                                if first {
+                                    first = false;
+                                    assert_eq!(pending()?, WorkerReaperRelease::Pending);
+                                    start_tx.send(()).unwrap();
+                                    locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                    Ok(WorkerReaperRelease::Pending)
+                                } else {
+                                    observe_tx.send(()).unwrap();
+                                    pending()
+                                }
+                            },
+                        );
+                        accept.join().unwrap();
+                        assert_eq!(result, Ok(!late_receipt));
+                    });
+                    assert!(
+                        crate::WorkerRuntime::wait_for_reaper_release(Instant::now(), pending)
+                            .unwrap()
+                    );
+                }
             }
         }
     }
@@ -2612,7 +2679,7 @@ mod tests {
 
         // 予約groupがworkerのrun完了後に返却されるまで有界に待機。
         reaper
-            .wait_until_released([&key], Duration::from_secs(10))
+            .wait_until_released([&key], std::time::Instant::now() + Duration::from_secs(10))
             .expect("workerの予約groupは期限内に解放される");
         assert!(reaper.pending_value(&key).unwrap().is_none());
         // Senderを閉じて各laneのrecvを終了させる。Weak runnerが失効するまで
@@ -2798,7 +2865,10 @@ mod tests {
             resume_tx.send(()).unwrap();
         }
         reaper
-            .wait_until_released(all_keys.each_ref(), Duration::from_secs(10))
+            .wait_until_released(
+                all_keys.each_ref(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
             .unwrap();
         for _ in keys.len()..all_keys.len() {
             let finished = finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2832,7 +2902,10 @@ mod tests {
             third_dvr
         );
         reaper
-            .wait_until_released(triple.each_ref(), Duration::from_secs(10))
+            .wait_until_released(
+                triple.each_ref(),
+                std::time::Instant::now() + Duration::from_secs(10),
+            )
             .unwrap();
 
         let guard = runtime.lock().unwrap();
@@ -2916,7 +2989,7 @@ mod tests {
         resume_tx.send(()).unwrap();
         for key in &saturated {
             reaper
-                .wait_until_released([key], Duration::from_secs(10))
+                .wait_until_released([key], std::time::Instant::now() + Duration::from_secs(10))
                 .unwrap();
         }
     }
@@ -2979,7 +3052,7 @@ mod tests {
             let remaining = deadline.saturating_duration_since(Instant::now());
             assert!(!remaining.is_zero(), "回収group返却が期限を超過しました");
             reaper
-                .wait_until_released([&key], remaining)
+                .wait_until_released([&key], std::time::Instant::now() + remaining)
                 .expect("回収groupを解放");
         }
         assert!(reaper

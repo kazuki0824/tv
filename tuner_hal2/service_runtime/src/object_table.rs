@@ -1206,22 +1206,20 @@ impl RuntimeObjectTable {
             .register_dvr_notifier(object_id, generation)
     }
 
-    pub(crate) fn dvr_notifier_cleanup_pending(
+    pub(crate) fn dvr_notifier_cleanup_release(
         &self,
         object_id: AidlObjectId,
         generation: AidlObjectGeneration,
-    ) -> Result<bool, HalError> {
+    ) -> Result<crate::WorkerReaperRelease, HalError> {
         self.entry_checked_any(object_id, generation)
             .map_err(crate::error_mapping::object_table_error_to_hal)?;
         self.object_close_txn
-            .dvr_notifier_cleanup_pending(object_id)
+            .dvr_notifier_cleanup_release(object_id)
     }
 
     pub(crate) fn cancel_dvr_notifier_start(&mut self, registration: &DvrNotifierStart) {
-        if self.object_close_txn.matches_dvr_notifier(registration) {
-            self.object_close_txn
-                .clear_dvr_notifier_registration(registration.key().0);
-        }
+        self.object_close_txn
+            .record_dvr_notifier_released(registration);
     }
 
     pub(crate) fn record_dvr_notifier_join_failure(
@@ -1244,7 +1242,7 @@ impl RuntimeObjectTable {
         let (object_id, generation) = registration.key();
         self.notify_supervised_dvr_joined(object_id, generation)?;
         self.object_close_txn
-            .clear_dvr_notifier_registration(object_id);
+            .record_dvr_notifier_released(registration);
         Ok(())
     }
 

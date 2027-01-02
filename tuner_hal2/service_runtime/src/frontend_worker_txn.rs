@@ -755,11 +755,11 @@ impl FrontendWorkerReaperHandle {
     fn wait_until_frontend_released(
         &self,
         frontend_id: FrontendRuntimeId,
-        budget: Duration,
+        deadline: Instant,
     ) -> Result<(), HalError> {
         let tune = (frontend_id, FrontendWorkerKind::Tune);
         let scan = (frontend_id, FrontendWorkerKind::Scan);
-        self.runtime.wait_until_released([&tune, &scan], budget)
+        self.runtime.wait_until_released([&tune, &scan], deadline)
     }
 
     fn pending_state(
@@ -5692,8 +5692,11 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
 ) -> Result<MutexGuard<'a, TunerServiceRuntime>, HalError> {
     if reaper.has_pending_frontend(frontend_id)? {
         let budget = Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
+        let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
+            HalError::cleanup_failed("ワーカー回収の受付待機", "回収期限を算出できません")
+        })?;
         drop(guard);
-        reaper.wait_until_frontend_released(frontend_id, budget)?;
+        reaper.wait_until_frontend_released(frontend_id, deadline)?;
         guard = lock_runtime(
             runtime,
             "frontend reaper受付待機後にservice runtime lockが汚染されています",
@@ -7446,10 +7449,7 @@ fn close_frontend_workers_and_live_data_with_sink(
     let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
         HalError::cleanup_failed("frontend close cleanup", "worker close deadline overflow")
     })?;
-    reaper.wait_until_frontend_released(
-        frontend_id,
-        deadline.saturating_duration_since(Instant::now()),
-    )?;
+    reaper.wait_until_frontend_released(frontend_id, deadline)?;
     let sink = cleanup_diagnostic_sink?;
     let (generation, tickets) = {
         let mut guard = lock_runtime(
@@ -8323,7 +8323,7 @@ mod scan_contract_tests {
                 .unwrap()
                 .wait_until_frontend_released(
                     FrontendRuntimeId(frontend_id),
-                    Duration::from_secs(2),
+                    std::time::Instant::now() + Duration::from_secs(2),
                 )
                 .unwrap();
             assert!(notification_rx.try_recv().is_err());
@@ -8412,7 +8412,7 @@ mod scan_contract_tests {
                 .unwrap()
                 .wait_until_frontend_released(
                     FrontendRuntimeId(frontend_id),
-                    Duration::from_secs(2),
+                    std::time::Instant::now() + Duration::from_secs(2),
                 )
                 .unwrap();
         }
@@ -8786,7 +8786,7 @@ mod scan_contract_tests {
                 reaper
                     .wait_until_frontend_released(
                         FrontendRuntimeId(frontend_id),
-                        Duration::from_secs(2),
+                        std::time::Instant::now() + Duration::from_secs(2),
                     )
                     .unwrap();
                 continue;
@@ -8834,7 +8834,7 @@ mod scan_contract_tests {
                 .unwrap()
                 .wait_until_frontend_released(
                     FrontendRuntimeId(frontend_id),
-                    Duration::from_secs(2),
+                    std::time::Instant::now() + Duration::from_secs(2),
                 )
                 .unwrap();
         }
@@ -9041,7 +9041,7 @@ mod scan_contract_tests {
                             reaper
                                 .wait_until_frontend_released(
                                     FrontendRuntimeId(frontend_id),
-                                    Duration::from_secs(2),
+                                    std::time::Instant::now() + Duration::from_secs(2),
                                 )
                                 .unwrap();
                             let mut guard = runtime.lock().unwrap();
@@ -9392,7 +9392,10 @@ mod scan_contract_tests {
                 }
                 release_tx.send(()).unwrap();
                 reaper
-                    .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                    .wait_until_frontend_released(
+                        frontend_id,
+                        std::time::Instant::now() + Duration::from_secs(2),
+                    )
                     .unwrap();
                 let guard = runtime.lock().unwrap();
                 assert_eq!(
@@ -9669,7 +9672,10 @@ mod scan_contract_tests {
 
         release_tx.send(()).unwrap();
         reaper
-            .wait_until_frontend_released(FrontendRuntimeId(frontend_id), Duration::from_secs(2))
+            .wait_until_frontend_released(
+                FrontendRuntimeId(frontend_id),
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
             .unwrap();
         assert_eq!(
             runtime
@@ -9706,7 +9712,10 @@ mod scan_contract_tests {
             );
             let started = Instant::now();
             assert!(matches!(
-                reaper.wait_until_frontend_released(FrontendRuntimeId(7), budget),
+                reaper.wait_until_frontend_released(
+                    FrontendRuntimeId(7),
+                    std::time::Instant::now() + budget
+                ),
                 Err(HalError::CleanupFailed { .. })
             ));
             assert!(started.elapsed() < Duration::from_secs(1));
@@ -9716,7 +9725,10 @@ mod scan_contract_tests {
                 .is_err());
             reaper.release_replacement_reservation(reservation).unwrap();
             assert!(reaper
-                .wait_until_frontend_released(FrontendRuntimeId(7), Duration::ZERO)
+                .wait_until_frontend_released(
+                    FrontendRuntimeId(7),
+                    std::time::Instant::now() + Duration::ZERO
+                )
                 .is_ok());
         }
     }
@@ -10013,7 +10025,7 @@ mod scan_contract_tests {
             reaper
                 .wait_until_frontend_released(
                     FrontendRuntimeId(frontend_id),
-                    Duration::from_secs(2),
+                    std::time::Instant::now() + Duration::from_secs(2),
                 )
                 .unwrap();
             close_frontend_workers_and_live_data(
@@ -11472,7 +11484,10 @@ mod scan_contract_tests {
             }
             begin.join().unwrap();
             reaper
-                .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                .wait_until_frontend_released(
+                    frontend_id,
+                    std::time::Instant::now() + Duration::from_secs(2),
+                )
                 .unwrap();
             assert!(stop_operation_for_test(
                 &runtime,
@@ -11595,7 +11610,10 @@ mod scan_contract_tests {
                     .unwrap();
                 release_tx.send(()).unwrap();
                 reaper
-                    .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                    .wait_until_frontend_released(
+                        frontend_id,
+                        std::time::Instant::now() + Duration::from_secs(2),
+                    )
                     .unwrap();
                 let releases = |guard: &TunerServiceRuntime| {
                     guard
@@ -11920,7 +11938,10 @@ mod scan_contract_tests {
             }
             release_tx.send(()).unwrap();
             reaper
-                .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                .wait_until_frontend_released(
+                    frontend_id,
+                    std::time::Instant::now() + Duration::from_secs(2),
+                )
                 .unwrap();
             if !unfenced {
                 assert_repeated_stop_preserves_boundary();
@@ -12165,7 +12186,10 @@ mod scan_contract_tests {
                             "{result:?}"
                         );
                         reaper
-                            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                            .wait_until_frontend_released(
+                                frontend_id,
+                                std::time::Instant::now() + Duration::from_secs(2),
+                            )
                             .unwrap();
                         let guard = runtime.lock().unwrap();
                         assert_eq!(
@@ -12712,7 +12736,10 @@ mod scan_contract_tests {
                         release_tx.send(()).unwrap();
                         operation.join().unwrap();
                         reaper
-                            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                            .wait_until_frontend_released(
+                                frontend_id,
+                                std::time::Instant::now() + Duration::from_secs(2),
+                            )
                             .unwrap();
                         let guard = runtime.lock().unwrap();
                         assert!(!guard.failure_state().snapshot().service_critical);
@@ -13160,7 +13187,10 @@ mod scan_contract_tests {
                     }
                     begin.join().unwrap();
                     reaper
-                        .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                        .wait_until_frontend_released(
+                            frontend_id,
+                            std::time::Instant::now() + Duration::from_secs(2),
+                        )
                         .unwrap();
                     let mut guard = runtime.lock().unwrap();
                     assert!(!guard.failure_state().snapshot().service_critical);
@@ -13294,7 +13324,10 @@ mod scan_contract_tests {
                 }
                 begin.join().unwrap();
                 reaper
-                    .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                    .wait_until_frontend_released(
+                        frontend_id,
+                        std::time::Instant::now() + Duration::from_secs(2),
+                    )
                     .unwrap();
                 // 予約が消滅しても別種の旧workerの回収義務が残る場合は、
                 // 同じ停止要求を再度受理しても世代・固定給電を変更しない。
@@ -15116,7 +15149,10 @@ mod scan_contract_tests {
                         wait_go_tx.send(()).unwrap();
                         continuation.unwrap().join().unwrap().unwrap();
                         reaper
-                            .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                            .wait_until_frontend_released(
+                                frontend_id,
+                                std::time::Instant::now() + Duration::from_secs(2),
+                            )
                             .unwrap();
                         assert_eq!(
                             continuation_notification_rx.try_iter().collect::<Vec<_>>(),
@@ -16785,7 +16821,10 @@ mod scan_contract_tests {
                 }
                 release_tx.send(()).unwrap();
                 reaper
-                    .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                    .wait_until_frontend_released(
+                        frontend_id,
+                        std::time::Instant::now() + Duration::from_secs(2),
+                    )
                     .unwrap();
                 let guard = runtime.lock().unwrap();
                 assert_eq!(
@@ -16937,7 +16976,10 @@ mod scan_contract_tests {
 
         release_tx.send(()).unwrap();
         reaper
-            .wait_until_frontend_released(FrontendRuntimeId(frontend_id), Duration::from_secs(2))
+            .wait_until_frontend_released(
+                FrontendRuntimeId(frontend_id),
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
             .unwrap();
         let diagnostics = sink.snapshot().unwrap();
         let completed = diagnostics
@@ -17072,7 +17114,10 @@ mod scan_contract_tests {
             vec![FrontendWorkerKind::Tune, FrontendWorkerKind::Scan]
         );
         reaper
-            .wait_until_frontend_released(FrontendRuntimeId(frontend_id), Duration::from_secs(2))
+            .wait_until_frontend_released(
+                FrontendRuntimeId(frontend_id),
+                std::time::Instant::now() + Duration::from_secs(2),
+            )
             .unwrap();
         let snapshot = runtime
             .lock()
@@ -17518,7 +17563,10 @@ mod scan_contract_tests {
             assert!(acceptance.is_ok());
             assert_eq!(outcomes.len(), keys.len());
             reaper
-                .wait_until_frontend_released(frontend_id, Duration::from_secs(2))
+                .wait_until_frontend_released(
+                    frontend_id,
+                    std::time::Instant::now() + Duration::from_secs(2),
+                )
                 .unwrap();
             assert_eq!(
                 runtime
@@ -17618,7 +17666,7 @@ mod scan_contract_tests {
             .runtime
             .wait_until_released(
                 [&(FrontendRuntimeId(43), FrontendWorkerKind::Tune)],
-                Duration::from_secs(2),
+                std::time::Instant::now() + Duration::from_secs(2),
             )
             .unwrap();
     }

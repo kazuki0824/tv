@@ -1,5 +1,5 @@
 pub use maleicacid_tuner_hal2_control_core::{
-    WorkerContext, WorkerHandle, WorkerRuntime, WorkerRuntimeOwnerFailure,
+    WorkerContext, WorkerHandle, WorkerReaperRelease, WorkerRuntime, WorkerRuntimeOwnerFailure,
     WorkerRuntimeReaperGroupUpdate, WorkerRuntimeReaperPending, WorkerRuntimeReaperQueue,
     WorkerRuntimeReaperReservation, WorkerRuntimeSupervisor, WorkerRuntimeSupervisorAction,
     WorkerRuntimeSupervisorActiveEntry, WorkerRuntimeSupervisorReapingEntry,
