@@ -1752,11 +1752,14 @@ impl WorkerRuntime<()> {
             if remaining.is_zero() {
                 return Ok(false);
             }
-            // 確定時刻がないロック取得も期限内に照会する機会を残す。
-            // 最終区間では残り時間を一度に消費せず、実確定時刻の最終照会も維持する。
-            std::thread::sleep(
-                (remaining / 2).min(std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS)),
-            );
+            let poll = std::time::Duration::from_millis(WORKER_REAPER_WAIT_POLL_MS);
+            if remaining <= poll {
+                // 最終区間だけは実行権を譲りながら再照会し、時刻証跡のない
+                // ロック取得も期限内に観測する。通常の待機周期を増やさない。
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(poll);
+            }
         }
     }
 
