@@ -2395,6 +2395,7 @@ impl<K, A, R> WorkerRuntimeSupervisor<K, A, R> {
                     Ok(false) => {
                         return Ok((Some(WorkerRuntimeSupervisorAction::Deadline(target)), None))
                     }
+                    // Ok(true)は直前の分岐で回収票を除去し、必ずreturnまたはcontinueする。
                     Ok(true) => unreachable!(),
                 }
             }
@@ -3181,13 +3182,13 @@ mod tests {
         impl WorkerRuntimeSupervisorReapingEntry<u32, ()> for Entry {
             type DeadlineTarget = u32;
             fn from_terminal(_: u32, _: ()) -> Self {
-                unreachable!()
+                panic!("試験は回収票を直接登録するためactive終端移管は発生しない")
             }
             fn from_stop(_: u32, _: ()) -> Self {
-                unreachable!()
+                panic!("試験は回収票を直接登録するためactive停止移管は発生しない")
             }
             fn from_reset(_: u32, _: ()) -> Self {
-                unreachable!()
+                panic!("試験は回収票を直接登録するためactiveリセット移管は発生しない")
             }
             fn supervisor_is_finished(&self) -> Result<bool, Failure> {
                 if let Some(error) = self.error {
