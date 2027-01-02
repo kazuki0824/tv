@@ -113,3 +113,34 @@ mod retention {
             .unwrap();
     }
 }
+
+mod callback_delivery {
+    use crate::{FilterCallbackDeliveryPermit, FilterEventDeliverySnapshot};
+    use maleicacid_tuner_hal2_demux::FilterCallbackPermit;
+    use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId};
+
+    fn forbidden_callback(
+        gate: FilterCallbackPermit,
+        origin: crate::registry::CallbackSnapshotOrigin,
+    ) {
+        let _ = FilterCallbackDeliveryPermit {
+            origin,
+            gate,
+            object_id: AidlObjectId(1),
+            object_generation: AidlObjectGeneration(1),
+            filter_id: 1,
+        };
+    }
+
+    fn forbidden_snapshot() {
+        let _ = FilterEventDeliverySnapshot {
+            origin: None,
+            object_id: AidlObjectId(1),
+            generation: AidlObjectGeneration(1),
+            filter_id: 1,
+            delivery_generation: 1,
+            // コンパイル による型検査専用で、関数は実行されない。
+            delivery: unreachable!(),
+        };
+    }
+}

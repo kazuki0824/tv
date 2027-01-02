@@ -9,7 +9,7 @@ use android_hardware_tv_tuner::aidl::android::hardware::tv::tuner::{
 use binder::Strong;
 use maleicacid_tuner_hal2_binder_adapter::{AidlObjectGeneration, AidlObjectId};
 use maleicacid_tuner_hal2_common::{
-    compose_primary_cleanup_failure, HalError, HalErrorDetail, HalInternalKind,
+    compose_primary_cleanup_failure, fail_after_cleanup, HalError, HalErrorDetail, HalInternalKind,
 };
 use maleicacid_tuner_hal2_demux::DvrStatusEvent;
 use maleicacid_tuner_hal2_service_runtime::{
@@ -342,15 +342,23 @@ pub fn is_playback_dvr(
     dvr_status_metadata_snapshot(&context.runtime(), handle).map(|snapshot| snapshot.is_playback)
 }
 
-// 起床の失敗でも確定済みFilter eventの直接配送を試行する。
-// 配送失敗は既存Filter callback診断に記録され、wake失敗と混同しない。
+// 消費・起床の失敗でも確定済みFilter eventの直接配送を試行する。
+// 配送失敗は既存Filter callback診断に記録され、消費・wake失敗と混同しない。
 fn wake_and_dispatch_playback_filter_events(
+    consume_result: Result<(), HalError>,
     wake: impl FnOnce() -> Result<(), HalError>,
     dispatch: impl FnOnce() -> Result<(), HalError>,
 ) -> Result<(), HalError> {
     let wake_result = wake();
     let _recorded_delivery_failure = dispatch();
-    wake_result
+    match consume_result {
+        Ok(()) => wake_result,
+        Err(primary) => fail_after_cleanup(
+            "Playback consume failed and Filter wake failed",
+            primary,
+            wake_result,
+        ),
+    }
 }
 
 fn consume_playback_dvr_once(
@@ -358,9 +366,22 @@ fn consume_playback_dvr_once(
     handle: AidlObjectHandle,
 ) -> Result<(), HalError> {
     let runtime = context.runtime();
-    let events = maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::consume_playback_dvr_for_object(
-        &runtime, handle.object_id(), handle.generation())?;
+    let (events, consume_result) = match TunerServiceRuntime::consume_playback_dvr_for_object(
+        &runtime,
+        handle.object_id(),
+        handle.generation(),
+    ) {
+        Ok(batch) => {
+            let (snapshots, _) = batch.into_parts();
+            (snapshots, Ok(()))
+        }
+        Err(failure) => {
+            let (error, snapshots) = failure.into_parts();
+            (snapshots, Err(error))
+        }
+    };
     wake_and_dispatch_playback_filter_events(
+        consume_result,
         || maleicacid_tuner_hal2_service_runtime::notify_filter_delivery_change(&runtime),
         || dispatch_filter_event_snapshots(context, events),
     )
@@ -1474,30 +1495,14 @@ pub(crate) mod tests {
         BnDvrCallback::new_binder(TestDvrCallback { state }, BinderFeatures::default())
     }
 
-    fn record_dvr_callback_registration_for_test(
-        runtime: &SharedTunerRuntime,
-        handle: AidlObjectHandle,
-    ) {
-        let mut guard = runtime.lock().unwrap();
-        let outcome = guard.record_callback_artifact_after_owner_ready_use_case(
-            AidlObjectKind::Dvr,
-            handle.object_id(),
-            handle.generation(),
-            AidlApi::DemuxOpenDvr,
-            Ok(()),
-        );
-        guard
-            .finish_callback_registration_after_artifact_result_use_case(outcome, None)
-            .unwrap();
-    }
-
     fn open_dvr_for_test(
-        runtime: &SharedTunerRuntime,
+        context: &SharedAidlServiceContext,
         demux: AidlObjectHandle,
         kind: DvrOpenKind,
-    ) -> AidlObjectHandle {
+    ) -> (AidlObjectHandle, Arc<CallbackState>) {
+        let runtime = context.runtime();
         let dvr_open = ObjectMethodUseCase::execute_after_live(
-            runtime,
+            &runtime,
             demux.object_id(),
             demux.generation(),
             AidlObjectKind::Demux,
@@ -1525,18 +1530,27 @@ pub(crate) mod tests {
             dvr_open.runtime_entry.object_id(),
             dvr_open.runtime_entry.generation(),
         );
+        let state = Arc::new(CallbackState::default());
+        let callback = new_test_callback(Arc::clone(&state));
+        let artifact = context
+            .prepare_dvr_callback_artifact(handle, &callback)
+            .unwrap();
+        context
+            .commit_child_callback_artifact(handle, AidlApi::DemuxOpenDvr, artifact)
+            .unwrap();
         runtime
             .lock()
             .unwrap()
             .commit_prepared_child_object(handle.object_id(), handle.generation())
             .expect("DVRを公開確定する");
-        handle
+        (handle, state)
     }
 
     fn build_started_playback_dvr_context() -> (
         SharedAidlServiceContext,
         SharedTunerRuntime,
         AidlObjectHandle,
+        Arc<CallbackState>,
     ) {
         let runtime = Arc::new(Mutex::new(
             maleicacid_tuner_hal2_service_runtime::TunerServiceRuntime::new(),
@@ -1557,7 +1571,7 @@ pub(crate) mod tests {
             demux_entry.object_id(),
             demux_entry.generation(),
         );
-        let handle = open_dvr_for_test(&runtime, demux, DvrOpenKind::Playback);
+        let (handle, state) = open_dvr_for_test(&context, demux, DvrOpenKind::Playback);
         ObjectMethodUseCase::execute_after_live(
             &runtime,
             handle.object_id(),
@@ -1597,7 +1611,7 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        (context, runtime, handle)
+        (context, runtime, handle, state)
     }
 
     #[test]
@@ -1661,7 +1675,7 @@ pub(crate) mod tests {
 
     #[test]
     fn notifier_diagnostic_record_does_not_disable_healthy_dvr() {
-        let (context, runtime, handle) = build_started_playback_dvr_context();
+        let (context, runtime, handle, _state) = build_started_playback_dvr_context();
         let failure_state = runtime.lock().unwrap().failure_state();
         record_dvr_notifier_cleanup_control_failure(
             &context,
@@ -1677,7 +1691,7 @@ pub(crate) mod tests {
 
     #[test]
     fn notifier_reap_without_cleanup_obligation_keeps_service_ready() {
-        let (context, runtime, handle) = build_started_playback_dvr_context();
+        let (context, runtime, handle, _state) = build_started_playback_dvr_context();
         let failure_state = runtime.lock().unwrap().failure_state();
         enqueue_cleanup_retry_after_notifier_reap(&context, handle);
         assert!(!failure_state.snapshot().service_critical);
@@ -1687,7 +1701,7 @@ pub(crate) mod tests {
     fn notifier_failure_during_owned_close_keeps_service_ready() {
         use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
         use maleicacid_tuner_hal2_service_runtime::close_object_use_case;
-        let (context, runtime, handle) = build_started_playback_dvr_context();
+        let (context, runtime, handle, _state) = build_started_playback_dvr_context();
         let mut guard = runtime.lock().unwrap();
         let plan = close_object_use_case(
             &mut guard,
@@ -1735,22 +1749,25 @@ pub(crate) mod tests {
         }
     }
 
-    struct TestNotifierExecutor<F>(F);
+    struct TestNotifierExecutor<'a, F>(
+        crate::object_runtime::AidlObjectArtifactCleanupExecutor<'a>,
+        F,
+    );
     impl<F: FnMut(ObjectArtifactCleanupCommand) -> Result<(), ObjectCloseCleanupFailure>>
-        ObjectArtifactCleanupExecutor for TestNotifierExecutor<F>
+        ObjectArtifactCleanupExecutor for TestNotifierExecutor<'_, F>
     {
         fn execute_callback_cleanup(
             &mut self,
-            _: ObjectArtifactCleanupCommand,
+            command: ObjectArtifactCleanupCommand,
         ) -> Result<(), ObjectCloseCleanupFailure> {
-            panic!("callbackを登録していません")
+            self.0.execute_callback_cleanup(command)
         }
 
         fn execute_dvr_status_notifier_cleanup(
             &mut self,
             command: ObjectArtifactCleanupCommand,
         ) -> Result<(), ObjectCloseCleanupFailure> {
-            (self.0)(command)
+            (self.1)(command)
         }
     }
 
@@ -1774,7 +1791,8 @@ pub(crate) mod tests {
                             entry.object_id(),
                             entry.generation(),
                         );
-                        let dvr = open_dvr_for_test(&runtime, demux, kind);
+                        let context = crate::service_context::AidlServiceContext::from_shared_runtime_for_test(runtime.clone());
+                        let (dvr, _) = open_dvr_for_test(&context, demux, kind);
                         let mut receipt = if receipt_order != 0 {
                             let worker = DvrNotifierStart::register(
                                 &mut runtime.lock().unwrap(),
@@ -1803,7 +1821,7 @@ pub(crate) mod tests {
                         let report = plan.execute_terminalization_report_with_executor(
                             &mut RuntimeExecutor(&runtime),
                             &mut NoDomainCleanup,
-                            &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
+                            &mut TestNotifierExecutor(crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context, None), |command: ObjectArtifactCleanupCommand| {
                                 let mut calls = 0;
                                 let mut held = None;
                                 let result = finish_dvr_status_notifier_cleanup_with(
@@ -1849,6 +1867,7 @@ pub(crate) mod tests {
                         assert!(matches!(result, Ok(false)));
                         assert!(report.first_error().is_none());
                         assert!(drop_leak_cleanup_supervised_targets(&report).is_none());
+                        assert!(context.dvr_callback_for_owner(dvr).unwrap().is_none());
                         let mut runtime = runtime.lock().unwrap();
                         assert_eq!(
                             maleicacid_tuner_hal2_service_runtime::aidl_object_cleanup_disposition(
@@ -1876,6 +1895,9 @@ pub(crate) mod tests {
         use maleicacid_tuner_hal2_common::WorkerCleanupFailureKind;
         for fail in [false, true] {
             let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+            let context = crate::service_context::AidlServiceContext::from_shared_runtime_for_test(
+                runtime.clone(),
+            );
             let entry = runtime
                 .lock()
                 .unwrap()
@@ -1885,8 +1907,8 @@ pub(crate) mod tests {
                 .0;
             let demux =
                 AidlObjectHandle::new(AidlObjectKind::Demux, entry.object_id(), entry.generation());
-            let first = open_dvr_for_test(&runtime, demux, DvrOpenKind::Playback);
-            let second = open_dvr_for_test(&runtime, demux, DvrOpenKind::Record);
+            let (first, _) = open_dvr_for_test(&context, demux, DvrOpenKind::Playback);
+            let (second, _) = open_dvr_for_test(&context, demux, DvrOpenKind::Record);
             let receipt = |handle: AidlObjectHandle, fail| {
                 let worker = DvrNotifierStart::register(
                     &mut runtime.lock().unwrap(),
@@ -1923,47 +1945,58 @@ pub(crate) mod tests {
             let report = plan.execute_terminalization_report_with_executor(
                 &mut RuntimeExecutor(&runtime),
                 &mut NoDomainCleanup,
-                &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
-                    let result =
-                        finish_dvr_status_notifier_cleanup_with(&runtime, &command, None, || {
-                            if command.object_id() == first.object_id() {
-                                Ok(None)
-                            } else {
-                                Ok(Some(WorkerRuntimeSupervisorStopDisposition::ReapingPending))
-                            }
-                        });
-                    if command.object_id() == first.object_id() {
-                        assert!(matches!(&result, Err(HalError::Busy { .. })));
-                        first_receipt
-                            .take()
-                            .unwrap()
-                            .finish(&mut runtime.lock().unwrap())
-                            .unwrap();
-                    } else {
-                        assert!(matches!(
-                            &result,
-                            Err(HalError::WorkerCleanupFailed {
-                                kind: WorkerCleanupFailureKind::Executing
-                            })
-                        ));
-                        if fail {
-                            second_receipt
+                &mut TestNotifierExecutor(
+                    crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context, None),
+                    |command: ObjectArtifactCleanupCommand| {
+                        let result = finish_dvr_status_notifier_cleanup_with(
+                            &runtime,
+                            &command,
+                            None,
+                            || {
+                                if command.object_id() == first.object_id() {
+                                    Ok(None)
+                                } else {
+                                    Ok(Some(WorkerRuntimeSupervisorStopDisposition::ReapingPending))
+                                }
+                            },
+                        );
+                        if command.object_id() == first.object_id() {
+                            assert!(matches!(&result, Err(HalError::Busy { .. })));
+                            first_receipt
                                 .take()
                                 .unwrap()
                                 .finish(&mut runtime.lock().unwrap())
                                 .unwrap();
-                            expected_error = Some(
-                                command
-                                    .dvr_notifier_cleanup_release(&runtime.lock().unwrap())
-                                    .unwrap_err()
-                                    .into_error(),
-                            );
+                        } else {
+                            assert!(matches!(
+                                &result,
+                                Err(HalError::WorkerCleanupFailed {
+                                    kind: WorkerCleanupFailureKind::Executing
+                                })
+                            ));
+                            if fail {
+                                second_receipt
+                                    .take()
+                                    .unwrap()
+                                    .finish(&mut runtime.lock().unwrap())
+                                    .unwrap();
+                                expected_error = Some(
+                                    command
+                                        .dvr_notifier_cleanup_release(&runtime.lock().unwrap())
+                                        .unwrap_err()
+                                        .into_error(),
+                                );
+                            }
                         }
-                    }
-                    result.map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
-                }),
+                        result
+                            .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
+                    },
+                ),
             );
             let (result, report) = report.finish(&mut runtime.lock().unwrap());
+            for handle in [first, second] {
+                assert!(context.dvr_callback_for_owner(handle).unwrap().is_none());
+            }
             match expected_error {
                 Some(expected) => {
                     assert!(
@@ -2027,6 +2060,10 @@ pub(crate) mod tests {
             for mode in [0, 1, 2, 3, 4] {
                 let fixture = || {
                     let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                    let context =
+                        crate::service_context::AidlServiceContext::from_shared_runtime_for_test(
+                            runtime.clone(),
+                        );
                     let entry = runtime
                         .lock()
                         .unwrap()
@@ -2039,17 +2076,18 @@ pub(crate) mod tests {
                         entry.object_id(),
                         entry.generation(),
                     );
-                    let dvr = open_dvr_for_test(&runtime, demux, kind);
+                    let (dvr, _) = open_dvr_for_test(&context, demux, kind);
                     let registration = DvrNotifierStart::register(
                         &mut runtime.lock().unwrap(),
                         dvr.object_id(),
                         dvr.generation(),
                     )
                     .unwrap();
-                    (runtime, dvr, registration)
+                    (context, dvr, registration)
                 };
-                let (runtime, dvr, registration) = fixture();
-                let (_foreign_runtime, foreign_dvr, foreign) = fixture();
+                let (context, dvr, registration) = fixture();
+                let runtime = context.runtime();
+                let (_foreign_context, foreign_dvr, foreign) = fixture();
                 assert_eq!(dvr, foreign_dvr);
                 let mut registration = Some(registration);
                 let mut foreign = Some(foreign);
@@ -2067,47 +2105,55 @@ pub(crate) mod tests {
                 let report = plan.execute_terminalization_report_with_executor(
                     &mut RuntimeExecutor(&runtime),
                     &mut NoDomainCleanup,
-                    &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
-                        let result = finish_dvr_status_notifier_cleanup_with(
-                            &runtime,
-                            &command,
-                            None,
-                            || {
-                                if mode == 1 {
-                                    foreign
-                                        .take()
-                                        .unwrap()
-                                        .cancel_unstarted(&mut runtime.lock().unwrap())
-                                        .unwrap();
-                                    assert!(matches!(
-                                        command
-                                            .dvr_notifier_cleanup_release(&runtime.lock().unwrap()),
-                                        Ok(WorkerReaperRelease::Pending)
-                                    ));
-                                } else if mode != 3 {
-                                    registration
-                                        .take()
-                                        .unwrap()
-                                        .cancel_unstarted(&mut runtime.lock().unwrap())
-                                        .unwrap();
-                                }
-                                if mode == 4 {
-                                    return Err(HalError::ServiceRuntimeLockPoisoned {
-                                        operation: "停止照会失敗を注入",
-                                    });
-                                }
-                                Ok(if mode >= 2 {
-                                    Some(WorkerRuntimeSupervisorStopDisposition::StartPending)
-                                } else {
-                                    None
-                                })
-                            },
-                        );
-                        result
-                            .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
-                    }),
+                    &mut TestNotifierExecutor(
+                        crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(
+                            &context, None,
+                        ),
+                        |command: ObjectArtifactCleanupCommand| {
+                            let result = finish_dvr_status_notifier_cleanup_with(
+                                &runtime,
+                                &command,
+                                None,
+                                || {
+                                    if mode == 1 {
+                                        foreign
+                                            .take()
+                                            .unwrap()
+                                            .cancel_unstarted(&mut runtime.lock().unwrap())
+                                            .unwrap();
+                                        assert!(matches!(
+                                            command.dvr_notifier_cleanup_release(
+                                                &runtime.lock().unwrap()
+                                            ),
+                                            Ok(WorkerReaperRelease::Pending)
+                                        ));
+                                    } else if mode != 3 {
+                                        registration
+                                            .take()
+                                            .unwrap()
+                                            .cancel_unstarted(&mut runtime.lock().unwrap())
+                                            .unwrap();
+                                    }
+                                    if mode == 4 {
+                                        return Err(HalError::ServiceRuntimeLockPoisoned {
+                                            operation: "停止照会失敗を注入",
+                                        });
+                                    }
+                                    Ok(if mode >= 2 {
+                                        Some(WorkerRuntimeSupervisorStopDisposition::StartPending)
+                                    } else {
+                                        None
+                                    })
+                                },
+                            );
+                            result.map_err(|error| {
+                                ObjectCloseCleanupFailure::new(command.step(), error)
+                            })
+                        },
+                    ),
                 );
                 let (result, report) = report.finish(&mut runtime.lock().unwrap());
+                assert!(context.dvr_callback_for_owner(dvr).unwrap().is_none());
                 if mode == 0 || mode == 2 {
                     assert!(matches!(result, Ok(false)));
                     assert!(report.first_error().is_none());
@@ -2218,7 +2264,7 @@ pub(crate) mod tests {
             .0;
         let demux =
             AidlObjectHandle::new(AidlObjectKind::Demux, entry.object_id(), entry.generation());
-        let dvr = open_dvr_for_test(&runtime, demux, kind);
+        let (dvr, _) = open_dvr_for_test(context, demux, kind);
         let target = if parent { demux } else { dvr };
         let supervisor = context.dvr_status_notifier_supervisor();
         let weak = Arc::downgrade(&supervisor);
@@ -2292,7 +2338,7 @@ pub(crate) mod tests {
         Option<HeldNotifierStart>,
     ) {
         let runtime = context.runtime();
-        let (target, _dvr, observed_stop, release, held_start) =
+        let (target, dvr, observed_stop, release, held_start) =
             start_dvr_stop_fixture_for_test(context, kind, parent, start_pending);
         let maleicacid_tuner_hal2_service_runtime::ObjectDropLeakQuarantineStart::Prepared(plan) =
             quarantine_object_drop_leak_use_case(
@@ -2307,13 +2353,17 @@ pub(crate) mod tests {
         let report = plan.execute_terminalization_report_with_executor(
             &mut RuntimeExecutor(&runtime),
             &mut NoDomainCleanup,
-            &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
-                // 初回の停止受付だけを競合として注入し、物理隔離は正規の計画を実行する。
-                finish_dvr_status_notifier_cleanup_with(&runtime, &command, None, || Ok(None))
-                    .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
-            }),
+            &mut TestNotifierExecutor(
+                crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(context, None),
+                |command: ObjectArtifactCleanupCommand| {
+                    // 初回の停止受付だけを競合として注入し、物理隔離は正規の計画を実行する。
+                    finish_dvr_status_notifier_cleanup_with(&runtime, &command, None, || Ok(None))
+                        .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
+                },
+            ),
         );
         let (result, diagnostic) = report.finish(&mut runtime.lock().unwrap());
+        assert!(context.dvr_callback_for_owner(dvr).unwrap().is_none());
         assert!(matches!(result, Ok(true)));
         assert!(matches!(
             diagnostic.first_error().unwrap().into_error(),
@@ -2339,6 +2389,10 @@ pub(crate) mod tests {
                 for stop_case in [0, 1, 2, 3] {
                     for fail in [false, true] {
                         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                        let context =
+                            crate::service_context::AidlServiceContext::from_shared_runtime_for_test(
+                                runtime.clone(),
+                            );
                         let entry = runtime
                             .lock()
                             .unwrap()
@@ -2351,7 +2405,7 @@ pub(crate) mod tests {
                             entry.object_id(),
                             entry.generation(),
                         );
-                        let dvr = open_dvr_for_test(&runtime, demux, kind);
+                        let (dvr, _) = open_dvr_for_test(&context, demux, kind);
                         let target = if parent { demux } else { dvr };
                         let worker = DvrNotifierStart::register(
                             &mut runtime.lock().unwrap(),
@@ -2422,7 +2476,9 @@ pub(crate) mod tests {
                         else { panic!("隔離planを準備できません") };
                         let report = plan.execute_terminalization_report_with_executor(
                             &mut RuntimeExecutor(&runtime), &mut NoDomainCleanup,
-                            &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
+                            &mut TestNotifierExecutor(
+                                crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context,None),
+                                |command: ObjectArtifactCleanupCommand| {
                                 let mut held = None;
                                 let result = finish_dvr_status_notifier_cleanup_with(&runtime,&command,None,|| {
                                     if stop_case == 1 {
@@ -2440,6 +2496,7 @@ pub(crate) mod tests {
                             })
                         );
                         let (result, diagnostic) = report.finish(&mut runtime.lock().unwrap());
+                        assert!(context.dvr_callback_for_owner(dvr).unwrap().is_none());
                         assert!(matches!(result, Ok(true)));
                         let disposition = || {
                             aidl_object_cleanup_disposition(
@@ -2576,7 +2633,11 @@ pub(crate) mod tests {
                         entry.object_id(),
                         entry.generation(),
                     );
-                    let dvr = open_dvr_for_test(&runtime, demux, kind);
+                    let context =
+                        crate::service_context::AidlServiceContext::from_shared_runtime_for_test(
+                            runtime.clone(),
+                        );
+                    let (dvr, _) = open_dvr_for_test(&context, demux, kind);
                     let target = if parent { demux } else { dvr };
                     let registration = DvrNotifierStart::register(
                         &mut runtime.lock().unwrap(),
@@ -2693,6 +2754,9 @@ pub(crate) mod tests {
                         let mut expected_failure = None;
                         let mut stop_calls = 0;
                         let mut artifact = TestNotifierExecutor(
+                            crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(
+                                &context, None,
+                            ),
                             |command: ObjectArtifactCleanupCommand| {
                                 let deadline = (path == 2)
                                     .then(|| Instant::now() + Duration::from_millis(150));
@@ -2764,6 +2828,7 @@ pub(crate) mod tests {
                                 &mut artifact,
                             );
                             let (result, report) = report.finish(&mut runtime.lock().unwrap());
+                            assert!(context.dvr_callback_for_owner(dvr).unwrap().is_none());
                             if let Some(expected) = expected_failure {
                                 assert!(
                                     matches!(result, Err(maleicacid_tuner_hal2_service_runtime::ObjectCleanupFinishError::Failed(ref e)) if e == &expected)
@@ -2798,6 +2863,7 @@ pub(crate) mod tests {
                                 &mut runtime.lock().unwrap(),
                                 completion,
                             );
+                            assert!(context.dvr_callback_for_owner(dvr).unwrap().is_none());
                             if path == 1 || order == 3 {
                                 assert!(result.is_err());
                                 let error = report.first_error().unwrap().into_error();
@@ -2811,6 +2877,7 @@ pub(crate) mod tests {
                                         &mut RuntimeExecutor(&runtime),
                                         &mut NoDomainCleanup,
                                         &mut TestNotifierExecutor(
+crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context,None),
                                             |command: ObjectArtifactCleanupCommand| {
                                                 finish_dvr_status_notifier_cleanup_with(
                                                     &runtime,
@@ -2876,7 +2943,11 @@ pub(crate) mod tests {
                         entry.object_id(),
                         entry.generation(),
                     );
-                    let dvr = open_dvr_for_test(&runtime, demux, kind);
+                    let context =
+                        crate::service_context::AidlServiceContext::from_shared_runtime_for_test(
+                            runtime.clone(),
+                        );
+                    let (dvr, _) = open_dvr_for_test(&context, demux, kind);
                     let registration = DvrNotifierStart::register(
                         &mut runtime.lock().unwrap(),
                         dvr.object_id(),
@@ -3002,7 +3073,7 @@ pub(crate) mod tests {
                         let (completion, report) = begin().execute_cleanup_report_with_executor(
                             &mut RuntimeExecutor(&runtime),
                             &mut NoDomainCleanup,
-                            &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
+                            &mut TestNotifierExecutor(crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context, None), |command: ObjectArtifactCleanupCommand| {
                                 let deadline = Instant::now() + Duration::from_millis(100);
                                 let mut starting = 0;
                                 let mut confirmed = false;
@@ -3048,6 +3119,9 @@ pub(crate) mod tests {
                         let result =
                             finish_object_close_use_case(&mut runtime.lock().unwrap(), completion);
                         assert_eq!(result.is_ok(), outcome == 0);
+                        if outcome == 0 {
+                            assert!(context.dvr_callback_for_owner(dvr).unwrap().is_none());
+                        }
                         match outcome {
                             0 => assert!(report.first_error().is_none()),
                             1 => assert!(matches!(
@@ -3080,33 +3154,32 @@ pub(crate) mod tests {
                             // 遅い実回収票は同じcloseの再試行で受理し、停止を再要求しない。
                             let (completion, report) = begin()
                                 .execute_cleanup_report_with_executor(
-                                    &mut RuntimeExecutor(&runtime),
-                                    &mut NoDomainCleanup,
-                                    &mut TestNotifierExecutor(
-                                        |command: ObjectArtifactCleanupCommand| {
-                                            finish_dvr_status_notifier_cleanup_with(
-                                                &runtime,
-                                                &command,
-                                                None,
-                                                || panic!("受理済みの票を再照会しません"),
-                                            )
-                                            .map_err(
-                                                |error| {
-                                                    ObjectCloseCleanupFailure::new(
-                                                        command.step(),
-                                                        error,
-                                                    )
-                                                },
-                                            )
-                                        },
+                                &mut RuntimeExecutor(&runtime),
+                                &mut NoDomainCleanup,
+                                &mut TestNotifierExecutor(
+                                    crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(
+                                        &context, None,
                                     ),
-                                );
+                                    |command: ObjectArtifactCleanupCommand| {
+                                        finish_dvr_status_notifier_cleanup_with(
+                                            &runtime,
+                                            &command,
+                                            None,
+                                            || panic!("受理済みの票を再照会しません"),
+                                        )
+                                        .map_err(|error| {
+                                            ObjectCloseCleanupFailure::new(command.step(), error)
+                                        })
+                                    },
+                                ),
+                            );
                             assert!(report.first_error().is_none());
                             assert!(finish_object_close_use_case(
                                 &mut runtime.lock().unwrap(),
                                 completion
                             )
                             .is_ok());
+                            assert!(context.dvr_callback_for_owner(dvr).unwrap().is_none());
                         }
                     });
                 }
@@ -3123,6 +3196,10 @@ pub(crate) mod tests {
             for parent in [false, true] {
                 for contention in [0, 1, 2] {
                     let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+                    let context =
+                        crate::service_context::AidlServiceContext::from_shared_runtime_for_test(
+                            runtime.clone(),
+                        );
                     let entry = runtime
                         .lock()
                         .unwrap()
@@ -3135,7 +3212,7 @@ pub(crate) mod tests {
                         entry.object_id(),
                         entry.generation(),
                     );
-                    let dvr = open_dvr_for_test(&runtime, demux, kind);
+                    let (dvr, _) = open_dvr_for_test(&context, demux, kind);
                     let worker = DvrNotifierStart::register(
                         &mut runtime.lock().unwrap(),
                         dvr.object_id(),
@@ -3167,34 +3244,43 @@ pub(crate) mod tests {
                     let (completion, report) = attempt.execute_cleanup_report_with_executor(
                         &mut RuntimeExecutor(&runtime),
                         &mut NoDomainCleanup,
-                        &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
-                            let mut held = None;
-                            let result = finish_dvr_status_notifier_cleanup_with(
-                                &runtime,
-                                &command,
-                                (contention == 2).then(|| Instant::now() + Duration::from_secs(1)),
-                                || {
-                                    receipt
-                                        .take()
-                                        .unwrap()
-                                        .finish(&mut runtime.lock().unwrap())
-                                        .unwrap();
-                                    if contention == 1 {
-                                        held = Some(runtime.lock().unwrap());
-                                        Ok(Some(WorkerRuntimeSupervisorStopDisposition::Complete))
-                                    } else {
-                                        Ok(None)
-                                    }
-                                },
-                            );
-                            drop(held);
-                            result.map_err(|error| {
-                                ObjectCloseCleanupFailure::new(command.step(), error)
-                            })
-                        }),
+                        &mut TestNotifierExecutor(
+                            crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(
+                                &context, None,
+                            ),
+                            |command: ObjectArtifactCleanupCommand| {
+                                let mut held = None;
+                                let result = finish_dvr_status_notifier_cleanup_with(
+                                    &runtime,
+                                    &command,
+                                    (contention == 2)
+                                        .then(|| Instant::now() + Duration::from_secs(1)),
+                                    || {
+                                        receipt
+                                            .take()
+                                            .unwrap()
+                                            .finish(&mut runtime.lock().unwrap())
+                                            .unwrap();
+                                        if contention == 1 {
+                                            held = Some(runtime.lock().unwrap());
+                                            Ok(Some(
+                                                WorkerRuntimeSupervisorStopDisposition::Complete,
+                                            ))
+                                        } else {
+                                            Ok(None)
+                                        }
+                                    },
+                                );
+                                drop(held);
+                                result.map_err(|error| {
+                                    ObjectCloseCleanupFailure::new(command.step(), error)
+                                })
+                            },
+                        ),
                     );
                     let result =
                         finish_object_close_use_case(&mut runtime.lock().unwrap(), completion);
+                    assert!(context.dvr_callback_for_owner(dvr).unwrap().is_none());
                     if contention == 1 {
                         assert!(result.is_err());
                         assert!(matches!(
@@ -3204,17 +3290,22 @@ pub(crate) mod tests {
                         let (completion, report) = begin().execute_cleanup_report_with_executor(
                             &mut RuntimeExecutor(&runtime),
                             &mut NoDomainCleanup,
-                            &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
-                                finish_dvr_status_notifier_cleanup_with(
-                                    &runtime,
-                                    &command,
-                                    None,
-                                    || panic!("受理済みの票を再照会しません"),
-                                )
-                                .map_err(|error| {
-                                    ObjectCloseCleanupFailure::new(command.step(), error)
-                                })
-                            }),
+                            &mut TestNotifierExecutor(
+                                crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(
+                                    &context, None,
+                                ),
+                                |command: ObjectArtifactCleanupCommand| {
+                                    finish_dvr_status_notifier_cleanup_with(
+                                        &runtime,
+                                        &command,
+                                        None,
+                                        || panic!("受理済みの票を再照会しません"),
+                                    )
+                                    .map_err(|error| {
+                                        ObjectCloseCleanupFailure::new(command.step(), error)
+                                    })
+                                },
+                            ),
                         );
                         assert!(report.first_error().is_none());
                         assert!(finish_object_close_use_case(
@@ -3254,8 +3345,11 @@ pub(crate) mod tests {
             .unwrap();
         let demux =
             AidlObjectHandle::new(AidlObjectKind::Demux, entry.object_id(), entry.generation());
-        let first = open_dvr_for_test(&runtime, demux, DvrOpenKind::Playback);
-        let second = open_dvr_for_test(&runtime, demux, DvrOpenKind::Record);
+        let (first, _) = open_dvr_for_test(&context, demux, DvrOpenKind::Playback);
+        let (second, _) = open_dvr_for_test(&context, demux, DvrOpenKind::Record);
+        for handle in [first, second] {
+            assert!(context.dvr_callback_for_owner(handle).unwrap().is_some());
+        }
         let spawn = |handle: AidlObjectHandle| {
             let registration = DvrNotifierStart::register(
                 &mut runtime.lock().unwrap(),
@@ -3288,15 +3382,21 @@ pub(crate) mod tests {
         let report = plan.execute_terminalization_report_with_executor(
             &mut RuntimeExecutor(&runtime),
             &mut NoDomainCleanup,
-            &mut TestNotifierExecutor(|command: ObjectArtifactCleanupCommand| {
-                // 監督から取り出し済みの実join jobを試験側が保持している。
-                finish_dvr_status_notifier_cleanup_with(&runtime, &command, None, || {
-                    Ok(Some(WorkerRuntimeSupervisorStopDisposition::Complete))
-                })
-                .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
-            }),
+            &mut TestNotifierExecutor(
+                crate::object_runtime::AidlObjectArtifactCleanupExecutor::new(&context, None),
+                |command: ObjectArtifactCleanupCommand| {
+                    // 監督から取り出し済みの実join jobを試験側が保持している。
+                    finish_dvr_status_notifier_cleanup_with(&runtime, &command, None, || {
+                        Ok(Some(WorkerRuntimeSupervisorStopDisposition::Complete))
+                    })
+                    .map_err(|error| ObjectCloseCleanupFailure::new(command.step(), error))
+                },
+            ),
         );
         assert!(report.finish(&mut runtime.lock().unwrap()).0.unwrap());
+        for handle in [first, second] {
+            assert!(context.dvr_callback_for_owner(handle).unwrap().is_none());
+        }
 
         let diagnostic_count = || {
             let snapshot = context.diagnostic_snapshot().dvr_post_commit.unwrap();
@@ -3328,7 +3428,7 @@ pub(crate) mod tests {
 
     #[test]
     fn notifier_retry_after_quarantine_does_not_stop_service() {
-        let (context, runtime, handle) = build_started_playback_dvr_context();
+        let (context, runtime, handle, _state) = build_started_playback_dvr_context();
         let failure_state = runtime.lock().unwrap().failure_state();
         // 隔離planの作成だけでは物理cleanupの証明にならない。
         let outcome = crate::object_runtime::quarantine_drop_leak_object(&context, handle)
@@ -3363,13 +3463,7 @@ pub(crate) mod tests {
     fn old_dvr_worker_after_quarantine_cannot_consume_or_deliver_callback() {
         // 本番のPlayback消費・IDvrCallback配送入口を通す。
         // 通常の隔離前にはcallbackが配送可能であることも確認する。
-        let (context, runtime, handle) = build_started_playback_dvr_context();
-        let state = Arc::new(CallbackState::default());
-        let callback = new_test_callback(Arc::clone(&state));
-        context
-            .retain_dvr_callback_for_test(handle, &callback)
-            .expect("DVR callback登録");
-        record_dvr_callback_registration_for_test(&runtime, handle);
+        let (context, _runtime, handle, state) = build_started_playback_dvr_context();
         deliver_started_dvr_status(&context, handle).expect("隔離前の通知成功");
         assert_eq!(
             state.playback_statuses.lock().unwrap().as_slice(),
@@ -3412,14 +3506,7 @@ pub(crate) mod tests {
 
     #[test]
     fn deliver_started_dvr_status_emits_current_playback_status() {
-        let (context, runtime, handle) = build_started_playback_dvr_context();
-        let state = Arc::new(CallbackState::default());
-        let callback = new_test_callback(Arc::clone(&state));
-        context.clear_owner_callbacks_for_test(handle).unwrap();
-        context
-            .retain_dvr_callback_for_test(handle, &callback)
-            .unwrap();
-        record_dvr_callback_registration_for_test(&runtime, handle);
+        let (context, runtime, handle, state) = build_started_playback_dvr_context();
 
         deliver_started_dvr_status(&context, handle).unwrap();
 
@@ -3427,74 +3514,116 @@ pub(crate) mod tests {
             *state.playback_statuses.lock().unwrap(),
             vec![PlaybackStatus::SPACE_EMPTY]
         );
-        let snapshot = runtime
-            .lock()
-            .unwrap()
+        let guard = runtime.lock().unwrap();
+        let snapshot = guard
             .dvr_status_poll_snapshot_for_aidl_object(handle.object_id(), handle.generation())
             .unwrap();
+        assert!(snapshot.started);
         assert!(!snapshot.callback_unhealthy);
-        context.clear_owner_callbacks_for_test(handle).unwrap();
+        let diagnostics = guard.dvr_post_commit_notification_diagnostics().unwrap();
+        assert!(diagnostics.records().is_empty());
+        assert_eq!(diagnostics.dropped_count(), 0);
+        assert_eq!(diagnostics.record_failure_count(), 0);
     }
 
     #[test]
-    fn deliver_started_dvr_status_marks_unhealthy_on_binder_failure() {
-        let (context, runtime, handle) = build_started_playback_dvr_context();
-        let state = Arc::new(CallbackState::default());
-        state.fail_delivery.store(true, Ordering::Relaxed);
-        let callback = new_test_callback(Arc::clone(&state));
-        context.clear_owner_callbacks_for_test(handle).unwrap();
-        context
-            .retain_dvr_callback_for_test(handle, &callback)
-            .unwrap();
-        record_dvr_callback_registration_for_test(&runtime, handle);
+    fn deliver_started_dvr_status_distinguishes_binder_failure_from_missing_artifact() {
+        for missing_artifact in [false, true] {
+            let (context, runtime, handle, state) = build_started_playback_dvr_context();
+            assert!(context.dvr_callback_for_owner(handle).unwrap().is_some());
+            let expected_kind = if missing_artifact {
+                // 欠損を明示注入する対照。runtime登録は残し、配送失敗との区別を検査する。
+                context.clear_owner_callbacks_for_test(handle).unwrap();
+                DvrPostCommitNotificationFailureKind::CallbackArtifactLookup
+            } else {
+                state.fail_delivery.store(true, Ordering::Relaxed);
+                DvrPostCommitNotificationFailureKind::BinderDelivery
+            };
 
-        assert!(deliver_started_dvr_status(&context, handle).is_err());
+            // 確定済みstartの公開結果は成功のまま、配送失敗は局所診断へ記録する。
+            deliver_started_dvr_status(&context, handle).unwrap();
 
-        let snapshot = runtime
-            .lock()
-            .unwrap()
-            .dvr_status_poll_snapshot_for_aidl_object(handle.object_id(), handle.generation())
-            .unwrap();
-        assert!(snapshot.callback_unhealthy);
-        context.clear_owner_callbacks_for_test(handle).unwrap();
+            let guard = runtime.lock().unwrap();
+            let snapshot = guard
+                .dvr_status_poll_snapshot_for_aidl_object(handle.object_id(), handle.generation())
+                .unwrap();
+            assert!(snapshot.started);
+            assert_eq!(snapshot.callback_unhealthy, !missing_artifact);
+            assert!(state.playback_statuses.lock().unwrap().is_empty());
+            let diagnostics = guard.dvr_post_commit_notification_diagnostics().unwrap();
+            assert_eq!(diagnostics.dropped_count(), 0);
+            assert_eq!(diagnostics.record_failure_count(), 0);
+            assert_eq!(diagnostics.records().len(), 1);
+            let record = &diagnostics.records()[0];
+            assert_eq!(record.object_id, handle.object_id());
+            assert_eq!(record.generation, handle.generation());
+            assert_eq!(
+                record.phase,
+                DvrPostCommitNotificationPhase::InitialStatusDelivery
+            );
+            assert_eq!(record.failure_kind, expected_kind);
+            assert!(matches!(&record.error, HalError::CallbackFailed { .. }));
+        }
     }
 }
 
 #[cfg(test)]
 mod playback_filter_delivery_tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::RefCell;
 
     #[test]
-    fn wake_failure_does_not_skip_immediate_filter_delivery() {
-        let dispatched = Cell::new(false);
+    fn playback_filter_delivery_attempts_wake_and_dispatch_and_preserves_both_errors() {
+        let consume_error = HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "Playback consume failed after Filter commit",
+        );
         let wake_error =
-            HalError::internal(HalInternalKind::InvariantViolation, "Filter起床失敗を注入");
-        let result = wake_and_dispatch_playback_filter_events(
-            || Err(wake_error.clone()),
-            || {
-                dispatched.set(true);
-                Ok(())
-            },
+            HalError::internal(HalInternalKind::InvariantViolation, "Filter wake failed");
+        let delivery_error = HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "Filter配送側で診断済みの失敗",
         );
-        assert!(dispatched.get());
-        assert_eq!(result, Err(wake_error));
-    }
-
-    #[test]
-    fn recorded_callback_failure_does_not_abort_playback_notification_loop() {
-        let dispatched = Cell::new(false);
-        let result = wake_and_dispatch_playback_filter_events(
-            || Ok(()),
-            || {
-                dispatched.set(true);
-                Err(HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "Filter配送側で診断済みの失敗",
-                ))
-            },
-        );
-        assert!(dispatched.get());
-        assert!(result.is_ok());
+        for consume_failed in [false, true] {
+            for wake_failed in [false, true] {
+                for dispatch_failed in [false, true] {
+                    let calls = RefCell::new(Vec::new());
+                    let result = wake_and_dispatch_playback_filter_events(
+                        if consume_failed {
+                            Err(consume_error.clone())
+                        } else {
+                            Ok(())
+                        },
+                        || {
+                            calls.borrow_mut().push("wake");
+                            if wake_failed {
+                                Err(wake_error.clone())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        || {
+                            calls.borrow_mut().push("dispatch");
+                            if dispatch_failed {
+                                Err(delivery_error.clone())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    );
+                    assert_eq!(*calls.borrow(), ["wake", "dispatch"]);
+                    match (consume_failed, wake_failed) {
+                        (true, true) => {
+                            let error = result.unwrap_err();
+                            assert_eq!(error.primary_error(), &consume_error);
+                            assert_eq!(error.cleanup_error(), Some(&wake_error));
+                        }
+                        (true, false) => assert_eq!(result, Err(consume_error.clone())),
+                        (false, true) => assert_eq!(result, Err(wake_error.clone())),
+                        (false, false) => assert_eq!(result, Ok(())),
+                    }
+                }
+            }
+        }
     }
 }

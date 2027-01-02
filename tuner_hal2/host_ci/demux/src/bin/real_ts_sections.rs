@@ -3,10 +3,11 @@ use maleicacid_tuner_hal2_common::TsPacketCompletionBuffer;
 use maleicacid_tuner_hal2_demux::{
     AvFileIdentity, AvHandleReleaseDescriptor, AvHandleReleaseOutcome, AvMediaEventDescriptor,
     AvSettings, AvStreamKind, AvStreamTypeConfig, DemuxRuntime, FilterAvHandleReleaseRequest,
-    FilterAvStreamTypeRuntimeRequest, FilterConfig, FilterConfigKind, FilterOpenType,
-    FilterRuntimeConfigureRequest, FilterRuntimeOperationRequest, FilterRuntimeRegistrationRequest,
-    OpenFilterRequest, PipelineDiagnostic, PipelineGeneratedEvent, SectionCondition,
-    SectionConditionKind, TsInputOrigin, ValidatedPacketIngressRequest, ValidatedTsPacket,
+    FilterAvStreamTypeRuntimeRequest, FilterCallbackEvent, FilterConfig, FilterConfigKind,
+    FilterOpenType, FilterRuntimeConfigureRequest, FilterRuntimeOperationRequest,
+    FilterRuntimeRegistrationRequest, OpenFilterRequest, PipelineDiagnostic,
+    PipelineGeneratedEvent, SectionCondition, SectionConditionKind, TsInputOrigin,
+    ValidatedPacketIngressRequest, ValidatedTsPacket,
 };
 use maleicacid_tuner_hal2_fmq::{host_ci_queue_snapshots, host_ci_reset_queue_registry};
 use std::fs::File;
@@ -156,7 +157,7 @@ impl Capture {
     fn record_video(
         &mut self,
         filter_id: i32,
-        descriptor: AvMediaEventDescriptor,
+        descriptor: &AvMediaEventDescriptor,
     ) -> Result<(), String> {
         if self.video_filter != Some(filter_id) || !descriptor.metadata.is_pts_present {
             return Err("unexpected video event".into());
@@ -214,10 +215,10 @@ impl Capture {
 
     fn packet(&mut self, packet: &[u8]) -> Result<(), String> {
         let validated = checked(ValidatedTsPacket::validate(packet))?;
-        let report = self.runtime.push_validated_ts_packet_from_typed_request(
+        let mut report = self.runtime.push_validated_ts_packet_from_typed_request(
             ValidatedPacketIngressRequest::new(&validated, TsInputOrigin::frontend(1)),
         );
-        for diagnostic in &report.diagnostics {
+        for diagnostic in report.observations().diagnostics {
             if !matches!(
                 diagnostic,
                 PipelineDiagnostic::NoPayloadAssemblySuppressed { .. }
@@ -225,48 +226,109 @@ impl Capture {
                 return Err(format!("packet {}: {diagnostic:?}", self.packets));
             }
         }
-        if report.malformed_packets != 0 || report.dropped_packets != 0 {
+        if *report.observations().malformed_packets != 0
+            || *report.observations().dropped_packets != 0
+        {
             return Err(format!("packet {}: rejected", self.packets));
         }
         self.packets += 1;
-        for event in report.generated_events {
-            if let PipelineGeneratedEvent::SectionPayloadReady {
-                filter_id,
-                pid,
-                raw,
-                bytes,
-                ..
-            } = event
-            {
-                if raw {
-                    return Err("raw section".into());
-                }
-                let index = self
-                    .filters
-                    .iter()
-                    .position(|&(id, expected_pid)| {
-                        id == filter_id && expected_pid == pid.to_i32_for_aidl_boundary()
-                    })
-                    .ok_or("unknown filter")?;
-                self.payloads[index].extend_from_slice(&bytes);
-                self.output.extend_from_slice(&self.sections.to_be_bytes());
-                self.output.extend_from_slice(&self.packets.to_be_bytes());
-                self.output
-                    .extend_from_slice(&pid.to_i32_for_aidl_boundary().to_be_bytes());
-                self.output
-                    .extend_from_slice(&checked(u32::try_from(bytes.len()))?.to_be_bytes());
-                self.output.extend_from_slice(&bytes);
-                self.sections += 1;
-                if self.output.len() > 1024 * 1024 {
-                    return Err("output limit".into());
-                }
-            } else if let PipelineGeneratedEvent::AvMedia {
-                filter_id,
-                descriptor,
-            } = event
-            {
-                self.record_video(filter_id, descriptor)?;
+        let orders = report.take_callback_orders();
+        let mut expected = report
+            .observations()
+            .generated_events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    PipelineGeneratedEvent::SectionPayloadReady { .. }
+                        | PipelineGeneratedEvent::AvMedia { .. }
+                        | PipelineGeneratedEvent::FilterStatus { .. }
+                )
+            });
+        for order in orders {
+            let id = order.filter_id();
+            let admission = checked(self.runtime.filter_callback_admission(&order))?
+                .ok_or("callback admission missing")?;
+            let mut permit = checked(admission.acquire())?.ok_or("callback permit missing")?;
+            if !checked(
+                self.runtime
+                    .begin_callback_delivery_call(id, &mut permit, &[&order]),
+            )? {
+                return Err("callback delivery refused".into());
             }
+            checked(self.runtime.commit_callback_delivery(id, permit))?;
+            match (order.event(), expected.next()) {
+                (
+                    FilterCallbackEvent::Section {
+                        data_length,
+                        table_id,
+                        version,
+                        section_num,
+                    },
+                    Some(PipelineGeneratedEvent::SectionPayloadReady {
+                        filter_id,
+                        pid,
+                        raw: false,
+                        bytes,
+                        ..
+                    }),
+                ) if id == *filter_id && *data_length == bytes.len() => {
+                    let header = maleicacid_tuner_hal2_demux::parse_section_header(bytes, 12)
+                        .ok_or("配送対象のsection headerが不正です")?;
+                    if (*table_id, *version, *section_num)
+                        != (
+                            i32::from(header.table_id),
+                            i32::from(header.version.unwrap_or(0)),
+                            i32::from(header.section_number.unwrap_or(0)),
+                        )
+                    {
+                        return Err("section通知のheaderが一致しません".into());
+                    }
+                    let index = self
+                        .filters
+                        .iter()
+                        .position(|&(registered_id, expected_pid)| {
+                            registered_id == id && expected_pid == pid.to_i32_for_aidl_boundary()
+                        })
+                        .ok_or("unknown filter")?;
+                    self.payloads[index].extend_from_slice(bytes);
+                    self.output.extend_from_slice(&self.sections.to_be_bytes());
+                    self.output.extend_from_slice(&self.packets.to_be_bytes());
+                    self.output
+                        .extend_from_slice(&pid.to_i32_for_aidl_boundary().to_be_bytes());
+                    self.output
+                        .extend_from_slice(&checked(u32::try_from(*data_length))?.to_be_bytes());
+                    self.output.extend_from_slice(bytes);
+                    self.sections += 1;
+                    if self.output.len() > 1024 * 1024 {
+                        return Err("output limit".into());
+                    }
+                }
+                (
+                    FilterCallbackEvent::Media(descriptor),
+                    Some(PipelineGeneratedEvent::AvMedia {
+                        filter_id,
+                        descriptor: observed,
+                    }),
+                ) if id == *filter_id && descriptor == observed => {
+                    self.record_video(id, descriptor)?
+                }
+                (
+                    FilterCallbackEvent::Status(status),
+                    Some(PipelineGeneratedEvent::FilterStatus {
+                        filter_id,
+                        status: observed,
+                    }),
+                ) if id == *filter_id && status == observed => {}
+                _ => {
+                    return Err(
+                        "配送票と観測結果の種類・Filter ID・順序または内容が一致しません".into(),
+                    )
+                }
+            }
+        }
+        if expected.next().is_some() {
+            return Err("観測済みeventの配送票が欠落しています".into());
         }
         Ok(())
     }

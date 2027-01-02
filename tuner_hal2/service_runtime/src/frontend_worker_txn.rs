@@ -6878,7 +6878,7 @@ fn finalize_frontend_boundary_failure(
                 Some(demux) => demux
                     .old_stream_outputs_fenced()
                     .map(|current| fenced && current)
-                    .map_err(crate::boot::demux_runtime_error_to_hal),
+                    .map_err(|error| crate::boot::demux_runtime_error_to_hal(&error)),
                 None => Ok(false),
             }
         });
@@ -7935,8 +7935,153 @@ mod scan_contract_tests {
         (object.object_id(), object.generation())
     }
 
+    #[cfg(feature = "test-playback-fmq")]
+    fn register_rollback_batch_section_filter(
+        service: &mut TunerServiceRuntime,
+        demux_id: crate::registry::DemuxRuntimeId,
+        filter_id: i32,
+    ) {
+        use maleicacid_tuner_hal2_demux::{
+            FilterOpenType, FilterRuntimeRegistrationRequest, OpenFilterRequest,
+        };
+        service
+            .registry_mut_for_test()
+            .demux_runtime_mut(demux_id)
+            .unwrap()
+            .register_filter_from_typed_request(FilterRuntimeRegistrationRequest::new(
+                filter_id,
+                &OpenFilterRequest {
+                    open_type: FilterOpenType::TsSection,
+                    buffer_size: 4096,
+                    callback_present: false,
+                },
+                64,
+            ))
+            .unwrap();
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
+    fn rollback_batch_test_runtime(
+        frontend_id: i32,
+    ) -> (
+        SharedRuntime,
+        Vec<crate::registry::DemuxRuntimeId>,
+        crate::dvb_test_adapter::DvbTestAdapter,
+        AidlObjectId,
+        AidlObjectGeneration,
+    ) {
+        let adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
+        let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
+        let (object_id, object_generation) =
+            open_stop_kind_test_frontend(&runtime, frontend_id, &adapter);
+        let ids = {
+            let mut service = runtime.lock().unwrap();
+            for _ in 0..2 {
+                let demux = open_frontend_worker_demux_for_test(&mut service);
+                service
+                    .set_demux_frontend_data_source(demux.id.0, frontend_id)
+                    .unwrap();
+            }
+            let ids = service
+                .registry()
+                .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id));
+            assert_eq!(ids.len(), 3);
+            // 発行元の実gateを用いる。Filter IDはDemuxごとに異なる。
+            for (index, id) in ids.iter().enumerate() {
+                register_rollback_batch_section_filter(&mut service, *id, 100 + index as i32);
+            }
+            ids
+        };
+        (runtime, ids, adapter, object_id, object_generation)
+    }
+
+    #[cfg(feature = "test-playback-fmq")]
     #[test]
-    fn full_replacement_queue_does_not_prepare_demux_rollback() {
+    fn bound_demux_replacement_preflight_rejects_queue_failure_without_snapshot() {
+        use maleicacid_tuner_hal2_demux::{DvrKind, DvrRuntimeRegistrationRequest};
+        let frontend_id = FrontendRuntimeId(1_000_014);
+        for (dvr_kind, failure) in [None, Some(DvrKind::Playback), Some(DvrKind::Record)]
+            .into_iter()
+            .flat_map(|kind| [Some(0), Some(1), Some(2), None].map(|failure| (kind, failure)))
+        {
+            let (runtime, ids, _adapter, object_id, object_generation) =
+                rollback_batch_test_runtime(frontend_id.0);
+            let reaper = ensure_frontend_worker_reaper(&runtime).unwrap();
+            let mut service = runtime.lock().unwrap();
+            if let Some(kind) = dvr_kind {
+                for (index, id) in ids.iter().enumerate() {
+                    service
+                        .registry_mut_for_test()
+                        .demux_runtime_mut(*id)
+                        .unwrap()
+                        .register_dvr_from_typed_request(DvrRuntimeRegistrationRequest::new(
+                            200 + index as i32,
+                            kind,
+                            4096,
+                            true,
+                        ))
+                        .unwrap();
+                }
+            }
+            let before = service
+                .query()
+                .frontend_runtime(frontend_id)
+                .unwrap()
+                .generation();
+            if let Some(failure) = failure {
+                let demux = service.registry().demux_runtime(ids[failure]).unwrap();
+                if dvr_kind.is_some() {
+                    demux.poison_dvr_epoch_for_test(200 + failure as i32);
+                } else {
+                    demux.poison_filter_producer_gate_for_test(100 + failure as i32);
+                }
+            }
+            for _ in 0..3 {
+                let result = service.query().bound_demux_ids_for_replacement(frontend_id);
+                if let Some(failure) = failure {
+                    let assert_failure = |error| {
+                        if dvr_kind.is_some() {
+                            assert!(
+                                matches!(error, HalError::QueueEpochLockPoisoned { dvr_id: Some(id), .. } if id == 200 + failure as i32)
+                            );
+                        } else {
+                            assert!(
+                                matches!(error, HalError::FilterGateLockPoisoned { filter_id: Some(id), .. } if id == 100 + failure as i32)
+                            );
+                        }
+                    };
+                    assert_failure(result.unwrap_err());
+                    for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+                        let prepared = prepare_frontend_worker_replacement(
+                            &mut service,
+                            &reaper,
+                            frontend_id,
+                            object_id,
+                            object_generation,
+                            kind,
+                            None,
+                            false,
+                        );
+                        assert_failure(prepared.err().expect("置換事前検査は失敗する"));
+                        assert_eq!(
+                            service
+                                .query()
+                                .frontend_runtime(frontend_id)
+                                .unwrap()
+                                .generation(),
+                            before
+                        );
+                        assert!(!reaper.has_pending_frontend(frontend_id).unwrap());
+                    }
+                } else {
+                    assert_eq!(result.unwrap(), ids);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_replacement_queue_preserves_bound_demux_generation() {
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         use crate::object_method_use_case::{ObjectMethodUseCase, ObjectMethodUseCaseBuildError};
         use maleicacid_tuner_hal2_domain_request::AidlMethodCall;
@@ -7944,14 +8089,21 @@ mod scan_contract_tests {
         let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
         let (object_id, object_generation) =
             open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
-        let control = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-        open_stop_kind_test_frontend(&control, frontend_id, &dvb_adapter);
-        let expected_tokens = control
-            .lock()
-            .unwrap()
-            .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-            .unwrap();
-        assert_eq!(expected_tokens.len(), 1);
+        let bound_generations = |service: &TunerServiceRuntime| {
+            service
+                .registry()
+                .frontend_bound_demux_ids(FrontendRuntimeId(frontend_id))
+                .into_iter()
+                .map(|id| {
+                    (
+                        id,
+                        service.registry().demux_runtime(id).unwrap().generation(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = bound_generations(&runtime.lock().unwrap());
+        assert_eq!(expected.len(), 1);
         let (reaper, reservation) =
             reserve_full_reaper_for_test(&runtime, FrontendRuntimeId(frontend_id));
         for kind in [
@@ -8031,22 +8183,7 @@ mod scan_contract_tests {
                 .has_pending_frontend(FrontendRuntimeId(frontend_id))
                 .unwrap());
         }
-        // 同じ初期状態のDemuxが初めて発行する票と照合し、失敗時の余分な退避を検出する。
-        let mut guard = runtime.lock().unwrap();
-        let actual_tokens = guard
-            .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-            .unwrap();
-        assert_eq!(actual_tokens, expected_tokens);
-        guard
-            .frontend_txn()
-            .commit_bound_demux_runtime_rollback_tokens(actual_tokens)
-            .unwrap();
-        control
-            .lock()
-            .unwrap()
-            .frontend_txn()
-            .commit_bound_demux_runtime_rollback_tokens(expected_tokens)
-            .unwrap();
+        assert_eq!(bound_generations(&runtime.lock().unwrap()), expected);
         reaper.release_replacement_reservation(reservation).unwrap();
     }
 
@@ -8575,14 +8712,6 @@ mod scan_contract_tests {
             let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
             let (object_id, object_generation) =
                 open_stop_kind_test_frontend(&runtime, frontend_id, &dvb_adapter);
-            let control = Arc::new(Mutex::new(TunerServiceRuntime::new()));
-            open_stop_kind_test_frontend(&control, frontend_id, &dvb_adapter);
-            let expected_tokens = control
-                .lock()
-                .unwrap()
-                .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-                .unwrap();
-            assert_eq!(expected_tokens.len(), 1);
             let request = FrontendTuneRequest {
                 system: FrontendSystem::IsdbT,
                 frequency: 473_142_857,
@@ -8706,24 +8835,7 @@ mod scan_contract_tests {
                         .unwrap(),
                     demux_before
                 );
-                // 継続自体が不要な復元票を発行していないことも比較する。
-                let mut guard = runtime.lock().unwrap();
-                let actual_tokens = guard
-                    .prepare_bound_demux_runtime_rollback_tokens(FrontendRuntimeId(frontend_id))
-                    .unwrap();
-                assert_eq!(actual_tokens, expected_tokens);
-                guard
-                    .frontend_txn()
-                    .commit_bound_demux_runtime_rollback_tokens(actual_tokens)
-                    .unwrap();
-                drop(guard);
             }
-            control
-                .lock()
-                .unwrap()
-                .frontend_txn()
-                .commit_bound_demux_runtime_rollback_tokens(expected_tokens)
-                .unwrap();
         }
     }
 
@@ -12227,18 +12339,25 @@ mod scan_contract_tests {
         use crate::tests::start_frontend_worker_fixture;
         use maleicacid_tuner_hal2_demux::DemuxRuntimeQuarantineRequest;
 
-        for (late, public_voltage, cleanup_failed, unfenced) in [
-            (false, true, false, false),
-            (true, true, false, false),
-            (false, false, false, false),
-            (true, false, false, false),
-            (false, false, true, false),
-            (true, false, true, false),
-            (false, true, false, true),
-            (true, true, false, true),
-            (false, false, false, true),
-            (true, false, false, true),
+        for (late, public_voltage, cleanup_failed, unfenced, poison_before_quarantine) in [
+            (false, true, false, false, None),
+            (true, true, false, false, None),
+            (false, false, false, false, None),
+            (true, false, false, false, None),
+            (false, false, true, false, None),
+            (true, false, true, false, None),
+            (false, true, false, true, None),
+            (true, true, false, true, None),
+            (false, false, false, true, None),
+            (true, false, false, true, None),
+            (false, true, false, false, Some(false)),
+            (true, true, false, false, Some(false)),
+            (false, true, false, false, Some(true)),
+            (true, true, false, false, Some(true)),
         ] {
+            if poison_before_quarantine.is_some() && !cfg!(feature = "test-playback-fmq") {
+                continue;
+            }
             let frontend_id = FrontendRuntimeId(1);
             let lnb_id = LnbRuntimeId(10001);
             let mut service = runtime_with_lnb(LnbRegistryProfile::Px4Device15VOnly);
@@ -12337,25 +12456,78 @@ mod scan_contract_tests {
                         old_generation + 1,
                     )
                 {
-                    guard
+                    let owner = guard
                         .registry_mut_for_test()
                         .demux_runtime_mut(demux)
-                        .unwrap()
-                        .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new());
+                        .unwrap();
+                    #[cfg(feature = "test-playback-fmq")]
+                    if poison_before_quarantine == Some(true) {
+                        owner.poison_filter_producer_gate_for_test(first_filter.id.0);
+                    }
+                    let isolated =
+                        owner.quarantine_runtime_from_typed_request(
+                            DemuxRuntimeQuarantineRequest::new(),
+                        );
+                    assert_eq!(isolated.is_err(), poison_before_quarantine == Some(true));
+                    #[cfg(feature = "test-playback-fmq")]
+                    if poison_before_quarantine == Some(false) {
+                        owner.poison_filter_producer_gate_for_test(first_filter.id.0);
+                    }
                     break;
                 }
                 assert!(Instant::now() < deadline);
                 drop(guard);
                 std::thread::yield_now();
             }
-            for _ in 0..2 {
-                assert!(stop_operation_for_test(
+            for attempt in 0..2 {
+                let failure = stop_operation_for_test(
                     &runtime,
                     object_id,
                     object_generation,
-                    FrontendWorkerKind::Tune
+                    FrontendWorkerKind::Tune,
                 )
-                .is_err());
+                .unwrap_err();
+                if attempt == 0 && poison_before_quarantine.is_some() {
+                    let crate::object_method_use_case::ObjectMethodUseCaseBuildError::Runtime(
+                        failure,
+                    ) = failure
+                    else {
+                        panic!("停止の実行時失敗が必要");
+                    };
+                    assert!(matches!(
+                        failure.primary_error(),
+                        HalError::InvalidState {
+                            kind: HalInvalidStateKind::InvalidLifecycle,
+                            ..
+                        }
+                    ));
+                    fn has_poison(error: &HalError, id: i32) -> bool {
+                        match error {
+                            HalError::FilterGateLockPoisoned {
+                                filter_id: Some(filter),
+                                poison_count: 1,
+                                counter_saturated: false,
+                                ..
+                            } => *filter == id,
+                            HalError::ComposedFailure {
+                                primary, cleanup, ..
+                            } => has_poison(primary, id) || has_poison(cleanup, id),
+                            _ => false,
+                        }
+                    }
+                    assert!(has_poison(&failure, first_filter.id.0));
+                    let guard = runtime.lock().unwrap();
+                    let diagnostics = guard.frontend_worker_cleanup_diagnostics().unwrap();
+                    let stop = diagnostics
+                        .records()
+                        .iter()
+                        .rev()
+                        .find(|record| {
+                            record.kind() == FrontendWorkerCleanupDiagnosticKind::StopTuneObject
+                        })
+                        .unwrap();
+                    assert!(has_poison(stop.public_error().unwrap(), first_filter.id.0));
+                }
             }
             if late {
                 assert!(done_rx
@@ -12394,7 +12566,7 @@ mod scan_contract_tests {
             assert!(frontend.last_error.is_some());
             assert_eq!(
                 guard.object_table().entry(object_id).unwrap().lifecycle,
-                if unfenced {
+                if unfenced || poison_before_quarantine.is_some() {
                     crate::RuntimeObjectLifecycle::Quarantined
                 } else {
                     crate::RuntimeObjectLifecycle::Live
@@ -12707,7 +12879,8 @@ mod scan_contract_tests {
                 .registry_mut_for_test()
                 .demux_runtime_mut(demux)
                 .unwrap()
-                .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new());
+                .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new())
+                .unwrap();
             let (started_tx, started_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             start_frontend_worker_fixture(
@@ -13021,7 +13194,8 @@ mod scan_contract_tests {
                             .unwrap()
                             .quarantine_runtime_from_typed_request(
                                 DemuxRuntimeQuarantineRequest::new(),
-                            );
+                            )
+                            .unwrap();
                         let failed_runtime = service.registry().demux_runtime(failed).unwrap();
                         assert_eq!(
                             failed_runtime.old_stream_outputs_fenced(),
@@ -13134,7 +13308,7 @@ mod scan_contract_tests {
         replacement: bool,
     ) {
         let reader_remains = case == DeadlineFenceCase::OldReader;
-        let restore_old_demux_generation = case == DeadlineFenceCase::OldDemuxGeneration;
+        let demux_generation_behind = case == DeadlineFenceCase::OldDemuxGeneration;
         let expected_critical = case != DeadlineFenceCase::Valid;
         let dvb_adapter = crate::dvb_test_adapter::DvbTestAdapter::new("/dev/null");
         let frontend_id = FrontendRuntimeId(1_000_015);
@@ -13177,9 +13351,6 @@ mod scan_contract_tests {
                 }
                 next
             };
-            let rollback = service
-                .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
-                .unwrap();
             let ids = service
                 .query()
                 .bound_demux_ids_for_replacement(frontend_id)
@@ -13187,29 +13358,16 @@ mod scan_contract_tests {
             service
                 .reset_bound_demuxes_for_frontend_tune_start(&ids)
                 .unwrap();
-            let expected = service
+            let mut expected = service
                 .query()
                 .bound_demux_runtime_generations(frontend_id)
                 .unwrap();
-            if restore_old_demux_generation {
-                // 期限時の期待値を採取した後、同じ個体に実際の旧世代を復元する。
-                for (id, token) in rollback {
-                    service
-                        .registry_mut_for_test()
-                        .demux_runtime_mut(id)
-                        .unwrap()
-                        .restore_from_rollback_request(
-                            maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackRestoreRequest::new(
-                                token,
-                            ),
-                        )
-                        .unwrap();
+            if demux_generation_behind {
+                // 同一公開寿命の期待世代を現在より進め、期限時のgeneration不一致を作る。
+                // 全Demuxのrollback票は保持しないため、実状態の巻き戻しは行わない。
+                for demux in &mut expected {
+                    demux.stream_generation.0 = demux.stream_generation.0.checked_add(1).unwrap();
                 }
-            } else {
-                service
-                    .frontend_txn()
-                    .commit_bound_demux_runtime_rollback_tokens(rollback)
-                    .unwrap();
             }
             let frontend = service.query().frontend_runtime(frontend_id).unwrap();
             if case == DeadlineFenceCase::OldFrontendGeneration {
@@ -13227,7 +13385,7 @@ mod scan_contract_tests {
             assert_eq!(actual[0].demux_id, expected[0].demux_id);
             assert_eq!(actual[0].object_id, expected[0].object_id);
             assert_eq!(actual[0].object_generation, expected[0].object_generation);
-            if restore_old_demux_generation {
+            if demux_generation_behind {
                 assert!(actual[0].stream_generation < expected[0].stream_generation);
             } else {
                 assert_eq!(actual[0].stream_generation, expected[0].stream_generation);
@@ -13374,7 +13532,7 @@ mod scan_contract_tests {
     }
 
     #[test]
-    fn reaper_deadline_service_critical_when_same_demux_lifetime_rolls_back() {
+    fn reaper_deadline_service_critical_when_same_demux_lifetime_generation_is_behind() {
         check_reaper_deadline_service_critical(
             DeadlineFenceCase::OldDemuxGeneration,
             MissingBoundDemux::None,
@@ -13704,29 +13862,11 @@ mod scan_contract_tests {
         .unwrap()
         .release();
         let mut service = runtime.lock().unwrap();
-        let rollback = service
-            .prepare_bound_demux_runtime_rollback_tokens(frontend_id)
-            .unwrap();
-        let ids = service
-            .query()
-            .bound_demux_ids_for_replacement(frontend_id)
-            .unwrap();
-        service
-            .reset_bound_demuxes_for_frontend_tune_start(&ids)
-            .unwrap();
-        let unfenced = service
-            .query()
-            .bound_demux_runtime_generations(frontend_id)
-            .unwrap();
-        for (id, token) in rollback {
-            service
-                .registry_mut_for_test()
-                .demux_runtime_mut(id)
-                .unwrap()
-                .restore_from_rollback_request(
-                    maleicacid_tuner_hal2_demux::DemuxRuntimeRollbackRestoreRequest::new(token),
-                )
-                .unwrap();
+        // 同じ公開寿命で現在より進んだ期待世代を与え、同一個体の世代巻き戻りを検出する。
+        // 全Demuxのrollback票は保持しないため、現在の実状態を巻き戻さない。
+        let mut unfenced = new_snapshot.clone();
+        for demux in &mut unfenced {
+            demux.stream_generation.0 = demux.stream_generation.0.checked_add(1).unwrap();
         }
         assert_eq!(
             service

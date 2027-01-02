@@ -191,6 +191,7 @@ impl ConfigInputPid {
         self.0.to_i32_for_aidl_boundary()
     }
 
+    #[cfg(test)]
     pub(crate) const fn transport_stream_pid(self) -> TransportStreamPid {
         self.0
     }

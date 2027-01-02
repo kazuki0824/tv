@@ -1,7 +1,7 @@
-use super::demux::{DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind};
-use super::dvr::DvrRuntimeSnapshot;
-use super::filter::{FilterRuntimeSnapshot, FilterRuntimeState, FilterSource};
-use super::source_boundary::SourceBoundaryReport;
+use super::demux::{
+    DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind, DvrRuntimeConfigureRequest,
+};
+use super::filter::{FilterRuntimeState, FilterSource};
 use crate::config::{FilterConfig, SectionRuntimeConfig};
 use crate::packet_pipeline::{FilterPipelineConfig, PipelineOpenKind};
 
@@ -9,59 +9,46 @@ use crate::packet_pipeline::{FilterPipelineConfig, PipelineOpenKind};
 pub enum FilterConfigureStep {
     ValidateState,
     ValidateSettings,
-    ClearOldFmq,
-    ClearOldAvBacking,
-    DisconnectOldSource,
+    ValidateCallbackDelivery,
+    QuarantineAfterValidationFailure,
     ApplySoftDemuxConfig,
     Commit,
-    RollbackSoftDemuxConfig,
-    QuarantineOnRollbackFailure,
+    QuarantineAfterConfigFailure,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DvrConfigureStep {
     ValidateState,
-    ValidateSettings,
-    ClearQueue,
-    ResetPlaybackAssembler,
     ApplySoftDemuxConfig,
+    QuarantineOnGenerationExhausted,
     Commit,
-    RollbackSoftDemuxConfig,
-    QuarantineOnRollbackFailure,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FilterConfigureOutcome {
     Committed,
     Noop,
     Failed {
         failed_step: FilterConfigureStep,
     },
-    RolledBack {
+    QuarantinedBeforeCommit {
         failed_step: FilterConfigureStep,
-        rollback_step: FilterConfigureStep,
+        cleanup_error: Option<DemuxRuntimeError>,
     },
     Quarantined {
         failed_step: FilterConfigureStep,
-        rollback_step: FilterConfigureStep,
-        rollback_error: DemuxRuntimeErrorKind,
+        cleanup_error: Option<DemuxRuntimeError>,
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DvrConfigureOutcome {
     Committed,
     Failed {
         failed_step: DvrConfigureStep,
     },
-    RolledBack {
-        failed_step: DvrConfigureStep,
-        rollback_step: DvrConfigureStep,
-    },
-    Quarantined {
-        failed_step: DvrConfigureStep,
-        rollback_step: DvrConfigureStep,
-        rollback_error: DemuxRuntimeErrorKind,
+    QuarantinedOnGenerationExhausted {
+        cleanup_error: Option<DemuxRuntimeError>,
     },
 }
 
@@ -69,7 +56,6 @@ pub enum DvrConfigureOutcome {
 pub struct FilterConfigureReport {
     steps: Vec<FilterConfigureStep>,
     outcome: Option<FilterConfigureOutcome>,
-    source_boundary_report: Option<SourceBoundaryReport>,
 }
 
 impl FilterConfigureReport {
@@ -77,19 +63,15 @@ impl FilterConfigureReport {
         &self.steps
     }
 
-    pub const fn outcome(&self) -> Option<FilterConfigureOutcome> {
-        self.outcome
-    }
-
-    pub fn source_boundary_report(&self) -> Option<&SourceBoundaryReport> {
-        self.source_boundary_report.as_ref()
+    pub fn outcome(&self) -> Option<&FilterConfigureOutcome> {
+        self.outcome.as_ref()
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DvrConfigureReport {
     steps: Vec<DvrConfigureStep>,
-    outcome: Option<DvrConfigureOutcome>,
+    outcome: DvrConfigureOutcome,
 }
 
 impl DvrConfigureReport {
@@ -97,8 +79,8 @@ impl DvrConfigureReport {
         &self.steps
     }
 
-    pub const fn outcome(&self) -> Option<DvrConfigureOutcome> {
-        self.outcome
+    pub fn outcome(&self) -> &DvrConfigureOutcome {
+        &self.outcome
     }
 }
 
@@ -107,22 +89,13 @@ pub(crate) struct FilterConfigureTxn {
     filter_id: i32,
     steps: Vec<FilterConfigureStep>,
     outcome: Option<FilterConfigureOutcome>,
-    source_boundary_report: Option<SourceBoundaryReport>,
 }
-#[derive(Debug, Default)]
-pub(crate) struct DvrConfigureTxn {
-    dvr_id: i32,
-    steps: Vec<DvrConfigureStep>,
-    outcome: Option<DvrConfigureOutcome>,
-}
-
 impl FilterConfigureTxn {
     pub(crate) fn new(filter_id: i32) -> Self {
         Self {
             filter_id,
             steps: Vec::new(),
             outcome: None,
-            source_boundary_report: None,
         }
     }
     fn record_step(&mut self, step: FilterConfigureStep) {
@@ -130,13 +103,12 @@ impl FilterConfigureTxn {
     }
     #[cfg(test)]
     pub(crate) fn outcome(&self) -> Option<FilterConfigureOutcome> {
-        self.outcome
+        self.outcome.clone()
     }
-    fn report(&self) -> FilterConfigureReport {
+    fn into_report(self) -> FilterConfigureReport {
         FilterConfigureReport {
-            steps: self.steps.clone(),
+            steps: self.steps,
             outcome: self.outcome,
-            source_boundary_report: self.source_boundary_report.clone(),
         }
     }
 
@@ -161,8 +133,8 @@ impl FilterConfigureTxn {
         section_config: Option<SectionRuntimeConfig>,
     ) -> (Self, Result<FilterConfigureOutcome, DemuxRuntimeError>) {
         self.record_step(FilterConfigureStep::ValidateState);
-        let snapshot: FilterRuntimeSnapshot = match demux.filter_snapshot(self.filter_id) {
-            Ok(snapshot) => snapshot,
+        let filter = match demux.filter_runtime(self.filter_id) {
+            Ok(filter) => filter,
             Err(err) => {
                 self.outcome = Some(FilterConfigureOutcome::Failed {
                     failed_step: FilterConfigureStep::ValidateState,
@@ -170,7 +142,7 @@ impl FilterConfigureTxn {
                 return (self, Err(err));
             }
         };
-        if snapshot.state.is_closed_or_failed() || snapshot.state == FilterRuntimeState::Started {
+        if filter.state().is_closed_or_failed() || filter.state() == FilterRuntimeState::Started {
             let filter_id = self.filter_id;
             self.outcome = Some(FilterConfigureOutcome::Failed {
                 failed_step: FilterConfigureStep::ValidateState,
@@ -185,7 +157,7 @@ impl FilterConfigureTxn {
             });
             return (self, Err(DemuxRuntimeError::invalid_state(filter_id)));
         }
-        if snapshot.open_kind != open_kind {
+        if filter.open_kind() != open_kind {
             let filter_id = self.filter_id;
             self.outcome = Some(FilterConfigureOutcome::Failed {
                 failed_step: FilterConfigureStep::ValidateSettings,
@@ -195,10 +167,10 @@ impl FilterConfigureTxn {
         if let FilterSource::SourceFilter {
             source_filter_id,
             source_filter_generation,
-        } = snapshot.source
+        } = filter.source()
         {
-            let source_snapshot = match demux.filter_snapshot(source_filter_id) {
-                Ok(snapshot) => snapshot,
+            let source = match demux.filter_runtime(source_filter_id) {
+                Ok(filter) => filter,
                 Err(_) => {
                     let filter_id = self.filter_id;
                     self.outcome = Some(FilterConfigureOutcome::Failed {
@@ -207,11 +179,9 @@ impl FilterConfigureTxn {
                     return (self, Err(DemuxRuntimeError::invalid_state(filter_id)));
                 }
             };
-            if source_snapshot.generation != source_filter_generation
-                || source_snapshot.state.is_closed_or_failed()
-                || source_snapshot.tpid.is_some()
-                    && config.tpid.is_some()
-                    && source_snapshot.tpid != config.tpid
+            if source.generation() != source_filter_generation
+                || source.state().is_closed_or_failed()
+                || source.tpid().is_some() && config.tpid.is_some() && source.tpid() != config.tpid
             {
                 let filter_id = self.filter_id;
                 self.outcome = Some(FilterConfigureOutcome::Failed {
@@ -226,127 +196,65 @@ impl FilterConfigureTxn {
             });
             return (self, Err(error));
         }
-        if snapshot.pipeline_config.as_ref() == Some(&config)
-            && snapshot.pes_stream_id == pes_stream_id
-            && snapshot.section_config == section_config
+        // 設定の同異にかかわらず、予約不能ならFMQ・設定を変更する前に拒否する。
+        let prepared_start_id = match filter.prepare_start_id_after_reconfigure() {
+            Ok(prepared) => prepared,
+            Err(()) => {
+                self.outcome = Some(FilterConfigureOutcome::Failed {
+                    failed_step: FilterConfigureStep::ValidateSettings,
+                });
+                let filter_id = self.filter_id;
+                return (
+                    self,
+                    Err(DemuxRuntimeError::generation_exhausted(Some(filter_id))),
+                );
+            }
+        };
+        let outcome =
+            if filter.configuration_matches(&config, pes_stream_id, section_config.as_ref()) {
+                // 同一設定ではFMQと対応する未配送通知（投影済みを含む）を保持する。
+                // 古いstartIdだけを新しい予約で置換する。
+                if prepared_start_id.is_some() {
+                    self.record_step(FilterConfigureStep::ValidateCallbackDelivery);
+                    if let Err(error) =
+                        demux.validate_callback_delivery_for_same_configure(self.filter_id)
+                    {
+                        self.record_step(FilterConfigureStep::QuarantineAfterValidationFailure);
+                        self.outcome = Some(FilterConfigureOutcome::QuarantinedBeforeCommit {
+                            failed_step: FilterConfigureStep::ValidateCallbackDelivery,
+                            cleanup_error: demux.quarantine_filter_runtime(self.filter_id).err(),
+                        });
+                        return (self, Err(error));
+                    }
+                }
+                FilterConfigureOutcome::Noop
+            } else {
+                self.record_step(FilterConfigureStep::ApplySoftDemuxConfig);
+                if let Err(err) = demux.configure_filter_runtime_with_full_config(
+                    self.filter_id,
+                    config,
+                    pes_stream_id,
+                    section_config,
+                ) {
+                    self.record_step(FilterConfigureStep::QuarantineAfterConfigFailure);
+                    self.outcome = Some(FilterConfigureOutcome::Quarantined {
+                        failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
+                        cleanup_error: err.isolation_error().cloned(),
+                    });
+                    return (self, Err(err));
+                }
+                FilterConfigureOutcome::Committed
+            };
+        if let Err(error) =
+            demux.commit_filter_start_id_after_reconfigure(self.filter_id, prepared_start_id)
         {
-            if let Err(error) = demux.schedule_filter_start_id_after_reconfigure(self.filter_id) {
-                self.outcome = Some(FilterConfigureOutcome::Failed {
-                    failed_step: FilterConfigureStep::Commit,
-                });
-                return (self, Err(error));
-            }
-            self.record_step(FilterConfigureStep::Commit);
-            let outcome = FilterConfigureOutcome::Noop;
-            self.outcome = Some(outcome);
-            return (self, Ok(outcome));
-        }
-        self.record_step(FilterConfigureStep::ApplySoftDemuxConfig);
-        if let Err(err) = demux.configure_filter_runtime_with_full_config(
-            self.filter_id,
-            config,
-            pes_stream_id,
-            section_config,
-        ) {
-            if err.kind == DemuxRuntimeErrorKind::FilterMissing {
-                self.outcome = Some(FilterConfigureOutcome::Failed {
-                    failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
-                });
-                return (self, Err(err));
-            }
-            demux.quarantine_filter_runtime(self.filter_id);
-            self.record_step(FilterConfigureStep::QuarantineOnRollbackFailure);
-            self.outcome = Some(FilterConfigureOutcome::Quarantined {
-                failed_step: FilterConfigureStep::ApplySoftDemuxConfig,
-                rollback_step: FilterConfigureStep::RollbackSoftDemuxConfig,
-                rollback_error: err.kind,
-            });
-            return (self, Err(err));
-        }
-        if let Err(error) = demux.schedule_filter_start_id_after_reconfigure(self.filter_id) {
-            demux.quarantine_filter_runtime(self.filter_id);
-            self.record_step(FilterConfigureStep::QuarantineOnRollbackFailure);
-            self.outcome = Some(FilterConfigureOutcome::Quarantined {
+            self.outcome = Some(FilterConfigureOutcome::Failed {
                 failed_step: FilterConfigureStep::Commit,
-                rollback_step: FilterConfigureStep::RollbackSoftDemuxConfig,
-                rollback_error: error.kind,
             });
             return (self, Err(error));
         }
         self.record_step(FilterConfigureStep::Commit);
-        let outcome = FilterConfigureOutcome::Committed;
-        self.outcome = Some(outcome);
-        (self, Ok(outcome))
-    }
-}
-
-impl DvrConfigureTxn {
-    pub(crate) fn new(dvr_id: i32) -> Self {
-        Self {
-            dvr_id,
-            steps: Vec::new(),
-            outcome: None,
-        }
-    }
-    fn record_step(&mut self, step: DvrConfigureStep) {
-        self.steps.push(step);
-    }
-    #[cfg(test)]
-    pub(crate) fn outcome(&self) -> Option<DvrConfigureOutcome> {
-        self.outcome
-    }
-    fn report(&self) -> DvrConfigureReport {
-        DvrConfigureReport {
-            steps: self.steps.clone(),
-            outcome: self.outcome,
-        }
-    }
-
-    pub(crate) fn configure(
-        mut self,
-        demux: &mut DemuxRuntime,
-    ) -> (Self, Result<DvrConfigureOutcome, DemuxRuntimeError>) {
-        self.record_step(DvrConfigureStep::ValidateState);
-        let snapshot: DvrRuntimeSnapshot = match demux.dvr(self.dvr_id).map(|dvr| dvr.snapshot()) {
-            Some(snapshot) => snapshot,
-            None => {
-                let dvr_id = self.dvr_id;
-                self.outcome = Some(DvrConfigureOutcome::Failed {
-                    failed_step: DvrConfigureStep::ValidateState,
-                });
-                return (self, Err(DemuxRuntimeError::dvr_missing(dvr_id)));
-            }
-        };
-        self.record_step(DvrConfigureStep::ValidateSettings);
-        self.record_step(DvrConfigureStep::ResetPlaybackAssembler);
-        self.record_step(DvrConfigureStep::ApplySoftDemuxConfig);
-        if let Err(err) = demux.configure_dvr_runtime(self.dvr_id) {
-            if err.kind == DemuxRuntimeErrorKind::GenerationExhausted {
-                self.outcome = Some(DvrConfigureOutcome::Failed {
-                    failed_step: DvrConfigureStep::ApplySoftDemuxConfig,
-                });
-                return (self, Err(err));
-            }
-            self.record_step(DvrConfigureStep::RollbackSoftDemuxConfig);
-            if let Err(rollback_err) = demux.restore_dvr_snapshot(self.dvr_id, snapshot) {
-                demux.quarantine();
-                self.record_step(DvrConfigureStep::QuarantineOnRollbackFailure);
-                self.outcome = Some(DvrConfigureOutcome::Quarantined {
-                    failed_step: DvrConfigureStep::ApplySoftDemuxConfig,
-                    rollback_step: DvrConfigureStep::RollbackSoftDemuxConfig,
-                    rollback_error: rollback_err.kind,
-                });
-            } else {
-                self.outcome = Some(DvrConfigureOutcome::RolledBack {
-                    failed_step: DvrConfigureStep::ApplySoftDemuxConfig,
-                    rollback_step: DvrConfigureStep::RollbackSoftDemuxConfig,
-                });
-            }
-            return (self, Err(err));
-        }
-        self.record_step(DvrConfigureStep::Commit);
-        let outcome = DvrConfigureOutcome::Committed;
-        self.outcome = Some(outcome);
+        self.outcome = Some(outcome.clone());
         (self, Ok(outcome))
     }
 }
@@ -371,16 +279,47 @@ pub(crate) fn configure_filter_runtime(
         pes_stream_id,
         section_config,
     );
-    (txn.report(), result)
+    (txn.into_report(), result)
 }
 
 pub(crate) fn configure_dvr_runtime(
     demux: &mut DemuxRuntime,
-    dvr_id: i32,
+    request: DvrRuntimeConfigureRequest,
 ) -> (
     DvrConfigureReport,
     Result<DvrConfigureOutcome, DemuxRuntimeError>,
 ) {
-    let (txn, result) = DvrConfigureTxn::new(dvr_id).configure(demux);
-    (txn.report(), result)
+    let mut steps = vec![DvrConfigureStep::ValidateState];
+    let result = demux.apply_dvr_configuration(request);
+    if matches!(&result, Err(error) if error.kind == DemuxRuntimeErrorKind::DvrMissing) {
+        return (
+            DvrConfigureReport {
+                steps,
+                outcome: DvrConfigureOutcome::Failed {
+                    failed_step: DvrConfigureStep::ValidateState,
+                },
+            },
+            result.map(|()| DvrConfigureOutcome::Committed),
+        );
+    }
+    steps.push(DvrConfigureStep::ApplySoftDemuxConfig);
+    let outcome = match &result {
+        Ok(()) => {
+            steps.push(DvrConfigureStep::Commit);
+            DvrConfigureOutcome::Committed
+        }
+        Err(error) if error.kind == DemuxRuntimeErrorKind::GenerationExhausted => {
+            steps.push(DvrConfigureStep::QuarantineOnGenerationExhausted);
+            DvrConfigureOutcome::QuarantinedOnGenerationExhausted {
+                cleanup_error: error.isolation_error().cloned(),
+            }
+        }
+        Err(_) => DvrConfigureOutcome::Failed {
+            failed_step: DvrConfigureStep::ApplySoftDemuxConfig,
+        },
+    };
+    (
+        DvrConfigureReport { steps, outcome },
+        result.map(|()| DvrConfigureOutcome::Committed),
+    )
 }

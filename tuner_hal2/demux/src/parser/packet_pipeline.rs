@@ -3,15 +3,15 @@
 //! TEI / adaptation field / discontinuity / payload有無を1か所で決定する。
 
 use crate::av::AvSharedBackingError;
-use crate::config::{ConfigInputPid, RecordIndexSettings};
+#[cfg(test)]
+use crate::config::ConfigInputPid;
+use crate::config::RecordIndexSettings;
 use crate::parser::record_index::{
     build_ts_record_event_data_from_validated, RecordEventState, TsRecordEventData,
 };
 use crate::runtime::DemuxRuntimeError;
-use crate::ts_core::PesDropReason;
-use maleicacid_tuner_hal2_common::{
-    HalError, TransportStreamPid, TsPacketCompletionBuffer, TS_PACKET_SIZE,
-};
+use crate::ts_core::{PesDropReason, PesHeaderError};
+use maleicacid_tuner_hal2_common::{HalError, TransportStreamPid, TS_PACKET_SIZE};
 use maleicacid_tuner_hal2_descrambler::DescramblerPid;
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -104,6 +104,7 @@ impl PacketPid {
         Self(pid.to_transport_stream_pid_for_packet_pid_bridge())
     }
 
+    #[cfg(test)]
     pub(crate) const fn from_config_pid(pid: ConfigInputPid) -> Self {
         Self(pid.transport_stream_pid())
     }
@@ -404,6 +405,7 @@ impl<'a> TsPacketView<'a> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PipelineSectionState {
     inner: crate::sections::SectionAssembler,
+    missed_candidate: bool,
 }
 
 impl PipelineSectionState {
@@ -431,9 +433,10 @@ impl PipelineSectionState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PipelinePesState {
     inner: crate::ts_core::PesAssembler,
+    missed_candidate: bool,
 }
 
 impl PipelinePesState {
@@ -449,7 +452,7 @@ impl PipelinePesState {
             .push_observed(pid, payload_unit_start, payload, av, observation)
     }
 
-    fn take_drop_diagnostic(&mut self) -> Option<(PesDropReason, u64, Option<PesDropBoundary>)> {
+    fn take_drop_diagnostic(&mut self) -> Option<crate::ts_core::PesAssemblyDrop> {
         self.inner.take_drop_diagnostic_with_boundary()
     }
 
@@ -458,9 +461,11 @@ impl PipelinePesState {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PipelineContinuityState {
     inner: crate::ts_core::ContinuityTracker,
+    // SourceFilterの出力originが共有されるため、観測した直前の上流originを同じ寿命で保持する。
+    upstream_origin: Option<crate::TsInputOrigin>,
 }
 
 impl PipelineContinuityState {
@@ -480,22 +485,8 @@ impl PipelineContinuityState {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct PipelineResyncState {
-    inner: TsPacketCompletionBuffer,
-}
-
-impl PipelineResyncState {
-    pub fn drain_for_boundary(&mut self) -> maleicacid_tuner_hal2_common::TsPacketBufferDrain {
-        self.inner.drain_for_boundary()
-    }
-}
-
-/// TS入力からcontinuity、section/PES組立、resync状態までを所有する単一入口。
-///
-/// `DemuxHandle` はこの構造体を1つだけ保持し、assembler/tracker/resyncを
-/// 個別フィールドとして持たない。これにより stream境界、source filter経路、
-/// DVR/record配送が同じpacket pipeline状態を共有する。
+/// 検証済みTS packetのcontinuity、section/PES組立と配送を所有する単一入口。
+/// packet未満の断片は入力元のLive／Playback completion bufferで補完する。
 #[derive(Clone, Debug, Default)]
 pub struct PacketPipeline {
     pub(crate) section_assemblers:
@@ -503,13 +494,9 @@ pub struct PacketPipeline {
     pub(crate) pes_assemblers: BTreeMap<(crate::TsInputOrigin, PacketPid, i32), PipelinePesState>,
     pub(crate) section_assembler_generations: BTreeMap<(crate::TsInputOrigin, PacketPid), u64>,
     pub(crate) pes_assembler_generations: BTreeMap<(crate::TsInputOrigin, PacketPid), u64>,
-    pub(crate) filter_section_flush_generations:
-        BTreeMap<(crate::TsInputOrigin, i32, PacketPid), u64>,
-    pub(crate) filter_pes_flush_generations: BTreeMap<(crate::TsInputOrigin, i32, PacketPid), u64>,
     pub(crate) continuity_trackers: BTreeMap<crate::TsInputOrigin, PipelineContinuityState>,
     pub(crate) record_event_states: BTreeMap<i32, RecordEventState>,
     pub(crate) record_index_settings: BTreeMap<i32, RecordIndexSettings>,
-    pub(crate) resync: PipelineResyncState,
     diagnostic_counters: PipelineDiagnosticCounters,
 }
 
@@ -529,16 +516,82 @@ pub enum PipelineInputKind {
     },
 }
 
-#[derive(Debug, Default, Clone, Eq, PartialEq)]
+/// 通知の順序票を含む場合があるため、正常結果も配送・回収経路へ渡す。
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use maleicacid_tuner_hal2_demux::{DemuxRuntime, ValidatedPacketIngressRequest};
+/// fn discard(runtime: &mut DemuxRuntime, req: ValidatedPacketIngressRequest<'_>) {
+///     runtime.push_validated_ts_packet_from_typed_request(req);
+/// }
+/// ```
+#[derive(Debug, Default, Eq, PartialEq)]
+#[must_use = "取得済み通知を含む報告は配送または回収する必要があります"]
 pub struct PipelineReport {
-    pub accepted_packets: usize,
-    pub dropped_packets: usize,
-    pub malformed_packets: usize,
-    pub drop_reasons: Vec<PipelineDropReason>,
-    pub assembly_suppression_reasons: Vec<PipelineAssemblySuppressionReason>,
-    pub delivery_actions: Vec<PipelineDeliveryAction>,
-    pub generated_events: Vec<PipelineGeneratedEvent>,
-    pub diagnostics: Vec<PipelineDiagnostic>,
+    pub(crate) accepted_packets: usize,
+    pub(crate) dropped_packets: usize,
+    pub(crate) malformed_packets: usize,
+    pub(crate) drop_reasons: Vec<PipelineDropReason>,
+    pub(crate) assembly_suppression_reasons: Vec<PipelineAssemblySuppressionReason>,
+    pub(crate) delivery_actions: Vec<PipelineDeliveryAction>,
+    pub(crate) generated_events: Vec<PipelineGeneratedEvent>,
+    pub(crate) callback_orders: Vec<crate::FilterCallbackOrder>,
+    pub(crate) diagnostics: Vec<PipelineDiagnostic>,
+}
+
+/// 配送票の所有権を伴わない入力処理の観測値。
+pub struct PipelineReportObservations<'a> {
+    pub accepted_packets: &'a usize,
+    pub dropped_packets: &'a usize,
+    pub malformed_packets: &'a usize,
+    pub drop_reasons: &'a [PipelineDropReason],
+    pub assembly_suppression_reasons: &'a [PipelineAssemblySuppressionReason],
+    pub delivery_actions: &'a [PipelineDeliveryAction],
+    pub generated_events: &'a [PipelineGeneratedEvent],
+    pub diagnostics: &'a [PipelineDiagnostic],
+}
+
+impl PipelineReport {
+    /// ```compile_fail,E0616
+    /// use maleicacid_tuner_hal2_demux::PipelineReport;
+    /// fn discard(report: PipelineReport) {
+    ///     let _events = report.generated_events;
+    /// }
+    /// ```
+    /// ```compile_fail,E0515
+    /// use maleicacid_tuner_hal2_demux::PipelineReport;
+    /// fn discard(report: PipelineReport) {
+    ///     let _events = Some(report).map(|r| r.observations().generated_events);
+    /// }
+    /// ```
+    pub fn observations(&self) -> PipelineReportObservations<'_> {
+        PipelineReportObservations {
+            accepted_packets: &self.accepted_packets,
+            dropped_packets: &self.dropped_packets,
+            malformed_packets: &self.malformed_packets,
+            drop_reasons: &self.drop_reasons,
+            assembly_suppression_reasons: &self.assembly_suppression_reasons,
+            delivery_actions: &self.delivery_actions,
+            generated_events: &self.generated_events,
+            diagnostics: &self.diagnostics,
+        }
+    }
+
+    pub fn extend_diagnostics(
+        &mut self,
+        diagnostics: impl IntoIterator<Item = PipelineDiagnostic>,
+    ) {
+        self.diagnostics.extend(diagnostics);
+    }
+
+    /// ```compile_fail
+    /// #![deny(unused_must_use)]
+    /// use maleicacid_tuner_hal2_demux::PipelineReport;
+    /// fn discard(report: &mut PipelineReport) { report.take_callback_orders(); }
+    /// ```
+    #[must_use = "取得した順序票は配送または回収する必要があります"]
+    pub fn take_callback_orders(&mut self) -> Vec<crate::FilterCallbackOrder> {
+        std::mem::take(&mut self.callback_orders)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, Eq, PartialEq)]
@@ -654,6 +707,10 @@ pub enum PipelineGeneratedEvent {
         raw: bool,
         bytes: Vec<u8>,
     },
+    // 組立済みPESと同じ順序で内部AV処理にだけ渡す。Demuxで消費し公開配送しない。
+    PesAssemblyGap {
+        filter_id: i32,
+    },
     PesPacketReady {
         filter_id: i32,
         pid: PacketPid,
@@ -706,6 +763,11 @@ pub enum PipelineDiagnostic {
         drop_generation: u64,
         boundary: Option<PesDropBoundary>,
     },
+    RecordIndexPesHeaderRejected {
+        pid: PacketPid,
+        filter_id: i32,
+        reason: PesHeaderError,
+    },
     ResidualBytesDrop,
     SourceFilterValidationFailure {
         pid: PacketPid,
@@ -729,6 +791,11 @@ pub enum PipelineDiagnostic {
         dvr_id: i32,
     },
     FilterQueuePayloadDeliveryFailure {
+        pid: PacketPid,
+        filter_id: i32,
+        error: DemuxRuntimeError,
+    },
+    FilterQuarantineFailure {
         pid: PacketPid,
         filter_id: i32,
         error: DemuxRuntimeError,
@@ -788,6 +855,7 @@ impl PipelineDiagnostic {
             Self::RecordDvrMirrorFailure { pid, .. }
             | Self::RecordDvrMirrorOverflow { pid, .. }
             | Self::FilterQueuePayloadDeliveryFailure { pid, .. }
+            | Self::FilterQuarantineFailure { pid, .. }
             | Self::FilterQueueWakeDeferred { pid, .. }
             | Self::AvSharedBackingFailure { pid, .. }
             | Self::AvSharedBackingMissing { pid, .. }
@@ -805,6 +873,7 @@ impl PipelineDiagnostic {
             | Self::SectionGenerationOverflow { pid, .. }
             | Self::PesGenerationOverflow { pid, .. }
             | Self::PesAssemblerDrop { pid, .. }
+            | Self::RecordIndexPesHeaderRejected { pid, .. }
             | Self::SourceFilterValidationFailure { pid, .. }
             | Self::SourceFilterDescramblePolicyFailure { pid, .. } => {
                 PipelineDiagnosticPidContext::Present(*pid)
@@ -939,7 +1008,17 @@ pub struct PipelineFilterView {
     pub wants_record_index: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static PACKET_MATCH_CALLS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl PipelineFilterView {
+    #[cfg(test)]
+    pub(crate) fn take_packet_match_calls_for_test() -> usize {
+        PACKET_MATCH_CALLS_FOR_TEST.with(|count| count.replace(0))
+    }
+
     pub(crate) fn accepts_packet_pid_from_origin(
         self,
         pid: PacketPid,
@@ -953,6 +1032,8 @@ impl PipelineFilterView {
         pid: PacketPid,
         origin: crate::TsInputOrigin,
     ) -> bool {
+        #[cfg(test)]
+        PACKET_MATCH_CALLS_FOR_TEST.with(|count| count.set(count.get() + 1));
         if !pid.matches_config_tpid(self.tpid) {
             return false;
         }
@@ -966,6 +1047,15 @@ impl PipelineFilterView {
             } => self.source_filter == Some((source_filter_id, source_filter_generation)),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecordIndexCommitMode {
+    Parse,
+    ParseAtConfirmedPusi,
+    ResetThenParse,
+    Duplicate { reset_before_first_record: bool },
+    ResetAndAdvance,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
@@ -1022,22 +1112,15 @@ impl PacketPipeline {
                 return Self::malformed_ts_packet_report(reason);
             }
         };
-        self.accept_validated_ts_packet(&validated, kind)
+        self.accept_validated_ts_packet(&validated, kind, true).0
     }
 
-    pub(crate) fn push_validated_ts_packet(
+    pub(crate) fn accept_validated_ts_packet(
         &mut self,
         validated: &ValidatedTsPacket<'_>,
         kind: PipelineInputKind,
-    ) -> PipelineReport {
-        self.accept_validated_ts_packet(validated, kind)
-    }
-
-    fn accept_validated_ts_packet(
-        &mut self,
-        validated: &ValidatedTsPacket<'_>,
-        kind: PipelineInputKind,
-    ) -> PipelineReport {
+        publish_diagnostics: bool,
+    ) -> (PipelineReport, RecordIndexCommitMode, bool) {
         let mut report = PipelineReport::default();
         let origin = match kind {
             PipelineInputKind::Frontend {
@@ -1067,13 +1150,15 @@ impl PacketPipeline {
         // Nullパケットは詰め物であり、サービスの連続性系列には属さない。Raw/Recordへの配送は維持する。
         let null_packet = pid.to_i32_for_aidl_boundary() == 0x1fff;
         if view.transport_error_indicator {
-            self.diagnostic_counters.note_tei();
+            if publish_diagnostics {
+                self.diagnostic_counters.note_tei();
+                report
+                    .diagnostics
+                    .push(PipelineDiagnostic::TeiAssemblySuppressed { pid });
+            }
             report
                 .assembly_suppression_reasons
                 .push(PipelineAssemblySuppressionReason::TransportErrorIndicator);
-            report
-                .diagnostics
-                .push(PipelineDiagnostic::TeiAssemblySuppressed { pid });
         }
         let repeated_boundary = view.discontinuity_indicator
             && view.payload.is_some()
@@ -1081,11 +1166,14 @@ impl PacketPipeline {
                 .continuity_trackers
                 .get(&origin)
                 .is_some_and(|state| state.inner.is_duplicate(pid, validated.packet_bytes()));
-        if view.discontinuity_indicator && !null_packet && !repeated_boundary {
-            self.diagnostic_counters.note_continuity_discontinuity();
-            report
-                .diagnostics
-                .push(PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { pid, origin });
+        let explicit_boundary = view.discontinuity_indicator && !null_packet && !repeated_boundary;
+        if explicit_boundary {
+            if publish_diagnostics {
+                self.diagnostic_counters.note_continuity_discontinuity();
+                report
+                    .diagnostics
+                    .push(PipelineDiagnostic::ContinuityDiscontinuityAssemblyReset { pid, origin });
+            }
             self.reset_continuity_pid(origin, pid);
             self.reset_assembly_for_origin_pid(origin, pid);
         }
@@ -1102,34 +1190,46 @@ impl PacketPipeline {
         };
         if matches!(
             continuity,
-            crate::ts_core::ContinuityOutcome::Duplicate
-                | crate::ts_core::ContinuityOutcome::DuplicatePcrUpdated
+            crate::ts_core::ContinuityOutcome::Duplicate { .. }
+                | crate::ts_core::ContinuityOutcome::DuplicatePcrUpdated { .. }
         ) {
-            self.diagnostic_counters.note_duplicate();
+            if publish_diagnostics {
+                self.diagnostic_counters.note_duplicate();
+                report
+                    .diagnostics
+                    .push(PipelineDiagnostic::DuplicatePacketAssemblySuppressed { pid });
+            }
             report.assembly_suppression_reasons.push(
-                if continuity == crate::ts_core::ContinuityOutcome::Duplicate {
+                if matches!(
+                    continuity,
+                    crate::ts_core::ContinuityOutcome::Duplicate { .. }
+                ) {
                     PipelineAssemblySuppressionReason::DuplicatePacket
                 } else {
                     PipelineAssemblySuppressionReason::DuplicatePacketPcrUpdated
                 },
             );
-            report
-                .diagnostics
-                .push(PipelineDiagnostic::DuplicatePacketAssemblySuppressed { pid });
         }
         if matches!(
             continuity,
             crate::ts_core::ContinuityOutcome::CounterCollision
         ) {
-            self.diagnostic_counters.note_continuity_discontinuity();
+            if publish_diagnostics {
+                self.diagnostic_counters.note_continuity_discontinuity();
+                report.diagnostics.push(
+                    PipelineDiagnostic::ContinuityCounterCollisionAssemblySuppressed {
+                        pid,
+                        origin,
+                    },
+                );
+            }
             report
                 .assembly_suppression_reasons
                 .push(PipelineAssemblySuppressionReason::ContinuityCounterCollision);
-            report.diagnostics.push(
-                PipelineDiagnostic::ContinuityCounterCollisionAssemblySuppressed { pid, origin },
-            );
         }
-        if matches!(continuity, crate::ts_core::ContinuityOutcome::Discontinuity) {
+        if matches!(continuity, crate::ts_core::ContinuityOutcome::Discontinuity)
+            && publish_diagnostics
+        {
             self.diagnostic_counters.note_continuity_discontinuity();
             report
                 .diagnostics
@@ -1146,12 +1246,44 @@ impl PacketPipeline {
             report
                 .assembly_suppression_reasons
                 .push(PipelineAssemblySuppressionReason::NoPayload);
-            report
-                .diagnostics
-                .push(PipelineDiagnostic::NoPayloadAssemblySuppressed { pid });
+            if publish_diagnostics {
+                report
+                    .diagnostics
+                    .push(PipelineDiagnostic::NoPayloadAssemblySuppressed { pid });
+            }
         }
         report.accepted_packets += 1;
-        report
+        // 未配送の入力も診断を公開せず、連続したPUSIであることだけは記録済みヘッダーの確定に利用する。
+        let recoverable_missed_payload = matches!(
+            continuity,
+            crate::ts_core::ContinuityOutcome::FirstPacket
+                | crate::ts_core::ContinuityOutcome::InOrder
+        ) && view.payload.is_some()
+            && !view.transport_error_indicator
+            && !view.discontinuity_indicator;
+        let confirmed_pusi_boundary = recoverable_missed_payload
+            && continuity == crate::ts_core::ContinuityOutcome::InOrder
+            && view.payload_unit_start;
+        // 録画索引の判定は公開診断ではなく正規の連続性結果から導出する。
+        // 停止中のRaw経路でも、再送候補が元々不連続だった事実を失わない。
+        use crate::ts_core::ContinuityOutcome;
+        let record_mode = match continuity {
+            _ if view.transport_error_indicator => RecordIndexCommitMode::ResetAndAdvance,
+            ContinuityOutcome::CounterCollision => RecordIndexCommitMode::ResetAndAdvance,
+            ContinuityOutcome::Duplicate {
+                original_counter_gap,
+            }
+            | ContinuityOutcome::DuplicatePcrUpdated {
+                original_counter_gap,
+            } => RecordIndexCommitMode::Duplicate {
+                reset_before_first_record: original_counter_gap || repeated_boundary,
+            },
+            ContinuityOutcome::Discontinuity => RecordIndexCommitMode::ResetThenParse,
+            _ if explicit_boundary => RecordIndexCommitMode::ResetThenParse,
+            _ if confirmed_pusi_boundary => RecordIndexCommitMode::ParseAtConfirmedPusi,
+            _ => RecordIndexCommitMode::Parse,
+        };
+        (report, record_mode, recoverable_missed_payload)
     }
 
     #[cfg(test)]
@@ -1159,18 +1291,9 @@ impl PacketPipeline {
         Self::validate_packet(packet).ok()
     }
 
-    pub(crate) fn plan_packet_delivery(
-        &self,
-        pid: PacketPid,
-        origin: crate::TsInputOrigin,
-        filters: &[PipelineFilterView],
-    ) -> Vec<PipelineDeliveryAction> {
+    fn plan_packet_delivery(&self, filters: &[PipelineFilterView]) -> Vec<PipelineDeliveryAction> {
         let mut actions = Vec::new();
-        for filter in filters
-            .iter()
-            .copied()
-            .filter(|filter| filter.accepts_packet_pid_from_origin(pid, origin))
-        {
+        for filter in filters {
             match filter.open_kind {
                 PipelineOpenKind::Raw => actions.push(PipelineDeliveryAction::RawPacket {
                     filter_id: filter.filter_id,
@@ -1191,56 +1314,18 @@ impl PacketPipeline {
         actions
     }
 
-    pub(crate) fn plan_section_filters(
-        &self,
-        pid: PacketPid,
-        origin: crate::TsInputOrigin,
-        filters: &[PipelineFilterView],
-    ) -> Vec<i32> {
-        filters
-            .iter()
-            .copied()
-            .filter(|filter| {
-                filter.accepts_packet_pid_from_origin(pid, origin)
-                    && filter.open_kind == PipelineOpenKind::Section
-            })
-            .map(|filter| filter.filter_id)
-            .collect()
-    }
-
-    pub(crate) fn plan_pes_actions(
-        &self,
-        pid: PacketPid,
-        origin: crate::TsInputOrigin,
-        filters: &[PipelineFilterView],
-    ) -> Vec<PipelineDeliveryAction> {
-        filters
-            .iter()
-            .copied()
-            .filter(|filter| {
-                filter.accepts_packet_pid_from_origin(pid, origin)
-                    && matches!(
-                        filter.open_kind,
-                        PipelineOpenKind::Pes | PipelineOpenKind::Av
-                    )
-            })
-            .map(|filter| match filter.open_kind {
-                PipelineOpenKind::Av => PipelineDeliveryAction::AvPayload {
-                    filter_id: filter.filter_id,
-                },
-                _ => PipelineDeliveryAction::PesPayload {
-                    filter_id: filter.filter_id,
-                },
-            })
-            .collect()
-    }
-
-    pub(crate) fn plan_ts_packet_report(
+    // 入力元・PID・開始状態を照合済みのFilterだけを配送種別ごとに振り分ける。
+    // 組立対象は選別済みviewを保持し、IDからraw設定を再検索しない。
+    fn plan_selected_ts_packet_report<'a>(
         &self,
         packet: &ValidatedTsPacket<'_>,
-        origin: crate::TsInputOrigin,
-        filters: &[PipelineFilterView],
-    ) -> PipelineReport {
+        filters: &'a [PipelineFilterView],
+        mut allow_assembly: impl FnMut(&PipelineFilterView) -> bool,
+    ) -> (
+        PipelineReport,
+        Vec<&'a PipelineFilterView>,
+        Vec<&'a PipelineFilterView>,
+    ) {
         let view = packet.view();
         let pid = packet.pid();
         let mut report = PipelineReport {
@@ -1249,32 +1334,8 @@ impl PacketPipeline {
         };
         report
             .delivery_actions
-            .extend(self.plan_packet_delivery(pid, origin, filters));
-        if view.payload.is_some() {
-            let section_filter_ids = self.plan_section_filters(pid, origin, filters);
-            let pes_actions = self.plan_pes_actions(pid, origin, filters);
-            if view.transport_error_indicator {
-                // TEI付きpacketはrecord/raw TSへは届かせるが、破損payloadを
-                // section/PES/AV assembly へ入れない。TEI診断はpreflight側で出す。
-            } else if view.scrambling_control != 0 {
-                if !section_filter_ids.is_empty() || !pes_actions.is_empty() {
-                    report.assembly_suppression_reasons.push(
-                        PipelineAssemblySuppressionReason::KeylessScrambledWithoutDescrambler,
-                    );
-                    report
-                        .diagnostics
-                        .push(PipelineDiagnostic::KeylessScrambledAssemblySuppressed { pid });
-                }
-            } else {
-                for filter_id in section_filter_ids {
-                    report
-                        .delivery_actions
-                        .push(PipelineDeliveryAction::SectionPayload { filter_id });
-                }
-                report.delivery_actions.extend(pes_actions);
-            }
-        }
-        for action in report.delivery_actions.iter() {
+            .extend(self.plan_packet_delivery(filters));
+        for action in &report.delivery_actions {
             match *action {
                 PipelineDeliveryAction::RawPacket { filter_id } => {
                     report
@@ -1286,35 +1347,68 @@ impl PacketPipeline {
                         .generated_events
                         .push(PipelineGeneratedEvent::Record { filter_id });
                 }
-                PipelineDeliveryAction::SectionPayload { filter_id } => {
+                _ => {}
+            }
+        }
+        let mut sections = Vec::new();
+        let mut pes = Vec::new();
+        // TEI付きpacketはrecord/raw TSへは届かせるが、破損payloadは組立へ渡さない。
+        if view.payload.is_some() && !view.transport_error_indicator {
+            if view.scrambling_control != 0 {
+                if filters.iter().any(|filter| {
+                    matches!(
+                        filter.open_kind,
+                        PipelineOpenKind::Section | PipelineOpenKind::Pes | PipelineOpenKind::Av
+                    )
+                }) {
+                    report.assembly_suppression_reasons.push(
+                        PipelineAssemblySuppressionReason::KeylessScrambledWithoutDescrambler,
+                    );
+                    report
+                        .diagnostics
+                        .push(PipelineDiagnostic::KeylessScrambledAssemblySuppressed { pid });
+                }
+            } else {
+                for filter in filters {
+                    match filter.open_kind {
+                        PipelineOpenKind::Section if allow_assembly(filter) => {
+                            sections.push(filter)
+                        }
+                        PipelineOpenKind::Pes | PipelineOpenKind::Av if allow_assembly(filter) => {
+                            pes.push(filter);
+                        }
+                        _ => {}
+                    }
+                }
+                for filter in &sections {
+                    report
+                        .delivery_actions
+                        .push(PipelineDeliveryAction::SectionPayload {
+                            filter_id: filter.filter_id,
+                        });
                     report
                         .generated_events
                         .push(PipelineGeneratedEvent::Section {
-                            filter_id,
-                            raw: filters
-                                .iter()
-                                .find(|filter| filter.filter_id == filter_id)
-                                .map(|filter| filter.section_raw)
-                                .unwrap_or(false),
+                            filter_id: filter.filter_id,
+                            raw: filter.section_raw,
                         });
                 }
-                PipelineDeliveryAction::PesPayload { filter_id }
-                | PipelineDeliveryAction::AvPayload { filter_id } => {
+                for filter in &pes {
+                    let filter_id = filter.filter_id;
+                    report.delivery_actions.push(match filter.open_kind {
+                        PipelineOpenKind::Av => PipelineDeliveryAction::AvPayload { filter_id },
+                        _ => PipelineDeliveryAction::PesPayload { filter_id },
+                    });
                     report.generated_events.push(PipelineGeneratedEvent::Pes {
                         filter_id,
-                        raw: filters
-                            .iter()
-                            .find(|filter| filter.filter_id == filter_id)
-                            .map(|filter| filter.pes_raw)
-                            .unwrap_or(false),
+                        raw: filter.pes_raw,
                     });
                 }
-                PipelineDeliveryAction::DvrMirror { .. } => {}
             }
         }
-        report
+        (report, sections, pes)
     }
-    pub(crate) fn plan_and_assemble_ts_packet_report_after_preflight(
+    pub(crate) fn plan_and_assemble_selected_ts_packet_report_after_preflight(
         &mut self,
         packet: &ValidatedTsPacket<'_>,
         origin: crate::TsInputOrigin,
@@ -1324,7 +1418,6 @@ impl PacketPipeline {
     ) -> PipelineReport {
         let view = packet.view();
         let pid = packet.pid();
-        let mut report = self.plan_ts_packet_report(packet, origin, filters);
         let preflight_tei = preflight_suppression_reasons.iter().any(|reason| {
             matches!(
                 reason,
@@ -1344,26 +1437,37 @@ impl PacketPipeline {
                 PipelineAssemblySuppressionReason::ContinuityCounterCollision
             )
         });
+        // 再送時も組立候補の採否を一度だけ判定し、両出力をその同じviewから生成する。
+        let (mut report, section_filters, pes_filters) =
+            self.plan_selected_ts_packet_report(packet, filters, |filter| {
+                if preflight_tei || (!preflight_duplicate && !preflight_counter_collision) {
+                    return true;
+                }
+                if preflight_counter_collision {
+                    return false;
+                }
+                // 停止中にその入力を失ったassemblerだけが再送を受理する。
+                let key = (origin, pid, filter.filter_id);
+                match filter.open_kind {
+                    PipelineOpenKind::Section => !self
+                        .section_assemblers
+                        .get(&key)
+                        .is_some_and(|state| !state.missed_candidate),
+                    PipelineOpenKind::Pes | PipelineOpenKind::Av => !self
+                        .pes_assemblers
+                        .get(&key)
+                        .is_some_and(|state| !state.missed_candidate),
+                    _ => false,
+                }
+            });
         if view.transport_error_indicator || preflight_tei {
             self.reset_assembly_for_origin_pid(origin, pid);
             return report;
         }
-        if preflight_duplicate || preflight_counter_collision {
-            report.delivery_actions.retain(|action| {
-                matches!(
-                    action,
-                    PipelineDeliveryAction::RawPacket { .. }
-                        | PipelineDeliveryAction::RecordPacket { .. }
-                        | PipelineDeliveryAction::DvrMirror { .. }
-                )
-            });
-            report.generated_events.retain(|event| {
-                matches!(
-                    event,
-                    PipelineGeneratedEvent::DataReady { .. }
-                        | PipelineGeneratedEvent::Record { .. }
-                )
-            });
+        if (preflight_duplicate || preflight_counter_collision)
+            && section_filters.is_empty()
+            && pes_filters.is_empty()
+        {
             return report;
         }
         let Some(payload) = view.payload else {
@@ -1379,37 +1483,21 @@ impl PacketPipeline {
             return report;
         }
 
-        let has_section_action = report
-            .delivery_actions
-            .iter()
-            .any(|action| matches!(action, PipelineDeliveryAction::SectionPayload { .. }));
-        if has_section_action {
-            let section_filters: Vec<(i32, bool)> = report
-                .delivery_actions
-                .iter()
-                .filter_map(|action| match action {
-                    PipelineDeliveryAction::SectionPayload { filter_id } => Some((
-                        *filter_id,
-                        filters
-                            .iter()
-                            .find(|filter| filter.filter_id == *filter_id)
-                            .map(|filter| filter.section_raw)
-                            .unwrap_or(false),
-                    )),
-                    _ => None,
-                })
-                .collect();
-            let section_filter_ids = section_filters
-                .iter()
-                .map(|(filter_id, _)| *filter_id)
-                .collect::<Vec<_>>();
-            let section_generation = if view.payload_unit_start {
+        if !section_filters.is_empty() {
+            let section_already_assembled = preflight_duplicate
+                && self
+                    .section_assemblers
+                    .range((origin, pid, i32::MIN)..=(origin, pid, i32::MAX))
+                    .any(|(_, state)| !state.missed_candidate);
+            let section_generation = if view.payload_unit_start && !section_already_assembled {
                 self.bump_section_generation(origin, pid)
             } else {
                 Some(self.current_section_generation(origin, pid))
             };
             if let Some(section_generation) = section_generation {
-                for (filter_id, raw) in section_filters {
+                for filter in section_filters {
+                    let filter_id = filter.filter_id;
+                    let raw = filter.section_raw;
                     let outcome = self.assemble_section_for_filter(
                         origin,
                         pid,
@@ -1446,35 +1534,32 @@ impl PacketPipeline {
                     .diagnostics
                     .push(PipelineDiagnostic::SectionGenerationOverflow {
                         pid,
-                        filter_ids: section_filter_ids,
+                        filter_ids: section_filters
+                            .iter()
+                            .map(|filter| filter.filter_id)
+                            .collect(),
                     });
                 report.delivery_actions.retain(|action| {
                     !matches!(action, PipelineDeliveryAction::SectionPayload { .. })
                 });
                 self.reset_assembly_for_origin_pid(origin, pid);
             }
-        } else {
+        } else if !preflight_duplicate
+            && !self
+                .section_assemblers
+                .range((origin, pid, i32::MIN)..=(origin, pid, i32::MAX))
+                .any(|(_, state)| state.missed_candidate)
+        {
             self.drop_generations_for_pid_origin(origin, pid, true, false);
         }
 
-        let has_pes_action = report.delivery_actions.iter().any(|action| {
-            matches!(
-                action,
-                PipelineDeliveryAction::PesPayload { .. }
-                    | PipelineDeliveryAction::AvPayload { .. }
-            )
-        });
-        if has_pes_action {
-            let pes_filter_ids: Vec<i32> = report
-                .delivery_actions
-                .iter()
-                .filter_map(|action| match action {
-                    PipelineDeliveryAction::PesPayload { filter_id }
-                    | PipelineDeliveryAction::AvPayload { filter_id } => Some(*filter_id),
-                    _ => None,
-                })
-                .collect();
-            let pes_generation = if view.payload_unit_start {
+        if !pes_filters.is_empty() {
+            let pes_already_assembled = preflight_duplicate
+                && self
+                    .pes_assemblers
+                    .range((origin, pid, i32::MIN)..=(origin, pid, i32::MAX))
+                    .any(|(_, state)| !state.missed_candidate);
+            let pes_generation = if view.payload_unit_start && !pes_already_assembled {
                 self.bump_pes_generation(origin, pid)
             } else {
                 Some(self.current_pes_generation(origin, pid))
@@ -1488,7 +1573,7 @@ impl PacketPipeline {
                     .diagnostics
                     .push(PipelineDiagnostic::PesGenerationOverflow {
                         pid,
-                        filter_ids: pes_filter_ids,
+                        filter_ids: pes_filters.iter().map(|filter| filter.filter_id).collect(),
                     });
                 report.delivery_actions.retain(|action| {
                     !matches!(
@@ -1505,33 +1590,51 @@ impl PacketPipeline {
                 // 組立へ渡すsliceは検証済み処理後TSのpayloadそのもの。組立内部の判定は既存の破棄理由が正本。
                 processed: PacketHeaderObservation::from_validated(packet),
             });
-            for filter_id in pes_filter_ids {
-                let packets = self.assemble_pes_for_filter(
-                    origin,
+            for filter in pes_filters {
+                let filter_id = filter.filter_id;
+                let av = filter.open_kind == PipelineOpenKind::Av;
+                let mut packets = self
+                    .assemble_pes_for_filter(origin, filter_id, view, payload, observation, av)
+                    .into_iter();
+                let raw = !av && filter.pes_raw;
+                let packet_event = |packet| PipelineGeneratedEvent::PesPacketReady {
                     filter_id,
-                    view,
-                    payload,
-                    observation,
-                    report.delivery_actions.iter().any(|action| {
-                        matches!(action, PipelineDeliveryAction::AvPayload { filter_id: id } if *id == filter_id)
-                    }),
-                );
+                    pid,
+                    generation: pes_generation,
+                    raw,
+                    packet,
+                };
                 if let Some(state) = self.pes_assemblers.get_mut(&(origin, pid, filter_id)) {
-                    let mut counted_drop = None;
-                    while let Some((reason, drop_generation, boundary)) =
-                        state.take_drop_diagnostic()
-                    {
-                        if reason.counts_against_delivery() {
-                            counted_drop = Some(reason);
+                    let mut counted_drop = false;
+                    let mut overflow = false;
+                    let mut allocation_failed = false;
+                    let mut emitted = 0;
+                    while let Some(drop) = state.take_drop_diagnostic() {
+                        let reason = drop.reason;
+                        let before = drop.completed_before.saturating_sub(emitted);
+                        report
+                            .generated_events
+                            .extend(packets.by_ref().take(before).map(packet_event));
+                        emitted = drop.completed_before;
+                        if av && reason.invalidates_timestamp() {
+                            report
+                                .generated_events
+                                .push(PipelineGeneratedEvent::PesAssemblyGap { filter_id });
                         }
+                        counted_drop |= reason.counts_against_delivery();
+                        overflow |= matches!(
+                            reason,
+                            PesDropReason::OversizedPes | PesDropReason::AllocationFailed
+                        );
+                        allocation_failed |= reason == PesDropReason::AllocationFailed;
                         report
                             .diagnostics
                             .push(PipelineDiagnostic::PesAssemblerDrop {
                                 pid,
                                 filter_id,
                                 reason,
-                                drop_generation,
-                                boundary,
+                                drop_generation: drop.generation,
+                                boundary: drop.boundary,
                             });
                     }
                     if state.take_drop_generation_saturation() {
@@ -1541,18 +1644,14 @@ impl PacketPipeline {
                             "diagnostic_counter_saturated counter=pes_drop_generation owner=PesAssembler pid={pid:?} filter_id={filter_id} origin={origin:?}"
                         );
                     }
-                    if let Some(reason) = counted_drop {
+                    if counted_drop {
                         report.dropped_packets += 1;
-                        let overflow = matches!(
-                            reason,
-                            PesDropReason::OversizedPes | PesDropReason::AllocationFailed
-                        );
                         report.drop_reasons.push(if overflow {
                             PipelineDropReason::PesAssemblerOverflow
                         } else {
                             PipelineDropReason::AssemblyDrop
                         });
-                        if reason == PesDropReason::AllocationFailed {
+                        if allocation_failed {
                             report
                                 .generated_events
                                 .push(PipelineGeneratedEvent::FilterStatus {
@@ -1562,23 +1661,14 @@ impl PacketPipeline {
                         }
                     }
                 }
-                for packet in packets {
-                    report
-                        .generated_events
-                        .push(PipelineGeneratedEvent::PesPacketReady {
-                            filter_id,
-                            pid,
-                            generation: pes_generation,
-                            raw: filters
-                                .iter()
-                                .find(|filter| filter.filter_id == filter_id)
-                                .map(|filter| filter.pes_raw)
-                                .unwrap_or(false),
-                            packet,
-                        });
-                }
+                report.generated_events.extend(packets.map(packet_event));
             }
-        } else {
+        } else if !preflight_duplicate
+            && !self
+                .pes_assemblers
+                .range((origin, pid, i32::MIN)..=(origin, pid, i32::MAX))
+                .any(|(_, state)| state.missed_candidate)
+        {
             self.drop_generations_for_pid_origin(origin, pid, false, true);
         }
 
@@ -1618,10 +1708,6 @@ impl PacketPipeline {
             .retain(|(_, _, stored_filter_id), _| *stored_filter_id != filter_id);
         self.pes_assemblers
             .retain(|(_, _, stored_filter_id), _| *stored_filter_id != filter_id);
-        self.filter_section_flush_generations
-            .retain(|(_, id, _), _| *id != filter_id);
-        self.filter_pes_flush_generations
-            .retain(|(_, id, _), _| *id != filter_id);
     }
 
     pub(crate) fn record_index_events_after_record_commit(
@@ -1629,44 +1715,128 @@ impl PacketPipeline {
         filter_id: i32,
         packet: &ValidatedTsPacket<'_>,
         byte_number: u64,
-    ) -> Vec<PipelineGeneratedEvent> {
+        origin: crate::TsInputOrigin,
+        mode: RecordIndexCommitMode,
+    ) -> (Vec<PipelineGeneratedEvent>, Vec<PipelineDiagnostic>) {
         let Some(settings) = self.record_index_settings.get(&filter_id) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        let data = build_ts_record_event_data_from_validated(
-            packet,
-            byte_number,
-            settings.ts_index_mask,
-            settings.sc_index_type,
-            settings.sc_index_mask,
-            self.record_event_states.entry(filter_id).or_default(),
-        );
-        data.into_iter()
-            .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
-            .collect()
+        let state = self.record_event_states.entry(filter_id).or_default();
+        let duplicate = matches!(mode, RecordIndexCommitMode::Duplicate { .. });
+        let duplicate_already_committed = duplicate && state.duplicate_already_committed(origin);
+        state.note_committed_origin(origin, duplicate);
+        let (mut data, malformed) = match mode {
+            RecordIndexCommitMode::Duplicate { .. } if duplicate_already_committed => {
+                state.note_committed_retransmission(packet.view().scrambling_control());
+                (Vec::new(), Vec::new())
+            }
+            RecordIndexCommitMode::ResetAndAdvance => {
+                state.reset_partial_state();
+                (
+                    state.take_pending_start_index().into_iter().collect(),
+                    Vec::new(),
+                )
+            }
+            _ => {
+                if matches!(
+                    mode,
+                    RecordIndexCommitMode::ResetThenParse
+                        | RecordIndexCommitMode::Duplicate {
+                            reset_before_first_record: true
+                        }
+                ) {
+                    state.reset_partial_state();
+                }
+                build_ts_record_event_data_from_validated(
+                    packet,
+                    byte_number,
+                    settings.ts_index_mask,
+                    settings.sc_index_type,
+                    settings.sc_index_mask,
+                    state,
+                )
+            }
+        };
+        let ready_sc = state.take_ready_sc_indexes(packet.pid(), settings.sc_index_type);
+        if !ready_sc.is_empty() {
+            data.extend(ready_sc);
+            data.sort_unstable_by_key(|event| event.byte_number);
+        }
+        let diagnostics = malformed
+            .into_iter()
+            .map(|reason| PipelineDiagnostic::RecordIndexPesHeaderRejected {
+                pid: packet.pid(),
+                filter_id,
+                reason,
+            })
+            .collect();
+        (
+            data.into_iter()
+                .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
+                .collect(),
+            diagnostics,
+        )
     }
 
-    pub(crate) fn reset_record_index_without_parsing(
+    pub(crate) fn note_uncommitted_record_input(
         &mut self,
         filter_id: i32,
-    ) -> Vec<PipelineGeneratedEvent> {
-        self.reset_record_index_partial_state(filter_id);
-        self.record_event_states
-            .get_mut(&filter_id)
-            .and_then(RecordEventState::take_pending_start_index)
-            .map(|data| PipelineGeneratedEvent::RecordIndex { filter_id, data })
-            .into_iter()
-            .collect()
+        pid: PacketPid,
+        origin: crate::TsInputOrigin,
+        confirmed_pusi_boundary: bool,
+        recoverable_missed_payload: bool,
+    ) -> Option<PipelineDiagnostic> {
+        if let (Some(state), Some(settings)) = (
+            self.record_event_states.get_mut(&filter_id),
+            self.record_index_settings.get(&filter_id),
+        ) {
+            return state
+                .note_uncommitted_input(
+                    origin,
+                    confirmed_pusi_boundary,
+                    recoverable_missed_payload,
+                    settings.sc_index_type,
+                    settings.sc_index_mask,
+                )
+                .map(|reason| PipelineDiagnostic::RecordIndexPesHeaderRejected {
+                    pid,
+                    filter_id,
+                    reason,
+                });
+        }
+        None
     }
 
-    pub(crate) fn reset_record_index_partial_state(&mut self, filter_id: i32) {
+    pub(crate) fn reset_record_input_boundary(&mut self, filter_id: i32) {
         if let Some(state) = self.record_event_states.get_mut(&filter_id) {
-            state.reset_partial_state();
+            state.reset_input_boundary();
         }
     }
 
-    pub(crate) fn reset_record_index_state(&mut self, filter_id: i32) {
-        self.record_event_states.remove(&filter_id);
+    pub(crate) fn clear_record_index_parser(&mut self, filter_id: i32) {
+        if let Some(state) = self.record_event_states.get_mut(&filter_id) {
+            state.clear_parser_preserving_receipt();
+        }
+    }
+
+    pub(crate) fn raw_output_upstream_origin(
+        &self,
+        output: crate::TsInputOrigin,
+    ) -> Option<crate::TsInputOrigin> {
+        self.continuity_trackers
+            .get(&output)
+            .and_then(|state| state.upstream_origin)
+    }
+
+    pub(crate) fn note_raw_output_upstream_origin(
+        &mut self,
+        output: crate::TsInputOrigin,
+        upstream: crate::TsInputOrigin,
+    ) {
+        self.continuity_trackers
+            .entry(output)
+            .or_default()
+            .upstream_origin = Some(upstream);
     }
 
     pub(crate) fn reset_origin(&mut self, origin: crate::TsInputOrigin) {
@@ -1678,11 +1848,49 @@ impl PacketPipeline {
             .retain(|(stored_origin, _), _| *stored_origin != origin);
         self.pes_assembler_generations
             .retain(|(stored_origin, _), _| *stored_origin != origin);
-        self.filter_section_flush_generations
-            .retain(|(stored_origin, _, _), _| *stored_origin != origin);
-        self.filter_pes_flush_generations
-            .retain(|(stored_origin, _, _), _| *stored_origin != origin);
         self.continuity_trackers.remove(&origin);
+        for state in self.record_event_states.values_mut() {
+            state.reset_if_origin(origin);
+        }
+    }
+
+    pub(crate) fn defer_missed_assembly_for_filter(
+        &mut self,
+        origin: crate::TsInputOrigin,
+        pid: PacketPid,
+        filter_id: i32,
+    ) -> bool {
+        let key = (origin, pid, filter_id);
+        if let Some(state) = self.section_assemblers.get_mut(&key) {
+            state.missed_candidate = true;
+            true
+        } else if let Some(state) = self.pes_assemblers.get_mut(&key) {
+            state.missed_candidate = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn expire_missed_assembly_for_filter(
+        &mut self,
+        origin: crate::TsInputOrigin,
+        pid: PacketPid,
+        filter_id: i32,
+    ) -> bool {
+        let key = (origin, pid, filter_id);
+        let missed = self
+            .section_assemblers
+            .get(&key)
+            .is_some_and(|state| state.missed_candidate)
+            || self
+                .pes_assemblers
+                .get(&key)
+                .is_some_and(|state| state.missed_candidate);
+        if missed {
+            self.discard_assembly_for_filter(origin, pid, filter_id);
+        }
+        missed
     }
 
     pub(crate) fn discard_assembly_for_filter(
@@ -1692,11 +1900,7 @@ impl PacketPipeline {
         filter_id: i32,
     ) {
         self.section_assemblers.remove(&(origin, pid, filter_id));
-        self.filter_section_flush_generations
-            .remove(&(origin, filter_id, pid));
         self.pes_assemblers.remove(&(origin, pid, filter_id));
-        self.filter_pes_flush_generations
-            .remove(&(origin, filter_id, pid));
     }
 
     pub(crate) fn reset_assembly_for_origin_pid(
@@ -1720,14 +1924,6 @@ impl PacketPipeline {
             });
         self.pes_assembler_generations
             .retain(|(stored_origin, stored_pid), _| {
-                *stored_origin != origin || *stored_pid != pid
-            });
-        self.filter_section_flush_generations
-            .retain(|(stored_origin, _, stored_pid), _| {
-                *stored_origin != origin || *stored_pid != pid
-            });
-        self.filter_pes_flush_generations
-            .retain(|(stored_origin, _, stored_pid), _| {
                 *stored_origin != origin || *stored_pid != pid
             });
     }
@@ -1764,10 +1960,12 @@ impl PacketPipeline {
         payload_unit_start: bool,
         payload: &[u8],
     ) -> crate::sections::SectionPushOutcome {
-        self.section_assemblers
+        let state = self
+            .section_assemblers
             .entry((origin, pid, filter_id))
-            .or_default()
-            .push_payload_with_outcome_policy(payload_unit_start, payload, !raw)
+            .or_default();
+        state.missed_candidate = false;
+        state.push_payload_with_outcome_policy(payload_unit_start, payload, !raw)
     }
 
     pub(crate) fn assemble_pes_for_filter(
@@ -1783,6 +1981,7 @@ impl PacketPipeline {
             .pes_assemblers
             .entry((origin, view.pid, filter_id))
             .or_default();
+        state.missed_candidate = false;
         state.push_observed(view.pid, view.payload_unit_start, payload, av, observation)
     }
 
@@ -1798,18 +1997,10 @@ impl PacketPipeline {
                 .retain(|(stored_origin, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
                 });
-            self.filter_section_flush_generations
-                .retain(|(stored_origin, _, stored_pid), _| {
-                    !(*stored_origin == origin && *stored_pid == pid)
-                });
         }
         if pes {
             self.pes_assembler_generations
                 .retain(|(stored_origin, stored_pid), _| {
-                    !(*stored_origin == origin && *stored_pid == pid)
-                });
-            self.filter_pes_flush_generations
-                .retain(|(stored_origin, _, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
                 });
         }
@@ -1865,86 +2056,46 @@ impl PacketPipeline {
         Some(next)
     }
 
-    fn current_section_generation_for_config_pid(
-        &self,
-        origin: crate::TsInputOrigin,
-        pid: ConfigInputPid,
-    ) -> u64 {
-        let pid = PacketPid::from_config_pid(pid);
-        self.section_assembler_generations
-            .get(&(origin, pid))
-            .copied()
-            .unwrap_or(PIPELINE_GENERATION_INITIAL)
-    }
-
-    fn current_pes_generation_for_config_pid(
-        &self,
-        origin: crate::TsInputOrigin,
-        pid: ConfigInputPid,
-    ) -> u64 {
-        let pid = PacketPid::from_config_pid(pid);
-        self.pes_assembler_generations
-            .get(&(origin, pid))
-            .copied()
-            .unwrap_or(PIPELINE_GENERATION_INITIAL)
-    }
-
-    fn mark_filter_flush_generation_for_origin(
-        &mut self,
-        filter_id: i32,
-        pid: ConfigInputPid,
-        origin: crate::TsInputOrigin,
-    ) {
-        let pipeline_pid = PacketPid::from_config_pid(pid);
-        self.filter_section_flush_generations.insert(
-            (origin, filter_id, pipeline_pid),
-            self.current_section_generation_for_config_pid(origin, pid),
-        );
-        self.filter_pes_flush_generations.insert(
-            (origin, filter_id, pipeline_pid),
-            self.current_pes_generation_for_config_pid(origin, pid),
-        );
-    }
-
-    pub(crate) fn flush_filter(
-        &mut self,
-        filter_id: i32,
-        origins: &[(crate::TsInputOrigin, ConfigInputPid)],
-    ) {
-        for (origin, pid) in origins.iter().copied() {
-            self.mark_filter_flush_generation_for_origin(filter_id, pid, origin);
-        }
-        self.clear_filter_state_after_flush(filter_id);
-    }
-
     pub(crate) fn clear_filter_state_after_flush(&mut self, filter_id: i32) {
-        self.clear_filter_state(filter_id);
-        self.reset_record_index_state(filter_id);
+        // Filter単独flushは入力元の再送候補を失効しない。
+        // 既存assemblerの解析断片だけを消し、候補の受理有無を維持する。
+        for ((_, _, id), state) in &mut self.section_assemblers {
+            if *id == filter_id {
+                state.inner = Default::default();
+            }
+        }
+        for ((_, _, id), state) in &mut self.pes_assemblers {
+            if *id == filter_id {
+                state.inner = Default::default();
+            }
+        }
+        self.clear_record_index_parser(filter_id);
     }
 
-    pub(crate) fn reset_boundary(&mut self) -> PipelineResetReport {
-        let residual = self.resync.drain_for_boundary();
-        self.section_assemblers.clear();
-        self.pes_assemblers.clear();
-        self.section_assembler_generations.clear();
-        self.pes_assembler_generations.clear();
-        self.filter_section_flush_generations.clear();
-        self.filter_pes_flush_generations.clear();
-        self.continuity_trackers.clear();
-        let record_filter_ids = self
-            .record_index_settings
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        for filter_id in record_filter_ids {
-            self.reset_record_index_state(filter_id);
-        }
-        self.resync = PipelineResyncState::default();
-        PipelineResetReport {
-            cleared: true,
-            residual_packets: residual.packets.len(),
-            residual_malformed_bytes: residual.malformed_bytes,
-        }
+    pub(crate) fn clear_filter_state_for_source_boundary(&mut self, filter_id: i32) {
+        self.clear_filter_state(filter_id);
+        self.reset_record_input_boundary(filter_id);
+    }
+
+    pub(crate) fn prepare_boundary(&self) -> (Self, PipelineResetReport) {
+        let prepared = Self {
+            record_event_states: self
+                .record_event_states
+                .iter()
+                .map(|(id, state)| (*id, state.input_boundary_state()))
+                .collect(),
+            record_index_settings: self.record_index_settings.clone(),
+            diagnostic_counters: self.diagnostic_counters,
+            ..Self::default()
+        };
+        (
+            prepared,
+            PipelineResetReport {
+                cleared: true,
+                residual_packets: 0,
+                residual_malformed_bytes: 0,
+            },
+        )
     }
 }
 
@@ -1959,7 +2110,51 @@ pub struct PipelineResetReport {
 mod test_support {
     use super::*;
 
+    fn selected_filters(
+        packet: &ValidatedTsPacket<'_>,
+        origin: crate::TsInputOrigin,
+        filters: &[PipelineFilterView],
+    ) -> Vec<PipelineFilterView> {
+        filters
+            .iter()
+            .copied()
+            .filter(|filter| filter.accepts_packet_pid_from_origin(packet.pid(), origin))
+            .collect()
+    }
+
     impl PacketPipeline {
+        // 単体試験は候補一覧の選別も含めて従来の入力条件を検証する。
+        pub(super) fn plan_ts_packet_report(
+            &self,
+            packet: &ValidatedTsPacket<'_>,
+            origin: crate::TsInputOrigin,
+            filters: &[PipelineFilterView],
+        ) -> PipelineReport {
+            self.plan_selected_ts_packet_report(
+                packet,
+                &selected_filters(packet, origin, filters),
+                |_| true,
+            )
+            .0
+        }
+
+        pub(super) fn plan_and_assemble_ts_packet_report_after_preflight(
+            &mut self,
+            packet: &ValidatedTsPacket<'_>,
+            origin: crate::TsInputOrigin,
+            filters: &[PipelineFilterView],
+            preflight_suppression_reasons: &[PipelineAssemblySuppressionReason],
+            input_observation: Option<PacketHeaderObservation>,
+        ) -> PipelineReport {
+            self.plan_and_assemble_selected_ts_packet_report_after_preflight(
+                packet,
+                origin,
+                &selected_filters(packet, origin, filters),
+                preflight_suppression_reasons,
+                input_observation,
+            )
+        }
+
         pub(crate) fn remove_section_for_filter_ids_origin_pid(
             &mut self,
             origin: crate::TsInputOrigin,
@@ -1972,13 +2167,7 @@ mod test_support {
                         && *stored_pid == pid
                         && filter_ids.iter().any(|id| id == filter_id))
                 });
-            self.filter_section_flush_generations.retain(
-                |(stored_origin, filter_id, stored_pid), _| {
-                    !(*stored_origin == origin
-                        && *stored_pid == pid
-                        && filter_ids.iter().any(|id| id == filter_id))
-                },
-            );
+
             self.section_assembler_generations
                 .retain(|(stored_origin, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
@@ -1997,13 +2186,7 @@ mod test_support {
                         && *stored_pid == pid
                         && filter_ids.iter().any(|id| id == filter_id))
                 });
-            self.filter_pes_flush_generations.retain(
-                |(stored_origin, filter_id, stored_pid), _| {
-                    !(*stored_origin == origin
-                        && *stored_pid == pid
-                        && filter_ids.iter().any(|id| id == filter_id))
-                },
-            );
+
             self.pes_assembler_generations
                 .retain(|(stored_origin, stored_pid), _| {
                     !(*stored_origin == origin && *stored_pid == pid)
@@ -2476,6 +2659,36 @@ mod continuity_duplicate_tests {
     }
 
     #[test]
+    fn pipeline_diagnostic_counters_saturate_without_wrap() {
+        let mut pipeline = PacketPipeline {
+            diagnostic_counters: PipelineDiagnosticCounters {
+                malformed_ts_packets: u64::MAX - 1,
+                tei_packets_observed: u64::MAX - 1,
+                duplicate_packets_observed: u64::MAX - 1,
+                continuity_discontinuities_observed: u64::MAX - 1,
+                counter_saturated: false,
+            },
+            ..PacketPipeline::default()
+        };
+        for _ in 0..2 {
+            pipeline.note_malformed_ts_packet();
+            pipeline.diagnostic_counters.note_tei();
+            pipeline.diagnostic_counters.note_duplicate();
+            pipeline.diagnostic_counters.note_continuity_discontinuity();
+            assert_eq!(
+                pipeline.diagnostic_counters(),
+                PipelineDiagnosticCounters {
+                    malformed_ts_packets: u64::MAX,
+                    tei_packets_observed: u64::MAX,
+                    duplicate_packets_observed: u64::MAX,
+                    continuity_discontinuities_observed: u64::MAX,
+                    counter_saturated: true,
+                }
+            );
+        }
+    }
+
+    #[test]
     fn source_filter_packets_use_pipeline_drop_and_continuity_rules() {
         let mut tei = payload_packet(0x0100, 0);
         tei[1] |= 0x80;
@@ -2539,7 +2752,7 @@ mod continuity_duplicate_tests {
         let mut changed = first;
         changed[20] ^= 0x01;
         let mut pipeline = PacketPipeline::default();
-        pipeline.push_ts_packet(
+        let _ = pipeline.push_ts_packet(
             &first,
             PipelineInputKind::Frontend {
                 frontend_generation: 7,
@@ -2627,7 +2840,7 @@ mod continuity_duplicate_tests {
     fn continuity_gap_diagnostic_carries_origin_generation() {
         let origin = crate::TsInputOrigin::playback_dvr(9, 11, 0);
         let mut pipeline = PacketPipeline::default();
-        pipeline.push_ts_packet(
+        let _ = pipeline.push_ts_packet(
             &payload_packet(0x0101, 0),
             PipelineInputKind::PlaybackDvr {
                 dvr_id: 9,
@@ -2725,6 +2938,69 @@ mod discontinuity_generation_tests {
         let start = 5 + adaptation_len;
         packet[start..start + payload.len()].copy_from_slice(payload);
         packet
+    }
+
+    #[test]
+    fn prepared_boundary_preserves_original_incomplete_av_and_retains_only_boundary_state() {
+        for size in [4_110, 65_550, 2_097_166] {
+            let pid = PacketPid::from_test_pid(0x140);
+            let origin = crate::TsInputOrigin::frontend(1);
+            let mut pipeline = PacketPipeline::default();
+            pipeline.note_malformed_ts_packet();
+            pipeline
+                .configure_filter(
+                    20,
+                    FilterPipelineConfig {
+                        tpid: Some(0x140),
+                        raw: false,
+                        record_index: Some(RecordIndexSettings {
+                            ts_index_mask: 1,
+                            sc_index_type: 0,
+                            sc_index_mask: 0,
+                        }),
+                    },
+                )
+                .unwrap();
+            let state = pipeline
+                .pes_assemblers
+                .entry((origin, pid, 19))
+                .or_default();
+            let header = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0];
+            let mut payload = vec![0x5a; size - header.len()];
+            let mut first = header.to_vec();
+            first.extend(payload.drain(..174));
+            assert!(state
+                .push_observed(pid, true, &first, true, None)
+                .is_empty());
+            for chunk in payload.chunks(184) {
+                assert!(state
+                    .push_observed(pid, false, chunk, true, None)
+                    .is_empty());
+            }
+            let (prepared, report) = pipeline.prepare_boundary();
+            assert!(report.cleared);
+            assert!(prepared.pes_assemblers.is_empty());
+            assert_eq!(
+                prepared.record_index_settings,
+                pipeline.record_index_settings
+            );
+            assert_eq!(
+                prepared.diagnostic_counters(),
+                pipeline.diagnostic_counters()
+            );
+            assert_eq!(prepared.record_event_states.len(), 1);
+            // 取消し後、境界前の未完成PESを最後まで受理する。
+            drop(prepared);
+            let state = pipeline.pes_assemblers.get_mut(&(origin, pid, 19)).unwrap();
+            let emitted =
+                state.push_observed(pid, true, &[0, 0, 1, 0xe1, 0, 0, 0x80, 0, 0], true, None);
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(emitted[0].payload.len(), size - header.len());
+            assert!(emitted[0].payload.iter().all(|byte| *byte == 0x5a));
+            let (prepared, _) = pipeline.prepare_boundary();
+            pipeline = prepared;
+            assert!(pipeline.pes_assemblers.is_empty());
+        }
     }
 
     #[test]
@@ -3096,48 +3372,57 @@ mod record_raw_passthrough_policy_tests {
     }
 
     #[test]
-    fn duplicate_packet_passes_record_but_not_assembly_path() {
+    fn duplicate_packet_passes_record_and_only_unreceived_assembly_path() {
         let packet = payload_packet(0x0100, 0);
-        let mut pipeline = PacketPipeline::default();
-        assert_eq!(
-            pipeline
-                .push_ts_packet(
-                    &packet,
-                    PipelineInputKind::Frontend {
-                        frontend_generation: 1,
-                    },
-                )
-                .accepted_packets,
-            1
-        );
-        let preflight = pipeline.push_ts_packet(
-            &packet,
-            PipelineInputKind::Frontend {
-                frontend_generation: 1,
-            },
-        );
-        assert_eq!(preflight.accepted_packets, 1);
-        assert!(preflight
-            .assembly_suppression_reasons
-            .contains(&PipelineAssemblySuppressionReason::DuplicatePacket));
-        let validated = match pipeline.inspect_ts_packet(&packet) {
-            Some(packet) => packet,
-            None => return,
-        };
-        let report = pipeline.plan_and_assemble_ts_packet_report_after_preflight(
-            &validated,
-            crate::TsInputOrigin::frontend(1),
-            &[record_filter(1), section_filter(2)],
-            &preflight.assembly_suppression_reasons,
-            None,
-        );
-
-        assert!(report
-            .delivery_actions
-            .contains(&PipelineDeliveryAction::RecordPacket { filter_id: 1 }));
-        assert!(!report
-            .delivery_actions
-            .contains(&PipelineDeliveryAction::SectionPayload { filter_id: 2 }));
+        for originally_delivered in [false, true] {
+            let mut pipeline = PacketPipeline::default();
+            let original = pipeline.push_ts_packet(
+                &packet,
+                PipelineInputKind::Frontend {
+                    frontend_generation: 1,
+                },
+            );
+            assert_eq!(original.accepted_packets, 1);
+            let validated = pipeline.inspect_ts_packet(&packet).unwrap();
+            if originally_delivered {
+                let report = pipeline.plan_and_assemble_ts_packet_report_after_preflight(
+                    &validated,
+                    crate::TsInputOrigin::frontend(1),
+                    &[record_filter(1), section_filter(2)],
+                    &original.assembly_suppression_reasons,
+                    None,
+                );
+                assert!(report
+                    .delivery_actions
+                    .contains(&PipelineDeliveryAction::SectionPayload { filter_id: 2 }));
+            }
+            let preflight = pipeline.push_ts_packet(
+                &packet,
+                PipelineInputKind::Frontend {
+                    frontend_generation: 1,
+                },
+            );
+            assert_eq!(preflight.accepted_packets, 1);
+            assert!(preflight
+                .assembly_suppression_reasons
+                .contains(&PipelineAssemblySuppressionReason::DuplicatePacket));
+            let report = pipeline.plan_and_assemble_ts_packet_report_after_preflight(
+                &validated,
+                crate::TsInputOrigin::frontend(1),
+                &[record_filter(1), section_filter(2)],
+                &preflight.assembly_suppression_reasons,
+                None,
+            );
+            assert!(report
+                .delivery_actions
+                .contains(&PipelineDeliveryAction::RecordPacket { filter_id: 1 }));
+            assert_eq!(
+                report
+                    .delivery_actions
+                    .contains(&PipelineDeliveryAction::SectionPayload { filter_id: 2 }),
+                !originally_delivered
+            );
+        }
     }
 
     #[test]
@@ -3146,7 +3431,7 @@ mod record_raw_passthrough_policy_tests {
         let mut changed = first;
         changed[20] ^= 0x01;
         let mut pipeline = PacketPipeline::default();
-        pipeline.push_ts_packet(
+        let _ = pipeline.push_ts_packet(
             &first,
             PipelineInputKind::Frontend {
                 frontend_generation: 1,
@@ -3299,7 +3584,14 @@ mod keyless_scrambled_policy_tests {
             .iter()
             .all(|event| !matches!(event, PipelineGeneratedEvent::RecordIndex { .. })));
         let event = pipeline
-            .record_index_events_after_record_commit(1, &validated, 0)
+            .record_index_events_after_record_commit(
+                1,
+                &validated,
+                0,
+                crate::TsInputOrigin::frontend(1),
+                RecordIndexCommitMode::Parse,
+            )
+            .0
             .into_iter()
             .next();
         assert!(matches!(
@@ -3421,7 +3713,7 @@ mod validated_packet_boundary_additional_tests {
     fn duplicate_packet_diagnostic_carries_validated_packet_pid() {
         let packet = payload_packet(0x0124, 2);
         let mut pipeline = PacketPipeline::default();
-        pipeline.push_ts_packet(
+        let _ = pipeline.push_ts_packet(
             &packet,
             PipelineInputKind::Frontend {
                 frontend_generation: 1,
@@ -3475,11 +3767,12 @@ mod pes_observation_tests {
         open_kind: PipelineOpenKind,
     ) -> PipelineReport {
         let validated = ValidatedTsPacket::validate(packet).unwrap();
-        let preflight = pipeline.push_validated_ts_packet(
+        let (preflight, _, _) = pipeline.accept_validated_ts_packet(
             &validated,
             PipelineInputKind::Frontend {
                 frontend_generation: generation,
             },
+            true,
         );
         pipeline.plan_and_assemble_ts_packet_report_after_preflight(
             &validated,
@@ -3497,6 +3790,175 @@ mod pes_observation_tests {
             &preflight.assembly_suppression_reasons,
             enabled.then(|| PacketHeaderObservation::from_validated(&validated)),
         )
+    }
+
+    fn shared_pid_filters(count: i32) -> Vec<PipelineFilterView> {
+        let mut filters = Vec::new();
+        for index in 0..count {
+            let raw = index % 2 != 0;
+            for (offset, open_kind) in [
+                (0, PipelineOpenKind::Pes),
+                (1, PipelineOpenKind::Section),
+                (2, PipelineOpenKind::Av),
+                (3, PipelineOpenKind::Raw),
+                (4, PipelineOpenKind::Record),
+            ] {
+                filters.push(PipelineFilterView {
+                    filter_id: 10 * index + offset,
+                    tpid: Some(0x100),
+                    started: true,
+                    source_filter: None,
+                    open_kind,
+                    section_raw: raw,
+                    pes_raw: raw,
+                    wants_record_index: true,
+                });
+            }
+        }
+        filters
+    }
+
+    #[test]
+    fn selected_views_keep_raw_modes_and_delivery_order_for_shared_pid() {
+        for count in [1, 8, 16] {
+            let filters = shared_pid_filters(count);
+            let input = packet(0x100, 0, true, &[0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
+            let validated = ValidatedTsPacket::validate(&input).unwrap();
+            let mut pipeline = PacketPipeline::default();
+            let report = pipeline.plan_and_assemble_selected_ts_packet_report_after_preflight(
+                &validated,
+                crate::TsInputOrigin::frontend(1),
+                &filters,
+                &[],
+                None,
+            );
+            let mut expected = Vec::new();
+            for index in 0..count {
+                expected.extend([
+                    PipelineGeneratedEvent::DataReady {
+                        filter_id: 10 * index + 3,
+                    },
+                    PipelineGeneratedEvent::Record {
+                        filter_id: 10 * index + 4,
+                    },
+                ]);
+            }
+            for index in 0..count {
+                expected.push(PipelineGeneratedEvent::Section {
+                    filter_id: 10 * index + 1,
+                    raw: index % 2 != 0,
+                });
+            }
+            for index in 0..count {
+                for offset in [0, 2] {
+                    expected.push(PipelineGeneratedEvent::Pes {
+                        filter_id: 10 * index + offset,
+                        raw: index % 2 != 0,
+                    });
+                }
+            }
+            assert_eq!(
+                &report.generated_events[..expected.len()],
+                expected.as_slice()
+            );
+            let ready: Vec<_> = report
+                .generated_events
+                .iter()
+                .filter_map(|event| match event {
+                    PipelineGeneratedEvent::PesPacketReady { filter_id, raw, .. } => {
+                        Some((*filter_id, *raw))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let expected_ready: Vec<_> = (0..count)
+                .flat_map(|index| [(10 * index, index % 2 != 0), (10 * index + 2, false)])
+                .collect();
+            assert_eq!(ready, expected_ready);
+        }
+    }
+
+    #[test]
+    fn selected_assembly_admission_is_once_per_view_for_both_outputs() {
+        for count in [1, 8, 16] {
+            let filters = shared_pid_filters(count);
+            let input = packet(0x100, 0, true, &[0, 0, 1, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
+            let validated = ValidatedTsPacket::validate(&input).unwrap();
+            for mode in [0, 1, 2] {
+                let mut checked = Vec::new();
+                let allow = |id: i32| mode == 0 || (mode == 1 && id / 10 == 0);
+                let (report, sections, pes) = PacketPipeline::default()
+                    .plan_selected_ts_packet_report(&validated, &filters, |filter| {
+                        checked.push(filter.filter_id);
+                        allow(filter.filter_id)
+                    });
+                let expected_checks: Vec<_> = (0..count)
+                    .flat_map(|index| [10 * index, 10 * index + 1, 10 * index + 2])
+                    .collect();
+                assert_eq!(checked, expected_checks);
+                let expected_sections: Vec<_> = (0..count)
+                    .map(|index| 10 * index + 1)
+                    .filter(|id| allow(*id))
+                    .collect();
+                let expected_pes: Vec<_> = (0..count)
+                    .flat_map(|index| [10 * index, 10 * index + 2])
+                    .filter(|id| allow(*id))
+                    .collect();
+                assert_eq!(
+                    sections.iter().map(|f| f.filter_id).collect::<Vec<_>>(),
+                    expected_sections
+                );
+                assert_eq!(
+                    pes.iter().map(|f| f.filter_id).collect::<Vec<_>>(),
+                    expected_pes
+                );
+                let actual_actions: Vec<_> = report
+                    .delivery_actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        PipelineDeliveryAction::SectionPayload { filter_id }
+                        | PipelineDeliveryAction::PesPayload { filter_id }
+                        | PipelineDeliveryAction::AvPayload { filter_id } => Some(*filter_id),
+                        _ => None,
+                    })
+                    .collect();
+                let expected: Vec<_> = expected_sections.into_iter().chain(expected_pes).collect();
+                assert_eq!(actual_actions, expected);
+                let actual_events: Vec<_> = report
+                    .generated_events
+                    .iter()
+                    .filter_map(|event| match event {
+                        PipelineGeneratedEvent::Section { filter_id, raw }
+                        | PipelineGeneratedEvent::Pes { filter_id, raw } => {
+                            assert_eq!(*raw, *filter_id / 10 % 2 != 0);
+                            Some(*filter_id)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(actual_events, expected);
+                assert_eq!(
+                    report.delivery_actions.len(),
+                    3 * count as usize + expected.len()
+                );
+            }
+            // 組立対象を持たない入力では、採否照合そのものを実行しない。
+            let mut adaptation_only = [0xff; TS_PACKET_SIZE];
+            adaptation_only[..6].copy_from_slice(&[0x47, 1, 0, 0x20, 183, 0]);
+            let mut tei = input;
+            tei[1] |= 0x80;
+            let mut scrambled = input;
+            scrambled[3] |= 0x80;
+            for suppressed in [adaptation_only, tei, scrambled] {
+                let validated = ValidatedTsPacket::validate(&suppressed).unwrap();
+                let (report, sections, pes) = PacketPipeline::default()
+                    .plan_selected_ts_packet_report(&validated, &filters, |_| {
+                        panic!("組立のない入力で採否を再照合した");
+                    });
+                assert!(sections.is_empty() && pes.is_empty());
+                assert_eq!(report.delivery_actions.len(), 3 * count as usize);
+            }
+        }
     }
 
     fn boundary(report: &PipelineReport) -> Option<PesDropBoundary> {
@@ -3559,8 +4021,8 @@ mod pes_observation_tests {
         let next = packet(0x100, 4, true, &[0, 0]);
         let bad = packet(0x100, 5, false, &[2, 0xe0, 0, 4, 0x80, 0, 0, 0x64]);
         let mut pipeline = PacketPipeline::default();
-        feed(&mut pipeline, 1, &old, true);
-        feed(&mut pipeline, 1, &next, true);
+        let _ = feed(&mut pipeline, 1, &old, true);
+        let _ = feed(&mut pipeline, 1, &next, true);
         let report = feed(&mut pipeline, 1, &bad, true);
         let observed = boundary(&report).unwrap();
         assert_eq!(observed.start.unwrap().input.cc, 3);
@@ -3568,8 +4030,8 @@ mod pes_observation_tests {
         assert_eq!(observed.detected.input.cc, 5);
         for (generation, gap) in [(1, false), (1, true), (2, false)] {
             let mut pipeline = PacketPipeline::default();
-            feed(&mut pipeline, 1, &old, true);
-            feed(&mut pipeline, 1, &next, true);
+            let _ = feed(&mut pipeline, 1, &old, true);
+            let _ = feed(&mut pipeline, 1, &next, true);
             let mut reset = bad;
             if gap {
                 reset[3] = 0x36;
@@ -3660,6 +4122,128 @@ mod pes_observation_tests {
                 assert!(recovered.generated_events.iter().any(|event| matches!(event,
                     PipelineGeneratedEvent::PesPacketReady { packet, .. } if packet.raw_bytes == valid
                 )));
+            }
+        }
+    }
+
+    #[test]
+    fn combined_pes_drops_preserve_overflow_and_each_observation() {
+        use crate::ts_core::{with_failed_next_pes_reservation_for_test, PesReservationForTest};
+
+        for kind in [PipelineOpenKind::Pes, PipelineOpenKind::Av] {
+            for unbounded in [false, true] {
+                for allocation_failed in [false, true] {
+                    let mut pipeline = PacketPipeline::default();
+                    let old = [0, 0, 1, 0xe0, 0, 0, 0x80, 0, 0, 0x55];
+                    let mut middle = vec![
+                        0,
+                        0,
+                        1,
+                        0xe0,
+                        0,
+                        if unbounded { 0 } else { 35 },
+                        0x80,
+                        1,
+                        17,
+                        0x8e,
+                    ];
+                    middle.extend_from_slice(&[0x55; 15]);
+                    middle.extend_from_slice(&[0, 0]);
+                    let malformed = [0, 0, 1, 0xe0, 0, 4, 0, 0, 0, 0x55];
+                    for (cc, pes) in [(3, old.as_slice()), (4, middle.as_slice())] {
+                        let report = feed_filter(
+                            &mut pipeline,
+                            1,
+                            &packet(0x100, cc, true, pes),
+                            true,
+                            kind,
+                        );
+                        assert!(report.diagnostics.is_empty());
+                    }
+                    let last = packet(0x100, 5, true, &malformed);
+                    let mut run = || feed_filter(&mut pipeline, 1, &last, true, kind);
+                    let report = if allocation_failed {
+                        with_failed_next_pes_reservation_for_test(
+                            PesReservationForTest::Payload,
+                            run,
+                        )
+                    } else {
+                        run()
+                    };
+                    let drops: Vec<_> = report
+                        .diagnostics
+                        .iter()
+                        .filter_map(|diagnostic| match diagnostic {
+                            PipelineDiagnostic::PesAssemblerDrop {
+                                reason,
+                                drop_generation,
+                                boundary: Some(boundary),
+                                ..
+                            } => {
+                                Some((*reason, *drop_generation, boundary.start.unwrap().input.cc))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let mut expected = Vec::new();
+                    if allocation_failed {
+                        expected.push((PesDropReason::AllocationFailed, 3));
+                    }
+                    if unbounded {
+                        expected.push((
+                            PesDropReason::MalformedNextPes {
+                                cause: crate::PesHeaderError::FixedFlags,
+                                discarded_pts_90khz: None,
+                            },
+                            4,
+                        ));
+                    } else {
+                        expected.extend([
+                            (
+                                PesDropReason::InterruptedPes {
+                                    discarded_pts_90khz: None,
+                                    discarded_payload: true,
+                                },
+                                4,
+                            ),
+                            (
+                                PesDropReason::MalformedPes(crate::PesHeaderError::FixedFlags),
+                                5,
+                            ),
+                        ]);
+                    }
+                    assert_eq!(
+                        drops,
+                        expected
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (reason, cc))| (reason, (i + 1) as u64, cc))
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(report.dropped_packets, 1);
+                    assert_eq!(
+                        report.drop_reasons,
+                        vec![if allocation_failed {
+                            PipelineDropReason::PesAssemblerOverflow
+                        } else {
+                            PipelineDropReason::AssemblyDrop
+                        }]
+                    );
+                    assert_eq!(
+                        report
+                            .generated_events
+                            .iter()
+                            .filter(|event| matches!(
+                                event,
+                                PipelineGeneratedEvent::FilterStatus {
+                                    filter_id: 1,
+                                    status: crate::runtime::FilterStatusEvent::Overflow
+                                }
+                            ))
+                            .count(),
+                        usize::from(allocation_failed)
+                    );
+                }
             }
         }
     }

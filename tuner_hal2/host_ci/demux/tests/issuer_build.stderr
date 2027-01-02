@@ -1,0 +1,29 @@
+	type `CallbackKind` is private
+	type `CallbackOrderKey` is private
+	type `GateInner` is private
+	type `GateInner` is private
+	type `GateInner` is private
+E0451	field `committed` of struct `queue_runtime::FilterCallbackPermit` is private
+E0451	field `delivery_generation` of struct `queue_runtime::FilterCallbackAdmission` is private
+E0451	field `delivery_generation` of struct `queue_runtime::FilterCallbackPermit` is private
+E0451	field `event` of struct `queue_runtime::FilterCallbackOrder` is private
+E0451	field `filter_id` of struct `FilterCallbackStart` is private
+E0451	field `filter_id` of struct `queue_runtime::FilterCallbackOrder` is private
+E0451	field `gate` of struct `FilterCallbackStart` is private
+E0451	field `generation` of struct `FilterCallbackStart` is private
+E0451	field `inner` of struct `queue_runtime::FilterCallbackAdmission` is private
+E0451	field `inner` of struct `queue_runtime::FilterCallbackPermit` is private
+E0451	field `key` of struct `queue_runtime::FilterCallbackOrder` is private
+E0451	field `kind` of struct `queue_runtime::FilterCallbackPermit` is private
+E0451	field `media_terminal` of struct `queue_runtime::FilterCallbackAdmission` is private
+E0451	field `media_terminal` of struct `queue_runtime::FilterCallbackPermit` is private
+E0451	field `order` of struct `queue_runtime::FilterCallbackAdmission` is private
+E0451	field `order` of struct `queue_runtime::FilterCallbackPermit` is private
+E0451	field `revision` of struct `FilterCallbackStart` is private
+E0451	field `revision` of struct `queue_runtime::FilterCallbackAdmission` is private
+E0451	field `revision` of struct `queue_runtime::FilterCallbackPermit` is private
+E0451	field `sequence` of struct `FilterCallbackStart` is private
+E0451	field `start_id` of struct `FilterCallbackStart` is private
+E0451	field `start_id` of struct `queue_runtime::FilterCallbackAdmission` is private
+E0451	field `start_id` of struct `queue_runtime::FilterCallbackPermit` is private
+E0451	field `started` of struct `queue_runtime::FilterCallbackPermit` is private

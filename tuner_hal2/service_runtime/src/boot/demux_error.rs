@@ -3,10 +3,24 @@ use maleicacid_tuner_hal2_common::{
     HalInvalidStateKind,
 };
 
-pub(crate) fn demux_runtime_error_to_hal(
-    error: maleicacid_tuner_hal2_demux::DemuxRuntimeError,
+pub(super) fn attach_demux_isolation_error(
+    primary: HalError,
+    error: &maleicacid_tuner_hal2_demux::DemuxRuntimeError,
 ) -> HalError {
-    match error.kind {
+    match error.isolation_error() {
+        Some(cleanup) => compose_primary_cleanup_failure(
+            "demuxの主処理と回収・隔離後片付けの両方に失敗しました",
+            primary,
+            demux_runtime_error_to_hal(cleanup),
+        ),
+        None => primary,
+    }
+}
+
+pub(crate) fn demux_runtime_error_to_hal(
+    error: &maleicacid_tuner_hal2_demux::DemuxRuntimeError,
+) -> HalError {
+    let primary = match error.kind {
         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::GenerationExhausted => {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
@@ -69,12 +83,6 @@ pub(crate) fn demux_runtime_error_to_hal(
                 "demux runtimeのpipelineまたはrelation操作に失敗しました",
             )
         }
-        maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::SourceBoundaryRollbackFailed => {
-            HalError::cleanup_failed(
-                "demux source boundaryの巻戻し",
-                "source boundary巻戻し失敗後にdemux runtimeを隔離しました",
-            )
-        }
         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
             primary,
             rollback,
@@ -100,18 +108,40 @@ pub(crate) fn demux_runtime_error_to_hal(
             },
             queue_error_to_hal(error.id, rollback),
         ),
+        maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::CallbackProjectionAvCleanupFailed {
+            projection,
+        } => compose_primary_cleanup_failure(
+            "Filter配送順序の投影と未配送AV回収がともに失敗しました",
+            projection.map_or_else(
+                || {
+                    HalError::invalid_state(
+                        HalInvalidStateKind::InvalidLifecycle,
+                        "demux runtimeオブジェクトがありません",
+                    )
+                },
+                |context| queue_error_to_hal(error.id, context),
+            ),
+            HalError::AvBackingFailure {
+                filter_id: error.id,
+            },
+        ),
         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(
             context,
         ) => queue_error_to_hal(error.id, context),
         maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueRuntimeFailure
-        | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueCapacityExceeded
-        | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure => {
+        | maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::QueueCapacityExceeded => {
             HalError::internal(
                 HalInternalKind::InvariantViolation,
                 "demux runtime queue操作に失敗しました",
             )
         }
-    }
+        maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure => {
+            HalError::AvBackingFailure {
+                filter_id: error.id,
+            }
+        }
+    };
+    attach_demux_isolation_error(primary, error)
 }
 
 fn queue_error_to_hal(
@@ -150,6 +180,18 @@ fn queue_error_to_hal(
 mod tests {
 
     #[test]
+    fn av_backing_failure_retains_filter_id() {
+        use maleicacid_tuner_hal2_demux::DemuxRuntimeError;
+        let av = DemuxRuntimeError::av_backing_failure(19);
+        assert_eq!(
+            super::demux_runtime_error_to_hal(&av),
+            HalError::AvBackingFailure {
+                filter_id: Some(19),
+            }
+        );
+    }
+
+    #[test]
     fn epoch_poison_survives_primary_and_cleanup_projection() {
         use maleicacid_tuner_hal2_common::{LockPoisonDiagnostic, RuntimeLockKind};
         use maleicacid_tuner_hal2_demux::{
@@ -170,7 +212,7 @@ mod tests {
             kind: QueueRuntimeErrorKind::EpochLockPoisoned(poison),
             detail: "汚染",
         };
-        let simple = super::demux_runtime_error_to_hal(DemuxRuntimeError::queue_runtime_error(
+        let simple = super::demux_runtime_error_to_hal(&DemuxRuntimeError::queue_runtime_error(
             7,
             wrap(primary),
         ));
@@ -181,13 +223,13 @@ mod tests {
                 poison: primary
             }
         );
-        let error = super::demux_runtime_error_to_hal(DemuxRuntimeError {
-            kind: DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
+        let error = super::demux_runtime_error_to_hal(&DemuxRuntimeError::new(
+            DemuxRuntimeErrorKind::QueueRuntimeFailureWithRollback {
                 primary: wrap(primary),
                 rollback: wrap(cleanup),
             },
-            id: Some(7),
-        });
+            Some(7),
+        ));
         assert_eq!(
             error.primary_error(),
             &HalError::QueueEpochLockPoisoned {
@@ -222,7 +264,7 @@ mod tests {
                 },
                 detail: "filter gateデータロックが汚染されています",
             };
-            let error = super::demux_runtime_error_to_hal(DemuxRuntimeError::queue_runtime_error(
+            let error = super::demux_runtime_error_to_hal(&DemuxRuntimeError::queue_runtime_error(
                 17, context,
             ));
             assert_eq!(
@@ -247,7 +289,7 @@ mod tests {
         };
         let boundary = HalError::invalid_state(HalInvalidStateKind::InvalidLifecycle, "境界失敗");
         for id in [17, 23] {
-            let error = super::demux_runtime_error_to_hal(DemuxRuntimeError::queue_runtime_error(
+            let error = super::demux_runtime_error_to_hal(&DemuxRuntimeError::queue_runtime_error(
                 id,
                 QueueRuntimeError {
                     kind: QueueRuntimeErrorKind::ReadAvailabilityFailed,
@@ -282,7 +324,7 @@ mod tests {
                 DemuxRuntimeErrorKind::SinkLifecycle,
             ] {
                 assert_eq!(
-                    super::demux_runtime_error_to_hal(DemuxRuntimeError { kind, id }),
+                    super::demux_runtime_error_to_hal(&DemuxRuntimeError::new(kind, id)),
                     expected,
                     "public projection changed for {kind:?} id={id:?}"
                 );

@@ -92,6 +92,7 @@ pub fn failure_domain(error: &HalError) -> RuntimeFailureDomain {
             RuntimeFailureDomain::UnsupportedByDesign
         }
         HalError::Internal { .. }
+        | HalError::AvBackingFailure { .. }
         | HalError::QueueEpochLockPoisoned { .. }
         | HalError::LockPoisoned(_)
         | HalError::CleanupDiagnosticLockPoisoned { .. }
@@ -117,6 +118,26 @@ mod tests {
     use maleicacid_tuner_hal2_common::{
         HalInternalKind, HalInvalidArgumentKind, HalInvalidStateKind,
     };
+
+    #[test]
+    fn av_backing_failure_retains_filter_id_and_failure_domain_in_service() {
+        use maleicacid_tuner_hal2_demux::DemuxRuntimeError;
+        let av = DemuxRuntimeError::av_backing_failure(19);
+        let expected = HalError::AvBackingFailure {
+            filter_id: Some(19),
+        };
+        for map in [
+            crate::TunerServiceRuntime::map_filter_runtime_error,
+            crate::TunerServiceRuntime::map_dvr_runtime_error,
+        ] {
+            let error = map(&av);
+            assert_eq!(error, expected);
+            assert_eq!(
+                failure_domain(&error),
+                RuntimeFailureDomain::InternalInvariant
+            );
+        }
+    }
 
     #[test]
     fn ts_only_profile_does_not_declare_other_stream_inputs() {

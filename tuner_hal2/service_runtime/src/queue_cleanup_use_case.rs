@@ -6,11 +6,9 @@ use crate::diagnostics::DemuxTransactionDiagnosticRecord;
 use crate::registry::{DemuxRuntimeId, DvrRuntimeId, FilterRuntimeId};
 use maleicacid_tuner_hal2_common::{HalError, HalInternalKind, HalInvalidStateKind};
 use maleicacid_tuner_hal2_demux::{
-    DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind, DvrKind, DvrQueueCleanupCommitError,
-    DvrQueueCleanupOutcome, DvrQueueCleanupReport, DvrQueueCleanupSkipReason, DvrQueueCleanupStep,
-    DvrRuntimeOperationRequest, FilterRuntimeOperationKind, FilterRuntimeOperationOutcome,
-    FilterRuntimeOperationReport, FilterRuntimeOperationRequest, FilterRuntimeOperationSkipReason,
-    FilterRuntimeOperationStep,
+    DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind, DvrKind, DvrQueueCleanupOutcome,
+    DvrQueueCleanupReport, DvrQueueCleanupSkipReason, DvrQueueCleanupStep,
+    DvrRuntimeOperationRequest, FilterRuntimeOperationRequest,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,36 +59,33 @@ impl<'a> QueueCleanupUseCase<'a> {
                     "filter registry entry is missing",
                 )
             })?;
-        let (report, result) = execute_filter_cleanup_protocol(
-            self.runtime
-                .registry_mut()
-                .demux_runtime_mut(DemuxRuntimeId(owner_demux_id))
-                .ok_or_else(|| {
-                    HalError::invalid_state(
-                        HalInvalidStateKind::InvalidLifecycle,
-                        "owner demux runtime is missing",
-                    )
-                })?,
-            filter_id,
-        );
+        let (report, result) = self
+            .runtime
+            .registry_mut()
+            .demux_runtime_mut(DemuxRuntimeId(owner_demux_id))
+            .ok_or_else(|| {
+                HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "owner demux runtime is missing",
+                )
+            })?
+            .execute_filter_queue_cleanup(FilterRuntimeOperationRequest::new(filter_id));
         match result {
             Ok(()) => Ok(()),
             Err(error) => {
-                let primary = TunerServiceRuntime::map_filter_runtime_error(error);
+                let primary = TunerServiceRuntime::map_filter_runtime_error(&error);
                 let diagnostic_id = self.runtime.allocate_demux_transaction_diagnostic_id();
+                let detail = format_filter_runtime_operation_report(diagnostic_id, &report);
                 self.runtime.record_demux_transaction_diagnostic(
                     DemuxTransactionDiagnosticRecord::filter_runtime_operation(
                         diagnostic_id,
                         owner_demux_id,
                         filter_id,
-                        report.clone(),
+                        report,
                         primary.clone(),
                     ),
                 );
-                Err(attach_diagnostic_detail_to_public_error(
-                    primary,
-                    format_filter_runtime_operation_report(diagnostic_id, &report),
-                ))
+                Err(attach_diagnostic_detail_to_public_error(primary, detail))
             }
         }
     }
@@ -122,7 +117,7 @@ impl<'a> QueueCleanupUseCase<'a> {
         let (kind, demux_failure) = match demux_result {
             Ok(committed) => committed,
             Err(error) => {
-                let primary = TunerServiceRuntime::map_dvr_runtime_error(error);
+                let primary = TunerServiceRuntime::map_dvr_runtime_error(&error);
                 return Err(record_dvr_queue_cleanup_failure(
                     self.runtime,
                     owner_demux_id,
@@ -133,7 +128,7 @@ impl<'a> QueueCleanupUseCase<'a> {
             }
         };
         let mut primary_failure = demux_failure
-            .map(|(step, error)| (step, TunerServiceRuntime::map_dvr_runtime_error(error)));
+            .map(|(step, error)| (step, TunerServiceRuntime::map_dvr_runtime_error(&error)));
 
         if kind == DvrKind::Record {
             report.skipped(
@@ -190,7 +185,7 @@ impl<'a> QueueCleanupUseCase<'a> {
                     .map_err(|error| {
                         (
                             error.kind,
-                            TunerServiceRuntime::map_dvr_runtime_error(error),
+                            TunerServiceRuntime::map_dvr_runtime_error(&error),
                         )
                     })
             });
@@ -226,101 +221,64 @@ fn execute_dvr_demux_cleanup_protocol(
     dvr_id: i32,
 ) -> (DvrQueueCleanupReport, DvrDemuxCleanupResult) {
     let mut report = DvrQueueCleanupReport::new(dvr_id);
-    let plan = match demux.prepare_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(dvr_id)) {
-        Ok(plan) => {
+    let outcome = match demux.execute_dvr_queue_cleanup(DvrRuntimeOperationRequest::new(dvr_id)) {
+        Ok(outcome) => {
             report.succeeded(DvrQueueCleanupStep::Prepare);
-            plan
+            report.succeeded(DvrQueueCleanupStep::QueueClear);
+            report.succeeded(DvrQueueCleanupStep::QueueEpochCommit);
+            outcome
         }
         Err(error) => {
-            report.failed(DvrQueueCleanupStep::Prepare, error.kind);
-            skip_dvr_queue_cleanup_steps(
-                &mut report,
-                &[
-                    DvrQueueCleanupStep::QueueClear,
-                    DvrQueueCleanupStep::QueueEpochCommit,
-                    DvrQueueCleanupStep::QueueRollback,
-                    DvrQueueCleanupStep::RuntimeStateCommit,
-                    DvrQueueCleanupStep::PlaybackPipelineReset,
-                    DvrQueueCleanupStep::PcrAnchorInvalidate,
-                    DvrQueueCleanupStep::RecordIndexReset,
-                    DvrQueueCleanupStep::PlaybackResidualDiscard,
-                    DvrQueueCleanupStep::PlaybackDiscardDiagnosticCommit,
-                ],
-            );
-            let outcome = if matches!(
-                error.kind,
-                DemuxRuntimeErrorKind::GenerationExhausted
-                    | DemuxRuntimeErrorKind::QueueRuntimeFailure
-            ) {
-                DvrQueueCleanupOutcome::Isolated {
-                    failed_step: DvrQueueCleanupStep::Prepare,
-                }
-            } else {
-                DvrQueueCleanupOutcome::Failed {
-                    failed_step: DvrQueueCleanupStep::Prepare,
-                }
-            };
+            let failed_step = error.failed_step();
+            let outcome = error.outcome();
+            let rollback = error.rollback_result();
+            let error = error.error();
+            if failed_step != DvrQueueCleanupStep::Prepare {
+                report.succeeded(DvrQueueCleanupStep::Prepare);
+            }
+            record_dvr_queue_boundary_failure(&mut report, failed_step, error.kind, rollback);
             report.finish(outcome);
             return (report, Err(error));
         }
     };
-    let kind = plan.kind();
 
-    let committed = match demux.commit_dvr_queue_boundary_for_queue_cleanup(plan) {
-        Ok(committed) => {
-            report.succeeded(DvrQueueCleanupStep::QueueClear);
-            report.succeeded(DvrQueueCleanupStep::QueueEpochCommit);
-            committed
-        }
-        Err(error) => {
-            record_dvr_queue_boundary_failure(&mut report, error);
-            report.finish(DvrQueueCleanupOutcome::Isolated {
-                failed_step: error.failed_step(),
-            });
-            return (report, Err(error.error()));
-        }
-    };
-
-    let runtime_state_result = demux.commit_dvr_runtime_state_for_queue_cleanup(&committed);
-    let playback_pipeline_reset = demux.reset_dvr_playback_pipeline_for_queue_cleanup(&committed);
-    let playback_pcr_invalidated = demux.invalidate_dvr_playback_pcr_for_queue_cleanup(&committed);
-    let record_index_reset = demux.reset_dvr_record_index_for_queue_cleanup(&committed);
     let first_failure = record_dvr_post_commit_demux_results(
         &mut report,
-        runtime_state_result,
-        playback_pipeline_reset,
-        playback_pcr_invalidated,
-        record_index_reset,
+        outcome.runtime_state_result,
+        outcome.playback_pipeline_reset,
+        outcome.playback_pcr_invalidated,
+        outcome.record_index_reset,
     );
 
-    (report, Ok((kind, first_failure)))
+    (report, Ok((outcome.kind, first_failure)))
 }
 
 fn record_dvr_queue_boundary_failure(
     report: &mut DvrQueueCleanupReport,
-    error: DvrQueueCleanupCommitError,
+    failed_step: DvrQueueCleanupStep,
+    error_kind: DemuxRuntimeErrorKind,
+    rollback: Option<Result<(), DemuxRuntimeErrorKind>>,
 ) {
-    match error.failed_step() {
-        DvrQueueCleanupStep::QueueClear => {
-            report.failed(DvrQueueCleanupStep::QueueClear, error.error().kind);
-            skip_dvr_queue_cleanup_steps(report, &[DvrQueueCleanupStep::QueueEpochCommit]);
-        }
-        DvrQueueCleanupStep::QueueEpochCommit => {
-            skip_dvr_queue_cleanup_steps(report, &[DvrQueueCleanupStep::QueueClear]);
-            report.failed(DvrQueueCleanupStep::QueueEpochCommit, error.error().kind);
-        }
-        failed_step => report.failed(failed_step, error.error().kind),
+    if failed_step == DvrQueueCleanupStep::QueueEpochCommit {
+        skip_dvr_queue_cleanup_steps(report, &[DvrQueueCleanupStep::QueueClear]);
     }
-    if error.rollback_failed() {
-        report.failed(
-            DvrQueueCleanupStep::QueueRollback,
-            DemuxRuntimeErrorKind::QueueRuntimeFailure,
-        );
-    } else {
-        report.skipped(
+    report.failed(failed_step, error_kind);
+    if failed_step == DvrQueueCleanupStep::Prepare {
+        skip_dvr_queue_cleanup_steps(report, &[DvrQueueCleanupStep::QueueClear]);
+    }
+    if matches!(
+        failed_step,
+        DvrQueueCleanupStep::Prepare | DvrQueueCleanupStep::QueueClear
+    ) {
+        skip_dvr_queue_cleanup_steps(report, &[DvrQueueCleanupStep::QueueEpochCommit]);
+    }
+    match rollback {
+        Some(Ok(())) => report.succeeded(DvrQueueCleanupStep::QueueRollback),
+        Some(Err(error)) => report.failed(DvrQueueCleanupStep::QueueRollback, error),
+        None => report.skipped(
             DvrQueueCleanupStep::QueueRollback,
             DvrQueueCleanupSkipReason::PrerequisiteFailed,
-        );
+        ),
     }
     skip_dvr_queue_cleanup_steps(
         report,
@@ -346,9 +304,9 @@ fn record_dvr_post_commit_demux_results(
     runtime_state_result: Result<(), DemuxRuntimeError>,
     playback_pipeline_reset: bool,
     playback_pcr_invalidated: bool,
-    record_index_reset: bool,
+    record_index_reset: Result<bool, DemuxRuntimeError>,
 ) -> Option<DvrQueueCleanupFailure> {
-    let first_failure = match runtime_state_result {
+    let mut first_failure = match runtime_state_result {
         Ok(()) => {
             report.succeeded(DvrQueueCleanupStep::RuntimeStateCommit);
             None
@@ -375,13 +333,18 @@ fn record_dvr_post_commit_demux_results(
             DvrQueueCleanupSkipReason::PlaybackOnly,
         );
     }
-    if record_index_reset {
-        report.succeeded(DvrQueueCleanupStep::RecordIndexReset);
-    } else {
-        report.skipped(
+    match record_index_reset {
+        Ok(true) => report.succeeded(DvrQueueCleanupStep::RecordIndexReset),
+        Ok(false) => report.skipped(
             DvrQueueCleanupStep::RecordIndexReset,
             DvrQueueCleanupSkipReason::RecordOnly,
-        );
+        ),
+        Err(error) => {
+            report.failed(DvrQueueCleanupStep::RecordIndexReset, error.kind);
+            if first_failure.is_none() {
+                first_failure = Some((DvrQueueCleanupStep::RecordIndexReset, error));
+            }
+        }
     }
 
     first_failure
@@ -420,137 +383,17 @@ fn record_dvr_queue_cleanup_failure(
     primary: HalError,
 ) -> HalError {
     let diagnostic_id = runtime.allocate_demux_transaction_diagnostic_id();
+    let detail = format_dvr_queue_cleanup_report(diagnostic_id, &report);
     runtime.record_demux_transaction_diagnostic(
         DemuxTransactionDiagnosticRecord::dvr_queue_cleanup(
             diagnostic_id,
             owner_demux_id,
             dvr_id,
-            report.clone(),
+            report,
             primary.clone(),
         ),
     );
-    attach_diagnostic_detail_to_public_error(
-        primary,
-        format_dvr_queue_cleanup_report(diagnostic_id, &report),
-    )
-}
-
-fn execute_filter_cleanup_protocol(
-    demux: &mut DemuxRuntime,
-    filter_id: i32,
-) -> (FilterRuntimeOperationReport, Result<(), DemuxRuntimeError>) {
-    let mut report =
-        FilterRuntimeOperationReport::new(FilterRuntimeOperationKind::Flush, filter_id);
-    let mut plan =
-        match demux.prepare_filter_queue_cleanup(FilterRuntimeOperationRequest::new(filter_id)) {
-            Ok(plan) => {
-                report.succeeded(FilterRuntimeOperationStep::ValidateState);
-                plan
-            }
-            Err(error) => {
-                let (failed_step, outcome) = match error.kind {
-                    DemuxRuntimeErrorKind::GenerationExhausted => (
-                        FilterRuntimeOperationStep::SourceGenerationRefresh,
-                        FilterRuntimeOperationOutcome::Isolated {
-                            failed_step: FilterRuntimeOperationStep::SourceGenerationRefresh,
-                        },
-                    ),
-                    DemuxRuntimeErrorKind::QueueRuntimeFailure
-                    | DemuxRuntimeErrorKind::QueueRuntimeFailureWithContext(_) => (
-                        FilterRuntimeOperationStep::ProducerDrainCommit,
-                        FilterRuntimeOperationOutcome::Isolated {
-                            failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
-                        },
-                    ),
-                    _ => (
-                        FilterRuntimeOperationStep::ValidateState,
-                        FilterRuntimeOperationOutcome::Failed {
-                            failed_step: FilterRuntimeOperationStep::ValidateState,
-                        },
-                    ),
-                };
-                report.failed(failed_step, error.kind);
-                report.finish(outcome);
-                return (report, Err(error));
-            }
-        };
-
-    demux.flush_filter_pipeline_for_queue_cleanup(&plan);
-    report.succeeded(FilterRuntimeOperationStep::PipelineFlush);
-
-    match demux.clear_filter_fmq_for_queue_cleanup(&plan) {
-        Ok(true) => report.succeeded(FilterRuntimeOperationStep::QueueClear),
-        Ok(false) => report.skipped(
-            FilterRuntimeOperationStep::QueueClear,
-            FilterRuntimeOperationSkipReason::QueueNotPresent,
-        ),
-        Err(error) => {
-            report.failed(FilterRuntimeOperationStep::QueueClear, error.kind);
-            report.skipped(
-                FilterRuntimeOperationStep::QueuedPayloadClear,
-                FilterRuntimeOperationSkipReason::QueueClearFailed,
-            );
-            report.finish(FilterRuntimeOperationOutcome::Isolated {
-                failed_step: FilterRuntimeOperationStep::QueueClear,
-            });
-            return (report, Err(error));
-        }
-    }
-
-    if let Err(error) = demux.discard_filter_pending_events_for_queue_cleanup(&mut plan) {
-        report.failed(FilterRuntimeOperationStep::PendingEventDiscard, error.kind);
-        report.finish(FilterRuntimeOperationOutcome::Isolated {
-            failed_step: FilterRuntimeOperationStep::PendingEventDiscard,
-        });
-        return (report, Err(error));
-    }
-    report.succeeded(FilterRuntimeOperationStep::PendingEventDiscard);
-
-    let payload_outcome = demux.clear_filter_payload_state_for_queue_cleanup(&plan);
-    if payload_outcome.filter_state_cleared() {
-        report.succeeded(FilterRuntimeOperationStep::QueuedPayloadClear);
-    } else {
-        report.skipped(
-            FilterRuntimeOperationStep::QueuedPayloadClear,
-            FilterRuntimeOperationSkipReason::FilterMissingForOptionalFlush,
-        );
-    }
-
-    demux.invalidate_filter_pcr_for_queue_cleanup(&plan);
-    report.succeeded(FilterRuntimeOperationStep::PcrAnchorInvalidate);
-
-    let committed = match demux.commit_filter_producer_drain_for_queue_cleanup(plan) {
-        Ok(committed) => {
-            report.succeeded(FilterRuntimeOperationStep::ProducerDrainCommit);
-            committed
-        }
-        Err(error) => {
-            report.failed(FilterRuntimeOperationStep::ProducerDrainCommit, error.kind);
-            report.finish(FilterRuntimeOperationOutcome::Isolated {
-                failed_step: FilterRuntimeOperationStep::ProducerDrainCommit,
-            });
-            return (report, Err(error));
-        }
-    };
-    match demux.refresh_filter_source_generation_for_queue_cleanup(committed) {
-        Ok(true) => report.succeeded(FilterRuntimeOperationStep::SourceGenerationRefresh),
-        Ok(false) => report.skipped(
-            FilterRuntimeOperationStep::SourceGenerationRefresh,
-            FilterRuntimeOperationSkipReason::NoSourceDownstreams,
-        ),
-        Err(error) => {
-            report.failed(
-                FilterRuntimeOperationStep::SourceGenerationRefresh,
-                error.kind,
-            );
-            report.finish(FilterRuntimeOperationOutcome::Isolated {
-                failed_step: FilterRuntimeOperationStep::SourceGenerationRefresh,
-            });
-            return (report, Err(error));
-        }
-    }
-    report.finish(FilterRuntimeOperationOutcome::Committed);
-    (report, Ok(()))
+    attach_diagnostic_detail_to_public_error(primary, detail)
 }
 
 #[cfg(test)]
@@ -559,16 +402,202 @@ mod tests {
     use maleicacid_tuner_hal2_demux::DvrQueueCleanupStepOutcome;
 
     #[test]
+    fn actual_dvr_flush_reports_isolation_and_rollback_only_when_performed() {
+        use maleicacid_tuner_hal2_demux::{DemuxRuntimeState, DvrRuntimeState};
+        use maleicacid_tuner_hal2_domain_request::{
+            DvrConfigureKind, DvrConfigureRequest, DvrDataFormat, DvrOpenKind, OpenDvrRequest,
+        };
+
+        for (kind, configure_kind) in [
+            (DvrOpenKind::Record, DvrConfigureKind::Record),
+            (DvrOpenKind::Playback, DvrConfigureKind::Playback),
+        ] {
+            // 未設定拒否、通常成功、一回clear失敗、epoch汚染を正規use-caseで実行する。
+            #[cfg(all(not(target_os = "android"), feature = "test-playback-fmq"))]
+            let faults = [0, 1, 2, 3];
+            #[cfg(not(all(not(target_os = "android"), feature = "test-playback-fmq")))]
+            let faults = [0, 1];
+            for fault in faults {
+                let mut runtime = TunerServiceRuntime::new();
+                let demux_id = runtime.transact_allocate_demux_runtime().unwrap().id;
+                let dvr_id = runtime
+                    .transact_allocate_dvr_runtime(demux_id.0)
+                    .unwrap()
+                    .id
+                    .0;
+                runtime
+                    .register_demux_dvr_runtime(
+                        demux_id.0,
+                        dvr_id,
+                        &OpenDvrRequest {
+                            kind,
+                            buffer_size: 8192,
+                        },
+                        true,
+                    )
+                    .unwrap();
+                if fault != 0 {
+                    runtime
+                        .transact_configure_dvr_runtime_request(
+                            dvr_id,
+                            DvrConfigureRequest {
+                                kind: configure_kind,
+                                status_mask: 0,
+                                low_threshold_bytes: 0,
+                                high_threshold_bytes: 188,
+                                data_format: DvrDataFormat::Ts,
+                                packet_size: 188,
+                            },
+                        )
+                        .unwrap();
+                }
+                #[cfg(all(not(target_os = "android"), feature = "test-playback-fmq"))]
+                {
+                    let demux = runtime.registry().demux_runtime(demux_id).unwrap();
+                    match fault {
+                        2 => demux.fail_next_dvr_clear_for_test(dvr_id),
+                        3 => demux.poison_dvr_epoch_for_test(dvr_id),
+                        _ => {}
+                    }
+                }
+                let result = QueueCleanupUseCase::dvr(&mut runtime, dvr_id).execute();
+                let diagnostics = runtime.demux_transaction_diagnostics();
+                let demux = runtime.registry().demux_runtime(demux_id).unwrap();
+                if fault == 1 {
+                    result.unwrap();
+                    assert!(diagnostics.records().is_empty());
+                    assert_eq!(
+                        demux.dvr_snapshot(dvr_id).unwrap().state,
+                        DvrRuntimeState::Configured
+                    );
+                    continue;
+                }
+                let error = result.unwrap_err();
+                let [DemuxTransactionDiagnosticRecord::DvrQueueCleanup {
+                    diagnostic_id,
+                    report,
+                    error: saved_error,
+                    ..
+                }] = diagnostics.records()
+                else {
+                    panic!("失敗した実DVR flush診断は一件だけ");
+                };
+                let failed_step = if fault == 2 {
+                    DvrQueueCleanupStep::QueueClear
+                } else {
+                    DvrQueueCleanupStep::Prepare
+                };
+                let outcome = if fault == 3 {
+                    DvrQueueCleanupOutcome::Isolated { failed_step }
+                } else {
+                    DvrQueueCleanupOutcome::Failed { failed_step }
+                };
+                assert_eq!(report.outcome(), Some(outcome));
+                assert!(report.steps().iter().any(|step| matches!(step, DvrQueueCleanupStepOutcome::Failed { step, .. } if *step == failed_step)));
+                let rollback = if fault == 2 {
+                    DvrQueueCleanupStepOutcome::Succeeded(DvrQueueCleanupStep::QueueRollback)
+                } else {
+                    DvrQueueCleanupStepOutcome::Skipped {
+                        step: DvrQueueCleanupStep::QueueRollback,
+                        reason: DvrQueueCleanupSkipReason::PrerequisiteFailed,
+                    }
+                };
+                assert!(report.steps().contains(&rollback));
+                assert_eq!(
+                    report
+                        .steps()
+                        .iter()
+                        .filter(|step| matches!(
+                            step,
+                            DvrQueueCleanupStepOutcome::Succeeded(
+                                DvrQueueCleanupStep::QueueRollback
+                            ) | DvrQueueCleanupStepOutcome::Skipped {
+                                step: DvrQueueCleanupStep::QueueRollback,
+                                ..
+                            } | DvrQueueCleanupStepOutcome::Failed {
+                                step: DvrQueueCleanupStep::QueueRollback,
+                                ..
+                            }
+                        ))
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    error,
+                    attach_diagnostic_detail_to_public_error(
+                        saved_error.clone(),
+                        format_dvr_queue_cleanup_report(*diagnostic_id, report),
+                    )
+                );
+                if fault == 3 {
+                    assert!(
+                        matches!(error.primary_error(), HalError::QueueEpochLockPoisoned { dvr_id: Some(id), .. } if *id == dvr_id)
+                    );
+                    assert!(
+                        matches!(error.cleanup_error(), Some(HalError::QueueEpochLockPoisoned { dvr_id: Some(id), .. }) if *id == dvr_id)
+                    );
+                }
+                assert_eq!(error.cleanup_error().is_some(), fault == 3);
+                let state = match fault {
+                    0 => DvrRuntimeState::Open,
+                    2 => DvrRuntimeState::Configured,
+                    3 => DvrRuntimeState::Failed,
+                    // 外側のfault列挙のうち正常成功はここに到達しない。
+                    _ => unreachable!(),
+                };
+                assert_eq!(demux.dvr_snapshot(dvr_id).unwrap().state, state);
+                assert_eq!(
+                    demux.state(),
+                    if fault == 3 {
+                        DemuxRuntimeState::Quarantined
+                    } else {
+                        DemuxRuntimeState::Open
+                    }
+                );
+                let retry = QueueCleanupUseCase::dvr(&mut runtime, dvr_id).execute();
+                assert_eq!(retry.is_ok(), fault == 2);
+                assert_eq!(
+                    runtime.demux_transaction_diagnostics().records().len(),
+                    if fault == 2 { 1 } else { 2 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn record_notification_cleanup_failure_is_reported_after_dvr_queue_commit() {
+        let mut report = DvrQueueCleanupReport::new(71);
+        let record_error = DemuxRuntimeError::filter_missing(72);
+        let first_failure = record_dvr_post_commit_demux_results(
+            &mut report,
+            Ok(()),
+            false,
+            false,
+            Err(record_error.clone()),
+        );
+        assert_eq!(
+            first_failure,
+            Some((DvrQueueCleanupStep::RecordIndexReset, record_error.clone()))
+        );
+        assert!(report
+            .steps()
+            .contains(&DvrQueueCleanupStepOutcome::Failed {
+                step: DvrQueueCleanupStep::RecordIndexReset,
+                error: record_error.kind,
+            }));
+    }
+
+    #[test]
     fn post_commit_failure_still_aggregates_every_later_demux_phase() {
         let mut report = DvrQueueCleanupReport::new(71);
         let runtime_error = DemuxRuntimeError::dvr_missing(71);
 
         let first_failure = record_dvr_post_commit_demux_results(
             &mut report,
-            Err(runtime_error),
+            Err(runtime_error.clone()),
             true,
             true,
-            false,
+            Ok(false),
         );
 
         assert_eq!(

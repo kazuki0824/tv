@@ -8,8 +8,18 @@ publish = false
 name = "maleicacid_tuner_hal2_demux"
 path = "../../demux/src/lib.rs"
 
+[features]
+test-playback-fmq = []
+
+# 本体とは別にコンパイルするホスト試験の条件を警告対象から除く。
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(issuer_probe, values("issuer_build", "issuer_access", "issuer_relation"))'] }
+
 [dependencies]
 maleicacid_tuner_hal2_common = { package = "maleicacid-tuner-hal2-common-host-ci", path = "../common" }
 maleicacid_tuner_hal2_control_core = { package = "maleicacid-tuner-hal2-control-host-ci", path = "../control" }
 maleicacid_tuner_hal2_descrambler = { package = "maleicacid-tuner-hal2-descrambler-host-ci", path = "../descrambler" }
 maleicacid_tuner_hal2_fmq = { package = "maleicacid-tuner-hal2-fmq-host-ci", path = "../fmq" }
+
+[dev-dependencies]
+static_assertions = "=1.1.0"

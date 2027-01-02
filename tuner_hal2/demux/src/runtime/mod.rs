@@ -14,6 +14,13 @@ mod queue_runtime;
 pub(crate) mod source_boundary;
 #[cfg(test)]
 mod transaction_contract_tests;
+// runtime内の兄弟モジュールからの構築権限をホスト負例で検査する。
+#[cfg(all(test, issuer_probe = "issuer_access"))]
+#[path = "../../../host_ci/demux/tests/fixtures/issuer_access.rs"]
+mod issuer_access_probe;
+#[cfg(all(test, issuer_probe = "issuer_relation"))]
+#[path = "../../../host_ci/demux/tests/fixtures/issuer_relation.rs"]
+mod issuer_relation_probe;
 mod watermark_classifier;
 
 pub use configure_txn::{
@@ -21,34 +28,33 @@ pub use configure_txn::{
     FilterConfigureReport, FilterConfigureStep,
 };
 pub use demux::{
-    CommittedDvrQueueCleanup, CommittedFilterQueueCleanup, DemuxRuntime, DemuxRuntimeError,
-    DemuxRuntimeErrorKind, DemuxRuntimeQuarantineRequest, DemuxRuntimeRollbackCommitRequest,
-    DemuxRuntimeRollbackRestoreRequest, DemuxRuntimeRollbackToken,
-    DemuxRuntimeRollbackTokenPrepareRequest, DemuxRuntimeSnapshot, DemuxRuntimeState,
-    DemuxStreamBoundaryRequest, DvrFilterLinkRequest, DvrQueueCleanupCommitError,
-    DvrQueueCleanupOutcome, DvrQueueCleanupPlan, DvrQueueCleanupReport, DvrQueueCleanupSkipReason,
-    DvrQueueCleanupStep, DvrQueueCleanupStepOutcome, DvrRuntimeConfigureRequest,
-    DvrRuntimeOperationRequest, DvrRuntimeRegistrationRequest, DvrStatusIntervalRuntimeRequest,
-    DvrStatusReportingRequest, FilterAvHandleReleaseRequest, FilterAvStreamTypeRuntimeRequest,
-    FilterDelayHintRuntimeRequest, FilterQueueCleanupPlan, FilterQueuePayloadCleanupOutcome,
-    FilterRuntimeConfigureRequest, FilterRuntimeOperationKind, FilterRuntimeOperationOutcome,
-    FilterRuntimeOperationReport, FilterRuntimeOperationRequest, FilterRuntimeOperationSkipReason,
-    FilterRuntimeOperationStep, FilterRuntimeOperationStepOutcome,
-    FilterRuntimeRegistrationRequest, FilterSourceConnectRequest, FilterSourceDisconnectRequest,
-    PlaybackConsumeReport, PlaybackQueueReadTxn, PreparedDvrFilterRelation,
-    QueueDescriptorQueryError, ValidatedPacketIngressRequest,
+    DemuxRuntime, DemuxRuntimeError, DemuxRuntimeErrorKind, DemuxRuntimeQuarantineRequest,
+    DemuxRuntimeState, DemuxStreamBoundaryRequest, DvrFilterLinkRequest,
+    DvrQueueCleanupCommitError, DvrQueueCleanupDemuxOutcome, DvrQueueCleanupOutcome,
+    DvrQueueCleanupReport, DvrQueueCleanupSkipReason, DvrQueueCleanupStep,
+    DvrQueueCleanupStepOutcome, DvrRuntimeConfigureRequest, DvrRuntimeOperationRequest,
+    DvrRuntimeRegistrationRequest, DvrStatusIntervalRuntimeRequest, FilterAvHandleReleaseRequest,
+    FilterAvStreamTypeRuntimeRequest, FilterCallbackCompletionRejection,
+    FilterCallbackDeferFailure, FilterDelayHintRuntimeRequest, FilterDelayReport,
+    FilterDelayReportFailure, FilterRuntimeConfigureRequest, FilterRuntimeOperationKind,
+    FilterRuntimeOperationOutcome, FilterRuntimeOperationReport, FilterRuntimeOperationRequest,
+    FilterRuntimeOperationSkipReason, FilterRuntimeOperationStep,
+    FilterRuntimeOperationStepOutcome, FilterRuntimeRegistrationRequest,
+    FilterSourceConnectRequest, FilterSourceDisconnectRequest, PlaybackConsumeReport,
+    PlaybackQueueReadTxn, QueueDescriptorQueryError, ReleaseOnlyFilterAvBacking,
+    ReleaseOnlyFilterAvRetention, ValidatedPacketIngressRequest,
 };
 pub use dvr::{
     DvrDataFormat, DvrKind, DvrRuntimeSnapshot, DvrRuntimeState, DvrStatusEvent,
     PlaybackFlushDiagnostic, PlaybackStats, RecordDvrFilterRelationState,
 };
 pub use filter::{FilterRuntimeSnapshot, FilterRuntimeState, FilterStatusEvent};
-pub use generation_boundary::{
-    DemuxStreamGeneration, PreparedStreamBoundary, StreamBoundaryReport,
-};
+pub use generation_boundary::{DemuxStreamGeneration, StreamBoundaryError, StreamBoundaryReport};
 pub use queue_runtime::{
-    QueueDescriptorExportPlan, QueueDescriptorExportTarget, QueueDescriptorSnapshot,
-    QueueGrantorDescriptorSnapshot, QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind,
+    FilterCallbackAdmission, FilterCallbackDeferOutcome, FilterCallbackEvent, FilterCallbackOrder,
+    FilterCallbackOrderPlan, FilterCallbackPermit, FilterCallbackStart, QueueDescriptorExportPlan,
+    QueueDescriptorExportTarget, QueueDescriptorSnapshot, QueueGrantorDescriptorSnapshot,
+    QueueRuntimeError, QueueRuntimeErrorKind, QueueRuntimeLockKind,
 };
 pub use source_boundary::{SourceBoundaryOutcome, SourceBoundaryReport, SourceBoundaryStep};
 pub use watermark_classifier::{

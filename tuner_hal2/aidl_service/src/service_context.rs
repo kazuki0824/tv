@@ -1102,17 +1102,6 @@ impl AidlServiceContext {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn retain_dvr_callback_for_test(
-        &self,
-        handle: AidlObjectHandle,
-        callback: &Strong<dyn IDvrCallback>,
-    ) -> Result<(), AidlCallbackStoreError> {
-        self.callback_store_lock()?
-            .retain_dvr_callback_for_test(handle, callback);
-        Ok(())
-    }
-
     fn clear_owner_callbacks_raw(
         &self,
         handle: AidlObjectHandle,

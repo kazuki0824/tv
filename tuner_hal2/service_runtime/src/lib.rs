@@ -35,13 +35,15 @@ mod worker_runtime;
 
 pub use boot::notify_filter_delivery_change;
 pub use boot::{
-    start_frontend_demux_live_pump_from_reader, CallbackArtifactCleanupResult,
-    CallbackArtifactResetCommand, CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport,
-    CallbackRegistrationArtifactOutcome, ChildOpenTxn, DvrChildRuntimeOpen, DvrStatusPollSnapshot,
-    FilterChildRuntimeOpen, FilterEventDelivery, FilterEventDeliverySnapshot,
-    FilterEventDispatcher, FrontendDemuxPacketSink, FrontendProbeOutcome,
-    OwnerCallbackCleanupArtifactCommand, OwnerCallbackCleanupUseCaseOutcome, ServiceBootOutcome,
-    ServiceFailureSnapshot, ServiceFailureState, TunerServiceRuntime,
+    collect_filter_callback_av_recovery_result, start_frontend_demux_live_pump_from_reader,
+    CallbackArtifactCleanupResult, CallbackArtifactResetCommand, CallbackDeliveryFailurePhase,
+    CallbackDeliveryFailureReport, CallbackRegistrationArtifactOutcome, ChildOpenTxn,
+    DvrChildRuntimeOpen, DvrStatusPollSnapshot, FilterCallbackBatch, FilterCallbackBatchFailure,
+    FilterCallbackCompletionRejection, FilterCallbackDeferError, FilterCallbackDeliveryPermit,
+    FilterCallbackDispatchPlan, FilterChildRuntimeOpen, FilterEventDelivery,
+    FilterEventDeliverySnapshot, FilterEventDispatcher, FrontendDemuxPacketSink,
+    FrontendProbeOutcome, OwnerCallbackCleanupArtifactCommand, OwnerCallbackCleanupUseCaseOutcome,
+    ServiceBootOutcome, ServiceFailureSnapshot, ServiceFailureState, TunerServiceRuntime,
 };
 pub use capability_profile::{
     configure_ip_cid_result, configure_monitor_event_result, failure_domain,
@@ -64,21 +66,21 @@ pub use diagnostics::{
     ChildOpenRollbackDiagnosticSnapshot, ChildOpenRollbackKind, ChildOpenRollbackOutcome,
     ChildOpenRollbackPhase, ClassifiedWorkerTerminalResult, DemuxTransactionDiagnosticId,
     DemuxTransactionDiagnosticKind, DemuxTransactionDiagnosticRecord,
-    DemuxTransactionDiagnosticSnapshot, DescramblerDiagnosticKind, DescramblerDiagnosticPhase,
-    DescramblerDiagnosticRecord, DescramblerDiagnosticSnapshot, DiagnosticSnapshot,
-    DvrPostCommitNotificationDiagnosticRecord, DvrPostCommitNotificationDiagnosticSnapshot,
-    DvrPostCommitNotificationFailureKind, DvrPostCommitNotificationPhase,
-    DvrStatusNotifierCleanupDiagnosticRecord, DvrStatusNotifierCleanupDiagnosticSnapshot,
-    FilterCallbackDeliveryDiagnosticPhase, FilterCallbackDeliveryDiagnosticRecord,
-    FilterCallbackDeliveryDiagnosticSnapshot, FrontendBackendDiagnosticSnapshot,
-    FrontendCallbackDeliveryDiagnosticPhase, FrontendCallbackDeliveryDiagnosticRecord,
-    FrontendCallbackDeliveryDiagnosticSnapshot, FrontendDiagnosticSnapshot, FrontendPacketHeader,
-    LnbBackendFailureClass, LnbBackendFailureDiagnosticRecord, PacketDeliveryFailureTotals,
-    PacketPipelineDiagnosticRecord, QueueDescriptorQueryDiagnosticRecord,
-    QueueDescriptorQueryDiagnosticSnapshot, SharedCallbackArtifactRuntimeSplitDiagnostics,
-    SharedDvrPostCommitNotificationDiagnostics, SharedDvrStatusNotifierCleanupDiagnostics,
-    StartupDiagnosticKind, StartupDiagnosticPhase, StartupDiagnosticRecord,
-    StartupDiagnosticSnapshot, WorkerFailureCategory,
+    DemuxTransactionDiagnosticSnapshot, DemuxUnregisterTarget, DescramblerDiagnosticKind,
+    DescramblerDiagnosticPhase, DescramblerDiagnosticRecord, DescramblerDiagnosticSnapshot,
+    DiagnosticSnapshot, DvrPostCommitNotificationDiagnosticRecord,
+    DvrPostCommitNotificationDiagnosticSnapshot, DvrPostCommitNotificationFailureKind,
+    DvrPostCommitNotificationPhase, DvrStatusNotifierCleanupDiagnosticRecord,
+    DvrStatusNotifierCleanupDiagnosticSnapshot, FilterCallbackDeliveryDiagnosticPhase,
+    FilterCallbackDeliveryDiagnosticRecord, FilterCallbackDeliveryDiagnosticSnapshot,
+    FrontendBackendDiagnosticSnapshot, FrontendCallbackDeliveryDiagnosticPhase,
+    FrontendCallbackDeliveryDiagnosticRecord, FrontendCallbackDeliveryDiagnosticSnapshot,
+    FrontendDiagnosticSnapshot, FrontendPacketHeader, LnbBackendFailureClass,
+    LnbBackendFailureDiagnosticRecord, PacketDeliveryFailureTotals, PacketPipelineDiagnosticRecord,
+    QueueDescriptorQueryDiagnosticRecord, QueueDescriptorQueryDiagnosticSnapshot,
+    SharedCallbackArtifactRuntimeSplitDiagnostics, SharedDvrPostCommitNotificationDiagnostics,
+    SharedDvrStatusNotifierCleanupDiagnostics, StartupDiagnosticKind, StartupDiagnosticPhase,
+    StartupDiagnosticRecord, StartupDiagnosticSnapshot, WorkerFailureCategory,
 };
 pub use dispatch::{dispatch_target_for, ServiceRuntimeDispatchTarget};
 pub use frontend_ops::{
@@ -134,8 +136,9 @@ pub use object_table::{
     RuntimeObjectTableError, RuntimeOwnerRelation,
 };
 pub use registry::{
-    FrontendCapabilitySnapshot, FrontendRuntimeId, FrontendScalarCapability,
-    IsdbtSegmentCapability, LnbRegistry, LnbRegistryProfile, SatellitePowerTopology,
+    DvrRuntimeId, FilterRuntimeId, FrontendCapabilitySnapshot, FrontendRuntimeId,
+    FrontendScalarCapability, IsdbtSegmentCapability, LnbRegistry, LnbRegistryProfile,
+    SatellitePowerTopology,
 };
 pub use root_method_txn::{
     RootCommandRequest, RootDemuxCapabilitiesSnapshot, RootDemuxInfoSnapshot,
@@ -3496,14 +3499,24 @@ mod tests {
         let demux = runtime.transact_allocate_demux_runtime().unwrap();
         let dvr_id = configured_playback_dvr(&mut runtime, demux.id.0);
         runtime.transact_start_dvr_runtime(dvr_id).unwrap();
+        let generation = |runtime: &TunerServiceRuntime| {
+            runtime
+                .registry()
+                .demux_runtime(demux.id)
+                .unwrap()
+                .generation()
+        };
+        let before = generation(&runtime);
 
         assert!(matches!(
             runtime.set_demux_frontend_data_source(demux.id.0, 1_000_000),
             Err(HalError::InvalidState { .. })
         ));
         assert_eq!(runtime.registry().frontend_bound_to_demux(demux.id), None);
+        assert_eq!(generation(&runtime), before);
 
         runtime.transact_stop_dvr_runtime(dvr_id).unwrap();
+        assert_eq!(generation(&runtime), before);
         runtime
             .set_demux_frontend_data_source(demux.id.0, 1_000_000)
             .unwrap();
@@ -3511,6 +3524,8 @@ mod tests {
             runtime.registry().frontend_bound_to_demux(demux.id),
             Some(FrontendRuntimeId(1_000_000))
         );
+        // Playback停止後の公開Frontend接続はDemux全体のstream boundaryを確定する。
+        assert_eq!(generation(&runtime), before + 1);
     }
 
     #[test]
@@ -4875,6 +4890,28 @@ mod tests {
         }));
     }
 
+    pub(crate) fn assert_source_filter_validation_diagnostic<'a>(
+        diagnostics: impl IntoIterator<Item = &'a PipelineDiagnostic>,
+        pid: u16,
+        filter_id: i32,
+        expected: &HalError,
+    ) {
+        let mut matching = diagnostics
+            .into_iter()
+            .filter_map(|diagnostic| match diagnostic {
+                PipelineDiagnostic::SourceFilterValidationFailure {
+                    pid: reported_pid,
+                    source_filter_id,
+                    error,
+                } if *reported_pid == test_packet_pid(pid) && *source_filter_id == filter_id => {
+                    Some(error)
+                }
+                _ => None,
+            });
+        assert_eq!(matching.next(), Some(expected));
+        assert_eq!(matching.next(), None);
+    }
+
     #[test]
     fn descrambler_packet_path_records_source_filter_generation_mismatch() {
         let mut runtime = TunerServiceRuntime::new();
@@ -4918,7 +4955,7 @@ mod tests {
                 > before
         );
 
-        runtime
+        let reports = runtime
             .push_frontend_ts_packet_to_bound_demuxes(
                 FrontendRuntimeId(1_000_000),
                 &scrambled_payload_packet(200),
@@ -4926,6 +4963,27 @@ mod tests {
             )
             .unwrap();
 
+        assert_eq!(reports.len(), 1);
+        let expected = HalError::invalid_state(
+            maleicacid_tuner_hal2_common::HalInvalidStateKind::InvalidLifecycle,
+            "source filter generation changed before packet descramble",
+        );
+        assert_source_filter_validation_diagnostic(
+            reports[0].observations().diagnostics,
+            200,
+            filter.id.0,
+            &expected,
+        );
+        assert_source_filter_validation_diagnostic(
+            runtime
+                .packet_pipeline_diagnostics()
+                .records()
+                .iter()
+                .map(|record| &record.diagnostic),
+            200,
+            filter.id.0,
+            &expected,
+        );
         assert!(runtime.descrambler_diagnostics().iter().any(|record| {
             descrambler_source_filter_validation_matches(
                 record,
@@ -4992,7 +5050,7 @@ mod tests {
             )
             .unwrap();
 
-        runtime
+        let reports = runtime
             .push_frontend_ts_packet_to_bound_demuxes(
                 FrontendRuntimeId(1_000_000),
                 &scrambled_payload_packet(200),
@@ -5000,6 +5058,27 @@ mod tests {
             )
             .unwrap();
 
+        assert_eq!(reports.len(), 1);
+        let expected = HalError::invalid_argument(
+            maleicacid_tuner_hal2_common::HalInvalidArgumentKind::NumericRange,
+            "source filter PID does not match descrambler PID",
+        );
+        assert_source_filter_validation_diagnostic(
+            reports[0].observations().diagnostics,
+            200,
+            filter.id.0,
+            &expected,
+        );
+        assert_source_filter_validation_diagnostic(
+            runtime
+                .packet_pipeline_diagnostics()
+                .records()
+                .iter()
+                .map(|record| &record.diagnostic),
+            200,
+            filter.id.0,
+            &expected,
+        );
         assert!(runtime.descrambler_diagnostics().iter().any(|record| {
             descrambler_source_filter_validation_matches(
                 record,
@@ -5061,12 +5140,13 @@ mod tests {
             .unwrap();
         let report = reports.first().expect("bound demux report exists");
 
-        assert!(report
-            .delivery_actions
-            .contains(&PipelineDeliveryAction::PesPayload {
+        assert!(report.observations().delivery_actions.contains(
+            &PipelineDeliveryAction::PesPayload {
                 filter_id: filter.id.0
-            }));
+            }
+        ));
         assert!(!report
+            .observations()
             .assembly_suppression_reasons
             .contains(&PipelineAssemblySuppressionReason::KeylessScrambledWithoutDescrambler));
         assert!(runtime.descrambler_diagnostics().iter().any(|record| {
@@ -5124,6 +5204,7 @@ mod tests {
             )
             .unwrap();
         let boundary = reports[0]
+            .observations()
             .diagnostics
             .iter()
             .find_map(|diagnostic| match diagnostic {

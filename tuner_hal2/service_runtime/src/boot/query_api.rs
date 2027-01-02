@@ -5,10 +5,6 @@ use super::{
     RuntimeObjectTableError, RuntimeOwnerRelation, RuntimeRegistry, TunerServiceRuntime,
 };
 use crate::object_method_use_case::ObjectFrontendStatusSnapshot;
-#[cfg(test)]
-use maleicacid_tuner_hal2_demux::{
-    DemuxRuntimeRollbackToken, DemuxRuntimeRollbackTokenPrepareRequest,
-};
 use maleicacid_tuner_hal2_demux::{
     DemuxStreamGeneration, DvrKind, DvrRuntimeState, DvrStatusEvent, FilterRuntimeState,
     QueueDescriptorExportPlan as DemuxQueueDescriptorExportPlan, QueueDescriptorExportTarget,
@@ -249,32 +245,6 @@ impl TunerServiceRuntime {
             registry: &self.registry,
             object_table: &self.object_table,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn prepare_bound_demux_runtime_rollback_tokens(
-        &mut self,
-        frontend_id: FrontendRuntimeId,
-    ) -> Result<Vec<(DemuxRuntimeId, DemuxRuntimeRollbackToken)>, HalError> {
-        let demux_ids = self.registry.frontend_bound_demux_ids(frontend_id);
-        let mut tokens = Vec::with_capacity(demux_ids.len());
-        for demux_id in demux_ids {
-            let demux = self.registry.demux_runtime_mut(demux_id).ok_or_else(|| {
-                HalError::invalid_state(
-                    HalInvalidStateKind::InvalidLifecycle,
-                    "bound demux runtime is missing while preparing tune rollback token",
-                )
-            })?;
-            tokens.push((
-                demux_id,
-                demux
-                    .rollback_token_from_typed_request(
-                        DemuxRuntimeRollbackTokenPrepareRequest::new(demux_id.0),
-                    )
-                    .map_err(super::demux_runtime_error_to_hal)?,
-            ));
-        }
-        Ok(tokens)
     }
 
     pub fn dvr_status_poll_snapshot_for_aidl_object(
@@ -633,14 +603,17 @@ impl<'a> RuntimeQuery<'a> {
     ) -> Result<Vec<DemuxRuntimeId>, HalError> {
         self.registry
             .iter_frontend_bound_demux_ids(frontend_id)
-            .map(|id| {
-                if self.registry.demux_runtime(id).is_none() {
-                    return Err(HalError::invalid_state(
+            .map(|demux_id| {
+                let demux = self.registry.demux_runtime(demux_id).ok_or_else(|| {
+                    HalError::invalid_state(
                         HalInvalidStateKind::InvalidLifecycle,
-                        "bound demux runtime is missing during tune replacement",
-                    ));
-                }
-                Ok(id)
+                        "bound demux runtime is missing before frontend replacement",
+                    )
+                })?;
+                demux
+                    .validate_frontend_replacement_queue_state()
+                    .map_err(|error| super::demux_runtime_error_to_hal(&error))?;
+                Ok(demux_id)
             })
             .collect()
     }

@@ -214,7 +214,7 @@ fn fmq_failure_and_rollback_keep_the_primary_delivery_kind() {
             object_id: Some(17),
         };
         assert_eq!(
-            crate::boot::demux_runtime_error_to_hal(DemuxRuntimeError::fmq_delivery_failure(
+            crate::boot::demux_runtime_error_to_hal(&DemuxRuntimeError::fmq_delivery_failure(
                 17, kind
             )),
             expected
@@ -228,7 +228,7 @@ fn fmq_failure_and_rollback_keep_the_primary_delivery_kind() {
             maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::FmqDeliveryRollbackFailed {
                 delivery, rollback: recorded,
             } if delivery == kind && recorded == rollback));
-        let composed = crate::boot::demux_runtime_error_to_hal(failure);
+        let composed = crate::boot::demux_runtime_error_to_hal(&failure);
         assert_eq!(composed.primary_error(), &expected);
         assert_eq!(
             composed.cleanup_error(),
@@ -315,21 +315,17 @@ fn public_close_runtime_unregister_missing_target_is_cleanup_failure() {
 
 #[test]
 fn filter_delivery_failure_finish_use_case_owns_diagnostic_and_composition() {
-    use crate::boot::{CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport};
+    use crate::boot::CallbackDeliveryFailurePhase;
 
     let mut runtime = TunerServiceRuntime::new();
     let primary = HalError::callback_failed("IFilterCallback.onFilterEvent", "binder failure");
-    let result =
-        runtime.finish_callback_delivery_failure_use_case(CallbackDeliveryFailureReport::filter(
-            AidlObjectId(94_001),
-            AidlObjectGeneration(1),
-            CallbackDeliveryFailurePhase::BinderDelivery,
-            primary,
-        ));
+    let error = runtime.finish_filter_callback_delivery_failure_use_case(
+        AidlObjectId(94_001),
+        AidlObjectGeneration(1),
+        CallbackDeliveryFailurePhase::BinderDelivery,
+        primary,
+    );
 
-    let Err(error) = result else {
-        panic!("expected service_runtime to return callback delivery failure");
-    };
     assert!(matches!(
         error.primary_error(),
         HalError::CallbackFailed { .. }
@@ -425,8 +421,13 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
     )
     .expect("Playback DVR開始");
 
-    TunerServiceRuntime::consume_playback_dvr_for_object(&runtime, object_id, generation)
-        .expect("隔離前は本物のPlayback消費入口が利用可能");
+    assert!(
+        TunerServiceRuntime::consume_playback_dvr_for_object(&runtime, object_id, generation)
+            .expect("隔離前は本物のPlayback消費入口が利用可能")
+            .into_parts()
+            .0
+            .is_empty()
+    );
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(0);
     let (resume_tx, resume_rx) = mpsc::sync_channel::<()>(0);
@@ -445,7 +446,12 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
                 object_id,
                 generation,
             )
-            .map(|_| ())
+            .map(|batch| assert!(batch.into_parts().0.is_empty()))
+            .map_err(|failure| {
+                let (error, snapshots) = failure.into_parts();
+                assert!(snapshots.is_empty());
+                error
+            })
         },
         || {},
     )
@@ -454,9 +460,12 @@ fn queued_old_dvr_worker_cannot_consume_playback_after_owner_quarantine() {
 
     // lifecycleの値を検査するだけでなく、実際のPlayback消費関数を
     // 隔離前後で呼び、隔離後に副作用が発生する入口が拒否されることを確認する。
-    let _plan =
+    let crate::ObjectDropLeakQuarantineStart::Prepared(_plan) =
         quarantine_object_drop_leak_use_case(&mut runtime.lock().unwrap(), object_id, generation)
-            .expect("旧世代の隔離確定");
+            .expect("旧世代の隔離確定")
+    else {
+        panic!("旧世代の隔離計画が発行されていません");
+    };
     resume_tx.send(()).expect("workerを隔離後に再開");
     assert!(
         matches!(
@@ -595,7 +604,7 @@ fn owner_callback_cleanup_marking_missing_is_composed_cleanup_failure() {
 
 #[test]
 fn filter_callback_artifact_lookup_failure_records_diagnostic_without_cleanup_composition() {
-    use crate::boot::{CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport};
+    use crate::boot::CallbackDeliveryFailurePhase;
 
     let mut runtime = TunerServiceRuntime::new();
     let owner_id = AidlObjectId(94_003);
@@ -609,17 +618,13 @@ fn filter_callback_artifact_lookup_failure_records_diagnostic_without_cleanup_co
     );
 
     let primary = HalError::callback_failed("IFilterCallback.lookup", "callback artifact missing");
-    let result =
-        runtime.finish_callback_delivery_failure_use_case(CallbackDeliveryFailureReport::filter(
-            owner_id,
-            owner_generation,
-            CallbackDeliveryFailurePhase::CallbackArtifactLookup,
-            primary,
-        ));
+    let error = runtime.finish_filter_callback_delivery_failure_use_case(
+        owner_id,
+        owner_generation,
+        CallbackDeliveryFailurePhase::CallbackArtifactLookup,
+        primary,
+    );
 
-    let Err(error) = result else {
-        panic!("expected callback artifact lookup failure");
-    };
     assert!(matches!(
         error.primary_error(),
         HalError::CallbackFailed { .. }
@@ -630,7 +635,7 @@ fn filter_callback_artifact_lookup_failure_records_diagnostic_without_cleanup_co
 
 #[test]
 fn filter_binder_delivery_failure_composes_runtime_callback_accounting() {
-    use crate::boot::{CallbackDeliveryFailurePhase, CallbackDeliveryFailureReport};
+    use crate::boot::CallbackDeliveryFailurePhase;
 
     let mut runtime = TunerServiceRuntime::new();
     let owner_id = AidlObjectId(94_004);
@@ -644,17 +649,13 @@ fn filter_binder_delivery_failure_composes_runtime_callback_accounting() {
     );
 
     let primary = HalError::callback_failed("IFilterCallback.onFilterEvent", "binder failure");
-    let result =
-        runtime.finish_callback_delivery_failure_use_case(CallbackDeliveryFailureReport::filter(
-            owner_id,
-            owner_generation,
-            CallbackDeliveryFailurePhase::BinderDelivery,
-            primary,
-        ));
+    let error = runtime.finish_filter_callback_delivery_failure_use_case(
+        owner_id,
+        owner_generation,
+        CallbackDeliveryFailurePhase::BinderDelivery,
+        primary,
+    );
 
-    let Err(error) = result else {
-        panic!("expected binder delivery failure");
-    };
     assert!(matches!(
         error.primary_error(),
         HalError::CallbackFailed { .. }

@@ -1,15 +1,15 @@
 use super::{DemuxRuntimeId, PipelineDiagnostic};
 use crate::descrambler_key_table::DescramblerPacketKeys;
-use std::time::Instant;
+use std::collections::BTreeSet;
 
 use super::{
     demux_runtime_error_to_hal, DescrambleFailure, DescramblePacketDecision, DescramblePacketFlow,
-    FilterEventDeliverySnapshot, FrontendRuntimeId, HalError, HalInvalidStateKind,
-    PipelineBoundaryReason, PipelineReport, StreamBoundaryReport, TsInputOrigin,
-    TsPacketValidationError, TunerServiceRuntime, ValidatedTsPacket, TS_PACKET_SIZE,
+    FilterCallbackBatch, FilterCallbackBatchFailure, FilterEventDeliverySnapshot,
+    FrontendRuntimeId, HalError, HalInvalidStateKind, PipelineBoundaryReason, PipelineReport,
+    StreamBoundaryReport, TsInputOrigin, TsPacketValidationError, TunerServiceRuntime,
+    ValidatedTsPacket, TS_PACKET_SIZE,
 };
 use crate::registry::ResolvedDescramblerPacketFlow;
-use maleicacid_tuner_hal2_demux::PlaybackConsumeReport;
 
 fn descramble_failure_for_ts_validation_error(error: TsPacketValidationError) -> DescrambleFailure {
     match error {
@@ -53,7 +53,7 @@ impl TunerServiceRuntime {
                         PipelineBoundaryReason::TuneStart,
                     ),
                 )
-                .map_err(|error| (demux_runtime_error_to_hal(error), remaining))?;
+                .map_err(|error| (demux_runtime_error_to_hal(&error.error()), remaining))?;
             remaining = rest;
         }
         Ok(())
@@ -115,7 +115,7 @@ impl TunerServiceRuntime {
             let packet_for_demux = match decision.flow {
                 DescramblePacketFlow::Drop | DescramblePacketFlow::DiagnoseOnly => {
                     let mut report = PipelineReport::default();
-                    report.diagnostics.extend(decision.diagnostics);
+                    report.extend_diagnostics(decision.diagnostics);
                     self.record_packet_pipeline_diagnostics(
                         demux_id.0,
                         generation,
@@ -131,7 +131,6 @@ impl TunerServiceRuntime {
                     (decision.packet, decision.diagnostics)
                 }
             };
-            let pending_descrambler_diagnostics = packet_for_demux.1.clone();
             let input_observation = if self.packet_pipeline_diagnostics.limit() != 0 {
                 decision
                     .validated_input
@@ -166,7 +165,7 @@ impl TunerServiceRuntime {
                 let report = demux_runtime.push_validated_ts_packet_from_typed_request(request);
                 (demux_generation, report)
             };
-            report.diagnostics.extend(pending_descrambler_diagnostics);
+            report.extend_diagnostics(packet_for_demux.1);
             self.record_packet_pipeline_diagnostics(
                 demux_id.0,
                 demux_generation,
@@ -182,28 +181,47 @@ impl TunerServiceRuntime {
     /// 独立した遅延状態を持たず、確定済みイベントを既存のcallback配送経路へ投影する。
     pub fn poll_filter_delay_delivery(
         &mut self,
-    ) -> Result<(Vec<FilterEventDeliverySnapshot>, Option<Instant>), HalError> {
+    ) -> Result<FilterCallbackBatch, FilterCallbackBatchFailure> {
         let demux_ids = self.registry.demux_ids();
-        let mut reports = Vec::new();
+        let mut orders = Vec::new();
+        let mut failure = None;
         for demux_id in &demux_ids {
-            let events = self
-                .registry
-                .demux_runtime_mut(*demux_id)
-                .ok_or_else(|| {
-                    HalError::invalid_state(
-                        HalInvalidStateKind::InvalidLifecycle,
-                        "demux runtime is missing while polling delayed filter events",
-                    )
-                })?
-                .take_ready_filter_events()
-                .map_err(demux_runtime_error_to_hal)?;
-            if !events.is_empty() {
-                let mut report = PipelineReport::default();
-                report.generated_events = events;
-                reports.push(report);
+            let Some(demux_runtime) = self.registry.demux_runtime_mut(*demux_id) else {
+                super::FilterProjectionFailure::Projection(HalError::invalid_state(
+                    HalInvalidStateKind::InvalidLifecycle,
+                    "demux runtime is missing while polling delayed filter events",
+                ))
+                .collect(&mut failure);
+                continue;
+            };
+            match demux_runtime.take_ready_filter_callback_report() {
+                Ok(mut report) => orders.extend(report.take_callback_orders()),
+                Err(extraction_failure) => {
+                    let (error, mut report) = extraction_failure.into_parts();
+                    let settlement = matches!(
+                        error.kind,
+                        maleicacid_tuner_hal2_demux::DemuxRuntimeErrorKind::AvBackingFailure
+                    );
+                    let error = demux_runtime_error_to_hal(&error);
+                    if settlement {
+                        super::FilterProjectionFailure::Settlement(error)
+                    } else {
+                        super::FilterProjectionFailure::Projection(error)
+                    }
+                    .collect(&mut failure);
+                    orders.extend(report.take_callback_orders());
+                }
             }
         }
-        let snapshots = self.filter_event_delivery_snapshots(&reports)?;
+        let result = self.filter_order_delivery_snapshots(orders, &mut BTreeSet::new(), failure);
+        let (mut snapshots, failure) = match result {
+            Ok(snapshots) => (snapshots, None),
+            Err(FilterCallbackBatchFailure { error, snapshots }) => (snapshots, Some(error)),
+        };
+        FilterEventDeliverySnapshot::order_delivery_batch(&mut snapshots);
+        if let Some(error) = failure {
+            return Err(FilterCallbackBatchFailure { error, snapshots });
+        }
         let next_deadline = demux_ids
             .into_iter()
             .filter_map(|demux_id| {
@@ -212,15 +230,10 @@ impl TunerServiceRuntime {
                     .and_then(|demux| demux.next_filter_delivery_deadline())
             })
             .min();
-        Ok((snapshots, next_deadline))
-    }
-
-    /// PlaybackConsumeTxnで生成済みのイベントを、live frontendと同一のFilter callback経路へ投影する。
-    pub fn filter_event_delivery_snapshots_for_playback_report(
-        &mut self,
-        report: &PlaybackConsumeReport,
-    ) -> Result<Vec<FilterEventDeliverySnapshot>, HalError> {
-        self.filter_event_delivery_snapshots(&report.packet_reports)
+        Ok(FilterCallbackBatch {
+            snapshots,
+            next_deadline,
+        })
     }
 
     pub(super) fn decide_descrambled_packet<'packet>(
@@ -324,17 +337,17 @@ impl TunerServiceRuntime {
             for (filter_id, previous, threshold, snapshot) in demux.take_av_flow_shortage_samples()
             {
                 // 同一report内の診断はfilterの正本PIDを保持している。
-                let pid = report
-                    .diagnostics
-                    .iter()
-                    .find_map(|diagnostic| match diagnostic {
-                        PipelineDiagnostic::AvSharedBackingFailure {
-                            pid,
-                            filter_id: reported_id,
-                            ..
-                        } if *reported_id == filter_id => Some(*pid),
-                        _ => None,
-                    });
+                let pid =
+                    report.observations().diagnostics.iter().find_map(
+                        |diagnostic| match diagnostic {
+                            PipelineDiagnostic::AvSharedBackingFailure {
+                                pid,
+                                filter_id: reported_id,
+                                ..
+                            } if *reported_id == filter_id => Some(*pid),
+                            _ => None,
+                        },
+                    );
                 log::warn!(
                     "HAL_AV_FLOW kind=allocation_failed demux={} generation={} pid={:?} filter={} shortage={} crossed_threshold={} previous_threshold={} delivered={} released={} discarded={} event_local={} active_bytes={}",
                     demux_id, demux_generation, pid, filter_id,
@@ -344,7 +357,7 @@ impl TunerServiceRuntime {
                 );
             }
         }
-        for diagnostic in &report.diagnostics {
+        for diagnostic in report.observations().diagnostics {
             // 正常な無ペイロードと、既存の鍵診断の保持対象は重複記録しない。
             if matches!(diagnostic,
                 maleicacid_tuner_hal2_demux::PipelineDiagnostic::NoPayloadAssemblySuppressed { .. }

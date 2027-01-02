@@ -7,6 +7,13 @@ use maleicacid_tuner_hal2_common::{
 use maleicacid_tuner_hal2_device::FrontendRuntimeState;
 use maleicacid_tuner_hal2_domain_request::{AidlObjectGeneration, AidlObjectId, AidlObjectKind};
 use maleicacid_tuner_hal2_resource_ledger::LedgerId;
+use std::collections::BTreeSet;
+
+#[cfg(all(test, feature = "test-playback-fmq"))]
+thread_local! {
+    // パケット間で実際のconfigure/startを割り込ませる試験用。サービスlock解放後だけ実行する。
+    pub(super) static PLAYBACK_AFTER_PACKET_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
 
 use crate::object_table::{RuntimeObjectDiagnosticSnapshot, RuntimeObjectLifecycleSnapshot};
 
@@ -15,7 +22,7 @@ use crate::queue_cleanup_use_case::QueueCleanupUseCase;
 use maleicacid_tuner_hal2_demux::OpenFilterRequest;
 use maleicacid_tuner_hal2_demux::{
     DemuxRuntime, DemuxRuntimeError, DemuxStreamBoundaryRequest, DemuxStreamGeneration,
-    DvrFilterLinkRequest, PipelineBoundaryReason, PipelineResetReport, StreamBoundaryReport,
+    PipelineBoundaryReason, PipelineResetReport, StreamBoundaryError, StreamBoundaryReport,
 };
 use maleicacid_tuner_hal2_demux::{FilterConfig, FilterOpenType, FilterRuntimeState};
 #[cfg(test)]
@@ -51,7 +58,7 @@ impl DemuxFrontendSourceFailureDiagnostic {
         demux_id: DemuxRuntimeId,
         frontend_id: FrontendRuntimeId,
         phase: &'static str,
-        error: DemuxRuntimeError,
+        error: &DemuxRuntimeError,
     ) -> Self {
         let frontend = runtime
             .registry
@@ -135,14 +142,19 @@ fn map_demux_frontend_source_failure(
     phase: &'static str,
     error: DemuxRuntimeError,
 ) -> HalError {
-    let diagnostic =
-        DemuxFrontendSourceFailureDiagnostic::capture(runtime, demux_id, frontend_id, phase, error);
+    let diagnostic = DemuxFrontendSourceFailureDiagnostic::capture(
+        runtime,
+        demux_id,
+        frontend_id,
+        phase,
+        &error,
+    );
     let fields = diagnostic.as_log_fields();
     #[cfg(target_os = "android")]
     log::error!("HAL_DEMUX_FRONTEND_SOURCE_FAILURE {fields}");
     #[cfg(not(target_os = "android"))]
     eprintln!("HAL_DEMUX_FRONTEND_SOURCE_FAILURE {fields}");
-    super::demux_runtime_error_to_hal(error)
+    super::demux_runtime_error_to_hal(&error)
 }
 
 pub(crate) struct DemuxFrontendSourceTxn {
@@ -267,7 +279,7 @@ impl DemuxFrontendSourceTxn {
             .registry
             .prepare_demux_frontend_binding_change(self.demux_id, next_frontend_id)?;
 
-        let prepared_result = runtime
+        let boundary_result = runtime
             .registry
             .demux_runtime_mut(self.demux_id)
             .ok_or_else(|| {
@@ -276,32 +288,17 @@ impl DemuxFrontendSourceTxn {
                     "demux runtime is missing",
                 )
             })?
-            .prepare_stream_boundary_from_typed_request(DemuxStreamBoundaryRequest::new(reason));
-        let prepared = prepared_result.map_err(|error| {
+            .apply_stream_boundary_from_typed_request(DemuxStreamBoundaryRequest::new(reason));
+        let report = boundary_result.map_err(|error| {
+            let (phase, error) = match error {
+                StreamBoundaryError::Prepare(error) => ("prepare", error),
+                StreamBoundaryError::Commit(error) => ("commit", error),
+            };
             map_demux_frontend_source_failure(
                 runtime,
                 self.demux_id,
                 related_frontend_id,
-                "prepare",
-                error,
-            )
-        })?;
-        let committed_result = runtime
-            .registry
-            .demux_runtime_mut(self.demux_id)
-            .ok_or_else(|| {
-                HalError::internal(
-                    HalInternalKind::InvariantViolation,
-                    "demux runtime disappeared after stream-boundary prepare",
-                )
-            })?
-            .commit_stream_boundary_from_typed_request(prepared);
-        let report = committed_result.map_err(|error| {
-            map_demux_frontend_source_failure(
-                runtime,
-                self.demux_id,
-                related_frontend_id,
-                "commit",
+                phase,
                 error,
             )
         })?;
@@ -317,49 +314,6 @@ impl DemuxFrontendSourceTxn {
             report.next_generation,
         );
         Ok(report)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RecordDvrFilterRelationMutation {
-    Attach,
-    Detach,
-}
-
-pub(crate) struct RecordDvrFilterRelationTxn {
-    dvr_id: DvrRuntimeId,
-    filter_id: FilterRuntimeId,
-    mutation: RecordDvrFilterRelationMutation,
-}
-
-impl RecordDvrFilterRelationTxn {
-    pub(crate) const fn attach(dvr_id: DvrRuntimeId, filter_id: FilterRuntimeId) -> Self {
-        Self {
-            dvr_id,
-            filter_id,
-            mutation: RecordDvrFilterRelationMutation::Attach,
-        }
-    }
-
-    pub(crate) const fn detach(dvr_id: DvrRuntimeId, filter_id: FilterRuntimeId) -> Self {
-        Self {
-            dvr_id,
-            filter_id,
-            mutation: RecordDvrFilterRelationMutation::Detach,
-        }
-    }
-
-    pub(crate) fn execute(self, demux: &mut DemuxRuntime) -> Result<(), DemuxRuntimeError> {
-        let request = DvrFilterLinkRequest::new(self.dvr_id.0, self.filter_id.0);
-        let prepared = match self.mutation {
-            RecordDvrFilterRelationMutation::Attach => {
-                demux.prepare_attach_dvr_filter_from_typed_request(request)?
-            }
-            RecordDvrFilterRelationMutation::Detach => {
-                demux.prepare_detach_dvr_filter_from_typed_request(request)?
-            }
-        };
-        demux.commit_prepared_dvr_filter_relation(prepared)
     }
 }
 
@@ -717,12 +671,13 @@ impl TunerServiceRuntime {
             Some(demux) => match operation(&mut consume_txn, demux) {
                 Ok(report) => Ok(report),
                 Err(error) => {
-                    let mut primary = super::demux_runtime_error_to_hal(error.primary());
-                    if let Some(cleanup) = error.cleanup() {
+                    let (primary, cleanup) = error.into_parts();
+                    let mut primary = super::demux_runtime_error_to_hal(&primary);
+                    if let Some(cleanup) = cleanup {
                         primary = compose_primary_cleanup_failure(
                             "playback queue read abort failed",
                             primary,
-                            super::demux_runtime_error_to_hal(cleanup),
+                            super::demux_runtime_error_to_hal(&cleanup),
                         );
                     }
                     let dropped_bytes = consume_txn.discard_for_boundary();
@@ -733,7 +688,7 @@ impl TunerServiceRuntime {
                             primary = compose_primary_cleanup_failure(
                                 "playback consume boundary discard accounting failed",
                                 primary,
-                                super::demux_runtime_error_to_hal(cleanup),
+                                super::demux_runtime_error_to_hal(&cleanup),
                             );
                         }
                         eprintln!(
@@ -757,7 +712,29 @@ impl TunerServiceRuntime {
         runtime: &std::sync::Arc<std::sync::Mutex<Self>>,
         object_id: maleicacid_tuner_hal2_domain_request::AidlObjectId,
         generation: maleicacid_tuner_hal2_domain_request::AidlObjectGeneration,
-    ) -> Result<Vec<super::FilterEventDeliverySnapshot>, HalError> {
+    ) -> Result<super::FilterCallbackBatch, super::FilterCallbackBatchFailure> {
+        let mut events = Vec::new();
+        let result = Self::consume_playback_dvr_into(runtime, object_id, generation, &mut events);
+        // DVRの成否と、既に確定したFilterの通知の寿命は別。失敗時も同じowner順で返す。
+        super::FilterEventDeliverySnapshot::order_delivery_batch(&mut events);
+        match result {
+            Ok(()) => Ok(super::FilterCallbackBatch {
+                snapshots: events,
+                next_deadline: None,
+            }),
+            Err(error) => Err(super::FilterCallbackBatchFailure {
+                error,
+                snapshots: events,
+            }),
+        }
+    }
+
+    fn consume_playback_dvr_into(
+        runtime: &std::sync::Arc<std::sync::Mutex<Self>>,
+        object_id: AidlObjectId,
+        generation: AidlObjectGeneration,
+        events: &mut Vec<super::FilterEventDeliverySnapshot>,
+    ) -> Result<(), HalError> {
         let lock = || {
             TunerServiceRuntime::lock_shared(
                 runtime.as_ref(),
@@ -770,7 +747,9 @@ impl TunerServiceRuntime {
                 txn.begin_consume(demux)
             })?;
         }
-        let mut events = Vec::new();
+        // 1回の配送で複数TSを消費する。予約は確定せず、同じ公開世代とstartIdの
+        // 投影済み通知だけをこの配送単位内で再挿入しない。
+        let mut start_id_snapshot_emitted = BTreeSet::new();
         loop {
             let (packet, demux_id, demux_generation, requests) = {
                 let mut runtime = lock()?;
@@ -835,8 +814,8 @@ impl TunerServiceRuntime {
                 runtime.with_playback_consume_for_object(object_id, generation, |txn, demux| {
                     txn.consume(demux, packet, output.as_ref())
                 })?;
-            for report in &mut consumed.packet_reports {
-                report.diagnostics.extend(diagnostics.clone());
+            if let Some(report) = consumed.packet_reports.first_mut() {
+                report.extend_diagnostics(diagnostics);
                 runtime.record_packet_pipeline_diagnostics(
                     demux_id,
                     demux_generation,
@@ -844,9 +823,28 @@ impl TunerServiceRuntime {
                     None,
                 );
             }
-            events.extend(runtime.filter_event_delivery_snapshots_for_playback_report(&consumed)?);
+            match runtime.filter_event_delivery_snapshots(
+                &mut consumed.packet_reports,
+                &mut start_id_snapshot_emitted,
+            ) {
+                Ok(mut projected) => events.append(&mut projected),
+                Err(super::FilterCallbackBatchFailure {
+                    error,
+                    mut snapshots,
+                }) => {
+                    events.append(&mut snapshots);
+                    return Err(error);
+                }
+            }
+            drop(runtime);
+            #[cfg(all(test, feature = "test-playback-fmq"))]
+            PLAYBACK_AFTER_PACKET_TEST_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().take() {
+                    hook();
+                }
+            });
         }
-        Ok(events)
+        Ok(())
     }
 
     fn dvr_filter_ids_for_object(
@@ -1202,6 +1200,175 @@ mod demux_frontend_source_diagnostic_tests {
     }
 
     #[test]
+    fn frontend_worker_terminal_keeps_actual_bound_demux_recovery_failure() {
+        use crate::diagnostics::DemuxTransactionDiagnosticRecord;
+        use crate::frontend_ops::{
+            FrontendWorkerTerminalEvent, FrontendWorkerTerminalEventAcceptance,
+        };
+        use crate::FrontendWorkerTerminationUseCase;
+        use maleicacid_tuner_hal2_demux::{
+            AvHandleReleaseDescriptor, AvSettings, FilterConfig, FilterConfigKind, FilterOpenType,
+            OpenFilterRequest,
+        };
+        use maleicacid_tuner_hal2_device::FrontendWorkerKind;
+
+        for kind in [FrontendWorkerKind::Tune, FrontendWorkerKind::Scan] {
+            for missing in [false, true] {
+                let (mut runtime, demux_id) = runtime_with_bound_frontend();
+                use maleicacid_tuner_hal2_common::{
+                    FrontendIsdbtPartialReceptionRequirement, FrontendTuneRequest,
+                };
+                let request = FrontendTuneRequest {
+                    system: FrontendSystem::IsdbT,
+                    frequency: 473_142_857,
+                    end_frequency: None,
+                    stream_id: None,
+                    stream_id_kind: None,
+                    bandwidth_hz: None,
+                    symbol_rate: None,
+                    isdbt_layer_settings: vec![],
+                    partial_reception: FrontendIsdbtPartialReceptionRequirement::Unspecified,
+                };
+                let generation = match kind {
+                    FrontendWorkerKind::Tune => {
+                        crate::tests::commit_tune_for_test(&mut runtime, 1_000_000, request)
+                    }
+                    FrontendWorkerKind::Scan => {
+                        crate::tests::commit_single_candidate_auto_scan_for_test(
+                            &mut runtime,
+                            1_000_000,
+                            &request,
+                        )
+                    }
+                };
+                let filter = runtime
+                    .transact_allocate_filter_runtime(demux_id.0)
+                    .unwrap()
+                    .id
+                    .0;
+                runtime
+                    .register_demux_filter_runtime(
+                        demux_id.0,
+                        filter,
+                        &OpenFilterRequest {
+                            open_type: FilterOpenType::TsAudio,
+                            buffer_size: 4096,
+                            callback_present: true,
+                        },
+                    )
+                    .unwrap();
+                runtime
+                    .transact_configure_filter_runtime_request(
+                        filter,
+                        FilterConfig {
+                            open_type: FilterOpenType::TsAudio,
+                            tpid: 0x100,
+                            kind: FilterConfigKind::TsAv(AvSettings {
+                                is_passthrough: false,
+                                is_secure_memory: false,
+                            }),
+                        },
+                    )
+                    .unwrap();
+                runtime.transact_start_filter_runtime(filter).unwrap();
+                let object = AidlObjectId(2201);
+                let object_generation = AidlObjectGeneration(10);
+                runtime
+                    .object_table_mut()
+                    .insert(RuntimeObjectEntry {
+                        last_reference_ended: false,
+                        object_kind: AidlObjectKind::Filter,
+                        object_id: object,
+                        generation: object_generation,
+                        ledger_id: LedgerId(i64::from(filter)),
+                        ledger_generation: LedgerGeneration(1),
+                        owner: RuntimeOwnerRelation::Demux {
+                            demux: AidlObjectId(2200),
+                            generation: AidlObjectGeneration(9),
+                        },
+                        lifecycle: RuntimeObjectLifecycle::Live,
+                    })
+                    .unwrap();
+                let packet = super::super::packet_with_payload(
+                    0x100,
+                    true,
+                    &super::super::callback_test_audio_pes(),
+                );
+                let (_, snapshots) =
+                    super::super::push_and_project(&mut runtime, demux_id.0, &packet);
+                let mut media = snapshots
+                    .into_iter()
+                    .filter(|snapshot| {
+                        matches!(snapshot.event(), crate::FilterEventDelivery::Media(_))
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(media.len(), 4);
+                if missing {
+                    let crate::FilterEventDelivery::Media(event) = media[2].event() else {
+                        panic!("実AV配送票であること");
+                    };
+                    runtime
+                        .release_filter_av_handle_for_any_lifecycle(
+                            object,
+                            object_generation,
+                            AvHandleReleaseDescriptor::Empty,
+                            event.data_id.0,
+                        )
+                        .unwrap();
+                }
+                for snapshot in media.drain(..) {
+                    assert!(runtime.defer_filter_callback_snapshot(snapshot).unwrap());
+                }
+                let primary = HalError::cleanup_failed("test frontend", "backend worker failure");
+                let acceptance = FrontendWorkerTerminationUseCase::accept_worker_terminal(
+                    &mut runtime,
+                    FrontendWorkerTerminalEvent::new(
+                        FrontendRuntimeId(1_000_000),
+                        generation,
+                        kind,
+                        crate::WorkerTerminalResult::RuntimeFailure(primary),
+                        true,
+                    ),
+                )
+                .unwrap();
+                assert_eq!(acceptance, FrontendWorkerTerminalEventAcceptance::Accepted);
+                let snapshot = runtime.registry.demux_runtime(demux_id).unwrap();
+                assert_eq!(snapshot.state(), DemuxRuntimeState::Quarantined);
+                assert_eq!(
+                    snapshot
+                        .av_flow_diagnostic_snapshot(filter)
+                        .unwrap()
+                        .active_event_local,
+                    0
+                );
+                let diagnostics = runtime.demux_transaction_diagnostics();
+                if missing {
+                    let [DemuxTransactionDiagnosticRecord::Quarantine {
+                        frontend_id,
+                        demux_id: found,
+                        operation_generation,
+                        runtime_error,
+                        ..
+                    }] = diagnostics.records()
+                    else {
+                        panic!("実隔離失敗を既存診断に一度だけ記録すること");
+                    };
+                    assert_eq!(
+                        (*frontend_id, *found, *operation_generation),
+                        (1_000_000, demux_id.0, generation)
+                    );
+                    assert_eq!(
+                        runtime_error,
+                        &DemuxRuntimeError::av_backing_failure(filter)
+                    );
+                } else {
+                    assert!(diagnostics.records().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn quarantined_demux_unbind_preserves_failure_context_and_public_error() {
         let (mut runtime, demux_id) = runtime_with_bound_frontend();
         let frontend_generation = runtime
@@ -1218,21 +1385,25 @@ mod demux_frontend_source_diagnostic_tests {
             .registry
             .demux_runtime_mut(demux_id)
             .unwrap()
-            .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new());
+            .quarantine_runtime_from_typed_request(DemuxRuntimeQuarantineRequest::new())
+            .unwrap();
         let error = runtime
             .registry
             .demux_runtime_mut(demux_id)
             .unwrap()
-            .prepare_stream_boundary_from_typed_request(DemuxStreamBoundaryRequest::new(
+            .apply_stream_boundary_from_typed_request(DemuxStreamBoundaryRequest::new(
                 PipelineBoundaryReason::FrontendClose,
             ))
             .expect_err("quarantined demux cannot prepare boundary");
+        let maleicacid_tuner_hal2_demux::StreamBoundaryError::Prepare(error) = error else {
+            panic!("quarantined demux must fail during prepare");
+        };
         let diag = DemuxFrontendSourceFailureDiagnostic::capture(
             &runtime,
             demux_id,
             FrontendRuntimeId(1_000_000),
             "prepare",
-            error,
+            &error,
         );
         assert_eq!(diag.phase, "prepare");
         assert_eq!(diag.frontend_id, 1_000_000);
@@ -1274,7 +1445,7 @@ mod demux_frontend_source_diagnostic_tests {
             Err(HalError::InvalidState { .. })
         ));
         assert_eq!(
-            super::super::demux_runtime_error_to_hal(error),
+            super::super::demux_runtime_error_to_hal(&error),
             HalError::invalid_state(
                 HalInvalidStateKind::InvalidLifecycle,
                 "demux runtimeのライフサイクルが不正です"
@@ -1290,7 +1461,7 @@ mod demux_frontend_source_diagnostic_tests {
             DemuxRuntimeId(77),
             FrontendRuntimeId(88),
             "prepare",
-            DemuxRuntimeError::invalid_state(77),
+            &DemuxRuntimeError::invalid_state(77),
         );
         assert_eq!(diagnostic.frontend_state, None);
         assert_eq!(diagnostic.frontend_generation, None);

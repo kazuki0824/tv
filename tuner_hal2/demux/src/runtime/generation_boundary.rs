@@ -1,6 +1,5 @@
-use super::filter_producer_drain_gate::FilterDrainTxn;
-use super::pcr_clock_anchor::PreparedPcrInvalidation;
-use crate::packet_pipeline::{PacketPipeline, PipelineBoundaryReason, PipelineResetReport};
+use super::demux::DemuxRuntimeError;
+use crate::packet_pipeline::{PipelineBoundaryReason, PipelineResetReport};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct DemuxStreamGeneration(pub u64);
@@ -10,6 +9,20 @@ pub struct StreamBoundaryReport {
     pub reason: PipelineBoundaryReason,
     pub reset: PipelineResetReport,
     pub next_generation: DemuxStreamGeneration,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum StreamBoundaryError {
+    Prepare(DemuxRuntimeError),
+    Commit(DemuxRuntimeError),
+}
+
+impl StreamBoundaryError {
+    pub fn error(self) -> DemuxRuntimeError {
+        match self {
+            Self::Prepare(error) | Self::Commit(error) => error,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -22,19 +35,6 @@ pub(crate) struct StreamBoundaryTxn {
 pub(super) struct PreparedFilterSourceBoundary {
     filter_id: i32,
     expected_generation: u64,
-}
-
-#[must_use = "a prepared stream boundary must be committed or explicitly abandoned"]
-#[derive(Debug)]
-pub struct PreparedStreamBoundary {
-    pub(super) reason: PipelineBoundaryReason,
-    pub(super) expected_generation: u64,
-    pub(super) next_generation: DemuxStreamGeneration,
-    pub(super) reset: PipelineResetReport,
-    pub(super) prepared_pipeline: PacketPipeline,
-    pub(super) filter_queue_ids: Vec<i32>,
-    pub(super) filter_drains: Vec<(i32, FilterDrainTxn)>,
-    pub(super) pcr_invalidation: PreparedPcrInvalidation,
 }
 
 impl StreamBoundaryTxn {
@@ -79,10 +79,6 @@ impl StreamBoundaryTxn {
         }
         self.generation = next_generation.0;
         true
-    }
-
-    pub(crate) fn restore(&mut self, generation: u64) {
-        self.generation = generation;
     }
 }
 

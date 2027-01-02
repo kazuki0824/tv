@@ -59,12 +59,8 @@ impl PlaybackConsumeTxnError {
         }
     }
 
-    pub(crate) fn primary(&self) -> DemuxRuntimeError {
-        *self.primary
-    }
-
-    pub(crate) fn cleanup(&self) -> Option<DemuxRuntimeError> {
-        self.cleanup.as_deref().copied()
+    pub(crate) fn into_parts(self) -> (DemuxRuntimeError, Option<DemuxRuntimeError>) {
+        (*self.primary, self.cleanup.map(|error| *error))
     }
 }
 
@@ -250,7 +246,14 @@ mod tests {
             ))
             .unwrap();
         demux
-            .configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(7))
+            .configure_dvr_runtime_with_typed_request(DvrRuntimeConfigureRequest::new(
+                7,
+                0,
+                0,
+                0,
+                maleicacid_tuner_hal2_demux::DvrDataFormat::Ts,
+                188,
+            ))
             .1
             .unwrap();
         demux
@@ -579,9 +582,10 @@ mod tests {
             let output = ValidatedTsPacket::validate(&decision.packet).unwrap();
             let report = txn.consume(&mut demux, pending, Some(&output)).unwrap();
             assert_eq!(report.completed_packets, 1);
-            assert_eq!(report.packet_reports[0].accepted_packets, 1);
+            assert_eq!(*report.packet_reports[0].observations().accepted_packets, 1);
             assert_eq!(
                 report.packet_reports[0]
+                    .observations()
                     .assembly_suppression_reasons
                     .is_empty(),
                 has_key

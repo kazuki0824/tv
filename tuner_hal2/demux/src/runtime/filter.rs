@@ -17,6 +17,13 @@ use crate::ts_core::PesPacket;
 use crate::TsInputOrigin;
 use std::time::{Duration, Instant};
 
+use super::source_boundary::{PreparedSourceRelationMutation, SourceBoundaryTxn};
+
+#[cfg(test)]
+std::thread_local! {
+    static PIPELINE_VIEW_CALLS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilterStatusEvent {
     DataReady,
@@ -56,21 +63,6 @@ pub enum FilterSource {
         source_filter_id: i32,
         source_filter_generation: u64,
     },
-}
-
-impl FilterSource {
-    pub const fn source_filter_origin(self) -> Option<TsInputOrigin> {
-        match self {
-            Self::DemuxInput => None,
-            Self::SourceFilter {
-                source_filter_id,
-                source_filter_generation,
-            } => Some(TsInputOrigin::SourceFilter {
-                source_filter_id,
-                source_filter_generation,
-            }),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -147,6 +139,26 @@ fn all_sections_delivered(delivered: &[u64; 4], last_section_number: u8) -> bool
     (0..=last_section_number).all(|section_number| section_was_delivered(delivered, section_number))
 }
 
+#[must_use]
+pub(super) struct PreparedReconfigureStartId {
+    start_id: i32,
+    next_start_id: i32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PendingStartId {
+    Prepared(i32),
+    Armed(i32),
+}
+
+impl PendingStartId {
+    const fn value(self) -> i32 {
+        match self {
+            Self::Prepared(id) | Self::Armed(id) => id,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilterRuntimeSnapshot {
     pub state: FilterRuntimeState,
@@ -175,7 +187,7 @@ pub struct FilterRuntimeSnapshot {
     pub last_watermark_status: Option<FilterStatusEvent>,
     pub has_started_once: bool,
     pub next_start_id: i32,
-    pub pending_start_id: Option<i32>,
+    pending_start_id: Option<PendingStartId>,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -193,8 +205,7 @@ pub struct FilterRuntime {
     tpid: Option<i32>,
     pes_stream_id: Option<i32>,
     raw: bool,
-    source: FilterSource,
-    source_relation_generation: u64,
+    source_relation: SourceBoundaryTxn,
     queue_present: bool,
     av_backing_present: bool,
     av_stream_type_hint: Option<AvStreamTypeConfig>,
@@ -207,7 +218,7 @@ pub struct FilterRuntime {
     last_watermark_status: Option<FilterStatusEvent>,
     has_started_once: bool,
     next_start_id: i32,
-    pending_start_id: Option<i32>,
+    pending_start_id: Option<PendingStartId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -257,8 +268,7 @@ impl FilterRuntime {
             tpid: None,
             pes_stream_id: None,
             raw: false,
-            source: FilterSource::DemuxInput,
-            source_relation_generation: 1,
+            source_relation: SourceBoundaryTxn::new(),
             queue_present: false,
             av_backing_present: false,
             av_stream_type_hint: None,
@@ -290,8 +300,7 @@ impl FilterRuntime {
             tpid: None,
             pes_stream_id: None,
             raw: false,
-            source: FilterSource::DemuxInput,
-            source_relation_generation: 1,
+            source_relation: SourceBoundaryTxn::new(),
             queue_present: false,
             av_backing_present: false,
             av_stream_type_hint: None,
@@ -338,6 +347,9 @@ impl FilterRuntime {
     pub fn buffer_size(&self) -> i32 {
         self.buffer_size
     }
+    pub(super) fn open_type(&self) -> FilterOpenType {
+        self.open_type
+    }
     pub fn queue_present(&self) -> bool {
         self.queue_present
     }
@@ -362,6 +374,26 @@ impl FilterRuntime {
     pub fn av_backing_present(&self) -> bool {
         self.av_backing_present
     }
+    pub(super) fn has_immediate_payload_notifications(&self) -> bool {
+        self.open_kind == PipelineOpenKind::Raw
+            || (self.raw
+                && matches!(
+                    self.open_kind,
+                    PipelineOpenKind::Section | PipelineOpenKind::Pes
+                ))
+    }
+
+    pub(super) fn next_delivery_deadline(&self) -> Option<Instant> {
+        // Rawの即時通知や保留のないFilterでは配送待機期限を作らない。
+        if !self.state.is_started()
+            || self.has_immediate_payload_notifications()
+            || self.queued_bytes == 0
+        {
+            return None;
+        }
+        self.delivery_not_before
+    }
+
     pub(crate) fn delivery_readiness(&self) -> FilterDelayReadiness {
         self.delay_hints.delivery_readiness(
             self.delivery_not_before
@@ -395,8 +427,8 @@ impl FilterRuntime {
             tpid: self.tpid,
             pes_stream_id: self.pes_stream_id,
             raw: self.raw,
-            source: self.source,
-            source_relation_generation: self.source_relation_generation,
+            source: self.source_relation.source(),
+            source_relation_generation: self.source_relation.generation(),
             queue_present: self.queue_present,
             av_backing_present: self.av_backing_present,
             av_stream_type_hint: self.av_stream_type_hint,
@@ -427,8 +459,8 @@ impl FilterRuntime {
         self.tpid = snapshot.tpid;
         self.pes_stream_id = snapshot.pes_stream_id;
         self.raw = snapshot.raw;
-        self.source = snapshot.source;
-        self.source_relation_generation = snapshot.source_relation_generation;
+        self.source_relation
+            .restore_for_test(snapshot.source, snapshot.source_relation_generation);
         self.queue_present = snapshot.queue_present;
         self.av_backing_present = snapshot.av_backing_present;
         self.av_stream_type_hint = snapshot.av_stream_type_hint;
@@ -607,6 +639,29 @@ impl FilterRuntime {
         self.section_delivery_state = SectionDeliveryState::default();
     }
 
+    pub(crate) fn reset_section_delivery_state_for_origin(&mut self, origin: TsInputOrigin) {
+        // origin単位の失効は未完のtargetだけを対象とし、満了したone-shot配送を再開しない。
+        if !self.section_delivery_state.completed
+            && self
+                .section_delivery_state
+                .target
+                .is_some_and(|target| target.origin == origin)
+        {
+            self.reset_section_delivery_state();
+        }
+    }
+
+    pub(crate) fn reset_section_delivery_state_on_input_switch(&mut self, origin: TsInputOrigin) {
+        if !self.section_delivery_state.completed
+            && self
+                .section_delivery_state
+                .target
+                .is_some_and(|target| target.origin != origin)
+        {
+            self.reset_section_delivery_state();
+        }
+    }
+
     pub(crate) fn accepts_pes_stream_id(&self, stream_id: u8) -> bool {
         match self.pes_stream_id {
             None | Some(crate::config::PES_STREAM_ID_WILDCARD) => true,
@@ -748,56 +803,20 @@ impl FilterRuntime {
         Some(status)
     }
 
-    #[cfg(test)]
     pub(crate) const fn source_relation_generation(&self) -> u64 {
-        self.source_relation_generation
+        self.source_relation.generation()
     }
 
-    #[cfg(test)]
-    fn prepare_next_source_relation_generation(&self) -> Option<u64> {
-        self.source_relation_generation
-            .checked_add(1)
-            .filter(|generation| *generation != 0)
-    }
-
-    pub(crate) fn disconnect_source(
+    // 接続確定時だけ、FilterRuntime自身のAV時刻関連付けも破棄する。
+    pub(super) fn commit_source_boundary(
         &mut self,
-        expected_generation: u64,
-        next_generation: u64,
+        prepared: PreparedSourceRelationMutation,
+        next_source: FilterSource,
     ) -> bool {
-        if self.source_relation_generation != expected_generation
-            || expected_generation.checked_add(1) != Some(next_generation)
-            || next_generation == 0
-        {
+        if !self.source_relation.commit(prepared, next_source) {
             return false;
         }
-        self.source = FilterSource::DemuxInput;
-        self.source_relation_generation = next_generation;
-        self.audio_timestamp_association.reset();
-        self.video_timestamp_association.reset();
-        true
-    }
-
-    pub(crate) fn set_source_filter(
-        &mut self,
-        expected_generation: u64,
-        next_generation: u64,
-        source_filter_id: i32,
-        source_filter_generation: u64,
-    ) -> bool {
-        if self.source_relation_generation != expected_generation
-            || expected_generation.checked_add(1) != Some(next_generation)
-            || next_generation == 0
-        {
-            return false;
-        }
-        self.source = FilterSource::SourceFilter {
-            source_filter_id,
-            source_filter_generation,
-        };
-        self.source_relation_generation = next_generation;
-        self.audio_timestamp_association.reset();
-        self.video_timestamp_association.reset();
+        self.reset_av_timestamp_association();
         true
     }
 
@@ -807,28 +826,42 @@ impl FilterRuntime {
         source_filter_id: i32,
         source_filter_generation: u64,
     ) -> bool {
-        let Some(next_generation) = self.prepare_next_source_relation_generation() else {
+        if !self
+            .source_relation
+            .set_source_filter_for_test(source_filter_id, source_filter_generation)
+        {
             return false;
-        };
-        self.set_source_filter(
-            self.source_relation_generation,
-            next_generation,
-            source_filter_id,
-            source_filter_generation,
-        )
+        }
+        self.reset_av_timestamp_association();
+        true
     }
 
     #[cfg(test)]
     pub(super) fn set_source_relation_generation_for_test(&mut self, generation: u64) {
-        self.source_relation_generation = generation;
+        self.source_relation.set_generation_for_test(generation);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_pipeline_view_calls_for_test() -> usize {
+        PIPELINE_VIEW_CALLS_FOR_TEST.with(|count| count.replace(0))
+    }
+
+    pub(super) fn source(&self) -> FilterSource {
+        self.source_relation.source()
+    }
+
+    pub(super) fn tpid(&self) -> Option<i32> {
+        self.tpid
     }
 
     pub fn pipeline_view(&self) -> PipelineFilterView {
+        #[cfg(test)]
+        PIPELINE_VIEW_CALLS_FOR_TEST.with(|count| count.set(count.get() + 1));
         PipelineFilterView {
             filter_id: self.filter_id,
             tpid: self.tpid,
             started: self.state.is_started(),
-            source_filter: match self.source {
+            source_filter: match self.source_relation.source() {
                 FilterSource::DemuxInput => None,
                 FilterSource::SourceFilter {
                     source_filter_id,
@@ -844,6 +877,9 @@ impl FilterRuntime {
 
     pub fn mark_started(&mut self) {
         self.has_started_once = true;
+        if let Some(PendingStartId::Prepared(id)) = self.pending_start_id {
+            self.pending_start_id = Some(PendingStartId::Armed(id));
+        }
         self.state = FilterRuntimeState::Started;
         self.rearm_delivery_deadline_if_needed();
     }
@@ -854,7 +890,7 @@ impl FilterRuntime {
     pub fn mark_failed(&mut self) {
         self.audio_timestamp_association.reset();
         self.video_timestamp_association.reset();
-        self.clear_pending_start_id();
+        // 確定済み通知は失敗後も配送可能な場合があり、その通知に先行するIDを保持する。
         self.state = FilterRuntimeState::Failed;
         self.delivery_not_before = None;
     }
@@ -863,34 +899,65 @@ impl FilterRuntime {
         self.callback_unhealthy = true;
     }
 
-    pub(crate) fn schedule_start_id_after_reconfigure(&mut self) -> Result<(), ()> {
+    pub(super) fn prepare_start_id_after_reconfigure(
+        &self,
+    ) -> Result<Option<PreparedReconfigureStartId>, ()> {
         if !self.has_started_once {
-            return Ok(());
+            return Ok(None);
         }
-        let start_id = self.next_start_id;
-        let next_start_id = start_id.checked_add(1).ok_or(())?;
-        if start_id == 0 {
-            return Err(());
-        }
-        self.pending_start_id = Some(start_id);
-        self.next_start_id = next_start_id;
-        Ok(())
+        let next_start_id = self.next_start_id.checked_add(1).ok_or(())?;
+        Ok(Some(PreparedReconfigureStartId {
+            start_id: self.next_start_id,
+            next_start_id,
+        }))
     }
 
+    pub(super) fn configuration_matches(
+        &self,
+        config: &FilterPipelineConfig,
+        pes_stream_id: Option<i32>,
+        section_config: Option<&SectionRuntimeConfig>,
+    ) -> bool {
+        self.pipeline_config.as_ref() == Some(config)
+            && self.pes_stream_id == pes_stream_id
+            && self.section_config.as_ref() == section_config
+    }
+
+    pub(super) fn commit_start_id_after_reconfigure(
+        &mut self,
+        prepared: PreparedReconfigureStartId,
+    ) {
+        self.pending_start_id = Some(PendingStartId::Prepared(prepared.start_id));
+        self.next_start_id = prepared.next_start_id;
+    }
+
+    // 未通知の再設定はデータ/入力境界やproducer失敗で消費しない。配送確定または次の再設定で更新する。
     pub(crate) const fn pending_start_id(&self) -> Option<i32> {
-        self.pending_start_id
+        match self.pending_start_id {
+            Some(id) => Some(id.value()),
+            None => None,
+        }
     }
 
-    pub(crate) fn commit_pending_start_id(&mut self, expected_start_id: i32) -> bool {
-        if self.pending_start_id != Some(expected_start_id) {
+    // configureの予約だけでは送らない。対応するstartが成功したIDはstop後も失効しない。
+    pub(crate) const fn callback_start_id(&self) -> Option<i32> {
+        match self.pending_start_id {
+            Some(PendingStartId::Armed(id)) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn has_queued_payload(&self) -> bool {
+        self.queued_bytes != 0
+    }
+
+    // 呼出元で配送開始を確認済み。
+    pub(super) fn commit_delivered_start_id(&mut self, expected_start_id: i32) -> bool {
+        if self.pending_start_id() != Some(expected_start_id) {
             return false;
         }
         self.pending_start_id = None;
         true
-    }
-
-    pub(crate) fn clear_pending_start_id(&mut self) {
-        self.pending_start_id = None;
     }
 
     fn rearm_delivery_deadline_if_needed(&mut self) {

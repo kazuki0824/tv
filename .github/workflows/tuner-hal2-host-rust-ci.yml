@@ -7,7 +7,7 @@ on:
       - "tuner_hal2/**/Cargo.toml"
       - "tuner_hal2/host_ci/Cargo.lock"
       - "tuner_hal2/host_ci/rust-toolchain.toml"
-      - "tuner_hal2/host_ci/service_runtime/tests/*.stderr"
+      - "tuner_hal2/host_ci/*/tests/*.stderr"
       - "tuner_hal2/DESIGN_JA.md"
       - ".github/workflows/tuner-hal2-host-rust-ci.yml"
   push:
@@ -17,7 +17,7 @@ on:
       - "tuner_hal2/**/Cargo.toml"
       - "tuner_hal2/host_ci/Cargo.lock"
       - "tuner_hal2/host_ci/rust-toolchain.toml"
-      - "tuner_hal2/host_ci/service_runtime/tests/*.stderr"
+      - "tuner_hal2/host_ci/*/tests/*.stderr"
       - "tuner_hal2/DESIGN_JA.md"
       - ".github/workflows/tuner-hal2-host-rust-ci.yml"
 
@@ -135,15 +135,27 @@ jobs:
       - name: Packageの文書試験を実行
         run: cargo test -p "${{ matrix.package }}" --doc --locked
       - name: 発行元以外からの構築・操作を拒否する診断を照合
-        if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci'
+        if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci' || matrix.package == 'maleicacid-tuner-hal2-demux-host-ci'
         shell: bash
         run: |
-          # メソッドの非公開エラーがフィールドの診断を抑制するため、2群に分ける。
-          for target in issuer_build issuer_access; do
+          # 非公開メソッド・型の診断がフィールド検査を抑制するため別群に分ける。
+          crate="${{ matrix.package }}"
+          crate="${crate#maleicacid-tuner-hal2-}"
+          crate="${crate%-host-ci}"
+          crate="${crate//-/_}"
+          targets=(issuer_build issuer_access)
+          if [[ "$crate" == demux ]]; then
+            targets+=(issuer_relation)
+          fi
+          for target in "${targets[@]}"; do
             output="$RUNNER_TEMP/$target.json"
             status=0
+            probe=issuer_probe
+            if [[ "$crate" == demux ]]; then
+              probe="issuer_probe=\"$target\""
+            fi
             cargo rustc --locked --profile check -p "${{ matrix.package }}" --test "$target" \
-              --message-format=json -- --cfg issuer_probe > "$output" || status=$?
+              --message-format=json -- --cfg "$probe" > "$output" || status=$?
             test "$status" -eq 101
             # 同名の生成関数と引数の不一致は呼び出し箇所も照合する。重複は残す。
             jq -r '
@@ -154,9 +166,9 @@ jobs:
                   then .spans[] | select(.is_primary) | .text[].text | sub("^ +"; "")
                   else empty end)]
               | @tsv
-            ' "$output" | LC_ALL=C sort | diff -u "service_runtime/tests/$target.stderr" -
+            ' "$output" | LC_ALL=C sort | diff -u "$crate/tests/$target.stderr" -
           done
-      - name: LNB物理操作境界を静的検査
+      - name: LNB物理操作境界を検査
         if: matrix.package == 'maleicacid-tuner-hal2-service-runtime-host-ci'
         run: |
           python3 - <<'PYCODE'

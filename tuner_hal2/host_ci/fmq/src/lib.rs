@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::os::fd::IntoRawFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 type QueueBytes = Arc<Mutex<VecDeque<u8>>>;
@@ -54,6 +54,8 @@ pub struct FmqQueue {
     capacity: usize,
     bytes: QueueBytes,
     wake_failures_remaining: AtomicUsize,
+    writes_until_failure: AtomicUsize,
+    fail_next_clear: AtomicBool,
 }
 
 impl FmqQueue {
@@ -70,6 +72,8 @@ impl FmqQueue {
             capacity: num_bytes,
             bytes,
             wake_failures_remaining: AtomicUsize::new(0),
+            writes_until_failure: AtomicUsize::new(0),
+            fail_next_clear: AtomicBool::new(false),
         })
     }
 
@@ -86,6 +90,14 @@ impl FmqQueue {
     }
 
     pub fn write_checked(&self, data: &[u8]) -> Result<usize, FmqQueueError> {
+        if self.writes_until_failure.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |remaining| (remaining > 0).then(|| remaining - 1),
+        ) == Ok(1)
+        {
+            return Err(FmqQueueError::NativeWriteFailed);
+        }
         let mut bytes = self
             .bytes
             .lock()
@@ -98,6 +110,9 @@ impl FmqQueue {
     }
 
     pub fn clear(&self) -> Result<(), FmqQueueError> {
+        if self.fail_next_clear.swap(false, Ordering::AcqRel) {
+            return Err(FmqQueueError::NativeClearReadFailed);
+        }
         self.bytes
             .lock()
             .map_err(|_| FmqQueueError::NativeClearReadFailed)?
@@ -109,9 +124,28 @@ impl FmqQueue {
         self.available_to_read_result()
     }
 
+    // host試験用。次のclearだけを失敗させ、既存dataとread positionは維持する。
+    pub fn host_ci_fail_next_clear(&self) {
+        self.fail_next_clear.store(true, Ordering::Release);
+    }
+
+    // host試験用。指定回目の実書込みだけを失敗させ、容量照会・既存dataは維持する。
+    pub fn host_ci_fail_write_on_attempt(&self, attempt: usize) {
+        self.writes_until_failure.store(attempt, Ordering::Release);
+    }
+
     // host試験用。対象queueだけのEventFlag wake失敗を注入し、payloadは維持する。
     pub fn host_ci_fail_next_wakes(&self, count: usize) {
         self.wake_failures_remaining.store(count, Ordering::Release);
+    }
+
+    // 対象queueの実clear処理でロック汚染を返すためのホスト試験専用入口。
+    pub fn host_ci_poison_bytes_for_test(&self) {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self.bytes.lock().unwrap();
+            panic!("ホストFMQを汚染");
+        }))
+        .is_err());
     }
 
     pub fn wake(&self, _event_mask: u32) -> Result<(), FmqQueueError> {
@@ -126,15 +160,6 @@ impl FmqQueue {
         } else {
             Ok(())
         }
-    }
-
-    // host試験用。実キューの読み取り失敗を対象queueだけに注入する。
-    pub fn host_ci_poison_queue_bytes(&self) {
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = self.bytes.lock().unwrap();
-            panic!("FMQのバイト列ロックを汚染");
-        }))
-        .is_err());
     }
 
     pub fn available_to_read_result(&self) -> Result<usize, FmqQueueError> {

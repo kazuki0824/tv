@@ -11,8 +11,9 @@ path = "../../service_runtime/src/lib.rs"
 # ホスト専用機器試験の機能は利用側とdevice依存で同時に有効化する。
 # --no-default-featuresでは依存先の機器試験機能も無効化して通常のRust試験構成に合わせる。
 [features]
-default = ["test-px4-session", "test-reaper-state-lock"]
+default = ["test-px4-session", "test-playback-fmq", "test-reaper-state-lock"]
 test-px4-session = ["maleicacid_tuner_hal2_device/test-px4-session"]
+test-playback-fmq = ["maleicacid_tuner_hal2_demux/test-playback-fmq"]
 aidl-service-test-support = []
 test-reaper-state-lock = ["maleicacid_tuner_hal2_control_core/test-reaper-state-lock"]
 

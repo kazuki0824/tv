@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
+use super::demux::RecordDvrFilterRelationTxn;
 use super::watermark_classifier::{
     WatermarkClassifier, WatermarkDecision, WatermarkPolicy, WatermarkQueueSnapshot,
 };
@@ -63,6 +64,17 @@ pub enum DvrStatusEvent {
     PlaybackSpaceAlmostEmpty,
     PlaybackSpaceAlmostFull,
     PlaybackSpaceFull,
+}
+
+impl DvrStatusEvent {
+    fn status_bit(self) -> i32 {
+        match self {
+            Self::RecordDataReady | Self::PlaybackSpaceEmpty => DVR_STATUS_BIT_0,
+            Self::RecordLowWater | Self::PlaybackSpaceAlmostEmpty => DVR_STATUS_BIT_1,
+            Self::RecordHighWater | Self::PlaybackSpaceAlmostFull => DVR_STATUS_BIT_2,
+            Self::RecordOverflow | Self::PlaybackSpaceFull => DVR_STATUS_BIT_3,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -210,9 +222,7 @@ pub struct DvrRuntime {
     playback_processing_buffer: Vec<u8>,
     playback_stats: PlaybackStats,
     playback_flush_diagnostic: PlaybackFlushDiagnostic,
-    attached_record_filters: BTreeSet<i32>,
-    record_filter_relation_generation: u64,
-    record_filter_relation_state: RecordDvrFilterRelationState,
+    record_filter_relation: RecordDvrFilterRelationTxn,
     pending_overflow: Cell<bool>,
     pending_data_ready: Cell<bool>,
     last_watermark_status: Cell<Option<DvrStatusEvent>>,
@@ -253,9 +263,7 @@ impl DvrRuntime {
             playback_processing_buffer: Vec::new(),
             playback_stats: PlaybackStats::default(),
             playback_flush_diagnostic: PlaybackFlushDiagnostic::default(),
-            attached_record_filters: BTreeSet::new(),
-            record_filter_relation_generation: 0,
-            record_filter_relation_state: RecordDvrFilterRelationState::Healthy,
+            record_filter_relation: RecordDvrFilterRelationTxn::new(),
             pending_overflow: Cell::new(false),
             pending_data_ready: Cell::new(false),
             last_watermark_status: Cell::new(None),
@@ -295,13 +303,13 @@ impl DvrRuntime {
         ) && self.queue_present
     }
     pub fn attached_record_filters(&self) -> &BTreeSet<i32> {
-        &self.attached_record_filters
+        self.record_filter_relation.filters()
     }
     pub const fn record_filter_relation_generation(&self) -> u64 {
-        self.record_filter_relation_generation
+        self.record_filter_relation.generation()
     }
     pub const fn record_filter_relation_state(&self) -> RecordDvrFilterRelationState {
-        self.record_filter_relation_state
+        self.record_filter_relation.state()
     }
     pub fn snapshot(&self) -> DvrRuntimeSnapshot {
         DvrRuntimeSnapshot {
@@ -320,9 +328,9 @@ impl DvrRuntime {
             playback_processing_buffer: self.playback_processing_buffer.clone(),
             playback_stats: self.playback_stats,
             playback_flush_diagnostic: self.playback_flush_diagnostic,
-            attached_record_filters: self.attached_record_filters.clone(),
-            record_filter_relation_generation: self.record_filter_relation_generation,
-            record_filter_relation_state: self.record_filter_relation_state,
+            attached_record_filters: self.attached_record_filters().clone(),
+            record_filter_relation_generation: self.record_filter_relation_generation(),
+            record_filter_relation_state: self.record_filter_relation_state(),
             pending_overflow: self.pending_overflow.get(),
             pending_data_ready: self.pending_data_ready.get(),
             last_watermark_status: self.last_watermark_status.get(),
@@ -335,6 +343,7 @@ impl DvrRuntime {
         }
     }
 
+    #[cfg(test)]
     pub fn restore(&mut self, snapshot: DvrRuntimeSnapshot) {
         self.kind = snapshot.kind;
         self.state = snapshot.state;
@@ -351,9 +360,11 @@ impl DvrRuntime {
         }
         self.playback_stats = snapshot.playback_stats;
         self.playback_flush_diagnostic = snapshot.playback_flush_diagnostic;
-        self.attached_record_filters = snapshot.attached_record_filters;
-        self.record_filter_relation_generation = snapshot.record_filter_relation_generation;
-        self.record_filter_relation_state = snapshot.record_filter_relation_state;
+        self.record_filter_relation.restore(
+            snapshot.attached_record_filters,
+            snapshot.record_filter_relation_generation,
+            snapshot.record_filter_relation_state,
+        );
         self.pending_overflow.set(snapshot.pending_overflow);
         self.pending_data_ready.set(snapshot.pending_data_ready);
         self.last_watermark_status
@@ -435,16 +446,8 @@ impl DvrRuntime {
             self.playback_flush_diagnostic.total_dropped_bytes,
         );
     }
-    pub(crate) fn commit_record_filter_relation(
-        &mut self,
-        generation: u64,
-        attached_record_filters: BTreeSet<i32>,
-    ) {
-        self.attached_record_filters = attached_record_filters;
-        self.record_filter_relation_generation = generation;
-    }
-    pub(crate) fn quarantine_record_filter_relation(&mut self) {
-        self.record_filter_relation_state = RecordDvrFilterRelationState::Quarantined;
+    pub(super) fn record_filter_relation_mut(&mut self) -> &mut RecordDvrFilterRelationTxn {
+        &mut self.record_filter_relation
     }
     pub fn clear_pending_overflow(&mut self) {
         self.pending_overflow.set(false);
@@ -473,6 +476,7 @@ impl DvrRuntime {
     pub fn set_status_check_interval_ms(&mut self, interval_ms: u64) {
         self.status_check_interval_ms = interval_ms;
     }
+
     pub fn mark_callback_unhealthy(&mut self) {
         self.callback_unhealthy = true;
     }
@@ -481,7 +485,7 @@ impl DvrRuntime {
         (self.status_mask & bit) != 0
     }
 
-    pub fn status_event_for_snapshot(
+    pub(super) fn status_event_for_snapshot(
         &self,
         readable_bytes: usize,
         writable_bytes: usize,
@@ -522,18 +526,8 @@ impl DvrRuntime {
         if self.last_watermark_status.replace(Some(semantic_status)) == Some(semantic_status) {
             return None;
         }
-        let enabled_bit = match semantic_status {
-            DvrStatusEvent::RecordLowWater | DvrStatusEvent::PlaybackSpaceAlmostEmpty => {
-                DVR_STATUS_BIT_1
-            }
-            DvrStatusEvent::RecordHighWater | DvrStatusEvent::PlaybackSpaceAlmostFull => {
-                DVR_STATUS_BIT_2
-            }
-            DvrStatusEvent::PlaybackSpaceFull => DVR_STATUS_BIT_3,
-            DvrStatusEvent::PlaybackSpaceEmpty => DVR_STATUS_BIT_0,
-            DvrStatusEvent::RecordDataReady | DvrStatusEvent::RecordOverflow => return None,
-        };
-        self.status_enabled(enabled_bit).then_some(semantic_status)
+        self.status_enabled(semantic_status.status_bit())
+            .then_some(semantic_status)
     }
 
     pub fn mark_started(&mut self) {

@@ -1,0 +1,13 @@
+E0451	field `expected_generation` of struct `demux::PreparedStreamBoundary` is private
+E0451	field `expected_generation` of struct `source_boundary::PreparedSourceRelationMutation` is private
+E0451	field `filter_drains` of struct `demux::PreparedStreamBoundary` is private
+E0451	field `filter_queue_ids` of struct `demux::PreparedStreamBoundary` is private
+E0451	field `filters` of struct `demux::RecordDvrFilterRelationTxn` is private
+E0451	field `generation` of struct `demux::RecordDvrFilterRelationTxn` is private
+E0451	field `next_generation` of struct `demux::PreparedStreamBoundary` is private
+E0451	field `next_generation` of struct `source_boundary::PreparedSourceRelationMutation` is private
+E0451	field `pcr_invalidation` of struct `demux::PreparedStreamBoundary` is private
+E0451	field `prepared_pipeline` of struct `demux::PreparedStreamBoundary` is private
+E0451	field `reason` of struct `demux::PreparedStreamBoundary` is private
+E0451	field `reset` of struct `demux::PreparedStreamBoundary` is private
+E0451	field `state` of struct `demux::RecordDvrFilterRelationTxn` is private

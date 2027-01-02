@@ -1,3 +1,4 @@
+	type `FilterCallbackSnapshotDelivery` is private
 E0451	field `action` of struct `fixed_power_release_update::FixedPowerReleaseUpdate` is private
 E0451	field `artifact_cleanup_commands` of struct `object_close_txn::ObjectCloseCleanupAttempt` is private
 E0451	field `artifact_cleanup_commands` of struct `object_close_txn::ObjectDropLeakQuarantinePlan` is private
@@ -12,6 +13,8 @@ E0451	field `cascade_entries` of struct `object_close_txn::ObjectDropLeakQuarant
 E0451	field `cleanup_kind` of struct `object_close_txn::ObjectDomainCleanupCommand` is private
 E0451	field `cleanup_result` of struct `object_close_txn::CloseCleanupAttemptCompletion` is private
 E0451	field `completion` of struct `object_close_txn::ObjectCloseCleanupAttempt` is private
+E0451	field `delivery_generation` of struct `boot::FilterEventDeliverySnapshot` is private
+E0451	field `delivery` of struct `boot::FilterEventDeliverySnapshot` is private
 E0451	field `domain_cleanup_command` of struct `object_close_txn::ObjectCloseCleanupAttempt` is private
 E0451	field `domain_cleanup_command` of struct `object_close_txn::ObjectDropLeakQuarantinePlan` is private
 E0451	field `entries` of struct `object_close_txn::ObjectRuntimeCleanupCommand` is private
@@ -20,7 +23,11 @@ E0451	field `failure_diagnostic` of struct `ExecutedLnbLifecycleClose` is privat
 E0451	field `fence` of struct `object_close_txn::ObjectArtifactCleanupCommand` is private
 E0451	field `fence` of struct `object_close_txn::ObjectDomainCleanupCommand` is private
 E0451	field `fence` of struct `object_close_txn::ObjectRuntimeCleanupCommand` is private
+E0451	field `filter_id` of struct `boot::FilterCallbackDeliveryPermit` is private
+E0451	field `filter_id` of struct `boot::FilterEventDeliverySnapshot` is private
 E0451	field `frontend_id` of struct `frontend_ops::CommittedScanContinuation` is private
+E0451	field `gate` of struct `boot::FilterCallbackDeliveryPermit` is private
+E0451	field `generation` of struct `boot::FilterEventDeliverySnapshot` is private
 E0451	field `generation` of struct `fixed_power_release_update::FixedPowerReleaseUpdate` is private
 E0451	field `generation` of struct `frontend_ops::CommittedScanContinuation` is private
 E0451	field `generation` of struct `object_close_txn::CloseCleanupAuthority` is private
@@ -33,9 +40,14 @@ E0451	field `inherited_release` of struct `frontend_ops::CommittedScanContinuati
 E0451	field `key` of struct `object_close_txn::CloseCleanupAuthority` is private
 E0451	field `lease` of struct `fixed_power_release_update::FixedPowerReleaseUpdate` is private
 E0451	field `lease` of struct `frontend_ops::CommittedScanContinuation` is private
+E0451	field `object_generation` of struct `boot::FilterCallbackDeliveryPermit` is private
+E0451	field `object_id` of struct `boot::FilterCallbackDeliveryPermit` is private
+E0451	field `object_id` of struct `boot::FilterEventDeliverySnapshot` is private
 E0451	field `object_id` of struct `object_close_txn::CloseCleanupAuthority` is private
 E0451	field `object_id` of struct `object_close_txn::ObjectDropLeakQuarantinePlan` is private
 E0451	field `object_id` of struct `object_close_txn::QuarantineCleanupReport` is private
+E0451	field `origin` of struct `boot::FilterCallbackDeliveryPermit` is private
+E0451	field `origin` of struct `boot::FilterEventDeliverySnapshot` is private
 E0451	field `owner` of struct `object_close_txn::CloseCleanupAuthority` is private
 E0451	field `owner` of struct `object_close_txn::ObjectDropLeakQuarantinePlan` is private
 E0451	field `owner` of struct `object_close_txn::QuarantineCleanupReport` is private

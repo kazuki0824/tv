@@ -437,18 +437,6 @@ impl CallbackStore {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn retain_dvr_callback_for_test(
-        &mut self,
-        handle: AidlObjectHandle,
-        callback: &Strong<dyn IDvrCallback>,
-    ) {
-        self.callbacks.insert(
-            CallbackStoreKey::new(handle, AidlApi::DemuxOpenDvr),
-            StoredCallback::Dvr(callback.clone()),
-        );
-    }
-
     pub(crate) fn clear_owner_callbacks(&mut self, handle: AidlObjectHandle) -> usize {
         let before = self.callbacks.len() + self.prepared_callbacks.len();
         let keys: Vec<_> = self
