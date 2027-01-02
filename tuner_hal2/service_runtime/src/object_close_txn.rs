@@ -6097,9 +6097,18 @@ mod frontend_root_reopen_tests {
             );
             if case == 3 {
                 assert!(artifacts.notifier_worker.is_none());
-                assert!(artifacts.callback_calls.is_empty());
+                // 積み上げ側は公開child確定時にcallback登録も確定する。
+                assert_eq!(
+                    artifacts.callback_calls,
+                    vec![(
+                        ObjectArtifactCleanupKind::OwnerCallbackRegistration,
+                        dvr.object_id(),
+                        dvr.generation(),
+                    )]
+                );
                 assert!(report.first_error().is_none());
                 let mut service = runtime.lock().unwrap();
+                assert!(!entry_has_callback_registration(&service, &dvr));
                 finish_object_close_use_case(&mut service, completion).unwrap();
                 assert_eq!(
                     service
