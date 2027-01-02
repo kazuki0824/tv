@@ -378,11 +378,7 @@ fn start_join_observer(
 
 // 本体終了を契機として自動投入する。先頭票の待機中に後続票が終わっても
 // 期限直前の再照会までnative joinを遅らせない。
-fn start_join_observer_after_body_completion(join: &SharedWorkerJoin) {
-    start_join_observer_after_body_completion_with(join, start_join_observer);
-}
-
-fn start_join_observer_after_body_completion_with(
+fn start_join_observer_after_body_completion(
     join: &SharedWorkerJoin,
     start_observer: impl FnOnce(
         &SharedWorkerJoin,
@@ -439,6 +435,28 @@ impl<T, E> WorkerHandle<T, E> {
         T: Send + 'static,
         E: Send + 'static,
     {
+        Self::start_with_context_and_observer(
+            name,
+            run,
+            context,
+            body_completion_signal,
+            start_join_observer,
+        )
+    }
+
+    fn start_with_context_and_observer(
+        name: String,
+        run: impl FnOnce(WorkerContext) -> Result<T, E> + Send + 'static,
+        context: WorkerContext,
+        body_completion_signal: impl FnOnce() + Send + 'static,
+        start_observer: impl FnOnce(&SharedWorkerJoin, &mut WorkerJoin) -> Result<(), WorkerRuntimeOwnerFailure>
+            + Send
+            + 'static,
+    ) -> std::io::Result<Self>
+    where
+        T: Send + 'static,
+        E: Send + 'static,
+    {
         let thread_context = context.clone();
         let result = std::sync::Arc::new(std::sync::Mutex::new(None));
         let owner_failure = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -490,7 +508,7 @@ impl<T, E> WorkerHandle<T, E> {
                     wake.notify_all();
                 }
             }
-            start_join_observer_after_body_completion(&join_for_thread);
+            start_join_observer_after_body_completion(&join_for_thread, start_observer);
             body_completion_signal();
         })?;
         {
@@ -3341,26 +3359,11 @@ mod tests {
     #[test]
     fn deferred_join_observer_rechecks_body_and_preserves_distinct_failures() {
         use super::{
-            WorkerContext, WorkerHandle, WorkerJoin, WorkerJoinState,
-            WorkerRuntimeOwnerFailure as Failure,
+            WorkerContext, WorkerHandle, WorkerJoin, WorkerRuntime,
+            WorkerRuntimeOwnerFailure as Failure, WorkerTerminalResult,
         };
-        use std::sync::{mpsc, Arc, Condvar, Mutex};
+        use std::sync::mpsc;
         use std::time::Duration;
-        let make_owner = || WorkerHandle {
-            result: Arc::new(Mutex::new(Some(Ok::<_, ()>(7)))),
-            owner_failure: Arc::new(Mutex::new(None)),
-            completion: Arc::new((Mutex::new(false), Condvar::new())),
-            join: Arc::new((
-                Mutex::new(WorkerJoin {
-                    state: WorkerJoinState::Ready(std::thread::spawn(|| {})),
-                    pending_failure: None,
-                    deferred: None,
-                }),
-                Condvar::new(),
-            )),
-            collected: false,
-            context: WorkerContext::new(),
-        };
         let fail_with = |errno| {
             move |join: &super::SharedWorkerJoin, state: &mut WorkerJoin| {
                 super::start_join_observer_with(join, state, |_| {
@@ -3368,22 +3371,40 @@ mod tests {
                 })
             }
         };
+        let make_owner = || {
+            let (release, body) = mpsc::channel();
+            let (done, auto_attempt_done) = mpsc::channel();
+            let owner = WorkerHandle::start_with_context_and_observer(
+                "deferred-join-race".into(),
+                move |_| {
+                    body.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Ok::<_, ()>(WorkerTerminalResult::Normal(7))
+                },
+                WorkerContext::new(),
+                move || {
+                    done.send(()).unwrap();
+                },
+                fail_with(11),
+            )
+            .unwrap();
+            (owner, release, auto_attempt_done)
+        };
         let e11 = Failure::JoinObserverStartFailure { errno: Some(11) };
         let e12 = Failure::JoinObserverStartFailure { errno: Some(12) };
 
-        // Dropがjoin lockへ入る直前に本体が完了し、初回起動が失敗する。
+        // Dropがjoin lockへ入る直前に実worker本体が完了し、初回起動が失敗する。
         // retryの成否で先に生じたerrnoを上書きせず、回収結果を捏造しない。
         for retry_error in [None, Some(11), Some(12)] {
-            let owner = make_owner();
-            let join = owner.join.clone();
-            let completion = owner.completion.clone();
+            let (owner, release, auto_attempt_done) = make_owner();
             let (tx, rx) = mpsc::channel();
             assert!(!owner.is_body_finished());
             owner.defer_result_with(
                 move |result, prior| tx.send((result, prior)).unwrap(),
-                || {
-                    *completion.0.lock().unwrap() = true;
-                    super::start_join_observer_after_body_completion_with(&join, fail_with(11));
+                move || {
+                    release.send(()).unwrap();
+                    auto_attempt_done
+                        .recv_timeout(Duration::from_secs(1))
+                        .unwrap();
                 },
                 |join, state| match retry_error {
                     Some(errno) => fail_with(errno)(join, state),
@@ -3394,7 +3415,7 @@ mod tests {
             assert_eq!(
                 result,
                 match retry_error {
-                    None => (Ok(Ok(7)), Some(e11)),
+                    None => (Ok(Ok(WorkerTerminalResult::Normal(7))), Some(e11)),
                     Some(11) => (Err(e11), Some(e11)),
                     Some(12) => (Err(e12), Some(e11)),
                     _ => panic!("試験入力範囲外"),
@@ -3403,19 +3424,20 @@ mod tests {
             assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
         }
 
-        // callback登録時点では本体未完。初回の自動起動失敗も必ず同じ通知先へ渡る。
-        let owner = make_owner();
-        let join = owner.join.clone();
-        let completion = owner.completion.clone();
+        // callback登録時点では本体未完。初回の自動起動失敗も公開の型付き通知先へ渡る。
+        let (owner, release, auto_attempt_done) = make_owner();
+        let worker = WorkerRuntime {
+            owner_id: 1,
+            generation: 1,
+            handle: Some(owner),
+        };
         let (tx, rx) = mpsc::channel();
-        owner.defer_result_with(
-            move |result, prior| tx.send((result, prior)).unwrap(),
-            || {},
-            |_, _| panic!("未完本体をjoinしない"),
-        );
+        worker.defer_terminal_result(move |result, prior| tx.send((result, prior)).unwrap());
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
-        *completion.0.lock().unwrap() = true;
-        super::start_join_observer_after_body_completion_with(&join, fail_with(11));
+        release.send(()).unwrap();
+        auto_attempt_done
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(1)).unwrap(),
             (Err(e11), None)
