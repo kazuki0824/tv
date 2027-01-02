@@ -2201,13 +2201,33 @@ impl TunerServiceRuntime {
         runtime: &'a Mutex<Self>,
         operation: &'static str,
     ) -> Result<std::sync::MutexGuard<'a, Self>, HalError> {
-        runtime.lock().map_err(|poisoned| {
-            // 汚染済み内容で処理を再開しない。不変の診断参照だけ取り出し、guardを解放する。
-            let failure_state = poisoned.get_ref().failure_state();
-            drop(poisoned);
-            failure_state.record_runtime_lock_poison();
-            HalError::ServiceRuntimeLockPoisoned { operation }
-        })
+        runtime
+            .lock()
+            .map_err(|poisoned| Self::runtime_lock_poisoned(poisoned, operation))
+    }
+
+    pub fn try_lock_shared<'a>(
+        runtime: &'a Mutex<Self>,
+        operation: &'static str,
+    ) -> Result<Option<std::sync::MutexGuard<'a, Self>>, HalError> {
+        match runtime.try_lock() {
+            Ok(guard) => Ok(Some(guard)),
+            Err(std::sync::TryLockError::WouldBlock) => Ok(None),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                Err(Self::runtime_lock_poisoned(poisoned, operation))
+            }
+        }
+    }
+
+    fn runtime_lock_poisoned(
+        poisoned: std::sync::PoisonError<std::sync::MutexGuard<'_, Self>>,
+        operation: &'static str,
+    ) -> HalError {
+        // 汚染済み内容で処理を再開しない。不変の診断参照だけ取り出し、guardを解放する。
+        let failure_state = poisoned.get_ref().failure_state();
+        drop(poisoned);
+        failure_state.record_runtime_lock_poison();
+        HalError::ServiceRuntimeLockPoisoned { operation }
     }
 
     pub fn mark_shared_service_critical(runtime: &Mutex<Self>) {

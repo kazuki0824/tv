@@ -46,6 +46,13 @@ fn runtime_poison_latches_critical_state_and_keeps_diagnostics_readable() {
     ));
     assert!(runtime.is_poisoned());
     assert_eq!(failure_state.snapshot().runtime_lock_poison_count, 2);
+    assert!(matches!(
+        TunerServiceRuntime::try_lock_shared(&runtime, "try retry"),
+        Err(HalError::ServiceRuntimeLockPoisoned {
+            operation: "try retry"
+        })
+    ));
+    assert_eq!(failure_state.snapshot().runtime_lock_poison_count, 3);
 }
 
 #[test]

@@ -783,7 +783,7 @@ impl FrontendTuneScanTxn {
                     .is_none()
                 {
                     if let Some(reaper) = guard.frontend_worker_reaper_handle() {
-                        if reaper.has_pending_frontend(frontend_id)? {
+                        if reaper.try_has_pending_frontend(frontend_id)? != Some(false) {
                             return Ok(None);
                         }
                     }

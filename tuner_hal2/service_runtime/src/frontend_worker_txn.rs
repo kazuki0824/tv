@@ -12,7 +12,7 @@ use crate::cleanup_execution::{
 use crate::diagnostics::WorkerFailureCategory;
 use crate::worker_failure_classifier::WorkerFailureClassifier;
 use crate::worker_runtime::{
-    WorkerRuntime, WorkerRuntimeReaperGroupUpdate, WorkerRuntimeReaperQueue,
+    WorkerReaperRelease, WorkerRuntime, WorkerRuntimeReaperGroupUpdate, WorkerRuntimeReaperQueue,
     WorkerRuntimeReaperReservation,
 };
 use crate::{
@@ -746,6 +746,8 @@ impl FrontendWorkerReaperHandle {
         self.runtime.enqueue_with_reservation(job, reservation)
     }
 
+    // 試験で予約保持を同期確認する場合に限り、確定状態まで待つ。
+    #[cfg(test)]
     pub(crate) fn has_pending_frontend(
         &self,
         frontend_id: FrontendRuntimeId,
@@ -753,6 +755,15 @@ impl FrontendWorkerReaperHandle {
         let tune = (frontend_id, FrontendWorkerKind::Tune);
         let scan = (frontend_id, FrontendWorkerKind::Scan);
         self.runtime.any_pending([&tune, &scan])
+    }
+
+    pub(crate) fn try_has_pending_frontend(
+        &self,
+        frontend_id: FrontendRuntimeId,
+    ) -> Result<Option<bool>, HalError> {
+        let tune = (frontend_id, FrontendWorkerKind::Tune);
+        let scan = (frontend_id, FrontendWorkerKind::Scan);
+        self.runtime.try_any_pending([&tune, &scan])
     }
 
     fn wait_until_frontend_released(
@@ -5685,6 +5696,34 @@ fn finish_committed_tune_replacement(
     )
 }
 
+// 予約解放後も同じ期限でruntime再取得を試行し、取得待ちで延長しない。
+fn lock_runtime_by<'a>(
+    runtime: &'a SharedRuntime,
+    deadline: Instant,
+    poison_context: &'static str,
+) -> Result<MutexGuard<'a, TunerServiceRuntime>, HalError> {
+    let mut acquired = None;
+    if !WorkerRuntime::wait_for_reaper_release(deadline, || {
+        acquired = TunerServiceRuntime::try_lock_shared(runtime, poison_context)?;
+        Ok(if acquired.is_some() {
+            WorkerReaperRelease::Released(Some(Instant::now()))
+        } else {
+            WorkerReaperRelease::Contended
+        })
+    })? {
+        return Err(HalError::cleanup_failed(
+            "frontend worker reaperの受付",
+            "runtimeを期限内に再取得できませんでした",
+        ));
+    }
+    acquired.ok_or_else(|| {
+        HalError::internal(
+            HalInternalKind::InvariantViolation,
+            "runtimeの再取得に成功しましたがguardがありません",
+        )
+    })
+}
+
 pub(crate) fn wait_for_frontend_reaper_release<'a>(
     runtime: &'a SharedRuntime,
     reaper: &FrontendWorkerReaperHandle,
@@ -5693,15 +5732,16 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
     object_generation: AidlObjectGeneration,
     frontend_id: FrontendRuntimeId,
 ) -> Result<MutexGuard<'a, TunerServiceRuntime>, HalError> {
-    if reaper.has_pending_frontend(frontend_id)? {
+    if reaper.try_has_pending_frontend(frontend_id)? != Some(false) {
         let budget = Duration::from_millis(guard.capability_snapshot().worker_reaper_deadline_ms);
         let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
             HalError::cleanup_failed("ワーカー回収の受付待機", "回収期限を算出できません")
         })?;
         drop(guard);
         reaper.wait_until_frontend_released(frontend_id, deadline)?;
-        guard = lock_runtime(
+        guard = lock_runtime_by(
             runtime,
+            deadline,
             "frontend reaper受付待機後にservice runtime lockが汚染されています",
         )?;
         let revalidated_frontend_id =
@@ -5712,10 +5752,10 @@ pub(crate) fn wait_for_frontend_reaper_release<'a>(
                 "worker reaper完了待機中にfrontend endpointが変更されました",
             ));
         }
-        if reaper.has_pending_frontend(frontend_id)? {
+        if reaper.try_has_pending_frontend(frontend_id)? != Some(false) {
             return Err(HalError::cleanup_failed(
                 "frontend worker reaperの受付",
-                "runtime再取得中に新しいfrontend reaper ownershipが開始されました",
+                "runtime再取得中にfrontend reaper ownershipの解放を確認できませんでした",
             ));
         }
     }
@@ -7455,8 +7495,9 @@ fn close_frontend_workers_and_live_data_with_sink(
     reaper.wait_until_frontend_released(frontend_id, deadline)?;
     let sink = cleanup_diagnostic_sink?;
     let (generation, tickets) = {
-        let mut guard = lock_runtime(
+        let mut guard = lock_runtime_by(
             &runtime,
+            deadline,
             "service runtime lock poisoned while preparing frontend close reaping",
         )?;
         let cancel_scan_generation = {

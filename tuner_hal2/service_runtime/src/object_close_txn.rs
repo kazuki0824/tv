@@ -2382,13 +2382,16 @@ mod tests {
         use crate::WorkerReaperRelease;
         // Playback/Recordの両方で通常・異常join、初回／再照会／最終区間を確認する。
         for kind in [DvrOpenKind::Playback, DvrOpenKind::Record] {
-            for (fail_join, late_receipt, first_query, final_interval) in [
-                (false, false, false, false),
-                (false, true, false, false),
-                (false, true, true, false),
-                (false, false, true, false),
-                (false, false, false, true),
-                (true, false, false, true),
+            for (fail_join, late_receipt, first_query, final_interval, contended_budget) in [
+                (false, false, false, false, None),
+                (false, true, false, false, None),
+                (false, true, true, false, None),
+                (false, false, true, false, None),
+                (false, false, false, true, None),
+                (true, false, false, true, None),
+                (false, false, true, false, Some(Duration::ZERO)),
+                (false, false, true, false, Some(Duration::from_millis(30))),
+                (false, false, false, false, Some(Duration::from_millis(30))),
             ] {
                 let runtime = Arc::new(Mutex::new(TunerServiceRuntime::new()));
                 let (demux, _) = runtime
@@ -2461,7 +2464,62 @@ mod tests {
                     Ok(WorkerReaperRelease::Pending),
                     "物理join後も完了票受理までは未完"
                 );
-                if final_interval {
+                if let Some(budget) = contended_budget {
+                    use std::sync::mpsc;
+                    std::thread::scope(|scope| {
+                        let (start_tx, start_rx) = mpsc::channel();
+                        let (locked_tx, locked_rx) = mpsc::channel();
+                        let (returned_tx, returned_rx) = mpsc::channel();
+                        let runtime = &runtime;
+                        let accept = scope.spawn(move || {
+                            start_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                            let mut service = runtime.lock().unwrap();
+                            locked_tx.send(()).unwrap();
+                            // 期限付き照会が復帰するまでは完了票を受理しない。
+                            let returned = returned_rx.recv_timeout(Duration::from_millis(200));
+                            receipt.finish(&mut service).unwrap();
+                            returned
+                        });
+                        if first_query {
+                            start_tx.send(()).unwrap();
+                            locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                        }
+                        let mut first = !first_query;
+                        let released = crate::WorkerRuntime::wait_for_reaper_release(
+                            Instant::now() + budget,
+                            || {
+                                if first {
+                                    first = false;
+                                    assert_eq!(pending()?, WorkerReaperRelease::Pending);
+                                    start_tx.send(()).unwrap();
+                                    locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                                    Ok(WorkerReaperRelease::Pending)
+                                } else {
+                                    let Some(service) = TunerServiceRuntime::try_lock_shared(
+                                        runtime,
+                                        "DVRの回収待機試験",
+                                    )?
+                                    else {
+                                        return Ok(WorkerReaperRelease::Contended);
+                                    };
+                                    command
+                                        .dvr_notifier_cleanup_release(&service)
+                                        .map_err(ObjectCloseCleanupFailure::into_error)
+                                }
+                            },
+                        );
+                        let _ = returned_tx.send(());
+                        assert!(
+                            accept.join().unwrap().is_ok(),
+                            "runtime保持中に照会が復帰しませんでした"
+                        );
+                        assert_eq!(released, Ok(false));
+                    });
+                    assert!(
+                        crate::WorkerRuntime::wait_for_reaper_release(Instant::now(), pending)
+                            .unwrap()
+                    );
+                } else if final_interval {
                     let deadline = Instant::now() + Duration::from_millis(7);
                     let mut receipt = Some(receipt);
                     let result = crate::WorkerRuntime::wait_for_reaper_release(deadline, || {
