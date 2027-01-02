@@ -926,7 +926,7 @@ impl<T, E> Drop for WorkerHandle<T, E> {
     }
 }
 
-/// 起床要求はatomic値、待機対象は当該workerのthreadに限定する。
+/// 起床要求はatomic値、待機対象は当該待機に結び付けたthreadに限定する。
 #[derive(Clone, Debug)]
 struct WorkerWake {
     state: std::sync::Arc<std::sync::atomic::AtomicU8>,
