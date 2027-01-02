@@ -10167,7 +10167,9 @@ mod scan_contract_tests {
                 // 旧workerはTLS破棄で保留中。置換は既存の回収待機入口に到達した証拠を得る。
                 let frontend_id = FrontendRuntimeId(frontend_id);
                 if replacement {
-                    wait_ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    wait_ready_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("置換が旧workerの回収待機へ到達しませんでした");
                     assert_eq!(
                         reaper.pending_state(frontend_id, kind).unwrap(),
                         FrontendWorkerReaperPendingState::Replacement(kind, 1)

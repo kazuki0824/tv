@@ -3960,10 +3960,10 @@ mod tests {
                         supervisor.request_supervised_stop(2).unwrap();
                     }
                 }
-                release_tx.send(()).unwrap();
+                let released = release_tx.send(()).is_ok();
                 assert_eq!(holder.join().is_err(), poison);
                 assert!(
-                    timely.load(std::sync::atomic::Ordering::Acquire),
+                    released && timely.load(std::sync::atomic::Ordering::Acquire),
                     "再開始が監督または停止処理を妨げました"
                 );
                 caller.join().unwrap().unwrap()
