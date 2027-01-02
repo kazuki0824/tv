@@ -1336,7 +1336,7 @@ enum DvrNotifierRegistration {
 #[derive(Debug)]
 pub struct ObjectCloseTxn {
     obligations: BTreeMap<AidlObjectId, CloseCleanupObligation>,
-    // workerの生存状態はSupervisorが保持する。ここではjoin証明の同一性だけを照合する。
+    // workerの生存状態はSupervisorが保持する。ここでは同一性とjoin失敗結果を保持する。
     dvr_notifier_registrations: BTreeMap<AidlObjectId, DvrNotifierRegistration>,
     next_obligation_id: u64,
     next_attempt_id: u64,
